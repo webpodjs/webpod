@@ -236,6 +236,18 @@ first boot takes as long as it takes. `engine.engineTimeoutMs` counts from its e
 fails only when it makes no progress for `engine.engineDownloadStallMs` (default 30 s), as
 `downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`.
 
+A boot that fails says how far it got: `engine did not report its channels (its last step: engine main,
+at 4.2 s)`, `guest agent did not say hello (its last step: console: webpod: formatting /dev/vdb, at
+12.3 s)`; the FS Worker's `no reply to init` names its step (`init: workspace`). Once the agent said
+hello, the last steps (the pod CA, the shares' mounts) have 60 s.
+
+A site's storage left inconsistent (Safari's website data of the site deleted in part) may stop
+answering. The FS Worker gives a first call 10 s, then opens the pod in memory in this tab (the data
+disk and the workspace: `pod.backend.storage` is `{ data: "stalled", workspace: "stalled" }`, nothing
+is kept, no snapshots) with a warning that names the call and says to clear the site's data. A call
+that stops answering later (20 s) fails a boot in progress: `EIO: the site's storage did not answer:
+OPFS getFileHandle("…") pending for 20 s; …`, and is a warning after it.
+
 ## Guest networking (egress)
 
 `engine.net: netWorker("/net-worker/worker.js")` attaches the net Worker (`packages/net-worker`,
