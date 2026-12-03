@@ -11,7 +11,7 @@
 // commands), in the background, until its port takes connections, and ended after them (and started again for the
 // case's restart commands). A command with a "/" is a file the case made (a virtual environment's bin/python), run
 // as it is in both modes.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
@@ -83,22 +83,30 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   // ("node": a script of the case's, on this node, in both modes: a client of the tool's server; a command with a "/":
   // a file the case made)
   const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : cmd.includes("/") ? [join(cwd, cmd), args, cmd] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
-  const env = { ...process.env, PWD: cwd, ...caseEnv };
-  const run = (cmdline, input) => {
+  // (native: the native build's commands first on PATH, as the package's are in a pod, for what a tool runs by name)
+  const env = { ...process.env, PWD: cwd, ...caseEnv, ...(mode === "native" ? { PATH: join(here, "native") + ":" + process.env.PATH } : {}) };
+  // A command's process group, what it started too (php -S of a php), ends with it (not in webpod's host: no groups).
+  const group = !globalThis[Symbol.for("webpod.wasm.module")];
+  const reap = (p) => { if (group) try { process.kill(-p.pid, "SIGKILL"); } catch {} };
+  const run = (cmdline, input) => new Promise((ok, no) => {
     const [file, argv, argv0] = command(cmdline);
-    const r = spawnSync(file, argv, { argv0, cwd, env, input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], maxBuffer: 1 << 28 });
-    if (r.error) throw r.error;
-    return { code: r.status ?? 128 + 9, out: r.stdout.toString(), err: r.stderr.toString() };
-  };
+    const p = spawn(file, argv, { argv0, cwd, env, detached: group, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    const out = [], err = [];
+    p.stdout.on("data", (d) => out.push(d));
+    p.stderr.on("data", (d) => err.push(d));
+    if (input !== undefined) { p.stdin.on("error", () => {}); p.stdin.end(input); }
+    p.on("error", no);
+    p.on("exit", (code, sig) => { reap(p); p.on("close", () => ok({ code: code ?? 128 + ({ SIGKILL: 9, SIGTERM: 15, SIGINT: 2 }[sig] ?? 9), out: Buffer.concat(out).toString(), err: Buffer.concat(err).toString() })); });
+  });
   // prepare: commands run before the server (its data directory's initialization), each to succeed.
   for (const b of c.prepare ?? []) {
-    const r = run(b);
+    const r = await run(b);
     if (r.code !== 0) { console.error("prepare " + JSON.stringify(b) + ": exit " + r.code + "\n" + r.err); process.exit(100); }
   }
   // serve: the server, up once its port takes a connection (60 s at most).
   const start = async () => {
     const [file, argv, argv0] = command(c.serve.cmd);
-    server = spawn(file, argv, { argv0, cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    server = spawn(file, argv, { argv0, cwd, env, detached: group, stdio: ["ignore", "pipe", "pipe"] });
     server.stdout.on("data", (d) => { serverOut += d; });
     server.stderr.on("data", (d) => { serverOut += d; });
     const exited = new Promise((ok) => server.on("exit", (code) => ok(code)));
@@ -112,18 +120,18 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
     }
   };
   if (c.serve) await start();
-  const stop = async () => { if (server && server.exitCode === null) { const gone = new Promise((ok) => server.on("exit", ok)); server.kill("SIGTERM"); await gone; } };
+  const stop = async () => { if (server && server.exitCode === null) { const gone = new Promise((ok) => server.on("exit", ok)); server.kill("SIGTERM"); await gone; } if (server) reap(server); };
   // before: commands run first (a database written by one process, read by the next), each to succeed.
   for (const b of c.before ?? []) {
-    const r = run(b);
+    const r = await run(b);
     if (r.code !== 0) { console.error("before " + JSON.stringify(b) + ": exit " + r.code + "\n" + r.err); await stop(); process.exit(100); }
   }
-  let { code, out, err } = run(c.cmd, c.stdin);
+  let { code, out, err } = await run(c.cmd, c.stdin);
   await stop();
   // restart: commands run with the server stopped (SIGTERM) and started again: what it kept.
   if (c.restart) {
     await start();
-    for (const b of c.restart) { const r = run(b); out += "--- restart " + b.join(" ") + "\n" + r.out; err += r.err; code ||= r.code; }
+    for (const b of c.restart) { const r = await run(b); out += "--- restart " + b.join(" ") + "\n" + r.out; err += r.err; code ||= r.code; }
     await stop();
   }
   if (process.env.CASE_STDERR && server) process.stderr.write(serverOut);
