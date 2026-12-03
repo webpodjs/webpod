@@ -68,6 +68,14 @@ function join(dir, p) {
  *   stat(d) -> { type }, waiter(d, tag) -> null when ready, else (ms) => wait, event(d, tag) -> { n, hangup, error } }
  *   (iovs: [ptr, len] pairs; tag: poll_oneoff's FD_READ 1, FD_WRITE 2; errors thrown as { wasi }); and sock_accept,
  *   sock_recv, sock_send, sock_shutdown, preview 1's socket calls (ENOSYS without them)
+ * @param {boolean} [o.async] the process side of a WASIX program with threads: this table is the
+ *   process's, its calls come from the threads, and nothing here may wait. A call that would (a pipe's read or write, a
+ *   socket's, stdin, poll_oneoff, the owner's credit) is a generator (core.gens) that yields what it waits for,
+ *   { ready() -> boolean, end? (ms, o.now's: then it is resumed with false) }, and is resumed with true once ready; a
+ *   call of the process side's (wasix-lite.js, wasix-sock.js) yields { call }. stdio.full(fd, n) then says that a write
+ *   of n bytes waits for the owner, stdio.readable() that stdin has bytes or its end.
+ * @param {() => number} [o.now] the monotonic clock, ms (performance.now(): a Worker's own; a process with threads has
+ *   one for all of them)
  */
 export function createWasi(o) {
   let mem, instance = null;
@@ -112,6 +120,10 @@ export function createWasi(o) {
   const stdioType = (n) => (o.stdio.tty?.[n] ? "char" : (Array.isArray(o.stdio.pipe) ? o.stdio.pipe[n] : o.stdio.pipe) ?? "unknown");
   const streams = (f) => (f.kind === "stdio" ? !!o.stdio.tty?.[f.n] || !["file", "char"].includes(stdioType(f.n)) : f.kind === "pipe" || !!f.tty || !!kindOf(f));
   const sleep = o.sleep ?? ((ns) => { const end = performance.now() + Number(ns) / 1e6; while (performance.now() < end); });
+  const now = o.now ?? (() => performance.now());
+  const async = !!o.async;
+  // A generator run to its end where nothing waits by yielding (this thread's own calls: they wait in place).
+  const run = (g) => { const r = g.next(); if (!r.done) throw new Error("wasi: a call waited outside the process side"); return r.value; };
 
   const get = (fd) => fds.get(fd)?.d;
   const dirPath = (fd) => { const f = get(fd); if (!f) throw { wasi: E.BADF }; if (f.kind !== "dir") throw { wasi: E.NOTDIR }; return f.path; };
@@ -136,19 +148,39 @@ export function createWasi(o) {
 
   const wrap = (fn) => (...a) => { try { return fn(...a) ?? E.SUCCESS; } catch (e) { return errno(e); } };
 
-  function rw(fd, iovPtr, iovCnt, nPtr, pos, write) {
+  // A pipe's write of l bytes at b on the process side (async): all of them, as a blocking write, each wait yielded; what
+  // went before a signal's EINTR (thrown in at a yield), a short write.
+  function* writeAll(end, b, l) {
+    let off = 0;
+    try {
+      while (off < l) {
+        const n = end.writeSync(u8().slice(b + off, b + l), true);
+        if (n === -2) return off > 0 ? off : -2;
+        if (n > 0) { off += n; continue; }
+        yield { ready: () => end.free() > 0 || end.readerClosed() };
+      }
+    } catch (e) { if (off > 0 && e?.wasi === E.INTR) return off; throw e; }
+    return off;
+  }
+  // fd_read / fd_write and their p- forms: a generator (o.async), run to its end in place otherwise.
+  function* rw(fd, iovPtr, iovCnt, nPtr, pos, write) {
     const f = get(fd);
     if (!f) return E.BADF;
     let total = 0;
     if (f.kind === "stdio") {
       for (const [b, l] of iovs(iovPtr, iovCnt)) {
         // (a wait for the owner a signal ended: what went before it, a short write)
-        if (write) { try { o.stdio.write(f.n, u8().slice(b, b + l)); } catch (e) { if (total > 0 && e?.wasi === E.INTR) break; throw e; } total += l; }
-        else {
-          const n = o.stdio.read(u8().subarray(b, b + l), f.nonblock && total === 0);
-          if (n < 0) return E.AGAIN;
+        if (write) {
+          if (async && total === 0 && o.stdio.full?.(f.n, l)) yield { ready: () => !o.stdio.full(f.n, l) };
+          try { o.stdio.write(f.n, u8().slice(b, b + l)); } catch (e) { if (total > 0 && e?.wasi === E.INTR) break; throw e; }
+          total += l;
+        } else {
+          let n = o.stdio.read(u8().subarray(b, b + l), (f.nonblock && total === 0) || async);
+          // (the process side: the first bytes waited for, as a pipe's)
+          while (async && n < 0 && total === 0 && !f.nonblock) { yield { ready: () => o.stdio.readable() }; n = o.stdio.read(u8().subarray(b, b + l), true); }
+          if (n < 0) { if (total > 0) break; return E.AGAIN; }
           total += n; if (n < l) break;
-          if (o.stdio.wait && !o.stdio.wait(0)) break; // a short read, like a pipe
+          if (o.stdio.wait && !(async ? o.stdio.readable() : o.stdio.wait(0))) break; // a short read, like a pipe
         }
       }
     } else if (f.kind === "pipe") {
@@ -159,7 +191,14 @@ export function createWasi(o) {
         if (l === 0) continue;
         // Blocks for the first bytes (unless nonblock), then takes what there is: a pipe's short read and write.
         const nb = f.nonblock || total > 0;
-        const n = write ? end.writeSync(u8().slice(b, b + l), nb) : end.read(u8().subarray(b, b + l), nb);
+        let n;
+        if (!async) n = write ? end.writeSync(u8().slice(b, b + l), nb) : end.read(u8().subarray(b, b + l), nb);
+        else if (write) n = nb ? end.writeSync(u8().slice(b, b + l), true) : yield* writeAll(end, b, l);
+        else for (;;) {
+          n = end.read(u8().subarray(b, b + l), true);
+          if (n !== -1 || nb) break;
+          yield { ready: () => end.available() > 0 || end.closed() };
+        }
         if (n === -2) { if (total > 0) break; o.hooks?.onPipe?.(); return E.PIPE; }
         if (n < 0) { if (total > 0) break; return E.AGAIN; }
         total += n;
@@ -174,14 +213,84 @@ export function createWasi(o) {
         if (n < l) break;
       }
       if (pos === undefined) f.pos = p;
-    } else if (kindOf(f)) total = kindOf(f).rw(f, iovs(iovPtr, iovCnt), write, pos);
+    } else if (kindOf(f)) total = yield* kindOf(f).rw(f, iovs(iovPtr, iovCnt), write, pos);
     else return f.kind === "dir" ? E.ISDIR : E.BADF;
     dv().setUint32(nPtr, total, true);
   }
+  // A generator's errors as the errno it returns (wrap's).
+  const wrapGen = (g) => function* (...a) { try { return (yield* g(...a)) ?? E.SUCCESS; } catch (e) { return errno(e); } };
 
   function times(fst, a, m) {
     const now = BigInt(Date.now()) * 1000000n;
     return [fst & 2 ? now : fst & 1 ? a : null, fst & 8 ? now : fst & 4 ? m : null];
+  }
+
+  // poll_oneoff (a generator: rw's).
+  function* poll(inp, outp, nsubs, neventsPtr) {
+    const d = dv();
+    const subs = [];
+    let minTimeout = null;
+    for (let i = 0; i < nsubs; i++) {
+      const s = inp + i * 48, ud = d.getBigUint64(s, true), tag = d.getUint8(s + 8);
+      if (tag === 0) {
+        let t = d.getBigUint64(s + 24, true);
+        if (d.getUint16(s + 40, true) & 1) t -= BigInt(Math.round(now() * 1e6));
+        if (t < 0n) t = 0n;
+        subs.push({ ud, tag, t });
+        if (minTimeout === null || t < minTimeout) minTimeout = t;
+      } else subs.push({ ud, tag, fd: d.getUint32(s + 16, true) });
+    }
+    // What a subscription waits for, or null once it is ready: stdin (any fd of its description) and a pipe's ends
+    // can be "not ready"; files, directories and output always are.
+    // (quiet: stdin looked at without asking its owner for more, the process side's checks after the first)
+    const waiter = (x, quiet) => {
+      if (x.tag === 0) return null;
+      const f = get(x.fd);
+      if (kindOf(f)) return kindOf(f).waiter(f, x.tag);
+      if (f?.kind === "stdio" && f.n === 0 && x.tag === 1) return o.stdio.wait && !(quiet ? o.stdio.readable() : o.stdio.wait(0)) ? (ms) => o.stdio.wait(ms) : null;
+      if (f?.kind === "pipe" && x.tag === 1 && f.r && !(f.r.available() > 0 || f.r.closed())) return (ms) => f.r.wait(ms);
+      if (f?.kind === "pipe" && x.tag === 2 && f.w && !(f.w.free() > 0 || f.w.readerClosed())) return (ms) => f.w.waitRoom(ms);
+      return null;
+    };
+    const readyNow = (quiet) => subs.filter((x) => x.tag !== 0 && !waiter(x, quiet));
+    let fired = readyNow();
+    if (fired.length === 0 && async) {
+      // (the process side: what it waits for yielded, resumed once one is ready or the time is up)
+      const end = minTimeout === null ? Infinity : now() + Number(minTimeout) / 1e6;
+      yield { ready: () => readyNow(true).length > 0, end };
+      fired = readyNow(true);
+      if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
+    } else if (fired.length === 0) {
+      const waits = subs.map(waiter).filter(Boolean);
+      const end = minTimeout === null ? Infinity : performance.now() + Number(minTimeout) / 1e6;
+      // Several: a slice on each by turns (a thread waits on one address at a time). One may come back before it is
+      // ready or the time is up (a WASIX thread's waits are slices too, for its signals: pipe.js setWaitHook).
+      if (waits.length) for (let i = 0; fired.length === 0 && performance.now() < end; i++) { waits[i % waits.length](waits.length > 1 ? Math.min(POLL_SLICE_MS, end - performance.now()) : end - performance.now()); fired = readyNow(); }
+      else if (minTimeout !== null) sleep(minTimeout);
+      fired = readyNow();
+      if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
+    }
+    let events = 0;
+    for (const x of fired) {
+      const e = outp + events++ * 32, f = x.tag === 0 ? null : get(x.fd);
+      // (another kind's: its own; a socket's error, a failed connect's, one that was reset)
+      if (kindOf(f)) {
+        const ev = kindOf(f).event(f, x.tag);
+        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, ev.error ?? 0, true); d.setUint8(e + 10, x.tag);
+        d.setBigUint64(e + 16, BigInt(ev.n ?? 0), true); d.setUint16(e + 24, ev.hangup ? 1 : 0, true);
+        continue;
+      }
+      const stdin = f?.kind === "stdio" && f.n === 0 && x.tag === 1, pipe = f?.kind === "pipe";
+      const n = stdin && o.stdio.available ? o.stdio.available() : pipe && x.tag === 1 && f.r ? f.r.available() : pipe && x.tag === 2 && f.w ? f.w.free() : 1;
+      const hangup = stdin ? !!o.stdio.closed?.() : pipe ? (x.tag === 1 ? !!f.r?.closed() : !!f.w?.readerClosed()) : false;
+      // A pipe's end the other one left, with nothing to read: EPIPE (Linux's POLLHUP; for a write end its POLLOUT and
+      // POLLERR, which libwebpod-wasix's poll makes of it, wasi-libc's a POLLHUP). With bytes left: those, and hang-up.
+      const broken = pipe && hangup && (x.tag === 2 || f.r.available() === 0);
+      d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, !f && x.tag !== 0 ? E.BADF : broken ? E.PIPE : 0, true); d.setUint8(e + 10, x.tag);
+      d.setBigUint64(e + 16, x.tag === 0 ? 0n : BigInt(n), true);
+      d.setUint16(e + 24, hangup ? 1 : 0, true);
+    }
+    d.setUint32(neventsPtr, events, true);
   }
 
   const imp = {
@@ -192,7 +301,7 @@ export function createWasi(o) {
     clock_res_get: (id, p) => { dv().setBigUint64(p, 1000n, true); },
     clock_time_get: (id, _prec, p) => {
       const ns = id === 0 ? BigInt(Date.now()) * 1000000n + BigInt(Math.floor((performance.now() % 1) * 1e6))
-        : BigInt(Math.round(performance.now() * 1e6));
+        : BigInt(Math.round(now() * 1e6));
       dv().setBigUint64(p, ns, true);
     },
     fd_advise: () => {}, fd_allocate: () => E.NOTSUP,
@@ -223,10 +332,10 @@ export function createWasi(o) {
     }),
     fd_filestat_set_size: wrap((fd, size) => { const f = get(fd); if (f?.kind !== "file") return E.BADF; o.fs.ftruncate(f.h, Number(size)); }),
     fd_filestat_set_times: wrap((fd, a, m, fst) => { const f = get(fd); if (!f) return E.BADF; const [at, mt] = times(fst, a, m); f.kind === "file" ? o.fs.futimes(f.h, at, mt) : o.fs.utimes(f.path, true, at, mt); }),
-    fd_pread: wrap((fd, iov, n, off, np) => rw(fd, iov, n, np, Number(off), false)),
-    fd_pwrite: wrap((fd, iov, n, off, np) => rw(fd, iov, n, np, Number(off), true)),
-    fd_read: wrap((fd, iov, n, np) => rw(fd, iov, n, np, undefined, false)),
-    fd_write: wrap((fd, iov, n, np) => rw(fd, iov, n, np, undefined, true)),
+    fd_pread: wrap((fd, iov, n, off, np) => run(rw(fd, iov, n, np, Number(off), false))),
+    fd_pwrite: wrap((fd, iov, n, off, np) => run(rw(fd, iov, n, np, Number(off), true))),
+    fd_read: wrap((fd, iov, n, np) => run(rw(fd, iov, n, np, undefined, false))),
+    fd_write: wrap((fd, iov, n, np) => run(rw(fd, iov, n, np, undefined, true))),
     fd_prestat_get: (fd, p) => { const e = fds.get(fd); if (!e?.pre) return E.BADF; dv().setUint8(p, 0); dv().setUint32(p + 4, enc.encode(e.pre).length, true); },
     fd_prestat_dir_name: (fd, p, n) => { const e = fds.get(fd); if (!e?.pre) return E.BADF; u8().set(enc.encode(e.pre).subarray(0, n), p); },
     fd_readdir: wrap((fd, buf, len, cookie, usedPtr) => {
@@ -278,65 +387,7 @@ export function createWasi(o) {
     path_rename: wrap((ofd, op, on, nfd, np, nn) => o.fs.rename(join(dirPath(ofd), str(op, on)), join(dirPath(nfd), str(np, nn)))),
     path_symlink: wrap((op, on, fd, np, nn) => o.fs.symlink(str(op, on), join(dirPath(fd), str(np, nn)))),
     path_unlink_file: wrap((fd, p, n) => o.fs.unlink(join(dirPath(fd), str(p, n)))),
-    poll_oneoff: wrap((inp, outp, nsubs, neventsPtr) => {
-      const d = dv();
-      const subs = [];
-      let minTimeout = null;
-      for (let i = 0; i < nsubs; i++) {
-        const s = inp + i * 48, ud = d.getBigUint64(s, true), tag = d.getUint8(s + 8);
-        if (tag === 0) {
-          let t = d.getBigUint64(s + 24, true);
-          if (d.getUint16(s + 40, true) & 1) t -= BigInt(Math.round(performance.now() * 1e6));
-          if (t < 0n) t = 0n;
-          subs.push({ ud, tag, t });
-          if (minTimeout === null || t < minTimeout) minTimeout = t;
-        } else subs.push({ ud, tag, fd: d.getUint32(s + 16, true) });
-      }
-      // What a subscription waits for, or null once it is ready: stdin (any fd of its description) and a pipe's ends
-      // can be "not ready"; files, directories and output always are.
-      const waiter = (x) => {
-        if (x.tag === 0) return null;
-        const f = get(x.fd);
-        if (kindOf(f)) return kindOf(f).waiter(f, x.tag);
-        if (f?.kind === "stdio" && f.n === 0 && x.tag === 1) return o.stdio.wait && !o.stdio.wait(0) ? (ms) => o.stdio.wait(ms) : null;
-        if (f?.kind === "pipe" && x.tag === 1 && f.r && !(f.r.available() > 0 || f.r.closed())) return (ms) => f.r.wait(ms);
-        if (f?.kind === "pipe" && x.tag === 2 && f.w && !(f.w.free() > 0 || f.w.readerClosed())) return (ms) => f.w.waitRoom(ms);
-        return null;
-      };
-      const readyNow = () => subs.filter((x) => x.tag !== 0 && !waiter(x));
-      let fired = readyNow();
-      if (fired.length === 0) {
-        const waits = subs.map(waiter).filter(Boolean);
-        const end = minTimeout === null ? Infinity : performance.now() + Number(minTimeout) / 1e6;
-        // Several: a slice on each by turns (a thread waits on one address at a time). One may come back before it is
-        // ready or the time is up (a WASIX thread's waits are slices too, for its signals: pipe.js setWaitHook).
-        if (waits.length) for (let i = 0; fired.length === 0 && performance.now() < end; i++) { waits[i % waits.length](waits.length > 1 ? Math.min(POLL_SLICE_MS, end - performance.now()) : end - performance.now()); fired = readyNow(); }
-        else if (minTimeout !== null) sleep(minTimeout);
-        fired = readyNow();
-        if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
-      }
-      let events = 0;
-      for (const x of fired) {
-        const e = outp + events++ * 32, f = x.tag === 0 ? null : get(x.fd);
-        // (another kind's: its own; a socket's error, a failed connect's, one that was reset)
-        if (kindOf(f)) {
-          const ev = kindOf(f).event(f, x.tag);
-          d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, ev.error ?? 0, true); d.setUint8(e + 10, x.tag);
-          d.setBigUint64(e + 16, BigInt(ev.n ?? 0), true); d.setUint16(e + 24, ev.hangup ? 1 : 0, true);
-          continue;
-        }
-        const stdin = f?.kind === "stdio" && f.n === 0 && x.tag === 1, pipe = f?.kind === "pipe";
-        const n = stdin && o.stdio.available ? o.stdio.available() : pipe && x.tag === 1 && f.r ? f.r.available() : pipe && x.tag === 2 && f.w ? f.w.free() : 1;
-        const hangup = stdin ? !!o.stdio.closed?.() : pipe ? (x.tag === 1 ? !!f.r?.closed() : !!f.w?.readerClosed()) : false;
-        // A pipe's end the other one left, with nothing to read: EPIPE (Linux's POLLHUP; for a write end its POLLOUT and
-        // POLLERR, which libwebpod-wasix's poll makes of it, wasi-libc's a POLLHUP). With bytes left: those, and hang-up.
-        const broken = pipe && hangup && (x.tag === 2 || f.r.available() === 0);
-        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, !f && x.tag !== 0 ? E.BADF : broken ? E.PIPE : 0, true); d.setUint8(e + 10, x.tag);
-        d.setBigUint64(e + 16, x.tag === 0 ? 0n : BigInt(n), true);
-        d.setUint16(e + 24, hangup ? 1 : 0, true);
-      }
-      d.setUint32(neventsPtr, events, true);
-    }),
+    poll_oneoff: wrap((inp, outp, nsubs, neventsPtr) => run(poll(inp, outp, nsubs, neventsPtr))),
     proc_exit: (code) => { throw new WasiExit(code); },
     proc_raise: (sig) => (o.hooks?.raise ? o.hooks.raise(sig) : E.NOSYS),
     // Through a private buffer: getRandomValues rejects views of shared memory (wasi-threads).
@@ -365,6 +416,8 @@ export function createWasi(o) {
     /** Runs _start; returns the exit code. */
     // For a module that imports its memory (wasi-threads, emnapi): node:wasi's initialize() sets it.
     setMemory(memory) { mem = memory; },
+    // A thread's instance that runs no _start (wasi-threads' wasi_thread_start): its exports (the signal callback).
+    setInstance(inst) { instance = inst; mem ??= inst.exports.memory; },
     start(inst) {
       instance = inst;
       mem ??= inst.exports.memory;
@@ -374,9 +427,19 @@ export function createWasi(o) {
     },
     /** What wasix-lite.js builds on: the memory, the fd table, the cwd. */
     core: {
-      E, WasiExit, errno, wrap, u8, dv, str, join, fs: o.fs, sleep, stdio: o.stdio,
+      E, WasiExit, errno, wrap, wrapGen, run, async, now, u8, dv, str, join, fs: o.fs, sleep, stdio: o.stdio,
+      // (the calls that can wait, as generators: o.async's)
+      gens: {
+        fd_pread: wrapGen((fd, iov, n, off, np) => rw(fd, iov, n, np, Number(off), false)),
+        fd_pwrite: wrapGen((fd, iov, n, off, np) => rw(fd, iov, n, np, Number(off), true)),
+        fd_read: wrapGen((fd, iov, n, np) => rw(fd, iov, n, np, undefined, false)),
+        fd_write: wrapGen((fd, iov, n, np) => rw(fd, iov, n, np, undefined, true)),
+        poll_oneoff: wrapGen(poll),
+      },
+      closeAll,
       fds, get, install, drop, lowest,
       instance: () => instance,
+      memory: () => mem,
       cwd: () => cwd,
       setCwd: (p) => { cwd = p; },
     },

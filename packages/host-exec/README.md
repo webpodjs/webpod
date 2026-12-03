@@ -271,7 +271,8 @@ Worker -> its owner (the port, or the controller):
   `cause` chain has one (napi-rs loaders rethrow "Cannot find native binding" over copies of their attempts' errors).
   `rerun` is true when the process had no side effect yet (no output, no file system change, no child, no socket): it
   may run again from the start on regular node. Otherwise the owner ends it (the SDK: exit code 70).
-- `{ type: "signals", signals: [number] }`: the signals the process has handlers for, whenever that changes.
+- `{ type: "signals", signals: [number] }`: the signals the process has handlers for, whenever that changes (a child
+  posts it on its port and to the controller too: another process's `kill-pid` of it then reaches its handler).
 - `{ type: "tty", fd, raw }`: `setRawMode` of a terminal fd (the owner sets the terminal).
 - `{ type: "stdin-want", bytes }` (with `stdinDemand`): a read of fd 0 found the pipe empty and waits for up to
   `bytes`; the owner hands stdin over only as it is read (the shim's terminal or pipe keeps the rest).
@@ -298,8 +299,9 @@ Worker -> controller (child processes, design §8):
   makes of the name, in order) is a file with an x bit in the guest; none: the spawn fails with ENOENT, as node's.
 - `{ type: "kill-pid", pid, signal, signum }` (process.kill of a pid that is not the process's child; `signal` a
   name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
-  into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a node child's
-  parent then gets `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
+  into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a host child with a
+  handler for it, its `signals`, as `{ type: "signal", signal }`; otherwise it ends, and a node child's parent then gets
+  `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
   ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller started the process with
   (docs/agent-protocol.md, Kill).
 

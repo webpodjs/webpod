@@ -243,6 +243,8 @@ export interface HostWorker {
   listens?: Map<number, { port: number; guest: number | null }>;
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
   report?: (m: WorkerToPage) => void;
+  /** The signals its program has handlers for (its "signals", a child's too: another process's kill reaches them). */
+  handled?: Set<number>;
   /** Fails its boot (while booting). */
   abort?: () => void;
   pid?: number;
@@ -273,6 +275,8 @@ interface Entry {
   owner?: HostWorker | null;
   /** A node child's StartMessage.outCredit: released when its owner is gone (an adopted detached child). */
   outCredit?: SharedArrayBuffer;
+  /** A host child's: the signal to its handler, if it has one for it (true), as its owner's kill would. */
+  signal?(signum: number): boolean;
   /** A guest child's: its output goes on without its owner's acks (its owner is gone). */
   untaken?: () => void;
   kill(signal: Signal): void;
@@ -1134,6 +1138,9 @@ export class HostExecController implements HostExecSide {
         return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
       case "wasix-thread":
         return void this.#wasixThread(rec, m).catch((e) => this.#log("warn", `host-exec: the wasm thread of ${rec.pid}: ${(e as Error).message}`));
+      case "signals":
+        rec.handled = new Set(m.signals);
+        return rec.report?.(m);
       case "thread-end": {
         const t = rec.threads?.get(m.tid);
         rec.threads?.delete(m.tid);
@@ -1401,7 +1408,12 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
+    const signal = (signum: number): boolean => {
+      if (!w.handled?.has(signum) || w.dead) return false;
+      w.w.postMessage({ type: "signal", signal: signum });
+      return true;
+    };
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
     // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
@@ -1540,6 +1552,8 @@ export class HostExecController implements HostExecSide {
     const e = this.#table.get(pid);
     if (e) {
       if (m.signal) {
+        // (a host child with a handler for it takes it there; else its default action, its end)
+        if (e.signal?.(m.signum)) return 0;
         e.kill(signalName(m.signal));
         if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid, signal: m.signal });
       }
