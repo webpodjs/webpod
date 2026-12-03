@@ -273,6 +273,14 @@ export class P9Vfs {
    * order, instead of answered "absent" here.
    */
   knownAbsent(key) { if (!key) return false; const i = key.lastIndexOf("/"), names = this.listed.get(i < 0 ? "" : key.slice(0, i)); return !!names && !names.has(key.slice(i + 1)); }
+  /**
+   * knownAbsent, of key or of a directory on its way (what a module resolution probes below a node_modules or a
+   * package that is not there, rolldown's resolver most), for a stat or a lookup: ENOENT either way. Not for a create.
+   */
+  knownAbsentUp(key) {
+    for (let k = key; k; k = k.slice(0, Math.max(0, k.lastIndexOf("/")))) if (this.knownAbsent(k)) return true;
+    return false;
+  }
   cacheDir(key, fid, qid) {
     this.dirs.set(key, { fid, qid });
     if (this.dirs.size > this.maxDirs) { const [k, d] = this.dirs.entries().next().value; this.dirs.delete(k); this.clunk(d.fid); }
@@ -339,7 +347,7 @@ export class P9Vfs {
     const hit = key !== null && this.stats.get(ck);
     if (hit) { this.cstats.statHits++; if (this.listings.size) this.prefetchAhead(key); return () => { if (hit.err) throw hit.err; return hit.st; }; }
     if (key !== null && (this.listings.size || list)) this.prefetchAt(key, list);
-    if (key !== null && this.knownAbsent(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); return () => { throw err; }; }
+    if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); return () => { throw err; }; }
     this.cstats.statMisses++;
     const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
     // A change between begin and finish (another call of the batch) leaves the result uncached.
@@ -508,6 +516,8 @@ export class P9Vfs {
     const key = this.keyOf(path);
     if (!key) return undefined;
     const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
+    // Its directory not there (a listing up its path): nor anything in it, without a lookup there.
+    if (this.knownAbsentUp(dir)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; return null; }
     const names = this.listingOf(dir);
     if (!names) return undefined;
     if (!names.has(name)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; return null; }

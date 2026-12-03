@@ -8,6 +8,8 @@ const hostNow = hostPerformance.now.bind(hostPerformance);
 const hostOrigin = hostPerformance.timeOrigin;
 // Node replaces globalThis.queueMicrotask with its own (which calls enqueueMicrotask below).
 const hostQueueMicrotask = globalThis.queueMicrotask;
+// The realm timer of scheduleTimer, to be set in the next turn (a realm timer's id is a positive number).
+const ARMING = -1;
 export class Loop {
   constructor(ctx) {
     this.ctx = ctx; this.start = hostNow(); this.refs = 0; this.timerRef = false; this.timer = null; this.timerDue = 0;
@@ -58,6 +60,7 @@ export class Loop {
   turn() {
     this.checkPosted = false;
     if (this.exiting) return;
+    if (this.timer === ARMING) this.timer = this.ctx.host.setTimeout(() => this.fire(), Math.max(0, this.timerDue - this.now()));
     // Between two callbacks of a round, the ticks the microtasks queued run after all of them, then their own
     // microtasks, before the round goes on (node's processTicksAndRejections).
     if (this.resume !== null && (this.ctx.tickInfo?.[0] || this.ctx.tickInfo?.[1])) { this.callback(() => {}); return; }
@@ -107,13 +110,18 @@ export class Loop {
     // A round of timers that goes on: its end schedules the next one.
     if (this.resume === "timers") return;
     this.timerDue = this.now() + Math.max(1, ms);
+    // From the realm's timer (fire), the next one is set in a turn of its own: the realm clamps a timer set by a
+    // chain of timers to 4 ms (HTML's timer nesting), node's next one is set so every time, and a setTimeout(f, 0) in a
+    // chain of them came after 4 ms, not 1.
+    if (this.inTimer && ms < 4) { this.timer = ARMING; this.schedule(); return; }
     this.timer = this.ctx.host.setTimeout(() => this.fire(), Math.max(1, ms));
   }
   fire() {
     this.timer = null;
     // Not between two immediates of a round: after them (node's next iteration).
     if (this.resume === "check") { this.timersDue = true; return; }
-    this.runTimers(this.now());
+    this.inTimer = true;
+    try { this.runTimers(this.now()); } finally { this.inTimer = false; }
     this.schedule();
   }
   // node's RunTimers: processTimers with the loop's time, again after an uncaught exception that was handled; its

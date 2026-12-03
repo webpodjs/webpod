@@ -135,8 +135,8 @@ const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, 
 const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "inspector", "acf", "udp"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
-// The await rewrite's scan (acf-scan.js), its state its own.
-const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn acfScan;\n})();\n";
+// The await rewrite's scan (acf-scan.js) and the ES module one on its tokens, their state their own.
+const acfScan = "const { acfScan, esmScan } = (() => {\n" + part("acf-scan.js") + "\nreturn { acfScan, esmScan };\n})();\n";
 // The file locks of host processes (host-lock.js: SQLite's and lmdb's; their owner's name, which WASI programs get:
 // impl-wasi.js); SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and
 // better-sqlite3's binding, impl-better-sqlite3.js, which process.dlopen loads: impl-napi.js), their names their own.
