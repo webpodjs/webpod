@@ -29,9 +29,10 @@ function indexSources(bytes) {
 // controller does (hostExec.maxThreads: 16 by default); unlimited by default.
 // memoryBudgetMB, memoryWaitMs: the reserves of tools that declare their memory, as the SDK's controller has
 // them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases.
-// rootFiles: files of the guest's root every start puts over the read-only tree, as the SDK's controller gives the pod's CA
-// files.
-export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500, rootFiles = null } = {}) {
+export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500 } = {}) {
+  // setRootFiles(files): files of the guest's root every start puts over the read-only tree from then on, as the SDK's
+  // controller gives the pod's CA files; null: none.
+  let rootFiles = null;
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -442,5 +443,5 @@ let chain = Promise.resolve(), nextClient = 0;
   const sessions = () => { const r = reply("sessions"); fsw.postMessage({ type: "sessions" }); return r.then((x) => x.n); };
   // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
   const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
-  return { run, close, traces, inbound, sessions, live, threads: () => ({ max: threadsMax, limit: maxThreads }) };
+  return { run, close, traces, inbound, sessions, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; } };
 }
