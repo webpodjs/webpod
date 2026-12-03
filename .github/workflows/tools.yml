@@ -61,4 +61,5 @@ jobs:
           path: |
             out/*.tgz
             out/SHA256SUMS
+            out/sources/
           if-no-files-found: error

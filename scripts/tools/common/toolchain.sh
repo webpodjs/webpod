@@ -40,6 +40,19 @@ fetch_git() {
   [ "$(git -C "$4" rev-parse HEAD)" = "$3" ] || die "$1: $2 is $(git -C "$4" rev-parse HEAD), not $3"
 }
 
+# source_offer <file>...: a GPL tool's complete source, <out>/sources/webpodjs-tool-<name>-<version>-source.tar: the
+# upstream tarballs it was built from (the files of $TOOLS_CACHE that unpack fetched, sha256-checked) and the recipe
+# (scripts/tools' build.sh, common/ and the tool's directory). Rebuild: TOOLS_CACHE=<its upstream/> scripts/tools/build.sh.
+source_offer() {
+  v=$(node -p "const t = require(process.argv[1]); t.version + '-wp.' + t.revision" "$TOOLS/$tool/tool.json")
+  n=webpodjs-tool-$tool-$v-source
+  rm -rf "${WORK:?}/$n" && mkdir -p "$WORK/$n/upstream" "$WORK/$n/scripts/tools" "$OUT/sources"
+  for f; do cp "$TOOLS_CACHE/$f" "$WORK/$n/upstream/"; done
+  cp "$TOOLS/build.sh" "$TOOLS/README.md" "$WORK/$n/scripts/tools/"
+  cp -R "$TOOLS/common" "$TOOLS/$tool" "$WORK/$n/scripts/tools/"
+  tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$WORK" -cf "$OUT/sources/$n.tar" "$n"
+}
+
 # The wasi-sdk (WASI_SDK) and the C compiler for wasm32-wasip1 (WASI_CC: clang with its sysroot), with the flags every C
 # build takes (WASI_CFLAGS: wasi-libc's emulations most programs need; paths of the build tree out of the output).
 setup_wasi_sdk() {
@@ -64,10 +77,14 @@ setup_common() {
   mkdir -p "$WORK/common"
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/crt-cwd.c" -o "$WORK/common/crt-cwd.o"
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix.c" -o "$WORK/common/webpod-posix.o"
-  rm -f "$WORK/common/libwebpod-posix.a" && $WASI_AR rcs "$WORK/common/libwebpod-posix.a" "$WORK/common/webpod-posix.o"
+  $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix-ext.c" -o "$WORK/common/webpod-posix-ext.o"
+  rm -f "$WORK/common/libwebpod-posix.a" && $WASI_AR rcs "$WORK/common/libwebpod-posix.a" "$WORK/common/webpod-posix.o" "$WORK/common/webpod-posix-ext.o"
   CRT_CWD=$WORK/common/crt-cwd.o
   WEBPOD_POSIX=$WORK/common/libwebpod-posix.a
-  export CRT_CWD WEBPOD_POSIX
+  # For a program that calls more of it than system(): its declarations (common/include: webpod-posix.h, pwd.h, grp.h,
+  # sys/wait.h), which wasi-libc's headers leave out.
+  WEBPOD_POSIX_CFLAGS="-I$TOOLS/common/include -include $TOOLS/common/include/webpod-posix.h"
+  export CRT_CWD WEBPOD_POSIX WEBPOD_POSIX_CFLAGS
 }
 
 # Rust: rustup's RUST_TOOLCHAIN with wasm32-wasip1 (CARGO: its cargo), the C compiler of crates' C parts (cc's

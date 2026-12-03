@@ -24,6 +24,8 @@ const script = repo + "/tree/" + commit + "/scripts/tools/" + basename(toolDir);
 const toolchain = { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}), ...(tool.wasmtime ? { wasmtime: process.env.WASMTIME_VERSION } : {}) };
 const src = tool.source.git ? tool.source.git + ", tag `" + tool.source.tag + "` (commit " + tool.source.commit + ")" : tool.source.url + " (sha256 " + tool.source.sha256 + ")";
 
+// (a build with common/include's declarations links webpod-posix-ext.c too)
+const posixExt = readFileSync(join(toolDir, "build.sh"), "utf8").includes("WEBPOD_POSIX_CFLAGS");
 const patches = readdirSync(toolDir).filter((f) => f.endsWith(".patch")).sort();
 const sourceUrl = tool.source.git ? tool.source.git.replace(/\.git$/, "") + "/tree/" + tool.source.tag : tool.source.url;
 const pj = {
@@ -69,10 +71,13 @@ writeFileSync(join(pkg, "SOURCES.md"), [
   "- " + tool.title + " " + tool.version + ": " + src + ".",
   ...(tool.bundles ?? []).map((b) => "- " + b.name + " " + b.version + " (" + b.license + "): " + b.source + (b.sha256 ? " (sha256 " + b.sha256 + ")" : "") + "."),
   "- The recipe: " + script + " (`build.sh`" + (patches.length ? ", the patches " + patches.map((f) => "`" + f + "`").join(", ") : "") + "), with webpod's",
-  "  `scripts/tools/common/` (`crt-cwd.c`: the working directory from `PWD`; `webpod-posix.c`: what wasi-libc lacks).",
+  ...(posixExt ? ["  `scripts/tools/common/` (`crt-cwd.c`: the working directory from `PWD`; `webpod-posix.c`, `webpod-posix-ext.c`",
+    "  and `include/`: what wasi-libc lacks)."] : ["  `scripts/tools/common/` (`crt-cwd.c`: the working directory from `PWD`; `webpod-posix.c`: what wasi-libc lacks)."]),
   "  Rebuild: `scripts/tools/build.sh " + basename(toolDir) + " <out>` in webpod at commit " + commit + dirty + ".",
   "- Toolchain: wasi-sdk " + toolchain["wasi-sdk"] + " (github.com/WebAssembly/wasi-sdk, the release's linux tarball, sha256 in `common/toolchain.sh`)" + (toolchain.rust ? ", Rust " + toolchain.rust + " (rustup) for wasm32-wasip1" : "") + (toolchain.wasmtime ? ", wasmtime " + toolchain.wasmtime + " (runs the build's wasm while it builds)" : "") + ".",
   ...wasms.map((w) => "- `" + w + "`: " + statSync(join(pkg, w)).size + " bytes, sha256 " + sha(join(pkg, w)) + "."),
+  ...(/GPL/.test(tool.license) ? ["- The complete source: `" + name.slice(1).replace("/", "-") + "-" + version + "-source.tar` (the upstream tarballs above",
+    "  and the recipe), made by the same build; it comes with every release of this package (scripts/tools/README.md)."] : []),
   "",
 ].join("\n"));
 
