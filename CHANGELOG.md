@@ -4,6 +4,18 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **WebKit: the engine's memory no longer grows with the guest's work**: a vCPU thread's garbage was never
+  collected (JavaScriptCore counts the engine's shared wasm memory in each engine thread's heap size, so its collections
+  were gigabytes of allocation apart), and it made plenty: TB regions were built in JavaScript arrays, and TCI's calls of
+  the Int128 helpers (every 128-bit guest access, SSE loads and stores) went through libffi's JavaScript. Three `npm ci`
+  of an Angular app in one pod (install scripts included) left the engine's Workers at 1.35 GB, now 0.56 GB (WebKit; three runs each), as fast.
+  `tb-regions.js` writes into buffers it reuses (the modules are the same bytes), and
+  `patches/0010-tci-direct-i128.patch` calls those helpers directly.
+
 ## v0.2.5 (2026-12-03)
 
 A fix release for slow networks and for bytes from 0x80 in HTTP and in worker messages. A first
