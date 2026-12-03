@@ -597,6 +597,18 @@ every commit.
 
 ### Fixed
 
+- **Host processes: node-gyp-build's install tests stay on the host**: the install script of
+  bufferutil, utf-8-validate, msgpackr-extract and the other node-gyp-build packages loads the package's prebuild to see
+  that it loads, which a host process cannot (no substitute), so the test ran again in the guest: a guest node for each
+  such package. In an Angular 22 `npm ci` (msgpackr-extract's) that was 10 s and about 700 engine JIT modules: npm ci
+  goes from 62–68 s to 49–51 on Chromium, from 67 to 53 on Firefox and from 35 to 23 on WebKit now, and that of a
+  project with ws's bufferutil and utf-8-validate from 13.5 s to 2.9. When the prebuild the guest's node picks is one it
+  loads, as the file says (an x86-64 N-API object needing only libraries and symbols the image has, from a table
+  generated from it: `docs/host-exec.md`, "Package adjustments"), the test passes on the host, as in the guest, and
+  `node_modules` is the same; otherwise it runs in the guest as before. The guest's node shim also learned a program
+  that fell back by `.bin` when it was started through `node_modules/.bin` (which matched nothing): it learns the
+  package of the script's real path now, and nothing from an install script.
+
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory

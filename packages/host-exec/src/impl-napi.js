@@ -8,6 +8,7 @@
 import { impls } from "./impls.js";
 import { NAPI, NAPI_THREADS_AHEAD, NAPI_THREADS_NODE, PASSWORD_HASH, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
+import { guestLoads } from "./guest-elf.js";
 // The bindings written here (impl-better-sqlite3.js, impl-lmdb.js, ...) are chunks, loaded when first used (lazy.js).
 import { lazy } from "./lazy.js";
 
@@ -112,9 +113,36 @@ impls.process_methods = (ctx, b, ref) => {
   // (electron's postinstall loads @electron-internal/extract-zip, a napi-rs binding with no wasm build: "Cannot find
   // native binding", npm install exit 1). A program's own require of such an addon keeps the error (ws, piscina and
   // others load optional addons that way and carry on without them).
+  const installScript = () => /^(?:pre|post)?install$/.test(ctx.host.env?.npm_lifecycle_event ?? "");
   const unavailable = (filename, why) => {
-    if (/^(?:pre|post)?install$/.test(ctx.host.env?.npm_lifecycle_event ?? "")) ctx.host.forceFallback?.("native addon " + filename + " (" + why + ") in an install script");
+    if (installScript()) ctx.host.forceFallback?.("native addon " + filename + " (" + why + ") in an install script");
     return fail(filename, why);
+  };
+  // node-gyp-build's install test: node-gyp-build-test and node-gyp-build-optional-packages-test (bufferutil,
+  // utf-8-validate, msgpackr-extract, ...) require the prebuild their package's loader picks for this platform, to see
+  // that it loads, and nothing else. When regular node in the guest loads the one it picks there (guest-elf.js says so
+  // from the file), the test passes here as it does there, on an empty stand-in for the addon's exports, instead of
+  // running again in the guest (a guest node: about 700 engine JIT modules and 10 s of an npm ci). A package's own test
+  // (package.json prebuild.test, which may use the addon) goes on to the guest.
+  const loadTest = (filename) => {
+    if (!installScript()) return false;
+    const main = ctx.process.argv[1], cwd = ctx.process.cwd().replace(/\/$/, "");
+    let real = null;
+    try { real = main && vfs.realpath(main.startsWith("/") ? main : cwd + "/" + main); } catch {}
+    if (!/\/node_modules\/node-gyp-build(?:-optional-packages)?\/build-test\.js$/.test(real ?? "")) return false;
+    if (readJson(cwd + "/package.json")?.prebuild?.test) return false;
+    // The prebuild the guest's node picks: node-gyp-build's choice, from a copy of its module that takes the guest's
+    // libc, musl, as node-gyp-build-optional-packages' detect-libc does here (node-gyp-build 4.x asks
+    // /etc/alpine-release, which host processes have not: a glibc or untagged prebuild where the guest's is musl's).
+    // None (no build for it) fails the test there too: the guest says.
+    const env = ctx.process.env, libc = Object.prototype.hasOwnProperty.call(env, "LIBC");
+    let pick = null;
+    if (!libc) env.LIBC = "musl";
+    try {
+      const gyp = dirOf(real) + "/node-gyp-build.js";
+      pick = nodeLoader(() => compilePatched(ctx, Module(), gyp, readText(gyp))).path(cwd);
+    } catch {} finally { if (!libc) delete env.LIBC; }
+    try { return !!pick && guestLoads(ctx.requireBuiltin("fs").readFileSync(pick)); } catch { return false; }
   };
   // How a napi-rs substitute runs its wasm threads (NAPI_THREADS): WEBPOD_NAPI_THREADS=web|node for all of them.
   const threadsOf = (pkg) => ctx.host.env.WEBPOD_NAPI_THREADS || (NAPI_THREADS_NODE.includes(pkg) ? "node" : "web");
@@ -133,6 +161,11 @@ impls.process_methods = (ctx, b, ref) => {
   };
   out.dlopen = (module, filename) => {
     const sub = substituteOf(filename);
+    if (sub.reason && loadTest(filename)) {
+      ctx.host.trace?.("napi", filename + " -> a stand-in: node-gyp-build's install test (the guest's node loads it)");
+      module.exports = {};
+      return;
+    }
     if (sub.reason) throw unavailable(filename, sub.reason);
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }

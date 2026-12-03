@@ -28,6 +28,9 @@ for (const name of ["node", "node-fast"]) {
   if (!existsSync(imageFile)) continue;
   const image = readFileSync(imageFile, "utf8").split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
   if (image !== pin.image) throw new Error("images/" + name + "/source is " + image + ", node-version.json pins " + pin.image + " (node v" + pin.version + "): bump them together");
+  // What a prebuilt addon links against in the guest (src/guest-abi.js) is that image's.
+  const abiImage = /^export const GUEST_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-abi.js"), "utf8"))?.[1];
+  if (abiImage !== image) throw new Error("src/guest-abi.js is of " + abiImage + ", images/" + name + "/source is " + image + ": node scripts/guest-abi.mjs " + image + " <its root>");
 }
 const ref = JSON.parse(readFileSync(join(here, "node-ref/bindings.json"), "utf8"));
 if (ref.process.versions.node !== pin.version) throw new Error("node-ref/bindings.json is node " + ref.process.versions.node + ", node-version.json pins " + pin.version + " (npm run gen-ref on that node)");
@@ -145,6 +148,8 @@ const acfScan = "const { acfScan, esmScan } = (() => {\n" + part("acf-scan.js") 
 // better-sqlite3's and node-sqlite3's), their names their own.
 const sqliteParts = "const { hostLocks, lockOwner } = (() => {\n" + part("host-lock.js") + "\nreturn { hostLocks, lockOwner };\n})();\n"
   + "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n";
+// Whether the guest's node loads a prebuilt addon (guest-elf.js, its table guest-abi.js: process.dlopen asks).
+const guestAbi = "const guestLoads = (() => {\n" + part("guest-abi.js") + part("guest-elf.js") + "\nreturn guestLoads;\n})();\n";
 // The rewrites' cache versions (scripts/rewrite-fingerprint.mjs): what makes their output, node's acorn as it comes.
 const fingerprints = rewriteFingerprints((f) => readFileSync(join(here, "src", f), "utf8"), { acorn: readFileSync(join(src, "deps/acorn/acorn/dist/acorn.js"), "utf8"), acornWalk: readFileSync(join(src, "deps/acorn/acorn-walk/dist/walk.js"), "utf8") });
 const fingerprinted = (text) => {
@@ -185,7 +190,7 @@ const CHUNK_FILES = new Set(CHUNKS.map(([, f]) => f));
 const chunks = [["pako", { text: pakoChunk, imports: [], exports: null }], ...CHUNKS.map(([name, f]) => [name, moduleOf(f)])];
 const chunkText = ({ text, imports, exports }) => "(function (imports) {\n'use strict';\n" + (imports.length ? "const { " + imports.join(", ") + " } = imports;\n" : "") + text + (exports ? "\nreturn { " + exports.join(", ") + " };\n" : "") + "})\n";
 const chunkImports = "{ " + chunks.map(([name, c]) => JSON.stringify(name) + ": () => ({ " + c.imports.join(", ") + " })").join(", ") + " }";
-const hostNode = fingerprinted("self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("lazy.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+const hostNode = fingerprinted("self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + guestAbi + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("lazy.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources, setChunkHost };\n})();\n").replace('"__CHUNK_IMPORTS__"', chunkImports);
 // The boundary, checked: what a chunk names of host-node.js's scope it imports (else it would be a ReferenceError, or
 // a global of that name, once the chunk is a file of its own), what it imports is there, and host-node.js imports no
