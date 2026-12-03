@@ -62,7 +62,7 @@ records other than A and AAAA through the relay, JSPI (`WebAssembly.Suspending`)
 CommonJS apps start faster (a module read in one round trip, lookups from directory listings), big ES modules
 load faster, directory walks and WASI programs make fewer round trips, napi-rs threads start sooner, a chain of
 `setTimeout(f, 0)` steps at node's 1 ms instead of the browsers' 4. The engine's guest RAM is resident only where
-the guest touches it (0.2.4); *(pending)* the guest agent no longer scans every process each 50 ms to learn
+the guest touches it (0.2.4); the guest agent no longer scans every process each 50 ms to learn
 whether anything watches the workspace; the FS Worker reuses its buffers.
 
 ## Tool packages

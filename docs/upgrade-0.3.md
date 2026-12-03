@@ -3,16 +3,27 @@
 What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The release's notes
 (`CHANGELOG.md`, "v0.3.0") have everything; this page is the part that asks something of the app.
 
-> Draft against develop 66409e0. Marked *(pending)*: a change not in develop yet ( pool and chunks,
->).
+> Draft against develop 27dfa40, checked against 0.2.4 → 0.3.0-dev.3 → 0.2.4. Marked *(pending)*: a
+> change not in develop yet.
 
 ## Before you start
 
 - **One version for everything**, as before: `@webpodjs/sdk`, `fs-worker`, `net-worker`, `host-exec`,
   `abi`, `react`, `vite-plugin`, the engine and the images of a release go together (`docs/release.md`).
-  A pod's snapshots (`pod.snapshots`) taken on 0.2.x's images are refused on 0.3.0's ("snapshots taken on another
-  image are refused"): restore them with the release that took them, or start anew; the images' own boot
-  snapshots come with the release.
+- **Existing pods keep their files**: the workspace, the data disk and the host shares (`$HOME`) are 0.2.x's on
+  0.3.0. Such a pod boots cold, as every boot of a pod after its first did on 0.2.x (an image's boot snapshot is for
+  a pod's first boot only). The `node` and `node-fast` images' new `PATH` (`/root/.webpod/bin` first,
+  `bin-low` last: "Tools" below) comes with the image, not the data disk: it holds for an existing pod too, and
+  `wpm` works there.
+- **Disk snapshots** (`pod.snapshots`, `init.restore`) are bound to the image they were taken on. 0.3.0's `node`
+  and `node-fast` are other images than 0.2.x's (their `PATH`), so a snapshot of a pod of theirs is refused:
+  `Pod.boot` rejects with `EIO: init: snapshot <name> was taken on another image`, without booting cold. Catch
+  it and boot without `init.restore`, or restore it with the release that took it. `base` and `python` are the
+  same images in both, and their snapshots restore either way.
+- **Memory snapshots** (`pod.backend.snapshotMemory`) are bound to the engine's build, as from one release to the
+  next: 0.2.x's do not resume on 0.3.0, nor 0.3.0's on 0.2.x. The pod boots cold instead, its disks as the
+  snapshot had them (`init.restore`), with a warning (`snapshot <name> not resumed (EIO: restore-memory: snapshot
+  <name> does not match this machine: engine:... !=...)`); with `snapshotFallback: false` the boot fails instead.
 - **The preview origin** (`deploy/webpodsandbox-top`) serves each SDK version under `/v<version>/`; the
   default relay (`Pod.defaultPreviewRelay`) follows the SDK. A preview origin of your own needs 0.3.0's
   `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js` (below).
@@ -108,11 +119,25 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   chunks that are buffers of their own (WebKit's `write(view)` writes a view's whole buffer).
 - From 0.2.3: a 1 GiB pod no longer has all of its guest RAM resident from the boot (0.2.4), about 0.9 GB less
   per page.
-- WebKit pages hold less memory during and after a host `npm install` (*(pending)*).
+- WebKit pages hold less memory during and after a host `npm install`.
+- Tabs of two versions share a pod (`shareTabs`): a tab still open on 0.2.x and one on 0.3.0 read and write the same
+  workspace, either holding it, and when the holder closes the other takes it over.
+- *(pending)* An in-memory data disk of exactly 2 GiB (the vite plugin's default `dataSize`, 2^31, with
+  `dataBackend: "memory"` or a second tab's `onConflict: "ephemeral"`; an image's 2 GiB data disk of its boot
+  snapshot so too) makes the FS Worker fail with `RuntimeError: unreachable`, in 0.2.x as in 0.3.0-dev; 2 GiB less
+  1 MiB works.
+
+## Going back to 0.2.4
+
+What 0.3.0 wrote opens on 0.2.4: the workspace, the data disk and `$HOME` (checked from 0.3.0-dev.3 back to 0.2.4
+in Chromium, Firefox and WebKit). The tools `wpm` installed stay in `$HOME/.webpod`, off 0.2.4's `PATH`;
+`/workspace/.webpod/cache` stays too, which 0.2.4 does not use. 0.3.0's memory snapshots, and its disk snapshots of
+`node` and `node-fast` pods, are refused there as above.
 
 ## Checklist
 
 1. Bump every `@webpodjs/*` package and the engine and images together; serve host-exec's whole `dist/`.
+   Catch a refused `init.restore` of a `node` or `node-fast` pod's 0.2.x snapshot and boot without it.
 2. Take preview URLs from `pod.net.expose`; on a preview origin of your own, update its three files and
    send `Service-Worker-Allowed: /` if they are not at its root.
 3. Decide on `startRetry` for previews (on, 20 s, by default).
