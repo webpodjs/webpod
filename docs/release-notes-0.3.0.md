@@ -121,6 +121,9 @@ How to install and pin them, where each runs, their commands, memory and limits:
 - **pnpm 12's native binary runs in the guest** unless `WEBPOD_HOST_PNPM_WASM=1`.
 - **Tool packages**: DuckDB runs one thread and does not fsync; PostgreSQL is PGlite, one backend for all
   connections (transactions do not interleave); PHP has no Fibers and its library versions are php-wasm's.
-- **Storage quotas**: iOS 18 counts each file a page writes as at least 1 MiB; Playwright's WebKit gives a
-  cross-site frame about 100 MB (`docs/deploy.md`).
+- **Storage quotas**: iOS 18 counts each file a page writes as at least 1 MiB; Playwright's WebKit on Linux gives a
+  top-level page about 1 GB and a cross-site frame about 100 MB, and counts each file written through a sync access
+  handle as at least 1 MiB until the page is gone, so a project of many small files can fill it: `ENOSPC`, which npm
+  logs as a warning (at `--loglevel=error` only an `exit 1` without a message is left). Safari on a Mac has tens of
+  GB (`docs/deploy.md`).
 - *(check: react-router 7 with tailwind 4, known since 0.2.0)*
