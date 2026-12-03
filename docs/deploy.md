@@ -249,6 +249,13 @@ for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay
   port of the same host (`http://localhost:5174` for an app on `:5173`). Another origin, so the
   guest's pages cannot reach the app's DOM or storage, but the same site: cookies are shared across
   ports.
+- **Header bytes**: a response's header values and reason phrase reach a preview's page as the guest
+  sent them, one char per byte, as a browser's `fetch()` has them (raw UTF-8 such as a
+  `Content-Disposition`'s `filename="..."`, latin1), and a page's request header values reach the guest
+  as their bytes. Chromium's service worker converts what goes through it: in a Chromium preview
+  such a value or status text comes as its chars' UTF-8 (a byte from 0x80 as two), and a request
+  header's bytes reach the worker decoded as UTF-8 (nothing when they are not UTF-8). `pod.fetch`, and
+  Firefox's and Safari's previews, have the bytes.
 
 **On the app's origin** (`relay: false`; before 0.2.0 the default): the preview service worker serves previews
 under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`.
