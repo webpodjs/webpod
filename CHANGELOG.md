@@ -367,25 +367,6 @@ every commit.
   within about 20 s (4.0 → 2.7 GB after that install). The FS Worker's `stats` reply has its wasm memory's size
   (`wasmBytes`; it only grows: 0.1 → 0.2–0.3 GB in that install).
 
-- **The guest's hot code multiplied wrong, and divisions by constants with it**: the engine's wasm
-  JIT computed x86's one-operand `MUL` / `IMUL r32` (EDX:EAX = EAX * r/m32) from whole 64-bit registers, whose high
-  halves are not the operands': EDX came out as a signed product's high half for an unsigned multiply, an unsigned
-  one's for a negative signed one. Only code run often enough to be compiled to wasm was wrong, and V8's optimized
-  code (JS and wasm) divides by constants that way (`(x / 7) | 0`, `i32.div_s` by a constant): Pyodide in the guest's
-  node failed after about two minutes ("memory access out of bounds", or an `OverflowError` in zipimport), and any
-  guest program could compute such a division wrong without a sign. Native QEMU 8.2 and the engine's interpreter
-  had it right. Pyodide in the guest now prints what a real CPU does (in five to seven minutes). With this release's
-  engine.
-
-- **A 1 GiB pod had all its guest RAM resident from the boot on**: the engine takes a pod's RAM and its
-  TCG buffer from above its wasm memory's break, zero memory of which only the pages the guest touches count, but only
-  up to 1 GiB with the alignment; a 1 GiB pod (node-fast's boot snapshot, the Vite plugin's cold boots) went through
-  emscripten's anonymous `mmap`, which memsets it whole. Its page held about 925 MB more from the first second:
-  node-fast resumed from its snapshot, the engine's memory has 269 MB resident instead of 1 195 and the page process
-  0.85 GB instead of 1.77 in Chromium (WebKit 1.07 instead of 1.98, Firefox 0.77 instead of 1.69); L3's Angular 22
-  flow peaks 0.97 to 1.18 GB lower, a storybook build 0.82 to 1.31 GB. A boot is up to 1 s shorter (the memset).
-  Any size comes from the break now. 0.2.x has the same bug.
-
 - **Host processes: a guest's `< /dev/null` is no stdin**: a node or WASI program the guest's shell
   started with its stdin from `/dev/null` got an empty pipe on the host, so `rg x < /dev/null` read it and exited 1
   instead of searching the cwd. The agent tells the host what the shim's fds 0 to 2 are (HostSpawn's `stdio`, to a host
@@ -403,19 +384,6 @@ every commit.
   (`new WASI({ stdout: fs.openSync('out.txt', 'w') })`) read as empty, and what was written to it was lost; it is
   that file now, its size too (`git hash-object --stdin` hashed an empty blob). No stdin (spawn's `'ignore'`) is
   `/dev/null`'s, a character device, as in node: ripgrep searched an empty stdin instead of the cwd.
-
-- **A gzip response cut at its compressed length**: a host process's or the guest's HTTP(S) through the
-  browser's fetch got a body the browser had decoded, framed by the target's `Content-Length`, the coded body's,
-  when the target did not expose `Content-Encoding` to the page (only safelisted headers are readable; PyPI's JSON
-  API: 9,567 of 40,256 bytes, so pip failed). Such a response's `Content-Length` is dropped now and its body sent
-  chunked, as for one whose coding the page sees; only a visible `identity` keeps it. 0.2.x has the same bug.
-
-- **hostExec in a tab that does not hold the pod's workspace runs node in the guest**: of a
-  pod in several tabs (`shareTabs`), only the tab that holds the workspace serves host sessions. In
-  another one `pod.hostExec.status` said "on" and each node spawn first booted a host Worker the FS
-  Worker refused, then ran in the guest (exit 127 with "webpod: ENOENT" where the guest has no node).
-  There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
-  the workspace over (the other one closed) it turns "on" for the processes started from then on.
 
 - **Host processes: no Worker `close()` on the global**: a sloppy function's `this.close()` closed the
   process's Worker (gone, no exit) where node throws a TypeError; `reportError()` failed the process, `onerror` and the
@@ -545,14 +513,6 @@ every commit.
   to `/data` then waited for good): the next agent process ends those processes and thaws it
   first. With this release's engine.
 
-- **A full disk no longer hangs the pod**: where the browser's
-  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
-  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
-  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
-  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
-  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
-  origin's estimate does not say it is full).
-
 - **SolidStart dev and other rolldown users on WebKit could stop for good**: the idle threads of
   a napi-rs substitute's wasm (rolldown's, oxc's) wait in `memory.atomic.wait32`, where JavaScriptCore keeps the
   thread's heap: a collection of it cannot end, the page's GC helper threads wait in it, and another heap's
@@ -569,6 +529,39 @@ every commit.
   the preview once the server says it listens (its "listening on", vite's "Local:"), and
   `<PodPreview>` (`@webpodjs/react`) has a Retry button after a failure.
 
+## v0.2.4 (2026-12-03)
+
+A fix release for six bugs 0.2.3 has: the engine's wasm JIT computed x86's one-operand 32-bit
+`MUL` / `IMUL` wrong, and with it V8's optimized divisions by constants (Pyodide in the guest's
+node failed); a 1 GiB pod had all its guest RAM resident from the boot on (Safari's WebContent
+process peaks about 1.1 GB lower now); a host `npm ci` while a guest process watches the project
+could still fail behind a backlog of the guest's replays (0.2.3's known issue); a gzip response
+through the browser's fetch was cut at its compressed length (pip); `hostExec` in a tab that does
+not hold the pod's workspace ran node in the guest; and a full disk hung the pod. The engine (its
+wasm, and the agent in its initramfs), the FS Worker, the net Worker and the SDK change; host-exec
+is 0.2.3's. Every image's boot snapshot is bound to this engine; as every release, memory snapshots
+are bound to the engine build, so v0.2.3's do not resume.
+
+### Fixed
+
+- **The guest's hot code multiplied wrong, and divisions by constants with it**: the engine's wasm
+  JIT computed x86's one-operand `MUL` / `IMUL r32` (EDX:EAX = EAX * r/m32) from whole 64-bit registers, whose high
+  halves are not the operands': EDX came out as a signed product's high half for an unsigned multiply, an unsigned
+  one's for a negative signed one. Only code run often enough to be compiled to wasm was wrong, and V8's optimized
+  code (JS and wasm) divides by constants that way (`(x / 7) | 0`, `i32.div_s` by a constant): Pyodide in the guest's
+  node failed after about two minutes ("memory access out of bounds", or an `OverflowError` in zipimport), and any
+  guest program could compute such a division wrong without a sign. Native QEMU 8.2 and the engine's interpreter
+  had it right. Pyodide in the guest now prints what a real CPU does (in five to seven minutes). Earlier engines
+  have the same bug.
+
+- **A 1 GiB pod had all its guest RAM resident from the boot on**: the engine takes a pod's
+  RAM and its TCG buffer from above its wasm memory's break, zero memory of which only the pages the guest touches
+  count, but only up to 1 GiB with the alignment; a 1 GiB pod (node-fast's boot snapshot, the Vite plugin's cold boots)
+  went through emscripten's anonymous `mmap`, which memsets it whole. Its page held about 925 MB more from the first
+  second: node-fast resumed from its snapshot, the engine's memory has 269 MB resident instead of 1 195 and the page
+  process 0.85 GB instead of 1.77 in Chromium (WebKit 1.07 instead of 1.98, Firefox 0.77 instead of 1.69). A boot is up
+  to 1 s shorter (the memset). Any size comes from the break now.
+
 - **Host processes: `npm ci` while a guest process watches the project, behind a backlog of its replays**: with the guest still replaying the removal of a big `node_modules` for a watcher there (@parcel/watcher
   in the guest, one started with `WEBPOD_NODE=guest`), a host `npm ci` could still fail with `ENOTEMPTY` (v0.2.3's
   known issue), or exit 0 with `node_modules` a file short: a host process writing a path again whose delete the guest
@@ -580,6 +573,34 @@ every commit.
   this release's engine). Such an `npm ci` (Angular 22's 254 packages, Chromium) also takes 26–38 s instead of
   43–61 s, about as long as without the watcher: the FS Worker no longer looks through all the replays it expects at
   every change.
+
+- **A gzip response cut at its compressed length**: a host process's or the guest's HTTP(S) through the
+  browser's fetch got a body the browser had decoded, framed by the target's `Content-Length`, the coded body's,
+  when the target did not expose `Content-Encoding` to the page (only safelisted headers are readable; PyPI's JSON
+  API: 9,567 of 40,256 bytes, so pip failed). Such a response's `Content-Length` is dropped now and its body sent
+  chunked, as for one whose coding the page sees; only a visible `identity` keeps it.
+
+- **hostExec in a tab that does not hold the pod's workspace runs node in the guest**: of a
+  pod in several tabs (`shareTabs`), only the tab that holds the workspace serves host sessions. In
+  another one `pod.hostExec.status` said "on" and each node spawn first booted a host Worker the FS
+  Worker refused, then ran in the guest (exit 127 with "webpod: ENOENT" where the guest has no node).
+  There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
+  the workspace over (the other one closed) it turns "on" for the processes started from then on.
+
+- **A full disk no longer hangs the pod**: where the browser's
+  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
+  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
+  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
+  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
+  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
+  origin's estimate does not say it is full).
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.3: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
 
 ## v0.2.3 (2026-12-02)
 
