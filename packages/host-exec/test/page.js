@@ -47,12 +47,14 @@ try {
     const host = hosts.get(key);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
+    // maxRequests: the 9P requests its processes make at most.
+    const req0 = c.maxRequests !== undefined ? await host.requests() : 0;
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
     const page = c.page ? pageSteps(host, c.page) : null;
     const t0 = host.traces.length;
     const r = await running;
     // live: the Workers its processes left running (a child ends with its parent, a detached one does not).
-    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
+    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}), ...(c.maxRequests !== undefined ? { requests: (await host.requests()) - req0 } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   for (const h of hosts.values()) h.close();

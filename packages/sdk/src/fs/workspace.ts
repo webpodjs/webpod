@@ -6,6 +6,11 @@ import type { DirEntry, FileType, FsEvent, FsWatcher, PodFs, Stat } from "../typ
 
 /** Bytes per RPC for reads and writes. */
 const CHUNK = 1 << 20;
+/**
+ * Page changes per onPageChanges call at most: the guest replays one in about 50 ms under TCG (while something in it
+ * watches the workspace), so later changes to the paths of a long backlog merge in the queue.
+ */
+const REPLAY_BATCH = 1024;
 
 interface WireError {
   code: string;
@@ -67,43 +72,63 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
   const watchers = new Set<{ path: string; recursive: boolean; listener: (events: FsEvent[]) => void }>();
 
-  // Page changes go to onPageChanges (the guest's replay) one batch at a time: those that come while a batch is
-  // out go together in the next, so a host process writing thousands of files makes a few guest round trips, not
-  // one per write. `queuedSeq`: the last seq of the queued ones, acknowledged once the guest has replayed them.
-  let queued: FsEvent[] = [];
-  let queuedSeq: number | undefined;
+  // Page changes go to onPageChanges (the guest's replay) a batch at a time: those that come while a batch is out
+  // wait for a later one, so a host process writing thousands of files makes a few guest round trips, not one per
+  // write. They wait by path, in the order of their last change: a create or delete of a queued path replaces it at
+  // the end, a modify of a queued one adds nothing (a replay replays the path as it is then). npm ci replacing
+  // node_modules makes a delete, a create and modifies of each of its 16k files, one replay each. Each keeps
+  // the seq of its events message, so the queue is in seq order: a batch is acknowledged up to the last seq none of
+  // whose changes still waits.
+  const queued = new Map<string, { type: FsEvent["type"]; seq: number | undefined }>();
   let inFlight = false;
+  const enqueue = (type: FsEvent["type"], path: string, seq: number | undefined) => {
+    const prev = queued.get(path);
+    if (prev && type === "modify" && prev.type !== "delete") return;
+    queued.delete(path);
+    queued.set(path, { type, seq });
+  };
   const sendPageChanges = () => {
-    if (inFlight || queued.length === 0) return;
-    const batch = queued;
-    const seq = queuedSeq;
-    queued = [];
-    queuedSeq = undefined;
-    const done = options.onPageChanges?.(batch);
-    if (typeof (done as Promise<unknown> | undefined)?.then !== "function") return;
-    inFlight = true;
-    void (done as Promise<boolean | undefined>)
-      .then(
-        (replayed) => {
-          if (replayed && seq !== undefined && !closed) port.postMessage({ op: "replayed", args: [seq] });
-        },
-        () => {},
-      )
-      .finally(() => {
-        inFlight = false;
-        sendPageChanges();
-      });
+    while (!inFlight && queued.size > 0) {
+      const batch: FsEvent[] = [];
+      // The seq of the last change taken, and the one before it (all of whose changes are taken).
+      let last: number | undefined;
+      let before: number | undefined;
+      for (const [path, q] of queued) {
+        if (batch.length >= REPLAY_BATCH) break;
+        if (q.seq !== last) [before, last] = [last, q.seq];
+        batch.push({ type: q.type, path });
+        queued.delete(path);
+      }
+      const next = queued.values().next();
+      const seq = !next.done && next.value.seq === last ? before : last;
+      const done = options.onPageChanges?.(batch);
+      if (typeof (done as Promise<unknown> | undefined)?.then !== "function") continue;
+      inFlight = true;
+      void (done as Promise<boolean | undefined>)
+        .then(
+          (replayed) => {
+            if (replayed && seq !== undefined && !closed) port.postMessage({ op: "replayed", args: [seq] });
+          },
+          () => {},
+        )
+        .finally(() => {
+          inFlight = false;
+          sendPageChanges();
+        });
+    }
   };
 
   port.onmessage = ({ data }: MessageEvent) => {
     if (data?.type === "events") {
       const events = data.events as WireEvent[];
-      const page = events.filter((e) => e.origin === "page").map(({ type, path }) => ({ type, path }));
-      if (page.length) {
-        queued.push(...page);
-        if (data.seq !== undefined) queuedSeq = data.seq as number;
-        sendPageChanges();
+      const seq = data.seq as number | undefined;
+      let page = false;
+      for (const e of events) {
+        if (e.origin !== "page") continue;
+        enqueue(e.type, e.path, seq);
+        page = true;
       }
+      if (page) sendPageChanges();
       for (const w of watchers) {
         const mine = events.filter((e) => under(e.path, w.path, w.recursive)).map(({ type, path }) => ({ type, path }));
         if (mine.length) w.listener(mine);

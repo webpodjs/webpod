@@ -556,6 +556,14 @@ every commit.
   its memory about 250 MB less; npm is not slower. With a guest watcher every change is replayed
   as before. With this release's engine.
 
+- **A guest watcher no longer has the guest replay what it cannot see**: with
+  something in the guest watching the workspace, the agent replayed every change the page or a host
+  process made there, about 50 ms each under TCG, also those in directories no inotify watch is on;
+  a host `npm ci` of an Angular app (16k files) under a watcher that ignores node_modules kept the
+  guest busy for many minutes. Now only changes in a watched directory, and modifies of a watched
+  file, are replayed (a directory made in a watched one gets 250 ms to be watched too): a batch of
+  1024 changes takes 0.7-6 s instead of 17-55 s. With this release's engine.
+
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
   preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of
@@ -657,6 +665,12 @@ every commit.
   `linux-musl-openssl-3.0.x`. They are generated from the image (`packages/host-exec/scripts/guest-files.mjs`, checked
   against `images/node-fast/source` by the build); the libraries' names are links to `/.webpod/guest-only/...`, which
   is not there (the libraries are the guest's).
+
+- **Host processes: npm ci removes an existing node_modules in seconds again**: stats of a directory's
+  entries all at once, as rimraf's `fs.promises.rm(recursive)` makes them (npm ci removes node_modules so, each
+  top-level entry at once), each fetched the next entries' stats again: about 40 9P requests a file, a
+  million and 128 s in Chromium for an Angular app's 16k files. A stat of an entry a prefetch asked for already fetches
+  nothing more: 100k requests, 3.6 s.
 
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the

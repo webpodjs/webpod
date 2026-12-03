@@ -462,6 +462,10 @@ export class P9Vfs {
     L.last = j;
     if (!seq) return;
     L.index ??= new Map(L.names.map((n, k) => [n, k]));
+    // One the last prefetch here asked for already (its answer still on its way): stats of a directory's entries all at
+    // once, as rimraf's fs.promises.rm makes them, each fetched the next ones again (npm ci's removal of
+    // node_modules, 16k files, a million 9P requests and 128 s in Chromium; 100k and 3.6 s now).
+    if (j < L.next) return;
     this.prefetch(dir, L, j, name);
   }
   /** A hit on a prefetched entry near the end of what was fetched: the next ones (twice as many), without waiting. */

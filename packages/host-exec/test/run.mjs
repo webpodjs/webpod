@@ -51,6 +51,8 @@ function check(c, r) {
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
   if (c.sessions !== undefined && r.sessions !== c.sessions) errs.push("9P sessions left open " + r.sessions + ", expected " + c.sessions);
+  // (host mode only: natively there is no 9P)
+  if (c.maxRequests !== undefined && r.requests !== undefined && r.requests > c.maxRequests) errs.push("9P requests " + r.requests + ", expected " + c.maxRequests + " at most");
   // (a process's children end with it, but detached ones: a Worker left running is one that did not end)
   if (r.live?.workers) errs.push("Workers left running: " + r.live.running.join(", "));
   // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.

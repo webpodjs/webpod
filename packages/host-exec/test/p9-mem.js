@@ -7,6 +7,7 @@
 //   -> { type: "detach", client }: the session ends (its process did), as the FS Worker's detach: its generation word and
 //      event port are no longer served                                                        <- { type: "detached" }
 //   -> { type: "sessions" }                                                                    <- { type: "sessions", n }
+//   -> { type: "requests" }: the requests answered so far, every session's                     <- { type: "requests", n }
 // events: a MessagePort that gets the FS Worker's event stream: { type: "events", events: [{ origin, type:
 // "create" | "modify" | "delete", path, dir }] } for every change of every session, its own included; origin
 // "host:<client>", paths under the mount point /workspace, a rename is a delete and a create, repeats coalesced.
@@ -248,6 +249,8 @@ const flushEvents = () => {
   for (const [p, seq, quiet] of ports) if (!(quiet && Atomics.load(quiet, 0))) p.postMessage({ type: "events", events, ...(seq ? { seq: Atomics.add(seq, 0, 1) + 1 } : {}) });
 };
 let sessions = 0;
+// The requests answered, every session's (a case's maxRequests).
+let served = 0;
 // The sessions attached and not detached: client -> its end.
 const live = new Map();
 async function pump(m) {
@@ -276,7 +279,7 @@ async function pump(m) {
   while (!ended) {
     const batch = rx.drain(256);
     if (!batch.length) { await waitReadable(rx); continue; }
-    for (const msg of batch) { const reply = serve(msg); flushEvents(); await tx.pushAsync(reply); }
+    for (const msg of batch) { served++; const reply = serve(msg); flushEvents(); await tx.pushAsync(reply); }
   }
 }
 
@@ -285,4 +288,5 @@ self.onmessage = ({ data: m }) => {
   else if (m.type === "attach") { pump(m).catch((e) => self.postMessage({ type: "error", message: String(e?.stack ?? e) })); self.postMessage({ type: "attached" }); }
   else if (m.type === "detach") { live.get(m.client)?.(); live.delete(m.client); self.postMessage({ type: "detached" }); }
   else if (m.type === "sessions") self.postMessage({ type: "sessions", n: live.size });
+  else if (m.type === "requests") self.postMessage({ type: "requests", n: served });
 };
