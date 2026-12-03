@@ -647,14 +647,6 @@ every commit.
   without that cache "Query was not run and no cached result was found"). The store is `<dir>/data.webpod.mdb` now (its
   lock `data.webpod.mdb.lock`); one of the old name moves there when it opens.
 
-- **A data disk of 2 GiB in memory**: the FS Worker panicked ("RuntimeError: unreachable") when a pod's
-  data disk was in memory and 2 GiB, the Vite plugin's default `dataSize` and every image's boot snapshot's: a second
-  tab of the pod (`onConflict: "ephemeral"`), `dataBackend: "memory"`. It was one allocation of the whole size, past
-  wasm32's limit (2^31 − 1 bytes), and a smaller one was zeroed whole before the boot. Such a disk is sparse now: memory
-  for what the guest writes, in chunks of 64 KiB (a second tab's FS Worker: 6 MiB at boot, 45 MiB after 32 MiB
-  written); one that cannot get more memory fails the write (an I/O error in the guest), not the Worker. 0.2.x has the
-  same bug.
-
 - **Host processes: the image's platform files**: host processes see the image's
   `/etc/alpine-release` and `/etc/os-release` (a link to `/usr/lib/os-release`, as in the image) and the names of its
   OpenSSL libraries in `/usr/lib` now, so that what tells its platform by them takes the guest's: node-gyp-build 4.x
@@ -669,14 +661,6 @@ every commit.
   top-level entry at once), each fetched the next entries' stats again: about 40 9P requests a file, a
   million and 128 s in Chromium for an Angular app's 16k files. A stat of an entry a prefetch asked for already fetches
   nothing more: 100k requests, 3.6 s.
-
-- **WebKit: the engine's memory no longer grows with the guest's work**: a vCPU thread's garbage was never
-  collected (JavaScriptCore counts the engine's shared wasm memory in each engine thread's heap size, so its collections
-  were gigabytes of allocation apart), and it made plenty: TB regions were built in JavaScript arrays, and TCI's calls of
-  the Int128 helpers (every 128-bit guest access, SSE loads and stores) went through libffi's JavaScript. Three `npm ci`
-  of an Angular app in one pod (install scripts included) left the engine's Workers at 1.35 GB, now 0.56 GB (WebKit; three runs each), as fast.
-  `tb-regions.js` writes into buffers it reuses (the modules are the same bytes), and
-  `patches/0010-tci-direct-i128.patch` calls those helpers directly.
 
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
@@ -923,15 +907,50 @@ every commit.
   for npm's install event in such a package exits 0 at once now, as npm without a lockfile (`WEBPOD_COMPAT=0`: not;
   `docs/host-exec.md`, "Package adjustments").
 
+## v0.2.6 (2026-12-03)
+
+A fix release for memory. In Chromium, a page that had started about 900 host processes (a shell's
+loop of git commands, a test runner's or npm scripts' many processes) had no room left for
+ArrayBuffers and started no more: the FS Worker kept every ended process's rings. On WebKit the
+engine's Workers grew with the guest's work, the garbage of its vCPU threads never collected (three
+`npm ci` of an Angular app: 1.35 GB, now 0.56 GB; in Safari a guest `npm install`'s peak is about
+1.8 GB lower). And a data disk of 2 GiB in memory failed (0.2.5's known issue). The engine (its
+wasm), the FS Worker and `@webpodjs/abi` change. Every image's boot snapshot is bound to this
+engine; as every release, memory snapshots are bound to the engine build, so v0.2.5's do not
+resume.
+
+### Fixed
+
 - **Chromium: "Array buffer allocation failed" after about 900 host processes in a page**: each of a
   host process's sessions with the FS Worker (one a share: three in node-fast, the workspace, `$HOME` and `/tmp`) has
   two rings in 4 MiB, and the FS Worker's pump slept on them in an `Atomics.waitAsync` that nothing woke once the
   process ended: the pending wait kept the rings for as long as the FS Worker lived. Chromium has a fixed room for
-  ArrayBuffers (its V8 sandbox, about 11 GB), and past about 2700 sessions every new one failed: a host process did not
-  start (wpm's git then ran in the guest: "this runs in the guest, which has no git of its own"), and later ones
-  waited. The FS Worker now settles a session's waits when it ends (`releaseWaits`, `@webpodjs/abi`): 1000
-  `git rev-parse` in a guest shell's loop under host mode pass in Chromium (they failed at the 900th), and the FS
-  Worker's test attaches and detaches 3000 sessions (it failed at 2726).
+  ArrayBuffers (its V8 sandbox, about 11 GB), and past about 2700 sessions every new one failed: host processes did not
+  start, and later ones waited (a script's loop of a thousand commands, a test runner's or npm scripts' many
+  processes). The FS Worker now settles a session's waits when it ends (`releaseWaits`, `@webpodjs/abi`): its test
+  attaches and detaches 3000 sessions (it failed at 2726).
+
+- **WebKit: the engine's memory no longer grows with the guest's work**: a vCPU thread's garbage was never
+  collected (JavaScriptCore counts the engine's shared wasm memory in each engine thread's heap size, so its collections
+  were gigabytes of allocation apart), and it made plenty: TB regions were built in JavaScript arrays, and TCI's calls of
+  the Int128 helpers (every 128-bit guest access, SSE loads and stores) went through libffi's JavaScript. Three `npm ci`
+  of an Angular app in one pod (install scripts included) left the engine's Workers at 1.35 GB, now 0.56 GB (WebKit; three runs each), as fast.
+  `tb-regions.js` writes into buffers it reuses (the modules are the same bytes), and
+  `patches/0010-tci-direct-i128.patch` calls those helpers directly.
+
+- **A data disk of 2 GiB in memory**: the FS Worker panicked ("RuntimeError: unreachable") when a pod's
+  data disk was in memory and 2 GiB, the Vite plugin's default `dataSize` and every image's boot snapshot's: a second
+  tab of the pod (`onConflict: "ephemeral"`), `dataBackend: "memory"`. It was one allocation of the whole size, past
+  wasm32's limit (2^31 − 1 bytes), and a smaller one was zeroed whole before the boot. Such a disk is sparse now: memory
+  for what the guest writes, in chunks of 64 KiB (a second tab's FS Worker: 6 MiB at boot, 45 MiB after 32 MiB
+  written); one that cannot get more memory fails the write (an I/O error in the guest), not the Worker.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.5: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
 
 ## v0.2.5 (2026-12-03)
 
