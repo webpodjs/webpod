@@ -27,7 +27,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"), servers
 too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
 `localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
-processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs (one of 64 KB and more rewritten once: its rewrite is kept in the ACF cache's directory as `e<n>-...`, `src/impl-esm.js`); the Service Worker loader of design §6 replaces
+processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs (one of 64 KB and more rewritten once: its rewrite is kept in the ACF cache's directory as `e<n>-...`, `src/impl-esm.js`; what the rewrite changes, a module's specifiers, `import()` calls and `Function` callees (a CommonJS module's or a script's `import()` calls too), is found by a scan of its tokens, `esmScan` in `src/acf-scan.js`, about four times as fast as acorn's parse, which takes over where it cannot tell, and always with `WEBPOD_ESM_SCAN=0`; `test/esm-corpus.mjs` checks it against acorn's AST on a corpus); the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
 
 Stacks follow V8's API on every engine (`src/stack-trace.js`). A CommonJS module is evaluated as
@@ -87,8 +87,8 @@ as in node and without a microtask more (an async generator resumes in the frame
 node). CommonJS, ES modules, scripts, vm code, the Function constructor and `eval("...")` string literals (webpack's
 eval devtools) are rewritten as they load, node's own lib at build time. What to rewrite is found by a scan
 (`src/acf-scan.js`: tokens, brackets and the little of the grammar an await's operand needs, about seven times faster
-than acorn's parse; where it cannot tell, it gives up and acorn parses); an ES module's by a walk of the AST its loader
-has anyway. `test/acf-corpus.mjs` checks on a corpus that the scan's text is acorn's, to the byte. A source whose
+than acorn's parse; where it cannot tell, it gives up and acorn parses); an ES module's by the same scan, or a walk of the AST
+its loader has where it parsed. `test/acf-corpus.mjs` checks on a corpus that the scan's text is acorn's, to the byte. A source whose
 rewrite would not compile runs as it is. Some packages' big files are not rewritten at all (`SKIP_FILES` in
 `src/impl-acf.js`, each with why: TypeScript's compiler). Rewritten sources of 64 KB and more are cached by path, size
 and a hash of the text under `$WEBPOD_ACF_CACHE/v<fingerprint>` (default `/workspace/.webpod/cache/acf`, `0`: no cache;
