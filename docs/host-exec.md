@@ -154,6 +154,7 @@ const pod = await Pod.boot({
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
 | `memoryBudgetMB` | the memory of the processes that declare theirs (a tool's `memoryMB`): one that would take more than is left waits, first come first served, and one alone gets what it asks (default 2048, 768 on phones and small devices) |
 | `memoryWaitMs` | how long such a process waits; then it exits 75 with `webpod: <command> needs <n> MB of host memory, and host processes' <budget> MB (hostExec.memoryBudgetMB) were taken for <s> s:...` (default 120000) |
+| `memoryReserveMB` | memory kept besides the budget for the processes that declare at most 64 MB: one the budget has no room for starts in it (a database's client next to its server, `psql`'s 48 MB next to `postgres`' 800, which takes a phone's budget alone), and waits only once it is taken too (default 128; 0: none) |
 | `env` | their environment, under each spawn's own `env` (`PATH` and `HOME=/root` by default) |
 | `uid`, `gid` | the identity of the app's host processes (default 0:0) |
 | `execPath`, `commands` | node's path in the image (`/usr/local/bin/node`) and the commands that run as host node (`node`, `npm`, `npx`) |
@@ -308,7 +309,7 @@ and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's
 no tools.
 
 ```sh
-wpm install git # @webpodjs/tool-git, its latest version
+wpm install git # @webpodjs/tool-git: what.webpod/tools.json pins, else its latest version
 wpm install git@2.52.0-wp.1 rg # a version (or a dist-tag); @scope/name and npm:<name> as they are
 wpm install./tool.tgz # a tarball
 wpm install # what the nearest.webpod/tools.json pins
@@ -355,7 +356,7 @@ A command's fields override the package's:
 | `needs` | what the program needs of the host: `stdin`, `net`, `spawn`, `threads` (of a wasm program: the host's WASI gives them or not; a `node` program has node's own), `jspi` (JS Promise Integration: Pyodide); when the host cannot give one, the command runs in the guest from the start (`jspi`: it exits 126, the guest's node has none) |
 | `guest` | when the command runs in the guest: a list of arguments (one ending with `=` matches by its prefix), or `{ args, subcommands, options }`: `subcommands` match the first argument that is no option, past the values of `options` (`{ "subcommands": ["clone", "push"], "options": ["-C", "-c"] }`: `git -C x push` runs in the guest, `git log push` does not), and `subcommandArgs` arguments of one subcommand only (`{ "commit": ["-S", "--gpg-sign="] }`: `git commit -S`, not `git log -S`) |
 | `guestRun` | what runs it in the guest: `wasm` (default: the guest's node runs the same wasm, unless a program of that name comes later on `PATH`), `path`: only such a program (the image's or apk's `git`), else it exits 127, for a program whose wasm the guest's WASI does no better than the host's; `none`: only such a program, else it exits 126 (CPython: the guest node's WASI crashes on it) |
-| `memoryMB` | the memory the program holds, in MB (Pyodide: 220): on the host it starts once `hostExec.memoryBudgetMB` has room for it (below); none: a node process's, which only `maxProcesses` counts |
+| `memoryMB` | the memory the program holds, in MB (Pyodide: 220): on the host it starts once `hostExec.memoryBudgetMB` has room for it, or `hostExec.memoryReserveMB` for one of at most 64 (below); none: a node process's, which only `maxProcesses` counts |
 | `shadow` | `false`: the command comes after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`), for what a system has already (coreutils' `ls`, `cat`: the guest's see the guest's `/proc` and `/etc`); `wpm install --shadow` puts it before them anyway |
 | `source` | the program's source (GPL-licensed programs: required); `wpm list` shows it |
 
@@ -375,7 +376,10 @@ shells are not a tool's, and a command another package has is taken only with `-
 
 `WPM_HOME` replaces `$HOME/.webpod`. With `node-fast` and `hostExec`, `$HOME` is a host share kept
 in OPFS per pod: the guest and host processes see the same tools, a pod booted without `hostExec` has
-another `/root` (its data disk) and none of them, and each new pod downloads its own.
+another `/root` (its data disk) and none of them, and each new pod downloads its own. The `node` image
+has no host shares: its `$HOME` is read-only to host processes, so wpm runs in the guest, where its
+packages are (a host process's wpm too: `pod.tools`, the guest shell's `wpm`), and the tools it installs
+run there as without host mode.
 
 ### A project's tools
 
@@ -387,7 +391,8 @@ another `/root` (its data disk) and none of them, and each new pod downloads its
 
 A command of a package pinned there runs that version; when it is not installed, the command exits 127
 and says `wpm install` (which installs what the file pins, each tarball checked against its
-`integrity`). A pin chooses among the versions of the package that has the command: it cannot make
+`integrity`). `wpm install git` there installs the pinned version too, `git@latest` the registry's
+latest. A pin chooses among the versions of the package that has the command: it cannot make
 `git` another package's.
 
 ### From the app

@@ -111,6 +111,12 @@ export interface HostExecOptions {
   memoryBudgetMB?: number;
   /** How long a process waits for its memory before it fails with an error that says so (ms). Default 120000. */
   memoryWaitMs?: number;
+  /**
+   * MB kept besides memoryBudgetMB for the processes that declare at most 64 (a database's client next to its server:
+   * psql's 48 next to postgres' 800, which takes a phone's budget alone): one starts in it when the budget has no room
+   * for it. Default 128; 0: none.
+   */
+  memoryReserveMB?: number;
   /** node's path in the image. Default /usr/local/bin/node. */
   execPath?: string;
   /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
@@ -222,6 +228,8 @@ const ESRCH = 3;
 const EINVAL = 22;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
+/** The most a process may declare and still start in hostExec.memoryReserveMB. */
+const SPARE_MB = 64;
 /** HostExecStatus.reason in a tab of a pod whose workspace another tab holds. */
 const HELD_BY_ANOTHER_TAB = "another tab of this pod holds its workspace (shareTabs), whose host sessions only that tab serves";
 
@@ -253,7 +261,7 @@ export interface HostWorker {
   threads?: Map<number, HostWorker>;
   /** Called once when it is retired (a thread: its slot of maxThreads). */
   onRetire?: () => void;
-  /** MB it holds of hostExec.memoryBudgetMB (a reserve granted). */
+  /** MB it holds of hostExec.memoryBudgetMB (a reserve granted), or of memoryReserveMB. */
   memoryMB?: number;
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
@@ -320,11 +328,15 @@ export class HostExecController implements HostExecSide {
   readonly #max: number;
   readonly #maxThreads: number;
   readonly #memBudget: number;
-  /** The processes holding memory (memoryMB, a reserve granted), and the MB they hold. */
+  /** The processes holding memory of the budget (memoryMB, a reserve granted), and the MB they hold. */
   readonly #memHeld = new Set<HostWorker>();
   #memUsed = 0;
+  /** memoryReserveMB, the small processes holding some of it, and the MB they hold. */
+  readonly #memSpare: number;
+  readonly #spareHeld = new Set<HostWorker>();
+  #spareUsed = 0;
   /** Reserves waiting, first come first served. */
-  readonly #memQueue: { rec: HostWorker; fits: () => boolean; grant: () => void; timer: ReturnType<typeof setTimeout> }[] = [];
+  readonly #memQueue: { rec: HostWorker; fits: () => boolean; fitsSpare: () => boolean; grant: (spare: boolean) => void; timer: ReturnType<typeof setTimeout> }[] = [];
   /** What host processes report as their CPUs (boot's cpus). */
   readonly #cpus: number;
   #status: HostExecStatus;
@@ -370,6 +382,7 @@ export class HostExecController implements HostExecSide {
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     this.#maxThreads = options.maxThreads ?? 2 * this.#max;
     this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
+    this.#memSpare = Math.max(0, options.memoryReserveMB ?? 128);
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
@@ -766,48 +779,62 @@ export class HostExecController implements HostExecSide {
   }
 
   // ---- memory: processes that declare theirs share memoryBudgetMB ----
+  // A small one (SPARE_MB at most) that the budget has no room for starts in memoryReserveMB if that has room (
+  // psql waited for good next to postgres, which holds more than a phone's budget alone).
   #reserve(rec: HostWorker, asked: number, what: string): void {
     if (rec.dead) return;
     const mb = Math.max(0, Math.ceil(Number(asked) || 0));
     this.#unreserve(rec, false);
-    const grant = () => {
-      const over = this.#memUsed + mb > this.#memBudget;
+    const grant = (spare: boolean) => {
+      const over = !spare && this.#memUsed + mb > this.#memBudget;
       if (over) this.#log("warn", `host-exec: ${what} takes ${mb} MB, more than hostExec.memoryBudgetMB (${this.#memBudget}) leaves; nothing else holds any`);
       rec.memoryMB = mb;
-      this.#memUsed += mb;
-      this.#memHeld.add(rec);
+      if (spare) {
+        this.#spareUsed += mb;
+        this.#spareHeld.add(rec);
+      } else {
+        this.#memUsed += mb;
+        this.#memHeld.add(rec);
+      }
       writeCtl(rec.ctl, over ? { granted: true, over: true } : { granted: true });
     };
     const fits = () => this.#memUsed + mb <= this.#memBudget || this.#memHeld.size === 0;
-    if (!this.#memQueue.length && fits()) return grant();
+    const fitsSpare = () => mb <= SPARE_MB && this.#spareUsed + mb <= this.#memSpare;
+    if (!this.#memQueue.length && fits()) return grant(false);
+    if (fitsSpare()) return grant(true);
     const wait = this.#o.memoryWaitMs ?? 120_000;
     const timer = setTimeout(() => {
       const i = this.#memQueue.findIndex((q) => q.rec === rec);
       if (i < 0) return;
       this.#memQueue.splice(i, 1);
-      writeCtl(rec.ctl, { error: `${what} needs ${mb} MB of host memory, and host processes' ${this.#memBudget} MB (hostExec.memoryBudgetMB) were taken for ${Math.round(wait / 1000)} s: ${this.#memUsed} MB by ${this.#memHeld.size} other process${this.#memHeld.size === 1 ? "" : "es"}` });
+      const spare = mb <= SPARE_MB && this.#memSpare > 0 ? `, and the ${this.#memSpare} MB kept for small ones (hostExec.memoryReserveMB): ${this.#spareUsed} MB by ${this.#spareHeld.size}` : "";
+      writeCtl(rec.ctl, { error: `${what} needs ${mb} MB of host memory, and host processes' ${this.#memBudget} MB (hostExec.memoryBudgetMB) were taken for ${Math.round(wait / 1000)} s: ${this.#memUsed} MB by ${this.#memHeld.size} other process${this.#memHeld.size === 1 ? "" : "es"}${spare}` });
       this.#pumpMemory();
     }, wait);
-    this.#memQueue.push({ rec, fits, grant, timer });
+    this.#memQueue.push({ rec, fits, fitsSpare, grant, timer });
   }
 
   #unreserve(w: HostWorker, pump = true): void {
     const i = this.#memQueue.findIndex((q) => q.rec === w);
     if (i >= 0) clearTimeout(this.#memQueue.splice(i, 1)[0].timer);
-    if (this.#memHeld.delete(w)) {
-      this.#memUsed -= w.memoryMB ?? 0;
-      w.memoryMB = 0;
-    }
+    if (this.#memHeld.delete(w)) this.#memUsed -= w.memoryMB ?? 0;
+    if (this.#spareHeld.delete(w)) this.#spareUsed -= w.memoryMB ?? 0;
+    w.memoryMB = 0;
     if (pump) this.#pumpMemory();
   }
 
   #pumpMemory(): void {
-    while (this.#memQueue.length) {
-      const q = this.#memQueue[0];
-      if (!q.fits()) return;
-      this.#memQueue.shift();
+    // The budget's waiting reserves first come first served, then small ones further back into memoryReserveMB.
+    while (this.#memQueue.length && this.#memQueue[0].fits()) {
+      const q = this.#memQueue.shift()!;
       clearTimeout(q.timer);
-      q.grant();
+      q.grant(false);
+    }
+    for (const q of [...this.#memQueue]) {
+      if (!q.fitsSpare()) continue;
+      this.#memQueue.splice(this.#memQueue.indexOf(q), 1);
+      clearTimeout(q.timer);
+      q.grant(true);
     }
   }
 

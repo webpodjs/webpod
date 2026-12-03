@@ -6,7 +6,8 @@
 //     [--shadow]                    its "shadow": false commands too go before the image's programs on PATH
 //   wpm install --lazy <json>       launchers only, [{ name, version, integrity, commands, low? }]: downloaded on first use
 //   wpm list | wpm remove <name|command|name@version>... | wpm which <command>          --json: machine-readable output
-// spec: git (@webpodjs/tool-git), git@<version or dist-tag>, @scope/name[@...], npm:<name>[@...], ./file.tgz.
+// spec: git (@webpodjs/tool-git: the version the nearest .webpod/tools.json pins, else the latest), git@<version or
+// dist-tag>, @scope/name[@...], npm:<name>[@...], ./file.tgz.
 // The registry is npm_config_registry's; every tarball's sha512 is checked; no package script runs.
 "use strict";
 const fs = require("fs");
@@ -173,9 +174,10 @@ async function install(specs, o) {
       if (file) return { file, typed: s, makeDefault: true };
       const { name, spec, typed, error } = R.parseSpec(s);
       if (error) fail(error);
-      // A version the project pins (and its integrity), unless the spec names another.
+      // A name alone: the version the project pins (and its integrity), else the latest; a version or a tag: that one.
       const pin = R.pinOf(R.projectLock(cwd, fsView), name);
-      return { name, spec, typed, integrity: o.integrity ?? (pin && (spec === "latest" || spec === pin.version) ? pin.integrity : undefined), makeDefault: true };
+      const version = s === typed && pin ? pin.version : spec;
+      return { name, spec: version, typed, integrity: o.integrity ?? (pin && version === pin.version ? pin.integrity : undefined), makeDefault: true };
     });
   }
   const out = [];
@@ -229,6 +231,22 @@ const human = {
   which: (r) => r.command + ": " + r.package + "@" + r.version + " (" + r.abi + ") " + (r.file ?? "") + (r.installed ? "" : " (not installed)") + (r.pinnedBy ? " (pinned by " + r.pinnedBy + ")" : "") + (r.error ? "\n" + r.error : ""),
 };
 
+// A host process whose $HOME is read-only (hostExec with the node image: no host shares) has none of wpm's packages,
+// which are the guest's: wpm runs there instead (WEBPOD_NODE=guest, a host process's child in the guest), and the
+// tools it installs run there too.
+function inGuest(op, argv) {
+  if (!globalThis[Symbol.for("webpod.host")] || !["install", "i", "add", "list", "ls", "remove", "rm", "uninstall", "which"].includes(op)) return false;
+  try {
+    fs.mkdirSync(HOME, { recursive: true });
+    return false;
+  } catch (e) {
+    if (e.code !== "EROFS") throw e;
+  }
+  const r = require("child_process").spawnSync(process.execPath, [__filename, ...argv], { stdio: "inherit", env: { ...process.env, WEBPOD_NODE: "guest" } });
+  process.exitCode = r.status ?? 1;
+  return true;
+}
+
 const USAGE = "usage: wpm install [<spec>...] [--save] [--force] [--shadow] [--commands a,b] [--integrity <sha512>] | wpm install --lazy <json>\n" +
   "       wpm list | wpm remove <name|command|name@version>... | wpm which <command>    (--json: machine-readable)\n";
 
@@ -250,6 +268,7 @@ async function main(argv) {
     else rest.push(a);
   }
   const [op, ...args] = rest;
+  if (inGuest(op, argv)) return;
   let r;
   if (op === "install" || op === "i" || op === "add") r = await install(args, o);
   else if (op === "list" || op === "ls") { const s = state(); r = Object.keys(s.packages).sort().map((k) => info(s, k)); }

@@ -26,17 +26,21 @@ every commit.
   `$HOME/.webpod/pkgs` and a launcher per command in `$HOME/.webpod/bin`, which runs the wasm on the host
   (webpod's WASI, the compiled Module shared by the page's processes) and in the guest without host mode (its
   node's WASI, or a native program of the same name further on `PATH`). `.webpod/tools.json` pins a project's
-  versions; every tarball's sha512 is checked and no package script runs. What the host cannot give a tool (its
-  manifest's `needs`, `guest` arguments) runs it in the guest (`docs/host-exec.md`, "Tools (wpm)"). The `node` and
-  `node-fast` images and npm's tree carry wpm, and their `PATH` (host processes' default too) has `/root/.webpod/bin`
-  before the image's programs and `/root/.webpod/bin-low` (a manifest's `"shadow": false` commands) after them;
-  the SDK has `pod.tools` (`install`, `register`, `list`, `remove`, `which`) and `Pod.boot`'s `tools`, an image's
-  build.json `tools` (`webpod-build build --tools`, `--env`): launchers for locked packages, downloaded on first use.
+  versions (`wpm install git` there installs the pinned one); every tarball's sha512 is checked and no package
+  script runs. What the host cannot give a tool (its manifest's `needs`, `guest` arguments) runs it in the guest
+  (`docs/host-exec.md`, "Tools (wpm)"). The `node` and `node-fast` images and npm's tree carry wpm, and their
+  `PATH` (host processes' default too) has `/root/.webpod/bin` before the image's programs and `/root/.webpod/bin-low`
+  (a manifest's `"shadow": false` commands) after them; the SDK has `pod.tools` (`install`, `register`, `list`,
+  `remove`, `which`) and `Pod.boot`'s `tools`, an image's build.json `tools` (`webpod-build build --tools`, `--env`):
+  launchers for locked packages, downloaded on first use. With the `node` image, whose `$HOME` host processes cannot
+  write (no host shares), wpm runs in the guest, and so do its tools.
 
 - **Host processes: a memory budget**: a tool whose manifest declares its `memoryMB` (Pyodide's 220)
   starts on the host once `hostExec.memoryBudgetMB` (2048 MB, 768 on phones) has room for it, first come first served,
-  alone whatever it asks; past `hostExec.memoryWaitMs` (120 s) it exits 75 and says why. Node processes declare
-  none: `maxProcesses` limits them as before.
+  alone whatever it asks; past `hostExec.memoryWaitMs` (120 s) it exits 75 and says why. One that declares at most
+  64 MB starts in `hostExec.memoryReserveMB` (128 MB besides the budget) when the budget has no room for it: `psql`
+  (48) next to `postgres` (800, more than a phone's budget, which it takes alone) waited 120 s and exited 75.
+  Node processes declare none: `maxProcesses` limits them as before.
 
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
