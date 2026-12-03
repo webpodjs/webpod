@@ -60,9 +60,7 @@ class socket:
         typ = _socket.SOCK_STREAM if type == -1 else type
         if cls is socket and fileno is None and fam in (_socket.AF_INET, _socket.AF_INET6, getattr(_socket, "AF_UNIX", 1)) and not (fam != getattr(_socket, "AF_UNIX", 1) and (typ & 0xF) == _socket.SOCK_STREAM):
             # (emscripten's sockets of these end the process: UDP's needs node's 'ws'; no Unix sockets)
-            what = "Unix sockets" if fam == getattr(_socket, "AF_UNIX", 1) else "UDP and raw sockets"
-            raise OSError(errno.EAFNOSUPPORT if fam == getattr(_socket, "AF_UNIX", 1) else errno.EPROTONOSUPPORT,
-                          "%s are not supported here (webpod's Python has TCP sockets only)" % what)
+            return _Unsupported(fam, typ, proto)
         if cls is socket and (fam not in (_socket.AF_INET, _socket.AF_INET6) or (typ & 0xF) != _socket.SOCK_STREAM or fileno is not None):
             return _orig_socket(family, type, proto, fileno)
         return object.__new__(cls)
@@ -314,6 +312,59 @@ class socket:
 
     def __getstate__(self):
         raise TypeError("cannot pickle %r object" % type(self).__name__)
+
+
+class _Unsupported:
+    """A UDP, raw or Unix socket: made (werkzeug's get_interface_ip and others make one to try), each of its uses an
+    OSError (connect's too: they fall back as when there is no route)."""
+
+    def __init__(self, family, type, proto):
+        self.family, self.type, self.proto = family, type, 0 if proto == -1 else proto
+        unix = family == getattr(_socket, "AF_UNIX", 1)
+        self._err = (errno.EAFNOSUPPORT if unix else errno.EPROTONOSUPPORT,
+                     "%s are not supported here (webpod's Python has TCP sockets only)" % ("Unix sockets" if unix else "UDP and raw sockets"))
+
+    def _fail(self, *a, **k):
+        raise OSError(*self._err)
+
+    bind = connect = listen = accept = send = sendto = sendall = recv = recvfrom = recv_into = recvfrom_into = _fail
+    getpeername = shutdown = makefile = _fail
+
+    def connect_ex(self, address):
+        return self._err[0]
+
+    def getsockname(self):
+        return ("0.0.0.0", 0) if self.family == _socket.AF_INET else ("::", 0, 0, 0) if self.family == _socket.AF_INET6 else ""
+
+    def setsockopt(self, *a):
+        pass
+
+    def getsockopt(self, *a):
+        return 0
+
+    def settimeout(self, t):
+        pass
+
+    def gettimeout(self):
+        return None
+
+    def setblocking(self, flag):
+        pass
+
+    def fileno(self):
+        return -1
+
+    def close(self):
+        pass
+
+    def detach(self):
+        return -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
 
 
 # --- the resolver ---
