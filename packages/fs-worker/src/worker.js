@@ -4,7 +4,9 @@
 //
 // host -> worker: init, attach (blk by serial, 9p by id; webpod-ws with a client: a host
 //                session), detach (a host session), fs-port, stop
-// worker -> host: volumes, ready, detached, stopped, log, error
+// worker -> host: volumes, ready, detached, stopped, log, error, download
+// download { bytes }: all this Worker downloaded so far (the image's chunks, a boot snapshot's import, their
+// manifests), at most every 250 ms while it grows: the host times what waits on a download by its progress.
 //
 // Host sessions: a host process (@webpodjs/sdk's
 // hostExec) speaks 9P to the workspace in its own session, on its own rings.
@@ -135,6 +137,32 @@ const SHARES = {
 const shares = new Map();
 let podId = "";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
+
+/** Bytes this Worker's fetches downloaded: counted as their bodies arrive, posted as download messages. */
+let downloaded = 0;
+const DOWNLOAD_MS = 250;
+let downloadPosted = 0;
+let downloadTimer = null;
+const postDownload = () => {
+  downloadTimer = null;
+  downloadPosted = performance.now();
+  post({ type: "download", bytes: downloaded });
+};
+// Every fetch here, the wasm's (webpod-fs's HttpRangeFetcher, fetch_bytes) too: a boot snapshot's import or a cold
+// boot's image reads on a slow network take long, and the host waits on as long as they make progress.
+const fetchUncounted = self.fetch.bind(self);
+self.fetch = async (input, init) => {
+  const res = await fetchUncounted(input, init);
+  if (!res.body) return res;
+  const body = res.body.pipeThrough(new TransformStream({
+    transform(chunk, c) {
+      downloaded += chunk.byteLength;
+      downloadTimer ??= setTimeout(postDownload, Math.max(0, DOWNLOAD_MS - (performance.now() - downloadPosted)));
+      c.enqueue(chunk);
+    },
+  }));
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+};
 const log = (level, text) => post({ type: "log", level, text });
 
 /** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */

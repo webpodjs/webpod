@@ -600,3 +600,62 @@ fn stream_error_resets_silent_guest_connection() {
     h.run_until(|h| h.stack.stats().tcp_flows == 0);
     assert_eq!(h.stack.stats().streams, 0);
 }
+
+#[test]
+fn egress_field_bytes_are_bytestrings_both_ways() {
+    //: a guest request's header bytes reach the egress (browser fetch) as a ByteString, one char per byte, which
+    // Headers.append takes (decoded as UTF-8, a value from 0x80 was none and was dropped); a response's ByteString values
+    // and reason phrase reach the guest as their bytes (they were their chars' UTF-8).
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("bytes.example.com");
+    let s = h.connect(ip, 80);
+    h.send(
+        s,
+        b"GET /f HTTP/1.1\r\nHost: bytes.example.com\r\nX-In: \xe9\x80\xff\r\nX-Utf8: \xe4\xb8\xad\r\nX-Nbsp: a\xa0 \r\n\r\n",
+    );
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, req) = h.egress.starts()[0].clone();
+    let get = |n: &str| {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(get("x-in").as_deref(), Some("\u{e9}\u{80}\u{ff}"));
+    assert_eq!(get("x-utf8").as_deref(), Some("\u{e4}\u{b8}\u{ad}"));
+    assert_eq!(get("x-nbsp").as_deref(), Some("a\u{a0}"));
+    let mut resp = head(
+        200,
+        &[
+            (
+                "Content-Disposition",
+                "attachment; filename=\"\u{e4}\u{b8}\u{ad}.txt\"",
+            ),
+            ("X-Latin1", "\u{e9}\u{ff}"),
+            ("Content-Length", "2"),
+        ],
+    );
+    resp.status_text = "\u{e6}\u{88}\u{90}\u{e5}\u{8a}\u{9f}".into();
+    resp.body_decoded = false;
+    h.stack.http_response_head(id, resp);
+    h.stack.http_response_data(id, b"ok");
+    h.stack.http_response_end(id);
+    let mut all = Vec::new();
+    for _ in 0..2000 {
+        all.extend(h.recv_all(s));
+        if all.windows(4).any(|w| w == b"\r\n\r\n") && all.ends_with(b"ok") {
+            break;
+        }
+        h.step();
+    }
+    let has = |needle: &[u8]| all.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        all.starts_with(b"HTTP/1.1 200 \xe6\x88\x90\xe5\x8a\x9f\r\n"),
+        "{:?}",
+        String::from_utf8_lossy(&all)
+    );
+    assert!(has(
+        b"\r\nContent-Disposition: attachment; filename=\"\xe4\xb8\xad.txt\"\r\n"
+    ));
+    assert!(has(b"\r\nX-Latin1: \xe9\xff\r\n"));
+}

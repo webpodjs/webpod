@@ -1,6 +1,7 @@
 // The browser tests' controller: a small stand-in for the SDK's HostExec that speaks the Worker protocol
 // (README.md "Worker protocol") to dist/worker.js. Every host process has its own 9P session of one in-memory
-// server; node children are host processes too, guest children fail as "not found" (exit 127).
+// server; node children are host processes too, wasi children are host processes on dist/wasi-worker.js
+//, guest children fail as "not found" (exit 127).
 import { initRing } from "../dist/abi/index.js";
 import { PipeWriter } from "../dist/pipe.js";
 import { udpPorts } from "../dist/udp-socket.js";
@@ -27,8 +28,9 @@ function indexSources(bytes) {
 // maxThreads: at most so many worker_threads threads at once (Workers of their own), others refused as the SDK's
 // controller does (hostExec.maxThreads: 16 by default); unlimited by default.
 // memoryBudgetMB, memoryWaitMs: the reserves of tools that declare their memory, as the SDK's controller has
-// them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases.
-export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500 } = {}) {
+// them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases. missingAssets: asset files
+// it answers as a deployment without them would (HTTP 404: the chunk-missing cases).
+export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500, missingAssets = [] } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -134,7 +136,7 @@ let chain = Promise.resolve(), nextClient = 0;
 
   // A host process: boot, then start. sink gets its out/exit messages when it has no port.
   const startNode = async (spec, port, sink) => {
-    const w = new Worker(new URL(workerUrl, import.meta.url));
+    const w = new Worker(new URL(spec.runner === "wasi" ? workerUrl.replace(/worker\.js$/, "wasi-worker.js") : workerUrl, import.meta.url));
     workers.add(w);
     w.spec = spec;
     // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
@@ -191,6 +193,9 @@ let chain = Promise.resolve(), nextClient = 0;
         if (liveThreads >= maxThreads) m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason: "host mode runs at most " + maxThreads + " worker threads at once (hostExec.maxThreads)" });
         else { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null)); }
       }
+      // A WASIX program's wasm thread (wasi-worker.js): a wasi Worker of the process's, its sessions its own,
+      // ended with it as its worker_threads threads are (not counted against maxThreads).
+      else if (m.type === "wasix-thread") { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [], env: {}, cwd: "/", pid: spec.pid, ppid: spec.ppid, runner: "wasi", thread: { tid: m.tid, name: "wasix", wasix: true } }, m.port, null)); }
       else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
     };
     // worker_threads: this process's threads (Workers of their own) end with it: its exit, or its Worker stopped (stop).
@@ -216,10 +221,10 @@ let chain = Promise.resolve(), nextClient = 0;
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
-    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
-    const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
@@ -288,11 +293,15 @@ let chain = Promise.resolve(), nextClient = 0;
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
   };
-  // An asset file next to the Worker a process asks for (worker.js host.codecWasm), as the SDK's controller fetches it.
+  // An asset file next to the Worker a process asks for (worker.js host.codecWasm, host-node.js's chunks: src/lazy.js),
+  // as the SDK's controller fetches it.
   const assets = new Map();
   const asset = (name) => {
-    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name)) return Promise.reject(new Error("not an asset of host-exec's"));
-    if (!assets.has(name)) assets.set(name, fetch(new URL(name, new URL(workerUrl, import.meta.url))).then(async (r) => { if (!r.ok) throw new Error("HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
+    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name) && !/^host-node-[a-z0-9-]+\.js$/.test(name)) return Promise.reject(new Error("not an asset of host-exec's"));
+    const url = new URL(name, new URL(workerUrl, import.meta.url)).href;
+    // missingAssets: files a deployment left out (the chunk-missing cases)
+    if (missingAssets.includes(name)) return Promise.reject(new Error(url + ": HTTP 404"));
+    if (!assets.has(name)) assets.set(name, fetch(url).then(async (r) => { if (!r.ok) throw new Error(url + ": HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
     return assets.get(name);
   };
   // A host process's synchronous WebCrypto calls (impl-crypto.js webcryptoRun's, as the SDK's controller runs them).
@@ -344,13 +353,13 @@ let chain = Promise.resolve(), nextClient = 0;
     send({ type: "exit", code: 127, signal: null });
   };
   const detachedKids = new Set();
-  const spawn = (m, port) => { if (m.detached) detachedKids.add(m.pid); return m.runner === "node" ? startNode(m, port, null) : guest(m, port); };
+  const spawn = (m, port) => { if (m.detached) detachedKids.add(m.pid); return m.runner === "node" || m.runner === "wasi" ? startNode(m, port, null) : guest(m, port); };
   // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
   const spawnSync = (m, ctl) => {
     let ch = new MessageChannel();
     const segs = [], chunks = [];
     let stdin = m.stdin;
-    if (m.runner === "node" && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
+    if ((m.runner === "node" || m.runner === "wasi") && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
       stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
       const pw = new PipeWriter(stdin);
       (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());
@@ -384,7 +393,7 @@ let chain = Promise.resolve(), nextClient = 0;
       }
     };
     ch.port1.onmessage = onReport;
-    if (m.runner === "node") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
+    if (m.runner === "node" || m.runner === "wasi") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
   };
 
   const td = new TextDecoder();

@@ -23,7 +23,7 @@ pub use chunk::{ChunkSpan, split as split_chunks};
 pub use copy::{CopyStats, copy_device};
 pub use device::{BlockDevice, Geometry};
 pub use error::{Error, Result};
-pub use memory::{MemoryBlockDevice, SparseMemoryDevice};
+pub use memory::MemoryBlockDevice;
 
 #[cfg(target_arch = "wasm32")]
 pub mod web;

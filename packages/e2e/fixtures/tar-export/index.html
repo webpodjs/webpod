@@ -1,0 +1,73 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>tar export</title>
+<pre id="log"></pre>
+<script type="module">
+  // exportTar piped into an OPFS file's createWritable: a PodFs whose read streams give views of one larger
+  // buffer (as a file that grew meanwhile, cut to its size, does), the file read back and compared with the tar read
+  // from the stream itself. WebKit's FileSystemWritableFileStream.write(view) writes a view's whole buffer.
+  import { exportTar } from "/sdk/index.js";
+
+  const big = new Uint8Array(3 << 20);
+  for (let i = 0; i < big.length; i++) big[i] = (i * 31 + (i >> 9)) & 255;
+  // path -> [offset in big, size]
+  const files = { "/p/a.bin": [1000, 700001], "/p/sub/b.bin": [800000, 123457], "/p/c.txt": [2000000, 10] };
+  const dirs = ["/p", "/p/sub"];
+  const fs = {
+    async readdir(dir) {
+      const names = new Set();
+      for (const p of [...Object.keys(files), ...dirs]) if (p.startsWith(dir + "/")) names.add(p.slice(dir.length + 1).split("/")[0]);
+      return [...names].map((name) => ({ name }));
+    },
+    async lstat(path) {
+      return files[path] ? { type: "file", mode: 0o644, mtime: 1700000000000, size: files[path][1] } : { type: "dir", mode: 0o755, mtime: 1700000000000, size: 0 };
+    },
+    async readlink(path) { throw new Error("no symlink " + path); },
+    createReadStream(path) {
+      const [off, size] = files[path];
+      let at = 0;
+      return new ReadableStream({
+        pull(c) {
+          if (at >= size) return c.close();
+          const n = Math.min(65536, size - at);
+          c.enqueue(big.subarray(off + at, off + at + n));
+          at += n;
+        },
+      });
+    },
+  };
+  // The stream's bytes, each chunk as the view it is.
+  const bytesOf = async (stream) => {
+    const parts = [];
+    let n = 0;
+    for (const r = stream.getReader(); ;) {
+      const { done, value } = await r.read();
+      if (done) break;
+      parts.push(value);
+      n += value.length;
+    }
+    const out = new Uint8Array(n);
+    let at = 0;
+    for (const p of parts) { out.set(p, at); at += p.length; }
+    return out;
+  };
+  window.__tarExport = (async () => {
+    const r = {};
+    try {
+      const ref = await bytesOf(exportTar(fs, "/p"));
+      const root = await navigator.storage.getDirectory();
+      const h = await root.getFileHandle("t310.tar", { create: true });
+      await exportTar(fs, "/p").pipeTo(await h.createWritable());
+      const got = new Uint8Array(await (await h.getFile()).arrayBuffer());
+      r.refLength = ref.length;
+      r.gotLength = got.length;
+      r.firstDiff = -1;
+      for (let i = 0; i < Math.max(ref.length, got.length); i++) if (ref[i] !== got[i]) { r.firstDiff = i; break; }
+      await root.removeEntry("t310.tar");
+    } catch (e) {
+      r.error = String(e?.message ?? e);
+    }
+    document.getElementById("log").textContent = JSON.stringify(r);
+    return r;
+  })();
+</script>

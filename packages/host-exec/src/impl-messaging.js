@@ -4,9 +4,15 @@
 // A port's peer is in this process (a local pair), or in another thread (worker_threads, impl-worker.js): then the
 // port wraps a MessagePort of the realm plus two mailboxes (SharedArrayBuffers, one each way). A message that
 // v8.serialize can write (no ports, no SharedArrayBuffer; ArrayBuffers it transfers are copied, then detached) goes
-// into the peer's mailbox, with a doorbell on the realm port; any other goes on the realm port as the realm's
-// structured clone (SharedArrayBuffers shared, ArrayBuffers transferred). Each carries a sequence number: the
-// receiver takes them in order from both.
+// into the peer's mailbox, with a doorbell; any other goes on the realm port as the realm's structured clone
+// (SharedArrayBuffers shared, ArrayBuffers transferred). Each carries a sequence number: the receiver takes them in
+// order from both.
+// The doorbell: the counter of the thread whose the mailbox is, in the process's buffer (worker.js host.bells), which
+// that thread waits on with Atomics.waitAsync (one, while it has a mailbox), then looks in its mailboxes: a realm
+// message between Workers takes 0.2 ms on Firefox and WebKit, this 0.02. Else (no waitAsync, or the mailbox is
+// nobody's: its port on its way to another thread) a { k: 2 } on the realm port. WebKit sometimes settles a waitAsync
+// only once something else wakes its Worker: there a { k: 2 } follows the counter too, one at a time on its way (the
+// mailbox's header says so).
 // So receiveMessageOnPort works while the realm cannot deliver anything (a thread blocked in Atomics.wait, then
 // reading the answer synchronously: esbuild-wasm's transformSync, node's hooks thread), for what is in the mailbox.
 // Realm messages: { k: 0, s, v } (a message), { k: 1, s } (the peer closed), { k: 2 } (look in the mailbox).
@@ -32,6 +38,8 @@ import { impls } from "./impls.js";
 // The realm's own (node's bootstrap replaces the globals with its own).
 const nativeClone = globalThis.structuredClone;
 const RealmChannel = globalThis.MessageChannel, RealmPort = globalThis.MessagePort, RealmBroadcast = globalThis.BroadcastChannel;
+const ua = globalThis.navigator?.userAgent ?? "";
+const WEBKIT = /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);
 
 /** Copies of the arrays and plain objects of `v` on the way to what `f` replaces (f returns undefined: kept). */
 function replaceIn(v, f, seen = new Map()) {
@@ -54,8 +62,10 @@ function replaceIn(v, f, seen = new Map()) {
 }
 
 /**
- * One direction's mailbox in a (growable) SharedArrayBuffer: [i32 lock][i32 write][i32 read] then records of
- * [u32 length][bytes] from byte 64, emptied (both offsets 0) whenever the reader catches up.
+ * One direction's mailbox in a (growable) SharedArrayBuffer: [i32 lock][i32 write][i32 read][i32 whose][i32 rung] then
+ * records of [u32 length][bytes] from byte 64, emptied (both offsets 0) whenever the reader catches up. whose: the
+ * reader's doorbell (host.bells' tag * count + its thread id + 1), 0 for none; rung: 1 while a { k: 2 } after a ring
+ * is on its way.
  */
 const BOX_HEADER = 64;
 const BOX_INITIAL = 64 << 10;
@@ -70,7 +80,7 @@ export class Mailbox {
     if (growable) try { return new SharedArrayBuffer(BOX_INITIAL, { maxByteLength: BOX_MAX }); } catch {}
     return new SharedArrayBuffer(BOX_FIXED);
   }
-  constructor(sab) { this.sab = sab; this.w = new Int32Array(sab, 0, 4); }
+  constructor(sab) { this.sab = sab; this.w = new Int32Array(sab, 0, 5); }
   lock() { while (Atomics.compareExchange(this.w, 0, 0, 1) !== 0) Atomics.wait(this.w, 0, 1, 1); }
   unlock() { Atomics.store(this.w, 0, 0); Atomics.notify(this.w, 0); }
   empty() { return Atomics.load(this.w, 1) === Atomics.load(this.w, 2); }
@@ -113,6 +123,45 @@ Object.assign(impls, {
     const syms = () => ctx.internalBinding("symbols");
     const emit = ctx.perContextExports.emitMessage;
     const S = new WeakMap();
+    // Doorbells: this thread's (mine: what its mailboxes' headers say, slot: its counter), while it has mailboxes
+    // (belled: their ports) one waitAsync on it, from the count it last saw.
+    const tid = ctx.host.thread?.tid ?? 0;
+    let bell;
+    const bells = () => (bell !== undefined ? bell : (bell = ctx.host.bells?.() ?? null));
+    const canWait = typeof Atomics.waitAsync === "function";
+    const belled = new Set();
+    let mine = 0, slot = -1, seen = 0, waiting = false;
+    const claim = (box) => {
+      const b = bells();
+      if (!canWait || !b || tid >= b.count) return false;
+      mine = b.tag * b.count + tid + 1;
+      slot = b.base + tid;
+      Atomics.store(box.w, 3, mine);
+      return true;
+    };
+    // (no longer this thread's: its senders ring on the realm port again)
+    const unclaim = (box) => { if (box && mine) Atomics.compareExchange(box.w, 3, mine, 0); };
+    /** The doorbell of the thread whose `box` is, when it has one and runs: false if not. */
+    const ring = (box) => {
+      const b = bells(), v = Atomics.load(box.w, 3) - 1;
+      if (!b || v < 0) return false;
+      const t = v - b.tag * b.count;
+      if (t < 0 || t >= b.count || !ctx.host.threadAlive(t)) return false;
+      Atomics.add(b.board, b.base + t, 1);
+      Atomics.notify(b.board, b.base + t);
+      return true;
+    };
+    // From the count it saw before it looked: what is rung after that ends the wait at once.
+    const rung = () => {
+      seen = Atomics.load(bell.board, slot);
+      for (const p of belled) { const s = S.get(p); if (!s.inbox.empty()) { pump(p); flush(p); } }
+      if (!belled.size) { waiting = false; return; }
+      const w = Atomics.waitAsync(bell.board, slot, seen);
+      if (w.async) w.value.then(rung); else ctx.host.defer(rung);
+    };
+    const listen = (p) => { belled.add(p); if (!waiting) { waiting = true; ctx.host.defer(rung); } };
+    // The last one gone: its wait ends (no wait left behind).
+    const unlisten = (p) => { if (belled.delete(p) && !belled.size && waiting) Atomics.notify(bell.board, slot); };
     // Remote ports by their pair's id, for a thread's exit fences (the realm messages it sent before it ended).
     const byId = new Map();
     // The node port here that sends to a port leaving in a mark (its peer), by mark.
@@ -201,6 +250,8 @@ Object.assign(impls, {
       if (s.closed) return;
       s.closed = true;
       s.queue.length = 0;
+      unclaim(s.inbox);
+      unlisten(p);
       if (s.remote) { flushFor(s.remote); s.remote.onmessage = null; try { s.remote.close(); } catch {} }
       if (s.id && !s.webSent) byId.delete(s.id);
       live(p);
@@ -215,6 +266,7 @@ Object.assign(impls, {
       s.peer = null;
       s.remote = null;
       if (s.id) byId.delete(s.id);
+      unlisten(p);
       live(p);
     };
     function MessagePort() { throw new TypeError("Illegal constructor"); }
@@ -255,11 +307,13 @@ Object.assign(impls, {
         s.sseq = boxes.sseq ?? 0;
         s.rseq = boxes.rseq ?? 0;
       }
+      if (s.inbox && claim(s.inbox)) listen(p);
       w.onmessage = (e) => {
         if (s.closed) return;
         const d = e.data;
         if (s.broadcast) { const { data, ports } = incoming(d?.v); s.queue.push({ data, ports }); return flush(p); }
-        if (d?.k === 1) s.closeAt = d.s;
+        if (d?.k === 2) { if (s.inbox) Atomics.store(s.inbox.w, 4, 0); }
+        else if (d?.k === 1) s.closeAt = d.s;
         else if (d?.k === 0) {
           const refs = s.portRefs && d.s < s.portRefs.count ? s.portRefs : null;
           s.web.set(d.s, incoming(refs ? withPorts(d.v, refs.ports) : d.v));
@@ -355,6 +409,7 @@ Object.assign(impls, {
         // received and nobody took goes in the mark (without ports in it: no relay here, which would need this thread
         // to live on).
         flushFor(st.remote);
+        unclaim(st.inbox);
         const mark = { __webpodPort: st.remote, id: st.id, inbox: st.inbox.sab, outbox: st.outbox.sab, sseq: st.sseq, rseq: st.rseq, queued: st.queue.map((m) => m.data) };
         st.remote.onmessage = null;
         neuter(t);
@@ -401,6 +456,7 @@ Object.assign(impls, {
           sender = u;
         } else {
           S.get(local).remote.postMessage({ k: 1, s: S.get(local).sseq });
+          unclaim(S.get(local).inbox);
           neuter(local);
         }
       }
@@ -438,7 +494,8 @@ Object.assign(impls, {
         try { bytes = getCodec().encode(seq, value); } catch {}
         if (bytes && s.outbox.push(bytes)) {
           if (transfer.length) try { nativeClone(transfer, { transfer }); } catch {}
-          return s.remote.postMessage({ k: 2 });
+          if (!ring(s.outbox) || (WEBKIT && Atomics.compareExchange(s.outbox.w, 4, 0, 1) === 0)) s.remote.postMessage({ k: 2 });
+          return;
         }
       }
       s.webSent = true;

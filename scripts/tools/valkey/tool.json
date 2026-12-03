@@ -36,16 +36,20 @@
     "abi": "node",
     "commands": {
       "valkey-server": {
-        "main": "lib/server.mjs"
+        "main": "lib/server.mjs",
+        "memoryMB": 144
       },
       "redis-server": {
-        "main": "lib/server.mjs"
+        "main": "lib/server.mjs",
+        "memoryMB": 144
       },
       "valkey-cli": {
-        "main": "lib/cli.mjs"
+        "main": "lib/cli.mjs",
+        "memoryMB": 48
       },
       "redis-cli": {
-        "main": "lib/cli.mjs"
+        "main": "lib/cli.mjs",
+        "memoryMB": 48
       }
     },
     "needs": {

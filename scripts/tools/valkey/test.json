@@ -811,6 +811,35 @@
         "--nosuch",
         "1"
       ]
+    },
+    {
+      "name": "keys-many",
+      "sort": true,
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16435"
+        ],
+        "port": 16435
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16435",
+          "EVAL",
+          "for i = 1, 100000 do redis.call('set', 'key:' .. i, i) end return 1",
+          "0"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16435",
+        "KEYS",
+        "*"
+      ]
     }
   ]
 }

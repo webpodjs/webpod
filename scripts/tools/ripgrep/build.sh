@@ -20,6 +20,8 @@ cp "$src/COPYING" "$src/LICENSE-MIT" "$src/UNLICENSE" "$PKG/licenses/"
 # PCRE2's license is the head of its sources (the crate has no LICENCE file of PCRE2's).
 sed -n '1,/^\*\//p' "$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/pcre2-sys-0.2.10 | head -1)/upstream/src/pcre2_compile.c" > "$PKG/licenses/PCRE2-LICENCE"
 node "$TOOLS/common/rust-notice.mjs" "$src" "$PKG/licenses/THIRD-PARTY.md" --features pcre2
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   (cd "$src" && $CARGO build --frozen --profile release-lto --features pcre2)
   cp "$src/target/release-lto/rg" "$NATIVE/rg"

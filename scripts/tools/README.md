@@ -6,10 +6,10 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 
 | Tool | Package | Commands | Upstream | License |
 |---|---|---|---|---|
-| ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT |
+| ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT, BSD-3-Clause WITH PCRE2-exception |
 | jq | `@webpodjs/tool-jq` | `jq` | 1.8.2 (release tarball) | MIT, ICU, BSD-2-Clause |
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
-| coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |
+| coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`,... (uutils, multicall) | 0.13.0 (git tag) | MIT |
 | cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
 | git | `@webpodjs/tool-git` | `git` (local commands; no processes, so no remotes, hooks or editors) | 2.56.1 (release tarball) | GPL-2.0-only and the libraries' |
 | valkey | `@webpodjs/tool-valkey` | `valkey-server`, `valkey-cli` (also as `redis-server`, `redis-cli`) | 9.1.1 (valkey-wasm tag) | BSD-3-Clause, MIT |
@@ -19,8 +19,8 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | duckdb | `@webpodjs/tool-duckdb` | `duckdb` (abi "node": DuckDB's CLI on duckdb-wasm) | 1.4.3 (duckdb-wasm 1.32.0, npm) | MIT and the libraries' |
 
 ```sh
-scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
-node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tarball's wasm against the native build (--native)
+scripts/tools/build.sh <tool> <out> [--native] # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
+node scripts/tools/common/test.mjs <tool> <out> # its test.json: the packed tarball's wasm against the native build (--native)
 ```
 
 ## A tool's directory
@@ -44,8 +44,8 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   `verify`: commands of the native build run afterwards in both work directories, which must succeed and print the
   same (git fsck of the repository the wasm wrote). `hostOnly`: a case only host mode can give as natively (its host
   processes with the wasm: their locks), run by `--project`'s harness only.
-- For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
-  source next to it (Releasing, below).
+- `build.sh` calls `source_offer` where its wasm's part ends (before `--native`'s): what it fetched until then is the
+  package's complete source (Releasing, below).
 
 `common/pack.mjs` writes the package.json, README.md and SOURCES.md (the sources, the recipe at webpod's commit, the
 toolchain, each wasm's sha256) and runs npm pack. Our packages have no npm dependencies.
@@ -82,9 +82,16 @@ ports are the pod's).
 - **`common/webpod-posix.c`**: what wasi-libc lacks that the tools call, answered as a system that cannot do it
   (`system()` fails with ENOSYS: a script must see that its command did not run). A program that calls more of POSIX
   (git) is built with `$WEBPOD_POSIX_CFLAGS`, the declarations of `common/include/` (webpod-posix.h, pwd.h, grp.h,
-  sys/wait.h, termios.h), and gets `webpod-posix-ext.c` from the same library: one user (root, `HOME`), temporary
-  files, its own signals; fork, exec, kill of others, timers and terminals fail; chdir to the real path (wasi-libc
-  keeps `..` in getcwd).
+  sys/wait.h, termios.h), and gets `webpod-posix-ext.c` and `webpod-posix-sig.c` from the same library: one user
+  (root, `HOME`), temporary files, its own signals; fork, exec, kill of others, timers and terminals fail; chdir to
+  the real path (wasi-libc keeps `..` in getcwd).
+- **`common/webpod-wasix-*.c`** (`libwebpod-wasix.a`, `$WEBPOD_WASIX_LIBS`): for a program of wasix-lite (host-exec's
+  runner of WASIX's `wasix_32v1` subset, docs/design/wasix-lite.md), what WASI preview 1 lacks on its imports:
+  `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, a `chdir` the
+  runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
+  the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux. Built with `$WEBPOD_WASIX_CFLAGS` (`common/wasix-include/`: wasi-libc's headers with
+  what its wasip1 target leaves out, sigset_t as musl's, a nonzero O_CLOEXEC) and linked before `$WEBPOD_POSIX` and
+  `$WASI_LIBS`, whose answers for these it replaces. `packages/host-exec/test/fixtures/wxprobe` is its test program.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.
 
@@ -95,13 +102,39 @@ update a new version (`-wp.1`). `.github/workflows/tools.yml` builds and tests e
 `scripts/tools/`) and keeps the tarballs as the run's artifact; publishing is by hand,
 `npm publish <tarball> --access public --tag latest` for each (`-wp.<n>` is a prerelease to npm, so the tag is needed).
 
-GPL software (git, pandoc, ...) is only ever a package of its own, downloaded at run time, with its complete source
-(SOURCES.md, `webpod.source`), never part of webpod's Apache-2.0 packages. Its build.sh calls `source_offer`
-(common/toolchain.sh) with the upstream tarballs it unpacked: `<out>/sources/webpodjs-tool-<name>-<version>-source.tar`
-has them (as fetched, sha256-checked) and the recipe (scripts/tools' build.sh, common/ and the tool's directory, with
-its patches); `TOOLS_CACHE=<its upstream/> scripts/tools/build.sh <name> <out>` rebuilds the same wasm from it. The
-workflow keeps it in the run's artifact with the package, and publishing the package publishes it too: the tar is
-attached to a release of webpod's GitHub repository (`tools/<name>-<version>`), kept as long as that version is on npm.
+Every package's complete source is in the tool sources repository, https://github.com/mirrorange/webpod-tool-sources,
+at `<name>/<version>/` (where `webpod.source` and SOURCES.md link): in `upstream/` what the recipe fetched before its
+`source_offer` (`fetch`, `unpack`: as fetched, sha256-checked; a `fetch_git` tag as its git archive; not the
+toolchains), the recipe (scripts/tools' build.sh and README.md, common/ and the tool's directory, with its patches)
+and the package's SOURCES.md. The build makes it, `<out>/sources/webpodjs-tool-<name>-<version>-source.tar`
+(common/toolchain.sh's `source_tar`: an upstream file over 100 MiB, GitHub's limit for a repository's file, is in
+parts of 95 MiB, `<file>.part-00`, `-01`,..., with `<file>.sha256`: `cat <file>.part-* > <file>`; any other file
+over it fails the build), and `TOOLS_CACHE=<its upstream/> scripts/tools/build.sh <name> <out>` builds the same wasm from it again (a git
+tag is cloned again: its archive is that tree). The workflow keeps it in the run's artifact with the package; it is
+committed to the repository before the package is published, and stays there as long as that version is on npm. GPL
+software (git, php, pandoc,...) is only ever a package of its own, downloaded at run time, never part of webpod's
+Apache-2.0 packages; its SOURCES.md says where its complete corresponding source is.
+
+### Publishing
+
+The packages that go to npm are built at the develop commit that has them, not taken from the tasks that reviewed
+them (the tarball has the commit it was built at):
+
+1. Build every tool there: `.github/workflows/tools.yml` (its run's artifact), or `scripts/tools/build.sh <name> <out>`
+   for each, then `sha256sum webpodjs-tool-*.tgz > SHA256SUMS`.
+2. Compare each with the one its task reviewed: `node scripts/tools/content-digest.mjs <tgz>...` gives a digest of the
+   package's files with the webpod commit taken out (package.json's `build.webpod`, which `build.script` and
+   SOURCES.md repeat); a recipe unchanged since gives the same one. `--files` lists each file's sha256, to see what
+   differs when one does not.
+3. Put each package's sources in the sources repository (`https://github.com/mirrorange/webpod-tool-sources`), in
+   `<name>/<version>/` (`<version>` the package's, `-wp.<n>` included): its `webpod.source` names that directory.
+4. `scripts/tools/publish.sh --dry-run SHA256SUMS <tgz>...`, then without `--dry-run` (`--otp <code>` with npm's
+   two-factor authentication), logged in to npm as a publisher of `@webpodjs` (`npm whoami`; the script reads no
+   token). It checks every tarball before it publishes any: its sha256 (its line in SHA256SUMS), its name and version
+   (`@webpodjs/tool-*`, the file's), its webpod manifest, no install scripts, its directory in the sources repository
+   (a partial clone, `TOOL_SOURCES_REPO` for another) and `webpod.source` naming it. Then each that npm has not got at
+   its version is published (`--access public --tag latest`) and npm's `dist.shasum` and `dist.integrity` checked
+   against the tarball; a version npm has with another tarball stops it, one with the same is skipped.
 
 ## Later
 

@@ -5,7 +5,7 @@ use std::task::Poll;
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
 use crate::image::{ChunkCache, Hash, LazyImage, Manifest, NoCache};
-use crate::memory::SparseMemoryDevice;
+use crate::memory::MemoryBlockDevice;
 
 use super::chunk_cache::{file, subdir};
 use super::js::{await_promise, storage, storage_stalled};
@@ -137,8 +137,7 @@ pub enum DataDevice {
     /// OPFS, one sparse file: pods created before chunked disks.
     Opfs(OpfsBlockDevice),
     Idb(IdbBlockDevice),
-    /// In memory: what is written only (the disk may be gigabytes).
-    Memory(SparseMemoryDevice),
+    Memory(MemoryBlockDevice),
 }
 
 macro_rules! delegate {
@@ -316,13 +315,14 @@ impl PodVolumes {
         let root = LazyImage::new(manifest, fetcher, cache, spec.memory_chunks);
 
         let blocks = spec.data_size / u64::from(DATA_BLOCK);
-        let memory = || DataDevice::Memory(SparseMemoryDevice::new(DATA_BLOCK, blocks));
+        // Sparse: memory for what the guest writes.
+        let memory = || MemoryBlockDevice::try_new(DATA_BLOCK, blocks).map(DataDevice::Memory);
         // The origin's storage did not answer (the OPFS probe, the lock): the data disk in
         // memory too, as with DataBackend::Memory (IndexedDB, the other way, is that storage's).
         if spec.data_backend == DataBackend::Memory || storage_stalled().is_some() {
             return Ok(Self {
                 root,
-                data: memory(),
+                data: memory()?,
                 ephemeral: true,
                 lock: None,
                 timings: steps.done(),
@@ -336,7 +336,7 @@ impl PodVolumes {
                 ))),
                 OnConflict::Ephemeral => Ok(Self {
                     root,
-                    data: memory(),
+                    data: memory()?,
                     ephemeral: true,
                     lock: None,
                     timings: steps.done(),

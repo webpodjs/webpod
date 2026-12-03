@@ -26,6 +26,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 ```ts
 // host -> worker
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
+                                    // memory (and onConflict's ephemeral): sparse, memory for what is written
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
   shareTabs?: true }, // another tab holds the workspace: served by it (src/tabs.js), else
@@ -78,7 +79,9 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // as snapshot name; downloads only the chunks the store lacks
                                          // (its RAM, downloaded or read back from the store, stays in
                                          // memory for prefetch-memory; what was downloaded is stored
-                                         // 3 s after restore-memory, or on stop)
+                                         // 3 s after restore-memory, or on stop; from 5 s into the
+                                         // import as it arrives, which a later import does not
+                                         // download again)
 // info = { name, created (ms), volumes: { data, workspace?, p9?, ram?, devstate? } (manifest ids),
 // meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline,... } }
 { type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage
@@ -92,6 +95,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "workspace-held" } // a "shared" workspace taken over: this tab holds it, serves host sessions
 { type: "step", text } // init's step ("init: volumes",...): what a "no reply to init" names
 { type: "storage-stalled", what, ms, advice } // a storage call pending long after init, below
+{ type: "download", bytes } // all this Worker's fetches downloaded so far (image chunks, a boot
+                                         // snapshot's import, manifests), at most every 250 ms while it
+                                         // grows: the SDK waits on a boot snapshot's import and the agent's
+                                         // hello while it does
 ```
 
 The site's storage not answering: WebKit's storage of a site left inconsistent (its website data deleted in

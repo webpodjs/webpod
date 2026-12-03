@@ -2,7 +2,7 @@ import type { NetPortSink } from "../net/protocol.js";
 import { type NetworkOptions, workerNetworkConfig } from "../net/options.js";
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
-import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import { hiddenNote, progressTimeout, visibleDeadline, visibleTimeout } from "../timers.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
 import type { HostIdentity, HostSession } from "../host-exec/protocol.js";
 import { RING_HEADER_SIZE, initRing } from "./ring.js";
@@ -35,6 +35,8 @@ export interface DeviceWorkerOptions {
 
 type Reply = { type: string; [k: string]: unknown };
 
+const mb = (n: number) => (n / 1e6).toFixed(1);
+
 /** A host-side device Worker speaking docs/host-engine.md §4 (attach / ready / stop). */
 export class DeviceWorker {
   readonly #worker: DeviceWorkerLike;
@@ -43,6 +45,8 @@ export class DeviceWorker {
   #error: WebPodError | undefined;
   /** What the Worker last said it is doing (`{ type: "step", text }`), until a reply: a "no reply" error names it. */
   #step = "";
+  #downloaded = 0;
+  readonly #downloads = new Set<() => void>();
 
   constructor(
     readonly url: string,
@@ -59,7 +63,10 @@ export class DeviceWorker {
       const msg = data as Reply;
       if (msg.type === "log") options.onLog?.(String(msg.level ?? "info"), String(msg.text ?? ""));
       else if (msg.type === "step") this.#step = String(msg.text ?? "");
-      else if (msg.type === "error") {
+      else if (msg.type === "download") {
+        this.#downloaded = Number(msg.bytes ?? 0);
+        for (const l of this.#downloads) l();
+      } else if (msg.type === "error") {
         // "<request type>: ..." fails that request only; anything else means the Worker is broken.
         const message = String(msg.message ?? "error");
         // A host session's error names its client (e.g. a second tab cannot open one).
@@ -90,15 +97,47 @@ export class DeviceWorker {
     this.#worker.postMessage(message, transfer);
   }
 
-  /** Posts `message` and resolves with the first reply `match` accepts. */
-  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = []): Promise<Reply> {
+  /** Bytes the Worker downloaded so far, as it reports them (`download` messages: the FS Worker's). */
+  get downloaded(): number {
+    return this.#downloaded;
+  }
+
+  /** Calls `listener` whenever the Worker reports that its downloads made progress; returns the unsubscribe function. */
+  onDownload(listener: () => void): () => void {
+    this.#downloads.add(listener);
+    return () => this.#downloads.delete(listener);
+  }
+
+  /**
+   * Posts `message` and resolves with the first reply `match` accepts. With `downloadStallMs` the request is a
+   * download (a boot snapshot's import): it fails only once the Worker's downloads made no progress for that
+   * long, instead of after the Worker's timeoutMs.
+   */
+  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = [], options: { downloadStallMs?: number } = {}): Promise<Reply> {
     if (this.#error) return Promise.reject(this.#error);
     return new Promise<Reply>((resolve, reject) => {
-      const cancel = visibleTimeout(this.#timeoutMs, (hidden) => {
-        this.#waiters.delete(waiter);
-        const step = this.#step ? ` (its last step: ${this.#step})` : "";
-        reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${(message as Reply).type}${step}${hiddenNote(hidden)}`));
-      });
+      const type = (message as Reply).type;
+      const stallMs = options.downloadStallMs;
+      let cancel: () => void;
+      if (stallMs === undefined) {
+        cancel = visibleTimeout(this.#timeoutMs, (hidden) => {
+          this.#waiters.delete(waiter);
+          const step = this.#step ? ` (its last step: ${this.#step})` : "";
+          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${type}${step}${hiddenNote(hidden)}`));
+        });
+      } else {
+        const from = this.#downloaded;
+        const watch = progressTimeout(stallMs, stallMs, (hidden) => {
+          unsubscribe();
+          this.#waiters.delete(waiter);
+          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: ${type}: its download made no progress for ${Math.round(stallMs / 1000)} s (${mb(this.#downloaded - from)} MB downloaded)${hiddenNote(hidden)}`));
+        });
+        const unsubscribe = this.onDownload(watch.progress);
+        cancel = () => {
+          watch.cancel();
+          unsubscribe();
+        };
+      }
       const waiter = {
         type: String((message as Reply).type),
         client: (message as Reply).client,

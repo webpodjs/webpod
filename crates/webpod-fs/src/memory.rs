@@ -1,29 +1,61 @@
+use std::collections::BTreeMap;
+
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
 
-/// A RAM-backed block device. Used for tests, scratch disks and as a reference backend.
-#[derive(Debug, Clone)]
+/// What a [`MemoryBlockDevice`] allocates its memory in, bytes.
+const CHUNK: usize = 64 * 1024;
+
+/// A RAM-backed block device. Used for tests, scratch disks and as a reference backend, and for a data disk kept in
+/// memory (the FS Worker's `dataBackend: "memory"`, a second tab's `onConflict: "ephemeral"`). Sparse: its memory is in
+/// chunks of 64 KiB, each allocated by the first write of something else than zeros to it; the rest reads as zeros
+/// (a 2 GiB disk was one allocation, past wasm32's `isize::MAX`, which panicked the FS Worker, and a smaller one
+/// was zeroed whole up front). A chunk that cannot be allocated fails the write with [`Error::NoSpace`].
+#[derive(Clone)]
 pub struct MemoryBlockDevice {
     block_size: u32,
-    data: Vec<u8>,
+    num_blocks: u64,
+    chunks: BTreeMap<u64, Box<[u8]>>,
     read_only: bool,
+}
+
+impl core::fmt::Debug for MemoryBlockDevice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MemoryBlockDevice")
+            .field("block_size", &self.block_size)
+            .field("num_blocks", &self.num_blocks)
+            .field("allocated", &self.allocated())
+            .field("read_only", &self.read_only)
+            .finish()
+    }
 }
 
 impl MemoryBlockDevice {
     /// A zero-filled device of `num_blocks` blocks of `block_size` bytes.
     ///
-    /// Panics if `block_size` is not a power of two of at least 512.
+    /// Panics if `block_size` is not a power of two of at least 512, or if the device's size in bytes does not fit
+    /// a u64 ([`Self::try_new`] says so instead).
     pub fn new(block_size: u32, num_blocks: u64) -> Self {
+        Self::try_new(block_size, num_blocks).expect("memory device")
+    }
+
+    /// [`Self::new`], an error for a device whose size in bytes does not fit a u64.
+    pub fn try_new(block_size: u32, num_blocks: u64) -> Result<Self> {
         assert!(
             block_size >= 512 && block_size.is_power_of_two(),
             "bad block size {block_size}"
         );
-        let len = usize::try_from(num_blocks * u64::from(block_size)).expect("device too large");
-        Self {
-            block_size,
-            data: vec![0; len],
-            read_only: false,
+        if num_blocks.checked_mul(u64::from(block_size)).is_none() {
+            return Err(Error::Io(format!(
+                "a memory device of {num_blocks} blocks of {block_size} bytes is too large"
+            )));
         }
+        Ok(Self {
+            block_size,
+            num_blocks,
+            chunks: BTreeMap::new(),
+            read_only: false,
+        })
     }
 
     /// A device holding `data`, which must be a whole number of blocks.
@@ -38,44 +70,112 @@ impl MemoryBlockDevice {
                 block_size,
             });
         }
-        Ok(Self {
-            block_size,
-            data,
-            read_only: false,
-        })
+        let mut dev = Self::try_new(block_size, (data.len() / block_size as usize) as u64)?;
+        dev.write_at(0, &data)?;
+        Ok(dev)
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.data
+    /// Its bytes, the zeros of the chunks never written included.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0; self.len() as usize];
+        self.read_at(0, &mut out);
+        out
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.data
+    /// Bytes of memory its chunks hold.
+    pub fn allocated(&self) -> u64 {
+        (self.chunks.len() * CHUNK) as u64
     }
 
-    fn byte_range(&self, lba: u64, len: usize) -> Result<core::ops::Range<usize>> {
+    /// Its size in bytes (fits a u64: `try_new`).
+    fn len(&self) -> u64 {
+        self.num_blocks * u64::from(self.block_size)
+    }
+
+    fn byte_offset(&self, lba: u64, len: usize) -> Result<u64> {
         self.geometry().check(lba, len)?;
-        let start = (lba * u64::from(self.block_size)) as usize;
-        Ok(start..start + len)
+        Ok(lba * u64::from(self.block_size))
     }
+
+    /// The chunks of bytes `offset..offset + len`: (chunk, offset in it, offset in the range, length).
+    fn pieces(offset: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize, usize)> {
+        let mut done = 0;
+        core::iter::from_fn(move || {
+            if done == len {
+                return None;
+            }
+            let at = offset + done as u64;
+            let (chunk, inner) = (at / CHUNK as u64, (at % CHUNK as u64) as usize);
+            let n = (CHUNK - inner).min(len - done);
+            let piece = (chunk, inner, done, n);
+            done += n;
+            Some(piece)
+        })
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) {
+        for (chunk, inner, at, n) in Self::pieces(offset, buf.len()) {
+            match self.chunks.get(&chunk) {
+                Some(c) => buf[at..at + n].copy_from_slice(&c[inner..inner + n]),
+                None => buf[at..at + n].fill(0),
+            }
+        }
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        for (chunk, inner, at, n) in Self::pieces(offset, data.len()) {
+            let piece = &data[at..at + n];
+            let c = match self.chunks.entry(chunk) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                // Zeros where nothing was written: nothing to keep.
+                std::collections::btree_map::Entry::Vacant(_) if piece.iter().all(|&b| b == 0) => {
+                    continue;
+                }
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(zeroed_chunk()?),
+            };
+            c[inner..inner + n].copy_from_slice(piece);
+        }
+        Ok(())
+    }
+
+    /// Zeros bytes `offset..offset + len`: the chunks they cover whole (the last one up to the device's end) are freed.
+    fn zero_at(&mut self, offset: u64, len: usize) {
+        let end = self.len();
+        for (chunk, inner, _, n) in Self::pieces(offset, len) {
+            if inner == 0 && (n == CHUNK || chunk * CHUNK as u64 + n as u64 == end) {
+                self.chunks.remove(&chunk);
+            } else if let Some(c) = self.chunks.get_mut(&chunk) {
+                c[inner..inner + n].fill(0);
+            }
+        }
+    }
+}
+
+/// A chunk of zeros, or [`Error::NoSpace`] when the memory cannot hold another one.
+fn zeroed_chunk() -> Result<Box<[u8]>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(CHUNK)
+        .map_err(|_| Error::NoSpace("out of memory for an in-memory disk's chunk".into()))?;
+    v.resize(CHUNK, 0);
+    Ok(v.into_boxed_slice())
 }
 
 impl BlockDevice for MemoryBlockDevice {
     fn geometry(&self) -> Geometry {
         Geometry {
             block_size: self.block_size,
-            num_blocks: (self.data.len() / self.block_size as usize) as u64,
+            num_blocks: self.num_blocks,
             read_only: self.read_only,
         }
     }
 
     async fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
-        let r = self.byte_range(lba, buf.len())?;
-        buf.copy_from_slice(&self.data[r]);
+        let offset = self.byte_offset(lba, buf.len())?;
+        self.read_at(offset, buf);
         Ok(())
     }
 
@@ -83,9 +183,8 @@ impl BlockDevice for MemoryBlockDevice {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        let r = self.byte_range(lba, buf.len())?;
-        self.data[r].copy_from_slice(buf);
-        Ok(())
+        let offset = self.byte_offset(lba, buf.len())?;
+        self.write_at(offset, buf)
     }
 
     async fn flush(&mut self) -> Result<()> {
@@ -102,137 +201,11 @@ impl BlockDevice for MemoryBlockDevice {
             return Err(Error::OutOfRange {
                 lba,
                 blocks,
-                num_blocks: self.geometry().num_blocks,
-            });
-        };
-        let r = self.byte_range(lba, len)?;
-        self.data[r].fill(0);
-        Ok(())
-    }
-
-    /// Discarded blocks read as zeros here.
-    async fn write_zeroes(&mut self, lba: u64, blocks: u64) -> Result<()> {
-        self.discard(lba, blocks).await
-    }
-}
-
-/// Chunk of a [`SparseMemoryDevice`].
-const SPARSE_CHUNK: usize = 64 * 1024;
-
-/// A RAM-backed block device that holds only the chunks written to (64 KiB each) and reads zeros
-/// elsewhere: a large scratch disk (a pod's data disk kept in memory, which mkfs and the guest
-/// write here and there) costs what it holds, where [`MemoryBlockDevice`] allocates all of it (a
-/// 2 GiB data disk does not fit a wasm32 heap next to the rest).
-#[derive(Debug)]
-pub struct SparseMemoryDevice {
-    block_size: u32,
-    num_blocks: u64,
-    chunks: Vec<Option<Box<[u8]>>>,
-}
-
-impl SparseMemoryDevice {
-    /// A zero-filled device of `num_blocks` blocks of `block_size` bytes.
-    ///
-    /// Panics if `block_size` is not a power of two from 512 to 64 KiB.
-    pub fn new(block_size: u32, num_blocks: u64) -> Self {
-        assert!(
-            block_size >= 512
-                && block_size.is_power_of_two()
-                && block_size as usize <= SPARSE_CHUNK,
-            "bad block size {block_size}"
-        );
-        let bytes = num_blocks * u64::from(block_size);
-        let n = usize::try_from(bytes.div_ceil(SPARSE_CHUNK as u64)).expect("device too large");
-        Self {
-            block_size,
-            num_blocks,
-            chunks: (0..n).map(|_| None).collect(),
-        }
-    }
-
-    /// Bytes held: the chunks written to.
-    pub fn held(&self) -> usize {
-        self.chunks.iter().filter(|c| c.is_some()).count() * SPARSE_CHUNK
-    }
-
-    /// The pieces of `len` bytes from block `lba`, after checking the range: (chunk, offset in
-    /// it, range in the caller's buffer).
-    fn pieces(
-        &self,
-        lba: u64,
-        len: usize,
-    ) -> Result<impl Iterator<Item = (usize, usize, core::ops::Range<usize>)>> {
-        self.geometry().check(lba, len)?;
-        let start = lba * u64::from(self.block_size);
-        let mut done = 0;
-        Ok(std::iter::from_fn(move || {
-            if done == len {
-                return None;
-            }
-            let at = start + done as u64;
-            let (chunk, off) = (
-                (at / SPARSE_CHUNK as u64) as usize,
-                (at % SPARSE_CHUNK as u64) as usize,
-            );
-            let n = (SPARSE_CHUNK - off).min(len - done);
-            done += n;
-            Some((chunk, off, done - n..done))
-        }))
-    }
-}
-
-impl BlockDevice for SparseMemoryDevice {
-    fn geometry(&self) -> Geometry {
-        Geometry {
-            block_size: self.block_size,
-            num_blocks: self.num_blocks,
-            read_only: false,
-        }
-    }
-
-    async fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
-        for (chunk, off, r) in self.pieces(lba, buf.len())? {
-            match &self.chunks[chunk] {
-                Some(c) => buf[r.clone()].copy_from_slice(&c[off..off + r.len()]),
-                None => buf[r].fill(0),
-            }
-        }
-        Ok(())
-    }
-
-    async fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
-        let pieces: Vec<_> = self.pieces(lba, buf.len())?.collect();
-        for (chunk, off, r) in pieces {
-            let c = self.chunks[chunk].get_or_insert_with(|| vec![0; SPARSE_CHUNK].into());
-            c[off..off + r.len()].copy_from_slice(&buf[r]);
-        }
-        Ok(())
-    }
-
-    async fn flush(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Chunks discarded whole are freed.
-    async fn discard(&mut self, lba: u64, blocks: u64) -> Result<()> {
-        let len = usize::try_from(blocks)
-            .ok()
-            .and_then(|b| b.checked_mul(self.block_size as usize));
-        let Some(len) = len else {
-            return Err(Error::OutOfRange {
-                lba,
-                blocks,
                 num_blocks: self.num_blocks,
             });
         };
-        let pieces: Vec<_> = self.pieces(lba, len)?.collect();
-        for (chunk, off, r) in pieces {
-            if r.len() == SPARSE_CHUNK {
-                self.chunks[chunk] = None;
-            } else if let Some(c) = &mut self.chunks[chunk] {
-                c[off..off + r.len()].fill(0);
-            }
-        }
+        let offset = self.byte_offset(lba, len)?;
+        self.zero_at(offset, len);
         Ok(())
     }
 
@@ -249,41 +222,6 @@ mod tests {
     use crate::testutil::block_on;
 
     #[test]
-    fn sparse_holds_what_is_written() {
-        // 2 GiB: nothing allocated until written.
-        let mut dev = SparseMemoryDevice::new(4096, (2u64 << 30) / 4096);
-        assert_eq!(dev.held(), 0);
-        let mut buf = vec![9; 8192];
-        block_on(dev.read(100, &mut buf)).unwrap();
-        assert!(buf.iter().all(|&b| b == 0));
-        // Across a chunk boundary (blocks 15 and 16 of 4 KiB: chunks 0 and 1).
-        let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
-        block_on(dev.write(15, &data)).unwrap();
-        assert_eq!(dev.held(), 2 * SPARSE_CHUNK);
-        block_on(dev.read(15, &mut buf)).unwrap();
-        assert_eq!(buf, data);
-        let mut one = vec![9; 4096];
-        block_on(dev.read(14, &mut one)).unwrap();
-        assert!(one.iter().all(|&b| b == 0));
-        // The last block, and past it.
-        block_on(dev.write(dev.num_blocks - 1, &[7; 4096])).unwrap();
-        assert!(matches!(
-            block_on(dev.write(dev.num_blocks, &[7; 4096])),
-            Err(Error::OutOfRange { .. })
-        ));
-        // A discard of a whole chunk frees it (chunk 0), of part of one zeroes that part (chunk 1).
-        block_on(dev.discard(0, 16)).unwrap();
-        block_on(dev.discard(16, 1)).unwrap();
-        assert_eq!(dev.held(), 2 * SPARSE_CHUNK);
-        block_on(dev.read(15, &mut buf)).unwrap();
-        assert!(buf.iter().all(|&b| b == 0));
-        assert!(matches!(
-            block_on(dev.discard(dev.num_blocks - 1, 2)),
-            Err(Error::OutOfRange { .. })
-        ));
-    }
-
-    #[test]
     fn read_write_roundtrip() {
         let mut dev = MemoryBlockDevice::new(512, 8);
         let data: Vec<u8> = (0..1024).map(|i| i as u8).collect();
@@ -291,7 +229,7 @@ mod tests {
         let mut buf = vec![0; 1024];
         block_on(dev.read(3, &mut buf)).unwrap();
         assert_eq!(buf, data);
-        assert_eq!(&dev.as_bytes()[3 * 512..5 * 512], &data[..]);
+        assert_eq!(&dev.to_bytes()[3 * 512..5 * 512], &data[..]);
     }
 
     #[test]
@@ -330,7 +268,7 @@ mod tests {
         // 2.4 MiB: the default write_zeroes path writes 1 MiB at a time.
         let mut dev = MemoryBlockDevice::from_bytes(4096, vec![7; 600 * 4096]).unwrap();
         block_on(crate::device::fill_zeroes(&mut dev, 3, 590)).unwrap();
-        let b = dev.as_bytes();
+        let b = dev.to_bytes();
         assert!(b[..3 * 4096].iter().all(|&x| x == 7));
         assert!(b[3 * 4096..593 * 4096].iter().all(|&x| x == 0));
         assert!(b[593 * 4096..].iter().all(|&x| x == 7));
@@ -339,15 +277,16 @@ mod tests {
             Err(Error::OutOfRange { .. })
         ));
         block_on(dev.write_zeroes(0, 600)).unwrap();
-        assert!(dev.as_bytes().iter().all(|&x| x == 0));
+        assert!(dev.to_bytes().iter().all(|&x| x == 0));
+        assert_eq!(dev.allocated(), 0, "zeroed chunks are freed");
     }
 
     #[test]
     fn discard_zeroes() {
         let mut dev = MemoryBlockDevice::from_bytes(512, vec![7; 2048]).unwrap();
         block_on(dev.discard(1, 2)).unwrap();
-        assert!(dev.as_bytes()[512..1536].iter().all(|&b| b == 0));
-        assert!(dev.as_bytes()[..512].iter().all(|&b| b == 7));
+        assert!(dev.to_bytes()[512..1536].iter().all(|&b| b == 0));
+        assert!(dev.to_bytes()[..512].iter().all(|&b| b == 7));
     }
 
     #[test]
@@ -439,5 +378,64 @@ mod tests {
                 buf: vec![1; 512]
             }
         );
+    }
+    #[test]
+    fn a_2_gib_device_and_larger_are_sparse() {
+        // 2 GiB: one allocation of that size was past wasm32's isize::MAX.
+        for blocks in [1u64 << 19, 1 << 22] {
+            let mut dev = MemoryBlockDevice::try_new(4096, blocks).unwrap();
+            assert_eq!(dev.geometry().num_blocks, blocks);
+            assert_eq!(dev.allocated(), 0);
+            let last = blocks - 1;
+            block_on(dev.write(0, &[1; 4096])).unwrap();
+            block_on(dev.write(last, &[2; 4096])).unwrap();
+            // a write across two chunks (64 KiB each)
+            block_on(dev.write(15, &[3; 2 * 4096])).unwrap();
+            assert_eq!(dev.allocated(), 3 * CHUNK as u64);
+            let mut buf = vec![9; 4096];
+            block_on(dev.read(last, &mut buf)).unwrap();
+            assert_eq!(buf, vec![2; 4096]);
+            block_on(dev.read(blocks / 2, &mut buf)).unwrap();
+            assert_eq!(buf, vec![0; 4096], "never written: zeros");
+            let mut two = vec![9; 3 * 4096];
+            block_on(dev.read(14, &mut two)).unwrap();
+            assert!(two[..4096].iter().all(|&b| b == 0) && two[4096..].iter().all(|&b| b == 3));
+            assert!(matches!(
+                block_on(dev.read(blocks, &mut buf)),
+                Err(Error::OutOfRange { .. })
+            ));
+            // zeros written where nothing is: nothing allocated
+            block_on(dev.write(blocks / 2, &[0; 4096])).unwrap();
+            assert_eq!(dev.allocated(), 3 * CHUNK as u64);
+            // a discard frees the chunks it covers whole, zeroes the others' part
+            block_on(dev.discard(0, 32)).unwrap();
+            assert_eq!(dev.allocated(), CHUNK as u64);
+            block_on(dev.read(15, &mut buf)).unwrap();
+            assert_eq!(buf, vec![0; 4096]);
+        }
+    }
+
+    #[test]
+    fn a_device_too_large_to_address_is_an_error() {
+        assert!(matches!(
+            MemoryBlockDevice::try_new(4096, u64::MAX / 2),
+            Err(Error::Io(_))
+        ));
+        let mut dev = MemoryBlockDevice::try_new(512, u64::MAX / 512).unwrap();
+        let mut buf = vec![0; 512];
+        block_on(dev.read(u64::MAX / 512 - 1, &mut buf)).unwrap();
+        block_on(dev.write(u64::MAX / 512 - 1, &[5; 512])).unwrap();
+        block_on(dev.read(u64::MAX / 512 - 1, &mut buf)).unwrap();
+        assert_eq!(buf, vec![5; 512]);
+    }
+
+    #[test]
+    fn from_bytes_keeps_no_zero_chunks() {
+        let mut data = vec![0u8; 4 * CHUNK + 4096];
+        data[CHUNK + 7] = 1;
+        data[4 * CHUNK + 10] = 2;
+        let dev = MemoryBlockDevice::from_bytes(4096, data.clone()).unwrap();
+        assert_eq!(dev.allocated(), 2 * CHUNK as u64);
+        assert_eq!(dev.to_bytes(), data);
     }
 }

@@ -6,6 +6,9 @@
  * pool), then started once. A top-level process reports on the Worker itself; a child of another
  * host process on the MessagePort it was started with (its owner: the parent Worker, or the
  * controller for spawnSync and guest children).
+ *
+ * A wasm child (ChildSpec runner "wasi") is a Worker of host-exec's dist/wasi-worker.js instead: the same boot and
+ * start (start's wasm: the module), no node in it.
  */
 
 /** One 9P session of the FS Worker's workspace. */
@@ -75,6 +78,8 @@ export interface BootMessage {
   options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; asyncBatches?: boolean; debug?: boolean };
   /** A worker_threads thread of a process (ThreadSpec), booted as one. */
   thread?: { tid: number; name: string };
+  /** The controller starts wasm children on dist/wasi-worker.js (ChildSpec runner "wasi"): the route may pick them. */
+  wasi?: boolean;
 }
 
 /**
@@ -101,6 +106,11 @@ export interface StartMessage {
   stdin: SharedArrayBuffer | null;
   /** Owner of a child process; absent for a top-level one. */
   port?: MessagePort;
+  /** A wasi Worker's program: its module's path (argv is the program's, argv[0] included). */
+  wasm?: string;
+  /** A wasi Worker's program: the MB its tool's manifest declares (memoryMB), reserved before it starts, and for whom. */
+  memoryMB?: number;
+  what?: string;
   /** Fallback tables' patterns: node children whose script they name run in the guest (spawn-route.js listedIn). */
   guest?: string[];
   /** A child with an IPC channel (fork): its fd (NODE_CHANNEL_FD), carried on `port` as ipc / ipc-end messages. */
@@ -121,6 +131,8 @@ export interface StartMessage {
   outCredit?: SharedArrayBuffer;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
+  /** A WASIX program's wasm thread (a wasi Worker, wasix-thread): its program comes on `port` from the process. */
+  wasixThread?: boolean;
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -139,7 +151,7 @@ export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 export interface ChildSpec {
   pid: number;
   ppid: number;
-  runner: "node" | "guest";
+  runner: "node" | "wasi" | "guest";
   file: string;
   argv: string[];
   env: Record<string, string>;
@@ -151,6 +163,11 @@ export interface ChildSpec {
   ipc?: number;
   /** node children: fds 3 and up (spawn's stdio), each with the pipe of what comes in on it (see FdPipe). */
   fds?: FdPipe[];
+  /** wasi children: the module's path. */
+  wasm?: string;
+  /** wasi children: the memory their tool's manifest declares, and what they are (its reserve's words). */
+  memoryMB?: number;
+  what?: string;
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */
@@ -264,6 +281,11 @@ export type WorkerToPage =
   | ({ type: "thread" } & ThreadSpec)
   | { type: "thread-end"; tid: number }
   /**
+   * A WASIX program's process (a wasi Worker, host-exec's wasi-worker.js): start its wasm thread, a wasi Worker
+   * with the process's pid and sessions of its own, which ends with it (or at thread-end); `port` goes to its start.
+   */
+  | { type: "wasix-thread"; tid: number; port: MessagePort }
+  /**
    * WebCrypto calls the page runs while the process blocks on ctl for their CryptoResult (host-exec's impl-crypto.js:
    * what node does synchronously, createSign, crypto.sign, generateKeyPairSync, publicEncrypt, ...).
    */
@@ -275,8 +297,14 @@ export type WorkerToPage =
    */
   | { type: "asset"; name: string };
 
-/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd). */
-export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm"];
+/**
+ * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
+ * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
+ */
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-prisma-engine.js", "host-node-coverage.js"];
+
+/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
+export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
 
 /** An asset message's answer in ctl, in the layout of a SyncResult: its bytes as the one segment, or why there are none. */
 export type AssetResult = { size: number } | { error: string };
