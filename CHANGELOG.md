@@ -257,6 +257,18 @@ every commit.
 
 ### Changed
 
+- **Output nothing reads no longer holds a process up; `pod.exec` has a `maxBuffer`**: a guest process
+  whose stdout or stderr the app did not read stopped once 256 KB of it waited (the agent's window), one whose stdout
+  alone the app read stopped on its stderr, and a host process's output piled up in the page without end. Now a stream
+  nothing reads (no reader, or its reader released) keeps the last `outputBuffer` bytes, 1 MiB by default
+  (`SpawnOptions.outputBuffer`, `Pod.boot({ outputBuffer })`), and drops the older ones: `p.dropped` counts them,
+  `exit` carries them when not zero, and a process's first drop logs a warning. From a stream that is read nothing is
+  dropped: the process waits while `outputBuffer` is not read, a host process too (it never waited for the app). An app
+  that waits for `exit` before it reads gets the last `outputBuffer` bytes: use `pod.exec`, or a larger
+  `outputBuffer` (`Infinity` keeps all). `pod.exec` collects 16 MiB of each stream at most (`maxBuffer`): past it the
+  process is killed and `exec` rejects with `ENOBUFS`, as node's `exec`; `truncate: "tail"` keeps the last bytes
+  instead (the SDK README, "Output"). The same in an execution origin, where the app's page holds the buffer.
+
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
   preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of
@@ -298,8 +310,8 @@ every commit.
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory
   limit), and `pipe()` of a big file into a child that did not read held all of it. Now a writer waits once 1 MB is not
   taken, as a full pipe's on Linux (a Linux pipe: 64 KB); the guest shim's processes wait for the guest's reader. A
-  process the app started (`pod.spawn`, `pod.exec`) does not wait for the app's reads, as before (`docs/host-exec.md`,
-  "Differences from node in the guest").
+  process the app started (`pod.spawn`, `pod.exec`) waits for the app's reader as a guest one does (under
+  Changed).
 
 - **A host process's output after its reader cancelled**: `pod.spawn`'s host processes went on
   writing into the cancelled stream, and each later chunk threw a TypeError in the page ("Controller is already
