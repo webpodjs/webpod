@@ -560,6 +560,24 @@ test("wasm children: runner wasi is a Worker of wasi-worker.js next to workerUrl
   await pod.dispose();
 });
 
+test("a WASIX program's wasm thread: wasix-thread boots a wasi Worker of the process, retired at thread-end or with it", async () => {
+  const be = backend();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers(), urls = [];
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: (u) => (urls.push(u), workers.create()), preflight: ok, pool: 0 } });
+  const r = await pod.exec("node", js(["wasixThread"]));
+  const { self, thread } = JSON.parse(r.stdout);
+  // the process's pid, its own sessions (no node lib, no socket), its program to come on the port (no argv)
+  assert.deepEqual(thread, { pid: self, ppid: thread.ppid, uid: 0, argv: [], mounts: ["/workspace"], wasi: null, net: false, sources: false });
+  assert.deepEqual(urls, ["https://hx.test/host-exec/worker.js", "https://hx.test/host-exec/wasi-worker.js"]);
+  await until(() => workers.made[1].terminated);
+  // one it does not end ends with its process
+  const r2 = await pod.exec("node", js(["wasixThread", false]));
+  assert.equal(JSON.parse(r2.stdout).thread.mounts.length, 1);
+  await until(() => workers.made.length === 4 && workers.made[3].terminated);
+  await pod.dispose();
+});
+
 test("npm and npx run node with their cli", async () => {
   const { pod } = await boot();
   assert.equal((await pod.exec("npm", ["install", "--no-audit"])).stdout, "npm install --no-audit\n");

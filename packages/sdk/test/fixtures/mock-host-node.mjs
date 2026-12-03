@@ -66,6 +66,11 @@ async function run(m) {
     // A detached child's end goes to the controller too (host-exec's worker.js).
     if (m.port && m.detached && (x.type === "exit" || x.type === "fallback")) parentPort.postMessage({ type: "detached-exit" });
   };
+  // A WASIX program's wasm thread: says on its port what it was booted and started with.
+  if (m.wasixThread) {
+    m.port.postMessage({ pid: m.pid, ppid: m.ppid, uid: m.uid, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), wasi: boot.wasi ?? null, net: !!boot.net, sources: !!boot.sources });
+    return;
+  }
   // A worker_threads thread (boot.thread): answers the first message on its environment port with what it was
   // started with, then exits with code 3 (or hangs, for "thread-hang" threads).
   if (boot.thread) {
@@ -314,6 +319,16 @@ async function run(m) {
       }
       env.port1.close();
       ctl.port1.close();
+    }
+    else if (op === "wasixThread") {
+      // A WASIX program's process: starts its wasm thread, prints what the thread says and its own pid, then
+      // ends it (thread-end) unless [op, false].
+      const ch = new MessageChannel();
+      parentPort.postMessage({ type: "wasix-thread", tid: 1, port: ch.port2 }, [ch.port2]);
+      const got = await new Promise((r) => ch.port1.once("message", r));
+      out(1, JSON.stringify({ self: m.pid, thread: got }) + "\n");
+      if (x[0] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
+      ch.port1.close();
     }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {

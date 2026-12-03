@@ -82,9 +82,16 @@ ports are the pod's).
 - **`common/webpod-posix.c`**: what wasi-libc lacks that the tools call, answered as a system that cannot do it
   (`system()` fails with ENOSYS: a script must see that its command did not run). A program that calls more of POSIX
   (git) is built with `$WEBPOD_POSIX_CFLAGS`, the declarations of `common/include/` (webpod-posix.h, pwd.h, grp.h,
-  sys/wait.h, termios.h), and gets `webpod-posix-ext.c` from the same library: one user (root, `HOME`), temporary
-  files, its own signals; fork, exec, kill of others, timers and terminals fail; chdir to the real path (wasi-libc
-  keeps `..` in getcwd).
+  sys/wait.h, termios.h), and gets `webpod-posix-ext.c` and `webpod-posix-sig.c` from the same library: one user
+  (root, `HOME`), temporary files, its own signals; fork, exec, kill of others, timers and terminals fail; chdir to
+  the real path (wasi-libc keeps `..` in getcwd).
+- **`common/webpod-wasix-*.c`** (`libwebpod-wasix.a`, `$WEBPOD_WASIX_LIBS`): for a program of wasix-lite (host-exec's
+  runner of WASIX's `wasix_32v1` subset, docs/design/wasix-lite.md), what WASI preview 1 lacks on its imports:
+  `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, a `chdir` the
+  runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
+  the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux. Built with `$WEBPOD_WASIX_CFLAGS` (`common/wasix-include/`: wasi-libc's headers with
+  what its wasip1 target leaves out, sigset_t as musl's, a nonzero O_CLOEXEC) and linked before `$WEBPOD_POSIX` and
+  `$WASI_LIBS`, whose answers for these it replaces. `packages/host-exec/test/fixtures/wxprobe` is its test program.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.
 

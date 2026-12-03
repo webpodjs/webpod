@@ -151,25 +151,28 @@ not taken (a toolchain of its own, fork-based parts).
 ### 4.1 Process side and wasm thread
 
 ```text
-controller (page) <-protocol 1-> light Worker: the process (event loop) <-SAB-> thread Worker: the wasm
-                                      children's ports, net-client, signals 9P sessions (single-threaded)
-                                      the reply and doorbell buffers createWasi + wasix-lite
+controller (page) <-protocol 1-> light Worker: the process (event loop) <-port, SAB-> thread Worker: the wasm
+                  <-protocol 1-> children's ports, net-client, signals 9P sessions of its own
+                                      the word, the reply and doorbell buffers createWasi + wasix-lite
 ```
 
 - The controller starts a light Worker for a route of kind `wasi`. If `WebAssembly.Module.imports`
-  names `wasix_32v1`, the light Worker starts a thread Worker (`wasix-thread.js`, a module Worker) and hands it the
-  Module, its 9P sessions' rings (SharedArrayBuffers: the light Worker no longer uses them), the stdin pipe, start's
-  argv, env, cwd and tty, and a channel buffer; else it runs the module itself, as does.
+  names `wasix_32v1`, the light Worker asks the controller for its thread (`wasix-thread`): another
+  `wasi-worker.js` Worker the controller boots as a thread of the process, as a `worker_threads` thread (the process's
+  pid, 9P sessions of its own: a P9Vfs and its fids live in one Worker), starts with a port and ends with the process.
+  On the port the light Worker sends it the Module, the stdin pipe, start's argv, env, cwd, ids and tty, the output's
+  credit and the process's word (below); else it runs the module itself, as does.
 - A call the wasm thread cannot answer alone (spawn, join, a socket, a signal, a child's pipe that needs a pump)
   is `postMessage` to the process side, then `Atomics.wait` on the thread's slot of the channel buffer, which
   the process side fills (result, errno, data) and notifies. The process side never waits: what it waits for
-  (a connection, a child's exit) answers when its event comes. This is worker.js's `ctlCall` turned around.
+  (a connection, a child's exit) answers when its event comes. This is worker.js's `ctlCall` turned around. Stage 1
+  has no such call: what the process side has for the thread then is the word's (§4.4).
 - Bulk data does not go through the channel: pipes and sockets are SAB rings (pipe.js) the wasm thread reads and
   writes itself; the process side fills and drains them from its events. A ring the process side must drain (a
   guest child's stdin, a socket's send ring) gets a doorbell `postMessage` from the wasm thread after a write:
   WebKit loses cross-Worker `Atomics.waitAsync` wake-ups (engine-webkit.md), a message it does not.
-- Output to the owner (fd 1 and 2 when they are the process's own) goes as now: `out` messages from the process
-  side with credit; the wasm thread writes a ring the process side empties.
+- Output to the owner (fd 1 and 2 when they are the process's own): `out` messages from the thread on its port,
+  which the process side passes on; the thread waits on credit itself, as a process does.
 
 ### 4.2 The fd table
 
@@ -201,12 +204,17 @@ child's pipe holds the child, as on Linux.
 ### 4.4 Blocking, signals, WebKit
 
 - Every blocking call is a wait on a SAB: the channel slot (spawn, join, connect, accept), a ring (read, write,
-  recv, send when full), the memory (futex), the clock (sleep, poll's timeout). `poll_oneoff` waits on all of its
-  rings at once through one doorbell word the process side and the ring writers notify.
+  recv, send when full), the memory (futex), the clock (sleep, poll's timeout). In the thread a ring's wait goes in
+  slices of 50 ms (pipe.js `setWaitHook`) and the clock's waits on the process's word, which a signal notifies (and
+  stdin's ring); between two slices the thread looks at its signals and timers. `poll_oneoff` waits on its rings
+  by turns, 5 ms each.
 - On WebKit each wait is `waitGC`'s slices, so a garbage collection of the page can finish; no
   `waitAsync` is relied on across Workers.
 - A signal (the owner's `kill`, a `proc_signal`, the shim's HostSignal, SIGPIPE, SIGALRM) sets a bit in the
-  process's word and notifies every waiting thread. The wasm thread looks at the word at each wasix-lite and
+  process's word and notifies every waiting thread. The owner sends the program's signals as to a node process with
+  handlers: once the program has a callback, the thread says `signals` (every one but SIGKILL and SIGSTOP); without
+  one a kill ends the Worker, the default action. SIGPIPE (a write without a reader: fd 1 or 2 whose reader the
+  owner closed, a pipe of its own) and SIGALRM (`proc_raise_interval`) are the thread's own. The wasm thread looks at the word at each wasix-lite and
   preview 1 call's return and in every wait: with a handler (`callback_signal`'s export) it calls it; an ignored
   one goes; else the default action, the process ending as by that signal. A wait the signal interrupts returns
   EINTR, unless the handler was installed with SA_RESTART (libwebpod-wasix's `sigaction` restarts the call).

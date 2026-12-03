@@ -103,13 +103,26 @@ setup_common() {
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/crt-cwd.c" -o "$WORK/common/crt-cwd.o"
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix.c" -o "$WORK/common/webpod-posix.o"
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix-ext.c" -o "$WORK/common/webpod-posix-ext.o"
-  rm -f "$WORK/common/libwebpod-posix.a" && $WASI_AR rcs "$WORK/common/libwebpod-posix.a" "$WORK/common/webpod-posix.o" "$WORK/common/webpod-posix-ext.o"
+  $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix-sig.c" -o "$WORK/common/webpod-posix-sig.o"
+  rm -f "$WORK/common/libwebpod-posix.a" && $WASI_AR rcs "$WORK/common/libwebpod-posix.a" "$WORK/common/webpod-posix.o" "$WORK/common/webpod-posix-ext.o" "$WORK/common/webpod-posix-sig.o"
   CRT_CWD=$WORK/common/crt-cwd.o
   WEBPOD_POSIX=$WORK/common/libwebpod-posix.a
   # For a program that calls more of it than system(): its declarations (common/include: webpod-posix.h, pwd.h, grp.h,
   # sys/wait.h), which wasi-libc's headers leave out.
   WEBPOD_POSIX_CFLAGS="-I$TOOLS/common/include -include $TOOLS/common/include/webpod-posix.h"
-  export CRT_CWD WEBPOD_POSIX WEBPOD_POSIX_CFLAGS
+  # WEBPOD_WASIX: for a program of wasix-lite (docs/design/wasix-lite.md), what WASI preview 1 lacks and wasix_32v1's
+  # subset has (webpod-wasix-*.c: file descriptors, poll, the process, signals, sleeping), in place of wasi-libc's
+  # failing answers and webpod-posix's (webpod-posix-sig.c). Its programs are compiled with WEBPOD_WASIX_CFLAGS (common/wasix-include,
+  # before the sysroot's headers and webpod-posix's) and linked with WEBPOD_WASIX_LIBS before WEBPOD_POSIX and
+  # WASI_LIBS (the first archive with a symbol is the one it comes from).
+  WEBPOD_WASIX_CFLAGS="-I$TOOLS/common/wasix-include"
+  for f in fd poll proc signal time; do
+    $WASI_CC $WASI_CFLAGS $WEBPOD_WASIX_CFLAGS -c "$TOOLS/common/webpod-wasix-$f.c" -o "$WORK/common/webpod-wasix-$f.o"
+  done
+  rm -f "$WORK/common/libwebpod-wasix.a" && $WASI_AR rcs "$WORK/common/libwebpod-wasix.a" "$WORK/common/webpod-wasix-fd.o" "$WORK/common/webpod-wasix-poll.o" "$WORK/common/webpod-wasix-proc.o" "$WORK/common/webpod-wasix-signal.o" "$WORK/common/webpod-wasix-time.o"
+  WEBPOD_WASIX=$WORK/common/libwebpod-wasix.a
+  WEBPOD_WASIX_LIBS="-Wl,--wrap=chdir $WEBPOD_WASIX"
+  export CRT_CWD WEBPOD_POSIX WEBPOD_POSIX_CFLAGS WEBPOD_WASIX WEBPOD_WASIX_CFLAGS WEBPOD_WASIX_LIBS
 }
 
 # Rust: rustup's RUST_TOOLCHAIN with wasm32-wasip1 (CARGO: its cargo), the C compiler of crates' C parts (cc's

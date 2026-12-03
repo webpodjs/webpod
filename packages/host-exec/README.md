@@ -209,6 +209,13 @@ tool's manifest declares; it reports `out`, `exit` (a trap: signal `SIGABRT`; a 
 starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: it has no children, sockets or
 signal handlers. Its ctl needs a few hundred bytes (a reserve's answer).
 
+A WASIX program (one that imports `wasix_32v1`) runs on a thread of its process: the process's Worker reports
+`{ type: "wasix-thread", tid, port }`, and the controller boots another `wasi-worker.js` Worker (its own sessions, as a
+node thread's) and starts it with `{ type: "start", wasixThread: true, pid, ppid, uid, gid, port }`; it ends with the
+process, or at the process's `{ type: "thread-end", tid }`. The process sends it the program on `port`, and reports what it
+sends back: also `signals` (once the program has a signal callback: its owner then sends it `signal` for them, as to a
+node process with handlers) and `tty`.
+
 Controller -> Worker:
 
 - `{ type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, wasi?, options? }`, answered by `{ type: "booted" }` or

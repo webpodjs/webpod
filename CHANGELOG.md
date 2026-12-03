@@ -121,6 +121,13 @@ every commit.
   preview1 runs in the guest. What the plan does not give it (a missing version, the manifest's guest arguments) is
   the launcher's, as before. `WEBPOD_WASI=0` in the child's environment: as before.
 
+- **Host processes: WASIX programs, wasix-lite's first step**: a wasm child
+  that imports `wasix_32v1` (libwebpod-wasix's builds) runs on the light WASI runner too, its wasm on a
+  thread of the process (a second Worker, started and ended with it by the controller): `dup`, `dup2` and
+  `FD_CLOEXEC` on open file descriptions, one-way pipes with `poll`, `getcwd` / `chdir`, its pid and parent's, and
+  signals (its callback gets those its owner sends, in a wait too: `EINTR` or `SA_RESTART`). Spawning,
+  sockets and threads are the next steps (`ENOSYS` now); `webpod.host.caps` says nothing of it yet.
+
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
