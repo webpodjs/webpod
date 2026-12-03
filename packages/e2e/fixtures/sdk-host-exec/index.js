@@ -81,6 +81,20 @@ async function boot(server, hostExec) {
   return Pod.boot({ backend, hostExec: { node: true, workerUrl, ...sources, ...hostExec } });
 }
 
+/** host-exec's dist/wpm-files.json as a read-only tree at the npm tree's path (host-exec's test/page.js wpmTree). */
+async function wpmTree() {
+  const files = await (await fetch("/host-exec/dist/wpm-files.json")).json(), enc = new TextEncoder(), parts = [];
+  const u32 = (n) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b; };
+  for (const [f, text] of Object.entries(files)) {
+    const p = enc.encode("/usr/local/lib/node_modules/@webpodjs/wpm/" + f), data = enc.encode(text);
+    parts.push(u32(p.length), p, u32(f.startsWith("bin/") ? 0o100755 : 0o100644), u32(data.length), data);
+  }
+  const out = new Uint8Array(parts.reduce((n, b) => n + b.length, 0));
+  let o = 0;
+  for (const b of parts) { out.set(b, o); o += b.length; }
+  return out.buffer;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const out = document.getElementById("out");
 const only = new URLSearchParams(location.search).get("only")?.split(",");
@@ -92,8 +106,9 @@ async function main() {
   if (!crossOriginIsolated) throw new Error("the page is not cross-origin isolated");
   const server = await memoryServer(list);
   // maxThreads 6: processes report min(cores, maxProcesses - 2, maxThreads / 2) CPUs, here min(cores, 3), host-exec's
-  // harness's 3 (case os-cpus). No case runs more than two threads at once.
-  const pod = await boot(server, { maxThreads: 6 });
+  // harness's 3 (case os-cpus). No case runs more than two threads at once. The tools-* cases' wpm in the tree and
+  // memory budget, as host-exec's harness has them (test/page.js, test/harness.js).
+  const pod = await boot(server, { maxThreads: 6, tree: await wpmTree(), memoryBudgetMB: 300, memoryWaitMs: 1500 });
   const status = pod.hostExec.status;
   const events = [];
   pod.hostExec.on("fallback", (e) => events.push(e));
