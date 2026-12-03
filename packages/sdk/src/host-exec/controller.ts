@@ -1519,8 +1519,9 @@ class HostProcess implements BackendProcess {
     const o = c._options();
     this.#pipe = createPipe(o.stdinBytes ?? 1 << 16);
     this.#writer = new PipeWriter(this.#pipe);
-    this.stdout = new ReadableStream({ start: (ctrl) => void (this.#out[0] = ctrl) });
-    this.stderr = new ReadableStream({ start: (ctrl) => void (this.#out[1] = ctrl) });
+    // A stream its reader cancelled takes nothing more (its controller would throw at every enqueue).
+    this.stdout = new ReadableStream({ start: (ctrl) => void (this.#out[0] = ctrl), cancel: () => void (this.#out[0] = null) });
+    this.stderr = new ReadableStream({ start: (ctrl) => void (this.#out[1] = ctrl), cancel: () => void (this.#out[1] = null) });
     this.stdin = new WritableStream({
       write: (chunk) => this.#writeStdin(chunk),
       close: () => this.#closeStdin(),
