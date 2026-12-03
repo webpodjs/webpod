@@ -45,7 +45,7 @@ try {
     const host = hosts.get(c.network);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
-    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
+    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null, timeoutMs: c.timeoutMs });
     const page = c.page ? pageSteps(host, c.page) : null;
     const t0 = host.traces.length;
     const r = await running;

@@ -7,6 +7,9 @@ import { xprobe } from "./fixtures/xprobe/xprobe.js";
 // (import "wasix_32v1" "proc_fork"), memory, an empty _start: a WASIX program, which runs on its thread.
 const FORK_WASM = Uint8Array.from(atob("AGFzbQEAAAABBAFgAAACGAEKd2FzaXhfMzJ2MQlwcm9jX2ZvcmsAAAMCAQAFAwEAAQcTAgZtZW1vcnkCAAZfc3RhcnQAAQoEAQIACw=="), (c) => c.charCodeAt(0));
 
+// A thousand runs of p.wasm one after the other (args: its arguments), then how many exited 0 and the first that did not.
+const loop = (args) => "const { spawnSync } = require('child_process'), fs = require('fs');\nfs.chmodSync('p.wasm', 0o755);\nlet ok = 0, first = null;\nfor (let i = 0; i < 1000; i++) {\n  const r = spawnSync('./p.wasm', " + JSON.stringify(args) + ", { encoding: 'utf8' });\n  if (r.status === 0) ok++;\n  else if (!first) first = i + ': ' + r.status + ' ' + r.signal + ' ' + (r.stderr + (r.error ? r.error.message : '')).slice(0, 300);\n}\nconsole.log(ok, first);\n";
+
 export const wasiCases = [
   // A tool launcher's program (its marker, spawn-route.js wasiLauncher) runs on a Worker without node's lib: argv, the
   // manifest's env (${pkg}), the parent's, the cwd (PWD, the crt's chdir), argv0.
@@ -104,4 +107,9 @@ export const wasiCases = [
     "nap poll: 0 null ready / poll 27 got 1 10 | sig 10",
     "nap thread: null SIGKILL ready",
   ].join("\n") + "\n" },
+  // A thousand short processes in a row, a WASIX program's and a preview1 one's: each one's 9P session took its
+  // rings with it. A wait on them left pending kept them in the FS Worker, and Chromium had no room for an ArrayBuffer
+  // after about 700 processes (`git rev-parse` in a script's loop).
+  { name: "wasi-loop-wasix", hostOnly: true, timeoutMs: 300000, files: { "p.wasm": wxprobe, "main.js": loop(["ids"]) }, args: ["main.js"], stdout: "1000 null\n" },
+  { name: "wasi-loop-preview1", hostOnly: true, timeoutMs: 300000, files: { "p.wasm": wprobe, "main.js": loop(["args", "a"]) }, args: ["main.js"], stdout: "1000 null\n" },
 ];
