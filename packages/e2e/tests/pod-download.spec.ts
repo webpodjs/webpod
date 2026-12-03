@@ -1,3 +1,5 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, expect } from './fixtures';
 
 // Downloads on a slow network. The engine's: a first boot on 0.45 MB/s spent more than the boot deadline (60 s
@@ -13,6 +15,14 @@ const enabled = !!process.env.WEBPOD_E2E_POD;
 
 type Ready = { error?: string; log?: string; bootedFrom?: string };
 type BootEvent = { at: number; event: string };
+
+/** The staged engine's download as the boot reports it (MB of 10^6 bytes): its wasm and its guest package. */
+const engineMb = (() => {
+  const root = (process.env.WEBPOD_E2E_ROOTS ?? '').split(':').find((r) => r && existsSync(join(r, 'engine/engine-manifest.json')));
+  if (!root) return '?';
+  const m = JSON.parse(readFileSync(join(root, 'engine/engine-manifest.json'), 'utf8'));
+  return ((statSync(join(root, 'engine', m.wasm)).size + statSync(join(root, 'engine', m.data)).size) / 1e6).toFixed(1);
+})();
 
 /** 0.3 MB/s for each asset: the guest package (22 MB) takes 74 s, longer than the 60 s deadline. */
 const RATE = 300_000;
@@ -39,12 +49,12 @@ for (const prepare of [true, false]) {
   test(`a download that stalls fails after downloadStallMs, saying how far it got (${how})`, async ({ page }) => {
     test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
     test.setTimeout(120_000);
-    // Each asset's first MB, then nothing: 2 of 28.8 MB (the wasm's 6.7 and the guest package's 22.1).
+    // Each asset's first MB, then nothing: 2 MB of the staged engine's (v0.2.4's 28.8: the wasm's 6.7, the guest package's 22.1).
     const t0 = Date.now();
     await page.goto(`/pod-live/index.html?pod=e2e-stall-${Date.now()}&engine=/slow/stall-1000000/engine/engine-manifest.json&stallMs=3000${prepare ? '' : '&prepare=0'}`);
     const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);
     console.log(`failed after ${Date.now() - t0} ms: ${ready.error}`);
-    expect(ready.error).toBe('WebPodError: ENGINE_UNAVAILABLE: downloading the engine (2.0 / 28.8 MB) made no progress for 3 s');
+    expect(ready.error).toBe(`WebPodError: ENGINE_UNAVAILABLE: downloading the engine (2.0 / ${engineMb} MB) made no progress for 3 s`);
     expect(Date.now() - t0).toBeLessThan(30_000);
   });
 
