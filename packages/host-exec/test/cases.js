@@ -732,6 +732,20 @@ export const cases = [
     args: ["main.mjs"],
     stdout: "import gp failed\nrequire ./a.mjs gp failed\nrequire ./b.mjs gp failed\nimport ./a.mjs gp failed\nimport ./b.mjs gp failed\n",
   },
+  // A graph with a cycle that has its stubs and one after it that has none (it star-exports a module the engine evaluates before it): the whole graph on the sync linker, as node's order; the first cycle's modules imported and required after it, its modules then.
+  {
+    name: "esm-cycle-scc-fallback",
+    files: {"main.mjs":"const { s, o, e } = await import('./g.mjs');\nconsole.log('main', s, o, e);\nconst ns = await import('./s2.mjs');\nconsole.log('s2', ns.s2);\nconst { createRequire } = await import('node:module');\nconsole.log('require', createRequire(import.meta.url)('./s1.mjs').s);\n","g.mjs":"import { s } from './s1.mjs';\nimport { o, e } from './o1.mjs';\nexport { s, o, e };\n","s1.mjs":"import { s2 } from './s2.mjs';\nexport const s = 'S' + s2;\nconsole.log('s1');\n","s2.mjs":"import { s } from './s1.mjs';\nexport const s2 = '2';\nconsole.log('s2');\n","o1.mjs":"export * from './ext.mjs';\nimport { o2 } from './o2.mjs';\nexport const o = 'O' + o2;\nconsole.log('o1');\n","o2.mjs":"import { o } from './o1.mjs';\nexport const o2 = '2';\nconsole.log('o2');\n","ext.mjs":"export const e = 'E';\nconsole.log('ext');\n"},
+    args: ["main.mjs"],
+    stdout: "s2\ns1\next\no2\no1\nmain S2 O2 E\ns2 2\nrequire S2\n",
+  },
+  // A graph whose link fails (a SyntaxError, an export not found) after a cycle: nothing ran, and a later import of the cycle's module evaluates it, as node's.
+  {
+    name: "esm-cycle-scc-link-error",
+    files: {"main.mjs":"for (const f of ['./bad-syntax.mjs', './bad-export.mjs']) { try { await import(f); } catch (e) { console.log(f, e.name); } }\nconst ns = await import('./s1.mjs');\nconsole.log('s1', ns.s);\n","bad-syntax.mjs":"import { s } from './s1.mjs';\nimport './syntax.mjs';\nconsole.log(s);\n","syntax.mjs":"export const x = ;\n","bad-export.mjs":"import { s } from './s1.mjs';\nimport { nope } from './plain.mjs';\nconsole.log(s, nope);\n","plain.mjs":"export const yes = 1;\n","s1.mjs":"import { s2 } from './s2.mjs';\nexport const s = 'S' + s2;\nconsole.log('s1');\n","s2.mjs":"import { s } from './s1.mjs';\nexport const s2 = '2';\nconsole.log('s2');\n"},
+    args: ["main.mjs"],
+    stdout: "./bad-syntax.mjs SyntaxError\n./bad-export.mjs SyntaxError\ns2\ns1\ns1 S2\n",
+  },
   // A cycle that star-exports a module not of it (the stubs' exports would not be known): the whole graph runs on the sync linker, in the same order.
   {
     name: "esm-cycle-scc-star",

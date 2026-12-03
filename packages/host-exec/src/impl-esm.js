@@ -1151,9 +1151,17 @@ Object.assign(impls, {
     // would, as it did when it parsed them all (the other engines' messages are their own); none fails: the engine's error.
     const importGraph = (url) => {
       let p, mine, sccs;
-      try { p = ctx.host.importModule(url, source); } finally { mine = unchecked.splice(0); sccs = sccsMade.splice(0); }
-      // The cycles made for it that it did not get to (a module before them threw): their modules' error is that one.
-      if (sccs.length) p = p.catch((e) => { for (const scc of sccs) if (!scc.started) sccFailed(scc, e); throw e; });
+      const started = nativeStarted.size;
+      try { p = ctx.host.importModule(url, source); } catch (e) {
+        // No blobs for it (a cycle that has no stubs: importCycle runs the graph; a SyntaxError): the cycles made before
+        // that one never load, their modules are linked again by what imports or requires them next.
+        for (const scc of sccsMade) for (const u of scc.members) sync.delete(u);
+        throw e;
+      } finally { mine = unchecked.splice(0); sccs = sccsMade.splice(0); }
+      // The cycles made for it that it did not get to, once its evaluation began (a module before them threw): their
+      // modules' error is that one. A link error (a SyntaxError, an export not found) evaluated none: the next import
+      // links them again, as the engine does.
+      if (sccs.length) p = p.catch((e) => { if (nativeStarted.size > started) for (const scc of sccs) if (!scc.started) sccFailed(scc, e); throw e; });
       return !mine.length ? p : p.catch((e) => {
         if (e instanceof SyntaxError) for (const [, src] of mine) try { parseModule(src); } catch (x) { if (x instanceof SyntaxError) throw x; }
         throw e;

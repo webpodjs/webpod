@@ -584,15 +584,24 @@ async function boot(m) {
       }
     }
     // The blobs, each one after its dependencies' (in the order the walk was done with them); a cycle's stubs, and those
-    // of the modules after its first body, at its first module.
-    for (const x of order) {
-      if (x.after) continue;
-      if (!x.cycle) { made(x.url, x.text, x.deps); continue; }
-      if (x !== x.cycle.root) continue;
-      const c = x.cycle, later = new Set(cycles.filter((d) => d.root.done > c.root.done).flatMap((d) => [...d.members, ...d.after]).map((n) => n.url));
-      const stubs = source.cycle?.(c.members.map(({ url, edges }) => ({ url, edges })), c.after.map(({ url, edges }) => ({ url, edges })), later);
-      if (!stubs) throw Object.assign(unsupported("an ES module cycle through " + c.root.url), { esmCycle: true });
-      for (const n of [...c.members, ...c.after].sort((p, q) => p.done - q.done)) { const t = stubs.get(n.url); if (t) made(n.url, t.text, t.deps); }
+    // of the modules after its first body, at its first module. One cycle without stubs (esmCycle), or an error: none of
+    // the graph's blobs is kept (a later import's walk makes them again; a cycle's stubs, made before, are of records
+    // src/impl-esm.js links again then).
+    const kept = [];
+    const make = (u, text, ds) => { made(u, text, ds); kept.push(u); };
+    try {
+      for (const x of order) {
+        if (x.after) continue;
+        if (!x.cycle) { make(x.url, x.text, x.deps); continue; }
+        if (x !== x.cycle.root) continue;
+        const c = x.cycle, later = new Set(cycles.filter((d) => d.root.done > c.root.done).flatMap((d) => [...d.members, ...d.after]).map((n) => n.url));
+        const stubs = source.cycle?.(c.members.map(({ url, edges }) => ({ url, edges })), c.after.map(({ url, edges }) => ({ url, edges })), later);
+        if (!stubs) throw Object.assign(unsupported("an ES module cycle through " + c.root.url), { esmCycle: true });
+        for (const n of [...c.members, ...c.after].sort((p, q) => p.done - q.done)) { const t = stubs.get(n.url); if (t) make(n.url, t.text, t.deps); }
+      }
+    } catch (e) {
+      for (const u of kept) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); }
+      throw e;
     }
     return blobs.get(root);
   };
