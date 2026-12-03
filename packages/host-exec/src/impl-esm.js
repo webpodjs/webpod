@@ -51,13 +51,14 @@ Object.assign(impls, {
     const Module = lazy(() => req("internal/modules/cjs/loader").Module);
     const { fileURLToPath, pathToFileURL } = req("internal/url");
     const vfs = ctx.host.vfs;
-    // A file's text: from the VFS, else through node's fs, as node reads it (yarn's PnP patches fs to read in zip archives:
-    // a CommonJS package's re-exports in .yarn/cache/<pkg>.zip/node_modules/...).
+    // A file's text: from the VFS (in one round trip where its mount can, vfs.readFile:, a module's read was three,
+    // open, getattr and read), else through node's fs, as node reads it (yarn's PnP patches fs to read in zip archives: a
+    // CommonJS package's re-exports in .yarn/cache/<pkg>.zip/node_modules/...).
     const readText = (path) => {
       const t0 = ctx.now();
-      let fd;
-      try { fd = vfs.open(path, 0, 0); } catch { return req("fs").readFileSync(path, "utf8"); }
-      try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); if (ctx.esmStats) ctx.esmStats.readMs += ctx.now() - t0; }
+      let all, fd;
+      try { all = vfs.readFile?.(path); if (!all) fd = vfs.open(path, 0, 0); } catch { return req("fs").readFileSync(path, "utf8"); }
+      try { return td.decode(all ?? vfs.readAll(fd)); } finally { if (fd !== undefined) vfs.close(fd); if (ctx.esmStats) ctx.esmStats.readMs += ctx.now() - t0; }
     };
     // rewrite fingerprint: begin
     const moduleUrl = (u) => ctx.host.moduleUrl?.(u) ?? u;
