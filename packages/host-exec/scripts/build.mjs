@@ -154,7 +154,9 @@ const sqliteParts = "const { hostLocks, lockOwner } = (() => {\n" + part("host-l
   // node-sqlite3's binding (impl-node-sqlite3.js), on the same instance.
   + "const nodeSqlite3Binding = (() => {\n" + part("impl-node-sqlite3.js") + "\nreturn nodeSqlite3Binding;\n})();\n";
 // @electron-internal/extract-zip's binding (impl-extract-zip.js, which process.dlopen loads), its names its own.
-const extractZip = "const extractZipBinding = (() => {\n" + part("impl-extract-zip.js") + "\nreturn extractZipBinding;\n})();\n";
+const extractZip = "const extractZipBinding = (() => {\n" + part("impl-extract-zip.js") + "\nreturn extractZipBinding;\n})();\n"
+  // Whether the guest's node loads a prebuilt addon (guest-elf.js, its table guest-abi.js: process.dlopen asks).
+  + "const guestLoads = (() => {\n" + part("guest-abi.js") + part("guest-elf.js") + "\nreturn guestLoads;\n})();\n";
 // The rewrites' cache versions (scripts/rewrite-fingerprint.mjs): what makes their output, node's acorn as it comes.
 const fingerprints = rewriteFingerprints((f) => readFileSync(join(here, "src", f), "utf8"), { acorn: readFileSync(join(src, "deps/acorn/acorn/dist/acorn.js"), "utf8"), acornWalk: readFileSync(join(src, "deps/acorn/acorn-walk/dist/walk.js"), "utf8") });
 const fingerprinted = (text) => {

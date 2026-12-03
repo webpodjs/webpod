@@ -292,6 +292,21 @@ for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such 
 (a `binding.gyp`, no install or preinstall script) exits 0 at once instead (`route` in
 `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
 
+Another is an install test. node-gyp-build's `node-gyp-build-test` and node-gyp-build-optional-packages'
+`node-gyp-build-optional-packages-test` (the install scripts of bufferutil, utf-8-validate, msgpackr-extract,...)
+only load the prebuild their package picks for the platform, to see that it loads: an addon with no substitute,
+which sent the test to the guest, a guest node for each such package an install runs. When the prebuild the guest's
+node picks (node-gyp-build's own choice for the guest's libc, musl: node-gyp-build 4.x asks `/etc/alpine-release`,
+which host processes have not) is one it loads, as the file says (an x86-64 N-API shared object that needs no library
+and no symbol the guest has not: `packages/host-exec/src/guest-elf.js`), the test passes on the host, on a stand-in
+for the addon's exports, as it does in the guest; otherwise, and for a package's own test (`prebuild.test`), it runs
+in the guest as before. What the guest has is a table generated from the image's files (`src/guest-abi.js` by
+`scripts/guest-abi.mjs`: musl's exports, node's N-API, the newest C++ runtime versions). It goes with the image:
+another one (a node 24 image) needs it generated again. A table older than the image says no more often (what the
+image added is not in it), never wrongly yes, unless the image dropped something the table has: a musl or libstdc++
+older than the table's, or musl's removal of names (its LFS64 ones in 1.2.4, which its loader still maps); so a
+downgrade, or a musl that removes exports, needs the table generated before the image is used.
+
 ## Tools (wpm)
 
 Command-line tools built for WebAssembly (git, ripgrep, jq, sqlite3, pandoc,...) install as **tool
