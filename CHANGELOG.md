@@ -4,6 +4,19 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **A first boot on a slow network**: the engine's download (its wasm and guest package, 29 MB) counted
+  in the 60 s the host waits for the engine's channels: at 0.45 MB/s a first boot failed with `ENGINE_UNAVAILABLE:
+  engine did not report its channels`, and so did the next one, the download cut short having left nothing in the
+  HTTP cache. The engine Worker downloads both itself now (the wasm compiled as it streams in) and reports their
+  progress; the deadline counts from the end of the download, which fails only when it makes no progress for
+  `engine.engineDownloadStallMs` (default 30 s), saying how far it got: `downloading the engine (12.3 / 28.8 MB) made
+  no progress for 30 s`. A download that fails says which asset and why (`engine wasm <url>: HTTP 503`). With this
+  release's engine (`engine-worker.js`); with an older one the deadline counts from the boot, as before.
+
 ## v0.2.4 (2026-12-03)
 
 A fix release for six bugs 0.2.3 has: the engine's wasm JIT computed x86's one-operand 32-bit
