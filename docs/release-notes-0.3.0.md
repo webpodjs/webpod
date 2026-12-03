@@ -121,6 +121,10 @@ How to install and pin them, where each runs, their commands, memory and limits:
 - **pnpm 12's native binary runs in the guest** unless `WEBPOD_HOST_PNPM_WASM=1`.
 - **Tool packages**: DuckDB runs one thread and does not fsync; PostgreSQL is PGlite, one backend for all
   connections (transactions do not interleave); PHP has no Fibers and its library versions are php-wasm's.
+- **WebKit: a big project's build in host mode can pass the page's memory limit**: on WebKit (Playwright's, on Linux) a
+  gatsby build on the host can take the page process past WebKit's 8 GB limit for an active page, which then is killed
+  or stops. The memory is mostly the JavaScript heaps of the build's node processes' Workers (gatsby-worker, webpack,
+  sharp); being looked into *(pending)*.
 - **Storage quotas**: iOS 18 counts each file a page writes as at least 1 MiB; Playwright's WebKit on Linux gives a
   top-level page about 1 GB and a cross-site frame about 100 MB, and counts each file written through a sync access
   handle as at least 1 MiB until the page is gone, so a project of many small files can fill it: `ENOSPC`, which npm
