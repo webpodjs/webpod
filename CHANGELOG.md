@@ -314,6 +314,15 @@ every commit.
   methods and `pod.fetch` are never retried. `pod.net.expose(port, { startRetry: false })` turns it off, a number
   sets the seconds (`ExposeOptions.startRetry`; PodPreview's `options` and PodProvider's `preview` take it too).
 
+- **Less engine memory while host processes write the workspace**: the guest agent
+  learns whether anything in the guest watches the workspace (and so needs the page's changes
+  replayed) from one small read of `/proc/fs/fsnotify_watched`, a guest kernel patch, where it
+  read every process's inotify fdinfo each 50 ms; the batches it skips are answered 50 ms apart,
+  so the host's changes come in a few batches a second. During a host `npm install` of an
+  Angular 22 app on WebKit the engine compiles about 560 JIT modules for this instead of 1 150,
+  its memory about 250 MB less; npm is not slower. With a guest watcher every change is replayed
+  as before. With this release's engine.
+
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
   preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of

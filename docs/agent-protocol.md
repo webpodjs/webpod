@@ -295,10 +295,12 @@ rmdir + mkdir with its mode and owner (IN_CREATE|IN_ISDIR), of one with entries 
 delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE; not once another process opened
 that file to write or wrote to it). Batches are replayed in order, one at a time
 (docs/design/workspace-fs.md §3). The host should suppress the echo of these on its side.
-FsReplay is the same, answered with Result once its batch is done; a batch is skipped
-(answered at once) while no process in the guest has an inotify mark on that file system
-(`/proc/*/fdinfo`, read again after 50 ms when there was none, 200 ms when there was one): a
-watcher that starts later reads the tree as it then is.
+FsReplay is the same, answered with Result once its batch is done; a batch is skipped while no
+process in the guest has an inotify mark on that file system (the webpod kernel's
+`/proc/fs/fsnotify_watched`, read for each batch; with another kernel `/proc/*/fdinfo`, read again
+after 50 ms when there was none, 200 ms when there was one): a watcher that starts later reads the
+tree as it then is. A skipped batch is answered 50 ms after the previous skipped one at the
+soonest, so that a host writing many files sends a few batches a second.
 
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
 until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a

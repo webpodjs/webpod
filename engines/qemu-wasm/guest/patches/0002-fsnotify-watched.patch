@@ -1,0 +1,51 @@
+fsnotify: /proc/fs/fsnotify_watched, the file systems something watches now (webpod)
+
+On Linux 6.6.163 (any kernel with super_block.s_fsnotify_connectors, 5.17 on; re-apply on an upgrade).
+/proc/fs/fsnotify_watched lists, one per line, the s_dev (hex, as inotify's fdinfo prints sdev) of each
+superblock with an fsnotify mark on one of its inodes: inotify and dnotify watches. The guest agent replays
+the host's changes to the shared /workspace only while something there is watched; it found that out by
+reading every process's inotify fdinfo (/proc/<pid>/fd, readlink, fdinfo), each 50 ms during an npm install,
+and the engine compiled about a thousand TBs for that alone. Now one small read.
+
+--- a/fs/notify/fsnotify.c
++++ b/fs/notify/fsnotify.c
+@@ -10,6 +10,8 @@
+ #include <linux/module.h>
+ #include <linux/mount.h>
+ #include <linux/srcu.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
+ 
+ #include <linux/fsnotify_backend.h>
+ #include "fsnotify.h"
+@@ -620,3 +622,30 @@
+ 	return 0;
+ }
+ core_initcall(fsnotify_init);
++
++#ifdef CONFIG_PROC_FS
++/*
++ * webpod: /proc/fs/fsnotify_watched lists the file systems with an fsnotify mark on one of their inodes
++ * now (s_fsnotify_connectors), one per line as their s_dev in hex (inotify's fdinfo prints sdev so).
++ * The guest agent replays the host's changes to a file system only while something watches it; this
++ * is one small read, where it read the fdinfo of every process's inotify fds before.
++ */
++static void fsnotify_watched_sb(struct super_block *sb, void *arg)
++{
++	if (atomic_long_read(&sb->s_fsnotify_connectors))
++		seq_printf(arg, "%x\n", sb->s_dev);
++}
++
++static int fsnotify_watched_show(struct seq_file *m, void *v)
++{
++	iterate_supers(fsnotify_watched_sb, m);
++	return 0;
++}
++
++static int __init fsnotify_watched_init(void)
++{
++	proc_create_single("fs/fsnotify_watched", 0444, NULL, fsnotify_watched_show);
++	return 0;
++}
++fs_initcall(fsnotify_watched_init);
++#endif
