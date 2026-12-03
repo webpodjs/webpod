@@ -54,6 +54,12 @@ export function waitGC(ta, index, value, ms = Infinity) {
 /** Atomics.wait as waitGC (its timeout as Atomics.wait reads it): what a host process has as Atomics.wait on WebKit. */
 export const atomicsWaitGC = function wait(typedArray, index, value, timeout) { return waitGC(typedArray, index, value, timeout === undefined ? Infinity : Number(timeout)); };
 
+// A WASIX program's thread (wasi-worker.js): its signals, looked at after each wait of a pipe's reader or writer
+// here, in slices of HOOK_SLICE_MS while it is set; the hook may end the wait by throwing (EINTR). Not set elsewhere.
+const HOOK_SLICE_MS = 50;
+let waitHook = null;
+export const setWaitHook = (fn) => { waitHook = fn; };
+
 export class PipeReader {
   constructor(sab) { Object.assign(this, view(sab)); }
   available() { return used(this.i); }
@@ -62,7 +68,8 @@ export class PipeReader {
   wait(ms) {
     const w = Atomics.load(this.i, 0);
     if (this.available() > 0 || this.closed()) return true;
-    waitGC(this.i, 0, w, ms);
+    waitGC(this.i, 0, w, waitHook ? Math.min(ms, HOOK_SLICE_MS) : ms);
+    waitHook?.();
     return this.available() > 0 || this.closed();
   }
   /** Reads into buf; blocks unless nonblock. Returns bytes read, 0 at EOF, -1 when it would block. */
@@ -121,7 +128,8 @@ export class PipeWriter {
   waitRoom(ms) {
     const r = Atomics.load(this.i, 1);
     if (this.free() > 0 || this.readerClosed()) return true;
-    waitGC(this.i, 1, r, ms);
+    waitGC(this.i, 1, r, waitHook ? Math.min(ms, HOOK_SLICE_MS) : ms);
+    waitHook?.();
     return this.free() > 0 || this.readerClosed();
   }
   /**
@@ -135,8 +143,9 @@ export class PipeWriter {
       const w = Atomics.load(this.i, 0) >>> 0, free = this.free();
       if (free === 0) {
         if (nonblock) return o > 0 ? o : -1;
-        // In slices: the reader's close leaves [1] as it was (a notify between two of waitGC's slices finds no one).
-        this.waitRoom(100);
+        // In slices: the reader's close leaves [1] as it was (a notify between two of waitGC's slices finds no one). A
+        // wait the hook ends after some bytes went: those (a short write).
+        try { this.waitRoom(100); } catch (e) { if (o > 0) return o; throw e; }
         continue;
       }
       const k = Math.min(free, data.length - o);

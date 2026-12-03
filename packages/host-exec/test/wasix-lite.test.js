@@ -2,6 +2,7 @@
 // in-memory file system, the outputs and the ends (exit codes, signals) checked against what POSIX gives.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setWaitHook } from "../src/pipe.js";
 import { createWasi } from "../src/wasi-preview1.js";
 import { wasixLite } from "../src/wasix-lite.js";
 import { xprobe } from "./fixtures/xprobe/xprobe.js";
@@ -20,16 +21,19 @@ const fs = {
 function run(args, { proc = {}, tty = [false, false, false] } = {}) {
   const out = { 1: "", 2: "" };
   const hooks = {};
+  // As a WASIX thread's (wasi-worker.js): sleeps and pipes' waits in slices, its signals looked at between them.
+  const tick = new Int32Array(new SharedArrayBuffer(4));
   const w = createWasi({
     args: ["xprobe", ...args], env: {}, cwd: "/x", fs, hooks,
     stdio: { read: () => 0, write: (fd, b) => { out[fd] += td.decode(b); }, tty, pipe: "socket" },
-    sleep: (ns) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(ns) / 1e6),
+    sleep: (ns) => { for (let end = performance.now() + Number(ns) / 1e6, left; (left = end - performance.now()) > 0; ) { Atomics.wait(tick, 0, 0, Math.min(left, 20)); hooks.interrupt(); } },
   });
   const wx = wasixLite(w.core, proc);
   Object.assign(hooks, wx.hooks);
   const instance = new WebAssembly.Instance(mod, { ...w.imports, wasix_32v1: wx.imports });
   const r = { code: null, signal: null, stdout: "", stderr: "" };
-  try { r.code = w.start(instance); } catch (e) { if (e?.signal) r.signal = e.signal; else r.error = e; }
+  setWaitHook(wx.hooks.interrupt);
+  try { r.code = w.start(instance); } catch (e) { if (e?.signal) r.signal = e.signal; else r.error = e; } finally { setWaitHook(null); }
   r.stdout = out[1];
   r.stderr = out[2];
   return r;
@@ -82,6 +86,26 @@ test("signals: the parent's dispositions, the callback, a default action asked f
 
 test("proc_raise_interval: SIGALRM once, every interval, cancelled", () => {
   assert.equal(run(["alarm"]).stdout, "alarm 14 in time repeat yes stopped yes\n");
+});
+
+test("a signal in a wait: the read fails with EINTR (0), goes on (2), or the default action ends the process (1)", () => {
+  // SIGALRM after 100 ms (proc_raise_interval) while the read waits on an empty pipe: the callback's answer decides.
+  assert.deepEqual(run(["wait", "eintr", "pipe", "14"]), { code: 0, signal: null, stdout: "ready\nread -27 got 1 14\n", stderr: "sig 14\n" });
+  // (the callback put a byte into the pipe: the read that went on returns it)
+  assert.deepEqual(run(["wait", "restart", "pipe", "14"]), { code: 0, signal: null, stdout: "ready\nread 1 got 1 14\n", stderr: "sig 14\n" });
+  assert.deepEqual(run(["wait", "default", "pipe", "14"]), { code: null, signal: 14, stdout: "ready\n", stderr: "sig 14\n" });
+  // a signal from the process side (proc.pending): the same
+  const t0 = performance.now();
+  let sent = false;
+  const pending = () => (!sent && performance.now() - t0 > 100 ? ((sent = true), [15]) : []);
+  assert.deepEqual(run(["wait", "eintr", "pipe"], { proc: { pending } }), { code: 0, signal: null, stdout: "ready\nread -27 got 1 15\n", stderr: "sig 15\n" });
+});
+
+test("a signal in a sleep: thread_sleep and poll_oneoff's clock end with EINTR", () => {
+  const t0 = performance.now();
+  assert.deepEqual(run(["nap", "thread", "14"]), { code: 0, signal: null, stdout: "ready\nthread 27 got 1 14\n", stderr: "sig 14\n" });
+  assert.deepEqual(run(["nap", "poll", "14"]), { code: 0, signal: null, stdout: "ready\npoll 27 got 1 14\n", stderr: "sig 14\n" });
+  assert.ok(performance.now() - t0 < 5000);
 });
 
 test("what is not in the subset: ENOSYS, a trap for fork's stack_checkpoint", () => {

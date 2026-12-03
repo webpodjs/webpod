@@ -5,11 +5,12 @@
 // stack_checkpoint (fork's), which trap: a module loads, and what it does outside the subset fails where it does it.
 // Signals (Linux's numbers, wasix_32v1's, for preview 1's proc_raise too): the program's callback (callback_signal's
 // export: libwebpod-wasix's and wasix-libc's __wasm_signal) gets each one its parent did not ignore, after the call it
-// came in (createWasi's hooks.afterCall) or at once for its own (proc_raise). What it returns: 0 or
-// nothing, the program handled it (a wait it interrupts fails with EINTR); 1, its disposition is the default: the
-// action is taken here; 2, handled with SA_RESTART, or ignored (a wait goes on). A proc_raise of the signal being
-// delivered, from the callback, is its default action too. Without a callback the default action is taken here: the
-// process ends by it (WasiExit's signal), or it is ignored.
+// came in (createWasi's hooks.afterCall), in a wait (hooks.interrupt: a pipe's, pipe.js setWaitHook, and the clock's)
+// or at once for its own (proc_raise). What it returns: 0 or nothing, the program handled it (the wait
+// it came in fails with EINTR); 1, its disposition is the default: the action is taken here; 2, handled with
+// SA_RESTART, or ignored (the wait goes on). A proc_raise of the signal being delivered, from the callback, is its
+// default action too. Without a callback the default action is taken here: the process ends by it (WasiExit's
+// signal), or it is ignored.
 import { PipeReader, PipeWriter } from "./pipe.js";
 
 /** The module's imports from "wasix_32v1" (__wasixlibc_real.c's), for the ENOSYS stubs of what is not here. */
@@ -21,13 +22,17 @@ export const PIPE_BYTES = 1 << 16;
 // TTIN, TTOU too: no job control here).
 const IGNORED = new Set([17, 18, 19, 20, 21, 22, 23, 28]);
 const SIGPIPE = 13;
+/** Linux's names by number (a process's end by a signal, a signal message's). */
+export const SIGNAL_NAMES = [null, "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"];
 
 /**
  * @param core createWasi(...).core
  * @param {object} [proc] the process: pid, ppid, cpus, signals ([{ sig, disp }]: 0 default, 1 ignore, from its parent),
- *   tty() -> { cols, rows } of its terminal, setRaw(raw) its terminal's raw mode, pending() -> signals that came meanwhile
- * @returns {{ imports: object, hooks: { afterCall, onPipe, raise } }} imports.wasix_32v1, and createWasi's hooks (give
- *   createWasi an o.hooks object and Object.assign these into it)
+ *   tty() -> { cols, rows } of its terminal, setRaw(raw) its terminal's raw mode, pending() -> signals that came meanwhile,
+ *   onCallback() once the program has a signal callback
+ * @returns {{ imports: object, hooks: { afterCall, interrupt, onPipe, raise } }} imports.wasix_32v1, and createWasi's
+ *   hooks (give createWasi an o.hooks object and Object.assign these into it); interrupt() is for a wait's slices (it
+ *   throws EINTR's { wasi } when the program handled a signal that came)
  */
 export function wasixLite(core, proc = {}) {
   const { E, WasiExit, errno, u8, dv, str, fds, install, lowest } = core;
@@ -57,20 +62,24 @@ export function wasixLite(core, proc = {}) {
     deliver(sig);
     return E.SUCCESS;
   };
-  /** After a call: the timers that are due, what the process side has for it. */
-  const afterCall = () => {
-    if (checking || (!timers.size && !proc.pending)) return;
+  /** The timers that are due and what the process side has for it, delivered; true if one interrupts a wait. */
+  const check = () => {
+    if (checking || (!timers.size && !proc.pending)) return false;
     checking = true;
+    let interrupted = false;
     try {
       const now = performance.now();
       for (const [sig, t] of [...timers]) {
         if (now < t.next) continue;
         if (t.interval > 0) t.next = now + t.interval; else timers.delete(sig);
-        deliver(sig);
+        if (deliver(sig) === "interrupt") interrupted = true;
       }
-      for (const sig of proc.pending?.() ?? []) deliver(sig);
+      for (const sig of proc.pending?.() ?? []) if (deliver(sig) === "interrupt") interrupted = true;
     } finally { checking = false; }
+    return interrupted;
   };
+  const afterCall = () => { check(); };
+  const interrupt = () => { if (check()) throw { wasi: E.INTR }; };
   // A write to a pipe without a reader: SIGPIPE, and EPIPE if the program goes on.
   const onPipe = () => deliver(SIGPIPE);
 
@@ -164,7 +173,7 @@ export function wasixLite(core, proc = {}) {
       for (const [sig, disp] of dispositions) { dv().setUint8(p + i * 2, sig); dv().setUint8(p + i * 2 + 1, disp); i++; }
       return E.SUCCESS;
     },
-    callback_signal: (p, n) => { callback = str(p, n) || "_signal"; },
+    callback_signal: (p, n) => { callback = str(p, n) || "_signal"; proc.onCallback?.(); },
     // setitimer: sig once after interval (ns), or every interval; 0 cancels it.
     proc_raise_interval: (sig, interval, repeat) => {
       const ms = Number(interval) / 1e6;
@@ -175,7 +184,8 @@ export function wasixLite(core, proc = {}) {
     proc_exit2: (code) => { throw new WasiExit(code); },
     // The last thread (stage 1 has one): the process's exit.
     thread_exit: (code) => { throw new WasiExit(code); },
-    thread_sleep: (ns) => (core.sleep(BigInt(ns)), E.SUCCESS),
+    // (a signal the program handled ends it: EINTR)
+    thread_sleep: wrap((ns) => { core.sleep(BigInt(ns)); }),
     thread_id: (out) => (u32(out, 0), E.SUCCESS),
     thread_parallelism: (out) => (u32(out, proc.cpus ?? globalThis.navigator?.hardwareConcurrency ?? 1), E.SUCCESS),
   });
@@ -183,5 +193,5 @@ export function wasixLite(core, proc = {}) {
     if (TRAPS.has(name) || name === "proc_exit2" || name === "thread_exit") continue;
     imp[name] = (...a) => { const r = fn(...a); afterCall(); return r; };
   }
-  return { imports: imp, hooks: { afterCall, onPipe, raise } };
+  return { imports: imp, hooks: { afterCall, interrupt, onPipe, raise } };
 }

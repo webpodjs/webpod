@@ -19,6 +19,8 @@ const ALL_RIGHTS = 0x1fffffffn;
 const POLL_SLICE_MS = 5;
 // A terminal's or a pipe's: without FD_SEEK and FD_TELL (wasi-libc's isatty: a character device that does not seek).
 const STREAM_RIGHTS = ALL_RIGHTS & ~0x24n;
+// FD_READ, FD_WRITE, FD_READDIR: what wasi-libc's fcntl(F_GETFL) reads O_RDONLY, O_WRONLY and O_RDWR from.
+const RIGHT_READ = 0x2n, RIGHT_WRITE = 0x40n, RIGHT_READDIR = 0x4000n;
 
 export class WasiExit extends Error {
   constructor(code, signal = null) { super(signal ? "signal " + signal : "exit " + code); this.code = code; this.signal = signal; }
@@ -119,7 +121,8 @@ export function createWasi(o) {
     let total = 0;
     if (f.kind === "stdio") {
       for (const [b, l] of iovs(iovPtr, iovCnt)) {
-        if (write) { o.stdio.write(f.n, u8().slice(b, b + l)); total += l; }
+        // (a wait for the owner a signal ended: what went before it, a short write)
+        if (write) { try { o.stdio.write(f.n, u8().slice(b, b + l)); } catch (e) { if (total > 0 && e?.wasi === E.INTR) break; throw e; } total += l; }
         else {
           const n = o.stdio.read(u8().subarray(b, b + l), f.nonblock && total === 0);
           if (n < 0) return E.AGAIN;
@@ -180,7 +183,9 @@ export function createWasi(o) {
       const d = dv();
       d.setUint8(p, FT[f.kind === "dir" ? "dir" : f.kind === "stdio" ? stdioType(f.n) : f.kind === "pipe" ? "socket" : f.char ? "char" : "file"]);
       d.setUint16(p + 2, (f.append ? 1 : 0) | (f.nonblock ? 4 : 0), true);
-      const rights = streams(f) ? STREAM_RIGHTS : ALL_RIGHTS;
+      // A file's as it was opened, a pipe end's its way's.
+      const most = streams(f) ? STREAM_RIGHTS : ALL_RIGHTS;
+      const rights = f.kind === "pipe" ? most & (f.r ? ~RIGHT_WRITE : ~(RIGHT_READ | RIGHT_READDIR)) : f.rights !== undefined ? f.rights & most : most;
       d.setBigUint64(p + 8, rights, true); d.setBigUint64(p + 16, rights, true);
     }),
     fd_fdstat_set_flags: wrap((fd, fl) => { const f = get(fd); if (!f) return E.BADF; f.append = !!(fl & 1); f.nonblock = !!(fl & 4); }),
@@ -241,7 +246,7 @@ export function createWasi(o) {
       if (wantDir) return E.NOENT;
       const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0; // fd_write right, creat/trunc
       const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow });
-      const nfd = install(alloc(), { kind: "file", h, pos: 0, append: !!(fdflags & 1), nonblock: !!(fdflags & 4), path, char: st?.type === "char", tty: st?.type === "char" && path === "/dev/tty" });
+      const nfd = install(alloc(), { kind: "file", h, pos: 0, append: !!(fdflags & 1), nonblock: !!(fdflags & 4), rights: BigInt.asUintN(64, rights), path, char: st?.type === "char", tty: st?.type === "char" && path === "/dev/tty" });
       dv().setUint32(out, nfd, true);
     }),
     path_readlink: wrap((fd, p, n, buf, len, usedPtr) => { const t = enc.encode(o.fs.readlink(join(dirPath(fd), str(p, n)))); const k = Math.min(t.length, len); u8().set(t.subarray(0, k), buf); dv().setUint32(usedPtr, k, true); }),
@@ -278,9 +283,9 @@ export function createWasi(o) {
       if (fired.length === 0) {
         const waits = subs.map(waiter).filter(Boolean);
         const end = minTimeout === null ? Infinity : performance.now() + Number(minTimeout) / 1e6;
-        if (waits.length === 1) waits[0](end - performance.now());
-        // Several: a slice on each by turns (a thread waits on one address at a time).
-        else if (waits.length > 1) for (let i = 0; fired.length === 0 && performance.now() < end; i++) { waits[i % waits.length](Math.min(POLL_SLICE_MS, end - performance.now())); fired = readyNow(); }
+        // Several: a slice on each by turns (a thread waits on one address at a time). One may come back before it is
+        // ready or the time is up (a WASIX thread's waits are slices too, for its signals: pipe.js setWaitHook).
+        if (waits.length) for (let i = 0; fired.length === 0 && performance.now() < end; i++) { waits[i % waits.length](waits.length > 1 ? Math.min(POLL_SLICE_MS, end - performance.now()) : end - performance.now()); fired = readyNow(); }
         else if (minTimeout !== null) sleep(minTimeout);
         fired = readyNow();
         if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
@@ -291,7 +296,10 @@ export function createWasi(o) {
         const stdin = f?.kind === "stdio" && f.n === 0 && x.tag === 1, pipe = f?.kind === "pipe";
         const n = stdin && o.stdio.available ? o.stdio.available() : pipe && x.tag === 1 && f.r ? f.r.available() : pipe && x.tag === 2 && f.w ? f.w.free() : 1;
         const hangup = stdin ? !!o.stdio.closed?.() : pipe ? (x.tag === 1 ? !!f.r?.closed() : !!f.w?.readerClosed()) : false;
-        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, !f && x.tag !== 0 ? E.BADF : 0, true); d.setUint8(e + 10, x.tag);
+        // A pipe's end the other one left, with nothing to read: EPIPE (Linux's POLLHUP; for a write end its POLLOUT and
+        // POLLERR, which libwebpod-wasix's poll makes of it, wasi-libc's a POLLHUP). With bytes left: those, and hang-up.
+        const broken = pipe && hangup && (x.tag === 2 || f.r.available() === 0);
+        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, !f && x.tag !== 0 ? E.BADF : broken ? E.PIPE : 0, true); d.setUint8(e + 10, x.tag);
         d.setBigUint64(e + 16, x.tag === 0 ? 0n : BigInt(n), true);
         d.setUint16(e + 24, hangup ? 1 : 0, true);
       }

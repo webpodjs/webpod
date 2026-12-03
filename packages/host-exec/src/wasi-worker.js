@@ -14,13 +14,30 @@
 // A WASI program has no signal handlers: a kill is the controller's terminate(), as for a node process without one.
 // What it writes to a pipe nobody reads any more ends it with SIGPIPE, as the kernel's default action. A trap
 // (unreachable: wasi-libc's abort(), a Rust panic) is SIGABRT. A module that cannot be instantiated here (imports
-// other than WASI preview1's: WASIX, threads) falls back: the guest runs the command instead (rerun).
+// other than WASI preview1's and wasix-lite's: threads, the rest of WASIX) falls back: the guest runs the command
+// instead (rerun).
+// A WASIX program (one that imports wasix_32v1: wasix-lite.js, docs/design/wasix-lite.md §4.1) runs on a thread
+// of the process: this Worker again, which the controller boots as one (sessions of its own) and starts with the port
+// to the process side; the process side (this Worker as started above) sends it the program and takes the process's
+// events meanwhile. The signals its owner sends (once the program has a signal callback it says "signals": all but
+// SIGKILL and SIGSTOP), and its pipes the owner closed, go to the thread in a SharedArrayBuffer word, looked at after
+// each call and in its waits (EINTR, or the wait goes on, as the program's callback says).
+//   <- { type: "wasix-thread", tid, port } ... { type: "thread-end", tid }                  (the process side)
+//   -> { type: "start", wasixThread: true, pid, ppid, uid?, gid?, port }                    (the thread, after its boot)
+//   port -> { type: "run", module, argv, env, cwd, pid, ppid, uid, gid, umask, tty, size?, stdin, stdinDemand, outCredit, word }
+//   port <- { type: "out" | "exit" | "fallback" | "signals" | "tty" | "stdin-want", ... } | { type: "error", message }
 "use strict";
 const hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 const PROTOCOL = 1;
 const te = new TextEncoder(), td = new TextDecoder();
 /** Output its owner has not taken past which a write waits. */
 const OUT_WINDOW = 1 << 20;
+// A WASIX program's thread: its id, and the word the process side tells it the process's events in (Int32:
+// [W_SEQ] bumped at each, [W_SIG, +1] the signals that came, bits of 1-31 and 32-63, [W_OUT + fd - 1] fd 1's or 2's
+// reader gone).
+const WASIX_TID = 1, W_SEQ = 0, W_SIG = 1, W_OUT = 3, WORD_BYTES = 32;
+/** The signals a WASIX program with a callback takes (its owner sends them): all but SIGKILL and SIGSTOP. */
+const CATCHABLE = Array.from({ length: 31 }, (_, i) => i + 1).filter((n) => n !== 9 && n !== 19);
 // Linux errnos (the 9P server's Rlerror) -> their names, for the errors of the VFS (wasi-preview1.js maps the names).
 const ERRNO = { 1: "EPERM", 2: "ENOENT", 4: "EINTR", 5: "EIO", 7: "E2BIG", 9: "EBADF", 11: "EAGAIN", 12: "ENOMEM", 13: "EACCES", 16: "EBUSY", 17: "EEXIST", 18: "EXDEV", 19: "ENODEV", 20: "ENOTDIR", 21: "EISDIR", 22: "EINVAL", 23: "ENFILE", 24: "EMFILE", 25: "ENOTTY", 26: "ETXTBSY", 27: "EFBIG", 28: "ENOSPC", 29: "ESPIPE", 30: "EROFS", 31: "EMLINK", 32: "EPIPE", 34: "ERANGE", 36: "ENAMETOOLONG", 38: "ENOSYS", 39: "ENOTEMPTY", 40: "ELOOP", 95: "EOPNOTSUPP", 122: "EDQUOT" };
 
@@ -37,8 +54,8 @@ self.addEventListener("message", ({ data: m }) => {
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -139,7 +156,87 @@ async function boot(m) {
   };
   class Ended extends Error {}
 
+  // ---- A WASIX program's thread (see the top): the program from the process side, run here with wasix-lite.js on this
+  // Worker's mounts; its output, its end and what its owner should know go back on the port. ----
+  const runThread = (r) => {
+    Object.assign(proc, { pid: r.pid, ppid: r.ppid ?? 0, uid: r.uid ?? proc.uid, gid: r.gid ?? proc.gid, umask: r.umask ?? proc.umask });
+    for (let i = 0; i < 3; i++) proc.tty[i] = !!r.tty?.[i];
+    proc.stdin = r.stdin ? new PipeReader(r.stdin) : null;
+    const word = new Int32Array(r.word);
+    const gone = (fd) => Atomics.load(word, W_OUT + fd - 1) !== 0;
+    let wx = null, w = null;
+    // What its owner has not taken yet: past OUT_WINDOW a write waits, its signals
+    // looked at meanwhile.
+    const credit = r.outCredit ? new Int32Array(r.outCredit) : null;
+    let outSent = 0;
+    const waitOut = (fd, n) => {
+      if (!credit) return;
+      for (;;) {
+        const taken = Atomics.load(credit, 0), ahead = (outSent - taken) | 0;
+        if (ahead <= 0 || ahead + n <= OUT_WINDOW || Atomics.load(credit, 1) || gone(fd)) break;
+        waitGC(credit, 0, taken, 50);
+        wx.hooks.interrupt();
+      }
+      outSent = (outSent + n) | 0;
+    };
+    // A pipe without a reader: SIGPIPE (its callback may take it), then EPIPE.
+    proc.out = (fd, buf) => {
+      if (gone(fd)) { wx.hooks.onPipe(); throw { wasi: w.core.E.PIPE }; }
+      proc.effects = true;
+      waitOut(fd, buf.length);
+      sink({ type: "out", fd, data: buf }, [buf.buffer]);
+    };
+    const stdio = wasiStdio({ stdin: proc.stdin, want: r.stdinDemand ? (bytes) => sink({ type: "stdin-want", bytes }) : undefined, write: proc.out, tty: proc.tty, pipe: [proc.stdin ? "socket" : "char", "socket", "socket"] });
+    // The signals the process side put in word (their bits, then W_SEQ bumped): each taken once.
+    const none = [];
+    let seen = 0;
+    const pending = () => {
+      const q = Atomics.load(word, W_SEQ);
+      if (q === seen) return none;
+      seen = q;
+      const sigs = [];
+      for (let k = 0; k < 2; k++) for (let bits = Atomics.exchange(word, W_SIG + k, 0) >>> 0, b = 0; bits; b++, bits >>>= 1) if (bits & 1) sigs.push(k * 32 + b);
+      return sigs;
+    };
+    // A sleep (thread_sleep, poll_oneoff's clock) waits on W_SEQ, which a signal bumps, in slices for the timers.
+    const sleep = (ns) => {
+      for (let end = performance.now() + Number(ns) / 1e6, left; (left = end - performance.now()) > 0; ) {
+        waitGC(word, W_SEQ, Atomics.load(word, W_SEQ), Math.min(left, 50));
+        wx.hooks.interrupt();
+      }
+    };
+    const hooks = {};
+    w = createWasi({ args: r.argv, env: r.env, cwd: r.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep, hooks });
+    let announced = false;
+    wx = wasixLite(w.core, {
+      pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, pending,
+      tty: () => ({ cols: r.size?.cols ?? 80, rows: r.size?.rows ?? 24 }),
+      setRaw: (raw) => sink({ type: "tty", fd: 0, raw }),
+      onCallback: () => { if (!announced) { announced = true; sink({ type: "signals", signals: CATCHABLE }); } },
+    });
+    Object.assign(hooks, wx.hooks);
+    setWaitHook(wx.hooks.interrupt);
+    const imp = w.imports.wasi_snapshot_preview1;
+    let instance, code;
+    try { instance = new WebAssembly.Instance(r.module, { wasi_snapshot_preview1: imp, wasi_unstable: imp, wasix_32v1: wx.imports }); }
+    catch (e) { return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e)); }
+    try { code = w.start(instance); }
+    catch (e) {
+      if (e instanceof WasiExit) { if (e.signal) return exit(null, SIGNAL_NAMES[e.signal] ?? "SIGTERM"); code = e.code; }
+      else {
+        try { sink({ type: "out", fd: 2, data: te.encode((r.argv[0] ?? "wasm") + ": wasm trap: " + (e?.message ?? e) + "\n") }); } catch {}
+        return exit(null, "SIGABRT");
+      }
+    }
+    exit(code >>> 0 & 0xff);
+  };
+
   return (s) => {
+    if (s.wasixThread) {
+      sink = (msg, transfer) => s.port.postMessage(msg, transfer);
+      s.port.onmessage = ({ data: r }) => { if (r?.type === "run") runThread(r); };
+      return;
+    }
     Object.assign(proc, { pid: s.pid, ppid: s.ppid ?? 0 });
     if (s.uid !== undefined) proc.uid = s.uid;
     if (s.gid !== undefined) proc.gid = s.gid;
@@ -197,10 +294,40 @@ async function boot(m) {
     // chdirs there), but for a command whose manifest says cwd "none".
     const wait = new Int32Array(new SharedArrayBuffer(4));
     const w = createWasi({ args: argv, env, cwd: s.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep: (ns) => waitGC(wait, 0, 0, Number(ns) / 1e6) });
+    // A WASIX program (see the top): its thread runs it, this Worker takes the process's events meanwhile.
+    const wasix = (mod, known) => {
+      const missing = WebAssembly.Module.imports(mod).filter((i) => !(i.module in known) || (i.kind === "function" && !(i.name in known[i.module])));
+      if (missing.length) return fallback("the wasm imports " + missing.slice(0, 3).map((i) => i.module + "." + i.name).join(", ") + (missing.length > 3 ? ", ..." : ""));
+      if (!WebAssembly.Module.exports(mod).some((x) => x.kind === "function" && x.name === "_start")) return fallback(s.wasm + " is no WASI command (no _start)");
+      const word = new Int32Array(new SharedArrayBuffer(WORD_BYTES)), stdinWord = s.stdin ? new Int32Array(s.stdin, 0, 1) : null;
+      // (a read of stdin wakes at once, the other waits at their next slice)
+      const bump = () => { Atomics.add(word, W_SEQ, 1); Atomics.notify(word, W_SEQ); if (stdinWord) Atomics.notify(stdinWord, 0); };
+      const take = (x) => {
+        if (x?.type === "signal") {
+          const n = typeof x.signal === "string" ? SIGNAL_NAMES.indexOf(x.signal) : x.signal;
+          if (n > 0 && n < 64) { Atomics.or(word, W_SIG + (n >> 5), 1 << (n & 31)); bump(); }
+        } else if ((x?.type === "fd-closed" || x?.type === "out-closed") && (x.fd === 1 || x.fd === 2)) { Atomics.store(word, W_OUT + x.fd - 1, 1); bump(); }
+      };
+      control = take;
+      if (s.port) s.port.onmessage = ({ data: x }) => take(x);
+      const ch = new MessageChannel();
+      ch.port1.onmessage = ({ data: x }) => {
+        if (x.type === "out") { proc.effects = true; sink(x, [x.data.buffer]); }
+        else if (x.type === "exit" || x.type === "fallback" || x.type === "error") {
+          hostPost({ type: "thread-end", tid: WASIX_TID });
+          if (x.type === "exit") return exit(x.code, x.signal);
+          if (x.type === "fallback" && !x.rerun) proc.effects = true;
+          fallback(x.type === "error" ? "its wasm thread did not start (" + x.message + ")" : x.reason);
+        } else sink(x);
+      };
+      hostPost({ type: "wasix-thread", tid: WASIX_TID, port: ch.port2 }, [ch.port2]);
+      ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer });
+    };
     let instance;
     try {
       const mod = moduleOf(s.wasm);
       const imports = { wasi_snapshot_preview1: w.imports.wasi_snapshot_preview1, wasi_unstable: w.imports.wasi_snapshot_preview1 };
+      if (WebAssembly.Module.imports(mod).some((i) => i.module === "wasix_32v1")) return wasix(mod, { ...imports, wasix_32v1: Object.fromEntries(WASIX_IMPORTS.map((n) => [n, true])) });
       const missing = WebAssembly.Module.imports(mod).filter((i) => !(i.module in imports) || (i.kind === "function" && !(i.name in imports[i.module])));
       if (missing.length) return fallback("the wasm imports " + missing.slice(0, 3).map((i) => i.module + "." + i.name).join(", ") + (missing.length > 3 ? ", ..." : ""));
       instance = new WebAssembly.Instance(mod, imports);
