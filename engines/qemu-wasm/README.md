@@ -173,7 +173,9 @@ log line periodically, and `window.__stats()` in the demo reads it.
 
 `{ type: "prepare", assets }` initialises the runtime ahead of boot (compile, instantiate, load the
 guest package, start the pthread pool, without running QEMU's main) and answers `prepared`; the
-following `boot` only calls main. Hot restores into a prepared Worker skip that work; most of the
+following `boot` only calls main. Either fetches the wasm (compiled as it streams in) and the guest
+package itself and reports their download as `{ type: "progress", loaded, total, done }`, by which the
+host times the boot (`docs/host-engine.md`). Hot restores into a prepared Worker skip that work; most of the
 remaining engine start variance is allocating the initial wasm memory. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2 794 modules,
 0.46 s compiling; 100: 14.4 s, 12 075 modules, 1.85 s; TCI only: 18.1 s.
 

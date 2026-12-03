@@ -89,6 +89,10 @@ Engine -> host:
                                         // RAM announced after channels (machine init); memory is
                                         // the current buffer (differs only if the memory grew)
 { type: "prepared" } // after prepare (before any boot output)
+{ type: "progress", loaded: number, total: number, done: boolean }
+                                        // optional: the download of the engine's assets (wasm and guest
+                                        // package; prepare's or boot's), bytes so far and in all (total 0
+                                        // while a size is unknown), at most every 250 ms, done once all are in
 { type: "started" } // guest running
 { type: "exit", code: number }
 { type: "error", message: string }
@@ -98,6 +102,11 @@ Engine -> host:
 
 `toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host
 attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure.
+It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s) of visible time
+from the boot message, or, from an engine that reports `progress`, from the end of its download:
+the download itself fails only when it makes no progress for `downloadStallMs`
+(`engine.engineDownloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no
+progress for 30 s`.
 `channels` never waits for RAM: block devices issue requests before machine init (which announces
 RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram`
 message) only before taking or filling a memory snapshot.
