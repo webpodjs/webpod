@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setWaitHook } from "../src/pipe.js";
 import { createWasi } from "../src/wasi-preview1.js";
-import { wasixLite } from "../src/wasix-lite.js";
+import { memoryImport, wasixLite } from "../src/wasix-lite.js";
 import { xprobe } from "./fixtures/xprobe/xprobe.js";
+import { wxprobeThreads } from "./fixtures/wxprobe/wxprobe-threads.js";
 
 const mod = new WebAssembly.Module(xprobe);
 const td = new TextDecoder();
@@ -112,4 +113,53 @@ test("what is not in the subset: ENOSYS, a trap for fork's stack_checkpoint", ()
   assert.equal(run(["stubs"]).stdout, "fork 52 sock 52\n");
   const r = run(["trap"]);
   assert.ok(r.error instanceof WebAssembly.RuntimeError && /stack_checkpoint/.test(r.error.message), String(r.error));
+});
+
+// ---- the process side of a program with threads: createWasi's async mode, its calls as generators ----
+
+test("memoryImport: a threads build's shared env.memory and its limits; none for a module with its own memory", () => {
+  const m = memoryImport(wxprobeThreads);
+  assert.deepEqual({ module: m.module, name: m.name, shared: m.shared, maximum: m.maximum }, { module: "env", name: "memory", shared: true, maximum: 16384 });
+  assert.ok(m.initial > 0 && m.initial <= m.maximum);
+  assert.equal(memoryImport(xprobe), null);
+});
+
+test("async: a blocking write to a full pipe waits (yields) until a read drains it, then all of it went; EINTR thrown in", () => {
+  const memory = new WebAssembly.Memory({ initial: 8, maximum: 8, shared: true });
+  const w = createWasi({ args: [], env: {}, cwd: "/", fs: {}, hooks: {}, async: true, stdio: { read: () => 0, write: () => {}, pipe: "socket" } });
+  w.setMemory(memory);
+  const wx = wasixLite(w.core, {});
+  const dv = new DataView(memory.buffer), u8 = new Uint8Array(memory.buffer);
+  assert.equal(wx.imports.fd_pipe(0, 4), 0);
+  const r = dv.getUint32(0, true), wfd = dv.getUint32(4, true);
+  // 100 KB at 4096, one iovec at 16, the count at 24
+  for (let i = 0; i < 100 * 1024; i++) u8[4096 + i] = i & 0xff;
+  dv.setUint32(16, 4096, true); dv.setUint32(20, 100 * 1024, true);
+  const g = w.core.gens.fd_write(wfd, 16, 1, 24);
+  let step = g.next();
+  assert.equal(step.done, false);
+  assert.equal(step.value.ready(), false);
+  // the reader takes 64 KB: room, and the write goes on to its end
+  dv.setUint32(32, 200 * 1024, true); dv.setUint32(36, 64 * 1024, true);
+  assert.equal(w.imports.wasi_snapshot_preview1.fd_read(r, 32, 1, 40), 0);
+  assert.equal(dv.getUint32(40, true), 65536);
+  assert.equal(step.value.ready(), true);
+  step = g.next(true);
+  assert.deepEqual([step.done, step.value, dv.getUint32(24, true)], [true, 0, 100 * 1024]);
+  // a read of the rest, then of an empty pipe: it waits, and a signal's EINTR ends it
+  assert.equal(w.imports.wasi_snapshot_preview1.fd_read(r, 32, 1, 40), 0);
+  assert.equal(dv.getUint32(40, true), 100 * 1024 - 65536);
+  const g2 = w.core.gens.fd_read(r, 32, 1, 40);
+  assert.equal(g2.next().done, false);
+  assert.deepEqual(g2.throw({ wasi: 27 }), { done: true, value: 27 });
+  // poll_oneoff of the empty pipe and a 10 ms clock: it waits until its end, then the clock's event
+  const sub = 512, d = dv;
+  d.setBigUint64(sub, 1n, true); d.setUint8(sub + 8, 1); d.setUint32(sub + 16, r, true);
+  d.setBigUint64(sub + 48, 2n, true); d.setUint8(sub + 56, 0); d.setBigUint64(sub + 48 + 24, 10000000n, true);
+  const g3 = w.core.gens.poll_oneoff(sub, 1024, 2, 1100);
+  const y = g3.next();
+  assert.equal(y.done, false);
+  assert.ok(Number.isFinite(y.value.end) && !y.value.ready());
+  assert.deepEqual(g3.next(false), { done: true, value: 0 });
+  assert.deepEqual([d.getUint32(1100, true), d.getBigUint64(1024, true), d.getUint8(1024 + 10)], [1, 2n, 0]);
 });

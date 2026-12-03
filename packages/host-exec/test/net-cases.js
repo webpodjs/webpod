@@ -3,6 +3,7 @@
 // INTERNET cases reach registry.npmjs.org (skipped with --no-internet).
 import { sockprobe } from "./fixtures/sockprobe/sockprobe.js";
 import { wxprobe } from "./fixtures/wxprobe/wxprobe.js";
+import { wxprobeThreads } from "./fixtures/wxprobe/wxprobe-threads.js";
 
 export const NETWORK = { routes: [{ host: "denied.test", via: "deny" }] };
 const lines = (...l) => l.join("\n") + "\n";
@@ -11,7 +12,10 @@ const lines = (...l) => l.join("\n") + "\n";
 const sockprobeRun = "const { spawnSync } = require('child_process'), fs = require('fs');\nfs.chmodSync('sockprobe.wasm', 0o755);\nconst run = (...a) => { const r = spawnSync('./sockprobe.wasm', a, { encoding: 'utf8' }); process.stdout.write('=== ' + a.join(' ') + '\\n' + r.stdout + (r.stderr ? 'stderr: ' + r.stderr : '') + '[exit ' + (r.status ?? r.signal) + ']\\n'); };\n";
 const sock = (name, calls, stdout, extra = {}) => ({ name, hostOnly: true, files: { "sockprobe.wasm": sockprobe, "main.js": sockprobeRun + calls.map((a) => "run(" + a.map((x) => JSON.stringify(x)).join(", ") + ");\n").join("") }, args: ["main.js"], stdout, ...extra });
 
-export const netCases = (origin) => [
+// wxprobe's socket subcommands again in its threads build: its sockets the process side's (wasix-sock.js there too,
+// every call a round trip from the thread that makes it)
+const threadsToo = (list) => list.flatMap((c) => (c.name !== "wasix-wxprobe-sock" ? [c] : [c, { ...c, name: "wasix-threads-sock", files: { "wxprobe-threads.wasm": wxprobeThreads, "main.js": c.files["main.js"].replaceAll("wxprobe.wasm", "wxprobe-threads.wasm") } }]));
+export const netCases = (origin) => threadsToo([
   // Names (resolve: the net Worker's lookup, as dns.lookup's: the guest's fake IPs), a client's connection to the test
   // server (blocking, and non-blocking with poll and SO_ERROR), one refused (both ways)
   sock("wasix-sock-client", [["resolve", "localhost"], ["resolve", "example.com"], ["client", new URL(origin).hostname, new URL(origin).port, "/hello?x=1"], ["client", new URL(origin).hostname, new URL(origin).port, "/hello", "nb"], ["refused", "9"], ["refused", "9", "nb"], ["big", new URL(origin).hostname, new URL(origin).port, "/big"], ["upload", new URL(origin).hostname, new URL(origin).port, "1500000"]], lines(
@@ -299,7 +303,7 @@ export const netCases = (origin) => [
   { name: "net-dns-routes-deny", network: "relay-routes-deny", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "require('dns').resolveTxt('denied.t200.test', (e) => console.log(e.code))"], stdout: "ENODATA\n", stderr: /^webpod: queryTxt denied\.t200\.test: ENODATA, the routes deny 127\.0\.0\.1:\d+\n$/ },
   // The relay refuses the upstream (its token's allow list): ESERVFAIL at once, and why.
   { name: "net-dns-refused", network: "relay-refused", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "const t0 = Date.now(); require('dns').resolveTxt('t200.test', (e) => require('dns').resolveMx('t200.test', (e2) => console.log(e.code, e2.code, Date.now() - t0 < 4000)))"], stdout: "ESERVFAIL ESERVFAIL true\n", stderr: /^webpod: queryTxt t200\.test: ESERVFAIL, the relay refused 127\.0\.0\.1:\d+: relay: denied/ },
-];
+]);
 
 const script = (f) => "(" + f.toString() + ")()";
 
