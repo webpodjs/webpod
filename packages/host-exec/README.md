@@ -124,7 +124,11 @@ clang's wasm32 target (and `wasm-ld`) or the tarball the build goes on with the 
 versions node 22 has; their release sources as they are, pinned and cached the same way) are compiled whole into
 `dist/brotli.wasm` and `dist/zstd.wasm`, files of their own that the controller fetches for a process when it first
 uses `zlib.brotli*` / `zlib.zstd*` (about 0.8 and 0.5 MB, `asset`s, below); without them those fall back. `WEBPOD_CLANG`, `ZLIB_SRC`, `BROTLI_SRC`,
-`ZSTD_SRC` override the compiler and the sources.
+`ZSTD_SRC` override the compiler and the sources. A process's streams of a codec share its instance, whose memory only
+grows: their input and output pass through 64 KiB windows there (an encoder's input whole), its allocator keeps freed
+blocks by size class (`wasm/libc.c`), a stream's state goes when its handle is closed or collected (minizlib closes
+none; an inflate stream's at its end already), and the instance goes a second after its last stream where it grew past
+4 MiB, made again for the next.
 
 `node:sqlite` and better-sqlite3's binding run on SQLite's official wasm build as it is published: `sqlite3.wasm` of the
 devDependency @sqlite.org/sqlite-wasm (SQLite 3.54.1, node 22.23.5's), its sha256 pinned in `scripts/build.mjs`
