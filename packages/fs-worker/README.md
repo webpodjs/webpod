@@ -26,6 +26,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 ```ts
 // host -> worker
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
+                                    // memory (and onConflict's ephemeral): sparse, memory for what is written
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
   shareTabs?: true }, // another tab holds the workspace: served by it (src/tabs.js), else

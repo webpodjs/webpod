@@ -163,3 +163,47 @@ test('hostExec in a tab that does not hold the workspace: node in the guest, on 
   expect(await run(b)).toMatchObject({ runner: 'host', code: 0, stdout: expect.stringMatching(/^from a v\d+/) });
   await b.evaluate(() => (window as any).__pod.dispose());
 });
+
+//: a data disk in memory (a second tab's, onConflict "ephemeral"; dataBackend "memory") of 2 GiB, the vite plugin's
+// default dataSize and that of every image's boot snapshot: it was one allocation of 2^31 bytes, past wasm32's isize::MAX,
+// and the FS Worker panicked ("RuntimeError: unreachable"). It is sparse now: memory for what the guest writes.
+const GIB2 = 2 ** 31;
+const fsMemory = (page: Page) => page.evaluate(() => (window as any).__fsStats().then((s: { wasmBytes: number }) => s.wasmBytes) as Promise<number>);
+
+test('a second tab of a pod with a 2 GiB data disk: in memory, sparse', async ({ context, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  const pod = `e2e-tabs-2g-${browserName}-${Date.now()}`;
+  const a = await context.newPage();
+  const ta = await open(a, pod, `&data=${GIB2}`);
+  expect(ta.error, ta.log).toBeUndefined();
+  await write(a, '/workspace/a.txt', 'from page a');
+  const b = await context.newPage();
+  const tb = await open(b, pod, `&data=${GIB2}`);
+  expect(tb.error, tb.log).toBeUndefined();
+  expect(tb.storage).toEqual({ data: 'locked', workspace: 'shared' });
+  expect(await sh(b, 'cat /workspace/a.txt')).toBe('from page a');
+  // B's own data disk (the overlay's upper layer): 32 MiB written, read back.
+  const before = await fsMemory(b);
+  expect(await sh(b, 'dd if=/dev/urandom of=/var/big bs=1M count=32 2>/dev/null && md5sum /var/big > /tmp/big.md5 && sync && echo 3 > /proc/sys/vm/drop_caches && md5sum /var/big | cmp - /tmp/big.md5 && wc -c < /var/big')).toBe('33554432');
+  const after = await fsMemory(b);
+  console.log(browserName, `second tab's FS Worker: ${(before / 2 ** 20).toFixed(0)} MiB of wasm memory, ${(after / 2 ** 20).toFixed(0)} MiB after 32 MiB written`);
+  expect(after).toBeLessThan(512 * 2 ** 20);
+  await b.evaluate(() => (window as any).__pod.dispose());
+  await a.evaluate(() => (window as any).__pod.dispose());
+});
+
+test('dataBackend "memory" with a 2 GiB data disk boots, sparse', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  const t = await open(page, `e2e-memdisk-${browserName}-${Date.now()}`, `&data=${GIB2}&backend=memory`);
+  expect(t.error, t.log).toBeUndefined();
+  expect(t.storage?.data).toBe('memory');
+  const before = await fsMemory(page);
+  const out = await sh(page, 'dd if=/dev/zero of=/var/zero bs=1M count=64 2>/dev/null; dd if=/dev/urandom of=/var/rand bs=1M count=16 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches; cat /var/zero /var/rand | wc -c');
+  expect(out).toBe('83886080');
+  const after = await fsMemory(page);
+  console.log(browserName, `FS Worker with a 2 GiB disk in memory: ${(before / 2 ** 20).toFixed(0)} MiB of wasm memory, ${(after / 2 ** 20).toFixed(0)} MiB after 80 MiB written (64 of zeros)`);
+  expect(after).toBeLessThan(512 * 2 ** 20);
+  await page.evaluate(() => (window as any).__pod.dispose());
+});
