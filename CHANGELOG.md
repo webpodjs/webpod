@@ -52,6 +52,10 @@ every commit.
   is true. curl runs so as a host process: HTTP, its own TLS trusting the
   pod's CA, unix sockets (`tests/curl-pod.spec.ts`, staged by `scripts/stage-tool.sh curl`); the tools'
   `--project` cases spawn a `wasix-lite` command's wasm, which the light WASI runner takes.
+  OpenSSL's default CA file (`/etc/ssl/cert.pem`, Alpine's link to the bundle) is in host processes' read-only tree
+  too, as the guest has it: CPython's ssl without `SSL_CERT_FILE` ( `@webpodjs/tool-cpython`;
+  `tests/cpython-pod.spec.ts`, staged by `scripts/stage-tool.sh cpython`). A WASIX program's child of a shell's path
+  neither the host nor the guest has is ENOENT, `sh -c`'s too: CPython's subprocess tries PATH's directories in turn.
 
 - **Host processes: a WASIX program's children, wasix-lite's second step** (cinder; umber's libwebpod-wasix
   `posix_spawn`, `waitpid`, `system`, `popen`): `proc_spawn3` / `proc_spawn2` start a child as a host process's

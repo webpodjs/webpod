@@ -1,6 +1,7 @@
 #!/bin/sh
-# What a tool package's pod test (tests/curl-pod.spec.ts: curl) fetches from a static root (WEBPOD_E2E_ROOTS), beside
-# scripts/stage-pod.sh's: <out>/<name>/tool.tgz, @webpodjs/tool-<name>'s tarball (scripts/tools/build.sh <name> <dir>).
+# What a tool package's pod test (tests/curl-pod.spec.ts: curl, tests/cpython-pod.spec.ts: cpython) fetches from a
+# static root (WEBPOD_E2E_ROOTS), beside scripts/stage-pod.sh's: <out>/<name>/tool.tgz, @webpodjs/tool-<name>'s tarball
+# (scripts/tools/build.sh <name> <dir>).
 #   sh scripts/stage-tool.sh <name> <webpodjs-tool-*.tgz> <out>
 set -eu
 [ $# -eq 3 ] || { echo "usage: $0 <name> <webpodjs-tool-*.tgz> <out>" >&2; exit 2; }
