@@ -141,6 +141,21 @@ test("stdin is handed over only as the host process reads it", { skip }, async (
   }
 });
 
+test("a guest's < /dev/null is no stdin on the host; a pipe's and a file's come through", { skip }, async () => {
+  const t = await setup();
+  try {
+    writeFileSync(join(t.ws, "in.txt"), "from a file");
+    const has = async (redirect, opts) => JSON.parse((await t.sh(`node -e ${q([["stdin"]])} ${redirect}`, opts)).stdout).stdin;
+    assert.equal(await has("< /dev/null"), false);
+    assert.equal(await has("", { stdin: "x" }), true);
+    assert.equal(await has("< in.txt"), true);
+    assert.equal((await t.sh(`node -e ${q([["catd"]])} < in.txt`)).stdout, "from a file");
+    assert.equal(t.fallbacks.length, 0);
+  } finally {
+    await t.close();
+  }
+});
+
 test("off, disabled or a script outside the host's files: the guest's node runs it, stdin untouched", { skip }, async () => {
   const t = await setup();
   try {
@@ -296,7 +311,7 @@ test("HostExecInfo: runners while host processes can start, mounts with the read
     // A host process that starts (the SDK's own entry here) shows the workspace is ours after all.
     await pod.exec("node", js(["out", 1, "x"]), { cwd: "/workspace" });
     await until(() => sent.length === 2);
-    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node", "node --test", "node --watch"], mounts: ["/workspace", "/root", "/tmp", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
+    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node", "node --test", "node --watch", "stdio"], mounts: ["/workspace", "/root", "/tmp", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
     pod.hostExec.enabled = false;
     await until(() => sent.length === 3);
     assert.deepEqual(sent[2].runners, []);
@@ -335,6 +350,13 @@ test("host mode messages round-trip through the codec", () => {
   d.push(new Uint8Array([6, 0, 0, 0, 0x93, 5, 0, 0, 0, 2]));
   assert.deepEqual(decodeGuestMsg(d.next()), { type: "hostOutputClosed", id: 5, stream: 2 });
   assert.throws(() => decodeGuestMsg(new Uint8Array([0x93, 5, 0, 0, 0, 3])), /output stream/);
+  // HostSpawn of an older agent, and with stdio: what fds 0 to 2 are.
+  const u32 = (n) => [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >>> 24];
+  const spawn = [0x8d, ...u32(4), 1, ...u32(1), ...u32(4), ..."node".split("").map((c) => c.charCodeAt(0)), ...u32(0), ...u32(1), 47, ...u32(0o22), ...u32(0), ...u32(0), ...u32(0), ...u32(9), ...u32(8), 0, 0, 0, 0, 0, 0, 0];
+  const base = { type: "hostSpawn", id: 4, runner: 1, argv: ["node"], env: [], cwd: "/", umask: 0o22, uid: 0, gid: 0, groups: [], pid: 9, ppid: 8, tty: [false, false, false], size: { cols: 0, rows: 0 } };
+  assert.deepEqual(decodeGuestMsg(new Uint8Array(spawn)), base);
+  assert.deepEqual(decodeGuestMsg(new Uint8Array([...spawn, 2, 4, 6])), { ...base, stdio: [2, 4, 6] });
+  assert.throws(() => decodeGuestMsg(new Uint8Array([...spawn, 2])), /truncated/);
 });
 
 /** A read-only tree (host-exec's ro-tree.js format) of empty files. */

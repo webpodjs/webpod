@@ -496,9 +496,10 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 The task that closes one updates this list when it is merged:
 
 - Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
-- WASI: a program the guest's shell starts with its stdin from a file or `/dev/null` (`rg x < /dev/null`) gets it
-  through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: the guest's agent
-  tells the host which fds are terminals, not what the others are.
+- A program the guest's shell starts with its stdin from a file (`rg x < in.txt`) or a character device other than
+  `/dev/null` gets it through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: it
+  reads the same bytes, but what takes a regular file's size or seeks it does as with a pipe (`< /dev/null` is no stdin
+  there, as natively; an agent before does not say, and the host gets an empty pipe).
 - Precise coverage (above): the scripts compiled before `startPreciseCoverage` are not reported, and
   `NODE_V8_COVERAGE`'s files have the program's `file:` scripts outside `node_modules` only (node's
   also list `node:` modules and `node_modules`, which c8, jest and vitest leave out). A generator

@@ -45,6 +45,8 @@
 //! its credit starts at 0 and the host grants it with [`HostMsg::HostStdinAck`] while the process
 //! reads stdin, so the agent never takes bytes from fd 0 that the process did not ask for.
 //! A stream whose reader went away is reported once with [`GuestMsg::HostOutputClosed`].
+//! A host whose HostExecInfo names the runner [`STDIO_RUNNER`] gets what the shim's fds 0 to 2 are in
+//! HostSpawn's `stdio` ([`stdio_kind`]): a `< /dev/null` is no stdin there.
 //! [`HostMsg::HostExited`] comes after all output of the process.
 //!
 //! Host listeners (agents with `host-listen`): a host process listening on a port has the agent hold
@@ -126,7 +128,27 @@ pub struct HostSpawnRequest {
     pub tty: [bool; 3],
     /// The terminal's size; zeros when no fd is a terminal.
     pub size: PtySize,
+    /// What fd 0, 1 and 2 are ([`stdio_kind`]), for a host whose HostExecInfo has the runner
+    /// [`STDIO_RUNNER`]; none from older agents and to older hosts.
+    pub stdio: Option<[u8; 3]>,
 }
+
+/// HostSpawnRequest's `stdio`: what one of the shim's fds 0 to 2 is.
+pub mod stdio_kind {
+    pub const OTHER: u8 = 0;
+    pub const TERMINAL: u8 = 1;
+    /// `/dev/null` (character device 1:3).
+    pub const NULL: u8 = 2;
+    /// Another character device.
+    pub const CHAR: u8 = 3;
+    pub const PIPE: u8 = 4;
+    pub const SOCKET: u8 = 5;
+    pub const FILE: u8 = 6;
+    pub const DIR: u8 = 7;
+}
+
+/// The runner a host names in HostExecInfo when it takes HostSpawn's `stdio`.
+pub const STDIO_RUNNER: &str = "stdio";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
@@ -1322,6 +1344,9 @@ impl Message for GuestMsg {
                     w.bool(t);
                 }
                 w.pty(req.size);
+                for k in req.stdio.into_iter().flatten() {
+                    w.u8(k);
+                }
             }
             GuestMsg::HostStdin { id, data } => {
                 w.u8(tag::G_HOST_STDIN).u32(*id).bytes(data);
@@ -1433,6 +1458,12 @@ impl Message for GuestMsg {
                 let groups = (0..r.len()?).map(|_| r.u32()).collect::<Result<_, _>>()?;
                 let (pid, ppid) = (r.u32()?, r.u32()?);
                 let tty = [r.bool()?, r.bool()?, r.bool()?];
+                let size = r.pty()?;
+                let stdio = if r.0.is_empty() {
+                    None
+                } else {
+                    Some([r.u8()?, r.u8()?, r.u8()?])
+                };
                 GuestMsg::HostSpawn(HostSpawnRequest {
                     id,
                     runner,
@@ -1446,7 +1477,8 @@ impl Message for GuestMsg {
                     pid,
                     ppid,
                     tty,
-                    size: r.pty()?,
+                    size,
+                    stdio,
                 })
             }
             tag::G_HOST_STDIN => GuestMsg::HostStdin {
@@ -1990,6 +2022,23 @@ mod tests {
                     cols: 132,
                     rows: 43,
                 },
+                stdio: Some([stdio_kind::TERMINAL, stdio_kind::TERMINAL, stdio_kind::NULL]),
+            }),
+            GuestMsg::HostSpawn(HostSpawnRequest {
+                id: 2,
+                runner: HostRunner::Node,
+                argv: vec!["node".into()],
+                env: vec![],
+                cwd: "/".into(),
+                umask: 0o022,
+                uid: 0,
+                gid: 0,
+                groups: vec![],
+                pid: 322,
+                ppid: 300,
+                tty: [false; 3],
+                size: PtySize { cols: 0, rows: 0 },
+                stdio: None,
             }),
             GuestMsg::HostStdin {
                 id: 1,

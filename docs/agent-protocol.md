@@ -95,7 +95,7 @@ for a frame cut short only when such a run follows it; anything else is a broken
 | 0x8b | CaSettled | req u32, warnings [str] |
 | 0x8c | Result | req u32, errno i32 (0 = ok), message str — answers Freeze / Thaw / Reseed / Mount / FsReplay |
 | 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
-| 0x8d | HostSpawn | id u32, runner u8 (1 node), argv [str], env [(str, str)], cwd str, umask u32, uid u32, gid u32, groups [u32], pid u32, ppid u32, tty 3×bool (fd 0/1/2), cols u16, rows u16 |
+| 0x8d | HostSpawn | id u32, runner u8 (1 node), argv [str], env [(str, str)], cwd str, umask u32, uid u32, gid u32, groups [u32], pid u32, ppid u32, tty 3×bool (fd 0/1/2), cols u16, rows u16, then to a host with the runner `stdio` stdio 3×u8 (fd 0/1/2, below) |
 | 0x8e | HostStdin | id, data bytes |
 | 0x8f | HostCloseStdin | id |
 | 0x90 | HostSignal | id, signal u8 |
@@ -152,7 +152,8 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
 
 - **Negotiation.** The agent names `host-exec` in Hello. A host that can run node in the page sends
   HostExecInfo: its `runners` (`node`; `node --test` and `node --watch` when it runs node:test's
-  runner and watch mode), and the path prefixes its processes see (`mounts`, minus `excludes`,
+  runner and watch mode; `stdio` when it takes HostSpawn's `stdio`, which an older host
+  fails as trailing bytes), and the path prefixes its processes see (`mounts`, minus `excludes`,
   e.g. a workspace's local paths kept on the data disk). It may send it again when that changes. Until
   the agent has one with `node` (and again after a Resume, or when the host goes), every shim runs the
   guest's node.
@@ -176,7 +177,11 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
   watch mode's (`--watch*`) and the runners have no `node --test` or `node --watch` (a host from
   before ran them as plain node), the cwd or the entry is not under `mounts` (or is under
   `excludes`), or HostSpawn would be larger than a frame. Otherwise it sends HostSpawn with an id of
-  its own (pid, ppid, uid, gid, groups and umask of the shim, which fds are terminals and their size).
+  its own (pid, ppid, uid, gid, groups and umask of the shim, which fds are terminals and their size,
+  and to a host with the runner `stdio` what fds 0 to 2 are: 1 a terminal, 2 `/dev/null`, 3 another
+  character device, 4 a pipe, 5 a socket, 6 a regular file, 7 a directory, 0 something else). An fd 0
+  that is `/dev/null` is no stdin to the host (a read ends at once, a WASI program finds `/dev/null`:
+  `rg x < /dev/null` searches the cwd); the others come through HostStdin as it is read.
 - **Start or fall back.** The host answers HostStarted, or HostFallback (only before HostStarted): the
   shim then runs the guest's node, which finds stdin as it was.
 - **Stdin on demand.** The stdin credit starts at 0: the host grants it with HostStdinAck while the

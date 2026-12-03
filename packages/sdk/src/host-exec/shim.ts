@@ -1,5 +1,5 @@
 import type { HostModeChannel } from "../agent/backend.js";
-import { DEFAULT_WINDOW, type GuestHostModeMsg, type HostModeMsg, type HostSpawnMsg, MAX_CHUNK } from "../agent/protocol.js";
+import { DEFAULT_WINDOW, type GuestHostModeMsg, type HostModeMsg, type HostSpawnMsg, MAX_CHUNK, STDIO_KIND } from "../agent/protocol.js";
 import { outCredit, outTaken } from "./protocol.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import type { HostExecController, HostWorker } from "./controller.js";
@@ -165,7 +165,9 @@ class ShimProcess {
       uid: m.uid,
       gid: m.gid,
       umask: m.umask,
-      stdin: this.#pipe,
+      // A guest's `< /dev/null` is no stdin, as spawn's "ignore": a read ends at once, and a WASI program finds
+      // /dev/null there (rg searches the cwd); the agent's other fd 0 comes through the pipe as it is read.
+      stdin: m.stdio?.[0] === STDIO_KIND.null ? null : this.#pipe,
       tty: m.tty,
       size: this.#size,
       stdinDemand: true,

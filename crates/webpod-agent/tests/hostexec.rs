@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use webpod_agent_proto::{
-    ExitStatus, GuestMsg, HostMsg, HostSpawnRequest, OutputStream, PROTOCOL_VERSION, read_message,
-    write_message,
+    ExitStatus, GuestMsg, HostMsg, HostSpawnRequest, OutputStream, PROTOCOL_VERSION, STDIO_RUNNER,
+    read_message, stdio_kind, write_message,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,6 +26,11 @@ struct Fixture {
 impl Fixture {
     /// An agent with a host that has (\`info\`) or has not host mode, and a shim and a guest node.
     fn new(tag: &str, info: bool) -> Self {
+        Self::with_runners(tag, info.then_some(&["node"]))
+    }
+
+    /// The same with a host whose HostExecInfo names these runners.
+    fn with_runners(tag: &str, runners: Option<&[&str]>) -> Self {
         let dir =
             std::env::temp_dir().join(format!("webpod-hostexec-{tag}-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
@@ -71,10 +76,10 @@ impl Fixture {
             },
         )
         .unwrap();
-        if info {
+        if let Some(runners) = runners {
             let ws = dir.join("ws").canonicalize().unwrap();
             let info = HostMsg::HostExecInfo {
-                runners: vec!["node".into()],
+                runners: runners.iter().map(|r| r.to_string()).collect(),
                 mounts: vec![ws.to_string_lossy().into()],
                 excludes: vec![ws.join("excluded").to_string_lossy().into()],
             };
@@ -223,6 +228,45 @@ fn runs_on_the_host_with_stdio_and_exit_code() {
     assert_eq!(status.code(), Some(7));
     assert_eq!(out, "hello\nbye\n");
     assert_eq!(err, "warn\n");
+}
+
+#[test]
+fn stdio_kinds_to_a_host_that_takes_them() {
+    use stdio_kind::{FILE, NULL, PIPE};
+    // An older host: HostSpawn without them (it would fail one with more).
+    let fx = Fixture::new("stdio-old", true);
+    let child = fx.shim("ws", &["app.js"], &[]);
+    assert_eq!(fx.host_spawn().stdio, None);
+    drop(child);
+    drop(fx);
+    let mut fx = Fixture::with_runners("stdio", Some(&["node", STDIO_RUNNER]));
+    let file = Stdio::from(std::fs::File::open(fx.dir.join("ws/app.js")).unwrap());
+    for (stdin, kinds) in [
+        (Stdio::null(), [NULL, PIPE, PIPE]),
+        (Stdio::piped(), [PIPE, PIPE, PIPE]),
+        (file, [FILE, PIPE, PIPE]),
+    ] {
+        let child = Command::new(fx.dir.join("bin/node"))
+            .arg("app.js")
+            .current_dir(fx.dir.join("ws"))
+            .env("WEBPOD_HOSTEXEC_SOCK", fx.dir.join("hx.sock"))
+            .env("WEBPOD_GUEST_NODE", fx.dir.join("guest-node"))
+            .env("WEBPOD_AGENT_SYSROOT", fx.dir.join("root"))
+            .env_remove("NODE_OPTIONS")
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let req = fx.host_spawn();
+        assert_eq!(req.stdio, Some(kinds));
+        fx.send(HostMsg::HostStarted { id: req.id });
+        fx.send(HostMsg::HostExited {
+            id: req.id,
+            status: ExitStatus::Code(0),
+        });
+        assert_eq!(output(child).0.code(), Some(0));
+    }
 }
 
 #[test]
