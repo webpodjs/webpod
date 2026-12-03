@@ -121,13 +121,13 @@ test('Pyodide python servers in a pod: the guest, pod.fetch and previews reach t
     // port 0, EADDRINUSE against a host process and against the guest, both ways.
     const ip = (await sh("ip -4 addr show eth0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p'")).trim();
     const any = py(['-m', 'flask', '--app', 'app', 'run', '--host', '0.0.0.0', '--port', '5003']);
-    out.any = { up: await up(5003, '/hello'), guestIp: await wget('http://' + ip + ':5003/hello'), fetch: await fetched('http://localhost:5003/hello') };
+    out.any = { up: await up(5003, '/hello'), guestIp: await wget('http://' + ip + ':5003/hello'), fetch: await fetched('http://localhost:5003/hello'), stderr: any.log.err.slice(-1500) };
     const v6 = py(['-m', 'uvicorn', 'api:app', '--host', '::', '--port', '8001']);
-    out.v6 = { up: await up(8001, '/hello'), guestIp: await wget('http://' + ip + ':8001/hello'), fetch: await fetched('http://localhost:8001/hello') };
+    out.v6 = { up: await up(8001, '/hello'), guestIp: await wget('http://' + ip + ':8001/hello'), fetch: await fetched('http://localhost:8001/hello'), stderr: v6.log.err.slice(-1500) };
     const zero = py(['-u', '-m', 'http.server', '0', '--bind', '127.0.0.1']);
     for (let i = 0; i < 300 && !/port \d+/.test(zero.log.out); i++) await new Promise((ok) => setTimeout(ok, 200));
     const port0 = Number(/port (\d+)/.exec(zero.log.out)?.[1] ?? 0);
-    out.zero = { port: port0, guest: port0 ? (await sh('wget -qO- -T 10 http://127.0.0.1:' + port0 + '/index.html >/dev/null; echo "exit $?"')).trim() : 'no port', fetch: port0 ? (await fetched('http://localhost:' + port0 + '/index.html')).slice(0, 3) : 'no port' };
+    out.zero = { stderr: zero.log.err.slice(-1500), port: port0, guest: port0 ? (await sh('wget -qO- -T 10 http://127.0.0.1:' + port0 + '/index.html >/dev/null; echo "exit $?"')).trim() : 'no port', fetch: port0 ? (await fetched('http://localhost:' + port0 + '/index.html')).slice(0, 3) : 'no port' };
     const clash = py(['-c', 'import asyncio\nasync def main():\n    try:\n        await asyncio.start_server(lambda r, w: None, "127.0.0.1", 5003)\n        print("listening")\n    except OSError as e:\n        print(type(e).__name__, e.strerror)\nasyncio.run(main())']);
     await wait(clash.p.exit, 60000);
     await new Promise((ok) => setTimeout(ok, 300));
@@ -173,8 +173,8 @@ test('Pyodide python servers in a pod: the guest, pod.fetch and previews reach t
   expect(r.httpServer.fetch).toMatch(/^200 from flask import Flask/);
   said(r.httpServer.preview, 'http.server', 'index.html');
 
-  expect(r.any).toMatchObject({ up: { said: 'up' }, guestIp: 'flask hello from 127.0.0.1 [exit 0]', fetch: '200 flask hello from 127.0.0.1' });
-  expect(r.v6).toMatchObject({ up: { said: 'up' }, guestIp: '{"fastapi":"hello"} [exit 0]', fetch: '200 {"fastapi":"hello"}' });
+  expect(r.any, r.any.stderr).toMatchObject({ up: { said: 'up' }, guestIp: 'flask hello from 127.0.0.1 [exit 0]', fetch: '200 flask hello from 127.0.0.1' });
+  expect(r.v6, r.v6.stderr).toMatchObject({ up: { said: 'up' }, guestIp: '{"fastapi":"hello"} [exit 0]', fetch: '200 {"fastapi":"hello"}' });
   expect(r.zero.port).toBeGreaterThan(1023);
   expect(r.zero).toMatchObject({ guest: 'exit 0', fetch: '200' });
   // CPython's words (errno 3 is emscripten's EADDRINUSE), werkzeug's two lines
