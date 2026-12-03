@@ -15,6 +15,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | valkey | `@webpodjs/tool-valkey` | `valkey-server`, `valkey-cli` (also as `redis-server`, `redis-cli`) | 9.1.1 (valkey-wasm tag) | BSD-3-Clause, MIT |
 | postgres | `@webpodjs/tool-postgres` | `postgres`, `initdb`, `psql`, `pg_isready` (PGlite) | 19.0 (PGlite 0.6.1, npm) | Apache-2.0 OR PostgreSQL |
 | php | `@webpodjs/tool-php` | `php` (CLI, `php -S`), `composer` (abi "node": php-wasm) | 8.4.28 (php-wasm 3.1.67, npm) | GPL-2.0-or-later, PHP-3.01 and the libraries' |
+| pyodide | `@webpodjs/tool-pyodide` | `python`, `python3`, `python3.14`, `pip`, `pip3`, `pip3.14` (Pyodide: CPython for emscripten, a node program, abi `node`; venv, pip) | 314.0.8 (npm's tarball) | MPL-2.0, PSF-2.0, MIT |
 
 ```sh
 scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
@@ -28,21 +29,45 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   sha256), what it bundles, its license (SPDX), how it differs from upstream's builds (`notes`, into its README) and
   the manifest (`webpod`: abi, commands, needs, shadow; wpm's, docs/host-exec.md "Tools (wpm)"), and `testRunner:
   "wasmtime"` when node's own WASI cannot run the wasm (it crashes on some of CPython's work) for the native tests.
-- `build.sh`: sourced by `build.sh` with the toolchain set up (`common/toolchain.sh`): it fetches the source (checked
+- `build.sh`: sourced by `build.sh` with the toolchain set up (`common/toolchain.sh`; none for a package whose tool.json
+  says `"toolchain": "none"`: upstream's files as they are, with webpod's runtime from `src/`): it fetches the source (checked
   against the pinned commit or sha256), builds it and puts the package's files in `$PKG`: `bin/*.wasm` and
   `licenses/` (upstream's license files, the bundled libraries', and for Rust tools `THIRD-PARTY.md`, the linked crates
   and their license texts, `common/rust-notice.mjs`). With `--native` it also builds the same source for this machine
   into `$NATIVE` (the tests' reference).
 - `*.patch`: what the WASI build needs that upstream does not have, each named in the tool's notes.
 - `test.json`: the cases (`common/case.mjs`): files, a command, its stdin, commands to run before it, the environment
-  (`env`, the spec's and the case's; `${dir}` is the case's directory); each is run by the wasm and by the native build
-  and must give the same exit code and output. `verify`: commands of the native build run afterwards in both work
-  directories, which must succeed and print the same (git fsck of the repository the wasm wrote).
+  (`env`, the spec's and the case's; `${dir}` is the case's directory, `${tests}` the tests' own); each is run by the
+  wasm (a node program's main, as wpm's runner runs it) and by the native build and must give the same exit code and
+  output. A command with a `/` is a file a case made (a virtual environment's `bin/python`), run as it is in both.
+  `verify`: commands of the native build run afterwards in both work directories, which must succeed and print the
+  same (git fsck of the repository the wasm wrote).
 - For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
   source next to it (Releasing, below).
 
 `common/pack.mjs` writes the package.json, README.md and SOURCES.md (the sources, the recipe at webpod's commit, the
 toolchain, each wasm's sha256) and runs npm pack. Our packages have no npm dependencies.
+
+## Python (Pyodide)
+
+`pyodide/` is the one package of a prebuilt runtime: Pyodide's npm release (CPython 3.14.2 for emscripten) as it is,
+with webpod's runtime in `src/`, run as a node program (abi `node`; in host mode a host process, whose files and
+ports are the pod's).
+
+- `bin/python.mjs` (`lib/runtime.mjs`): loads Pyodide with the files at their own paths (NODEFS) and runs CPython's own
+  main (Pyodide's `run_main`: -c, -m, scripts, stdin, -i, the REPL, its tracebacks and exit codes); node's signals to
+  the program's handlers; outside host mode node 22 runs it again with `--experimental-wasm-jspi` (stack switching:
+  asyncio.run, time.sleep, the servers' loops). `lib/webpod_py/setup.py` runs before the program: the environment's
+  site-packages, the streams' buffering, `compat.py` (what Pyodide lacks) and the import hooks.
+- `python -m venv` is CPython's venv module (`lib/stdlib/venv`, from the tag) with node launchers for `bin/python` and
+  `bin/pip`; `pip` (`lib/webpod_py/pip.py`) resolves with micropip and installs as pip does into the environment it
+  runs in, `--target`, `--prefix`, else `~/.local`: PyPI's wheels and the packages of Pyodide's lock as their wheels
+  from Pyodide's CDN (sha256 of the lock), console scripts as node launchers, a cache by sha256.
+- Servers: asyncio's on node:net (`nodeloop.py`: uvicorn, FastAPI, aiohttp, websockets), WSGI's on node's http server
+  (`wsgi.py`, `hooks.py`: werkzeug, Django's runserver, wsgiref, waitress, gunicorn), their reloaders a node
+  supervisor (`lib/reload.mjs`) that keeps the port while the program starts again.
+- `test.json` compares it with python-build-standalone's CPython 3.14.2 (`--native`), its pip included; a case's
+  `serve` runs a server, `prepare` its virtual environment.
 
 ## What every build shares
 

@@ -8,7 +8,8 @@
 // (wasm-run), which runs it on node:wasi (webpod's WASI in host mode) as the package's manifest says, or an abi "node"
 // command's main as a node program. This is only the tests' runner: webpod's own (wpm's launchers) comes with the
 // manifest. serve: { cmd, port } is a server the case's commands talk to: started first (after the case's prepare
-// commands), in the background, until its port takes connections, and ended after them.
+// commands), in the background, until its port takes connections, and ended after them. A command with a "/" is a
+// file the case made (a virtual environment's bin/python), run as it is in both modes.
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -71,14 +72,16 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   // many: { dir, count }: count files dir/f<i>.txt (a directory too big to list by hand).
   if (c.many) for (let i = 0; i < c.many.count; i++) put({ [c.many.dir + "/f" + i + ".txt"]: "file " + i + (i % 7 ? "" : " seven") + "\n" });
   const cwd = join(dir, c.cwd ?? "");
-  // env: the spec's (every case's), then the case's; ${dir} is the case's directory.
-  const caseEnv = Object.fromEntries(Object.entries({ ...specEnv, ...c.env }).map(([k, v]) => [k, String(v).replaceAll("${dir}", dir)]));
+  // env: the spec's (every case's), then the case's; ${dir} is the case's directory, ${tests} this one's (a cache the
+  // cases share).
+  const caseEnv = Object.fromEntries(Object.entries({ ...specEnv, ...c.env }).map(([k, v]) => [k, String(v).replaceAll("${dir}", dir).replaceAll("${tests}", here)]));
   // One command of the case, [cmd, ...args], its stdin the given text (or none): { code, out, err }.
   // The wasm on node:wasi (this script's wasm-run), or on wasmtime when CASE_WASMTIME names it (node's own WASI crashes
   // on some programs' work: CPython's).
   const wasmtime = (c) => { const p = plan(c, cwd); return [process.env.CASE_WASMTIME, ["run", "-C", "cache=y", "-S", "inherit-env=y", "--dir", "/::/", ...Object.entries(p.env).flatMap(([k, v]) => ["--env", k + "=" + v]), "--argv0", p.argv[0], p.file, ...p.argv.slice(1)]]; };
-  // ("node": a script of the case's, on this node, in both modes: a client of the tool's server)
-  const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+  // ("node": a script of the case's, on this node, in both modes: a client of the tool's server; a command with a "/":
+  // a file the case made)
+  const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : cmd.includes("/") ? [join(cwd, cmd), args, cmd] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
   const env = { ...process.env, PWD: cwd, ...caseEnv };
   const run = (cmdline, input) => {
     const [file, argv, argv0] = command(cmdline);
@@ -98,7 +101,9 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
     server.stdout.on("data", (d) => { serverOut += d; });
     server.stderr.on("data", (d) => { serverOut += d; });
     const exited = new Promise((ok) => server.on("exit", (code) => ok(code)));
-    const up = () => new Promise((ok) => { const s = connect(c.serve.port, "127.0.0.1", () => { s.end(); ok(true); }); s.on("error", () => ok(false)); });
+    // (up once the probe is closed: a server of one connection at a time, wsgiref's, would wait for it while the
+    // case's commands block this process)
+    const up = () => new Promise((ok) => { const s = connect(c.serve.port, "127.0.0.1", () => { s.end(); s.on("close", () => ok(true)); }); s.on("error", () => ok(false)); });
     for (let t = 0; ; t += 100) {
       if (await up()) break;
       const gone = await Promise.race([exited, new Promise((ok) => setTimeout(() => ok(undefined), 100))]);

@@ -5,7 +5,8 @@
 //     node packages/host-exec/test/run.mjs --project <dir> <dir>/cmds.json  (PROJECT_SKIP='^/(native|work-)')
 // <out> is scripts/tools/build.sh's, with --native (<out>/pkg/<tool>, <out>/native/<tool>). Cases that read stdin are
 // left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them), and so are those that start a
-// shell ("shell": true): the harness has no guest to run it.
+// shell ("shell": true) or the guest's programs (guest: true: sh, cat): the harness has no guest to run them.
+// TOOLS_ONLY=<case>,<case>: those.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +17,8 @@ const [tool, outArg, flag, projectArg] = process.argv.slice(2);
 if (!tool || !outArg) { console.error("usage: node test.mjs <tool> <out> [--project <dir>]"); process.exit(2); }
 const out = resolve(outArg);
 const spec = JSON.parse(readFileSync(join(tools, tool, "test.json"), "utf8"));
+// TOOLS_ONLY=a,b: only these cases.
+if (process.env.TOOLS_ONLY) spec.cases = spec.cases.filter((c) => process.env.TOOLS_ONLY.split(",").includes(c.name));
 const project = flag === "--project";
 const dir = project ? resolve(projectArg) : mkdtempSync(join(tmpdir(), "tool-test-"));
 rmSync(dir, { recursive: true, force: true });
@@ -31,8 +34,8 @@ if (untar.status !== 0) { console.error("test " + tool + ": " + tgz + ": " + unt
 cpSync(join(out, "native", tool), join(dir, "native"), { recursive: true, verbatimSymlinks: true });
 
 if (project) {
-  // (shell: the case starts a shell, which the harness has not: it has no guest)
-  const cmds = spec.cases.filter((c) => (!c.stdin || process.env.TOOLS_STDIN) && !c.shell).map((c) => ({ name: c.name, args: ["case.mjs", "wasm", c.name], nativeArgs: ["case.mjs", "native", c.name], ...(c.compare ? { compare: c.compare } : {}) }));
+  // (shell, guest: the case starts a shell or the guest's programs, which the harness has not: it has no guest)
+  const cmds = spec.cases.filter((c) => (!c.stdin || process.env.TOOLS_STDIN) && !c.shell && !c.guest).map((c) => ({ name: c.name, args: ["case.mjs", "wasm", c.name], nativeArgs: ["case.mjs", "native", c.name], ...(c.compare ? { compare: c.compare } : {}) }));
   writeFileSync(join(dir, "cmds.json"), JSON.stringify(cmds, null, 1));
   console.log(dir + ": " + cmds.length + " cases; node packages/host-exec/test/run.mjs --project " + dir + " " + join(dir, "cmds.json"));
   process.exit(0);

@@ -14,6 +14,8 @@ const version = tool.version + "-wp." + tool.revision;
 const fail = (m) => { console.error("pack " + tool.name + ": " + m); process.exit(1); };
 
 for (const [cmd, c] of Object.entries(tool.webpod.commands)) for (const f of [c.wasm, c.main]) if (f && !existsSync(join(pkg, f))) fail("command " + cmd + ": no " + f);
+// A package of upstream's build as it is (toolchain "none": Pyodide's npm release), with webpod's runtime: no wasi-sdk.
+const prebuilt = tool.toolchain === "none";
 if (!existsSync(join(pkg, "licenses")) || !readdirSync(join(pkg, "licenses")).length) fail("no licenses/");
 
 const git = (...a) => { try { return execFileSync("git", ["-C", toolDir, ...a], { encoding: "utf8" }).trim(); } catch { return null; } };
@@ -21,8 +23,8 @@ const commit = process.env.WEBPOD_COMMIT ?? git("rev-parse", "HEAD") ?? "unknown
 const dirty = !process.env.WEBPOD_COMMIT && git("status", "--porcelain", "--", ".") ? "-dirty" : "";
 const repo = "https://github.com/mirrorange/webpod";
 const script = repo + "/tree/" + commit + "/scripts/tools/" + basename(toolDir);
-const toolchain = { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}), ...(tool.wasmtime ? { wasmtime: process.env.WASMTIME_VERSION } : {}) };
-const src = tool.source.git ? tool.source.git + ", tag `" + tool.source.tag + "` (commit " + tool.source.commit + ")" : tool.source.url + " (sha256 " + tool.source.sha256 + ")";
+const toolchain = prebuilt ? {} : { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}), ...(tool.wasmtime ? { wasmtime: process.env.WASMTIME_VERSION } : {}) };
+const src = tool.source.npm ? "npm's " + tool.source.npm + ", " + tool.source.url + " (sha256 " + tool.source.sha256 + ", the registry's integrity " + tool.source.integrity + "; its source " + tool.source.git + ", tag `" + tool.source.tag + "`)" : tool.source.git ? tool.source.git + ", tag `" + tool.source.tag + "` (commit " + tool.source.commit + ")" : tool.source.url + " (sha256 " + tool.source.sha256 + ")";
 
 // What of webpod's the recipe builds with: wasi-sdk (Rust's builds too), common/'s crt-cwd.c (Rust's link it),
 // webpod-posix.c (with common/include's declarations, webpod-posix-ext.c too); and whether the package has a wasm of
@@ -33,7 +35,7 @@ const posix = recipe.includes("WEBPOD_POSIX"), posixExt = recipe.includes("WEBPO
 const wasip1 = existsSync(join(pkg, "bin")) && readdirSync(join(pkg, "bin")).some((f) => f.endsWith(".wasm"));
 const common = [crtCwd && "`crt-cwd.c`: the working directory from `PWD`", posix && (posixExt ? "`webpod-posix.c`, `webpod-posix-ext.c`\n  and `include/`: what wasi-libc lacks" : "`webpod-posix.c`: what wasi-libc lacks")].filter(Boolean);
 const patches = readdirSync(toolDir).filter((f) => f.endsWith(".patch")).sort();
-const sourceUrl = tool.source.git ? tool.source.git.replace(/\.git$/, "") + "/tree/" + tool.source.tag : tool.source.url;
+const sourceUrl = tool.source.npm ? tool.source.git.replace(/\.git$/, "") + "/tree/" + tool.source.tag : tool.source.git ? tool.source.git.replace(/\.git$/, "") + "/tree/" + tool.source.tag : tool.source.url;
 const pj = {
   name,
   version,
@@ -41,7 +43,7 @@ const pj = {
   license: tool.license,
   homepage: tool.homepage,
   repository: { type: "git", url: "git+" + repo + ".git", directory: "scripts/tools/" + basename(toolDir) },
-  keywords: ["webpod", "wasi", "wasm", tool.name],
+  keywords: prebuilt ? ["webpod", "wasm", tool.name] : ["webpod", "wasi", "wasm", tool.name],
   // (what else the build put in the package's directory, lib/ or share/, after bin/)
   files: ["bin", ...readdirSync(pkg).filter((n) => !["bin", "licenses", "README.md", "SOURCES.md", "package.json"].includes(n)).sort(), "licenses", "README.md", "SOURCES.md"],
   webpod: { ...tool.webpod, source: sourceUrl },
@@ -52,7 +54,9 @@ const pj = {
 writeFileSync(join(pkg, "package.json"), JSON.stringify(pj, null, 2) + "\n");
 
 const cmds = Object.keys(tool.webpod.commands);
-const wasms = [...new Set(Object.values(tool.webpod.commands).map((c) => c.wasm).filter(Boolean))];
+// (the wasm of a node program's package: its files of 1 MB and more)
+const big = (d) => readdirSync(join(pkg, d), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? big(join(d, e.name)) : statSync(join(pkg, d, e.name)).size >= 1 << 20 ? [join(d, e.name)] : []));
+const wasms = prebuilt ? big(".").map((f) => f.replace(/^\.\//, "")).sort() : [...new Set(Object.values(tool.webpod.commands).map((c) => c.wasm).filter(Boolean))];
 const sha = (f) => createHash("sha256").update(readFileSync(f)).digest("hex");
 writeFileSync(join(pkg, "README.md"), [
   "# " + name,
@@ -64,7 +68,7 @@ writeFileSync(join(pkg, "README.md"), [
   "",
   "Commands: " + cmds.map((c) => "`" + c + "`").join(", ") + ".",
   "",
-  "How it differs from upstream's own builds" + (wasip1 ? " (WASI preview 1 has no processes, signals or sockets):" : ":"),
+  prebuilt ? "How it differs from upstream's own:" : "How it differs from upstream's own builds" + (wasip1 ? " (WASI preview 1 has no processes, signals or sockets):" : ":"),
   "",
   ...tool.notes.map((n) => "- " + n),
   "",
