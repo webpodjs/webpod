@@ -84,6 +84,8 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
   const enqueue = (type: FsEvent["type"], path: string, seq: number | undefined) => {
     const prev = queued.get(path);
     if (prev && type === "modify" && prev.type !== "delete") return;
+    // A modify of a path whose delete waits: it was made again (the FS Worker reports a create for that; in case).
+    if (prev?.type === "delete" && type === "modify") type = "create";
     queued.delete(path);
     queued.set(path, { type, seq });
   };
