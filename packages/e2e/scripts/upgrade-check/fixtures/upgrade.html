@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: upgrade check</title>
+<pre id="out"></pre>
+<script type="module">
+  // A pod of one of the two releases run.mjs serves on this origin (README.md): ?rel=old|new (its SDK and assets under
+  // /<rel>/), &pod=<id>, &image=base|node-fast, &boot=1 (the image's boot snapshot), &net=1, &host=1 (hostExec in this
+  // page), &restore=<snapshot> (the FS Worker's init.restore), &mem=<snapshot> (engine.snapshot: a memory snapshot's
+  // resume, cold boot if it fails), &conflict=ephemeral (a second tab of the pod), &data=<bytes> (default 2 GiB, what
+  // the images' boot snapshots have). window.__ready: { bootedFrom, version, storage } or { error, log }; then
+  // window.__pod, __sh(cmd) (root), __log().
+  const q = new URLSearchParams(location.search);
+  const rel = q.get("rel");
+  const out = document.getElementById("out");
+  const log = (s) => (out.textContent += s + "\n");
+  window.__log = () => out.textContent;
+  window.__ready = (async () => {
+    try {
+      const sdk = await import(`/${rel}/sdk/index.js`);
+      const { Pod, fsWorker, netWorker } = sdk;
+      const host = q.get("host") === "1";
+      const image = q.get("image") ?? "base";
+      const init = {
+        podId: q.get("pod"),
+        imageUrl: `/${rel}/images/${image}/root.erofs`,
+        manifestUrl: `/${rel}/images/${image}/root.erofs.wpim`,
+        dataSize: q.has("data") ? Number(q.get("data")) : 2 ** 31,
+        workspace: { mountPoint: "/workspace", ...(host ? { localPaths: [] } : {}) },
+        // The host shares: host processes' $HOME and /tmp (node-fast's boot snapshot has them).
+        ...(host || image === "node-fast" ? { shares: ["webpod-home", "webpod-tmp"] } : {}),
+        ...(q.get("restore") ? { restore: q.get("restore") } : {}),
+        ...(q.get("conflict") ? { onConflict: q.get("conflict") } : {}),
+      };
+      const options = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
+      const net = q.get("net") === "1" ? netWorker(`/${rel}/net-worker/worker.js`, { onLog: (l, t) => log(`[net ${l}] ${t}`) }) : undefined;
+      const pod = await Pod.boot({
+        executionOrigin: false,
+        engine: {
+          manifestUrl: `/${rel}/engine/engine-manifest.json`,
+          fs: () => fsWorker(`/${rel}/fs-worker/worker.js`, init, options),
+          net,
+          ...(q.get("boot") === "1" ? { bootSnapshot: `/${rel}/images/${image}/boot/` } : {}),
+          ...(q.get("mem") ? { snapshot: q.get("mem") } : {}),
+          onLog: (l, t) => log(`[engine ${l}] ${t}`),
+        },
+        ...(host ? { hostExec: { node: true, workerUrl: `/${rel}/host-exec/worker.js`, onLog: (l, t) => l !== "debug" && log(`[hostExec ${l}] ${t}`) } } : {}),
+      });
+      window.__pod = pod;
+      window.__sh = async (cmd) => {
+        const r = await pod.exec("sh", ["-c", cmd], { user: "0:0" });
+        return r.stdout + r.stderr;
+      };
+      return { bootedFrom: pod.backend.bootedFrom, version: sdk.VERSION ?? null, storage: pod.backend.storage };
+    } catch (e) {
+      return { error: `${e?.name ?? "Error"}: ${e?.message ?? e}`, log: out.textContent.slice(-6000) };
+    }
+  })();
+</script>
