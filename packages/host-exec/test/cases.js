@@ -679,6 +679,10 @@ export const cases = [
     args: ["main.cjs"],
     stdout: "Cls,__esModule,anon,bump,default,depNs,f,inc,lazy,list,made,meta,n,obj,q,rest,shadow,str,vee\ndefault anon V S [ 1, 2 ] {\"b\":3,\"c\":4} string 7 Cls 4 0\n1 1 6 1\nsee 1 1:0\nsee 24 24:1 24\nlazy V 1 2 3 0 V\n",
   },
+  // Assignments to exported names that esmSyncScan cannot place (a target in parentheses, one in a parameter's or a binding
+  // pattern's default): it gives up, acorn's AST wraps them, and a module of the realm's importing them through the
+  // facade sees each
+  { name: "require-esm-scan-assign-gaps", files: {"c.mjs": "// Assignments to exported names the scan cannot place: an exported module gives up to acorn's AST.\nexport let x = 0, y = 0, z = 0, u = 0, p = 0, d = 0, e = 0, m = 0;\nexport const runX = () => { (x) = 1; };\nexport const runY = () => { (y)++; };\nexport const runZ = () => { ++(z); };\nexport const runU = () => { ((u)) += 2; };\nexport const runP = (a = p = 3) => a;\nexport const runD = () => { const { k = d = 4 } = {}; return k; };\nexport const runE = () => { try { throw {}; } catch ({ q = e = 5 }) { return q; } };\nexport const runM = { f(a = m = 6) { return a; } };\n", "d.mjs": "import * as c from './c.mjs';\nimport { x, y, z, u, p, d, e, m } from './c.mjs';\nexport const steps = () => {\n  const out = [];\n  c.runX(); out.push('x=' + x);\n  c.runY(); out.push('y=' + y);\n  c.runZ(); out.push('z=' + z);\n  c.runU(); out.push('u=' + u);\n  c.runP(); out.push('p=' + p);\n  c.runD(); out.push('d=' + d);\n  c.runE(); out.push('e=' + e);\n  c.runM.f(); out.push('m=' + m);\n  return out.join(' ');\n};\n", "main.cjs": "// c.mjs is require()'s (the sync linker's); d.mjs, a module of the realm's, imports it through its facade.\nrequire('./c.mjs');\nimport('./d.mjs').then((d) => console.log(d.steps()));\n"}, args: ["main.cjs"], stdout: "x=1 y=1 z=1 u=2 p=3 d=4 e=5 m=6\n" },
   {
     name: "require-esm-graph",
     files: {

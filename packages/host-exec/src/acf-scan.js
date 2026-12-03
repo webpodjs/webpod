@@ -753,12 +753,17 @@ export function esmScan(code) {
 // name with an escape in an import or an export (or a \u{...} at a name's start), a destructuring pattern it cannot read
 // exported or assigned to an exported name (a member's target), a shorthand's default outside a pattern, a name exported
 // or imported twice, an import of a name declared, an export of a name not declared at the top level (nor imported), an
-// expression whose end it cannot tell. ----
+// expression whose end it cannot tell, an exported name in parentheses assigned or one assigned or bound in a parameter
+// list's or a binding pattern's default. ----
 let syEdits = null, syMetas = null, syImports = null, syLocals = null, syIndirect = null, syStars = null, syDeclared = null, syListed = null;
 let syNamed = false, sySi = 0, syDecl = E8;
 // Names followed by an assignment ([token, form: 1 =, 2 op=, 3 x++, 4 ++x, 5 cannot tell]), and the ] or } of a
 // destructuring assignment.
 const syCands = [], syPats = [];
+// Names the pass does not wrap where an assignment to them could be one (inside a parameter list's or a binding
+// pattern's defaults, or a target in parentheses): an exported one's makes it give up (acorn's AST tells).
+const syMaybe = [];
+let syInPat = E8;
 /** A name token's text, or null (it has an escape). */
 const nameText = (t) => { const s = src.slice(st[t], en[t]); return s.indexOf("\\") < 0 ? s : null; };
 /** A name's escapes (\\u0061, \\u{61}) decoded. */
@@ -868,6 +873,7 @@ const declarators = (q, top, out) => {
       q++;
     } else if (isP(q, LBRACE) || isP(q, LBRACK)) {
       syDecl.fill(1, q, mt[q] + 1);
+      syInPat.fill(1, q, mt[q] + 1);
       if (top || out) {
         // Not told: a name exported from it would be acorn's to tell.
         const names = [];
@@ -1029,8 +1035,8 @@ const exportDecl = (t) => {
 };
 /** The pass over the tokens (after esmPass's); 0, or why not. */
 const syncPass = () => {
-  opens.length = 0; syCands.length = 0; syPats.length = 0;
-  syDecl = new Uint8Array(k);
+  opens.length = 0; syCands.length = 0; syPats.length = 0; syMaybe.length = 0;
+  syDecl = new Uint8Array(k); syInPat = new Uint8Array(k);
   // Function bodies open ({ of B_FN); the last token of the async arrows' expression bodies outside any.
   let fnDepth = 0, conciseEnd = -1;
   for (let t = 0; t < k; t++) {
@@ -1041,6 +1047,12 @@ const syncPass = () => {
       if (p === RPAREN || p === RBRACK || p === RBRACE) {
         const o = opens.pop();
         if (p === RBRACE && kind[o] === B_FN) fnDepth--;
+        // (x) = 1, (x)++, ++(x): a name in parentheses assigned.
+        if (p === RPAREN) {
+          let a = o + 1, z = t - 1;
+          while (a < z && isP(a, LPAREN) && mt[a] === z) { a++; z--; }
+          if (a === z && ty[a] === NAME && (isP(t + 1, ASSIGN) || (ty[t + 1] === PUNC && pc[t + 1] === OP && compound(t + 1)) || ((isP(t + 1, INC) || isP(t + 1, DEC)) && !nl[t + 1]) || isP(o - 1, INC) || isP(o - 1, DEC))) syMaybe.push(a);
+        }
         // ] = or } =: a destructuring assignment, but a declaration's or a parameter's default (and a[i] =, a member's).
         if (p !== RPAREN && isP(t + 1, ASSIGN) && !syDecl[t] && !(p === RBRACK && regexAfter(o - 1) === 0)) {
           const x = opens.length ? opens[opens.length - 1] : -1;
@@ -1092,7 +1104,6 @@ const syncPass = () => {
       return 56;
     }
     // An assignment (or update) of a name: an exported one's is wrapped (once all exports are known, below).
-    if (syDecl[t]) continue;
     const x = t + 1;
     let form = 0;
     if (isP(x, ASSIGN)) form = 1;
@@ -1100,14 +1111,16 @@ const syncPass = () => {
     else if ((isP(x, INC) || isP(x, DEC)) && !nl[x]) form = 3;
     else if ((isP(t - 1, INC) || isP(t - 1, DEC)) && !member(t)) form = nl[t] ? 5 : 4;
     if (!form) continue;
+    // In a declaration's pattern: its defaults' assignments are not told from its bindings'.
+    if (syDecl[t]) { if (syInPat[t]) syMaybe.push(t); continue; }
     if (form === 1) {
       // Not a parameter's default, a class field's, a pattern's default (an assigned pattern's assignment: syPats); a
       // shorthand's not in a pattern: cannot tell.
       const o = depth ? opens[depth - 1] : -1;
-      if (isP(o, LPAREN) && paramsAt(o)) continue;
+      if (isP(o, LPAREN) && paramsAt(o)) { syMaybe.push(t); continue; }
       if (isP(o, LBRACE) && kind[o] === B_CLASS && keyStart(t - 1)) continue;
       if ((isP(o, LBRACE) && kind[o] === B_OBJECT) || isP(o, LBRACK)) {
-        if (inPattern()) continue;
+        if (inPattern()) { syMaybe.push(t); continue; }
         if (isP(o, LBRACE) && keyStart(t - 1)) form = 5;
       }
     }
@@ -1152,6 +1165,10 @@ const syncPass = () => {
     else { const z = assignEnd(t + 2); if (z < 0) return 63; e = en[z]; }
     touches.push([s, s, "__wp_touch("], [e, e, ")"]);
   }
+  for (const t of syMaybe) {
+    const nm = src.slice(st[t], en[t]);
+    if (exported.has(nm.indexOf("\\") < 0 ? nm : cooked(nm))) return 64;
+  }
   for (const x of syMetas) syEdits.push(x);
   for (const x of touches) syEdits.push(x);
   return 0;
@@ -1167,8 +1184,8 @@ const syncEsm = (code) => {
     done();
     sources = calls = callees = null;
     syEdits = syMetas = syImports = syLocals = syIndirect = syStars = syDeclared = syListed = null;
-    syDecl = E8;
-    opens.length = 0; syCands.length = 0; syPats.length = 0;
+    syDecl = E8; syInPat = E8;
+    opens.length = 0; syCands.length = 0; syPats.length = 0; syMaybe.length = 0;
   }
 };
 
