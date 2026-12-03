@@ -1,10 +1,11 @@
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
+import { ProcessOutput } from "../output.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signal } from "../types.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, PROTOCOL, type ProcessReport, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -1578,7 +1579,9 @@ class HostProcess implements BackendProcess {
   readonly #req: BackendSpawnRequest;
   readonly #argv: string[];
   readonly #pidValue: number;
-  readonly #out: [ReadableStreamDefaultController<Uint8Array> | null, ReadableStreamDefaultController<Uint8Array> | null] = [null, null];
+  /** Its stdout and stderr: a pipe's, what the Worker wrote taken once it is read (its StartMessage.outCredit). */
+  readonly #out: [ProcessOutput, ProcessOutput] = [new ProcessOutput(), new ProcessOutput()];
+  readonly #credit = outCredit();
   readonly #pipe: SharedArrayBuffer;
   readonly #writer: PipeWriter;
   #resolveExit!: (s: ExitStatus) => void;
@@ -1600,9 +1603,8 @@ class HostProcess implements BackendProcess {
     const o = c._options();
     this.#pipe = createPipe(o.stdinBytes ?? 1 << 16);
     this.#writer = new PipeWriter(this.#pipe);
-    // A stream its reader cancelled takes nothing more (its controller would throw at every enqueue).
-    this.stdout = new ReadableStream({ start: (ctrl) => void (this.#out[0] = ctrl), cancel: () => void (this.#out[0] = null) });
-    this.stderr = new ReadableStream({ start: (ctrl) => void (this.#out[1] = ctrl), cancel: () => void (this.#out[1] = null) });
+    this.stdout = this.#out[0].stream;
+    this.stderr = this.#out[1].stream;
     this.stdin = new WritableStream({
       write: (chunk) => this.#writeStdin(chunk),
       close: () => this.#closeStdin(),
@@ -1629,7 +1631,7 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable() });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), outCredit: this.#credit });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
@@ -1639,8 +1641,10 @@ class HostProcess implements BackendProcess {
 
   #onReport(m: WorkerToPage): void {
     if (this.#state !== "running") return;
-    if (m.type === "out") this.#out[m.fd - 1]?.enqueue(m.data);
-    else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
+    if (m.type === "out") {
+      const n = m.data.length;
+      this.#out[m.fd - 1]?.push(m.data, () => outTaken(this.#credit, n));
+    } else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
     else if (m.type === "fallback") {
       if (m.rerun && this.#replay) this.#toGuest(m.reason);
       else this.#fail(m.reason);
@@ -1657,7 +1661,7 @@ class HostProcess implements BackendProcess {
     try {
       p = c._backend().spawn(this.#req);
     } catch (e) {
-      this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+      this.#out[1].push(te.encode(`webpod: ${(e as Error).message}\n`));
       return this.#finish({ code: 127, signal: null });
     }
     this.#guest = p;
@@ -1670,7 +1674,7 @@ class HostProcess implements BackendProcess {
       for (const r = s.getReader(); ;) {
         const { done, value } = await r.read();
         if (done) return;
-        this.#out[i]?.enqueue(value);
+        await new Promise<void>((took) => this.#out[i].push(value, took));
       }
     };
     const outs = Promise.all([pump(p.stdout, 0), pump(p.stderr, 1)]).catch(() => {});
@@ -1680,7 +1684,7 @@ class HostProcess implements BackendProcess {
         this.#finish(st);
       },
       (e) => {
-        this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+        this.#out[1].push(te.encode(`webpod: ${(e as Error).message}\n`));
         this.#finish({ code: 127, signal: null });
       },
     );
@@ -1691,7 +1695,7 @@ class HostProcess implements BackendProcess {
   /** A runtime fallback after visible effects: cannot rerun. */
   #fail(reason: string): void {
     this.#c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
-    this.#out[1]?.enqueue(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
+    this.#out[1].push(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
     this.#finish({ code: EXIT_FALLBACK, signal: null });
   }
 
@@ -1699,13 +1703,7 @@ class HostProcess implements BackendProcess {
     if (this.#state === "done") return;
     this.#state = "done";
     this.#end();
-    for (const ctrl of this.#out) {
-      try {
-        ctrl?.close();
-      } catch {
-        // already closed or errored
-      }
-    }
+    for (const o of this.#out) o.end();
     this.#writer.close();
     this.#c._unregister(this.#pidValue);
     this.#resolveExit(status);

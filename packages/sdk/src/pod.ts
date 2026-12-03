@@ -1,9 +1,12 @@
 import { withAsyncIterator } from "./streams.js";
 import { WebPodError } from "./errors.js";
+import { ProcessOutput } from "./output.js";
 import type {
   AgentRestart,
   BackendProcess,
   BootOptions,
+  DroppedOutput,
+  ExecOptions,
   ExecResult,
   IsolationMode,
   PodBackend,
@@ -128,15 +131,106 @@ function rejectingWritable(message: string): WritableStream<Uint8Array> {
   });
 }
 
-async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
-  const decoder = new TextDecoder();
-  let out = "";
+/** SpawnOptions.outputBuffer by default: each output stream's bytes held for the app. */
+const DEFAULT_OUTPUT_BUFFER = 1 << 20;
+/** pod.exec's maxBuffer by default, per stream. */
+const DEFAULT_MAX_BUFFER = 16 << 20;
+
+function bytesOption(name: string, value: unknown): number {
+  if (typeof value !== "number" || !(value >= 0)) throw new WebPodError("EINVAL", `${name}: bytes, 0 or more (Infinity: no limit), not ${String(value)}`);
+  return value;
+}
+
+/**
+ * What pod.spawn returns for a backend's process: its output is taken from the backend's streams at once while
+ * nothing reads them, the last `limit` bytes of each kept, and at the reader's pace once something does.
+ */
+function podProcess(proc: BackendProcess, runner: "guest" | "host", stdin: WritableStream<Uint8Array>, limit: number, command: string): PodProcess {
+  let warned = false;
+  const onDrop = () => {
+    if (warned) return;
+    warned = true;
+    console.warn(`webpod: ${command}: output nothing read was dropped past outputBuffer (the last ${limit} bytes of each stream are kept); read stdout and stderr as they come, or use pod.exec, or a larger outputBuffer`);
+  };
+  const outs = [new ProcessOutput({ limit, unread: "drop", onDrop }), new ProcessOutput({ limit, unread: "drop", onDrop })] as const;
+  const pump = async (from: ReadableStream<Uint8Array>, to: ProcessOutput) => {
+    try {
+      for (const reader = from.getReader(); ;) {
+        const { done, value } = await reader.read();
+        if (done) return to.end();
+        await new Promise<void>((took) => to.push(value, took));
+      }
+    } catch (e) {
+      to.end(e);
+    }
+  };
+  const pumps = [pump(proc.stdout, outs[0]), pump(proc.stderr, outs[1])];
+  const dropped = (): DroppedOutput => ({ stdout: outs[0].dropped, stderr: outs[1].dropped });
+  // With what a stream nothing reads took meanwhile (its drops all counted); one that is read drops nothing.
+  const exit = proc.exit.then(async (status) => {
+    await Promise.all(pumps.map((pumped, i) => (outs[i].stream.locked ? undefined : pumped)));
+    const d = dropped();
+    return d.stdout || d.stderr ? { ...status, dropped: d } : status;
+  });
+  exit.catch(() => {});
+  return {
+    pid: proc.pid,
+    stdin,
+    // `for await (const c of p.stdout)` must work on iOS too.
+    stdout: withAsyncIterator(outs[0].stream),
+    stderr: withAsyncIterator(outs[1].stream),
+    exit,
+    get dropped() {
+      return dropped();
+    },
+    kill: (signal) => proc.kill(signal),
+    resize: (size) => proc.resize(size),
+    runner: proc.runner ?? runner,
+  };
+}
+
+/** A stream's bytes as text, `max` at most: past it ENOBUFS (the stream cancelled), or with `tail` its last `max`. */
+async function collect(stream: ReadableStream<Uint8Array>, name: string, max: number, tail: boolean): Promise<{ text: string; dropped: number }> {
   const reader = stream.getReader();
+  let chunks: Uint8Array[] = [];
+  let head = 0;
+  let bytes = 0;
+  let dropped = 0;
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) return out + decoder.decode();
-    out += decoder.decode(value, { stream: true });
+    if (done) break;
+    chunks.push(value);
+    bytes += value.length;
+    if (bytes <= max) continue;
+    if (!tail) {
+      await reader.cancel().catch(() => {});
+      throw new WebPodError("ENOBUFS", `${name} past maxBuffer (${max} bytes): the process is killed`);
+    }
+    while (head < chunks.length && bytes - chunks[head].length >= max) {
+      bytes -= chunks[head].length;
+      dropped += chunks[head++].length;
+    }
+    if (bytes > max) {
+      dropped += bytes - max;
+      chunks[head] = chunks[head].subarray(bytes - max);
+      bytes = max;
+    }
+    if (head >= 1024 && head * 2 >= chunks.length) {
+      chunks = chunks.slice(head);
+      head = 0;
+    }
   }
+  // A cut in the middle of a character: from the next one.
+  if (dropped > 0 && head < chunks.length) {
+    let k = 0;
+    while (k < 3 && k < chunks[head].length && (chunks[head][k] & 0xc0) === 0x80) k++;
+    chunks[head] = chunks[head].subarray(k);
+    dropped += k;
+  }
+  const decoder = new TextDecoder();
+  let text = "";
+  for (let i = head; i < chunks.length; i++) text += decoder.decode(chunks[i], { stream: true });
+  return { text: text + decoder.decode(), dropped };
 }
 
 export class Pod {
@@ -148,6 +242,7 @@ export class Pod {
   #backend: PodBackend;
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
+  readonly #outputBuffer: number;
   #disposed = false;
 
   /**
@@ -165,10 +260,11 @@ export class Pod {
    */
   static defaultPreviewRelay: string | false = DEFAULT_PREVIEW_RELAY;
 
-  private constructor(config: PodConfig, backend: PodBackend, hostExec: HostExecSide) {
+  private constructor(config: PodConfig, backend: PodBackend, hostExec: HostExecSide, outputBuffer: number) {
     this.config = config;
     this.#backend = backend;
     this.#hostExec = hostExec;
+    this.#outputBuffer = outputBuffer;
     this.fs = this.#guardFs(backend.fs);
     this.net = {
       expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }),
@@ -200,6 +296,7 @@ export class Pod {
   }
 
   static async #boot(options: BootOptions): Promise<Pod> {
+    const outputBuffer = options.outputBuffer === undefined ? DEFAULT_OUTPUT_BUFFER : bytesOption("outputBuffer", options.outputBuffer);
     // Host processes run in an execution origin unless the app says where (false: this page).
     const defaulted = options.executionOrigin === undefined && options.hostExec?.node === true && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
     const execution = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
@@ -209,7 +306,7 @@ export class Pod {
         if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl)");
         // hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
         const backend = await bootRemote({ ...options, executionOrigin: execution });
-        return new Pod(backend.config, withRelease(backend, release), backend.hostExec);
+        return new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
       } catch (e) {
         release?.();
         if (defaulted && e instanceof WebPodError && e.code !== "DISPOSED") {
@@ -245,7 +342,7 @@ export class Pod {
       await backend.dispose().catch(() => {});
       throw e;
     }
-    return new Pod(config, backend, hostExec);
+    return new Pod(config, backend, hostExec, outputBuffer);
   }
 
   /** Tool packages (wpm): command-line tools built for WebAssembly, run on the host with hostExec. */
@@ -306,36 +403,41 @@ export class Pod {
 
   spawn(command: string, args: string[] = [], options: SpawnOptions = {}): PodProcess {
     this.#check();
+    const limit = options.outputBuffer === undefined ? this.#outputBuffer : bytesOption("outputBuffer", options.outputBuffer);
     const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
     const req = { command, args, cwd: options.cwd, env: options.env, pty, user: options.user };
     const host = this.#hostExec.spawn(req);
     const proc: BackendProcess = host ?? this.#backend.spawn(req);
     const runner = host ? "host" : (this.#hostExec.runnerOf?.(req) ?? "guest");
-    if (proc.runner === undefined) Object.defineProperty(proc, "runner", { value: runner, enumerable: true });
-    // `for await (const c of p.stdout)` must work on iOS too.
-    withAsyncIterator(proc.stdout);
-    withAsyncIterator(proc.stderr);
-    if (options.stdin === undefined) return proc;
+    if (options.stdin === undefined) return podProcess(proc, runner, proc.stdin, limit, command);
     toStream(options.stdin)
       .pipeTo(proc.stdin)
       .catch(() => {});
-    return {
-      pid: proc.pid,
-      stdin: rejectingWritable("stdin was supplied by options.stdin"),
-      stdout: proc.stdout,
-      stderr: proc.stderr,
-      exit: proc.exit,
-      kill: (signal) => proc.kill(signal),
-      resize: (size) => proc.resize(size),
-      runner,
-    };
+    return podProcess(proc, runner, rejectingWritable("stdin was supplied by options.stdin"), limit, command);
   }
 
-  /** Runs a command to completion and collects its output as text. */
-  async exec(command: string, args: string[] = [], options: SpawnOptions = {}): Promise<ExecResult> {
-    const proc = this.spawn(command, args, { stdin: "", ...options });
-    const [stdout, stderr, status] = await Promise.all([readAll(proc.stdout), readAll(proc.stderr), proc.exit]);
-    return { ...status, stdout, stderr };
+  /**
+   * Runs a command to completion and collects its output as text: `maxBuffer` bytes of each stream at most (default
+   * 16 MiB), past which the process is killed and this rejects with ENOBUFS, or with `truncate: "tail"` the last ones.
+   */
+  async exec(command: string, args: string[] = [], options: ExecOptions = {}): Promise<ExecResult> {
+    const { maxBuffer = DEFAULT_MAX_BUFFER, truncate, ...spawnOptions } = options;
+    bytesOption("maxBuffer", maxBuffer);
+    if (truncate !== undefined && truncate !== "tail") throw new WebPodError("EINVAL", `truncate: "tail", not ${String(truncate)}`);
+    const proc = this.spawn(command, args, { stdin: "", ...spawnOptions });
+    const tail = truncate === "tail";
+    try {
+      const [out, err, status] = await Promise.all([collect(proc.stdout, "stdout", maxBuffer, tail), collect(proc.stderr, "stderr", maxBuffer, tail), proc.exit]);
+      const { dropped, ...exit } = status;
+      const lost = { stdout: out.dropped + (dropped?.stdout ?? 0), stderr: err.dropped + (dropped?.stderr ?? 0) };
+      return { ...exit, stdout: out.text, stderr: err.text, ...(lost.stdout || lost.stderr ? { dropped: lost } : {}) };
+    } catch (e) {
+      if (e instanceof WebPodError && e.code === "ENOBUFS") {
+        await proc.kill("SIGKILL").catch(() => {});
+        await proc.exit.catch(() => {});
+      }
+      throw e;
+    }
   }
 
   async dispose(): Promise<void> {
