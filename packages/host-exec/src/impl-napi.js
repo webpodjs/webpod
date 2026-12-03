@@ -973,10 +973,13 @@ function threadFsProxy(memfs) {
     Atomics.wait(sab, 0, 21);
     return Atomics.load(sab, 0);
   };
+  // One buffer for the thread's calls (it waits for each): a new SharedArrayBuffer for every stat of a resolver's took
+  // its allocation each time; a larger result comes in one of its size.
+  let small = null;
   return new Proxy({}, {
     get(_target, type) {
       return function (...args) {
-        let sab = new Int32Array(new SharedArrayBuffer(16 + 10240));
+        let sab = (small ??= new Int32Array(new SharedArrayBuffer(16 + 10240)));
         let status = ask(sab, type, args);
         if (status === 2) {
           const id = Atomics.load(sab, 3);

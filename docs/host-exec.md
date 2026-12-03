@@ -525,6 +525,22 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 The task that closes one updates this list when it is merged:
 
+- An ES module the realm's engine loads has two namespace objects: `import * as` in another module gets that of the
+  wrapper its importers load (`webpod-esm:`, which records the module's namespace for a later `require()`), `import()`
+  and `require()` get the module's own. In node they are one (`import * as ns` and `await import()` give the same
+  object).
+
+- ES modules in a cycle (an import graph's, which blob: URLs cannot load: its modules run on require()'s linker, each
+  from a stub in its place) have two namespace objects each: the cycle's own, which its modules' `import * as` and
+  `require()` get, and its stub's, which the graph's other modules and `import()` get. In node they are one. A name
+  such a module imports from a module not of the cycle that does not export it is node's SyntaxError when the module is
+  about to run, not before the graph runs (the modules before it in the graph have run). Where the cycle's module the
+  engine reached first has a top-level await, a module not of the cycle that imports another of its modules does not
+  wait for it (node's waits for the cycle's root, its CycleRoot), as on the whole graph's sync linker before.
+  The modules the engine evaluates after the cycle's first module ran and before its last (they run from stubs too)
+  share its error: where one of them throws, `require()` of another the graph did not get to throws that error, where
+  node's evaluates it (`import()` of it does).
+
 - Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
 - A program the guest's shell starts with its stdin from a file (`rg x < in.txt`) or a character device other than
   `/dev/null` gets it through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: it
@@ -774,7 +790,8 @@ booted, back to back:
 An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
 rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of
 its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
-One that `require()` loads (require(esm), which makes it a function of its own after acorn's parse) is made once too:
+One that `require()` loads (require(esm), which makes it a function of its own on the same scan's syntax, or acorn's
+parse where it cannot tell; the modules of an import graph's cycle too) is made once too:
 the next processes and threads take the function from there (`r<fingerprint>-<length>-<hash>` files, the ES module
 rewrite's fingerprint, the hash of its URL and text, as the AsyncLocalStorage rewrite's own files are named; its imports
 resolve again each time). @emnapi/core's 340 KB, which every napi-rs wasm addon's runtime loads, took 60 ms in each

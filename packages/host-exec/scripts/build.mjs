@@ -146,7 +146,7 @@ const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encod
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js) and the ES module one on its tokens, their state their own.
-const acfScan = "const { acfScan, esmScan } = (() => {\n" + part("acf-scan.js") + "\nreturn { acfScan, esmScan };\n})();\n";
+const acfScan = "const { acfScan, esmScan, esmSyncScan } = (() => {\n" + part("acf-scan.js") + "\nreturn { acfScan, esmScan, esmSyncScan };\n})();\n";
 // The file locks of host processes (host-lock.js: SQLite's and lmdb's; their owner's name, which WASI programs get:
 // impl-wasi.js); SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and the chunks
 // better-sqlite3's and node-sqlite3's), their names their own.

@@ -138,6 +138,9 @@ let chain = Promise.resolve(), nextClient = 0;
   const startNode = async (spec, port, sink) => {
     const w = new Worker(new URL(spec.runner === "wasi" ? workerUrl.replace(/worker\.js$/, "wasi-worker.js") : workerUrl, import.meta.url));
     workers.add(w);
+    // Its process's threads by threadId (the main thread 0), for the messages one relays to another (as the SDK's
+    // controller): a thread's are its process's.
+    const proc = spec.proc ?? { tids: new Map([[0, w]]) };
     w.spec = spec;
     // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
     // ended process; and its children end with it unless detached, as the SDK's controller ends a process's tree
@@ -191,12 +194,24 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "udp-send") { const r = udp.route(w, m); if (r) r[0].postMessage(r[1], [r[1].data.buffer]); }
       else if (m.type === "thread") {
         if (liveThreads >= maxThreads) m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason: "host mode runs at most " + maxThreads + " worker threads at once (hostExec.maxThreads)" });
-        else { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null)); }
+        else {
+          liveThreads++; threadsMax = Math.max(threadsMax, liveThreads);
+          const t = startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m, proc }, m.port, null);
+          threads.set(m.tid, t);
+          proc.tids.set(m.tid, t);
+        }
+      }
+      else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); proc.tids.delete(m.tid); }
+      // A port's message to another thread of the process; back to this one when that thread is gone.
+      else if (m.type === "relay") {
+        const to = proc.tids.get(m.tid);
+        const bounce = () => w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
+        if (!to) bounce();
+        else Promise.resolve(to).then((t) => (proc.tids.get(m.tid) === to ? t.postMessage({ type: "relay", msg: m.msg }, m.transfer) : bounce()));
       }
       // A WASIX program's wasm thread (wasi-worker.js): a wasi Worker of the process's, its sessions its own,
       // ended with it as its worker_threads threads are (not counted against maxThreads).
       else if (m.type === "wasix-thread") { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [], env: {}, cwd: "/", pid: spec.pid, ppid: spec.ppid, runner: "wasi", thread: { tid: m.tid, name: "wasix", wasix: true } }, m.port, null)); }
-      else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
     };
     // worker_threads: this process's threads (Workers of their own) end with it: its exit, or its Worker stopped (stop).
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
@@ -224,7 +239,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).

@@ -268,6 +268,11 @@ export interface HostWorker {
   identity?: HostIdentity;
   /** Its process's worker_threads threads it started, by threadId (Workers of their own). */
   threads?: Map<number, HostWorker>;
+  /** A thread's: its threadId and its process's main thread (the root of its threads). */
+  tid?: number;
+  root?: HostWorker;
+  /** The root's: all its process's threads by threadId, for the messages one relays to another (relay). */
+  tids?: Map<number, HostWorker>;
   /** Called once when it is retired (a thread: its slot of maxThreads). */
   onRetire?: () => void;
   /** MB it holds of hostExec.memoryBudgetMB (a reserve granted). */
@@ -795,6 +800,7 @@ export class HostExecController implements HostExecSide {
     this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
+    if (w.root && w.root.tids?.get(w.tid!) === w) w.root.tids.delete(w.tid!);
     this.#unreserve(w);
     w.onRetire?.();
   }
@@ -1138,6 +1144,15 @@ export class HostExecController implements HostExecSide {
         if (t) this.#retire(t);
         return;
       }
+      case "relay": {
+        // A port's message to another thread of the process (impl-messaging.js: Firefox delivers a SharedArrayBuffer
+        // over a MessagePort between Workers only sometimes); back to its sender when that thread is gone.
+        const root = rec.root ?? rec;
+        const to = m.tid === 0 ? root : root.tids?.get(m.tid);
+        if (to && !to.dead) to.w.postMessage({ type: "relay", msg: m.msg }, m.transfer);
+        else rec.w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
+        return;
+      }
       case "crypto":
         // A result that does not fit in ctl (an AES-GCM of megabytes) is NotSupportedError: the process falls back.
         return void this.#webcrypto(m.calls)
@@ -1327,6 +1342,9 @@ export class HostExecController implements HostExecSide {
       return this.#retire(w);
     }
     (parent.threads ??= new Map()).set(m.tid, w);
+    w.tid = m.tid;
+    w.root = parent.root ?? parent;
+    (w.root.tids ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;
     w.ppid = parent.ppid;
     w.report = (r) => {
@@ -1339,7 +1357,7 @@ export class HostExecController implements HostExecSide {
     const o = this.#o;
     const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}), ...(m.nodeOptions !== undefined ? { nodeOptions: m.nodeOptions } : {}) };
     w.w.postMessage(
-      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread },
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
@@ -1427,6 +1445,7 @@ export class HostExecController implements HostExecSide {
         stdin: spec.stdin ?? null,
         port,
         guest: this.#guestTable,
+        relay: true,
         ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
@@ -1858,7 +1877,7 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), outCredit: this.#credit });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);

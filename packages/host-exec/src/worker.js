@@ -15,6 +15,8 @@
 //      bcPrefix, shareEnv? } / thread-end { tid }
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
 //      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
+//   <- relay { tid, msg, transfer } -> relay { msg } | relay-bounced { msg }   (start's relay: true: a port's message to
+//      thread tid of this process, through the controller, on Firefox; back here when that thread is gone; impl-messaging.js)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -64,6 +66,8 @@ self.addEventListener("message", ({ data: m }) => {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
+  } else if (m?.type === "relay" || m?.type === "relay-bounced") {
+    booting?.then(() => relayIn?.(m), () => {});
   } else if (m?.type === "udp-message") {
     booting?.then(() => udpMessage?.(m), () => {});
   }
@@ -95,6 +99,8 @@ let memReport = null, memWho = null;
 const liveThreadWorkers = new Set();
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
 let unixMessage = null;
+// Its ports' messages the controller relayed (relay, relay-bounced: impl-messaging.js).
+let relayIn = null;
 // Its UDP sockets' datagrams from the controller (udp-message).
 let udpMessage = null;
 
@@ -548,27 +554,94 @@ async function boot(m) {
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
-  // text names its dependencies' blobs): the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
+  // text names its dependencies' blobs): the modules of one, a strongly connected component of the graph (Tarjan's, on
+  // the engine's walk: each module's dependencies in order), become what source.cycle makes of them (src/impl-esm.js:
+  // stubs, each one's dependencies but the edges that close the cycle, "back"), and so do the ES modules the engine
+  // evaluates after the cycle's first module's body ran and before its last's (on the walk under the cycle's first
+  // module, done after another of the cycle: what that body may call has to be there already, instantiated); where it
+  // makes nothing, the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
   let deps = null;
   const blobs = new Map();
   // What it gives is in the ES module rewrite's cached text (src/impl-esm.js, scripts/rewrite-fingerprint.mjs).
   // rewrite fingerprint: begin
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   // rewrite fingerprint: end
-  const blobOf = (u, source, path = []) => {
-    if (blobs.has(u)) return blobs.get(u);
-    if (path.includes(u)) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });
-    const mine = (deps = []);
-    let text = source(u);
-    deps = null;
-    // Its dependencies' URLs (as the rewrite wrote them, JSON strings) -> their blobs', in one pass over the text.
-    const to = new Map([...new Set(mine)].map((d) => [JSON.stringify(d), JSON.stringify(blobOf(d, source, [...path, u]))]));
+  // u's blob of text, its dependencies' URLs ds (as the rewrite wrote them, JSON strings) -> their blobs', in one pass.
+  const made = (u, text, ds) => {
+    const to = new Map(ds.map((d) => [JSON.stringify(d), JSON.stringify(blobs.get(d))]));
     if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
     const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
     // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
     HostNode.stackSources.set(b, { name: u, column: 0 });
     return b;
+  };
+  const esmNode = (u) => u.startsWith("webpod-esm:") || u.startsWith("file:");
+  const blobOf = (root, source) => {
+    if (blobs.has(root)) return blobs.get(root);
+    // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
+    // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
+    // before, "done": to one that has its blob), the order it was done in, its cycle.
+    const at = new Map(), stack = [], path = new Set(), order = [], cycles = [];
+    let index = 0;
+    const visit = (u) => {
+      const v = { url: u, index, low: index, on: true, text: null, deps: null, edges: [], done: 0, cycle: null, after: null };
+      index++;
+      at.set(u, v);
+      stack.push(u);
+      path.add(u);
+      const mine = (deps = []);
+      v.text = source(u);
+      deps = null;
+      v.deps = [...new Set(mine)];
+      for (const d of v.deps) {
+        let w = at.get(d);
+        if (blobs.has(d)) v.edges.push([d, "done"]);
+        else if (!w) { visit(d); w = at.get(d); v.low = Math.min(v.low, w.low); v.edges.push([d, w.on ? "tree" : "done"]); }
+        else if (w.on) { v.low = Math.min(v.low, w.index); v.edges.push([d, path.has(d) ? "back" : "cross"]); }
+        else v.edges.push([d, "done"]);
+      }
+      path.delete(u);
+      v.done = order.push(v) - 1;
+      if (v.low !== v.index) return;
+      const members = [];
+      let w;
+      do { w = at.get(stack.pop()); w.on = false; members.push(w); } while (w !== v);
+      if (members.length === 1 && !v.edges.some((e) => e[1] === "back")) return;
+      const c = { root: v, members: members.sort((x, y) => x.done - y.done), after: [] };
+      for (const x of members) x.cycle = c;
+      cycles.push(c);
+    };
+    visit(root);
+    // Each cycle's modules after its first one's body (the inner cycle's first: in the order the walk was done with them).
+    for (const c of cycles) {
+      const first = c.members[0].done;
+      for (let i = first + 1; i < c.root.done; i++) {
+        const x = order[i];
+        if (x.index > c.root.index && !x.cycle && !x.after && esmNode(x.url)) { x.after = c; c.after.push(x); }
+      }
+    }
+    // The blobs, each one after its dependencies' (in the order the walk was done with them); a cycle's stubs, and those
+    // of the modules after its first body, at its first module. One cycle without stubs (esmCycle), or an error: none of
+    // the graph's blobs is kept (a later import's walk makes them again; a cycle's stubs, made before, are of records
+    // src/impl-esm.js links again then).
+    const kept = [];
+    const make = (u, text, ds) => { made(u, text, ds); kept.push(u); };
+    try {
+      for (const x of order) {
+        if (x.after) continue;
+        if (!x.cycle) { make(x.url, x.text, x.deps); continue; }
+        if (x !== x.cycle.root) continue;
+        const c = x.cycle, later = new Set(cycles.filter((d) => d.root.done > c.root.done).flatMap((d) => [...d.members, ...d.after]).map((n) => n.url));
+        const stubs = source.cycle?.(c.members.map(({ url, edges }) => ({ url, edges })), c.after.map(({ url, edges }) => ({ url, edges })), later);
+        if (!stubs) throw Object.assign(unsupported("an ES module cycle through " + c.root.url), { esmCycle: true });
+        for (const n of [...c.members, ...c.after].sort((p, q) => p.done - q.done)) { const t = stubs.get(n.url); if (t) make(n.url, t.text, t.deps); }
+      }
+    } catch (e) {
+      for (const u of kept) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); }
+      throw e;
+    }
+    return blobs.get(root);
   };
   host.importModule = (url, source) => hostImport(blobOf(url, source));
 
@@ -590,6 +663,10 @@ async function boot(m) {
     const board = new Int32Array(ids), tag = Atomics.load(board, BELL_TAG);
     return tag ? { board, base: BELL_TAG + 1, count: BELLS, tag } : null;
   };
+  // A port's message to thread tid of this process through the controller (start's relay: true), and what it hands
+  // here (impl-messaging.js).
+  host.relay = null;
+  host.onRelay = (f) => { relayIn = f; };
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
@@ -1082,6 +1159,7 @@ async function boot(m) {
       host.threadIds = newThreadIds();
       host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
     }
+    if (s.relay === true) host.relay = (tid, msg, transfer) => hostPost({ type: "relay", tid, msg, transfer }, transfer);
     if (s.uid !== undefined) host.uid = s.uid;
     if (s.gid !== undefined) host.gid = s.gid;
     if (s.umask !== undefined) host.umask = s.umask;

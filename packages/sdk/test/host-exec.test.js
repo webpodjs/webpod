@@ -227,6 +227,18 @@ test("worker_threads: a thread is a Worker booted as one, with the process's pid
   await pod.dispose();
 });
 
+test("relay: a port's message goes to another thread of the process, SharedArrayBuffers and ports too; back once that thread is gone", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const r = await pod.exec("node", js(["relay"]));
+  assert.equal(r.code, 0, r.stderr);
+  const [to, back] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  // Started with relay: true (the process and its thread), to thread 1 and back to 0, the port a port still.
+  assert.deepEqual(to, { type: "relay", relayFlag: true, echo: "hi", from: 1, threadRelay: true, shared: true, port: "through" });
+  // Thread 1 ended: the message comes back to its sender as it was.
+  assert.deepEqual(back, { type: "relay-bounced", relayFlag: true, shared: true, port: "through" });
+  await pod.dispose();
+});
+
 test("maxThreads: a thread past it is refused as node reports one that could not start", async () => {
   const { pod, workers } = await boot({ pool: 0, maxThreads: 1 });
   // One thread that stays (its process waits), then a second one: refused, its Worker never made.

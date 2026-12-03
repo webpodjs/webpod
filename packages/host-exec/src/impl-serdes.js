@@ -83,7 +83,8 @@ const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
  */
 const decodeOneByte = (b) => {
   if (b.length <= 64) return String.fromCharCode.apply(null, b);
-  const n4 = b.byteOffset % 4 === 0 ? b.length >> 2 : 0, words = new Uint32Array(b.buffer, b.byteOffset, n4);
+  // (a Uint32Array at an offset not a multiple of 4 throws, of no words too)
+  const n4 = b.byteOffset % 4 === 0 ? b.length >> 2 : 0, words = n4 ? new Uint32Array(b.buffer, b.byteOffset, n4) : null;
   for (let w = 0; w < n4; w++) if (words[w] & 0x80808080) for (let i = 4 * w; i < 4 * w + 4; i++) if ((b[i] & 0xe0) === 0x80) return fromCodes(b);
   for (let i = 4 * n4; i < b.length; i++) if ((b[i] & 0xe0) === 0x80) return fromCodes(b);
   return latin1.decode(b);
