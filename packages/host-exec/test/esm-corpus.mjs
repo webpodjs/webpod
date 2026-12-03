@@ -132,16 +132,22 @@ const syncModule = (src, ast, scanned) => {
   if (ast) {
     const made = (n) => { if (n.callee.type === "Identifier" && n.callee.name === "Function") edits.push([n.callee.start, n.callee.end, "(__wp_function(" + parent + "))"]); };
     const meta = (n) => { if (n.meta.name === "import") edits.push([n.start, n.end, "__wp_meta"]); };
-    const exported = new Set(locals.values());
+    const exported = new Set(locals.values()), late = [];
     const assigned = (n) => {
       const target = n.type === "UpdateExpression" ? n.argument : n.left;
       if (bound(target).some((id) => exported.has(id))) edits.push([n.start, n.start, "__wp_touch("], [n.end, n.end, ")"]);
     };
+    const looped = (n) => {
+      if (n.left.type === "VariableDeclaration" || !bound(n.left).some((id) => exported.has(id))) return;
+      if (n.body.type === "BlockStatement") edits.push([n.body.start + 1, n.body.start + 1, "__wp_touch();"]);
+      else { edits.push([n.body.start, n.body.start, "{ __wp_touch(); "]); late.push([n.body.end, n.body.end, " }"]); }
+    };
     walk.simple(ast, IMPORT_CALL.test(src) ? {
-      MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned,
+      MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned, ForOfStatement: looped, ForInStatement: looped,
       ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); },
       NewExpression: made, CallExpression: made,
-    } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned });
+    } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned, ForOfStatement: looped, ForInStatement: looped });
+    edits.push(...late);
   }
   let body = applyFromEnd(src, edits);
   if (body.startsWith("#!")) body = "//" + body.slice(2);
