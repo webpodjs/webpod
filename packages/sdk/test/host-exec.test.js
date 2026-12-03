@@ -734,6 +734,26 @@ test("output flow: host children wait for what their owner takes, guest children
   await pod.dispose();
 });
 
+test("a host process's output after its reader cancelled goes nowhere (no TypeError from the closed stream)", async () => {
+  const { pod } = await boot();
+  const errors = [];
+  const onError = (e) => errors.push(e);
+  process.on("uncaughtException", onError);
+  try {
+    const p = pod.spawn("node", js(["out", 1, "first\n"], ["sleep", 100], ["out", 1, "more\n"], ["out", 2, "err\n"], ["exit", 0]));
+    const reader = p.stdout.getReader();
+    assert.equal(new TextDecoder().decode((await reader.read()).value), "first\n");
+    await reader.cancel();
+    const err = new Response(p.stderr).text();
+    assert.deepEqual(await p.exit, { code: 0, signal: null });
+    assert.equal(await err, "err\n");
+    assert.deepEqual(errors, []);
+  } finally {
+    process.off("uncaughtException", onError);
+    await pod.dispose();
+  }
+});
+
 test("a guest child's signals go to its process group (agents with kill), else to it", async () => {
   const run = async (errno) => {
     const be = backend();
