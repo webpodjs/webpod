@@ -1,0 +1,400 @@
+{
+  "name": "coreutils",
+  "version": "0.13.0",
+  "revision": 1,
+  "title": "uutils coreutils",
+  "summary": "a cross-platform Rust rewrite of the GNU core utilities, as one multicall program",
+  "license": "MIT",
+  "homepage": "https://github.com/uutils/coreutils",
+  "rust": true,
+  "source": {
+    "git": "https://github.com/uutils/coreutils",
+    "tag": "0.13.0",
+    "commit": "07b76df463390fd56856725201ae52df5df0a063"
+  },
+  "notes": [
+    "The utilities upstream builds for WASI (its `feat_wasm` set), as one program that runs the one its name says (`argv0`, or `coreutils <utility>`). Not in it: what needs users, permissions, processes or file system statistics (chmod, chown, id, du, df, stat, env, nice, timeout, kill, ...).",
+    "Left out of the commands, though in the program: `arch`, `hostid`, `nproc`, `tty` and `uname`, which would describe the WASI runtime instead of the pod's system (`coreutils uname` still runs it), and `[`.",
+    "Its commands come after the image's own in PATH (`shadow: false`): the guest's ls, cat or sort stay the image's, and these run where the image has none (`wpm install --shadow` puts them first).",
+    "WASI preview 1 has no file modes or owners: `ls -l` shows what the runtime reports, `cp -p` and `install`-like modes are not kept. Local time is UTC (wasi-libc has no time zones).",
+    "Paths are the host process's view of the pod's files, as for webpod's host node processes."
+  ],
+  "webpod": {
+    "abi": "wasip1",
+    "shadow": false,
+    "commands": {
+      "coreutils": {
+        "wasm": "bin/coreutils.wasm",
+        "cwd": "chdir"
+      },
+      "b2sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "b2sum",
+        "cwd": "chdir"
+      },
+      "base32": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "base32",
+        "cwd": "chdir"
+      },
+      "base64": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "base64",
+        "cwd": "chdir"
+      },
+      "basename": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "basename",
+        "cwd": "chdir"
+      },
+      "basenc": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "basenc",
+        "cwd": "chdir"
+      },
+      "cat": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "cat",
+        "cwd": "chdir"
+      },
+      "cksum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "cksum",
+        "cwd": "chdir"
+      },
+      "comm": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "comm",
+        "cwd": "chdir"
+      },
+      "cp": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "cp",
+        "cwd": "chdir"
+      },
+      "csplit": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "csplit",
+        "cwd": "chdir"
+      },
+      "cut": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "cut",
+        "cwd": "chdir"
+      },
+      "date": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "date",
+        "cwd": "chdir"
+      },
+      "dd": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "dd",
+        "cwd": "chdir"
+      },
+      "dir": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "dir",
+        "cwd": "chdir"
+      },
+      "dircolors": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "dircolors",
+        "cwd": "chdir"
+      },
+      "dirname": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "dirname",
+        "cwd": "chdir"
+      },
+      "echo": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "echo",
+        "cwd": "chdir"
+      },
+      "expand": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "expand",
+        "cwd": "chdir"
+      },
+      "expr": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "expr",
+        "cwd": "chdir"
+      },
+      "factor": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "factor",
+        "cwd": "chdir"
+      },
+      "false": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "false",
+        "cwd": "chdir"
+      },
+      "fmt": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "fmt",
+        "cwd": "chdir"
+      },
+      "fold": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "fold",
+        "cwd": "chdir"
+      },
+      "head": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "head",
+        "cwd": "chdir"
+      },
+      "join": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "join",
+        "cwd": "chdir"
+      },
+      "link": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "link",
+        "cwd": "chdir"
+      },
+      "ln": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "ln",
+        "cwd": "chdir"
+      },
+      "ls": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "ls",
+        "cwd": "chdir"
+      },
+      "md5sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "md5sum",
+        "cwd": "chdir"
+      },
+      "mkdir": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "mkdir",
+        "cwd": "chdir"
+      },
+      "mktemp": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "mktemp",
+        "cwd": "chdir"
+      },
+      "mv": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "mv",
+        "cwd": "chdir"
+      },
+      "nl": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "nl",
+        "cwd": "chdir"
+      },
+      "numfmt": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "numfmt",
+        "cwd": "chdir"
+      },
+      "od": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "od",
+        "cwd": "chdir"
+      },
+      "paste": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "paste",
+        "cwd": "chdir"
+      },
+      "pathchk": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "pathchk",
+        "cwd": "chdir"
+      },
+      "pr": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "pr",
+        "cwd": "chdir"
+      },
+      "printenv": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "printenv",
+        "cwd": "chdir"
+      },
+      "printf": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "printf",
+        "cwd": "chdir"
+      },
+      "ptx": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "ptx",
+        "cwd": "chdir"
+      },
+      "pwd": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "pwd",
+        "cwd": "chdir"
+      },
+      "readlink": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "readlink",
+        "cwd": "chdir"
+      },
+      "realpath": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "realpath",
+        "cwd": "chdir"
+      },
+      "rm": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "rm",
+        "cwd": "chdir"
+      },
+      "rmdir": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "rmdir",
+        "cwd": "chdir"
+      },
+      "seq": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "seq",
+        "cwd": "chdir"
+      },
+      "sha1sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sha1sum",
+        "cwd": "chdir"
+      },
+      "sha224sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sha224sum",
+        "cwd": "chdir"
+      },
+      "sha256sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sha256sum",
+        "cwd": "chdir"
+      },
+      "sha384sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sha384sum",
+        "cwd": "chdir"
+      },
+      "sha512sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sha512sum",
+        "cwd": "chdir"
+      },
+      "shred": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "shred",
+        "cwd": "chdir"
+      },
+      "shuf": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "shuf",
+        "cwd": "chdir"
+      },
+      "sleep": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sleep",
+        "cwd": "chdir"
+      },
+      "sort": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sort",
+        "cwd": "chdir"
+      },
+      "split": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "split",
+        "cwd": "chdir"
+      },
+      "sum": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "sum",
+        "cwd": "chdir"
+      },
+      "tac": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "tac",
+        "cwd": "chdir"
+      },
+      "tail": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "tail",
+        "cwd": "chdir"
+      },
+      "tee": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "tee",
+        "cwd": "chdir"
+      },
+      "test": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "test",
+        "cwd": "chdir"
+      },
+      "touch": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "touch",
+        "cwd": "chdir"
+      },
+      "tr": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "tr",
+        "cwd": "chdir"
+      },
+      "true": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "true",
+        "cwd": "chdir"
+      },
+      "truncate": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "truncate",
+        "cwd": "chdir"
+      },
+      "tsort": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "tsort",
+        "cwd": "chdir"
+      },
+      "unexpand": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "unexpand",
+        "cwd": "chdir"
+      },
+      "uniq": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "uniq",
+        "cwd": "chdir"
+      },
+      "unlink": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "unlink",
+        "cwd": "chdir"
+      },
+      "vdir": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "vdir",
+        "cwd": "chdir"
+      },
+      "wc": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "wc",
+        "cwd": "chdir"
+      },
+      "yes": {
+        "wasm": "bin/coreutils.wasm",
+        "argv0": "yes",
+        "cwd": "chdir"
+      }
+    },
+    "needs": {
+      "stdin": true
+    }
+  }
+}

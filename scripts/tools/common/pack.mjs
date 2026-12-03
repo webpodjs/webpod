@@ -1,0 +1,83 @@
+// The package of a tool (scripts/tools/build.sh): package.json and README.md from its tool.json, then npm pack.
+//   node pack.mjs <tool dir> <package dir> <out dir>
+// The package dir has what the tool's build.sh put there (bin/, licenses/); the tarball goes to <out dir>, its sha256
+// into <out dir>/SHA256SUMS.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+
+const [toolDir, pkg, out] = process.argv.slice(2);
+const tool = JSON.parse(readFileSync(join(toolDir, "tool.json"), "utf8"));
+const name = "@webpodjs/tool-" + tool.name;
+const version = tool.version + "-wp." + tool.revision;
+const fail = (m) => { console.error("pack " + tool.name + ": " + m); process.exit(1); };
+
+for (const [cmd, c] of Object.entries(tool.webpod.commands)) if (c.wasm && !existsSync(join(pkg, c.wasm))) fail("command " + cmd + ": no " + c.wasm);
+if (!existsSync(join(pkg, "licenses")) || !readdirSync(join(pkg, "licenses")).length) fail("no licenses/");
+
+const git = (...a) => { try { return execFileSync("git", ["-C", toolDir, ...a], { encoding: "utf8" }).trim(); } catch { return null; } };
+const commit = process.env.WEBPOD_COMMIT ?? git("rev-parse", "HEAD") ?? "unknown";
+const dirty = !process.env.WEBPOD_COMMIT && git("status", "--porcelain", "--", ".") ? "-dirty" : "";
+const repo = "https://github.com/mirrorange/webpod";
+const script = repo + "/tree/" + commit + "/scripts/tools/" + basename(toolDir);
+const toolchain = { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}) };
+const src = tool.source.git ? tool.source.git + ", tag `" + tool.source.tag + "` (commit " + tool.source.commit + ")" : tool.source.url + " (sha256 " + tool.source.sha256 + ")";
+
+const patches = readdirSync(toolDir).filter((f) => f.endsWith(".patch")).sort();
+const sourceUrl = tool.source.git ? tool.source.git.replace(/\.git$/, "") + "/tree/" + tool.source.tag : tool.source.url;
+const pj = {
+  name,
+  version,
+  description: tool.title + " " + tool.version + ", " + tool.summary + ", built for wasm32-wasip1 (webpod's tool package)",
+  license: tool.license,
+  homepage: tool.homepage,
+  repository: { type: "git", url: "git+" + repo + ".git", directory: "scripts/tools/" + basename(toolDir) },
+  keywords: ["webpod", "wasi", "wasm", tool.name],
+  files: ["bin", "licenses", "README.md", "SOURCES.md"],
+  webpod: { ...tool.webpod, source: sourceUrl },
+  upstream: { name: tool.upstream ?? tool.name, version: tool.version, source: tool.source, ...(tool.bundles ? { bundles: tool.bundles } : {}) },
+  build: { webpod: commit + dirty, script, toolchain },
+  publishConfig: { access: "public", tag: "latest" },
+};
+writeFileSync(join(pkg, "package.json"), JSON.stringify(pj, null, 2) + "\n");
+
+const cmds = Object.keys(tool.webpod.commands);
+const wasms = [...new Set(Object.values(tool.webpod.commands).map((c) => c.wasm).filter(Boolean))];
+const sha = (f) => createHash("sha256").update(readFileSync(f)).digest("hex");
+writeFileSync(join(pkg, "README.md"), [
+  "# " + name,
+  "",
+  tool.title + " " + tool.version + ", " + tool.summary + ": built for wasm32-wasip1 from its upstream source, for webpod's",
+  "host mode (and any WASI preview 1 runtime). Upstream: " + tool.homepage + ".",
+  "",
+  "Commands: " + cmds.map((c) => "`" + c + "`").join(", ") + ".",
+  "",
+  "How it differs from upstream's own builds (WASI preview 1 has no processes, signals or sockets):",
+  "",
+  ...tool.notes.map((n) => "- " + n),
+  "",
+  "License: " + tool.license + " (the texts are in `licenses/`). How it was built: SOURCES.md. The `webpod` field of",
+  "package.json is the manifest webpod's runner reads. Versions are `<upstream version>-wp.<n>`: n counts this recipe's",
+  "builds of that version.",
+  "",
+].join("\n"));
+writeFileSync(join(pkg, "SOURCES.md"), [
+  "# Sources of " + name + "@" + version,
+  "",
+  "- " + tool.title + " " + tool.version + ": " + src + ".",
+  ...(tool.bundles ?? []).map((b) => "- " + b.name + " " + b.version + " (" + b.license + "): " + b.source + (b.sha256 ? " (sha256 " + b.sha256 + ")" : "") + "."),
+  "- The recipe: " + script + " (`build.sh`" + (patches.length ? ", the patches " + patches.map((f) => "`" + f + "`").join(", ") : "") + "), with webpod's",
+  "  `scripts/tools/common/` (`crt-cwd.c`: the working directory from `PWD`; `webpod-posix.c`: what wasi-libc lacks).",
+  "  Rebuild: `scripts/tools/build.sh " + basename(toolDir) + " <out>` in webpod at commit " + commit + dirty + ".",
+  "- Toolchain: wasi-sdk " + toolchain["wasi-sdk"] + " (github.com/WebAssembly/wasi-sdk, the release's linux tarball, sha256 in `common/toolchain.sh`)" + (toolchain.rust ? ", Rust " + toolchain.rust + " (rustup) for wasm32-wasip1" : "") + ".",
+  ...wasms.map((w) => "- `" + w + "`: " + statSync(join(pkg, w)).size + " bytes, sha256 " + sha(join(pkg, w)) + "."),
+  "",
+].join("\n"));
+
+const tgz = execFileSync("npm", ["pack", "--silent", "--pack-destination", out], { cwd: pkg, encoding: "utf8" }).trim().split("\n").pop();
+const sums = join(out, "SHA256SUMS");
+const lines = existsSync(sums) ? readFileSync(sums, "utf8").split("\n").filter((l) => l && !l.endsWith("  " + tgz)) : [];
+lines.push(sha(join(out, tgz)) + "  " + tgz);
+writeFileSync(sums, lines.sort((a, b) => a.slice(66).localeCompare(b.slice(66))).join("\n") + "\n");
+console.log(join(out, tgz));

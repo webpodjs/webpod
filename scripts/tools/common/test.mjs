@@ -1,0 +1,50 @@
+// A tool's tests (<tool>/test.json): each case run by the package's wasm and by the native build of the same source,
+// exit codes and output compared (common/case.mjs runs one).
+//   node scripts/tools/common/test.mjs <tool> <out>                 the wasm on this node's own WASI
+//   node scripts/tools/common/test.mjs <tool> <out> --project <dir>  <dir> made for host mode's harness:
+//     node packages/host-exec/test/run.mjs --project <dir> <dir>/cmds.json  (PROJECT_SKIP='^/(native|work-)')
+// <out> is scripts/tools/build.sh's, with --native (<out>/pkg/<tool>, <out>/native/<tool>). Cases that read stdin are
+// left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them).
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const tools = resolve(new URL("..", import.meta.url).pathname);
+const [tool, outArg, flag, projectArg] = process.argv.slice(2);
+if (!tool || !outArg) { console.error("usage: node test.mjs <tool> <out> [--project <dir>]"); process.exit(2); }
+const out = resolve(outArg);
+const spec = JSON.parse(readFileSync(join(tools, tool, "test.json"), "utf8"));
+const project = flag === "--project";
+const dir = project ? resolve(projectArg) : mkdtempSync(join(tmpdir(), "tool-test-"));
+rmSync(dir, { recursive: true, force: true });
+mkdirSync(dir, { recursive: true });
+cpSync(join(tools, "common/case.mjs"), join(dir, "case.mjs"));
+writeFileSync(join(dir, "cases.json"), JSON.stringify(spec, null, 1));
+cpSync(join(out, "pkg", tool), join(dir, "pkg"), { recursive: true });
+cpSync(join(out, "native", tool), join(dir, "native"), { recursive: true, verbatimSymlinks: true });
+
+if (project) {
+  const cmds = spec.cases.filter((c) => !c.stdin || process.env.TOOLS_STDIN).map((c) => ({ name: c.name, args: ["case.mjs", "wasm", c.name], nativeArgs: ["case.mjs", "native", c.name], ...(c.compare ? { compare: c.compare } : {}) }));
+  writeFileSync(join(dir, "cmds.json"), JSON.stringify(cmds, null, 1));
+  console.log(dir + ": " + cmds.length + " cases; node packages/host-exec/test/run.mjs --project " + dir + " " + join(dir, "cmds.json"));
+  process.exit(0);
+}
+
+let failed = 0;
+for (const c of spec.cases) {
+  const run = (mode) => {
+    const t0 = Date.now();
+    const r = spawnSync(process.execPath, ["case.mjs", mode, c.name], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
+    return { code: r.status, out: r.stdout, err: r.stderr, ms: Date.now() - t0 };
+  };
+  const n = run("native"), w = run("wasm");
+  // (100: the case's own failure, common/case.mjs)
+  const ok = n.code !== 100 && n.code === w.code && (c.compare === "code" || n.out === w.out);
+  if (!ok) failed++;
+  console.log((ok ? "ok   " : "FAIL ") + tool + " " + c.name + ": exit " + w.code + " (native " + n.code + "), " + w.ms + " ms (native " + n.ms + " ms)"
+    + (ok ? "" : (n.code === 100 ? "\n  case: " + n.err.slice(0, 800) : "") + "\n  wasm   " + JSON.stringify(w.out.slice(0, 1500)) + "\n  native " + JSON.stringify(n.out.slice(0, 1500)) + (w.err ? "\n  wasm stderr " + JSON.stringify(w.err.slice(0, 800)) : "")));
+}
+rmSync(dir, { recursive: true, force: true });
+console.log(tool + ": " + (spec.cases.length - failed) + "/" + spec.cases.length + " cases as native");
+process.exitCode = failed ? 1 : 0;

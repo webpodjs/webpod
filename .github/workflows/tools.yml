@@ -1,0 +1,64 @@
+name: tools
+# The tool packages of scripts/tools (@webpodjs/tool-<name>, scripts/tools/README.md): each built from its pinned
+# upstream source for wasm32-wasip1 and for the runner, its test.json run (the wasm on node's WASI against the native
+# build), the tarballs kept as the run's artifact. Publishing is by hand: npm publish <tarball> --access public --tag latest.
+on:
+  workflow_dispatch:
+    inputs:
+      tools:
+        description: "Tools to build (directories of scripts/tools, space-separated); empty: all"
+        required: false
+  push:
+    branches: [develop]
+    paths: ["scripts/tools/**", ".github/workflows/tools.yml"]
+  pull_request:
+    paths: ["scripts/tools/**", ".github/workflows/tools.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      tools: ${{ steps.l.outputs.tools }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: l
+        env:
+          TOOLS: ${{ inputs.tools }}
+        run: |
+          set -eu
+          all=$(cd scripts/tools && for d in */; do [ -f "$d/tool.json" ] && echo "${d%/}"; done)
+          want=${TOOLS:-$all}
+          # Only tool directories get into a command line below.
+          for t in $want; do printf '%s\n' "$all" | grep -qx -- "$t" || { echo "no tool $t" >&2; exit 1; }; done
+          echo "tools=$(node -e 'console.log(JSON.stringify(process.argv.slice(1)))' $want)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: list
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: ${{ fromJSON(needs.list.outputs.tools) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # rustup is on the runner; the Rust tools' build.sh installs the pinned toolchain and its wasm32-wasip1 target.
+      - env:
+          TOOL: ${{ matrix.tool }}
+        run: scripts/tools/build.sh "$TOOL" out --native
+      - env:
+          TOOL: ${{ matrix.tool }}
+        run: node scripts/tools/common/test.mjs "$TOOL" out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tool-${{ matrix.tool }}
+          path: |
+            out/*.tgz
+            out/SHA256SUMS
+          if-no-files-found: error
