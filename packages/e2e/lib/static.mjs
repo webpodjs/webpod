@@ -9,9 +9,9 @@
 //                     response: pages and Worker scripts (fixtures/pod-csp)
 //   /cross-origin/<path>  iso with CORP cross-origin: a cross-origin iframe of an iso page (pod-frame)
 //
-// /slow/<rate>/<path> (iso) is a slow network: the file at <rate> bytes per second. /slow/stall-<n>/<path>
-// sends a file's first n bytes and then nothing, the connection kept open; /slow/reset-<n>/<path> resets the
-// connection after them. Files of at most n bytes are sent whole.
+// /slow/<rate>/<path> (iso) is a slow network: the file (or the range asked for) at <rate> bytes per second.
+// /slow/stall-<n>/<path> sends a response's first n bytes and then nothing, the connection kept open;
+// /slow/reset-<n>/<path> resets the connection after them. Responses of at most n bytes are sent whole.
 //
 // /host-exec/* maps to packages/host-exec (its dist/ and test/; build it first).
 // /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
@@ -57,9 +57,9 @@ function send(res, status, body, headers = {}) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** A 200 response sent as /slow/ says (rate in bytes per second, or stall / reset after n bytes). */
-async function sendSlow(res, body, headers, { rate, stall, reset }) {
-  res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': body.length, ...headers });
+/** A response sent as /slow/ says (rate in bytes per second, or stall / reset after n bytes). */
+async function sendSlow(res, status, body, headers, { rate, stall, reset }) {
+  res.writeHead(status, { 'Cache-Control': 'no-store', 'Content-Length': body.length, ...headers });
   let closed = false;
   res.on('close', () => (closed = true));
   const cut = stall ?? reset;
@@ -174,10 +174,12 @@ export function createStaticHandler({ roots, sdkDist, prefixes = {} }) {
         const end = Math.min(range[2] ? Number(range[2]) : size - 1, size - 1);
         if (start >= size || end < start) return send(res, 416, '', { 'Content-Range': `bytes */${size}`, ...headers });
         const body = req.method === 'HEAD' ? '' : (await readFile(file)).subarray(start, end + 1);
-        return send(res, 206, body, { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${size}`, ...headers });
+        const ranged = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${size}`, ...headers };
+        if (slow && body.length) return await sendSlow(res, 206, body, ranged, slow);
+        return send(res, 206, body, ranged);
       }
       const body = req.method === 'HEAD' ? '' : await readFile(file);
-      if (slow && body.length) return await sendSlow(res, body, { 'Content-Type': type, ...headers }, slow);
+      if (slow && body.length) return await sendSlow(res, 200, body, { 'Content-Type': type, ...headers }, slow);
       return send(res, 200, body, { 'Content-Type': type, 'Accept-Ranges': 'bytes', ...headers });
     } catch (err) {
       return send(res, 500, String(err?.message ?? err) + '\n');

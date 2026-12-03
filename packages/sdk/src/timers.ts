@@ -72,3 +72,43 @@ export function visibleDeadline(ms: number, error: (note: string) => Error): { p
   });
   return { promise, cancel };
 }
+
+/**
+ * A visibleTimeout for a wait on downloads (a boot snapshot's import, a cold boot's image reads, on a slow
+ * network): `onTimeout(hiddenMs)` once `ms` of visible time has passed and the downloads have made no progress for
+ * `stallMs` of it, which `progress()` says they did. `cancel()` it once the wait is over.
+ */
+export function progressTimeout(
+  ms: number,
+  stallMs: number,
+  onTimeout: (hiddenMs: number) => void,
+  doc: VisibilitySource | undefined = pageDocument(),
+): { progress: () => void; cancel: () => void } {
+  let due = false;
+  let stalled = false;
+  let over = false;
+  let hidden = 0;
+  const fire = (hiddenMs: number) => {
+    hidden = Math.max(hidden, hiddenMs);
+    if (!due || !stalled || over) return;
+    over = true;
+    stopDue();
+    onTimeout(hidden);
+  };
+  const stall = () => visibleTimeout(stallMs, (h) => ((stalled = true), fire(h)), doc);
+  const stopDue = visibleTimeout(ms, (h) => ((due = true), fire(h)), doc);
+  let stopStall = stall();
+  return {
+    progress() {
+      if (over) return;
+      stalled = false;
+      stopStall();
+      stopStall = stall();
+    },
+    cancel() {
+      over = true;
+      stopDue();
+      stopStall();
+    },
+  };
+}
