@@ -4,6 +4,19 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **Chromium: "Array buffer allocation failed" after about 900 host processes in a page**: each of a
+  host process's sessions with the FS Worker (one a share: three in node-fast, the workspace, `$HOME` and `/tmp`) has
+  two rings in 4 MiB, and the FS Worker's pump slept on them in an `Atomics.waitAsync` that nothing woke once the
+  process ended: the pending wait kept the rings for as long as the FS Worker lived. Chromium has a fixed room for
+  ArrayBuffers (its V8 sandbox, about 11 GB), and past about 2700 sessions every new one failed: host processes did not
+  start, and later ones waited (a script's loop of a thousand commands, a test runner's or npm scripts' many
+  processes). The FS Worker now settles a session's waits when it ends (`releaseWaits`, `@webpodjs/abi`): its test
+  attaches and detaches 3000 sessions (it failed at 2726).
+
 ## v0.2.5 (2026-12-03)
 
 A fix release for slow networks and for bytes from 0x80 in HTTP and in worker messages. A first
