@@ -616,6 +616,16 @@ every commit.
   that fell back by `.bin` when it was started through `node_modules/.bin` (which matched nothing): it learns the
   package of the script's real path now, and nothing from an install script.
 
+- **`pod.fetch` and previews: header values and reason phrases with a byte from 0x80**: the net Worker
+  decoded a guest server's header values as UTF-8, so one with a byte from 0x80 (a `Content-Disposition`'s
+  `filename="..."` in UTF-8 as it is, a latin1 value) was no ByteString: `pod.fetch` and the preview worker
+  dropped it without a word, and a reason phrase with one came as an empty `statusText`. A page's header value
+  went to the guest as its chars' UTF-8 (`é` as two bytes), and so did the guest's HTTP clients' through
+  `fetch()` (theirs from 0x80 dropped on the way out, `fetch()`'s doubled on the way back). Values and reason
+  phrases cross as ByteStrings now, one char per byte, as a browser's `fetch()` has them, for guest and host
+  processes' servers alike; a Chromium preview gets what Chromium's service worker makes of them (`docs/deploy.md`,
+  "Paths in a preview"). A CORS proxy's envelope carries them as before.
+
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory

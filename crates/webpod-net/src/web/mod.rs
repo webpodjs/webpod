@@ -67,7 +67,9 @@ use crate::egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
     StreamId, Target, WebSocketId, WebSocketRequest,
 };
-use crate::headers::{is_cors_safelisted, is_forbidden_request_header};
+use crate::headers::{
+    is_cors_safelisted, is_forbidden_request_header, isomorphic_decode, isomorphic_encode,
+};
 use crate::router::Route;
 use crate::stack::NetStack;
 use crate::ws::WsMessage;
@@ -506,11 +508,13 @@ impl WebEgress {
                 continue;
             }
             if ex.simple {
-                if !is_cors_safelisted(n, v) || safelisted + v.len() > 1024 {
+                // A ByteString's bytes: its chars.
+                let len = v.chars().count();
+                if !is_cors_safelisted(n, v) || safelisted + len > 1024 {
                     log::debug!("fetch: dropping {n} (no preflight on this route)");
                     continue;
                 }
-                safelisted += v.len();
+                safelisted += len;
             }
             if headers.append(n, v).is_err() {
                 log::debug!("fetch: dropping header {n}");
@@ -560,7 +564,7 @@ impl Egress for WebEgress {
                 for (n, v) in &headers {
                     let pair = Array::new();
                     pair.push(&JsValue::from_str(n));
-                    pair.push(&JsValue::from_str(v));
+                    pair.push(&JsValue::from_str(&envelope_text(v)));
                     list.push(&pair);
                 }
                 let json = js_sys::JSON::stringify(&list)
@@ -862,6 +866,15 @@ impl Egress for WebEgress {
     }
 }
 
+/// A field value for a webpod CORS proxy's JSON envelope, whose strings are text: the value's bytes (a
+/// ByteString's) read as UTF-8, as the proxies take them (webpod-cors-proxy's `HeaderValue::from_str`;
+/// a response's values come back as the UTF-8 of their bytes, `proxy_head`).
+fn envelope_text(value: &str) -> String {
+    let mut bytes = Vec::new();
+    isomorphic_encode(value, &mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Unwrap a webpod CORS proxy envelope: `Ok(head)`, or the proxy's own error.
 async fn proxy_head(resp: &Response) -> Result<HttpResponseHead, EgressError> {
     let h = resp.headers();
@@ -908,7 +921,8 @@ async fn proxy_head(resp: &Response) -> Result<HttpResponseHead, EgressError> {
                 for pair in Array::from(&list).iter() {
                     let pair = Array::from(&pair);
                     if let (Some(n), Some(v)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
-                        headers.push((n, v));
+                        // The envelope's text is the value's UTF-8 (envelope_text): its bytes.
+                        headers.push((n, isomorphic_decode(v.as_bytes())));
                     }
                 }
             }
