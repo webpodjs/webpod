@@ -53,7 +53,7 @@ Object.assign(impls, {
     const allMethods = b.allMethods ?? methods;
 
     class HTTPParser {
-      constructor() { this.ptr = 0; this._id = 0; }
+      constructor() { this.ptr = 0; this._id = 0; this.urlError = null; }
       initialize(type, resource, maxHeaderSize, lenient, connections) {
         const l = llhttp();
         if (this.ptr) l.llhttp_free(this.ptr);
@@ -64,6 +64,7 @@ Object.assign(impls, {
         if (lenient & 4) l.llhttp_set_lenient_keep_alive(this.ptr, 1);
         if (lenient & 8) l.llhttp_set_lenient_transfer_encoding(this.ptr, 1);
         this.resetMessage();
+        this.urlError = null;
         this.paused = false;
         this.list?.remove(this);
         this.list = connections instanceof ConnectionsList ? connections : null;
@@ -156,13 +157,14 @@ Object.assign(impls, {
         if (ret === ERR.OK) return data.length;
         if (ret === ERR.PAUSED_UPGRADE) { l.llhttp_resume_after_upgrade(this.ptr); return pos - buf; }
         if (ret === ERR.PAUSED) return pos - buf;
-        if (!this.urlError && ret === ERR.INVALID_URL && pos) this.urlError = this.urlRefusal(data, pos - buf);
+        // Once llhttp has failed it fails each execute again with that error, as node's parser reports it: the URL's
+        // refusal stays (false: llhttp 8's own), until the parser is initialized again.
+        if (this.urlError === null && ret === ERR.INVALID_URL && pos) this.urlError = this.urlRefusal(data, pos - buf) ?? false;
         return this.error(ret, pos ? pos - buf : 0);
       }
       error(ret, bytesParsed) {
         if (this.urlError) {
           const { reason, pos } = this.urlError;
-          this.urlError = null;
           return Object.assign(new Error("Parse Error: " + reason), { bytesParsed: pos, code: "HPE_INVALID_URL", reason });
         }
         const l = llhttp();
