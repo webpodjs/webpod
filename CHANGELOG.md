@@ -402,6 +402,11 @@ every commit.
   device (for `"ignore"` too, which was a pipe). It takes the new agent (the engine); with an older agent or host
   nothing changes. A file or another device as stdin still comes through a pipe (Known gaps).
 
+- **`exportTar` piped into an OPFS file on WebKit**: WebKit's
+  `FileSystemWritableFileStream.write(view)` writes the view's whole buffer, not the view, and a chunk of
+  `exportTar` could be a view of a larger buffer (of a file's read stream, or a file that grew meanwhile, cut to its
+  size): such a chunk is copied now, so the file read back is the tar.
+
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2

@@ -226,7 +226,13 @@ another pod:
 import { exportTar, importTar } from "@webpodjs/sdk";
 const tar = await new Response(exportTar(pod.fs, "/workspace")).blob(); // files read as it streams
 await importTar(other.fs, tar, "/workspace"); // -> { files, dirs, symlinks, skipped }; skips ".."
+await exportTar(pod.fs, "/workspace").pipeTo(await handle.createWritable()); // an OPFS file, Safari too
 ```
+
+Each chunk `exportTar` gives is a buffer of its own (a view of a larger one is copied): WebKit's
+`FileSystemWritableFileStream.write(view)` writes a view's whole buffer, not the view. The chunks of
+`fs.createReadStream` and of a process's `stdout` and `stderr` are buffers of their own too (the agent's
+protocol and host processes copy them); a stream of views of your own needs `chunk.slice()` before such a write.
 
 ## Engine (webpod-host)
 
