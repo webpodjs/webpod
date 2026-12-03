@@ -470,6 +470,48 @@ test("wasm Modules a process compiled go to the Workers booted later; a session'
   await pod.dispose();
 });
 
+test("_memReport: each Worker's memory, summed; one that does not answer in time is stuck, with its last answer", async () => {
+  const { pod } = await boot({ pool: 1 });
+  const p = pod.spawn("node", js(["out", 1, "up\n"], ["block", 800], ["out", 1, "done\n"], ["wait", 700], ["out", 1, "blocking\n"], ["block", 800], ["hang"]));
+  const pid = await p.pid;
+  let out = "";
+  const reader = p.stdout.getReader();
+  const read = async (s) => {
+    while (!out.includes(s)) {
+      const { value, done } = await reader.read();
+      assert.ok(!done, "the process ended before " + s);
+      out += new TextDecoder().decode(value);
+    }
+  };
+  await read("up\n");
+  // blocked, never answered: only its pid
+  let r = await pod.hostExec._memReport({ timeoutMs: 300 });
+  const mine = () => r.workers.find((w) => w.pid === pid);
+  assert.deepEqual(mine(), { pid, uptimeMs: 0, heap: null, memories: [], webWorkers: 0, buffers: { ctl: 8 + (16 << 20), sessions: 64 }, stuck: true });
+  await read("done\n");
+  r = await pod.hostExec._memReport({ timeoutMs: 300 });
+  assert.equal(mine().stuck, undefined);
+  assert.deepEqual(mine().argv.slice(1, 2), ["-e"]);
+  assert.equal(mine().memories.length, 2);
+  // the process and the pre-warmed Worker: their own memories (the imported ones are their makers')
+  assert.equal(r.workers.length, 2);
+  assert.equal(r.workers.filter((w) => w.warm).length, 1);
+  assert.deepEqual(r.totals.wasm, { count: 2, bytes: 262144, maximum: 2 << 20, shared: { count: 2, bytes: 262144, maximum: 2 << 20 }, byLabel: { mock: { count: 2, bytes: 262144, maximum: 2 << 20 } } });
+  assert.equal(r.totals.stuck, 0);
+  assert.equal(r.totals.buffers, 2 * (8 + (16 << 20) + 64));
+  assert.equal(typeof r.at, "number");
+  // blocked again: its last answer, stuck
+  await read("blocking\n");
+  r = await pod.hostExec._memReport({ timeoutMs: 300 });
+  assert.equal(mine().stuck, true);
+  assert.equal(typeof mine().lastAt, "number");
+  assert.equal(mine().memories.length, 2);
+  assert.equal(r.totals.stuck, 1);
+  p.kill("SIGKILL");
+  await p.exit;
+  await pod.dispose();
+});
+
 test("npm and npx run node with their cli", async () => {
   const { pod } = await boot();
   assert.equal((await pod.exec("npm", ["install", "--no-audit"])).stdout, "npm install --no-audit\n");

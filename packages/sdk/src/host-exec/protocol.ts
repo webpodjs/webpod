@@ -124,7 +124,9 @@ export type ControlMessage =
   | { type: "resize"; cols: number; rows: number }
   | { type: "out-closed"; fd: 1 | 2 }
   /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
-  | { type: "child-exit"; pid: number; signal: string };
+  | { type: "child-exit"; pid: number; signal: string }
+  /** What the Worker's memory is: answered with a mem message of the same id, at any time (before its start too). */
+  | { type: "mem"; id: number };
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
@@ -216,6 +218,8 @@ export type WorkerToPage =
   | { type: "tty"; fd: number; raw: boolean }
   /** With stdinDemand: a read of fd 0 waits for up to bytes. */
   | { type: "stdin-want"; bytes: number }
+  /** The answer to a mem message (host-exec's src/mem-report.js). */
+  | { type: "mem"; id: number; report: HostMemWorkerReport }
   | { type: "trace"; pid: number; text: string }
   /**
    * The process listens (tcp_wrap's listen, blocking on ctl until the controller wrote a ListenResult):
@@ -305,4 +309,34 @@ export interface SyncResult {
   error?: number;
   /** [kind, length]: kind 1 / 2 the pipes, -1 / -2 output the parent writes to its own fd. */
   segs: [number, number][];
+}
+
+/** A WebAssembly.Memory alive in a host Worker (bytes; initial and maximum as its limits say, null where unknown). */
+export interface HostMemWasm {
+  /** The package (or script) that made it, else that of the module using it; null when the stack does not tell (WebKit). */
+  label: string | null;
+  /** Made by new WebAssembly.Memory, a module's own (an instance's export), or imported (another Worker made it). */
+  origin: "new" | "instance" | "import";
+  shared: boolean;
+  initial: number | null;
+  maximum: number | null;
+  /** Its buffer's byteLength now. */
+  bytes: number;
+}
+
+/** A host Worker's memory: whose it is, its JS heap where the engine tells it (Chromium), its wasm Memories. */
+export interface HostMemWorkerReport {
+  /** A pre-warmed Worker that started nothing yet. */
+  warm?: boolean;
+  pid?: number;
+  ppid?: number;
+  argv?: string[];
+  /** A worker_threads thread: its threadId and name. */
+  tid?: number;
+  name?: string;
+  uptimeMs: number;
+  heap: { used: number; total: number; limit: number } | null;
+  memories: HostMemWasm[];
+  /** Its Web Workers (napi-rs substitutes' threads, light threads), not terminated. */
+  webWorkers: number;
 }

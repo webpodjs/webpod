@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -150,6 +150,42 @@ export interface PodHostExec {
   /** false: processes started from now on run in the guest; running ones are not affected. */
   enabled: boolean;
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
+  /**
+   * @internal A debugging aid: what each host Worker's memory is, asked of all of them (HostMemReport). Not a
+   * stable API.
+   */
+  _memReport?(options?: { timeoutMs?: number }): Promise<HostMemReport>;
+}
+
+/** A sum of wasm Memories: how many, their bytes now, and what they may grow to (their maximum, else their bytes). */
+export interface HostMemSum {
+  count: number;
+  bytes: number;
+  maximum: number;
+}
+
+/** pod.hostExec._memReport()'s answer. */
+export interface HostMemReport {
+  /** Date.now() when it was asked. */
+  at: number;
+  /** The controller's page (in an execution origin, its frame): its JS heap where the engine tells it (Chromium). */
+  page: { heap: { used: number; total: number; limit: number } | null };
+  /**
+   * Each host Worker's (pre-warmed ones, processes, their worker_threads threads). stuck: it did not answer in
+   * timeoutMs (busy in a long task, or waiting): its last answer, from lastAt, or only its pid. buffers: the bytes of
+   * the SharedArrayBuffers the page made for it (ctl: its spawnSync and listen answers; its 9P sessions' rings).
+   */
+  workers: (HostMemWorkerReport & { stuck?: boolean; lastAt?: number; buffers: { ctl: number; sessions: number } })[];
+  totals: {
+    workers: number;
+    stuck: number;
+    /** The Workers' JS heaps in use, where they tell it. */
+    heapUsed: number | null;
+    /** The page's SharedArrayBuffers for the Workers (their buffers). */
+    buffers: number;
+    /** The wasm Memories (an imported one is its maker's), the shared ones, and by label ("?": no label). */
+    wasm: HostMemSum & { shared: HostMemSum; byLabel: Record<string, HostMemSum> };
+  };
 }
 
 /** What a Pod drives: the controller itself, or its proxy for a pod in an execution origin. */
@@ -207,6 +243,8 @@ export interface HostWorker {
   /** Called once when it is retired (a thread: its slot of maxThreads). */
   onRetire?: () => void;
   dead: boolean;
+  /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
+  mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
 }
 
 /** A process of the table: a node Worker or a guest child of a host process. */
@@ -271,6 +309,7 @@ export class HostExecController implements HostExecSide {
   #live = 0;
   #threads = 0;
   #clients = 0;
+  #memIds = 0;
   /** The fallback tables' patterns host processes route their node children by (the image's, the learned one). */
   #guestTable: string[] = [];
   #listenReqs = 0;
@@ -614,6 +653,59 @@ export class HostExecController implements HostExecSide {
     }
   }
 
+  /**
+   * @internal A debugging aid: asks every host Worker what its memory is (host-exec's src/mem-report.js: its JS
+   * heap where the engine tells it, its WebAssembly.Memory objects) and sums the answers. A Worker that does not answer
+   * within timeoutMs (default 1 s) is listed with its last answer, as stuck.
+   */
+  async _memReport(options: { timeoutMs?: number } = {}): Promise<HostMemReport> {
+    const timeoutMs = options.timeoutMs ?? 1000, id = ++this.#memIds, at = Date.now();
+    // (the page's SharedArrayBuffers for it: its spawnSync / listen answers, its 9P sessions' rings)
+    const buffers = (rec: HostWorker) => ({ ctl: rec.ctl.byteLength, sessions: [rec.session, ...rec.shares].reduce((n, s) => n + s.memory.byteLength, 0) });
+    const workers = await Promise.all(
+      [...this.#workers].filter((w) => !w.dead).map(
+        (rec) =>
+          new Promise<HostMemReport["workers"][number]>((resolve) => {
+            const mem = (rec.mem ??= { last: null, waiting: new Map() });
+            const timer = setTimeout(() => {
+              mem.waiting.delete(id);
+              resolve({ ...(mem.last ? { ...mem.last.report, lastAt: mem.last.at } : { ...(rec.pid !== undefined ? { pid: rec.pid } : {}), uptimeMs: 0, heap: null, memories: [], webWorkers: 0 }), buffers: buffers(rec), stuck: true });
+            }, timeoutMs);
+            mem.waiting.set(id, (report) => {
+              clearTimeout(timer);
+              resolve({ ...report, buffers: buffers(rec) });
+            });
+            try {
+              rec.w.postMessage({ type: "mem", id });
+            } catch {
+              // a Worker that cannot take it: it times out
+            }
+          }),
+      ),
+    );
+    const sum = (): HostMemSum => ({ count: 0, bytes: 0, maximum: 0 });
+    const wasm = { ...sum(), shared: sum(), byLabel: {} as Record<string, HostMemSum> };
+    let heapUsed: number | null = null;
+    for (const w of workers) {
+      if (w.heap) heapUsed = (heapUsed ?? 0) + w.heap.used;
+      for (const m of w.memories) {
+        if (m.origin === "import") continue;
+        for (const s of [wasm, ...(m.shared ? [wasm.shared] : []), (wasm.byLabel[m.label ?? "?"] ??= sum())]) {
+          s.count++;
+          s.bytes += m.bytes;
+          s.maximum += m.maximum ?? m.bytes;
+        }
+      }
+    }
+    const pm = (globalThis.performance as { memory?: { usedJSHeapSize: number; totalJSHeapSize: number; jsHeapSizeLimit: number } } | undefined)?.memory;
+    return {
+      at,
+      page: { heap: pm ? { used: pm.usedJSHeapSize, total: pm.totalJSHeapSize, limit: pm.jsHeapSizeLimit } : null },
+      workers,
+      totals: { workers: workers.length, stuck: workers.filter((w) => w.stuck).length, heapUsed, buffers: workers.reduce((n, w) => n + w.buffers.ctl + w.buffers.sessions, 0), wasm },
+    };
+  }
+
   /** @internal Terminates a Worker and ends its session. */
   _retire(w: HostWorker): void {
     this.#retire(w);
@@ -830,6 +922,13 @@ export class HostExecController implements HostExecSide {
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         return;
+      case "mem": {
+        const mem = (rec.mem ??= { last: null, waiting: new Map() });
+        mem.last = { at: Date.now(), report: m.report };
+        mem.waiting.get(m.id)?.(m.report);
+        mem.waiting.delete(m.id);
+        return;
+      }
       case "trace":
         // WEBPOD_HOST_DIAG's traces are for someone looking into a stuck process: shown as warnings.
         return this.#log(m.text.startsWith("diag ") ? "warn" : "debug", `host-exec [${m.pid}] ${m.text}`);

@@ -490,6 +490,16 @@ for ES modules acorn's part, reads, and the rewrite cache's hits and stores). `W
 `console.profile` from its start to its exit, for a DevTools client attached to its Worker
 .
 
+`await pod.hostExec._memReport({ timeoutMs })` (a debugging aid; not a stable API) asks every host Worker what its
+memory is (`src/mem-report.js`) and sums the answers: each Worker's pid, argv (a thread's id and name), its
+`WebAssembly.Memory` objects alive (made with `new WebAssembly.Memory`, a module's own, or imported from another
+Worker: their limits, bytes now, whether shared, and who made them: the package from the stack, else the script, else
+the module's; on WebKit a package's code has no location in its stacks), its napi-rs and light thread Web Workers, and
+the page's SharedArrayBuffers for it (its `ctl`, its 9P sessions' rings). A Worker busy in a long task or blocked does not
+answer in `timeoutMs` (1 s): it is listed with its last answer, `stuck`. No engine reports a Worker's JS heap there
+(`heap` is null; Chromium's DevTools protocol has it per Worker, `Runtime.getHeapUsage`). It goes through an execution
+origin's frame to the controller there.
+
 ## Performance
 
 `npm install` of the fixture (vite 6 + react 19 + eslint, 154 packages, with
