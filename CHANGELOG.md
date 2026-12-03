@@ -274,6 +274,14 @@ every commit.
 
 ### Changed
 
+- **Host processes: the pool grows while processes start one after another**: a process that starts
+  within 5 s of the last and finds no booted Worker in the pool (npm's scripts, a test runner's workers, `spawnSync` in
+  a loop) waits about 200 ms for one's boot; the pool then keeps `hostExec.poolBurst` Workers (3, 2 on phones, as far
+  as `memoryBudgetMB` has room for them at 32 MB each) and goes back to `pool` (1) 5 s after the last such miss,
+  ending the others. `node -e 0` back to back: medians 123, 153 and 122 ms to 67, 68 and 66 (Chromium, Firefox,
+  WebKit), means 104, 118, 86 to 82, 89, 69; `spawnSync` children 92, 108, 90 to 27, 78, 50 (means 103, 106, 94 to
+  87, 87, 64).
+
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
   preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of

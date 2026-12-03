@@ -1027,3 +1027,39 @@ test("pipe: the bytes written right before the close are read before EOF", async
   assert.equal(r.read(buf, false), 0);
   assert.ok(raced);
 });
+
+test("pool: a take that finds no booted Worker keeps poolBurst for a while, then the pool shrinks back and the others end", async () => {
+  const workers = hostWorkers({ bootMs: 150 });
+  const { pod } = await boot({ createWorker: workers.create, pool: 1, poolBurst: 3, poolBurstMs: 800 });
+  const live = () => workers.made.filter((w) => !w.terminated).length;
+  await new Promise((r) => setTimeout(r, 400));
+  const idle0 = live();
+  // back to back: the second finds the refill still booting (a miss): the pool grows to 3
+  await pod.exec("node", js(["exit", 0]));
+  const t0 = Date.now();
+  await pod.exec("node", js(["exit", 0]));
+  const missMs = Date.now() - t0;
+  await new Promise((r) => setTimeout(r, 400));
+  const burst = live();
+  // within the burst, three back to back find booted Workers
+  const t1 = Date.now();
+  for (let i = 0; i < 3; i++) await pod.exec("node", js(["exit", 0]));
+  const hitsMs = Date.now() - t1;
+  await new Promise((r) => setTimeout(r, 1200));
+  const after = live();
+  await pod.dispose();
+  assert.deepEqual([idle0, burst, after, live()], [1, 3, 1, 0]);
+  assert.ok(missMs >= 100 && hitsMs < missMs * 2, JSON.stringify({ missMs, hitsMs }));
+});
+
+test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
+  for (const o of [{ pool: 1, poolBurst: 0 }, { pool: 0 }]) {
+    const workers = hostWorkers({ bootMs: 150 });
+    const { pod } = await boot({ createWorker: workers.create, ...o, poolBurstMs: 600 });
+    for (let i = 0; i < 3; i++) await pod.exec("node", js(["exit", 0]));
+    await new Promise((r) => setTimeout(r, 300));
+    const idle = workers.made.filter((w) => !w.terminated).length;
+    await pod.dispose();
+    assert.equal(idle, o.pool, JSON.stringify(o));
+  }
+});
