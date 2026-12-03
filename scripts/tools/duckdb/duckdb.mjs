@@ -140,7 +140,7 @@ class SyncXHR {
     const ab = (b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
     const ext = /^https?:\/\/([^/]+)\/(v[0-9][^/]*)\/([^/]+)\/([a-z0-9_]+\.duckdb_extension\.wasm)$/.exec(this.url);
     if (ext && this.method === "GET") {
-      const cached = join(userHome() ?? "/", ".duckdb", "extensions", ext[1], ext[2], ext[3], ext[4]);
+      const cached = join(extensionHome(), ".duckdb", "extensions", ext[1], ext[2], ext[3], ext[4]);
       for (const f of [join(lib, "extensions", ext[2], ext[3], ext[4]), cached]) {
         if (existsSync(f)) { this.status = 200; this.response = ab(readFileSync(f)); return; }
       }
@@ -159,6 +159,33 @@ class SyncXHR {
 }
 function userHome() {
   try { return userInfo().homedir || process.env.HOME || null; } catch { return process.env.HOME || null; }
+}
+// (the repository of extensions: the setting's, else DuckDB's)
+function extensionRepository() {
+  const t = S.db?.tryQuery("SELECT current_setting('custom_extension_repository')");
+  return (t ? column(t, 0)[0] : "") || REPOSITORIES.core;
+}
+// (DuckDB's home directory for its extensions: $HOME's, as its FileSystem::GetHomeDirectory)
+const extensionHome = () => process.env.HOME || userHome() || "/";
+// An extension had where duckdb-wasm's LOAD finds it: in the package (lib/extensions), in the cache, or downloaded into
+// the cache (INSTALL, which duckdb-wasm does not do; httpfs's autoload): null, or DuckDB's error when it cannot be had,
+// as a native INSTALL's (extension_install.cpp: the existing extensions are extension_helper.cpp's).
+const EXTENSIONS = ["core_functions", "icu", "excel", "parquet", "tpch", "tpcds", "httpfs", "json", "jemalloc", "autocomplete", "motherduck", "mysql_scanner", "sqlite_scanner", "postgres_scanner", "inet", "spatial", "aws", "azure", "encodings", "iceberg", "vss", "delta", "fts", "ui", "ducklake"];
+const PLATFORM = "wasm_eh", REPOSITORIES = { core: "https://extensions.duckdb.org", core_nightly: "https://nightly-extensions.duckdb.org", community: "https://community-extensions.duckdb.org" };
+function fetchExtension(name, repository, force) {
+  const url = repository.replace(/\/+$/, "") + "/" + VERSION + "/" + PLATFORM + "/" + name + ".duckdb_extension.wasm";
+  const host = /^https?:\/\/([^/]+)\//.exec(url)?.[1];
+  if (!host) return 'IO Error: Failed to download extension "' + name + '" at URL "' + url + '"';
+  const file = name + ".duckdb_extension.wasm", cached = join(extensionHome(), ".duckdb", "extensions", host, VERSION, PLATFORM, file);
+  if (existsSync(join(lib, "extensions", VERSION, PLATFORM, file)) || (existsSync(cached) && !force)) return null;
+  const r = httpSync("GET", url, {}, null);
+  if (r.status === 200) {
+    try { mkdirSync(dirname(cached), { recursive: true }); writeFileSync(cached, r.body); } catch {}
+    return null;
+  }
+  const hint = (EXTENSIONS.includes(name.toLowerCase()) ? 'Extension "' + name + '" is an existing extension.\n' : "") + "\nFor more info, visit https://duckdb.org/docs/stable/extensions/troubleshooting?version=" + VERSION + "&platform=" + PLATFORM + "&extension=" + name;
+  return r.status === 599 ? 'IO Error: Failed to download extension "' + name + '" at URL "' + url + '"\n' + hint + " (ERROR Could not establish connection)"
+    : 'HTTP Error: Failed to download extension "' + name + '" at URL "' + url + '" (HTTP ' + r.status + ")\n" + hint;
 }
 async function startEngine() {
   globalThis.XMLHttpRequest = SyncXHR;
@@ -184,17 +211,24 @@ async function startEngine() {
 
 // duckdb-wasm's file system for node (NODE_RUNTIME, what the wasm's WebFileSystem calls), as DuckDB needs it: a file
 // is opened when asked for only if it exists (NULL_IF_NOT_EXISTS: so a WAL is replayed), read-only when not opened for
-// writing, created as files are (0666 and the umask); a move moves the file; a WAL that DuckDB removes (its
-// TryRemoveFile, of which the wasm's RemoveFile does nothing, only asks whether it exists) is removed: at once, or, a
-// buffered database's (Database), once that database is written back.
-const FS = { buffered: new Set(), pendingWal: new Set(), dirty: new Set() };
+// writing, created as files are (0666 and the umask); one opened to append (a WAL) is written at its end, as with
+// O_APPEND; a move moves the file; a WAL that DuckDB removes when it asks whether it exists (its TryRemoveFile: the
+// wasm's RemoveFile does nothing) is removed, unless it is open.
+//   A database file open for writing and its WAL are files of direct I/O (Database.direct): duckdb-wasm's page buffer
+// writes a page of a file at the file's end, not at its offset (DuckDB's checkpoints would corrupt the database), and a
+// file opened to append at the handle's position, from the file's start (a WAL appended to after its replay lost what
+// it had). Writing such a database's header is its checkpoint (FS.headers: Database.walsGone).
+const FS = { dbs: new Set(), writable: new Set(), appending: new Set(), headers: new Set() };
 function nodeRuntime() {
   const fs = require("node:fs");
   const Z = duckdb.NODE_RUNTIME, R = { ...Z };
   const str = (m, p, n) => dec.decode(m.HEAPU8.subarray(p, p + n));
   // (DuckDB's message for the error: as its local file system's)
   const fail = (m, path, e) => m.ccall("duckdb_web_fail_with", null, ["string"], [ioMessage(path, e)]);
-  const FLAG_WRITE = 2, FLAG_CREATE = 8, FLAG_CREATE_NEW = 16, FLAG_NULL_IF_NOT_EXISTS = 128;
+  const FLAG_WRITE = 2, FLAG_CREATE = 8, FLAG_CREATE_NEW = 16, FLAG_APPEND = 32, FLAG_NULL_IF_NOT_EXISTS = 128;
+  const urlOf = (id) => Z._fileInfoCache.get(id)?.dataUrl;
+  const forget = (fd) => { FS.writable.delete(fd); FS.appending.delete(fd); };
+  const same = (fd, path) => { try { const a = fs.fstatSync(fd), b = fs.statSync(path); return a.ino === b.ino && a.dev === b.dev; } catch { return false; } };
   R.openFile = (m, fileId, flags) => {
     try {
       Z._fileInfoCache.delete(fileId);
@@ -203,16 +237,20 @@ function nodeRuntime() {
       let fd = Z._files?.get(info.dataUrl);
       if (fd == null) {
         if ((flags & FLAG_NULL_IF_NOT_EXISTS) && !fs.existsSync(info.dataUrl)) return 0;
-        if ((flags & FLAG_WRITE) && FS.pendingWal.has(info.dataUrl)) {
-          // (DuckDB writes a new WAL before its database was written back: the old one goes, the database is written next)
-          FS.pendingWal.delete(info.dataUrl); FS.dirty.add(info.dataUrl.slice(0, -4));
-          try { fs.truncateSync(info.dataUrl, 0); } catch {}
+        // A file's reads and writes go by its id (WebFileSystem opens it again for each handle, a file of direct I/O
+        // and closes it only when it is dropped): its descriptor is the last one opened, or one for writing that reads.
+        const old = Z._filesById.get(info.fileId);
+        if (old != null && !(flags & FLAG_WRITE) && FS.writable.has(old) && same(old, info.dataUrl)) fd = old;
+        else {
+          let o = flags & FLAG_WRITE ? fs.constants.O_RDWR : fs.constants.O_RDONLY;
+          if ((flags & FLAG_WRITE) && (flags & (FLAG_CREATE | FLAG_CREATE_NEW))) o |= fs.constants.O_CREAT;
+          if (flags & FLAG_CREATE_NEW) o |= fs.constants.O_TRUNC;
+          try { fd = fs.openSync(info.dataUrl, o, 0o666); } catch (e) { fail(m, info.dataUrl, e); return 0; }
+          if (old != null) { try { fs.closeSync(old); } catch {} forget(old); }
+          Z._filesById.set(info.fileId, fd);
+          if (flags & FLAG_WRITE) FS.writable.add(fd);
+          if ((flags & FLAG_WRITE) && (flags & FLAG_APPEND)) FS.appending.add(fd);
         }
-        let o = flags & FLAG_WRITE ? fs.constants.O_RDWR : fs.constants.O_RDONLY;
-        if ((flags & FLAG_WRITE) && (flags & (FLAG_CREATE | FLAG_CREATE_NEW))) o |= fs.constants.O_CREAT;
-        if (flags & FLAG_CREATE_NEW) o |= fs.constants.O_TRUNC;
-        try { fd = fs.openSync(info.dataUrl, o, 0o666); } catch (e) { fail(m, info.dataUrl, e); return 0; }
-        Z._filesById.set(info.fileId, fd);
       }
       const size = fs.fstatSync(fd).size, ret = m._malloc(16);
       m.HEAPF64[(ret >> 3) + 0] = +size;
@@ -220,6 +258,16 @@ function nodeRuntime() {
       return ret;
     } catch (e) { if (e instanceof WebAssembly.Exception) throw e; fail(m, "", e); return 0; }
   };
+  R.writeFile = (m, id, buf, bytes, location) => {
+    const fd = Z._filesById.get(id);
+    if (fd != null && FS.appending.has(fd)) {
+      try { return fs.writeSync(fd, m.HEAPU8, buf, bytes, fs.fstatSync(fd).size); } catch (e) { fail(m, urlOf(id) ?? "", e); return 0; }
+    }
+    const url = urlOf(id);
+    if (FS.dbs.has(url) && (location === 4096 || location === 8192)) FS.headers.add(url);
+    return Z.writeFile(m, id, buf, bytes, location);
+  };
+  R.closeFile = (m, id) => { const fd = Z._filesById.get(id); if (fd != null) forget(fd); return Z.closeFile(m, id); };
   R.moveFile = (m, a, an, b, bn) => {
     try { fs.renameSync(str(m, a, an), str(m, b, bn)); } catch (e) { fail(m, str(m, a, an), e); return false; }
     return Z.moveFile(m, a, an, b, bn);
@@ -228,24 +276,19 @@ function nodeRuntime() {
   R.checkFile = (m, p, n) => {
     const path = str(m, p, n);
     const exists = fs.existsSync(path);
-    if (exists && path.endsWith(".wal") && !isOpen(path)) {
-      if (FS.buffered.has(path.slice(0, -4))) FS.pendingWal.add(path);
-      else { try { fs.rmSync(path); } catch {} }
-    }
+    if (exists && path.endsWith(".wal") && !isOpen(path)) { try { fs.rmSync(path); } catch {} }
     return exists;
   };
   return R;
 }
 
 class DbError extends Error {}
-// the file a path names, its symbolic links followed (a database written back is that file, as DuckDB writes it)
-function target(path) { try { return realpathSync(path); } catch { return path; } }
 
 // Cross-process locks of database files, as DuckDB takes them (fcntl, on the database file: a writer's excludes every
 // other process, a reader's only writers, for as long as the database is open), which webpod's processes do not share:
 // a lock is a file, <pid>-w or <pid>-r, in the directory <db>.lock next to the database (as SQLite's unix-dotfile VFS
-// has <db>.lock), that says when its process started (where /proc says it) and its program (DuckDB's message names
-// the executable). A process makes its own first, then looks at the others': one that conflicts fails the open with
+// has <db>.lock), that says when its process started (where /proc says it), its program (DuckDB's message names the
+// executable) and, on webpod's host, its owner as host-lock.js names one (its page session). A process makes its own first, then looks at the others': one that conflicts fails the open with
 // DuckDB's message (after a few tries, for two that came at once see each other and step back). A process removes its
 // own when it closes the database, and at its end; a killed one's stays until the next looks: its process is gone (no
 // process has its pid, or one that started later).
@@ -254,14 +297,21 @@ const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
 function procStart(pid) {
   try { const s = readFileSync("/proc/" + pid + "/stat", "utf8"); return s.slice(s.lastIndexOf(")") + 2).split(" ")[19] ?? ""; } catch { return ""; }
 }
-function alive(pid, start) {
+// (webpod's host: the process as host-lock.js names a lock's owner, "<pid>.<tid>.<session>")
+const lockOwner = () => { try { return globalThis[Symbol.for("webpod.host")]?.lockOwner?.() ?? ""; } catch { return ""; } };
+const sessionOf = (owner) => /^\d+\.\d+\.([0-9a-f]+|-)$/.exec(owner ?? "")?.[1] ?? "-";
+// Whether a lock's process runs: one of another page session is gone (webpod's host counts pids again after a reload),
+// else as kill(pid, 0) says, and not a later process of its pid (its start time, where /proc says it).
+function alive(pid, start, owner) {
+  const theirs = sessionOf(owner), mine = sessionOf(lockOwner());
+  if (theirs !== "-" && mine !== "-" && theirs !== mine) return false;
   try { process.kill(pid, 0); } catch (e) { if (e.code !== "EPERM") return false; }
   const now = start ? procStart(pid) : "";
   return !now || now === start;
 }
 const Locks = {
   held: new Map(), // a database's absolute path -> this process's lock file
-  me: procStart(process.pid) + "\n" + (existsSync(join(lib, "../bin/duckdb")) ? resolve(lib, "../bin/duckdb") : process.argv[1] ?? ""),
+  me: null,
   // file's lock for writing or reading: its absolute path (its links resolved: one lock for the file) when taken, null
   // when held already or none can be made (no directory to make it in: DuckDB fails to open the file); DuckDB's error
   // when another process has it.
@@ -269,6 +319,7 @@ const Locks = {
     let abs;
     try { abs = realpathSync(file); } catch { try { abs = join(realpathSync(dirname(resolve(file))), basename(file)); } catch { abs = resolve(file); } }
     if (this.held.has(abs)) return null;
+    this.me ??= procStart(process.pid) + "\n" + (existsSync(join(lib, "../bin/duckdb")) ? resolve(lib, "../bin/duckdb") : process.argv[1] ?? "") + "\n" + lockOwner();
     const dir = abs + ".lock", me = join(dir, process.pid + (write ? "-w" : "-r"));
     for (let tries = 0, gone = 0; ;) {
       try { mkdirSync(dir); } catch (e) { if (e.code !== "EEXIST") return null; }
@@ -281,7 +332,7 @@ const Locks = {
         try { info = readFileSync(f, "utf8").split("\n"); } catch {}
         if (info === null) continue;
         const pid = Number(m[1]);
-        if (pid === process.pid || !alive(pid, info[0])) { try { unlinkSync(f); } catch {} continue; }
+        if (pid === process.pid || !alive(pid, info[0], info[2])) { try { unlinkSync(f); } catch {} continue; }
         if (m[2] === "w") writer ??= { pid, program: info[1] }; else reader ??= { pid, program: info[1] };
       }
       const other = writer ?? (write ? reader : null);
@@ -305,14 +356,13 @@ process.on("exit", () => { for (const abs of [...Locks.held.keys()]) Locks.relea
 const ERRNO = { ENOENT: "No such file or directory", EACCES: "Permission denied", EPERM: "Operation not permitted", EISDIR: "Is a directory", ENOTDIR: "Not a directory", EEXIST: "File exists", EROFS: "Read-only file system", ENOSPC: "No space left on device", EMFILE: "Too many open files", ELOOP: "Too many levels of symbolic links", ENAMETOOLONG: "File name too long" };
 const ioMessage = (path, e) => 'Cannot open file "' + path + '": ' + (ERRNO[e?.code] ?? String(e?.message ?? e));
 // A database: opened as the CLI opens it (sqlite3_open_v2: a file or in-memory, read-only or not). A file opened for
-// writing (and a file ATTACHed for writing) is DuckDB's in memory, a registered buffer (the wasm writes a file of the
-// node file system at its end, not at a block's place: its checkpoints would corrupt it), read when opened and written
-// back (a new file, renamed over it) when DuckDB has checkpointed it, after a big append (its row groups are written
-// before the WAL refers to them), when detached and at the end; its WAL is the file next to it, as DuckDB's.
+// writing (and a file ATTACHed for writing) and its WAL are files of direct I/O (nodeRuntime), which DuckDB reads and
+// writes as its own: what it commits is in the WAL (and blocks of the database it refers to), its checkpoints write the
+// database, as natively.
 class Database {
   constructor(file, readonly) {
     this.file = file;
-    this.inTransaction = false; this.appended = 0; this.locks = new Map();
+    this.locks = new Map();
     const mem = !file || file === ":memory:";
     const opts = (path, ro) => ({ path, accessMode: ro ? duckdb.DuckDBAccessMode.READ_ONLY : duckdb.DuckDBAccessMode.READ_WRITE, query: { castBigIntToDouble: false, castDecimalToDouble: false, castTimestampToDate: false, castDurationToTime64: false } });
     try {
@@ -320,69 +370,57 @@ class Database {
       if (mem || readonly) engine.open(opts(mem ? ":memory:" : file, readonly && !mem));
       else {
         if (!existsSync(file)) { engine.open(opts(file, false)); engine.reset(); } // (a new database: its headers, written in order)
-        this.buffer(file);
+        this.direct(file);
         engine.open(opts(file, false));
-        this.replayed(file);
       }
       this.conn = engine.connect();
-    } catch (e) { this.dropBuffers(); this.unlock(); throw e instanceof DbError ? e : new DbError(errorText(e)); }
+    } catch (e) { this.dropDirect(); this.unlock(); throw e instanceof DbError ? e : new DbError(errorText(e)); }
     this.tryQuery("SET temp_directory = ''");
+    if (!mem && !readonly) this.walsGone([file]);
   }
-  // (a WAL that DuckDB has replayed stays in duckdb-wasm's page buffer as it was opened then, for reading: DuckDB's next
-  // write to it, a commit's, failed, "File is not opened in write mode", for the buffer's ReOpen keeps the flags; so the
-  // buffer forgets it)
-  replayed(file) { try { engine.dropFile(file + ".wal"); } catch {} }
+  // A database file opened for writing and its WAL as files of direct I/O (nodeRuntime). (The file as DuckDB would
+  // read it: its errors.)
+  direct(file) {
+    let fd;
+    try { fd = openSync(file, "r"); } catch (e) { throw new DbError("IO Error: " + ioMessage(file, e)); }
+    try { if (fstatSync(fd).isDirectory()) throw new DbError('IO Error: Could not read from file "' + file + '": Is a directory'); } finally { closeSync(fd); }
+    for (const f of [file, file + ".wal"]) engine.registerFileHandle(f, null, duckdb.DuckDBDataProtocol.NODE_FS, true);
+    FS.dbs.add(file);
+  }
+  dropDirect(keep) {
+    for (const f of [...FS.dbs]) if (!keep?.has(f)) { for (const g of [f, f + ".wal"]) { try { engine.dropFile(g); } catch {} } FS.dbs.delete(f); }
+  }
+  // The WALs DuckDB has none of (wal_size 0: it checkpointed the database, or found its WAL empty or checkpointed
+  // already when it opened it), emptied, as its RemoveFile would remove them (the wasm's does nothing): of the
+  // databases just opened (files), and of those whose header was written since (a checkpoint, FS.headers); one no longer
+  // attached was checkpointed when it was detached. (Emptied: DuckDB's WAL writer may still have it open; an empty WAL
+  // is none to DuckDB. Removed at the end, or once its database is detached.)
+  walsGone(files = []) {
+    const todo = new Set([...files, ...FS.headers]);
+    FS.headers.clear();
+    if (!todo.size) return;
+    const t = this.tryQuery("SELECT d.path, s.wal_size FROM pragma_database_size() s JOIN duckdb_databases() d USING (database_name) WHERE d.path IS NOT NULL");
+    if (!t) return;
+    const sizes = new Map(), p = column(t, 0), w = column(t, 1);
+    p.forEach((x, i) => sizes.set(x, w[i]));
+    for (const f of todo) {
+      const s = sizes.get(f);
+      if (s !== undefined && s !== "0 bytes") continue;
+      try { if (statSync(f + ".wal").size > 0) require("node:fs").truncateSync(f + ".wal", 0); } catch {}
+    }
+  }
+  // the empty WALs of the databases no longer open (keep: those that are), removed
+  emptyWalsGone(keep) {
+    for (const f of FS.dbs) if (!keep?.has(f)) { try { if (statSync(f + ".wal").size === 0) unlinkSync(f + ".wal"); } catch {} }
+  }
   // the lock of a database file (Locks) this database has (path: as opened, attached), taken and released
   lock(path, write) { const abs = Locks.acquire(path, write); if (abs) this.locks.set(path, abs); }
   unlock(path) {
     for (const [p, abs] of this.locks) if (path === undefined || p === path) { Locks.release(abs); this.locks.delete(p); }
   }
-  buffer(file) {
-    const wal = file + ".wal";
-    try { if (statSync(wal).size === 0) require("node:fs").rmSync(wal); } catch {}
-    // (what a writing back that was killed left: its new file)
-    const real = target(file), tmp = basename(real) + ".wp-";
-    try {
-      for (const n of readdirSync(dirname(real))) {
-        if (n.startsWith(tmp) && /^\d+$/.test(n.slice(tmp.length)) && !alive(Number(n.slice(tmp.length)), "")) { try { unlinkSync(join(dirname(real), n)); } catch {} }
-      }
-    } catch {}
-    let data;
-    try { data = readFileSync(file); }
-    catch (e) { throw new DbError(e.code === "EISDIR" ? 'IO Error: Could not read from file "' + file + '": Is a directory' : "IO Error: " + ioMessage(file, e)); }
-    engine.registerFileBuffer(file, new Uint8Array(data));
-    FS.buffered.add(file);
-  }
-  // the buffered databases written back: those DuckDB checkpointed (their WAL then removed), or all
-  writeBack(all) {
-    const fs = require("node:fs");
-    const files = new Set([...FS.dirty, ...[...FS.pendingWal].map((w) => w.slice(0, -4))]);
-    if (all) for (const f of FS.buffered) files.add(f);
-    for (const f of files) {
-      if (!FS.buffered.has(f)) continue;
-      const real = target(f), data = engine.copyFileToBuffer(f), tmp = real + ".wp-" + process.pid;
-      let mode = 0o644;
-      try { mode = statSync(real).mode & 0o7777; } catch {}
-      fs.writeFileSync(tmp, data, { mode });
-      fs.chmodSync(tmp, mode);
-      fs.renameSync(tmp, real);
-      FS.dirty.delete(f);
-      const wal = f + ".wal";
-      if (FS.pendingWal.has(wal)) { FS.pendingWal.delete(wal); try { fs.rmSync(wal); } catch {} }
-    }
-  }
-  dropBuffers(keep) {
-    for (const f of [...FS.buffered]) if (!keep?.has(f)) { try { engine.dropFile(f); } catch {} FS.buffered.delete(f); }
-  }
-  // after each statement: what DuckDB checkpointed, or appended a lot to (outside a transaction), written back
-  afterStatement(first, appended) {
-    if (first === "BEGIN" || first === "START") this.inTransaction = true;
-    if (["COMMIT", "END", "ROLLBACK", "ABORT"].includes(first)) this.inTransaction = false;
-    this.appended += appended;
-    if (this.appended >= 100000 && !this.inTransaction) { for (const f of FS.buffered) FS.dirty.add(f); this.appended = 0; }
-    if (FS.dirty.size || FS.pendingWal.size) this.writeBack(false);
-  }
-  // ATTACH of a database file for writing: its buffer first (a new file made first, by DuckDB)
+  // after each statement: the WALs of what DuckDB checkpointed
+  afterStatement() { if (FS.headers.size) this.walsGone(); }
+  // ATTACH of a database file for writing: a file of direct I/O (a new file made first, by DuckDB)
   attach(text, toks, w) {
     let i = 1;
     if (w(i) === "DATABASE") i++;
@@ -393,7 +431,7 @@ class Database {
     if (!/^'([^']|'')*'$/.test(lit)) return null;
     const path = lit.slice(1, -1).replaceAll("''", "'");
     const rest = toks.slice(i + 1).map((x) => x.text.toUpperCase()).join(" ");
-    if (!path || path === ":memory:" || /^[a-z0-9+.-]+:/i.test(path) || /\bTYPE\b/.test(rest) || FS.buffered.has(path)) return null;
+    if (!path || path === ":memory:" || /^[a-z0-9+.-]+:/i.test(path) || /\bTYPE\b/.test(rest) || FS.dbs.has(path)) return null;
     const had = this.locks.has(path), failed = (error) => { if (!had) this.unlock(path); return { error }; };
     if (/\b(READ_ONLY|READONLY)\b/.test(rest)) {
       if (!existsSync(path)) return null;
@@ -411,18 +449,18 @@ class Database {
       this.tryQuery("DETACH " + ident(name));
       created = true;
     }
-    try { this.buffer(path); } catch (e) { return failed("IO Error: " + e.message); }
-    try { this.conn.query(text); } catch (e) { if (!created) { try { engine.dropFile(path); } catch {} FS.buffered.delete(path); } return failed(errorText(e)); }
-    this.replayed(path);
+    try { this.direct(path); } catch (e) { return failed(e.message); }
+    try { this.conn.query(text); } catch (e) { if (!created) this.dropDirect(new Set([...FS.dbs].filter((f) => f !== path))); return failed(errorText(e)); }
+    this.walsGone([path]);
     return {};
   }
-  // after a DETACH: the databases no longer attached written back, their buffers dropped and their locks released
+  // after a DETACH: the databases no longer attached dropped (their empty WALs removed), their locks released
   detached() {
+    this.walsGone();
     const t = this.tryQuery("SELECT path FROM duckdb_databases() WHERE path IS NOT NULL");
     const paths = new Set(t ? column(t, 0) : []);
-    for (const f of FS.buffered) if (!paths.has(f)) FS.dirty.add(f);
-    this.writeBack(false);
-    this.dropBuffers(paths);
+    this.emptyWalsGone(paths);
+    this.dropDirect(paths);
     for (const [p] of this.locks) if (!paths.has(p) && p !== this.file) this.unlock(p);
   }
   // A query's Arrow table, or a DbError with DuckDB's message.
@@ -430,17 +468,20 @@ class Database {
     try { return this.conn.query(sql); } catch (e) { throw new DbError(errorText(e)); }
   }
   tryQuery(sql) { try { return this.conn.query(sql); } catch { return null; } }
-  // the end: every writable database checkpointed (a transaction left open rolled back) and written back
+  // the end: every writable database checkpointed (a transaction left open rolled back), as DuckDB does at its
+  // shutdown, its WAL removed
   close() {
-    if (FS.buffered.size) {
+    if (FS.dbs.size) {
       const t = this.tryQuery("SELECT database_name FROM duckdb_databases() WHERE NOT internal AND NOT readonly AND path IS NOT NULL");
       const names = t ? column(t, 0) : [];
       for (const n of names) if (!this.tryQuery("CHECKPOINT " + ident(n))) { this.tryQuery("ROLLBACK"); this.tryQuery("CHECKPOINT " + ident(n)); }
-      try { this.writeBack(true); } catch (e) { eprint("Error: cannot write the database back: " + e.message + "\n"); }
+      this.walsGone();
     }
     try { this.conn.close(); } catch {}
     try { engine.reset(); } catch {}
-    FS.buffered.clear(); FS.pendingWal.clear(); FS.dirty.clear();
+    this.emptyWalsGone();
+    this.dropDirect();
+    FS.headers.clear();
     this.unlock();
   }
 }
@@ -1133,17 +1174,33 @@ function executeSQL(sql) {
 // (it has parameters). A query (and CALL, and a PRAGMA that is a table function) is rendered by DuckDB (queryResult).
 function runStatement(text, bare, toks) {
   const w = (i) => (/^[A-Za-z_][A-Za-z0-9_]*/.exec(toks[i]?.text ?? "") ?? [""])[0].toUpperCase();
-  const out = { appended: 0 };
-  const r = runStatementOn(text, bare, toks, w, out);
-  S.db.afterStatement(w(0), out.appended);
+  const r = runStatementOn(text, bare, toks, w);
+  S.db.afterStatement();
   return r;
 }
-function runStatementOn(text, bare, toks, w, out) {
+function runStatementOn(text, bare, toks, w) {
   const from = (i) => dec.decode(bare.subarray(toks[i].off));
   const first = w(0);
   if (first === "ATTACH") { const a = S.db.attach(text, toks, w); if (a) return a; }
+  // INSTALL (duckdb-wasm's does nothing): the extension downloaded into the cache now, its error a native INSTALL's
+  if (first === "INSTALL" || (first === "FORCE" && w(1) === "INSTALL")) {
+    const i = first === "FORCE" ? 2 : 1, name = toks[i]?.text.trim() ?? "";
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      let repository = extensionRepository();
+      if (w(i + 1) === "FROM") {
+        const r = toks[i + 2]?.text.trim() ?? "";
+        repository = REPOSITORIES[r.toLowerCase()] ?? (/^'.*'$/.test(r) ? r.slice(1, -1).replaceAll("''", "'") : repository);
+      }
+      const e = fetchExtension(name.toLowerCase(), repository, first === "FORCE");
+      if (e) return { error: e };
+    }
+  }
   // (a remote file: httpfs loaded first, as DuckDB autoloads it, for duckdb-wasm's own file system has no HTTP on node)
-  if (!S.db.httpfs && toks.some((t) => t.type === 2 && /^'(https?|s3[an]?|gcs|gs|r2|hf):\/\//i.test(t.text.trim()))) S.db.httpfs = !!S.db.tryQuery("LOAD httpfs");
+  if (!S.db.httpfs && !["SET", "RESET", "INSTALL", "FORCE", "LOAD", "PRAGMA"].includes(first) && toks.some((t) => t.type === 2 && /^'(https?|s3[an]?|gcs|gs|r2|hf):\/\//i.test(t.text.trim()))) {
+    const e = fetchExtension("httpfs", extensionRepository());
+    if (e) return { error: "Extension Autoloading Error: An error occurred while trying to automatically install the required extension 'httpfs':\n" + e.replace(/^(IO|HTTP) Error: /, "") };
+    S.db.httpfs = !!S.db.tryQuery("LOAD httpfs");
+  }
   let q = null;
   if (QUERY_WORDS.has(first) || /^\(/.test(toks[0]?.text ?? "")) q = dec.decode(bare);
   else if (first === "CALL" && toks.length > 1) q = "FROM " + from(1);
@@ -1171,7 +1228,6 @@ function runStatementOn(text, bare, toks, w, out) {
     if (t.numRows > 0) {
       const n = Number(t.getChildAt(0).get(0) ?? 0);
       S.changes = n; S.totalChanges += n;
-      if (["INSERT", "CREATE", "COPY", "WITH"].includes(first)) out.appended = n;
     }
     return {};
   }
@@ -1769,6 +1825,7 @@ function importData(args) {
   } while (p.term !== -1);
   try { stmt.close(); } catch {}
   if (began) { try { S.db.conn.query("COMMIT"); } catch {} }
+  S.db.afterStatement();
   if (verbose > 0) print("Added " + nRow + " rows with " + nErr + " errors using " + (p.nLine - 1) + " lines of input\n");
   return "ok";
 }
