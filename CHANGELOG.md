@@ -282,6 +282,17 @@ every commit.
   WebKit), means 104, 118, 86 to 82, 89, 69; `spawnSync` children 92, 108, 90 to 27, 78, 50 (means 103, 106, 94 to
   87, 87, 64).
 
+- **Host processes: a third of host-node.js loads when a process first needs it**: pako (zlib's
+  deflate), V8 coverage, prisma's engine script and the bindings `process.dlopen` loads (lmdb, better-sqlite3,
+  node-sqlite3, parcel, sharp, bcrypt and argon2, extract-zip) are files of their own, `host-node-<name>.js`
+  (0.44 MB; host-node.js is 0.86 MB), which every Worker parsed at its start: a new Worker's `importScripts` 86, 81
+  and 49 ms to 61, 58 and 36 (Chromium, Firefox, WebKit), `node -e 0` in a new Worker 175, 200, 164 to 146, 169,
+  150. The page gives them as assets (the SDK's `HOST_CHUNKS`), fetched ahead once the first Worker booted and the
+  page is idle (on constrained devices when first asked for). **Deployments**: they are in host-exec's `dist/`,
+  listed in `host-node-chunks.json`, and must be served next to `worker.js` (an execution origin that copies the
+  package's `dist/` whole has them); without one a warning names it and its URL, and the process that needed it
+  falls back to the guest (`packages/host-exec/README.md`, "Chunks").
+
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
   preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of

@@ -135,9 +135,26 @@ and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `n
 and compare the binding functions it lists with ours.
 
 `dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `wasm-gc.js`, `abi/`),
-`host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
+`host-node.js` (the bindings, classic script, 0.9 MB) and its chunks (`host-node-<name>.js`, listed in
+`host-node-chunks.json`, below), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
 `brotli.wasm` and `zstd.wasm` (0.9, 0.8 and 0.5 MB, fetched for a process when it first uses one: `asset`s, below),
 `LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
+
+**Chunks**: what few processes use is not in `host-node.js`, which every Worker parses at its start, but in
+files of its own that a process loads when it first needs one (`src/lazy.js`): pako (zlib's deflate; inflate is the
+wasm build), V8 coverage (`src/coverage.js`), prisma's engine script and the bindings `process.dlopen` loads (lmdb,
+better-sqlite3, node-sqlite3, parcel, sharp, bcrypt and argon2, extract-zip), 0.44 MB of the 1.3 MB. A chunk is the
+function of what its source file imports, which returns what it exports, evaluated in the global scope: it sees no
+other name of `host-node.js`. `scripts/build.mjs` (4b) checks that boundary with acorn (`scripts/chunk-scope.mjs`): a
+chunk that uses a name of `host-node.js`'s scope without importing it, imports one that is not there, or a file of
+`host-node.js` that imports a chunk's file fails the build; `test/chunks.test.js` loads each chunk alone with its
+imports only. A chunk is an `asset` (below): the page gives it, and the SDK's controller fetches every chunk ahead once
+the first Worker booted and the page is idle (not on constrained devices), so a process that first needs one offline
+has it. **The files to ship**: every `host-node-*.js` of `host-node-chunks.json`, next to `worker.js`. The npm package
+has `dist/` whole (`files`), `deploy/webpodexec-top/build.sh` copies a release's package `dist/` whole per version (an
+older version from its own release), the Vite plugin serves the package's `dist/` as `host-exec/`, and
+`scripts/release/build-assets.sh` fails a release whose package lacks one; the SDK's `HOST_CHUNKS`
+(`packages/sdk/src/host-exec/protocol.ts`) must list the same files (its test compares them).
 
 ## Tests
 
@@ -314,10 +331,12 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
 
 Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
 
-- `{ type: "asset", name }`: `name` is one of the SDK's `HOST_ASSETS` (`sqlite3.wasm`, `brotli.wasm`, `zstd.wasm`). The
-  Worker cannot fetch it (its CSP is `connect-src 'none'`): the controller fetches the file next to `workerUrl`, once for
-  the page, while the process blocks on `ctl` as for `listen`, until it writes `{ size }` and the bytes after it, or
-  `{ error }` (another name, a failed request, bytes larger than `ctl`: the binding falls back). The Worker compiles the
+- `{ type: "asset", name }`: `name` is one of the SDK's `HOST_ASSETS` (`sqlite3.wasm`, `brotli.wasm`, `zstd.wasm`, and
+  host-node.js's chunks, `HOST_CHUNKS`). The Worker cannot fetch it (its CSP is `connect-src 'none'`): the controller
+  fetches the file next to `workerUrl`, once for the page (the chunks ahead, too), while the process blocks on `ctl` as
+  for `listen`, until it writes `{ size }` and the bytes after it, or `{ error }` (another name; a failed request, as
+  `<url>: HTTP 404`; bytes larger than `ctl`: the binding falls back, a chunk's process too, or its call throws
+  `ERR_WEBPOD_HOST_UNSUPPORTED` after an effect, naming the file and its URL). The Worker compiles a wasm build's
   bytes and reports the Module (`wasm-module`), so the Workers booted later have it.
 
 Worker -> controller (what node's crypto does synchronously and WebCrypto only asynchronously, `src/impl-crypto.js`):

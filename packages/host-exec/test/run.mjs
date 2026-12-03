@@ -42,7 +42,10 @@ const args = process.argv.slice(2);
 function check(c, r) {
   const errs = [];
   // A case that falls back (shim bridge): rerun as expected instead of an exit code.
-  if (c.fallback) { if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun); }
+  if (c.fallback) {
+    if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun);
+    else if (c.fallback.reason && !c.fallback.reason.test(r.fallback.reason ?? "")) errs.push("fallback reason " + JSON.stringify(r.fallback.reason) + ", expected " + c.fallback.reason);
+  }
   else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));

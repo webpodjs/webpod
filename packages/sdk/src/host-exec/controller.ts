@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, type ReserveResult, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, type ReserveResult, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -97,6 +97,8 @@ export interface HostExecOptions {
   poolBurst?: number;
   /** @internal How long a burst lasts after its last miss (ms; POOL_BURST_MS). */
   poolBurstMs?: number;
+  /** @internal How long after the first Worker's boot the chunks are fetched ahead (ms; CHUNKS_AHEAD_MS). */
+  chunksAheadMs?: number;
   /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
    * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
@@ -183,6 +185,8 @@ const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
 const POOL_BURST_MS = 5000;
 /** What an idle booted Worker counts as of memoryBudgetMB while the pool bursts (WebKit: 17-27 MB, Chromium: 10). */
 const IDLE_WORKER_MB = 32;
+/** How long after the first Worker's boot host-node.js's chunks are fetched ahead (once the page is idle too). */
+const CHUNKS_AHEAD_MS = 2000;
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
 // PATH: the node images' (images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
@@ -291,6 +295,8 @@ export class HostExecController implements HostExecSide {
   #poolTarget = 1;
   #burstTimer: ReturnType<typeof setTimeout> | null = null;
   #lastTake = -Infinity;
+  #chunksAhead = false;
+  #chunksTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
   readonly #maxThreads: number;
@@ -495,6 +501,7 @@ export class HostExecController implements HostExecSide {
     for (const q of this.#queue.splice(0)) q();
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
     this.#burstTimer = null;
+    if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
     const warm = this.#warm.splice(0);
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
@@ -851,7 +858,27 @@ export class HostExecController implements HostExecSide {
       throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec Worker ${url}: ${(e as Error).message}`);
     }
     if (this.#shim) this.#setHostOk(true);
+    this.#fetchChunksAhead();
     return rec;
+  }
+
+  /**
+   * host-node.js's chunks (HOST_CHUNKS), fetched once the first Worker has booted and the page is idle, so a process
+   * that first needs one later (offline too) has it from the page: what host-node.js carried before. Not on
+   * constrained devices: there each is fetched when a process first asks for it.
+   */
+  #fetchChunksAhead(): void {
+    if (this.#chunksAhead || constrainedDevice()) return;
+    this.#chunksAhead = true;
+    this.#chunksTimer = setTimeout(() => {
+      this.#chunksTimer = null;
+      const fetchAll = () => {
+        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name).catch(() => {});
+      };
+      const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
+      if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
+      else fetchAll();
+    }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
   }
 
   /** An asset file next to the Worker: only HOST_ASSETS' names, never a URL of the process's. */
@@ -860,8 +887,15 @@ export class HostExecController implements HostExecSide {
     let p = this.#assets.get(name);
     if (!p) {
       p = (async () => {
-        const res = await fetch(new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)));
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        // Its URL in the error: a deployment that left the file out says which (the log's warning, the process's).
+        const url = new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+        let res: Response;
+        try {
+          res = await fetch(url);
+        } catch (e) {
+          throw new Error(`${url}: ${(e as Error).message}`);
+        }
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
         return new Uint8Array(await res.arrayBuffer());
       })();
       // A failed request is tried again by the next process that asks.
