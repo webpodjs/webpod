@@ -305,9 +305,19 @@ every commit.
   engine did not report its channels`, and so did the next one, the download cut short having left nothing in the
   HTTP cache. The engine Worker downloads both itself now (the wasm compiled as it streams in) and reports their
   progress; the deadline counts from the end of the download, which fails only when it makes no progress for
-  `engine.engineDownloadStallMs` (default 30 s), saying how far it got: `downloading the engine (12.3 / 28.8 MB) made
-  no progress for 30 s`. A download that fails says which asset and why (`engine wasm <url>: HTTP 503`). With this
+  `engine.downloadStallMs` (default 30 s), saying how far it got: `downloading the engine (12.3 / 28.8 MB) made no
+  progress for 30 s`. A download that fails says which asset and why (`engine wasm <url>: HTTP 503`). With this
   release's engine (`engine-worker.js`); with an older one the deadline counts from the boot, as before.
+
+- **A boot snapshot on a slow network**: its import was one FS Worker request with 30 s to answer; the
+  node image's (27 MB) takes 60 s at 0.45 MB/s, so the pod booted cold after 30 s, and the next visit downloaded it
+  all again (or booted cold for good, the cold boot having written the data disk). The import fails now only when the
+  FS Worker's downloads make no progress for `engine.downloadStallMs`, saying how much came (`fetch-boot-snapshot:
+  its download made no progress for 30 s (12.3 MB downloaded)`), and one that has taken 5 s stores the RAM it
+  downloaded as it arrives (in ranges of 1 MiB, the next one asked for as each comes in): an import cut short leaves
+  it to the next one, which downloads only the rest. A cold boot's image reads counted in the 120 s the host waits for
+  the agent's hello (`engine.bootTimeoutMs`); it waits on past them while the FS Worker downloads. The FS Worker
+  reports its downloads as `{ type: "download", bytes }`.
 
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the

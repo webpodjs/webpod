@@ -105,8 +105,12 @@ attaches device Workers once `channels` arrives; `exit`/`error` before that is a
 It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s) of visible time
 from the boot message, or, from an engine that reports `progress`, from the end of its download:
 the download itself fails only when it makes no progress for `downloadStallMs`
-(`engine.engineDownloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no
-progress for 30 s`.
+(`engine.downloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no
+progress for 30 s`. The FS Worker's
+downloads (`download`, §4) time the same way what waits on them: a boot snapshot's import
+(`fetch-boot-snapshot`) fails when they make no progress for `downloadStallMs`, and the agent's
+hello (`engine.bootTimeoutMs`, default 120 s: a cold boot reads the image as it goes) waits on
+past its deadline until they do.
 `channels` never waits for RAM: block devices issue requests before machine init (which announces
 RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram`
 message) only before taking or filling a memory snapshot.
@@ -154,6 +158,7 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
 { type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)
 { type: "relay-token-request", id } // net: the relay needs a token (network.relay.getToken)
 { type: "stopped" } // after stop (flushed); the host then terminates it
+{ type: "download", bytes } // fs: all its fetches downloaded so far, at most every 250 ms while it grows
 { type: "log", level, text } | { type: "error", message }
 ```
 
