@@ -163,7 +163,9 @@ let chain = Promise.resolve(), nextClient = 0;
     // Its threads end with it too, a child's as well (its exit goes to its parent's port, not here), as the SDK's controller
     // retires a process's threads with it: an unref'd one left running kept what it had (a wasm Memory).
     const terminate = w.terminate.bind(w);
-    w.terminate = () => { detach(); closeNet(); terminate(); for (const t of threads.values()) t.then((x) => x.terminate()); };
+    // Out of workers too: a Worker kept there kept its ctl and session memory (12 MB a process) for the page's whole run, and
+    // Chromium's ArrayBuffer allocations failed some 400 cases in ("Array buffer allocation failed").
+    w.terminate = () => { workers.delete(w); detach(); closeNet(); terminate(); for (const t of threads.values()) t.then((x) => x.terminate()); };
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
