@@ -560,6 +560,17 @@ test("wasm children: runner wasi is a Worker of wasi-worker.js next to workerUrl
   await pod.dispose();
 });
 
+test("a WASIX parent's dispositions: a child's spawn signals go to its start", async () => {
+  const be = backend();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: () => workers.create(), preflight: ok, pool: 0 } });
+  const r = await pod.exec("node", js(["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", signals: [{ sig: 2, disp: 1 }], argv: ["node", ...js(["wasiInfo"])] }]));
+  const [child] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(JSON.parse(child.stdout).signals, [{ sig: 2, disp: 1 }]);
+  await pod.dispose();
+});
+
 test("a WASIX program's wasm thread: wasix-thread boots a wasi Worker of the process, retired at thread-end or with it", async () => {
   const be = backend();
   await be.fs.mkdir("/workspace", { recursive: true });

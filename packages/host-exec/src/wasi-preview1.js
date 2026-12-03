@@ -71,20 +71,27 @@ export function createWasi(o) {
   // A copy: TextDecoder rejects views of shared memory (wasi-threads).
   const str = (p, n) => dec.decode(u8().slice(p, p + n));
   // fd -> { d, cloexec, pre }: d its open file description, shared by the fds a dup made of one (d.refs) and closed
-  // with the last of them: stdio { n } (the process's fd n), dir { path }, file { h, pos, append, ... }, pipe { r, w }
-  // (wasix-lite.js's fd_pipe: a PipeReader or a PipeWriter). Flags of the description: append, nonblock.
+  // with the last of them: stdio { n } (the process's fd n), dir { path }, file { h, pos, append, ... }, pipe { r, w,
+  // holders } (wasix-lite.js's fd_pipe: a PipeReader or a PipeWriter; holders, an Int32Array on a SharedArrayBuffer, the
+  // processes that hold its write end [0] and its read end [1]: its children too, so that the last one's close
+  // is the end, EOF or EPIPE). Flags of the description: append, nonblock.
   const fds = new Map();
   const install = (fd, d, extra) => { d.refs = (d.refs ?? 0) + 1; fds.set(fd, { d, cloexec: false, ...extra }); return fd; };
   const release = (d) => {
     if (--d.refs > 0) return;
     if (d.kind === "file") o.fs.close(d.h);
-    else if (d.kind === "pipe") { d.r?.close(); d.w?.close(); }
+    else if (d.kind === "pipe") closePipe(d);
   };
   /** The fd's entry out of the table, its description released. */
   const drop = (fd) => { const e = fds.get(fd); if (!e) return false; fds.delete(fd); release(e.d); return true; };
   /** The lowest fd not in use from min on (dup, pipe), as POSIX allocates them. */
   const lowest = (min = 0) => { let fd = min; while (fds.has(fd)) fd++; return fd; };
   for (let n = 0; n < 3; n++) install(n, { kind: "stdio", n });
+  // A pipe end this process no longer holds: closed once no process does.
+  function closePipe(d) {
+    if (d.r && (!d.holders || Atomics.sub(d.holders, 1, 1) === 1)) d.r.close();
+    if (d.w && (!d.holders || Atomics.sub(d.holders, 0, 1) === 1)) d.w.close();
+  }
   // fd 3 = "/", and the cwd as $PWD (a program linked with webpod's crt-cwd.o, or Go's runtime, starts there). o.preopens
   // instead: node:wasi's, [name, dir] pairs, and its environment as given.
   let nextFd = 3;
@@ -322,7 +329,7 @@ export function createWasi(o) {
   if (o.hooks) for (const [k, fn] of Object.entries(imp)) imp[k] = (...a) => { const r = fn(...a); o.hooks.afterCall?.(); return r; };
   const closeAll = () => {
     for (const d of new Set([...fds.values()].map((e) => e.d))) {
-      try { if (d.kind === "file") o.fs.close(d.h); else if (d.kind === "pipe") { d.r?.close(); d.w?.close(); } } catch {}
+      try { if (d.kind === "file") o.fs.close(d.h); else if (d.kind === "pipe") closePipe(d); } catch {}
     }
   };
   return {

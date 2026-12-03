@@ -33,6 +33,18 @@ WX(proc_fork) int32_t wx_proc_fork(int32_t copy, uint32_t *pid);
 WX(sock_open) int32_t wx_sock_open(int32_t af, int32_t type, int32_t proto, int32_t *fd);
 WX(stack_checkpoint) int32_t wx_stack_checkpoint(int32_t a, int32_t b);
 __attribute__((import_module("wasi_snapshot_preview1"), import_name("proc_raise"))) int32_t wx_proc_raise(int32_t sig);
+// stage 2: __wasi_proc_spawn_fd_op_t, 56 bytes
+struct fdop {
+  uint8_t cmd; uint32_t fd; uint32_t src_fd; const char *path; uint32_t path_len; uint32_t dirflags; uint16_t oflags;
+  uint64_t rights; uint64_t inheriting; uint16_t fdflags; uint16_t fdflagsext;
+} __attribute__((aligned(8)));
+_Static_assert(sizeof(struct fdop) == 56, "fdop");
+_Static_assert(__builtin_offsetof(struct fdop, rights) == 32, "fdop rights");
+_Static_assert(__builtin_offsetof(struct fdop, fdflags) == 48, "fdop fdflags");
+// (the import's ABI: strings as pointer and length)
+WX(proc_spawn3) int32_t wx_proc_spawn3(const char *name, uint32_t name_len, const char **args, uint32_t nargs, const char **envs, uint32_t nenvs, const struct fdop *ops, uint32_t nops, const uint8_t *sigs, uint32_t nsigs, int32_t search, const char *path, uint32_t path_len, uint32_t *pid);
+WX(proc_join) int32_t wx_proc_join(uint8_t *pid, uint32_t flags, uint8_t *status);
+WX(proc_signal) int32_t wx_proc_signal(uint32_t pid, int32_t sig);
 
 static int got[64], ngot;
 __attribute__((export_name("on_signal"))) void on_signal(int sig) {
@@ -55,7 +67,8 @@ __attribute__((export_name("on_wait"))) int on_wait(int sig) {
   snprintf(m, sizeof m, "sig %d\n", sig);
   wr(2, m);
   if (wait_fd >= 0) wr(wait_fd, "p");
-  return wait_ret;
+  // (SIGCHLD as with SA_RESTART: spawn's join goes on)
+  return sig == 17 ? 2 : wait_ret;
 }
 
 static int wr(int fd, const char *s) {
@@ -69,6 +82,113 @@ static int rd(int fd, char *b, int len) {
   __wasi_size_t n;
   int e = __wasi_fd_read(fd, &v, 1, &n);
   return e ? -e : (int)n;
+}
+
+// spawn <options> <program> [args...]: a child with proc_spawn3, its fds as the options say (comma-separated: in=pipe,
+// in=null, in=file:P, out=pipe, out=big, out=null, out=file:P, err=out, err=pipe, cwd=D, ign=N, env=K=V, search,
+// nohang, kill=N, any, alarm: a SIGALRM to its callback in the join, EINTR), what it wrote to the pipes, its end
+// (proc_join), and a join again (ECHILD).
+static int opt(const char *opts, const char *name, char *val, int n) {
+  size_t k = strlen(name);
+  for (const char *p = opts; *p; ) {
+    const char *e = strchr(p, ',');
+    size_t len = e ? (size_t)(e - p) : strlen(p);
+    if (len >= k && !strncmp(p, name, k) && (len == k || p[k] == '=')) {
+      if (val) { size_t m = len > k ? len - k - 1 : 0; if (m >= (size_t)n) m = n - 1; memcpy(val, p + k + 1, m); val[m] = 0; }
+      return 1;
+    }
+    p += len + (e ? 1 : 0);
+  }
+  return 0;
+}
+static void show(const char *label, char *b, int n) {
+  for (int i = 0; i < n; i++) if (b[i] == '\n') b[i] = '|';
+  printf("%s: %.*s\n", label, n, b);
+}
+static int readall(int fd, char *b, int max) {
+  int got = 0, n;
+  while ((n = rd(fd, b + got, max - got)) > 0) got += n;
+  return got;
+}
+static int run_spawn(int argc, char **argv) {
+  const char *o = argv[2];
+  char v[256], path_in[256], path_out[256];
+  struct fdop ops[16];
+  int nops = 0;
+  int32_t in_r = -1, in_w = -1, out_r = -1, out_w = -1, err_r = -1, err_w = -1;
+  memset(ops, 0, sizeof ops);
+#define OP(c, f, s) (ops[nops].cmd = (c), ops[nops].fd = (f), ops[nops].src_fd = (s), &ops[nops++])
+  if (opt(o, "in", v, sizeof v)) {
+    if (!strcmp(v, "pipe")) { wx_fd_pipe(&in_r, &in_w); wx_fd_fdflags_set(in_w, 1); OP(1, 0, in_r); OP(0, in_r, 0); }
+    else if (!strcmp(v, "null")) OP(0, 0, 0);
+    else if (!strncmp(v, "file:", 5)) { strcpy(path_in, v + 5); struct fdop *x = OP(2, 0, 0); x->path = path_in; x->path_len = strlen(path_in); x->dirflags = 1; x->rights = 0x2 | 0x4; }
+  }
+  if (opt(o, "out", v, sizeof v)) {
+    if (!strcmp(v, "pipe") || !strcmp(v, "big")) { wx_fd_pipe(&out_r, &out_w); wx_fd_fdflags_set(out_r, 1); OP(1, 1, out_w); OP(0, out_w, 0); }
+    else if (!strcmp(v, "null")) { struct fdop *x = OP(2, 1, 0); x->path = "/dev/null"; x->path_len = 9; x->rights = 0x40; }
+    else if (!strncmp(v, "file:", 5)) { strcpy(path_out, v + 5); struct fdop *x = OP(2, 1, 0); x->path = path_out; x->path_len = strlen(path_out); x->dirflags = 1; x->oflags = 1 | 8; x->rights = 0x40; }
+  }
+  if (opt(o, "err", v, sizeof v)) {
+    if (!strcmp(v, "out")) OP(1, 2, 1);
+    else if (!strcmp(v, "pipe")) { wx_fd_pipe(&err_r, &err_w); wx_fd_fdflags_set(err_r, 1); OP(1, 2, err_w); OP(0, err_w, 0); }
+  }
+  static char cwd[256];
+  if (opt(o, "cwd", cwd, sizeof cwd)) { struct fdop *x = OP(3, 0, 0); x->path = cwd; x->path_len = strlen(cwd); }
+  uint8_t sigs[8];
+  int nsigs = 0;
+  if (opt(o, "ign", v, sizeof v)) { sigs[0] = atoi(v); sigs[1] = 1; nsigs = 1; }
+  static char envv[256];
+  const char *envs[1] = { envv };
+  int nenvs = opt(o, "env", envv, sizeof envv) ? 1 : 0;
+  const char *args[32];
+  int nargs = 0;
+  for (int i = 3; i < argc && nargs < 31; i++) args[nargs++] = argv[i];
+  uint32_t pid = 0;
+  const char *path = getenv("PATH");
+  if (!path) path = "";
+  int e = wx_proc_spawn3(argv[3], strlen(argv[3]), args, nargs, nenvs ? envs : 0, nenvs, ops, nops, sigs, nsigs, opt(o, "search", 0, 0), path, strlen(path), &pid);
+  printf("spawn %d\n", e);
+  fflush(stdout);
+  if (e) return 0;
+  // its ends are the child's now
+  if (in_r >= 0) __wasi_fd_close(in_r);
+  if (out_w >= 0) __wasi_fd_close(out_w);
+  if (err_w >= 0) __wasi_fd_close(err_w);
+  if (in_w >= 0) { wr(in_w, "hello from the parent\n"); __wasi_fd_close(in_w); }
+  uint8_t opid[8], st[8];
+  if (opt(o, "nohang", 0, 0) || opt(o, "out", v, sizeof v) && !strcmp(v, "big")) {
+    wx_thread_sleep(300000000LL);
+    memset(opid, 0, 8); opid[0] = 1; memcpy(opid + 4, &pid, 4);
+    e = wx_proc_join(opid, 1, st);
+    printf("nohang %d %d\n", e, st[0]);
+    fflush(stdout);
+  }
+  if (opt(o, "kill", v, sizeof v)) { printf("signal %d\n", wx_proc_signal(pid, atoi(v))); fflush(stdout); }
+  static char b[1 << 22];
+  if (out_r >= 0) {
+    int n = readall(out_r, b, sizeof b);
+    if (opt(o, "out", v, sizeof v) && !strcmp(v, "big")) printf("out bytes %d\n", n); else show("out", b, n);
+  }
+  if (err_r >= 0) show("err", b, readall(err_r, b, sizeof b));
+  memset(opid, 0, 8);
+  if (!opt(o, "any", 0, 0)) { opid[0] = 1; memcpy(opid + 4, &pid, 4); }
+  memset(st, 0, 8);
+  if (opt(o, "alarm", 0, 0)) {
+    wx_callback_signal("on_wait", 7);
+    wx_proc_raise_interval(14, 100000000LL, 0);
+    uint8_t keep[8];
+    memcpy(keep, opid, 8);
+    while ((e = wx_proc_join(opid, 0, st)) == 27) { printf("join eintr\n"); fflush(stdout); memcpy(opid, keep, 8); }
+  } else e = wx_proc_join(opid, 0, st);
+  uint32_t got;
+  memcpy(&got, opid + 4, 4);
+  uint16_t code;
+  memcpy(&code, st + 2, 2);
+  if (st[0] == 2) printf("joined %d %s signal %d\n", e, got == pid ? "it" : "another", st[4]);
+  else printf("joined %d %s exit %d\n", e, got == pid ? "it" : "another", code);
+  memset(opid, 0, 8);
+  printf("again %d\n", wx_proc_join(opid, 0, st));
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -278,6 +398,7 @@ int main(int argc, char **argv) {
     printf("%s %d got %d %d\n", argv[2], e, ngot, ngot ? got[0] : 0);
     return 0;
   }
+  if (!strcmp(c, "spawn") && argc > 3) return run_spawn(argc, argv);
   if (!strcmp(c, "stubs")) {
     uint32_t pid; int32_t fd;
     printf("fork %d sock %d\n", wx_proc_fork(1, &pid), wx_sock_open(1, 1, 0, &fd));

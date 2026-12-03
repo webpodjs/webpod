@@ -128,6 +128,14 @@ every commit.
   signals (its callback gets those its owner sends, in a wait too: `EINTR` or `SA_RESTART`). Spawning,
   sockets and threads are the next steps (`ENOSYS` now); `webpod.host.caps` says nothing of it yet.
 
+- **Host processes: a WASIX program's children, wasix-lite's second step** (cinder; umber's libwebpod-wasix
+  `posix_spawn`, `waitpid`, `system`, `popen`): `proc_spawn3` / `proc_spawn2` start a child as a host process's
+  do (node, wasi, the guest's), its fds 0 to 2 what the program's fd table and file actions make of them (pipes, files,
+  its own stdio, nothing), its pipes held back while the parent does not read them; `proc_join` (`waitpid`, `WNOHANG`,
+  any child, `EINTR`), `proc_signal`, the dispositions a parent gives its child, SIGCHLD. Tool packages of
+  `abi: "wasix-lite"` run on the light WASI runner (`needs` up to `stdin` and `spawn`), and `webpod.host.caps` says
+  `wasixLite` and `spawn`.
+
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
