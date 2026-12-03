@@ -226,7 +226,7 @@ processes for the node children they start (`npm test`, `npx vitest`):
 |---|---|
 | `/etc/webpod/host-exec.json` | the image: `**/node-gyp/**` (native builds), the node workers of a guest next's turbopack (`**/.next/build/chunks/**`, `**/.next/dev/build/chunks/**`) and what host mode does not run yet, each with its reason in `images/README.md` |
 | `/workspace/.webpod/host-exec.json` | the project |
-| `$HOME/.cache/webpod/host-exec-fallback.json` | the SDK: a program the shim started that fell back at run time is added, and runs in the guest from then on |
+| `$HOME/.cache/webpod/host-exec-fallback.json` | the SDK: a program the shim started that fell back at run time is added (the package its script's real path is in, so `node_modules/.bin/<name>` by its package, else that path), and runs in the guest from then on; not one of an install script (`npm_lifecycle_event`), which runs a helper many packages share (node-gyp-build's test, prebuild-install) for one package's addon |
 
 A package name (`next`, `@scope/name`) matches the scripts in that package (`node_modules/<name>/`),
 a name without `/` also the script's file name without its extension (`build` for
