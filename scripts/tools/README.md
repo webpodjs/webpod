@@ -49,6 +49,8 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   `hostTlsServer`: a case whose wasm does TLS with the case's own server (an https `serve` of node): host mode's
   harness leaves it out, a host node's https server taking plaintext alone there (TLS ends at the page or the relay),
   so the wasm's own handshake with it fails (curl's, CPython's ssl); their TLS is the pod's e2e (`curl-pod`).
+  `threads`: a case of a threads build (below), whose wasm imports wasi-threads' `thread-spawn`: left out for a
+  build without.
 - For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
   source next to it (Releasing, below).
 

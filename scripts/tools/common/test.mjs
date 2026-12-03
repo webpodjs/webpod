@@ -12,7 +12,8 @@
 // A tool of abi wasix-lite (git: its processes, docs/design/wasix-lite.md) runs on host mode's runner only, node's WASI
 // has no wasix_32v1: here each case runs on the native build alone (its exit code as the case says), and --project
 // compares the wasm with it, the cases' verify commands too (case.mjs --verify: run by each mode's own build).
-// TOOLS_ONLY=<case>,<case>: those.
+// TOOLS_ONLY=<case>,<case>: those. A case of "threads": true is a threads build's (its wasm imports wasi-threads'
+// thread-spawn: docs/design/wasix-lite.md §2.4), left out for a build without.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +40,13 @@ mkdirSync(join(dir, "pkg"));
 const untar = spawnSync("tar", ["-xzf", tgz, "-C", join(dir, "pkg"), "--strip-components=1"], { encoding: "utf8" });
 if (untar.status !== 0) { console.error("test " + tool + ": " + tgz + ": " + untar.stderr); process.exit(2); }
 cpSync(join(out, "native", tool), join(dir, "native"), { recursive: true, verbatimSymlinks: true });
+// (the import's entry: its module "wasi" and name "thread-spawn", a function)
+const spawnImport = Buffer.concat([Buffer.from([4]), Buffer.from("wasi"), Buffer.from([12]), Buffer.from("thread-spawn"), Buffer.from([0])]);
+const threads = Object.values(meta.webpod.commands).some((c) => c.wasm && readFileSync(join(dir, "pkg", c.wasm)).includes(spawnImport));
+if (!threads && spec.cases.some((c) => c.threads)) {
+  spec.cases = spec.cases.filter((c) => !c.threads);
+  writeFileSync(join(dir, "cases.json"), JSON.stringify(spec, null, 1));
+}
 
 if (project) {
   // (shell, guest: the case starts a shell or the guest's programs, which the harness has not: it has no guest;
