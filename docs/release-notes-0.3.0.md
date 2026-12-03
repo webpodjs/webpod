@@ -1,6 +1,6 @@
 # WebPod 0.3.0: release notes (draft)
 
-> Draft for the GitHub release, against develop 739c050 and the branches merged for 0.3.0 since. The release's
+> Draft for the GitHub release, against develop 66409e0 (0.2.4 released). The release's
 > notes are `CHANGELOG.md`'s "v0.3.0" section (`scripts/release/changelog.mjs`); this is the summary at its top and
 > the known issues, to be checked against the CHANGELOG once develop is pushed. *(pending)*: not in develop yet;
 > *(check)*: to confirm before the release. Upgrading from 0.2.x: `docs/upgrade-0.3.md`.
@@ -13,13 +13,13 @@
   corepack, pnpm, nx) run on the host, where 0.2.x sent them to the guest; native addons load as WebAssembly
   (better-sqlite3, sqlite3, bcrypt, argon2, lmdb 2.5 to 3.x, oxlint and oxfmt, sharp, prisma's schema engine).
 - **Tool packages** (`@webpodjs/tool-<name>`, `wpm`, `pod.tools`): git, ripgrep, jq, SQLite, coreutils, CPython,
-  PostgreSQL (psql, pg_dump), Valkey, PHP with Composer and DuckDB, built for WebAssembly, installed per project or
-  at boot and run on the host.
+  Pyodide's Python with pip, PostgreSQL (psql, pg_dump), Valkey, PHP with Composer and DuckDB, built for WebAssembly,
+  installed per project or at boot and run on the host.
 - **Previews**: each preview is the root of an origin of its own, so client-side routers see the guest's paths; a
   preview waits for a server that is starting instead of showing its first 503.
 - **Pods go on after their guest agent restarts**, the commands that were running ending with `AGENT_RESTARTED`.
-- **Less memory**: a 1 GiB pod no longer holds all its guest RAM from the boot (about 0.9 GB less per page), and
-  WebKit pages hold less during and after a host `npm install`.
+- **Less memory on WebKit** during and after a host `npm install` (the FS Worker reuses its buffers; a garbage
+  collection it started no longer waits for its next request).
 
 ## Host mode
 
@@ -62,8 +62,8 @@ records other than A and AAAA through the relay, JSPI (`WebAssembly.Suspending`)
 CommonJS apps start faster (a module read in one round trip, lookups from directory listings), big ES modules
 load faster, directory walks and WASI programs make fewer round trips, napi-rs threads start sooner, a chain of
 `setTimeout(f, 0)` steps at node's 1 ms instead of the browsers' 4. The engine's guest RAM is resident only where
-the guest touches it; the guest agent no longer scans every process each 50 ms to learn whether anything watches
-the workspace *(check: needs this release's engine and kernel)*; the FS Worker reuses its buffers.
+the guest touches it (0.2.4); *(pending)* the guest agent no longer scans every process each 50 ms to learn
+whether anything watches the workspace; the FS Worker reuses its buffers.
 
 ## Tool packages
 
@@ -79,7 +79,8 @@ the guest; a tool that declares its memory waits for room in `hostExec.memoryBud
 | `@webpodjs/tool-sqlite` | 3.54.1 | sqlite3 |
 | `@webpodjs/tool-coreutils` | 0.13.0 (uutils) | coreutils and its commands |
 | `@webpodjs/tool-git` | 2.56.1 | git (local operations on the host) |
-| `@webpodjs/tool-cpython` | 3.15.2 | python3.15 *(check: the command names)* |
+| `@webpodjs/tool-cpython` | 3.15.2 | python3.15, cpython |
+| `@webpodjs/tool-pyodide` | 314.0.8 (CPython 3.14.2) | python, python3, pip (needs JSPI) |
 | `@webpodjs/tool-postgres` | 19.0 (PGlite 0.6.1) | postgres, initdb, psql, pg_isready, pg_dump |
 | `@webpodjs/tool-valkey` | 9.1.1 | valkey-server, valkey-cli (and their redis- names) |
 | `@webpodjs/tool-php` | 8.4.28 (php-wasm 3.1.67) | php, php -S, composer |
@@ -99,7 +100,7 @@ package version.
 
 - `pod.on("agent-restart")`; a restarted agent's pod goes on.
 - Output nothing reads keeps its last 1 MiB (`outputBuffer`), `pod.exec` stops at 16 MiB (`maxBuffer`), and a
-  stream's writer waits for its reader *(pending)*.
+  stream's writer waits for its reader.
 - `exportTar` piped into an OPFS file is right on WebKit.
 
 ## Known issues

@@ -3,7 +3,8 @@
 What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The release's notes
 (`CHANGELOG.md`, "v0.3.0") have everything; this page is the part that asks something of the app.
 
-> Draft against develop 739c050 and the branches merged for 0.3.0 since (>, the tool packages). Sections marked *(pending)* depend on a change not in develop yet.
+> Draft against develop 66409e0. Marked *(pending)*: a change not in develop yet ( pool and chunks,
+>).
 
 ## Before you start
 
@@ -39,7 +40,7 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
   <PodProvider boot={bootPod} preview={{...preview, startRetry: 30 }}>
   ```
 
-## Process output *(pending)*
+## Process output
 
 - **A stream nothing reads keeps its last `outputBuffer` bytes** (1 MiB by default) and drops the older
   ones (`p.dropped`, and `exit` says how many). In 0.2.x a guest process whose output the app did not
@@ -66,7 +67,14 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
   column. `WEBPOD_ACF=0` turns it off (package managers and tsc run without it already).
 - **New options**: `hostExec.memoryBudgetMB` (2048, 768 on phones) and `hostExec.memoryWaitMs` (120 s): a
   tool whose manifest declares `memoryMB` waits for room, and exits 75 past the wait. Node processes
-  declare none: `maxProcesses` limits them as before. *(pending: `poolBurst`)*
+  declare none: `maxProcesses` limits them as before. *(pending)* `hostExec.poolBurst` (3, 2 on phones): while
+  processes start one after another the pool keeps that many booted Workers, as far as the memory budget has room
+  (32 MB each), and goes back to `pool` 5 s after.
+- *(pending)* **host-exec's `dist/` has more files to serve**: a third of `host-node.js` is now in
+  `host-node-<name>.js` chunks (listed in `host-node-chunks.json`), loaded when a process first needs one. A
+  deployment that serves host-exec's Worker (the vite plugin, an execution origin) must serve them next to
+  `worker.js`: copying the package's `dist/` whole does. Without one a warning names its URL and the process
+  that needed it runs in the guest (`packages/host-exec/README.md`, "Chunks").
 - **DNS records other than A and AAAA**: with a relay, the pod resolves SRV, TXT, MX and the
   others through it, asking `network.dns.upstream` (Quad9, `9.9.9.9:53`, by default): the relay's
   destination policy must allow that upstream, and the names go to the relay's operator and the upstream
@@ -98,15 +106,16 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
 
 - `exportTar` piped into an OPFS file's `createWritable` is right on WebKit; the SDK's streams give
   chunks that are buffers of their own (WebKit's `write(view)` writes a view's whole buffer).
-- A 1 GiB pod no longer has all of its guest RAM resident from the boot: about 0.9 GB less per page.
-- WebKit pages hold less memory during and after a host `npm install`.
+- From 0.2.3: a 1 GiB pod no longer has all of its guest RAM resident from the boot (0.2.4), about 0.9 GB less
+  per page.
+- WebKit pages hold less memory during and after a host `npm install` (*(pending)*).
 
 ## Checklist
 
-1. Bump every `@webpodjs/*` package and the engine and images together.
+1. Bump every `@webpodjs/*` package and the engine and images together; serve host-exec's whole `dist/`.
 2. Take preview URLs from `pod.net.expose`; on a preview origin of your own, update its three files and
    send `Service-Worker-Allowed: /` if they are not at its root.
 3. Decide on `startRetry` for previews (on, 20 s, by default).
-4. Read a process's output while it runs, or use `pod.exec` / `outputBuffer` **.
+4. Read a process's output while it runs, or use `pod.exec` / `outputBuffer`.
 5. Add `@next/swc-wasm-nodejs` to a next project that runs in fast mode.
 6. Keep `/workspace/.webpod/` out of exports and repositories.
