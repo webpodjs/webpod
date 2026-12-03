@@ -19,7 +19,11 @@
 // Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else messageerror, the
 // message gone and the ports in it with it; a port's mark has its mailboxes): there a { k: 0 } with one goes through
 // the controller instead (worker.js host.relay, when the controller can), to the thread whose the port's other end is
-// (its inbox's header says), which takes it by the pair's id, in sequence as the others.
+// (its inbox's header says), which takes it by the pair's id, in sequence as the others. The relay carries that
+// inbox: one that does not find the end there (it has left that thread, or that thread has ended) goes on to the thread
+// the header says has it now, the controller waiting for its claim while the end is on its way to one (and a thread
+// that ended gets what was relayed to it before it is terminated: drain); one sent while the end is on its way goes
+// that way too.
 // What the parent sends on a new thread's environment port before starting it (node's LOAD_SCRIPT, with the thread's
 // public port and workerData) is held, then sent at the start (impl-worker.js): the thread may be started while its
 // parent is blocked. sendHeld puts the messages on the environment port itself, as its first, the realm ports in them
@@ -68,9 +72,10 @@ function replaceIn(v, f, seen = new Map()) {
 
 /**
  * One direction's mailbox in a (growable) SharedArrayBuffer: [i32 lock][i32 write][i32 read][i32 whose][i32 rung]
- * [i32 relays] then records of [u32 length][bytes] from byte 64, emptied (both offsets 0) whenever the reader catches
- * up. whose: the reader's doorbell (host.bells' tag * count + its thread id + 1), 0 for none; rung: 1 while a { k: 2 }
- * after a ring is on its way; relays: the senders' messages through the controller to the reader not there yet.
+ * [i32 end] then records of [u32 length][bytes] from byte 64, emptied (both offsets 0) whenever the reader catches up.
+ * whose: the reader's doorbell (host.bells' tag * count + its thread id + 1), 0 while it is on its way to a thread,
+ * CLOSED once it closed, NO_BELL in a thread without a doorbell (notified when it changes: the controller waits for
+ * it); rung: 1 while a { k: 2 } after a ring is on its way; end: the reader's (random: a pair's two ends share its id).
  */
 const BOX_HEADER = 64;
 const BOX_INITIAL = 64 << 10;
@@ -80,10 +85,14 @@ const BOX_MAX = 16 << 20;
 const BOX_FIXED = 1 << 20;
 const growable = typeof SharedArrayBuffer.prototype.grow === "function";
 const pad4 = (n) => (n + 3) & ~3;
+const CLOSED = -1, NO_BELL = -2;
 export class Mailbox {
   static create() {
-    if (growable) try { return new SharedArrayBuffer(BOX_INITIAL, { maxByteLength: BOX_MAX }); } catch {}
-    return new SharedArrayBuffer(BOX_FIXED);
+    let sab = null;
+    if (growable) try { sab = new SharedArrayBuffer(BOX_INITIAL, { maxByteLength: BOX_MAX }); } catch {}
+    sab ??= new SharedArrayBuffer(BOX_FIXED);
+    new Int32Array(sab, 0, 6)[5] = 1 + Math.floor(Math.random() * 0x7ffffffe);
+    return sab;
   }
   constructor(sab) { this.sab = sab; this.w = new Int32Array(sab, 0, 6); }
   lock() { while (Atomics.compareExchange(this.w, 0, 0, 1) !== 0) Atomics.wait(this.w, 0, 1, 1); }
@@ -136,16 +145,20 @@ Object.assign(impls, {
     const canWait = typeof Atomics.waitAsync === "function";
     const belled = new Set();
     let mine = 0, slot = -1, seen = 0, waiting = false;
+    const setWhose = (box, v) => { Atomics.store(box.w, 3, v); Atomics.notify(box.w, 3); };
     const claim = (box) => {
       const b = bells();
-      if (!canWait || !b || tid >= b.count) return false;
+      if (!canWait || !b) return false;
+      if (tid >= b.count) { setWhose(box, NO_BELL); return false; }
       mine = b.tag * b.count + tid + 1;
       slot = b.base + tid;
-      Atomics.store(box.w, 3, mine);
+      setWhose(box, mine);
       return true;
     };
-    // (no longer this thread's: its senders ring on the realm port again)
-    const unclaim = (box) => { if (box && mine) Atomics.compareExchange(box.w, 3, mine, 0); };
+    // (no longer this thread's: on its way to another, its senders ring on the realm port meanwhile)
+    const unclaim = (box) => { const v = mine || NO_BELL; if (box && Atomics.compareExchange(box.w, 3, v, 0) === v) Atomics.notify(box.w, 3); };
+    // A relay's end (a pair's two ends share its id): its id and that of its inbox.
+    const endKey = (id, sab) => id + ":" + new Int32Array(sab, 0, 6)[5];
     /** The thread whose `box` is (its header's): -1 for none (or no doorbells), -2 for one that has ended. */
     const owner = (box) => {
       const b = bells(), v = Atomics.load(box.w, 3) - 1;
@@ -162,24 +175,19 @@ Object.assign(impls, {
       Atomics.notify(bell.board, bell.base + t);
       return true;
     };
-    // Firefox: the thread a { k: 0 } with a SharedArrayBuffer goes to through the controller (owner's -1: the realm
-    // port's). Counted in the mailbox's header before its owner is read, as exportPort reads the count after it
-    // unclaimed it: an end a relay may still be on its way to stays there, relaying (exportPort's second way).
-    const relayTarget = (box) => {
-      if (!FIREFOX || !ctx.host.relay) return owner(box) === -2 ? -2 : -1;
-      Atomics.add(box.w, 5, 1);
-      const t = owner(box);
-      if (t < 0) Atomics.sub(box.w, 5, 1);
-      return t;
-    };
-    /** A { k: 0 } of node port state `s`: on its realm port, or through the controller (relayTarget); one with ports
-     * to a thread that has ended goes nowhere (its ports closed, as node's to a closed port, the ArrayBuffers it
-     * transfers detached). */
+    /** A { k: 0 } of node port state `s`: on its realm port, or (Firefox, one with a SharedArrayBuffer or a port) through
+     * the controller, to the thread whose its other end is (its inbox's header; -1, none while the end is on its way to
+     * one: the controller waits for its claim), where the process's threads have doorbells to say so; one with ports to
+     * an end that closed or a thread that has ended goes nowhere (its ports closed, as node's to a closed port, the
+     * ArrayBuffers it transfers detached). The relay has both inboxes: box, where the other end is; back, this end's,
+     * whose realm port takes it if the other end is not in a thread in time (relay-bounced). */
     const post = (s, msg, transfer, relayable) => {
-      const t = relayable && s.outbox ? relayTarget(s.outbox) : -1;
-      if (t === -2) { detach(transfer); return dropPorts(msg.v); }
-      if (t < 0) return s.remote.postMessage(msg, transfer);
-      ctx.host.relay(t, { id: s.id, s: msg.s, v: msg.v }, transfer);
+      const whose = relayable && s.outbox ? Atomics.load(s.outbox.w, 3) : NO_BELL;
+      const t = whose > 0 ? owner(s.outbox) : -1;
+      if (t === -2 || whose === CLOSED) { detach(transfer); return dropPorts(msg.v); }
+      const b = whose !== NO_BELL && FIREFOX && ctx.host.relay && canWait ? bells() : null;
+      if (!b) return s.remote.postMessage(msg, transfer);
+      ctx.host.relay(t, { id: s.id, s: msg.s, v: msg.v, box: s.outbox.sab, back: s.inbox.sab, tag: b.tag, count: b.count }, transfer);
     };
     /** The ArrayBuffers of a transfer list detached (a message that goes nowhere: node's are). */
     const detach = (transfer) => {
@@ -197,8 +205,10 @@ Object.assign(impls, {
     const listen = (p) => { belled.add(p); if (!waiting) { waiting = true; ctx.host.defer(rung); } };
     // The last one gone: its wait ends (no wait left behind).
     const unlisten = (p) => { if (belled.delete(p) && !belled.size && waiting) Atomics.notify(bell.board, slot); };
-    // Remote ports by their pair's id, for a thread's exit fences (the realm messages it sent before it ended).
-    const byId = new Map();
+    // Remote ports by their pair's id, for a thread's exit fences (the realm messages it sent before it ended); by the
+    // end (endKey), for relays.
+    const byId = new Map(), ends = new Map();
+    const unend = (p) => { const s = S.get(p); if (s.id && s.inbox) { const k = endKey(s.id, s.inbox.sab); if (ends.get(k) === p) ends.delete(k); } };
     // The node port here that sends to a port leaving in a mark (its peer), by mark.
     const carriedBy = new WeakMap();
     // Realm messages held for the end of the turn: { port, msg, transfer, carriers, posted } (carriers: the ports here
@@ -287,7 +297,8 @@ Object.assign(impls, {
       if (s.closed) return;
       s.closed = true;
       s.queue.length = 0;
-      unclaim(s.inbox);
+      if (s.inbox) setWhose(s.inbox, CLOSED);
+      unend(p);
       unlisten(p);
       if (s.remote) { flushFor(s.remote); s.remote.onmessage = null; try { s.remote.close(); } catch {} }
       if (s.id && !s.webSent) byId.delete(s.id);
@@ -302,6 +313,7 @@ Object.assign(impls, {
       s.queue.length = 0;
       s.peer = null;
       s.remote = null;
+      unend(p);
       if (s.id) byId.delete(s.id);
       unlisten(p);
       live(p);
@@ -341,6 +353,7 @@ Object.assign(impls, {
         if (s.id) byId.set(s.id, p);
         s.inbox = new Mailbox(boxes.inbox);
         s.outbox = new Mailbox(boxes.outbox);
+        if (s.id) ends.set(endKey(s.id, s.inbox.sab), p);
         s.sseq = boxes.sseq ?? 0;
         s.rseq = boxes.rseq ?? 0;
       }
@@ -438,18 +451,38 @@ Object.assign(impls, {
     const dropPorts = (v) => void replaceIn(v, (x) => {
       if (!isMark(x)) return undefined;
       for (const l of x.later ?? []) dropPorts(l.v);
+      if (x.inbox instanceof SharedArrayBuffer) setWhose({ w: new Int32Array(x.inbox, 0, 6) }, CLOSED);
       try { x.__webpodPort.postMessage({ k: 1, s: x.sseq }); x.__webpodPort.close(); } catch {}
       return null;
     });
-    // What the controller relayed (post): a { k: 0 } for the port of pair id here, into its sequence; or one it brought
-    // back, its thread gone. One for a port no longer here (or brought back) goes nowhere.
+    /** The realm ports in a message as it goes (its ports' marks, and those in their later messages). */
+    const portsIn = (v, out = []) => {
+      replaceIn(v, (x) => { if (!isMark(x)) return undefined; out.push(x.__webpodPort); for (const l of x.later ?? []) portsIn(l.v, out); return null; });
+      return out;
+    };
+    // What the controller relayed (post): a { k: 0 } for the end here whose inbox msg.box is, into its sequence. One for
+    // an end that is not here: closed (its inbox's header says), nowhere (its ports closed, as node's); gone on to another
+    // thread, back to the controller, which finds that one. One that came back (relay-bounced: no thread had the end in
+    // time, or one without a doorbell has it): on to the end's thread where one has it now, else on the realm port of
+    // the sending end (msg.back's) if it is here; else (the end closed, its thread ended) nowhere.
     ctx.host.onRelay?.(({ type, msg }) => {
-      const p = type === "relay" ? byId.get(msg.id) : null, x = p && S.get(p);
-      if (x?.inbox) Atomics.sub(x.inbox.w, 5, 1);
-      if (!x || x.closed || !x.remote) return dropPorts(msg.v);
-      x.web.set(msg.s, incoming(msg.v));
-      pump(p);
-      flush(p);
+      const head = msg.box instanceof SharedArrayBuffer ? new Int32Array(msg.box, 0, 6) : null;
+      if (type === "relay") {
+        const p = head ? ends.get(endKey(msg.id, msg.box)) : null, x = p && S.get(p);
+        if (x && !x.closed && x.remote) {
+          x.web.set(msg.s, incoming(msg.v));
+          pump(p);
+          flush(p);
+          return;
+        }
+        if (head && !x && Atomics.load(head, 3) !== CLOSED) return void ctx.host.relay(-1, { ...msg, hops: (msg.hops ?? 0) + 1 }, portsIn(msg.v));
+        return dropPorts(msg.v);
+      }
+      const whose = head ? Atomics.load(head, 3) : CLOSED, t = whose > 0 ? owner({ w: head }) : -1;
+      if (t >= 0 && (msg.hops ?? 0) <= 16) return void ctx.host.relay(t, { ...msg, hops: (msg.hops ?? 0) + 1 }, portsIn(msg.v));
+      const p = (whose === 0 || whose === NO_BELL) && msg.back instanceof SharedArrayBuffer ? ends.get(endKey(msg.id, msg.back)) : null, x = p && S.get(p);
+      if (x && !x.closed && x.remote) return void x.remote.postMessage({ k: 0, s: msg.s, v: msg.v }, portsIn(msg.v));
+      dropPorts(msg.v);
     });
     /** Node port `t`, leaving for another thread: what to send in its place (its realm port in the transfer list). */
     // far: the thread it goes to, when known (that of the port it is sent on).
@@ -458,12 +491,11 @@ Object.assign(impls, {
       if (st.closed) throw dataCloneError("A MessagePort was closed or transferred already");
       if (st.broadcast) throw dataCloneError("A BroadcastChannel cannot be transferred");
       if (st.remote) pump(t);
-      // (unclaimed before the relays are counted: relayTarget's other way round)
       unclaim(st.inbox);
-      if (st.remote && !st.web.size && st.closeAt < 0 && st.queue.every((m) => !m.ports.length) && !Atomics.load(st.inbox.w, 5)) {
+      if (st.remote && !st.web.size && st.closeAt < 0 && st.queue.every((m) => !m.ports.length)) {
         // As it is: its realm port takes its undelivered realm messages along, its mailboxes the rest, and what it
         // received and nobody took goes in the mark (without ports in it: no relay here, which would need this thread
-        // to live on).
+        // to live on). A relay on its way here goes on from here to where the end is (onRelay).
         flushFor(st.remote);
         const mark = { __webpodPort: st.remote, id: st.id, inbox: st.inbox.sab, outbox: st.outbox.sab, sseq: st.sseq, rseq: st.rseq, queued: st.queue.map((m) => m.data) };
         st.remote.onmessage = null;
@@ -509,11 +541,12 @@ Object.assign(impls, {
           sl.remote = null;
           neuter(local);
           byId.set(su.id, u);
+          ends.set(endKey(su.id, su.inbox.sab), u);
           if (far !== undefined) su.far = far;
           sender = u;
         } else {
           S.get(local).remote.postMessage({ k: 1, s: S.get(local).sseq });
-          unclaim(S.get(local).inbox);
+          setWhose(S.get(local).inbox, CLOSED);
           neuter(local);
         }
       }

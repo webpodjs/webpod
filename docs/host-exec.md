@@ -591,8 +591,9 @@ The task that closes one updates this list when it is merged:
 - TLS over a stream that is no socket (`new tls.TLSSocket(duplex)`, `tls.connect({ socket: duplex })`) fails
   as unsupported: host mode's TLS is the net Worker's, on its sockets. Such a stream itself works
   (`JSStreamSocket`: http2-wrapper, got 11 and later).
-- Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
-  between threads only in `workerData` and the messages sent before the thread starts.
+- Firefox delivers a `SharedArrayBuffer` over a `MessagePort` between Workers only sometimes: there a
+  worker_threads message with one (or with a port) goes through the page's main thread instead (the controller's
+  relay), a hop more.
 - WebKit keeps about 15 shared WebAssembly Memories alive at once in a page when their maximum is 4 GiB (65,536
   pages, napi-rs wasm addons': one per addon in each process that loads it, which its threads share), more with a
   smaller maximum: 17 at 3 GiB, 22 at 2 GiB, 36 at 1 GiB, 64 at 512 MiB, 125 at 256 MiB (their initial size does not

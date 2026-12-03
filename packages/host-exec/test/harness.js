@@ -201,17 +201,52 @@ let chain = Promise.resolve(), nextClient = 0;
           proc.tids.set(m.tid, t);
         }
       }
-      else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); proc.tids.delete(m.tid); }
-      // A port's message to another thread of the process; back to this one when that thread is gone.
-      else if (m.type === "relay") {
-        const to = proc.tids.get(m.tid);
-        const bounce = () => w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
-        if (!to) bounce();
-        else Promise.resolve(to).then((t) => (proc.tids.get(m.tid) === to ? t.postMessage({ type: "relay", msg: m.msg }, m.transfer) : bounce()));
+      // A thread that ended: terminated at once by terminate() (or its process's end), else (its exit) once what was sent
+      // to it before is done (drain, drained), or after a second, or with its process (its thread until then), its own
+      // threads at once; no relay goes to it from now on (as the SDK's controller.ts #endThread). A WASIX program's wasm
+      // thread at once.
+      else if (m.type === "thread-end") {
+        const t = threads.get(m.tid);
+        if (t) liveThreads--;
+        proc.tids.delete(m.tid);
+        t?.then((x) => {
+          const end = () => { x.terminate(); if (threads.get(m.tid) === t) threads.delete(m.tid); };
+          // (terminate(), or its process's end: at once; a WASIX program's wasm thread too, which relays nothing)
+          if (m.terminated || x.spec?.thread?.wasix) return end();
+          for (const c of x.threads.values()) c.then((y) => y.terminate());
+          x.addEventListener("message", ({ data }) => { if (data?.type === "drained") end(); });
+          try { x.postMessage({ type: "drain" }); } catch { end(); }
+          setTimeout(end, 1000);
+        });
       }
       // A WASIX program's wasm thread (wasi-worker.js): a wasi Worker of the process's, its sessions its own,
       // ended with it as its worker_threads threads are (not counted against maxThreads).
       else if (m.type === "wasix-thread") { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [], env: {}, cwd: "/", pid: spec.pid, ppid: spec.ppid, runner: "wasi", thread: { tid: m.tid, name: "wasix", wasix: true } }, m.port, null)); }
+      // A port's message to another thread of the process: to that one while it is there, else to the one the receiving
+      // end's inbox header says has it now, once one has it; back to the sending end's thread, once one has it (else this
+      // one, or the main thread), when none has it in time (controller.ts #relay).
+      else if (m.type === "relay") relay(m.tid, m.msg, m.transfer, 0);
+    };
+    const relay = (tid, msg, transfer, waited, bounced = false) => {
+      // (the thread whose a mailbox is, by its header: -1 for none, -2 while the end is on its way to one)
+      const owner = (sab) => { const whose = Atomics.load(new Int32Array(sab, 0, 6), 3), t = whose - 1 - msg.tag * msg.count; return whose === 0 ? -2 : t >= 0 && t < msg.count && proc.tids.has(t) ? t : -1; };
+      const post = (t, m) => { const to = proc.tids.get(t); Promise.resolve(to).then((x) => (proc.tids.get(t) === to ? x.postMessage(m, transfer) : relay(-1, msg, transfer, waited, m.type !== "relay"))); };
+      // (again once the end whose inbox sab is has a thread, 5 s at most)
+      const later = (sab) => { const t0 = Date.now(), again = () => relay(-1, msg, transfer, waited + Math.max(1, Date.now() - t0), bounced), wa = Atomics.waitAsync(new Int32Array(sab, 0, 6), 3, 0, 5000 - waited); if (wa.async) wa.value.then(again); else again(); };
+      if (bounced) {
+        const t = msg?.back instanceof SharedArrayBuffer ? owner(msg.back) : -1;
+        if (t >= 0) return post(t, { type: "relay-bounced", msg });
+        if (t === -2 && waited < 5000) return later(msg.back);
+        // (this Worker, or the main thread where this one is a thread that ended)
+        return (spec.thread && !proc.tids.has(spec.thread.tid) ? proc.tids.get(0) : w).postMessage({ type: "relay-bounced", msg }, transfer);
+      }
+      if (tid >= 0 && proc.tids.has(tid)) return post(tid, { type: "relay", msg });
+      if (msg?.box instanceof SharedArrayBuffer && (msg.hops ?? 0) <= 16) {
+        const t = owner(msg.box);
+        if (t >= 0) return post(t, { type: "relay", msg });
+        if (t === -2 && waited < 5000) return later(msg.box);
+      }
+      relay(-1, msg, transfer, 0, true);
     };
     // worker_threads: this process's threads (Workers of their own) end with it: its exit, or its Worker stopped (stop).
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
