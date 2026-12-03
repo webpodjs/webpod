@@ -629,7 +629,10 @@ async function boot(m) {
     const p = listedIn(host.guestPatterns, script) ?? listedIn(projectTable(), script);
     return p && "listed in a fallback table (" + p + ")";
   };
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute, listed }); };
+  // A wasm program on the light WASI runner (wasi-worker.js), where the controller has one (boot's wasi); not
+  // with an IPC channel (a WASI program has none).
+  const wasi = m.wasi === true;
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed }); };
   // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
   // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
@@ -657,7 +660,9 @@ async function boot(m) {
     return out;
   };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
+  // A wasi child's: its module's path, its environment (the command's own added: a tool launcher's), and the memory its
+  // manifest declares (memoryMB, what: the runner reserves it before the program starts).
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
   // What arrives before node binds it waits; once either side ended it, writes are dropped.
   const ipcChannel = (post) => {

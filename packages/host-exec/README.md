@@ -201,9 +201,17 @@ SDK's tests take over.
 A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `node-ref.js` and
 `node-lib.json` from its own directory, which must be served with COOP/COEP (SharedArrayBuffer, Atomics.wait).
 
+A wasm child (runner `"wasi"`) is a classic Worker of `dist/wasi-worker.js` instead, next to it: no node lib, no
+`host-node.js`. The same `boot` (its `mounts`, `ctl`, `pids`, `memory`, `tree`, `wasmModules`; no `sources` or `net`) and
+`start`, whose `argv` is the program's (`argv[0]` included), `wasm` its module's path and `memoryMB`, `what` the memory its
+tool's manifest declares; it reports `out`, `exit` (a trap: signal `SIGABRT`; a write after `out-closed`:
+`SIGPIPE`), `fallback` (imports other than WASI preview1's), `stdin-want`, `wasm-module` and `reserve` (before the program
+starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: it has no children, sockets or
+signal handlers. Its ctl needs a few hundred bytes (a reserve's answer).
+
 Controller -> Worker:
 
-- `{ type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, options? }`, answered by `{ type: "booted" }` or
+- `{ type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, wasi?, options? }`, answered by `{ type: "booted" }` or
   `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
   - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen?, eventSeq? }, events? }]`, one 9P session
     each: the request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
@@ -227,6 +235,8 @@ Controller -> Worker:
     shared by every Worker; without it the Worker fetches `node-lib.json` itself.
   - `net`: a MessagePort to the net Worker (transferred), whose other end the controller gave the net Worker as
     `{ type: "host-socket", id, port }`; without it sockets are unsupported.
+  - `wasi`: true when the controller starts children of runner `"wasi"` (below): the process's wasm children may
+    route there.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
 - `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, detached? }`: `argv[0]` is
   node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
@@ -263,7 +273,7 @@ Worker -> its owner (the port, or the controller):
 
 Worker -> controller (child processes, design §8):
 
-- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc?, detached? }`: start it;
+- `{ type: "spawn", pid, ppid, runner: "node" | "wasi" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc?, detached?, wasm? }`: start it;
   `port` (transferred) is the parent's, and the child's `out` / `exit` go there. `ipc`: the child has an IPC channel
   at that fd (fork, stdio `'ipc'`), the controller passes it on in `start`. Its bytes go both ways on `port` as
   `{ type: "ipc", data }` (transferred), and `{ type: "ipc-end" }` when a side closes the channel; node's lib frames

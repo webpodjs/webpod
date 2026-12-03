@@ -1,6 +1,7 @@
 // The browser tests' controller: a small stand-in for the SDK's HostExec that speaks the Worker protocol
 // (README.md "Worker protocol") to dist/worker.js. Every host process has its own 9P session of one in-memory
-// server; node children are host processes too, guest children fail as "not found" (exit 127).
+// server; node children are host processes too, wasi children are host processes on dist/wasi-worker.js
+//, guest children fail as "not found" (exit 127).
 import { initRing } from "../dist/abi/index.js";
 import { PipeWriter } from "../dist/pipe.js";
 import { udpPorts } from "../dist/udp-socket.js";
@@ -135,7 +136,7 @@ let chain = Promise.resolve(), nextClient = 0;
 
   // A host process: boot, then start. sink gets its out/exit messages when it has no port.
   const startNode = async (spec, port, sink) => {
-    const w = new Worker(new URL(workerUrl, import.meta.url));
+    const w = new Worker(new URL(spec.runner === "wasi" ? workerUrl.replace(/worker\.js$/, "wasi-worker.js") : workerUrl, import.meta.url));
     workers.add(w);
     w.spec = spec;
     // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
@@ -217,10 +218,10 @@ let chain = Promise.resolve(), nextClient = 0;
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
-    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
@@ -349,13 +350,13 @@ let chain = Promise.resolve(), nextClient = 0;
     send({ type: "exit", code: 127, signal: null });
   };
   const detachedKids = new Set();
-  const spawn = (m, port) => { if (m.detached) detachedKids.add(m.pid); return m.runner === "node" ? startNode(m, port, null) : guest(m, port); };
+  const spawn = (m, port) => { if (m.detached) detachedKids.add(m.pid); return m.runner === "node" || m.runner === "wasi" ? startNode(m, port, null) : guest(m, port); };
   // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
   const spawnSync = (m, ctl) => {
     let ch = new MessageChannel();
     const segs = [], chunks = [];
     let stdin = m.stdin;
-    if (m.runner === "node" && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
+    if ((m.runner === "node" || m.runner === "wasi") && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
       stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
       const pw = new PipeWriter(stdin);
       (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());
@@ -389,7 +390,7 @@ let chain = Promise.resolve(), nextClient = 0;
       }
     };
     ch.port1.onmessage = onReport;
-    if (m.runner === "node") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
+    if (m.runner === "node" || m.runner === "wasi") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
   };
 
   const td = new TextDecoder();

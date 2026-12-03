@@ -1,6 +1,8 @@
 // Builds dist/ (README.md "Build"):
 // worker.js the host node Worker (protocol 1), with its modules: p9-vfs.js, pipe.js, spawn-route.js,
 //                         ro-tree.js and a copy of @webpodjs/abi (abi/)
+// wasi-worker.js a wasm program's host process: WASI preview1 on the same modules, with
+//                         wasi-preview1.js and wasi-vfs.js; no node lib
 //   host-node.js          classic script: boot + bindings (self.HostNode)
 //   node-lib.json         Node's own lib (and the deps node embeds), id -> source, as node's js2c sees them
 //   node-ref.js           self.NodeRef = node-ref/bindings.json
@@ -225,7 +227,10 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "dev-vfs.js", "mem-report.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "dev-vfs.js", "mem-report.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+// tools/resolve.js as well: spawn-route.js reads a tool launcher's plan with it (resolveTool).
+mkdirSync(join(dist, "tools"), { recursive: true });
+copyFileSync(join(here, "src", "tools", "resolve.js"), join(dist, "tools", "resolve.js"));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
 for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));

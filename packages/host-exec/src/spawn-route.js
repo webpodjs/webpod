@@ -3,7 +3,10 @@
 // wasi an executable with a wasm build of the same version, on 's WASI runner
 //   guest everything else: the guest runs it (the agent's spawn), stdio / exit / signals passed through
 // Shared by the page Workers (fs: the 9P mount table) and the vm spike (fs: node:fs).
-//   route({ file, args, env, cwd }, { fs, execPath, wasm, substitute? }) -> { kind: "node" | "wasi" | "guest" | "answer", argv, file, wasm?, reason?, stdout? }
+//   route({ file, args, env, cwd }, { fs, execPath, wasm, wasi?, substitute? }) -> { kind: "node" | "wasi" | "guest" | "answer", argv, file, wasm?, module?, env?, memoryMB?, what?, reason?, stdout? }
+// wasi: the light WASI runner is there (wasi-worker.js): an executable wasm module, or a tool launcher with its
+//         marker (wasiLauncher: resolveTool's plan), is kind "wasi" with module (the .wasm's path), argv (the
+// program's), env (the child's with the command's own) and memoryMB, what (a manifest's memory)
 //   answer: nothing to run, the process prints stdout and exits 0 (an executable substitute asked only its --version,
 //         npm's node-gyp rebuild of a "gypfile": false package)
 // node: also sqlite3's install script, as a host node script that puts the placeholder its loader finds
@@ -15,6 +18,7 @@
 //   listed: (script) -> reason | null: a node script of the fallback tables ({ "guest": [pattern] }, listedIn) runs in
 //         the guest, as the shim does for the processes the guest starts (docs/agent-protocol.md "Host mode")
 import { execSubstitute } from "./substitutes.js";
+import { readMarker, resolveTool } from "./tools/resolve.js";
 
 // 's platform-binary table: the x86-64 Linux executable -> the same version's wasm build. The version
 // comes from the package that ships the binary (esbuild/bin/esbuild is a hard link to the platform
@@ -160,8 +164,27 @@ function scriptOf(argv) {
 }
 
 const isElf = (h) => h && h[0] === 0x7f && h[1] === 0x45 && h[2] === 0x4c && h[3] === 0x46;
+const isWasm = (h) => h && h[0] === 0 && h[1] === 0x61 && h[2] === 0x73 && h[3] === 0x6d;
 
-export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth = 0) {
+// A tool launcher (wpm's): a node script whose second line is its marker (tools/resolve.js's readMarker),
+//   // webpod:tool <package dir> <command>
+// run on the light WASI runner as wpm's runner (tools/run.cjs) would run it through node:wasi: resolveTool's plan (the
+// project's pin in .webpod/tools.json, the manifest's command, its argv with argv0, args, ${pkg} / ${cwd} / ${home},
+// cwd "argv"; its env, PWD the cwd but with cwd "none"; its memoryMB). Only a command of abi wasip1 whose needs are none
+// but stdin, which the runner gives; otherwise null, and the launcher runs as the node script it is: its runner then does
+// what the plan says (installs a missing package, says the plan's error, runs a node abi's main, falls back to the guest
+// for the arguments the manifest sends there or the needs the host has not).
+export function wasiLauncher(text, real, { args, env, cwd }, fs) {
+  const marker = readMarker(text);
+  if (!marker) return null;
+  const plan = resolveTool({ launcher: real, args: args.slice(1), env, cwd }, { text: (p) => fs.text(p), exists: (p) => fs.realpath(p) !== null });
+  if (plan.error || plan.missing || plan.guest || plan.abi !== "wasip1") return null;
+  if (Object.entries(plan.needs).some(([k, v]) => v && k !== "stdin")) return null;
+  const what = marker.command + " (" + plan.pkg.name + "@" + plan.pkg.version + ")";
+  return { module: plan.file, argv: plan.argv, env: { ...env, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
+}
+
+export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed }, depth = 0) {
   const guest = (reason) => ({ kind: "guest", file, argv: args, reason });
   if (depth > 4) return guest("nested too deep");
   // The shell itself lives in the guest only: its name is enough. Its arguments after the script are $0, $1...: a simple
@@ -172,7 +195,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
     if (sqlite3Install(args[2], env, cwd, fs)) return { kind: "node", file: execPath, argv: [execPath, "-e", SQLITE3_PLACEHOLDER], via: "sqlite3's install script, its addon host mode's binding" };
     const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
     if (!words) return guest("shell script");
-    const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
+    const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed }, depth + 1);
     return r.kind === "guest" ? guest(r.reason) : { ...r, via: "sh -c" };
   }
   const path = which(file, env, cwd, fs);
@@ -189,16 +212,24 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
   };
   if (real === execPath || path === execPath) return node(args);
   const head = fs.head(path, 256);
+  // A wasm program, run by the light WASI runner; WEBPOD_WASI=0 in the child's environment: not (the guest's).
+  const light = wasi && env.WEBPOD_WASI !== "0";
+  if (light && isWasm(head)) return { kind: "wasi", file: path, module: real, argv: args, env: { ...env, PWD: cwd } };
   const sb = shebang(head);
   if (sb) {
     const text = SHELLS.has(base(sb[0])) && head.length < 256 ? dec.decode(head) : SHELLS.has(base(sb[0])) ? fs.text(path) : null;
     const words = text && text.length < 4096 ? execWrapper(text) : null;
     if (words) {
-      const r = route({ file: words[0], args: [...words, ...args.slice(1)], env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
+      const r = route({ file: words[0], args: [...words, ...args.slice(1)], env, cwd }, { fs, execPath, wasm, wasi, substitute, listed }, depth + 1);
       return r.kind === "guest" ? guest(r.reason) : { ...r, via: "exec wrapper" };
     }
     if (base(sb[0]) !== "node") return guest("interpreter " + sb[0]);
-    return node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
+    const n = node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
+    // A tool launcher's program, where node would run the launcher on the host (not WEBPOD_NODE=guest, a fallback
+    // table's script, a node option for the guest).
+    const own = light && n.kind === "node" ? (head.length < 256 ? dec.decode(head) : fs.text(path)?.slice(0, 4096)) : null;
+    const tool = own && wasiLauncher(own, real, { args, env, cwd }, fs);
+    return tool ? { kind: "wasi", file: path, ...tool, via: "launcher" } : n;
   }
   if (isElf(head)) {
     const sub = substitute && execSubstitute(path, real, fs, args, env);
