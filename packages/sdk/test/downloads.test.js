@@ -1,0 +1,94 @@
+// Waits on downloads: the FS Worker's download messages keep a boot snapshot's import (a DeviceWorker request
+// with downloadStallMs) and the agent's hello open while they make progress; they fail once they make none.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { DeviceWorker, createAgentBackend } from "../dist/index.js";
+import { progressTimeout } from "../dist/timers.js";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("progressTimeout: past ms only once there was no progress for stallMs; cancel", async () => {
+  const t0 = performance.now();
+  let at;
+  const w = progressTimeout(100, 80, () => (at = performance.now() - t0));
+  for (let i = 0; i < 6; i++) {
+    await sleep(40);
+    w.progress();
+  }
+  assert.equal(at, undefined, "kept open by progress");
+  await sleep(200);
+  assert.ok(at >= 300 && at < 450, `fired at ${at} ms (last progress at 240)`);
+  // No progress at all: at ms (the longer of the two)
+  const t1 = performance.now();
+  let at1;
+  progressTimeout(120, 40, () => (at1 = performance.now() - t1));
+  await sleep(200);
+  assert.ok(at1 >= 115 && at1 < 190, `fired at ${at1} ms`);
+  let late = false;
+  const c = progressTimeout(30, 30, () => (late = true));
+  c.cancel();
+  c.progress();
+  await sleep(80);
+  assert.equal(late, false);
+});
+
+function fakeWorker() {
+  let fake;
+  const dw = new DeviceWorker("fake", {
+    createWorker: () => (fake = { onmessage: null, onerror: null, terminate() {}, posted: [], postMessage(m) { this.posted.push(m); } }),
+    timeoutMs: 50,
+    onLog: () => {},
+  });
+  return { dw, fake, download: (bytes) => fake.onmessage({ data: { type: "download", bytes } }) };
+}
+
+test("DeviceWorker: a download request waits while the Worker's downloads make progress, fails once they make none", async () => {
+  const { dw, fake, download } = fakeWorker();
+  download(1e6); // before the request: not counted in its error
+  const t0 = performance.now();
+  const req = dw.request({ type: "fetch-boot-snapshot" }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: 100 });
+  for (let i = 1; i <= 5; i++) {
+    await sleep(50);
+    download(1e6 + i * 1.5e6);
+  }
+  assert.equal(dw.downloaded, 8.5e6);
+  await assert.rejects(req, (e) => e.code === "ENGINE_UNAVAILABLE" && /^ENGINE_UNAVAILABLE: device worker fake: fetch-boot-snapshot: its download made no progress for \d+ s \(7\.5 MB downloaded\)$/.test(e.message));
+  assert.ok(performance.now() - t0 >= 330, "past the Worker's timeoutMs and the last progress");
+  // Answered while it downloads: resolves; other requests keep the Worker's timeoutMs.
+  const ok = dw.request({ type: "fetch-boot-snapshot" }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: 100 });
+  await sleep(60);
+  download(9e6);
+  await sleep(60);
+  fake.onmessage({ data: { type: "boot-snapshot", fetchedBytes: 1 } });
+  assert.equal((await ok).fetchedBytes, 1);
+  await assert.rejects(dw.request({ type: "ping" }, (m) => m.type === "pong"), /no reply to ping$/);
+});
+
+function silentTransport() {
+  return { readable: new ReadableStream({}), writable: new WritableStream({}) };
+}
+
+function downloadsOf() {
+  const listeners = new Set();
+  const worker = { downloaded: 0, onDownload: (l) => (listeners.add(l), () => listeners.delete(l)) };
+  return { worker, listeners, tick: (n) => ((worker.downloaded += n), [...listeners].forEach((l) => l())) };
+}
+
+test("the agent's hello waits on past helloTimeoutMs while the FS Worker downloads, then says what it downloaded", async () => {
+  const d = downloadsOf();
+  const t0 = performance.now();
+  const booting = createAgentBackend({ transport: silentTransport(), helloTimeoutMs: 100, helloDownloads: { stallMs: 100, worker: d.worker }, onLog: () => {} });
+  booting.catch(() => {});
+  for (let i = 0; i < 6; i++) {
+    await sleep(50);
+    d.tick(2e6);
+  }
+  await assert.rejects(booting, (e) => /^ENGINE_UNAVAILABLE: guest agent did not say hello \(the FS Worker downloaded 12\.0 MB meanwhile, nothing for the last \d+ s\)$/.test(e.message));
+  assert.ok(performance.now() - t0 >= 380, "past the last progress");
+  assert.equal(d.listeners.size, 0);
+  // Nothing downloaded: at helloTimeoutMs, as before.
+  const quiet = downloadsOf();
+  const t1 = performance.now();
+  await assert.rejects(createAgentBackend({ transport: silentTransport(), helloTimeoutMs: 100, helloDownloads: { stallMs: 50, worker: quiet.worker }, onLog: () => {} }), (e) => e.message === "ENGINE_UNAVAILABLE: guest agent did not say hello");
+  assert.ok(performance.now() - t1 < 250);
+});

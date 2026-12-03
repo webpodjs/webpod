@@ -2,7 +2,7 @@ import { WebPodError } from "../errors.js";
 import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import type { AgentRestart, BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
-import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import { hiddenNote, progressTimeout, visibleDeadline, visibleTimeout } from "../timers.js";
 import { AgentFs, errnoError } from "./fs.js";
 import {
   DEFAULT_WINDOW,
@@ -49,6 +49,11 @@ export interface AgentBackendOptions {
   resume?: boolean;
   /** Milliseconds to wait for the agent's hello (visible time: a hidden page pauses it). Default 30000. */
   helloTimeoutMs?: number;
+  /**
+   * Downloads the hello waits for (a cold boot's image reads, the FS Worker's): past helloTimeoutMs it waits on
+   * until they make no progress for stallMs.
+   */
+  helloDownloads?: { stallMs: number; worker: { readonly downloaded: number; onDownload(listener: () => void): () => void } };
   /**
    * Called before each spawn; when it returns a promise, the spawn (and what the process is sent
    * meanwhile, such as stdin) waits for it, failed or not. The engine backend passes the shared
@@ -307,6 +312,32 @@ class AgentProcess implements BackendProcess {
 }
 
 /** Connects to a guest agent over `transport` and waits for its hello. */
+/**
+ * The hello's deadline: helloTimeoutMs of visible time; with downloads it waits for, on past it until they make no
+ * progress for their stallMs (a cold boot on a slow network reads the image as it goes).
+ */
+function helloWait(ms: number, downloads: AgentBackendOptions["helloDownloads"]): { promise: Promise<never>; cancel: () => void } {
+  if (!downloads) return visibleDeadline(ms, (note) => new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}`));
+  const { worker, stallMs } = downloads;
+  const from = worker.downloaded;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<never>((_, r) => (reject = r));
+  const watch = progressTimeout(ms, stallMs, (hidden) => {
+    unsubscribe();
+    const got = worker.downloaded - from;
+    const note = got > 0 ? ` (the FS Worker downloaded ${(got / 1e6).toFixed(1)} MB meanwhile, nothing for the last ${Math.round(stallMs / 1000)} s)` : "";
+    reject(new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}${hiddenNote(hidden)}`));
+  });
+  const unsubscribe = worker.onDownload(watch.progress);
+  return {
+    promise,
+    cancel: () => {
+      watch.cancel();
+      unsubscribe();
+    },
+  };
+}
+
 export async function createAgentBackend(options: AgentBackendOptions): Promise<AgentBackend> {
   const writer = options.transport.writable.getWriter();
   const reader = options.transport.readable.getReader();
@@ -652,7 +683,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   // make the agent drop processes the new session already started. (An agent that restarts its
   // session on its own says hello anyway.)
   if (options.resume) void send({ type: "resume" }).catch(() => {});
-  const helloDeadline = visibleDeadline(options.helloTimeoutMs ?? 30000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}`));
+  const helloDeadline = helloWait(options.helloTimeoutMs ?? 30000, options.helloDownloads);
   const agent = await Promise.race([hello.promise, helloDeadline.promise]).finally(helloDeadline.cancel);
   await answer(agent);
 
