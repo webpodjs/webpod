@@ -999,16 +999,17 @@ Object.assign(impls, {
       return rewriteCache.rewritten(url);
     };
 
-    // The realm's import of url's graph, its modules' sources made at once (worker.js blobOf). A SyntaxError of the engine
-    // with modules in it only the scan saw: acorn's parse of them says which and why, as V8's (node's) message would, as
-    // it did when it parsed them all (the other engines' messages are their own); none fails: the engine's error.
-    const importGraph = async (url) => {
+    // The realm's import of url's graph, its modules' sources made at once (worker.js blobOf): what that throws (a cycle)
+    // is thrown at once, in the caller's frame (AsyncLocalStorage: importCycle evaluates the graph in it). A SyntaxError of
+    // the engine with modules in it only the scan saw: acorn's parse of them says which and why, as V8's (node's) message
+    // would, as it did when it parsed them all (the other engines' messages are their own); none fails: the engine's error.
+    const importGraph = (url) => {
       let p, mine;
       try { p = ctx.host.importModule(url, source); } finally { mine = unchecked.splice(0); }
-      try { return await p; } catch (e) {
+      return !mine.length ? p : p.catch((e) => {
         if (e instanceof SyntaxError) for (const [, src] of mine) try { parseModule(src); } catch (x) { if (x instanceof SyntaxError) throw x; }
         throw e;
-      }
+      });
     };
 
     const g = globalThis;
