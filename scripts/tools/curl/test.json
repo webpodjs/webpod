@@ -323,7 +323,8 @@
         "ca.pem",
         "https://localhost:47812/json"
       ],
-      "hostOnly": true
+      "hostOnly": true,
+      "hostTlsServer": true
     },
     {
       "name": "https-env",
@@ -342,7 +343,8 @@
         "-sS",
         "https://127.0.0.1:47812/hello"
       ],
-      "hostOnly": true
+      "hostOnly": true,
+      "hostTlsServer": true
     },
     {
       "name": "https-untrusted",
@@ -378,7 +380,8 @@
         "-k",
         "https://localhost:47812/hello"
       ],
-      "hostOnly": true
+      "hostOnly": true,
+      "hostTlsServer": true
     },
     {
       "name": "timeout",
