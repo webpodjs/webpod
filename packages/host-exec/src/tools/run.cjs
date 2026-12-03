@@ -81,6 +81,11 @@ module.exports = function run(launcher, command) {
       throw e;
     }
   }
+  // Its memory (the manifest's memoryMB): it starts once the host's budget has room.
+  if (host?.reserve && plan.memoryMB) {
+    const r = host.reserve(plan.memoryMB, command + " (" + plan.pkg.name + "@" + plan.pkg.version + ")");
+    if (r.error) die(75, "webpod: " + r.error);
+  }
   if (plan.abi === "wasix-lite") die(126, command + ": " + plan.pkg.name + " needs webpod's host mode (the wasix-lite abi)");
   Object.assign(process.env, plan.env);
   if (plan.abi === "node") {

@@ -132,6 +132,15 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     }
+    else if (op === "reserve") {
+      // A tool's memoryMB: blocks on ctl for the controller's answer ({ granted } or { error }), when it answers.
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "reserve", mb: x[0], what: x[1] });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, JSON.stringify({ t: x[1], memory: !!boot.memory, ...JSON.parse(td.decode(new Uint8Array(boot.ctl, 12, n).slice())) }) + "\n");
+    }
     else if (op === "killPid") {
       // process.kill of another pid: blocks on ctl for the controller's answer ({ errno }).
       const names = { 0: null, 9: "SIGKILL", 15: "SIGTERM" };

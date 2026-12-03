@@ -1022,6 +1022,35 @@ test("pipe: wraps around a small ring, EOF after close", async () => {
   assert.throws(() => createPipe(100), RangeError);
 });
 
+test("memory: processes that declare theirs share memoryBudgetMB, first come first served; alone, one gets what it asks; a wait past memoryWaitMs fails", async () => {
+  const logs = [];
+  const { pod } = await boot({ memoryBudgetMB: 300, memoryWaitMs: 400, onLog: (_l, t) => logs.push(t) });
+  const t0 = Date.now(), at = () => Date.now() - t0;
+  const run = (args) => pod.exec("node", js(...args)).then((r) => ({ ...JSON.parse(r.stdout.trim().split("\n")[0]), done: at() }));
+  // a (200) holds for 250 ms; b (200) waits for it; c (50) fits next to a, but comes after b: it waits too.
+  const a = run([["reserve", 200, "a"], ["sleep", 250]]);
+  await new Promise((r) => setTimeout(r, 60));
+  const b = run([["reserve", 200, "b"]]);
+  await new Promise((r) => setTimeout(r, 30));
+  const c = run([["reserve", 50, "c"]]);
+  const [ra, rb, rc] = await Promise.all([a, b, c]);
+  assert.deepEqual([ra.granted, rb.granted, rc.granted, ra.memory], [true, true, true, true]);
+  assert.ok(rb.done >= ra.done - 30 && rc.done >= ra.done - 30, JSON.stringify([ra, rb, rc]));
+  // alone above the budget: granted, with a warning
+  const big = await run([["reserve", 900, "big"]]);
+  assert.deepEqual([big.granted, big.over], [true, true]);
+  assert.ok(logs.some((l) => /big takes 900 MB, more than hostExec.memoryBudgetMB \(300\)/.test(l)), logs.join("\n"));
+  // held past memoryWaitMs: the waiter's error says why
+  const hold = run([["reserve", 250, "hold"], ["sleep", 900]]);
+  await new Promise((r) => setTimeout(r, 60));
+  const late = await run([["reserve", 100, "late"]]);
+  assert.match(late.error, /^late needs 100 MB of host memory, and host processes' 300 MB \(hostExec.memoryBudgetMB\) were taken for 0 s: 250 MB by 1 other process$/);
+  assert.equal((await hold).granted, true);
+  // a reserve after one that ended is free again
+  assert.equal((await run([["reserve", 300, "after"]])).granted, true);
+  await pod.dispose();
+});
+
 test("pipe: the bytes written right before the close are read before EOF", async () => {
   const sab = createPipe(8);
   const w = new PipeWriter(sab);

@@ -26,7 +26,9 @@ function indexSources(bytes) {
 
 // maxThreads: at most so many worker_threads threads at once (Workers of their own), others refused as the SDK's
 // controller does (hostExec.maxThreads: 16 by default); unlimited by default.
-export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity } = {}) {
+// memoryBudgetMB, memoryWaitMs: the reserves of tools that declare their memory, as the SDK's controller has
+// them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases.
+export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500 } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -105,6 +107,30 @@ let chain = Promise.resolve(), nextClient = 0;
   // Compiled wasm Modules the processes report, handed to every process started later (as the SDK's controller).
   const wasmModules = {};
   const traces = [];
+  // Reserves: the Workers holding memory and their MB, the waiting ones first come first served.
+  const held = new Map(), memQueue = [];
+  let memUsed = 0;
+  const memFits = (mb) => memUsed + mb <= memoryBudgetMB || held.size === 0;
+  const memGrant = (w, ctl, mb) => { held.set(w, mb); memUsed += mb; answerCtl(ctl, memUsed > memoryBudgetMB ? { granted: true, over: true } : { granted: true }); };
+  const memPump = () => { while (memQueue.length && memFits(memQueue[0].mb)) { const q = memQueue.shift(); clearTimeout(q.timer); memGrant(q.w, q.ctl, q.mb); } };
+  const unreserve = (w) => {
+    const i = memQueue.findIndex((q) => q.w === w);
+    if (i >= 0) clearTimeout(memQueue.splice(i, 1)[0].timer);
+    if (held.has(w)) { memUsed -= held.get(w); held.delete(w); }
+    memPump();
+  };
+  const reserve = (w, ctl, m) => {
+    const mb = Math.max(0, Math.ceil(Number(m.mb) || 0));
+    if (!memQueue.length && memFits(mb)) return memGrant(w, ctl, mb);
+    const timer = setTimeout(() => {
+      const i = memQueue.findIndex((q) => q.w === w);
+      if (i < 0) return;
+      memQueue.splice(i, 1);
+      answerCtl(ctl, { error: (m.what ?? "a host process") + " needs " + mb + " MB of host memory, and host processes' " + memoryBudgetMB + " MB (hostExec.memoryBudgetMB) were taken for " + Math.round(memoryWaitMs / 1000) + " s: " + memUsed + " MB by " + held.size + " other process" + (held.size === 1 ? "" : "es") });
+      memPump();
+    }, memoryWaitMs);
+    memQueue.push({ w, ctl, mb, timer });
+  };
 
   // A host process: boot, then start. sink gets its out/exit messages when it has no port.
   const startNode = async (spec, port, sink) => {
@@ -124,7 +150,7 @@ let chain = Promise.resolve(), nextClient = 0;
       if (dead) return;
       dead = true;
       workers.delete(w);
-      detach(); closeNet(); udp.gone(w); terminate(); w.onmessage = w.onerror = null;
+      detach(); closeNet(); udp.gone(w); unreserve(w); terminate(); w.onmessage = w.onerror = null;
       for (const t of threads.values()) t.then((x) => x.terminate());
       if (spec.thread) return;
       if (kids.get(spec.pid) === w) kids.delete(spec.pid);
@@ -150,6 +176,7 @@ let chain = Promise.resolve(), nextClient = 0;
         answerCtl(ctl, { errno: k ? 0 : 3 });
       }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
+      else if (m.type === "reserve") reserve(w, ctl, m);
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(netId, m, ctl);
       else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r) || answerCtl(ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than ctl" } }));
@@ -184,12 +211,12 @@ let chain = Promise.resolve(), nextClient = 0;
     let detached = false;
     detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
     if (dead) { detach(); return w; }
-    w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
+    w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") { detach(); unreserve(w); } });
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
-    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);

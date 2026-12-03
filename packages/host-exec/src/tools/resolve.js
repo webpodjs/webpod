@@ -4,7 +4,7 @@
 // file) and by spawn-route.js: no imports, no node APIs.
 //   resolveTool({ launcher, command, args, env, cwd }, fs) -> plan
 //     fs: { text(path) -> string | null (null: no such file), exists(path) -> boolean }
-//   plan: { pkg: { name, version, dir }, abi, file, argv, env, needs, guest, guestRun, pinnedBy, missing, error }
+//   plan: { pkg: { name, version, dir }, abi, file, argv, env, needs, guest, guestRun, memoryMB, pinnedBy, missing, error }
 
 /** The scope of webpod's own tool packages: wpm install git is @webpodjs/tool-git. */
 export const SCOPE = "@webpodjs/tool-";
@@ -104,6 +104,8 @@ export function checkManifest(m) {
   if (!guestOk(m.guest)) errs.push(guestMsg);
   if (m.guestRun !== undefined && !GUEST_RUNS.includes(m.guestRun)) errs.push("guestRun: " + GUEST_RUNS.join(", "));
   if (m.shadow !== undefined && typeof m.shadow !== "boolean") errs.push("shadow: a boolean");
+  const mb = (x) => x === undefined || (Number.isInteger(x) && x > 0 && x <= 65536);
+  if (!mb(m.memoryMB)) errs.push("memoryMB: a whole number of MB, 1 to 65536");
   for (const [name, c] of cmds) {
     const at = "command " + name + ": ";
     if (!COMMAND.test(name)) { errs.push(at + "not a command name (" + COMMAND + ")"); continue; }
@@ -121,6 +123,7 @@ export function checkManifest(m) {
     if (!guestOk(c.guest)) errs.push(at + guestMsg);
     if (c.guestRun !== undefined && !GUEST_RUNS.includes(c.guestRun)) errs.push(at + "guestRun: " + GUEST_RUNS.join(", "));
     if (c.shadow !== undefined && typeof c.shadow !== "boolean") errs.push(at + "shadow: a boolean");
+    if (!mb(c.memoryMB)) errs.push(at + "memoryMB: a whole number of MB, 1 to 65536");
   }
   return errs;
 }
@@ -194,7 +197,7 @@ export function guestReason(fields, args) {
 
 /** What running command (args, env, cwd) through the launcher at path launcher (its real path) is. */
 export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" }, fs) {
-  const plan = { pkg: null, abi: null, file: null, argv: null, env: null, needs: {}, guest: null, guestRun: "wasm", pinnedBy: null, missing: null, error: null };
+  const plan = { pkg: null, abi: null, file: null, argv: null, env: null, needs: {}, guest: null, guestRun: "wasm", memoryMB: 0, pinnedBy: null, missing: null, error: null };
   const fail = (code, message) => ((plan.error = { code, message }), plan);
   const marker = readMarker(fs.text(launcher) ?? "");
   if (!marker) return fail(126, launcher + " is not a tool launcher");
@@ -235,6 +238,9 @@ export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" 
   for (const [k, v] of Object.entries({ ...m.env, ...c.env })) plan.env[k] = sub(v);
   plan.needs = { ...m.needs, ...c.needs };
   plan.guestRun = c.guestRun ?? m.guestRun ?? "wasm";
+  // What it holds more than a node process: the host's controller lets it start within its budget.
+  const memoryMB = c.memoryMB ?? m.memoryMB;
+  plan.memoryMB = Number.isInteger(memoryMB) && memoryMB > 0 ? memoryMB : 0;
   const why = guestReason([m.guest, c.guest], args);
   if (why) plan.guest = why + " runs in the guest (" + id.name + "'s manifest)";
   return plan;
