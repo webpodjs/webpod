@@ -17,9 +17,26 @@ Object.assign(impls, {
       for (let i = 0; i < len; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
       return s;
     };
+    // node 22's http_parser is llhttp 9, which takes no \t, \f nor byte from 0x80 in a request's URL (HPE_INVALID_URL,
+    // insecureHTTPParser or not); this build of llhttp 8 takes them, but in its scheme and server from 0x80: those are
+    // refused here as llhttp 9 does, its reasons and positions. urlPart: where in the URL its next byte is.
+    const URL_REASON = { path: "Invalid char in url path", query: "Invalid char in url query", fragment: "Invalid char in url fragment start" };
+    // llhttp 9's refusal of byte c at part: [reason, how far on it says it stopped], or null (\t and \f a byte on,
+    // anywhere but between the slashes of "://", which is llhttp 8's "Unexpected char in url schema" as 9's).
+    const refused = (part, c) => ((c === 9 || c === 12) && part !== "slash" ? ["Invalid characters in url", 1] : c >= 0x80 && URL_REASON[part] ? [URL_REASON[part], 0] : null);
+    const URL_NEXT = {
+      start: (c) => (c === 0x2f || c === 0x2a ? "path" : "schema"),
+      schema: (c) => (c === 0x3a ? "colon" : "schema"),
+      colon: (c) => (c === 0x2f ? "slash" : "server"),
+      slash: () => "server",
+      server: (c) => (c === 0x2f ? "path" : c === 0x3f ? "query" : c === 0x23 ? "fragment" : "server"),
+      path: (c) => (c === 0x3f ? "query" : c === 0x23 ? "fragment" : "path"),
+      query: (c) => (c === 0x23 ? "fragment" : "query"),
+      fragment: () => "fragment",
+    };
     const env = {
       wasm_on_message_begin: () => current.onMessageBegin(),
-      wasm_on_url: (p, at, len) => { current.url += text(at, len); return 0; },
+      wasm_on_url: (p, at, len) => { current.url += text(at, len); return current.checkUrl(at, len); },
       wasm_on_status: (p, at, len) => { current.statusMessage += text(at, len); return 0; },
       wasm_on_header_field: (p, at, len) => current.onField(text(at, len)),
       wasm_on_header_value: (p, at, len) => { current.inField = false; current.value += text(at, len); return 0; },
@@ -30,7 +47,7 @@ Object.assign(impls, {
     const compile = () => new WebAssembly.Module(Uint8Array.from(atob(llhttpWasmBase64), (c) => c.charCodeAt(0)));
     const module = () => ctx.host.wasmModule?.("llhttp", compile) ?? compile();
     const llhttp = () => (inst ??= new WebAssembly.Instance(module(), { env })).exports;
-    const ERR = { OK: 0, PAUSED: 21, PAUSED_UPGRADE: 22 };
+    const ERR = { OK: 0, INVALID_URL: 7, PAUSED: 21, PAUSED_UPGRADE: 22 };
     const methods = b.methods ?? [];
     // llhttp's method enum is ordered as allMethods; node reports the index into methods.
     const allMethods = b.allMethods ?? methods;
@@ -54,7 +71,31 @@ Object.assign(impls, {
         this.lastMessageStart = performance.now();
         this.list?.add(this, true);
       }
-      resetMessage() { this.url = ""; this.statusMessage = ""; this.fields = []; this.field = ""; this.value = ""; this.inField = false; }
+      resetMessage() { this.url = ""; this.urlPart = "start"; this.statusMessage = ""; this.fields = []; this.field = ""; this.value = ""; this.inField = false; }
+      /** 0, or -1 (llhttp stops) at the first byte of the URL's piece at `at` llhttp 9 refuses. */
+      checkUrl(at, len) {
+        const u = piece(at, len);
+        for (let i = 0; i < len; i++) {
+          const r = refused(this.urlPart, u[i]);
+          if (r) { this.urlError = { reason: r[0], pos: at - buf + i + r[1] }; return -1; }
+          this.urlPart = URL_NEXT[this.urlPart](u[i]);
+        }
+        return 0;
+      }
+      /** Where llhttp 8 refused the URL itself (at end of data): llhttp 9's refusal of a byte before (llhttp 8 gives its
+       * callback the URL's piece only at the URL's end, or the data's) or of that one, or null. The URL starts after the
+       * method's space, else it went on from the data before. */
+      urlRefusal(data, end) {
+        let i = end - 1;
+        while (i >= 0 && data[i] !== 0x20) i--;
+        let part = i >= 0 ? "start" : this.urlPart;
+        for (let k = i + 1; k <= end; k++) {
+          const r = refused(part, data[k]);
+          if (r) return { reason: r[0], pos: k + r[1] };
+          part = URL_NEXT[part](data[k]);
+        }
+        return null;
+      }
       onMessageBegin() {
         this.list?.remove(this);
         this.headersCompleted = false;
@@ -115,9 +156,15 @@ Object.assign(impls, {
         if (ret === ERR.OK) return data.length;
         if (ret === ERR.PAUSED_UPGRADE) { l.llhttp_resume_after_upgrade(this.ptr); return pos - buf; }
         if (ret === ERR.PAUSED) return pos - buf;
+        if (!this.urlError && ret === ERR.INVALID_URL && pos) this.urlError = this.urlRefusal(data, pos - buf);
         return this.error(ret, pos ? pos - buf : 0);
       }
       error(ret, bytesParsed) {
+        if (this.urlError) {
+          const { reason, pos } = this.urlError;
+          this.urlError = null;
+          return Object.assign(new Error("Parse Error: " + reason), { bytesParsed: pos, code: "HPE_INVALID_URL", reason });
+        }
         const l = llhttp();
         const name = this.cstr(l.llhttp_errno_name(ret));
         const reason = this.cstr(l.llhttp_get_error_reason(this.ptr));
