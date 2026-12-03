@@ -38,6 +38,16 @@ every commit.
   alone whatever it asks; past `hostExec.memoryWaitMs` (120 s) it exits 75 and says why. Node processes declare
   none: `maxProcesses` limits them as before.
 
+- **Host processes: wasm programs on a light WASI runner**: a host process's child that is a wasm program
+  (an executable WASI module, or a tool launcher whose plan, wpm's runner's `resolveTool` with the project's pin, is a
+  command of `abi: "wasip1"` needing nothing but stdin) runs on `dist/wasi-worker.js`, a Worker without node's lib, instead
+  of a host node process running the launcher: `git --version` (git 2.52 wasm32-wasip1) took 256 ms in Chromium, 320 ms
+  in Firefox and 255 ms in WebKit, now 25, 48 and 33 ms; about 4 MB a process where node's was about 48 MB. Exit codes,
+  stdin and fds 0 to 2's types, kills as node:wasi's in a node child; the manifest's `memoryMB` reserved first;
+  `WEBPOD_LOCK_OWNER` the process's own (host-lock.js's owner); a trap is SIGABRT; a module that needs more than WASI
+  preview1 runs in the guest. What the plan does not give it (a missing version, the manifest's guest arguments) is
+  the launcher's, as before. `WEBPOD_WASI=0` in the child's environment: as before.
+
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
