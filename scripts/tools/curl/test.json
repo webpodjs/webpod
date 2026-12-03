@@ -1,0 +1,423 @@
+{
+  "files": {
+    "a.txt": "hello from a file\n",
+    "server.cjs": "// The cases' server (serve): HTTP on 127.0.0.1:47811, HTTPS on 127.0.0.1:47812 (srv.pem, of ca.pem), HTTP on the unix\n// socket srv.sock; no Date header, so that each answer is the same every time.\nconst http = require(\"http\"), https = require(\"https\"), fs = require(\"fs\"), zlib = require(\"zlib\"), crypto = require(\"crypto\");\nconst big = Buffer.alloc(1 << 20);\nfor (let i = 0; i < big.length; i++) big[i] = (i * 7 + (i >> 16)) & 255;\nfunction handle(req, res) {\n  res.sendDate = false;\n  const body = [];\n  req.on(\"data\", (d) => body.push(d));\n  req.on(\"end\", () => {\n    const b = Buffer.concat(body), u = new URL(req.url, \"http://x\");\n    const text = (code, s, type = \"text/plain\") => { res.writeHead(code, { \"Content-Type\": type, \"Content-Length\": Buffer.byteLength(s) }); res.end(s); };\n    switch (u.pathname) {\n      case \"/hello\": return text(200, \"hello\\n\");\n      case \"/json\": return text(200, JSON.stringify({ ok: true, list: [1, 2, 3] }) + \"\\n\", \"application/json\");\n      case \"/echo\": return text(200, req.method + \" \" + (req.headers[\"content-type\"] ?? \"-\") + \" \" + b.length + \"\\n\" + b.toString() + \"\\n\");\n      case \"/redirect\": res.writeHead(302, { Location: \"/hello\", \"Content-Length\": 0 }); return res.end();\n      case \"/gzip\": { const z = zlib.gzipSync(\"compressed hello\\n\".repeat(100)); res.writeHead(200, { \"Content-Type\": \"text/plain\", \"Content-Encoding\": \"gzip\", \"Content-Length\": z.length }); return res.end(z); }\n      case \"/big\": res.writeHead(200, { \"Content-Type\": \"application/octet-stream\", \"Content-Length\": big.length }); return res.end(big);\n      case \"/headers\": return text(200, [\"host\", \"user-agent\", \"accept\", \"x-test\", \"cookie\"].filter((h) => req.headers[h] !== undefined).map((h) => h + \": \" + req.headers[h]).join(\"\\n\") + \"\\n\");\n      case \"/cookie\": res.writeHead(200, { \"Set-Cookie\": \"session=abc123; Path=/\", \"Content-Type\": \"text/plain\", \"Content-Length\": 4 }); return res.end(\"set\\n\");\n      case \"/slow\": return setTimeout(() => text(200, \"late\\n\"), 3000);\n      default: return text(404, \"not found\\n\");\n    }\n  });\n}\nhttp.createServer(handle).listen(47811, \"127.0.0.1\");\nhttps.createServer({ key: fs.readFileSync(\"srv.key\"), cert: fs.readFileSync(\"srv.pem\") }, handle).listen(47812, \"127.0.0.1\");\ntry { fs.unlinkSync(\"srv.sock\"); } catch {}\nhttp.createServer(handle).listen(\"srv.sock\");\n",
+    "sum.cjs": "// sha256 and size of a file the case downloaded\nconst fs = require(\"fs\");\nconst b = fs.readFileSync(process.argv[2]);\nconsole.log(b.length, require(\"crypto\").createHash(\"sha256\").update(b).digest(\"hex\"));\n",
+    "ca.pem": "-----BEGIN CERTIFICATE-----\nMIIBnjCCAUOgAwIBAgIUHtQb5wKeQ4TW0NxqdnQKci5PD+AwCgYIKoZIzj0EAwIw\nIzEhMB8GA1UEAwwYd2VicG9kIHRvb2wtY3VybCB0ZXN0IENBMCAXDTI2MTIwMzEw\nMDcwNloYDzIxMjYxMTA5MTAwNzA2WjAjMSEwHwYDVQQDDBh3ZWJwb2QgdG9vbC1j\ndXJsIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR0Mse4qQYvF8vg\nrORc+628F2pJdaB9wuDiKgCQAxaUrQOxkIY5mv/0uBWLJQ7kb321BjMJX0Htdlqg\njxWowAU1o1MwUTAdBgNVHQ4EFgQUEAWW73zs2QhjKjfdeRRlonYgtKIwHwYDVR0j\nBBgwFoAUEAWW73zs2QhjKjfdeRRlonYgtKIwDwYDVR0TAQH/BAUwAwEB/zAKBggq\nhkjOPQQDAgNJADBGAiEAr/2bthNFEGTO08R1coXT6u+SEcSPTq82HOMVtJkEGeMC\nIQC9MfMwIh4B9L+cD5b715Y9MhNnmUCU3QaLU886rVkqJQ==\n-----END CERTIFICATE-----\n",
+    "srv.pem": "-----BEGIN CERTIFICATE-----\nMIIBpTCCAUygAwIBAgIBATAKBggqhkjOPQQDAjAjMSEwHwYDVQQDDBh3ZWJwb2Qg\ndG9vbC1jdXJsIHRlc3QgQ0EwIBcNMjYxMjAzMTAwNzA2WhgPMjEyNjExMDkxMDA3\nMDZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABJqAFLwxiRXqqkUEEIADw5m8Fcxff4G9pVER/IAUyiB8aeygIXQxV9DpW/8M\nrtPtOh6KVv51kiyx4bIPo5rnTjqjfjB8MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcE\nfwAAATAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBTC\n1Erw23RsEcoMQpKRI45dcYTPpzAfBgNVHSMEGDAWgBQQBZbvfOzZCGMqN915FGWi\ndiC0ojAKBggqhkjOPQQDAgNHADBEAiA7p3a7dPyAyC3+4GDbGPYAl8zSLHXKsLob\nZyORNNSwpAIgFyM5LCzJyJ3v4vGCtWkPJD9cdqrZmCxoHb323D6MvLw=\n-----END CERTIFICATE-----\n",
+    "srv.key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgjJ9YEMRzJ9hEOxBB\nb/lJerOZ9mKmoMm3XRmZDan91PyhRANCAASagBS8MYkV6qpFBBCAA8OZvBXMX3+B\nvaVREfyAFMogfGnsoCF0MVfQ6Vv/DK7T7Toeilb+dZIsseGyD6Oa5046\n-----END PRIVATE KEY-----\n"
+  },
+  "cases": [
+    {
+      "name": "help",
+      "cmd": [
+        "curl",
+        "--help",
+        "all"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "get",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "http://127.0.0.1:47811/hello"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "include",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-i",
+        "http://127.0.0.1:47811/json"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "head",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-I",
+        "http://127.0.0.1:47811/hello"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "post-form",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-d",
+        "a=1&b=two",
+        "http://127.0.0.1:47811/echo"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "post-stdin",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
+        "http://127.0.0.1:47811/echo"
+      ],
+      "stdin": "{\"from\": \"stdin\"}",
+      "hostOnly": true
+    },
+    {
+      "name": "put-file",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-T",
+        "a.txt",
+        "http://127.0.0.1:47811/echo"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "redirect",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-L",
+        "http://127.0.0.1:47811/redirect"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "write-out",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-o",
+        "/dev/null",
+        "-L",
+        "-w",
+        "%{http_code} %{content_type} %{size_download} %{num_redirects} %{url_effective}\\n",
+        "http://127.0.0.1:47811/redirect"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "compressed",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "--compressed",
+        "-w",
+        "%{size_download}\\n",
+        "http://127.0.0.1:47811/gzip"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "big",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "before": [
+        [
+          "curl",
+          "-sS",
+          "-o",
+          "big.bin",
+          "http://127.0.0.1:47811/big"
+        ]
+      ],
+      "cmd": [
+        "node",
+        "sum.cjs",
+        "big.bin"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "headers",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-H",
+        "X-Test: yes",
+        "http://127.0.0.1:47811/headers"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "cookies",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "before": [
+        [
+          "curl",
+          "-sS",
+          "-o",
+          "/dev/null",
+          "-c",
+          "jar.txt",
+          "http://127.0.0.1:47811/cookie"
+        ]
+      ],
+      "cmd": [
+        "curl",
+        "-sS",
+        "-b",
+        "jar.txt",
+        "http://127.0.0.1:47811/headers"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "fail-404",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-f",
+        "http://127.0.0.1:47811/nothing"
+      ],
+      "stderr": true,
+      "hostOnly": true
+    },
+    {
+      "name": "resolve-option",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "--resolve",
+        "example.test:47811:127.0.0.1",
+        "http://example.test:47811/hello"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "unix-socket",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "--unix-socket",
+        "srv.sock",
+        "http://x/hello"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "https",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "--cacert",
+        "ca.pem",
+        "https://localhost:47812/json"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "https-env",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "env": {
+        "SSL_CERT_FILE": "${dir}/ca.pem"
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "https://127.0.0.1:47812/hello"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "https-untrusted",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "--cacert",
+        "a.txt",
+        "https://localhost:47812/hello"
+      ],
+      "compare": "code",
+      "hostOnly": true
+    },
+    {
+      "name": "https-insecure",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "-k",
+        "https://localhost:47812/hello"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "timeout",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47811
+      },
+      "cmd": [
+        "curl",
+        "-sS",
+        "--max-time",
+        "1",
+        "http://127.0.0.1:47811/slow"
+      ],
+      "compare": "code",
+      "hostOnly": true
+    },
+    {
+      "name": "refused",
+      "cmd": [
+        "curl",
+        "-sS",
+        "http://127.0.0.1:47819/"
+      ],
+      "compare": "code",
+      "hostOnly": true
+    },
+    {
+      "name": "bad-protocol",
+      "cmd": [
+        "curl",
+        "-sS",
+        "htp://127.0.0.1/"
+      ],
+      "stderr": true,
+      "hostOnly": true
+    }
+  ]
+}
