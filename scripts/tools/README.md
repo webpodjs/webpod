@@ -116,10 +116,10 @@ ports are the pod's).
   and exported, at most 1 GiB: a tool that needs more gives its own `-Wl,--max-memory` after), and `setup_common_threads`
   (after `setup_common`): `$CRT_CWD_THREADS`, `$WEBPOD_POSIX_THREADS`, `$WEBPOD_WASIX_THREADS` and
   `$WEBPOD_WASIX_THREADS_LIBS`, the same sources built for it (a shared memory takes no object without atomics), with
-  `_REENTRANT`'s state: the dispositions, the timer, popen's children and the cwd under locks; the signal mask, the
-  signals held and `h_errno` a thread's, and a new thread's mask its creator's (`common/webpod-wasix-thread.c`,
-  `-Wl,--wrap=pthread_create`). The single-threaded objects are what they were. wasi-libc's threads have no
-  `pthread_exit` (no unwinding without Wasm exceptions): a thread ends by returning.
+  `_REENTRANT`'s state: the dispositions, the timer, popen's children, mmap's mappings and the cwd under locks; the
+  signal mask, the signals held and `h_errno` a thread's, and a new thread's mask its creator's
+  (`common/webpod-wasix-thread.c`, `-Wl,--wrap=pthread_create`). The single-threaded objects are what they were.
+  wasi-libc's threads have no `pthread_exit` (no unwinding without Wasm exceptions): a thread ends by returning.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.
 
