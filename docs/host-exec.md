@@ -545,6 +545,9 @@ The task that closes one updates this list when it is merged:
   The modules the engine evaluates after the cycle's first module ran and before its last (they run from stubs too)
   share its error: where one of them throws, `require()` of another the graph did not get to throws that error, where
   node's evaluates it (`import()` of it does).
+- AsyncLocalStorage: each module of an `import()`'s graph starts in the import's context (`als.run(store, =>
+  import(url))`): a module whose top level calls `als.enterWith(other)` has that store for itself and what it calls,
+  not for the graph's modules evaluated after it, which see the import's store where node's see `other`.
 
 - Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
 - A program the guest's shell starts with its stdin from a file (`rg x < in.txt`) or a character device other than
