@@ -16,15 +16,22 @@ import type { Page } from '@playwright/test';
 // scripts/stage-tools.sh (images/node-fast, tools/tree.bin: npm's tree with wpm, tools/pkgs/: the packages) in one
 // WEBPOD_E2E_ROOTS. A registry (a port of each test worker's) serves tools/pkgs/'s packages with CORS; host processes
 // reach it as echo.webpod.test, which the browsers map to loopback (playwright.config.ts).
+// WEBPOD_E2E_TOOLS_NPM=1: the packages published on npm instead, from registry.npmjs.org through the net Worker's
+// fetch, as a user's pod gets them (wpm install <name>; the lazy install with the registry's integrity), and the npm
+// cases at the end (a project's pins and their integrity, a registry that fails or is slow); tools/pkgs/ is not needed.
+const npm = process.env.WEBPOD_E2E_TOOLS_NPM === '1';
+const NPM_REGISTRY = 'https://registry.npmjs.org/';
 const roots = (process.env.WEBPOD_E2E_ROOTS ?? '').split(delimiter).filter(Boolean);
-const toolsRoot = roots.map((r) => join(r, 'tools')).find((d) => existsSync(join(d, 'pkgs', 'pkgs.json')));
+const toolsRoot = roots.map((r) => join(r, 'tools')).find((d) => existsSync(join(d, npm ? 'tree.bin' : join('pkgs', 'pkgs.json'))));
 const hostBuilt = existsSync(new URL('../../host-exec/dist/worker.js', import.meta.url));
 // The node image too (scripts/stage-tools.sh's fifth argument): no host shares.
 const nodeImage = roots.some((r) => existsSync(join(r, 'images', 'node', 'root.erofs')));
-const pkgs: string[] = toolsRoot ? JSON.parse(readFileSync(join(toolsRoot, 'pkgs', 'pkgs.json'), 'utf8')) : [];
+const pkgs: string[] = toolsRoot && !npm ? JSON.parse(readFileSync(join(toolsRoot, 'pkgs', 'pkgs.json'), 'utf8')) : [];
 
-/** The package file of @webpodjs/tool-<name> in tools/pkgs/, or undefined (the test skips). */
-const pkgOf = (name: string) => pkgs.find((f) => f.startsWith(`webpodjs-tool-${name}-`));
+/** The package file of @webpodjs/tool-<name> in tools/pkgs/, or undefined (the test skips); with npm, its name. */
+const pkgOf = (name: string) => (npm ? `@webpodjs/tool-${name}` : pkgs.find((f) => f.startsWith(`webpodjs-tool-${name}-`)));
+/** A version's metadata on npm (its dist: tarball, integrity). */
+const npmMeta = async (name: string, spec = 'latest') => (await (await fetch(NPM_REGISTRY + name.replace('/', '%2f') + '/' + spec)).json()) as { version: string; dist: { integrity: string; tarball: string } };
 const skipUnless = (...names: string[]) => {
   test.skip(!process.env.WEBPOD_E2E_POD || !toolsRoot, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh and scripts/stage-tools.sh');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
@@ -38,7 +45,8 @@ let registry: Server | undefined;
 let REGISTRY = '';
 const registryHits: string[] = [];
 test.beforeAll(async () => {
-  if (!toolsRoot) return;
+  if (npm) REGISTRY = NPM_REGISTRY;
+  if (!toolsRoot || npm) return;
   const meta = new Map<string, { name: string; versions: Record<string, unknown>; latest: string }>();
   const files = new Map<string, Buffer>();
   for (const f of pkgs) {
@@ -135,8 +143,9 @@ async function bootPod(page: Page, { net = true, query = '', image = 'node-fast'
   // Until cmd exits 0 in the guest (a server's port answers), up to 90 s.
   const until = async (cmd: string) => (await sh('for i in $(seq 1 450); do ' + cmd + ' >/dev/null 2>&1 && echo up && exit 0; sleep 0.2; done; echo down')).out.trim();
   const install = async (...names: string[]) => {
-    for (const n of names) await page.evaluate((f) => (window as any).__t.put(f), pkgOf(n)!);
-    const r = await sh('wpm install ' + names.map((n) => './pkgs/' + pkgOf(n)).join(' '));
+    // (npm: by its short name, as a user types it)
+    if (!npm) for (const n of names) await page.evaluate((f) => (window as any).__t.put(f), pkgOf(n)!);
+    const r = await sh('wpm install ' + names.map((n) => (npm ? n : './pkgs/' + pkgOf(n))).join(' '));
     expect(r.code, r.out).toBe(0);
     return r.out;
   };
@@ -325,8 +334,10 @@ test('php: -r, a script, and php -S reached by the guest, pod.fetch and a previe
 test('lazy install: pod.tools.register writes launchers, the first run downloads the package, and without the network says so (69)', async ({ page }) => {
   skipUnless('jq');
   test.setTimeout(300_000);
-  const file = pkgOf('jq')!, bytes = readFileSync(join(toolsRoot!, 'pkgs', file));
-  const lock = { name: '@webpodjs/tool-jq', version: /^webpodjs-tool-jq-(.+)\.tgz$/.exec(file)![1], integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'), commands: ['jq'] };
+  const file = pkgOf('jq')!, meta = npm ? await npmMeta(file) : null, bytes = npm ? null : readFileSync(join(toolsRoot!, 'pkgs', file));
+  const lock = meta
+    ? { name: file, version: meta.version, integrity: meta.dist.integrity, commands: ['jq'] }
+    : { name: '@webpodjs/tool-jq', version: /^webpodjs-tool-jq-(.+)\.tgz$/.exec(file)![1], integrity: 'sha512-' + createHash('sha512').update(bytes!).digest('base64'), commands: ['jq'] };
   const register = () => page.evaluate((l) => (window as any).__pod.tools.register([l]), lock);
   // online: registered, then downloaded by its first run (from the registry here)
   let pod = await bootPod(page);
@@ -341,7 +352,8 @@ test('lazy install: pod.tools.register writes launchers, the first run downloads
   expect(registered).toEqual([expect.objectContaining({ name: lock.name, version: lock.version, commands: ['jq'], lazy: lock.integrity })]);
   expect(before.out).toContain(lock.name + '@' + lock.version + ' (not downloaded yet)');
   expect(first).toEqual({ code: 0, out: '[2,3]\n' });
-  expect(fetched).toContain('/' + file);
+  // (from npm: what the page fetches is not seen here)
+  if (!npm) expect(fetched).toContain('/' + file);
   expect(after.out).not.toContain('not downloaded yet');
   expect(second).toEqual({ code: 0, out: '1\n' });
   // offline (no net Worker): the first run fails, saying why
@@ -453,11 +465,11 @@ test('node image: wpm runs in the guest, where its packages are, and so do its t
   test.skip(!nodeImage, 'no images/node in WEBPOD_E2E_ROOTS (scripts/stage-tools.sh, its fifth argument)');
   test.setTimeout(600_000);
   const { sh } = await bootPod(page, { image: 'node' });
-  const tools = await page.evaluate(async ([rg, git]) => {
+  const tools = await page.evaluate(async ([rg, git, fromNpm]) => {
     const w = window as any, pod = w.__pod;
-    const installed = (await pod.tools.install([await w.__t.put(rg), await w.__t.put(git)])).map((p: { name: string }) => p.name);
+    const installed = (await pod.tools.install(fromNpm ? [rg, git] : [await w.__t.put(rg), await w.__t.put(git)])).map((p: { name: string }) => p.name);
     return { installed, list: (await pod.tools.list()).map((p: { name: string }) => p.name), which: (await pod.tools.which('rg'))?.package };
-  }, [pkgOf('ripgrep')!, pkgOf('git')!]);
+  }, [pkgOf('ripgrep')!, pkgOf('git')!, npm] as const);
   const runs: Record<string, Run> = {};
   for (const [k, cmd] of Object.entries({
     list: 'wpm list --json | node -p "JSON.parse(require(\'fs\').readFileSync(0)).list.map((p) => p.name).join(\' \')"',
@@ -469,4 +481,69 @@ test('node image: wpm runs in the guest, where its packages are, and so do its t
   expect(runs.list).toEqual({ code: 0, out: '@webpodjs/tool-git @webpodjs/tool-ripgrep\n' });
   expect(runs.rg).toEqual({ code: 0, out: 'a needle\n' });
   expect(runs.git.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\nexit=127\n$/);
+});
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+//, npm only: a project's.webpod/tools.json pins a version with its integrity (the registry's): wpm install, with no
+// spec or the package's name alone, installs that one; a pin whose integrity is another package's is refused, saying so,
+// and installs nothing.
+test('npm: a project\'s pins and their integrity', async ({ page }) => {
+  test.skip(!npm, 'set WEBPOD_E2E_TOOLS_NPM=1 (registry.npmjs.org)');
+  skipUnless('jq');
+  test.setTimeout(300_000);
+  const [jq, git] = await Promise.all([npmMeta('@webpodjs/tool-jq'), npmMeta('@webpodjs/tool-git')]);
+  const { sh } = await bootPod(page);
+  const pin = (dir: string, integrity: string) => sh(`mkdir -p ${dir}/.webpod && printf '%s' '${JSON.stringify({ tools: { jq: { version: jq.version, integrity } } })}' > ${dir}/.webpod/tools.json`);
+  await pin('good', jq.dist.integrity);
+  await pin('bad', git.dist.integrity);
+  const runs: Record<string, Run> = {};
+  for (const [k, cmd] of Object.entries({
+    bad: 'cd bad && wpm install; echo exit=$?; wpm list',
+    badName: 'cd bad && wpm install jq; echo exit=$?',
+    good: "cd good && wpm install && wpm which jq && echo '[1]' | jq -c .",
+    name: 'cd good && wpm install jq',
+  })) runs[k] = await sh(cmd);
+  console.log(JSON.stringify(runs));
+  const refused = `the registry's integrity is ${esc(jq.dist.integrity)}, not the expected ${esc(git.dist.integrity)}\nexit=1\n`;
+  expect(runs.bad.out).toMatch(new RegExp(refused + 'no tools in '));
+  expect(runs.badName.out).toMatch(new RegExp(refused + '$'));
+  expect(runs.good.out).toMatch(new RegExp(`^installed @webpodjs/tool-jq@${esc(jq.version)}: jq\njq: @webpodjs/tool-jq@${esc(jq.version)} .*\\(pinned by [^)]*good/\\.webpod/tools\\.json\\)\n\\[1\\]\n$`));
+  expect(runs.name).toEqual({ code: 0, out: `installed @webpodjs/tool-jq@${jq.version}: jq\n` });
+});
+
+//, npm only: the registry unreachable (the page's fetch fails), answering 503, or slow (4 s a request), as the
+// page's network has it (the net Worker's fetch, which the browser context routes here).
+test('npm: a registry that fails, answers 503, or is slow', async ({ page }) => {
+  test.skip(!npm, 'set WEBPOD_E2E_TOOLS_NPM=1 (registry.npmjs.org)');
+  skipUnless('jq');
+  test.setTimeout(300_000);
+  let mode = 'fail', routed = 0;
+  await page.context().route(NPM_REGISTRY + '**', async (route) => {
+    routed++;
+    if (mode === 'fail') return route.abort('connectionfailed');
+    if (mode === '503') return route.fulfill({ status: 503, body: 'busy', headers: { 'access-control-allow-origin': '*' } });
+    await new Promise((ok) => setTimeout(ok, 4000));
+    return route.continue();
+  });
+  const { sh } = await bootPod(page);
+  const meta = await npmMeta('@webpodjs/tool-jq');
+  await page.evaluate((l) => (window as any).__pod.tools.register([l]), { name: '@webpodjs/tool-jq', version: meta.version, integrity: meta.dist.integrity, commands: ['jq'] });
+  const runs: Record<string, Run> = {};
+  runs.fail = await sh('wpm install jq; echo exit=$?');
+  test.skip(routed === 0, "this browser's routes do not see a Worker's fetch");
+  runs.lazy = await sh('jq -n 1; echo exit=$?');
+  mode = '503';
+  runs.busy = await sh('wpm install jq; echo exit=$?');
+  mode = 'slow';
+  const t0 = Date.now();
+  runs.slow = await sh('wpm install jq && jq -n 1');
+  const slowMs = Date.now() - t0;
+  console.log(JSON.stringify({ runs, slowMs, routed }));
+  const latest = 'https://registry\\.npmjs\\.org/@webpodjs%2ftool-jq/latest';
+  expect(runs.fail.out).toMatch(new RegExp(`^wpm: ${latest}: HTTP 502 Bad Gateway \\(webpod network: [^\\n]+\\)\\nexit=1\\n$`));
+  expect(runs.lazy.out).toMatch(new RegExp(`^jq: @webpodjs/tool-jq@${esc(meta.version)} is not downloaded yet, and downloading it failed \\(it needs the network\\)[^\\n]*\\nexit=69\\n$`));
+  expect(runs.busy.out).toMatch(new RegExp(`^wpm: ${latest}: HTTP 503[^\\n]*\\nexit=1\\n$`));
+  expect(runs.slow).toEqual({ code: 0, out: `installed @webpodjs/tool-jq@${meta.version}: jq\n1\n` });
+  expect(slowMs).toBeGreaterThan(8000);
 });

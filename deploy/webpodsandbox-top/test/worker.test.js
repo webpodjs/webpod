@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import worker, { previewHost, versionFile } from "../src/worker.js";
+import { headersFor } from "../headers.mjs";
 
 const id = "0123456789abcdef0123456789abcdef";
 
@@ -39,10 +40,10 @@ test("what the static assets do not have: 404 pages, embeddable; 405 for other m
   assert.equal((await get(`${id}.webpodsandbox.top`, "/v0.2.0/preview-relay.html", "POST")).status, 405);
 });
 
-// _headers as rules: a path pattern, then its indented headers.
-const headerRules = () => {
+// _headers (or the text of one) as rules: a path pattern, then its indented headers.
+const headerRules = (text = readFileSync(new URL("../_headers", import.meta.url), "utf8")) => {
   const rules = [];
-  for (const l of readFileSync(new URL("../_headers", import.meta.url), "utf8").split("\n")) {
+  for (const l of text.split("\n")) {
     if (!l || l.startsWith("#")) continue;
     if (!/^\s/.test(l)) rules.push({ path: l, headers: {} });
     else {
@@ -62,11 +63,15 @@ test("_headers gives the static assets the Worker's headers and a day of cache",
   assert.equal(all.headers["Cache-Control"], "public, max-age=86400");
 });
 
-test("_headers lets each version's preview worker take the scope / (previews at the origin's root)", () => {
-  const sw = headerRules().filter((r) => r.headers["Service-Worker-Allowed"]);
-  assert.deepEqual(sw, [{ path: "/*/preview-serviceworker.js", headers: { "Service-Worker-Allowed": "/" } }]);
-  // The pattern (a splat: any characters) matches the worker of every version directory, and nothing else.
-  const re = new RegExp("^" + sw[0].path.replace(/[.]/g, "\\.").replace("*", ".*") + "$");
-  for (const p of ["/v0.3.0/preview-serviceworker.js", "/v0.3.0-rc.1/preview-serviceworker.js"]) assert.ok(re.test(p), p);
-  for (const p of ["/v0.3.0/preview-relay.js", "/v0.3.0/preview-relay.html", "/preview-serviceworker.js"]) assert.ok(!re.test(p), p);
+test("_headers lets the preview worker of each version from 0.3.0 on take the scope / (previews at the origin's root); older versions' headers stay", () => {
+  // _headers itself has no such rule: build.sh adds one a version (headers.mjs).
+  assert.deepEqual(headerRules().filter((r) => r.headers["Service-Worker-Allowed"]), []);
+  const base = readFileSync(new URL("../_headers", import.meta.url), "utf8");
+  const built = headersFor(base, ["0.1.1", "0.2.4", "0.2.5", "0.3.0-dev.5", "0.3.0", "0.10.1", "1.0.0"]);
+  assert.ok(built.startsWith(base.trimEnd()));
+  const rules = headerRules(built).filter((r) => r.headers["Service-Worker-Allowed"]);
+  assert.deepEqual(rules.map((r) => r.path), ["/v0.3.0-dev.5/preview-serviceworker.js", "/v0.3.0/preview-serviceworker.js", "/v0.10.1/preview-serviceworker.js", "/v1.0.0/preview-serviceworker.js"]);
+  for (const r of rules) assert.deepEqual(r.headers, { "Service-Worker-Allowed": "/" });
+  // The /* rule is unchanged, and first.
+  assert.deepEqual(headerRules(built)[0], headerRules()[0]);
 });
