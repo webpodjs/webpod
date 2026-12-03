@@ -194,6 +194,40 @@ test("large output is streamed with backpressure", { skip }, () =>
     assert.equal((await p.exit).code, 0);
   }));
 
+test("output nothing reads does not hold a guest process; a reader that does not read does", { skip }, () =>
+  withPod(async (pod) => {
+    const MiB = 1 << 20;
+    const deadline = (p, ms) => {
+      let timer;
+      return Promise.race([p, new Promise((r) => (timer = setTimeout(() => r("waits"), ms)))]).finally(() => clearTimeout(timer));
+    };
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      const p = pod.spawn("head", ["-c", "5000000", "/dev/zero"]);
+      assert.deepEqual(await deadline(p.exit, 10000), { code: 0, signal: null, dropped: { stdout: 5000000 - MiB, stderr: 0 } });
+      let n = 0;
+      for await (const c of p.stdout) n += c.length;
+      assert.equal(n, MiB);
+      // stdout read, stderr not: stderr does not hold it.
+      const q = pod.spawn("sh", ["-c", "head -c 3000000 /dev/zero >&2; echo out"]);
+      assert.equal(await new Response(q.stdout).text(), "out\n");
+      assert.deepEqual(await deadline(q.exit, 10000), { code: 0, signal: null, dropped: { stdout: 0, stderr: 3000000 - MiB } });
+    } finally {
+      console.warn = warn;
+    }
+    // A reader that does not read: the process waits (outputBuffer, then the agent's window and the pipe), then goes on.
+    const r = pod.spawn("sh", ["-c", "head -c 3000000 /dev/zero; echo done >&2"]);
+    const reader = r.stdout.getReader();
+    const err = new Response(r.stderr).text();
+    assert.equal(await deadline(r.exit, 500), "waits");
+    let n = 0;
+    for (let x = await reader.read(); !x.done; x = await reader.read()) n += x.value.length;
+    assert.equal(n, 3000000);
+    assert.equal(await err, "done\n");
+    assert.deepEqual(await r.exit, { code: 0, signal: null });
+  }));
+
 test("pty: size, resize, interactive stdin (RT-012)", { skip }, () =>
   withPod(async (pod) => {
     const p = pod.spawn("sh", ["-c", "stty size; read x; stty size; echo got $x"], { pty: { cols: 100, rows: 30 } });

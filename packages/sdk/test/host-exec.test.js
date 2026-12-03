@@ -714,14 +714,8 @@ test("children: host node and guest children, stdio over their ports", async () 
   await pod.dispose();
 });
 
-test("output flow: host children wait for what their owner takes, guest children go OUT_WINDOW ahead; top-level processes do not wait", async () => {
+test("output flow: host children wait for what their owner takes, guest children go OUT_WINDOW ahead", async () => {
   const { pod } = await boot();
-  // A top-level host process has no outCredit (its output is not held for the app), and ends with nobody reading it.
-  assert.deepEqual(JSON.parse((await pod.exec("node", js(["credit"]))).stdout), { outCredit: false });
-  const p = pod.spawn("node", js(["big", 3 << 20]));
-  let timer;
-  assert.deepEqual(await Promise.race([p.exit, new Promise((r) => (timer = setTimeout(() => r("waits"), 5000)))]), { code: 0, signal: null });
-  clearTimeout(timer);
   // A host child gets the outCredit its owner made.
   const child = JSON.parse((await pod.exec("node", js(["spawn", { runner: "node", argv: ["node", ...js(["credit"])], credit: true }]))).stdout.trim());
   assert.deepEqual(JSON.parse(child.stdout), { outCredit: true });
@@ -731,6 +725,30 @@ test("output flow: host children wait for what their owner takes, guest children
   assert.equal(g.stdinAcked, 48);
   assert.ok(g.early >= 1 << 20 && g.early < (1 << 20) + (1 << 18), "early " + g.early);
   assert.deepEqual([g.total, g.code], [3 << 20, 0]);
+  await pod.dispose();
+});
+
+test("a top-level host process's output: taken at once while nothing reads it (the last outputBuffer bytes kept), else as the app reads", async () => {
+  const { pod } = await boot();
+  const deadline = (p, ms = 5000) => {
+    let timer;
+    return Promise.race([p, new Promise((r) => (timer = setTimeout(() => r("waits"), ms)))]).finally(() => clearTimeout(timer));
+  };
+  // Nothing reads it: it ends, the last 1 MiB of its 3 MiB kept; it had its outCredit and did not wait for it.
+  const p = pod.spawn("node", js(["bigw", 3 << 20]));
+  assert.deepEqual(await deadline(p.exit), { code: 0, signal: null, dropped: { stdout: 2 << 20, stderr: 0 } });
+  assert.deepEqual(p.dropped, { stdout: 2 << 20, stderr: 0 });
+  assert.equal((await new Response(p.stdout).arrayBuffer()).byteLength, 1 << 20);
+  assert.equal(JSON.parse(await new Response(p.stderr).text()).credit, true);
+  // A reader that does not read holds it (outputBuffer, then the Worker's 1 MB); reading, it gets all of it.
+  const q = pod.spawn("node", js(["bigw", 3 << 20]));
+  const reader = q.stdout.getReader();
+  assert.equal(await deadline(q.exit, 300), "waits");
+  let n = 0;
+  for (let r = await reader.read(); !r.done; r = await reader.read()) n += r.value.length;
+  assert.equal(n, 3 << 20);
+  assert.deepEqual(await q.exit, { code: 0, signal: null });
+  assert.ok(JSON.parse(await new Response(q.stderr).text()).maxAhead <= 1 << 20);
   await pod.dispose();
 });
 
@@ -745,7 +763,7 @@ test("a host process's output after its reader cancelled goes nowhere (no TypeEr
     assert.equal(new TextDecoder().decode((await reader.read()).value), "first\n");
     await reader.cancel();
     const err = new Response(p.stderr).text();
-    assert.deepEqual(await p.exit, { code: 0, signal: null });
+    assert.deepEqual(await p.exit, { code: 0, signal: null, dropped: { stdout: 5, stderr: 0 } });
     assert.equal(await err, "err\n");
     assert.deepEqual(errors, []);
   } finally {

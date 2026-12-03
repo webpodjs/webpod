@@ -3,6 +3,7 @@ import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import type { AgentRestart, BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import { ProcessOutput } from "../output.js";
 import { AgentFs, errnoError } from "./fs.js";
 import {
   DEFAULT_WINDOW,
@@ -165,57 +166,14 @@ class Deferred<T> {
   }
 }
 
-/** Output of one stream: chunks are acked to the agent only when the consumer reads them. */
-class OutputQueue {
-  readonly stream: ReadableStream<Uint8Array>;
-  #chunks: Uint8Array[] = [];
-  #ended = false;
-  #error: unknown;
-  #wake: (() => void) | undefined;
-
-  constructor(ack: (bytes: number) => void) {
-    this.stream = new ReadableStream<Uint8Array>(
-      {
-        pull: async (controller) => {
-          while (this.#chunks.length === 0 && !this.#ended) await new Promise<void>((r) => (this.#wake = r));
-          const chunk = this.#chunks.shift();
-          if (chunk) {
-            controller.enqueue(chunk);
-            ack(chunk.length);
-          } else if (this.#error !== undefined) controller.error(this.#error);
-          else controller.close();
-        },
-        cancel: () => {
-          // Keep the guest flowing when nobody reads: ack everything from now on.
-          for (const c of this.#chunks) ack(c.length);
-          this.#chunks = [];
-          this.#ended = true;
-          this.push = (c) => ack(c.length);
-        },
-      },
-      { highWaterMark: 0 },
-    );
-  }
-
-  push(chunk: Uint8Array): void {
-    this.#chunks.push(chunk);
-    this.#wake?.();
-  }
-
-  end(error?: unknown): void {
-    this.#ended = true;
-    this.#error = error;
-    this.#wake?.();
-  }
-}
-
 class AgentProcess implements BackendProcess {
   readonly pid: Promise<number>;
   readonly stdin: WritableStream<Uint8Array>;
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr: ReadableStream<Uint8Array>;
   readonly exit: Promise<ExitStatus>;
-  readonly out: [OutputQueue, OutputQueue];
+  /** Its output: each chunk acknowledged to the agent once it is read. */
+  readonly out: [ProcessOutput, ProcessOutput] = [new ProcessOutput(), new ProcessOutput()];
   readonly #pid = new Deferred<number>();
   readonly #exit = new Deferred<ExitStatus>();
   #unacked = 0;
@@ -229,10 +187,6 @@ class AgentProcess implements BackendProcess {
   ) {
     this.pid = this.#pid.promise;
     this.exit = this.#exit.promise;
-    const ack = (stream: OutputStreamId) => (bytes: number) => {
-      if (!this.#done) void this.send({ type: "outputAck", id, stream, bytes }).catch(() => {});
-    };
-    this.out = [new OutputQueue(ack(1)), new OutputQueue(ack(2))];
     this.stdout = this.out[0].stream;
     this.stderr = this.out[1].stream;
     if (pty) this.out[1].end();
@@ -261,6 +215,10 @@ class AgentProcess implements BackendProcess {
     for (const w of this.#creditWaiters.splice(0)) w();
   }
 
+  #ack(stream: OutputStreamId, bytes: number): void {
+    if (!this.#done) void this.send({ type: "outputAck", id: this.id, stream, bytes }).catch(() => {});
+  }
+
   handle(msg: GuestMsg): void {
     switch (msg.type) {
       case "spawned":
@@ -271,9 +229,11 @@ class AgentProcess implements BackendProcess {
         this.fail(err);
         break;
       }
-      case "output":
-        this.out[msg.stream - 1].push(msg.data);
+      case "output": {
+        const { stream, data } = msg;
+        this.out[stream - 1].push(data, () => this.#ack(stream, data.length));
         break;
+      }
       case "stdinAck":
         this.#unacked -= msg.bytes;
         this.#wakeWriters();
