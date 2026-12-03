@@ -27,9 +27,10 @@ test('header bytes through pod.fetch and previews, to and from guest and host se
     // In the preview: the same request from the page's own fetch(), and a WebSocket.
     const inPage = async () => {
       const codes = (s: string | null) => (s === null ? null : [...s].map((c) => c.charCodeAt(0).toString(16)).join(' '));
-      const res = await fetch('/h', { headers: { 'x-in': '\xe9\x80\xff', 'x-in8': '\xe4\xb8\xad' } });
+      // Relative URLs: a preview under a prefix (0.2's, a shared preview origin's) is the page's directory.
+      const res = await fetch('h', { headers: { 'x-in': '\xe9\x80\xff', 'x-in8': '\xe4\xb8\xad' } });
       const out: Record<string, unknown> = { status: res.status, statusText: codes(res.statusText), cd: codes(res.headers.get('content-disposition')), l1: codes(res.headers.get('x-latin1')), c1: codes(res.headers.get('x-c1')), nbsp: codes(res.headers.get('x-nbsp')), echo: res.headers.get('x-echo'), echo8: res.headers.get('x-echo8') };
-      const ws = new WebSocket('ws://' + location.host + '/ws', 'chat');
+      const ws = new WebSocket(new URL('ws', location.href.replace(/^http/, 'ws')), 'chat');
       out.ws = await new Promise((ok) => { ws.onmessage = (e) => ok(ws.protocol + ' ' + e.data); ws.onerror = () => ok('error'); setTimeout(() => ok('timeout'), 20000); });
       parent.postMessage({ hbytes: out }, '*');
     };
