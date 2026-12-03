@@ -37,7 +37,9 @@ the image) and the names of the image's OpenSSL libraries in `/usr/lib` (`libssl
 node-gyp-build 4.x asks `/etc/alpine-release` which libc a prebuild is for (without it host processes took glibc's),
 prisma `/etc/os-release` and those names for its binary target (it took Debian's, `debian-openssl-1.1.x`, with a
 warning that it found no OpenSSL). The libraries are the guest's: their names are links to `/.webpod/guest-only/...`,
-which is not there, so opening one fails with ENOENT (host processes have no use for them). These files are generated
+which is not there, so opening one fails with ENOENT (host processes have no use for them). In the guest they are
+regular files: a program that lists `/usr/lib` and then stats or opens each name without taking ENOENT (a scan of its
+own, `fs.cpSync("/usr/lib",...)`) throws on the host where it does not in the guest. These files are generated
 from the image (`packages/host-exec/src/guest-files.js` by `scripts/guest-files.mjs`), and the build fails when
 `images/node-fast/source` or `images/node/source` names another one: a new image needs them generated again.
 
