@@ -4,7 +4,10 @@ use web_sys::{
     FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
 };
 
-use super::js::{await_promise, js_err, storage, sync_access_handle};
+use super::js::{
+    await_promise, js_err, note_stalled, seconds, storage, storage_stalled, storage_timeout_ms,
+    sync_access_handle, within,
+};
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
 
@@ -96,11 +99,27 @@ impl Drop for OpfsBlockDevice {
 
 /// Checks that OPFS sync access handles actually work by writing and reading back a probe file.
 /// Feature detection alone is not enough: WebKit with a temporary profile (and some private
-/// modes) exposes `createSyncAccessHandle` but fails every call with `UnknownError`.
+/// modes) exposes `createSyncAccessHandle` but fails every call with `UnknownError`. A probe
+/// that does not answer in `storage_timeout_ms` (the site's storage left inconsistent) is
+/// false too, and so is every later one at once (`storage_stalled`).
 pub async fn probe_opfs_sync() -> bool {
-    if !super::js::opfs_sync_supported() {
+    if !super::js::opfs_sync_supported() || storage_stalled().is_some() {
         return false;
     }
+    let ms = storage_timeout_ms();
+    match within(ms, probe_once()).await {
+        Some(ok) => ok,
+        None => {
+            note_stalled(&format!(
+                "OPFS (a write of {PROBE_PATH}) did not answer in {}",
+                seconds(ms)
+            ));
+            false
+        }
+    }
+}
+
+async fn probe_once() -> bool {
     let attempt = async {
         let file = file_handle(PROBE_PATH, true).await?;
         let h: FileSystemSyncAccessHandle = await_promise(file.create_sync_access_handle())

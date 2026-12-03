@@ -8,7 +8,7 @@ use crate::image::{ChunkCache, Hash, LazyImage, Manifest, NoCache};
 use crate::memory::MemoryBlockDevice;
 
 use super::chunk_cache::{file, subdir};
-use super::js::{await_promise, storage};
+use super::js::{await_promise, storage, storage_stalled};
 use super::{
     DATA_CHUNK, IdbBlockDevice, ImageFetcher, OpfsBlockDevice, OpfsChunkCache, OpfsChunkedDevice,
     VolumeLock, fetch_bytes, probe_opfs_sync,
@@ -282,19 +282,21 @@ impl PodVolumes {
         // OPFS file of the origin) and the pod's lock, which is held
         // before anything of the pod's in OPFS is touched (below). Each logs its own time, then
         // the three's ("first"). A failure of one drops the others' results: the lock is released.
-        let needs_lock = spec.data_backend != DataBackend::Memory;
+        // Storage that did not answer before: the data disk is in memory, without a lock.
+        let needs_lock = spec.data_backend != DataBackend::Memory && storage_stalled().is_none();
         let ((manifest, t_manifest), (sync, t_probe), (lock, t_lock)) = join3(
             timed(async { Manifest::decode(&fetch_bytes(&spec.manifest_url).await?) }),
             timed(probe_opfs_sync()),
             timed(async {
                 match needs_lock {
-                    true => VolumeLock::try_acquire(&spec.lock_name()).await,
-                    false => Ok(None),
+                    true => VolumeLock::try_acquire_within(&spec.lock_name()).await,
+                    false => Ok(Ok(None)),
                 }
             }),
         )
         .await;
-        let lock = lock?;
+        // (Web Locks that did not answer: storage_stalled, below.)
+        let lock = lock?.unwrap_or(None);
         let manifest = manifest?;
         steps.mark_parallel(&[
             ("manifest", t_manifest),
@@ -315,7 +317,9 @@ impl PodVolumes {
         let blocks = spec.data_size / u64::from(DATA_BLOCK);
         // Sparse: memory for what the guest writes.
         let memory = || MemoryBlockDevice::try_new(DATA_BLOCK, blocks).map(DataDevice::Memory);
-        if spec.data_backend == DataBackend::Memory {
+        // The origin's storage did not answer (the OPFS probe, the lock): the data disk in
+        // memory too, as with DataBackend::Memory (IndexedDB, the other way, is that storage's).
+        if spec.data_backend == DataBackend::Memory || storage_stalled().is_some() {
             return Ok(Self {
                 root,
                 data: memory()?,

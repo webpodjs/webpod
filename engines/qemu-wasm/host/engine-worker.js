@@ -34,6 +34,8 @@
 //                     src/include/qemu/webpod-stats.h; also sent as { type: "jit" } for older hosts)
 //                   { type: "stats-sample", stats: {...} }   (with boot.statsIntervalMs)
 //                   { type: "prepared" }   (after prepare: runtime initialised, QEMU's main not run)
+//                   { type: "phase", name: "main" }   (QEMU's main called: the runtime is up, its threads
+// loaded; a boot that stops before channels says how far it got)
 //                   { type: "progress", loaded, total, done }   (the wasm's and the guest package's download,
 //                     fetched here: bytes so far and in all, total 0 while a size is unknown; at most every
 // 250 ms, and done once both are in. The host times the boot by it)
@@ -358,6 +360,7 @@ async function boot(m) {
     const need = initialMemory(m) - module.wasmMemory.buffer.byteLength;
     if (need > 0) module.wasmMemory.grow(need / 65536);
     setEnv(module.ENV);
+    post({ type: "phase", name: "main" });
     module.callMain(args);
   } else {
     module = moduleFor(assets);
@@ -365,6 +368,8 @@ async function boot(m) {
     // Sized by guest RAM and tbSize (qemu-args.js), so booting does not grow the memory.
     module.INITIAL_MEMORY = initialMemory(m);
     module.preRun = [() => setEnv(module.ENV)];
+    // Right before main (emscripten's doRun).
+    module.onRuntimeInitialized = () => post({ type: "phase", name: "main" });
     // A module compiled elsewhere (cloned by the host): not fetched, not compiled.
     await loadAssets(assets, module, m.wasmModule instanceof WebAssembly.Module ? m.wasmModule : null);
     const { default: factory } = await import(assets.js);

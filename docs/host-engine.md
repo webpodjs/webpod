@@ -93,6 +93,8 @@ Engine -> host:
                                         // optional: the download of the engine's assets (wasm and guest
                                         // package; prepare's or boot's), bytes so far and in all (total 0
                                         // while a size is unknown), at most every 250 ms, done once all are in
+{ type: "phase", name: "main" } // optional: QEMU's main called (runtime up, threads loaded); the
+                                        // host's timeline has it as "engine main"
 { type: "started" } // guest running
 { type: "exit", code: number }
 { type: "error", message: string }
@@ -106,7 +108,9 @@ It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s)
 from the boot message, or, from an engine that reports `progress`, from the end of its download:
 the download itself fails only when it makes no progress for `downloadStallMs`
 (`engine.downloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no
-progress for 30 s`. The FS Worker's
+progress for 30 s`. Its error says the
+boot's last step (`(its last step: engine main, at 4.2 s)`: stuck in QEMU before its chardevs;
+`downloaded`: in the runtime's start, its threads). The FS Worker's
 downloads (`download`, §4) time the same way what waits on them: a boot snapshot's import
 (`fetch-boot-snapshot`) fails when they make no progress for `downloadStallMs`, and the agent's
 hello (`engine.bootTimeoutMs`, default 120 s: a cold boot reads the image as it goes) waits on
@@ -153,8 +157,10 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
 // device Worker -> host
 { type: "volumes", // fs reply to init
   devices: ({ serial, sizeBytes, readOnly, indirect } | { class: "9p", id, msize })[],
-  ephemeral?: { data: "" | "locked" | "memory", workspace: "" | "locked" | "no-opfs" | "shared" } }
+  ephemeral?: { data: "" | "locked" | "memory" | "stalled", workspace: "" | "locked" | "no-opfs" | "shared" | "stalled" } }
 { type: "ready", serial?, id? } // attach done (blk by serial, 9p by id)
+{ type: "step", text } // what the Worker is doing (fs: "init: volumes",...): a "no reply" names it
+{ type: "storage-stalled", what, ms, advice } // fs: a storage call pending long (docs/storage.md)
 { type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)
 { type: "relay-token-request", id } // net: the relay needs a token (network.relay.getToken)
 { type: "stopped" } // after stop (flushed); the host then terminates it

@@ -74,6 +74,19 @@ that changes will not be saved. OPFS sync handles are exclusive anyway, so a sec
 never corrupt the volume. The shared `/workspace` is different: the tab holding it serves it to
 the pod's other tabs (docs/design/workspace-fs.md §4).
 
+### Storage that does not answer
+
+WebKit's storage of a site left inconsistent (its website data deleted in part, as Safari's settings
+can do for one site) may never settle some calls: OPFS, IndexedDB, Web Locks. The FS Worker tracks its
+calls (`packages/fs-worker/src/storage-watch.js`). In its init, the OPFS probe and the pod's lock give
+up after `storageTimeoutMs` (10 s; `web::storage_stalled()` then says what did not answer), any other
+call of an init step after 15 s; what the step opens then is in memory, and so is what opens after
+it: the data disk (`SparseMemoryDevice`: only what is written, a 2 GiB disk too), the workspace and
+the host shares (`ephemeral` `"stalled"`), without snapshots. A warning names the call and says to
+clear the site's data. A call that stops answering after init is reported at 20 s (a warning,
+`storage-stalled`: the SDK fails a boot in progress with it). The net Worker gives the pod CA's load
+from OPFS 10 s too, then makes one for this boot.
+
 ### Persistence and quota (FS-005)
 
 `web::persist()` (window only: call it from the page), `web::persisted()`,

@@ -9,7 +9,8 @@ use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemS
 
 use super::chunk_cache::{file, made, make_subdir};
 use super::js::{
-    await_promise, js_err, no_space_if_full, sleep_ms, storage, writable_create, write_whole_from,
+    await_promise, js_err, no_space_if_full, sleep_ms, storage, storage_stalled, writable_create,
+    write_whole_from,
 };
 use super::{VolumeLock, probe_opfs_sync};
 use crate::error::{Error, Result};
@@ -1190,6 +1191,8 @@ pub enum Ephemeral {
     Locked,
     /// Kept in memory by design (a share such as `/tmp`, [`open_memory`]).
     Memory,
+    /// The origin's storage did not answer (`storage_stalled`).
+    Stalled,
 }
 
 /// `Date.now()` as a timestamp.
@@ -1224,10 +1227,16 @@ pub async fn open_store(
     opts: WorkspaceOptions,
 ) -> std::result::Result<(WebWorkspace, Option<VolumeLock>, Ephemeral), Errno> {
     if !probe_opfs_sync().await {
-        return Ok((open_memory(opts, None).await?, None, Ephemeral::NoOpfs));
+        let why = match storage_stalled() {
+            Some(_) => Ephemeral::Stalled,
+            None => Ephemeral::NoOpfs,
+        };
+        return Ok((open_memory(opts, None).await?, None, why));
     }
-    let Some(lock) = VolumeLock::try_acquire(&store_lock_name(store, pod_id)).await? else {
-        return Ok((open_memory(opts, None).await?, None, Ephemeral::Locked));
+    let lock = match VolumeLock::try_acquire_within(&store_lock_name(store, pod_id)).await? {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Locked)),
+        Err(()) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Stalled)),
     };
     let (content, logs) = opfs_stores(store, pod_id).await?;
     let ws = Workspace::open(content, logs, opts).await?;

@@ -35,6 +35,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)
   sweepChunksMs?: 60000, // then the origin's snapshot chunks no pod refers to are swept, when quiet
+  storageTimeoutMs?: 10000, // the site's storage not answering, below
   shares?: ["webpod-home", "webpod-tmp" | { id: "webpod-tmp", maxBytes }] } // host shares, below
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws"|<share>, memory, toEngine, fromEngine }
 { type: "attach", id: "webpod-ws"|<share>, client, memory, fromEngine, toEngine, gen?, eventSeq?, events?,
@@ -89,14 +90,25 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths },
 ...{ class: "9p", id: <share>, msize, mountPoint }],
-  ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs"|"shared" }, dataFresh }
+  ephemeral: { data: ""|"locked"|"memory"|"stalled", workspace: ""|"locked"|"no-opfs"|"shared"|"stalled" }, dataFresh }
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 { type: "workspace-held" } // a "shared" workspace taken over: this tab holds it, serves host sessions
+{ type: "step", text } // init's step ("init: volumes",...): what a "no reply to init" names
+{ type: "storage-stalled", what, ms, advice } // a storage call pending long after init, below
 { type: "download", bytes } // all this Worker's fetches downloaded so far (image chunks, a boot
                                          // snapshot's import, manifests), at most every 250 ms while it
                                          // grows: the SDK waits on a boot snapshot's import and the agent's
                                          // hello while it does
 ```
+
+The site's storage not answering: WebKit's storage of a site left inconsistent (its website data deleted in
+part) may never settle some calls. The Worker tracks its calls to OPFS, IndexedDB and Web Locks
+(`src/storage-watch.js`; a lock request that waits for another tab's lock is not one). In `init`, the OPFS probe and a
+volume's lock give up after `storageTimeoutMs`, any other call of an init step after 1.5 times that: the step opens
+in memory then (the data disk, the workspace; `ephemeral` `"stalled"`), what comes after it too, snapshots are
+unavailable, and a warning names the call and says how to fix it (clear the site's data). After init, a call
+pending twice `storageTimeoutMs` is reported once: a warning and `storage-stalled` (the SDK fails a boot in progress
+with it).
 
 Block rings carry `webpod_abi::blk` messages (`docs/abi.md`), the 9p rings raw 9P2000.L messages.
 `dataFresh`: nothing was ever written to the data disk and `init` restored no snapshot, i.e. a

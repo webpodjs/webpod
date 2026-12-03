@@ -208,6 +208,7 @@ type EngineMsg =
   | { type: "started" }
   | { type: "prepared" }
   | { type: "progress"; loaded: number; total: number; done: boolean }
+  | { type: "phase"; name: string }
   | { type: "stats"; offset: number }
   | { type: "exit"; code?: number }
   | { type: "error"; message?: string }
@@ -221,14 +222,20 @@ export interface BootEvent {
 
 const now = () => (typeof performance === "object" ? performance.now() : Date.now());
 
+/** Where a boot got to, for its errors: " (its last step: downloaded, at 3.2 s)", "" before any. */
+export function lastStep(timeline: readonly BootEvent[]): string {
+  const e = timeline[timeline.length - 1];
+  return e ? ` (its last step: ${e.event}, at ${(e.at / 1000).toFixed(1)} s)` : "";
+}
+
 /**
  * The boot's deadline: bootMs of visible time until the engine's channels, from the boot message, or for an
  * engine that reports the download of its assets from its end. A first boot on a slow network spent more than the
  * deadline downloading them (29 MB at 0.45 MB/s) and failed as if the engine were broken; and the next one too, the
  * download cut short having left nothing in the HTTP cache. While it downloads, the boot fails only when the download
- * makes no progress for stallMs, saying so.
+ * makes no progress for stallMs, saying so. `step`: where the boot got to, for the deadline's error.
  */
-function bootClock(bootMs: number, stallMs: number) {
+function bootClock(bootMs: number, stallMs: number, step: () => string) {
   let reject!: (e: Error) => void;
   const promise = new Promise<never>((_, r) => (reject = r));
   promise.catch(() => {});
@@ -239,7 +246,7 @@ function bootClock(bootMs: number, stallMs: number) {
   const mb = (n: number) => (n / 1e6).toFixed(1);
   const deadline = () => {
     stop?.();
-    stop = visibleTimeout(bootMs, (hidden) => reject(new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${hiddenNote(hidden)}`)));
+    stop = visibleTimeout(bootMs, (hidden) => reject(new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${step()}${hiddenNote(hidden)}`)));
   };
   const stall = () => {
     stop?.();
@@ -492,7 +499,7 @@ export class PodHost {
     const exited = new Promise<EngineExit>((r) => (finish = r));
     let markStarted!: () => void;
     const started = new Promise<void>((r) => (markStarted = r));
-    const clock = bootClock(options.bootTimeoutMs ?? 60000, options.downloadStallMs ?? 30000);
+    const clock = bootClock(options.bootTimeoutMs ?? 60000, options.downloadStallMs ?? 30000, () => lastStep(timeline));
     const channels = new Promise<Extract<EngineMsg, { type: "channels" }>>((resolve, reject) => {
       const fail = (exit: EngineExit) => {
         reject(new WebPodError("ENGINE_UNAVAILABLE", `engine stopped during boot: ${exit.message ?? `exit code ${exit.code}`}`));
@@ -509,6 +516,8 @@ export class PodHost {
             return markStarted();
           case "prepared":
             return mark("prepared");
+          case "phase":
+            return mark(`engine ${msg.name}`);
           case "progress":
             if (msg.done) mark("downloaded");
             return clock.progress(msg);

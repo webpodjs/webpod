@@ -265,6 +265,36 @@ test("FS and Net device Workers attach to the engine's rings", { skip }, async (
   }
 });
 
+test("the site's storage not answering the FS Worker: the boot fails at once, naming the call and the boot's last step", { skip }, async () => {
+  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p-stall" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { stalled: 'OPFS getFileHandle("7")' }) });
+  const t0 = performance.now();
+  await assert.rejects(Pod.boot({ engine: engine({ fs }) }), (e) =>
+    e.code === "EIO" && /^EIO: the site's storage did not answer: OPFS getFileHandle\("7"\) pending for 20 s; clear the site's data \(its last step: \S.*, at \d+\.\d s\)$/.test(e.message));
+  assert.ok(performance.now() - t0 < 10000);
+});
+
+test("fsWorker: a step said before no reply names it; a storage stall reaches later listeners too", async () => {
+  let w;
+  const createWorker = () => (w = { onmessage: null, onerror: null, terminate() {}, postMessage(m) {
+    if (m.type === "init") setTimeout(() => w.onmessage({ data: { type: "step", text: "init: workspace" } }), 0);
+  } });
+  await assert.rejects(fsWorker("mock", { podId: "p" }, { createWorker, timeoutMs: 100 }), (e) =>
+    e.code === "ENGINE_UNAVAILABLE" && e.message === "ENGINE_UNAVAILABLE: device worker mock: no reply to init (its last step: init: workspace)");
+  const answering = () => (w = { onmessage: null, onerror: null, terminate() {}, postMessage(m) {
+    if (m.type === "init") setTimeout(() => w.onmessage({ data: { type: "volumes", devices: [], ephemeral: { data: "stalled", workspace: "stalled" } } }), 0);
+  } });
+  const fs = await fsWorker("mock", { podId: "p" }, { createWorker: answering });
+  assert.deepEqual(fs.ephemeral, { data: "stalled", workspace: "stalled" });
+  const seen = [];
+  w.onmessage({ data: { type: "storage-stalled", what: "OPFS getDirectory()", ms: 20000, advice: "a" } });
+  const off = fs.onStorageStalled((...a) => seen.push(a));
+  assert.deepEqual(seen, [["OPFS getDirectory()", 20000, "a"]]);
+  w.onmessage({ data: { type: "storage-stalled", what: "OPFS getFile()", ms: 21000, advice: "a" } });
+  off();
+  w.onmessage({ data: { type: "storage-stalled", what: "OPFS getFile()", ms: 22000, advice: "a" } });
+  assert.equal(seen.length, 2);
+});
+
 test("Pod.boot({ network }) configures the net Worker; relay tokens come from the page", { skip }, async () => {
   const logs = [];
   const onLog = (_l, text) => logs.push(text);

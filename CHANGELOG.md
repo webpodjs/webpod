@@ -718,6 +718,18 @@ every commit.
   `exportTar` could be a view of a larger buffer (of a file's read stream, or a file that grew meanwhile, cut to its
   size): such a chunk is copied now, so the file read back is the tar.
 
+- **A site's storage that does not answer**: WebKit's storage of a site left inconsistent (its website
+  data deleted in part) may never settle some calls, and the pod waited without a word: `no reply to init` after
+  30 s, or a boot that never ended. The FS Worker gives the first calls 10 s (the OPFS probe, the pod's lock; any
+  other call of its init 15 s), then opens the pod in memory in this tab: the data disk (sparse), the workspace
+  and `$HOME`, without snapshots; `pod.backend.storage` is `"stalled"`, and a warning names the call and says to
+  clear the site's data. A call that stops answering later fails a boot in progress at 20 s (`EIO: the site's storage
+  did not answer: OPFS getFileHandle("…") pending for 20 s; …`) and is a warning after it. The net Worker gives the
+  pod CA's load 10 s too. Boot errors say how far the boot got (`engine did not report its channels (its last step:
+  engine main, at 4.2 s)`, `guest agent did not say hello (its last step: console: webpod: formatting /dev/vdb,
+  …)`; `no reply to init (its last step: init: workspace)`), and the boot's last steps after the agent's hello (the
+  pod CA, the shares' mounts) have 60 s.
+
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
