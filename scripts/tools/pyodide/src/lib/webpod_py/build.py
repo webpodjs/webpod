@@ -67,7 +67,9 @@ class _Isolated:
         self._log = logging.root.handlers[:], logging.root.level
         self.output = io.StringIO()
         sys.stdout = sys.stderr = self.output
-        sys.path[:0] = self.paths
+        # (as pip's isolation: the environment, then no site-packages of the target's or Pyodide's, only the standard
+        # library's and this package's paths)
+        sys.path[:] = self.paths + [p for p in self._path if "site-packages" not in p and "dist-packages" not in p]
         os.chdir(self.cwd)
         importlib.invalidate_caches()
         return self
@@ -89,16 +91,36 @@ class _Isolated:
             raise BuildError("its build backend failed: %s: %s%s%s" % (t.__name__, v, ("\n" + out.rstrip()) if out.strip() else "", hint)) from v
 
 
+def _pinned(requires):
+    import re
+    return all(re.fullmatch(r"[A-Za-z0-9._-]+(\[[^\]]*\])?\s*===?\s*[^,;\s]+", r.strip()) for r in requires)
+
+
 async def _environment(requires, install):
-    """A build environment with requires installed (install(requirements, target): pip's)."""
-    key = hashlib.sha256("\n".join(sorted(requires)).encode()).hexdigest()[:16]
-    env = _cache("build-env", key)
-    if not os.path.exists(os.path.join(env, ".done")):
-        shutil.rmtree(env, ignore_errors=True)
-        os.makedirs(env)
-        if requires:
-            await install(requires, env)
-        open(os.path.join(env, ".done"), "w").close()
+    """A build environment with requires installed (install(requirements, target): pip's): kept by their hash when
+    they are all pinned (==), else made afresh, as pip's, so that what it resolves is today's. Made in a directory of
+    its own and renamed into place, so that another pip's build does not see it half made."""
+    if _pinned(requires):
+        env = _cache("build-env", hashlib.sha256("\n".join(sorted(requires)).encode()).hexdigest()[:16])
+        if os.path.exists(os.path.join(env, ".done")):
+            return env
+    else:
+        env = os.path.join(tempfile.mkdtemp(prefix="webpod-pip-build-env-"), "env")
+    part = env + ".part-%d" % os.getpid()
+    shutil.rmtree(part, ignore_errors=True)
+    os.makedirs(part)
+    if requires:
+        await install(requires, part)
+    open(os.path.join(part, ".done"), "w").close()
+    if os.path.isdir(env) and not os.path.exists(os.path.join(env, ".done")):
+        shutil.rmtree(env, ignore_errors=True)  # (one left half made)
+    try:
+        os.rename(part, env)
+    except OSError:
+        # (another pip's, made meanwhile: that one)
+        shutil.rmtree(part, ignore_errors=True)
+        if not os.path.exists(os.path.join(env, ".done")):
+            raise
     return env
 
 

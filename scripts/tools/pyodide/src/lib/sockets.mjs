@@ -2,6 +2,7 @@
 // data buffered as it comes, so that Python reads what is there at once (read) and waits for more through JSPI
 // (wait: a promise its run_sync suspends on). TLS is node's (startTLS: tls.connect over the connection).
 import dns from "node:dns";
+import fs from "node:fs";
 import net from "node:net";
 
 const socks = new Map();
@@ -23,7 +24,7 @@ function track(sock, server = null) {
 }
 const get = (id) => { const st = socks.get(id); if (!st) throw Object.assign(new Error("bad file descriptor"), { code: "EBADF" }); return st; };
 const err = (e) => ({ error: { code: e?.code ?? "EIO", message: String(e?.message ?? e) } });
-const ready = (st, mode) => (mode === "r" ? st.size > 0 || st.eof || !!st.error : mode === "a" ? st.pending.length > 0 || !!st.error : !st.sock?.writableNeedDrain || !!st.error || st.closed);
+const ready = (st, mode) => (mode === "r" ? st.size > 0 || st.eof || !!st.error : mode === "a" ? st.pending.length > 0 || !!st.error : (!st.connecting && !st.sock?.writableNeedDrain) || !!st.error || st.closed);
 
 export const sockets = {
   connect: (host, port, timeoutMs) => new Promise((ok) => {
@@ -32,6 +33,15 @@ export const sockets = {
     s.once("connect", () => { clearTimeout(t); s.removeAllListeners("error"); ok({ id: track(s).id }); });
     s.once("error", (e) => { clearTimeout(t); ok(err(e)); });
   }),
+  // a non-blocking socket's connect: under way (writable once it is done; soError says how it went)
+  connectStart: (host, port) => {
+    const s = net.connect({ host, port, allowHalfOpen: true });
+    const st = track(s);
+    st.connecting = true;
+    s.once("connect", () => { st.connecting = false; wake(st); });
+    return st.id;
+  },
+  soError: (id) => { const st = get(id); return st.error && !st.errorTaken ? (st.errorTaken = true, st.error.code ?? "EIO") : ""; },
   listen: (host, port, backlog) => new Promise((ok) => {
     const st = track(null);
     const srv = net.createServer({ allowHalfOpen: true }, (c) => { st.pending.push(c); wake(st); });
@@ -95,7 +105,10 @@ export const sockets = {
     const tls = await import("node:tls");
     const raw = st.sock;
     for (const ev of ["data", "end", "error", "close", "drain"]) raw.removeAllListeners(ev);
-    const opts = { servername: o.servername || undefined, rejectUnauthorized: !!o.verify, checkServerIdentity: o.checkHostname ? tls.checkServerIdentity : () => undefined, ALPNProtocols: o.alpn?.length ? o.alpn : undefined, ca: o.ca?.length ? [...tls.rootCertificates, ...o.ca] : undefined, cert: o.cert || undefined, key: o.key || undefined, passphrase: o.passphrase || undefined };
+    // (the name checked is Python's server_hostname, an IP address too, which SNI is not sent for; the CAs trusted are
+    // those the context loaded and only those, node's roots when its defaults are none of the system's)
+    const extra = o.nodeRoots && process.env.NODE_EXTRA_CA_CERTS ? (() => { try { return [fs.readFileSync(process.env.NODE_EXTRA_CA_CERTS, "latin1")]; } catch { return []; } })() : [];
+    const opts = { servername: o.servername || undefined, rejectUnauthorized: !!o.verify, checkServerIdentity: o.checkHostname ? (_, cert) => tls.checkServerIdentity(o.hostname, cert) : () => undefined, ALPNProtocols: o.alpn?.length ? o.alpn : undefined, ca: [...(o.nodeRoots ? tls.rootCertificates : []), ...extra, ...(o.ca ?? [])], cert: o.cert || undefined, key: o.key || undefined, passphrase: o.passphrase || undefined };
     let t;
     try { t = tls.connect({ ...opts, socket: raw }); } catch (e) { return ok(err(e)); }
     st.sock = t;

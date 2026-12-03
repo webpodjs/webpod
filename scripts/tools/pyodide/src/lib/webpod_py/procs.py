@@ -87,6 +87,9 @@ class Popen:
         self._id = None
         self._files = {}
         self.text_mode = bool(text or universal_newlines or encoding or errors)
+        self._encoding, self._errors = encoding, errors
+        self._comm = None
+        self._released = False
         if isinstance(args, (str, bytes, os.PathLike)):
             argv = ["/bin/sh", "-c", os.fsdecode(args)] if shell else [os.fsdecode(args)]
         else:
@@ -195,21 +198,77 @@ class Popen:
         return self._status()
 
     def communicate(self, input=None, timeout=None):
-        if self.stdin:
-            if input:
-                self.stdin.write(input)
-            try:
-                self.stdin.close()
-            except BrokenPipeError:
-                pass
+        """The pipes read to their ends and the exit waited for, within timeout (TimeoutExpired with what came so
+        far; a later communicate goes on), as CPython's."""
+        if self._comm is None:
+            self._comm = {1: bytearray(), 2: bytearray()}
+            if self.stdin:
+                if input:
+                    try:
+                        self.stdin.write(input)
+                    except BrokenPipeError:
+                        pass
+                try:
+                    self.stdin.close()
+                except BrokenPipeError:
+                    pass
         deadline = None if timeout is None else time.monotonic() + timeout
-        out = self.stdout.read() if self.stdout else None
-        err = self.stderr.read() if self.stderr else None
-        try:
-            self.wait(None if deadline is None else max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise subprocess.TimeoutExpired(self.args, timeout) from None
+        left = lambda: None if deadline is None else deadline - time.monotonic()
+
+        def expired():
+            out, err = bytes(self._comm[1]), bytes(self._comm[2])
+            raise subprocess.TimeoutExpired(self.args, timeout, output=out if self.stdout else None, stderr=err if self.stderr else None)
+
+        want = {1: self.stdout is not None and not self.stdout.closed, 2: self.stderr is not None and not self.stderr.closed}
+        while want[1] or want[2]:
+            for n in (1, 2):
+                while want[n]:
+                    d = js.read(self._id, n, 1 << 16)
+                    if d == 0:
+                        want[n] = False
+                    elif d == -1:
+                        break
+                    else:
+                        self._comm[n] += d.to_bytes()
+            if not (want[1] or want[2]):
+                break
+            t = left()
+            if t is not None and t <= 0:
+                expired()
+            run_sync(js.waitPipes(self._id, want[1], want[2], -1 if t is None else int(t * 1000)))
+        t = left()
+        if self.returncode is None and not run_sync(js.wait(self._id, "x", -1 if t is None else max(0, int(t * 1000)))):
+            expired()
+        self._status()
+        for f in (self.stdout, self.stderr):
+            if f:
+                f.close()
+
+        def value(n, f):
+            if f is None:
+                return None
+            data = bytes(self._comm[n])
+            if self.text_mode:
+                data = data.decode(self._encoding or "utf-8", self._errors or "strict").replace("\r\n", "\n").replace("\r", "\n")
+            return data
+
+        out, err = value(1, self.stdout), value(2, self.stderr)
+        self._release()
         return out, err
+
+    def _release(self):
+        """The child's record in procs.mjs (its pipes' data): dropped once it is done with."""
+        if not self._released and self._id is not None and self.returncode is not None:
+            self._released = True
+            js.release(self._id)
+
+    def __del__(self):
+        try:
+            if self.returncode is None and self._id is not None and not self._released:
+                self._status()
+            self._release()
+        except Exception:
+            pass
 
     def send_signal(self, sig):
         if self.returncode is None:

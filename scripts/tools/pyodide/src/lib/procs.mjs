@@ -25,7 +25,8 @@ export const procsApi = {
     const io = [...stdio];
     const merge = io[2] === "stdout";
     if (merge) io[2] = "pipe";
-    const [cmd, argv] = file.includes("/") && nodeScript(file) ? [process.execPath, [file, ...args]] : [file, args];
+    // (with this node's flags: a python of ours then needs no second node for JSPI, which a kill would leave behind)
+    const [cmd, argv] = file.includes("/") && nodeScript(file) ? [process.execPath, [...process.execArgv, file, ...args]] : [file, args];
     let c;
     try { c = spawn(cmd, argv, { cwd, env: Object.fromEntries(env), stdio: io, argv0: file }); } catch (e) { return ok({ error: { code: e.code ?? "EIO", message: e.message } }); }
     const p = { id: next++, c, out: stream(), err: stream(), code: null, signal: null, exited: false, waiters: new Set() };
@@ -36,12 +37,13 @@ export const procsApi = {
     c.stdin?.on("error", () => {});
     c.once("spawn", () => { procs.set(p.id, p); ok({ id: p.id, pid: c.pid }); });
     c.once("error", (e) => { if (!procs.has(p.id)) ok({ error: { code: e.code ?? "EIO", message: e.message } }); });
-    c.once("close", (code, signal) => { p.code = code; p.signal = signal; p.exited = true; wake(p); });
+    // (its exit is the process's, as wait() is on CPython; its pipes end when whoever holds them ends)
+    c.once("exit", (code, signal) => { p.code = code; p.signal = signal; p.exited = true; wake(p); });
   }),
   // a pipe's data: up to n bytes, 0 at its end, -1 when nothing yet
   read: (id, which, n) => {
     const p = procs.get(id), s = which === 2 ? p.err : p.out;
-    if (s.size === 0) return s.eof || p.exited ? 0 : -1;
+    if (s.size === 0) return s.eof ? 0 : -1;
     const out = [];
     let k = 0;
     while (k < n && s.chunks.length) {
@@ -59,7 +61,17 @@ export const procsApi = {
   // until what (r: stdout's data, e: stderr's, x: the exit) is there, or timeoutMs (< 0: none); true if it is
   wait: (id, what, timeoutMs) => new Promise((ok) => {
     const p = procs.get(id);
-    const there = () => (what === "x" ? p.exited : what === "e" ? p.err.size > 0 || p.err.eof || p.exited : p.out.size > 0 || p.out.eof || p.exited);
+    const there = () => (what === "x" ? p.exited : what === "e" ? p.err.size > 0 || p.err.eof : p.out.size > 0 || p.out.eof);
+    if (there()) return ok(true);
+    let t = null;
+    const check = () => { if (there()) { clearTimeout(t); ok(true); } else p.waiters.add(check); };
+    p.waiters.add(check);
+    if (timeoutMs >= 0) t = setTimeout(() => { p.waiters.delete(check); ok(false); }, timeoutMs);
+  }),
+  // until there is data or an end on a pipe that is wanted (stdout, stderr), or the exit, or timeoutMs (< 0: none)
+  waitPipes: (id, out, err, timeoutMs) => new Promise((ok) => {
+    const p = procs.get(id);
+    const there = () => (out && (p.out.size > 0 || p.out.eof)) || (err && (p.err.size > 0 || p.err.eof));
     if (there()) return ok(true);
     let t = null;
     const check = () => { if (there()) { clearTimeout(t); ok(true); } else p.waiters.add(check); };

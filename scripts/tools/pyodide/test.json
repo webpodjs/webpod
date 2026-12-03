@@ -48,18 +48,17 @@
     "proj_flit/fpkg.py": "\"\"\"A flit project.\"\"\"\nNAME = \"fpkg\"\n",
     "bump.py": "p = \"proj_st/src/stpkg/__init__.py\"\ntext = open(p).read()\nopen(p, \"w\").write(text.replace(\"VALUE = 1\", \"VALUE = 2\"))\n",
     "bindbusy.py": "import asyncio, errno, re\n\n\nasync def main():\n    try:\n        await asyncio.start_server(lambda r, w: None, \"127.0.0.1\", 8771)\n    except OSError as e:\n        # (errno's number is emscripten's here: README)\n        print(re.sub(r\"\\[errno \\d+\\] \", \"[errno N] \", e.strerror), e.errno == errno.EADDRINUSE)\n\n\nasyncio.run(main())\n",
-    "t284/ca.pem": "-----BEGIN CERTIFICATE-----\nMIIDMTCCAhmgAwIBAgIUH5NFDNlObcqNFNNWASMJomH9v8YwDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVd2VicG9kIHRlc3QgQ0EgKFQyODQpMB4XDTI2MTIwMzAx\nMTUzNloXDTM2MTEzMDAxMTUzNlowIDEeMBwGA1UEAwwVd2VicG9kIHRlc3QgQ0Eg\nKFQyODQpMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu0gkf59wh89X\nOxFeJn5LnNfTXL4z8gnpvhw5uQ9Sq9NpL5QYSOClYSNZKnMXnAFCB3fspHFy+/v+\nfUk8hfhFe9UbjMlCJ+IWFbHjzKpC4nzquWrpVXpKS/gZ6wV9pbSvN2KrslchzXOF\nXwY6mcJ26xJwxAyc07dw8g0M/gGuQhOdpqbVInuvqxRVlym5a5G3+fVcWoZJh1MU\nMCunX7/pO6FSpq7QIDmZUC2dBuzhwUjmojk1X6HBeELfORpqGvlD+Iy8Cg5riWBP\nBpDMtvRaPt49uT1LN9rFcxh/gmdeXoWCgExxi6RD7dtKKWftocDVgtwIb6Yn3nMg\nawXv13FAGwIDAQABo2MwYTAdBgNVHQ4EFgQUbt8xUdOhDtUszSUqe3x0vHejRTcw\nHwYDVR0jBBgwFoAUbt8xUdOhDtUszSUqe3x0vHejRTcwDwYDVR0TAQH/BAUwAwEB\n/zAOBgNVHQ8BAf8EBAMCAQYwDQYJKoZIhvcNAQELBQADggEBABplrbfH32GeATlI\nKgnMcoDGMrWcW3Fw8oKP4ow3qB/R0yEHaaqfmiJO3pNYYGxQmpoKp5WsTIeJpK/A\nKN83MJjF+v9XJAKAQmpIBozM7wNcYc8q44Doz7Qzcpg9UnJhKL5STadVt2kvn6YM\nyB9gXRIdHe4epgXgunyYH+Mw/3IcJ0RBRdFevQ9U29LVQ1xitzx0J15CBJ+qbTfw\nc0GzojN4eYuNtuHIq8Qw8WAjzPH9gjk3BgdsBIPBzfT+5ZKVv76eJM4mONC5Ift8\n2x9xFQM5mMeNWJGtCTY+t76KUut9LkkykDjgjXwr9+XUnMNuy1Gzkf7HvxKrFEjF\n91DX7OE=\n-----END CERTIFICATE-----\n",
-    "t284/ip.pem": "-----BEGIN CERTIFICATE-----\nMIIDLjCCAhagAwIBAgIUYGKgldWBR+ZXUJcmRoHcjZyR5R0wDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVd2VicG9kIHRlc3QgQ0EgKFQyODQpMB4XDTI2MTIwMzAx\nMTUzN1oXDTM2MTEzMDAxMTUzN1owDTELMAkGA1UEAwwCaXAwggEiMA0GCSqGSIb3\nDQEBAQUAA4IBDwAwggEKAoIBAQCrYf+yk8QyFIr7/5S4eMhELJHj0dQWrj7YpB++\nHbFDDDa38y5xTp2NnMl0dCMVA2EAuOG36kyx8RVkeKy97np5ufo/SDx+px7h2ywL\nARYMHWocNGmucstLxHU/TjjM+w4YG1WcQWepMCW69tFVjCXcpuc/CqGYtouRurIV\nOUNXaRqY8kgYCZEA4Bw4OPZSSb+vC5xdbwnEfFaBqlk7YSUoiHFpR3nFAjlet20h\nIyFmN89i0b2PbC8/0M2fXgz7nsjtVgOaxkNtvxqySIU/7di+VLuLd5LXw5EwkYeL\nntnd2qdHtvLP64EdEX0Az1q4VhYjJn1rUS6sSf2Mkv7WLoC1AgMBAAGjczBxMA8G\nA1UdEQQIMAaHBH8AAAEwCQYDVR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAd\nBgNVHQ4EFgQUCUIEx6jIPpLT20A90GFBgu3tuGcwHwYDVR0jBBgwFoAUbt8xUdOh\nDtUszSUqe3x0vHejRTcwDQYJKoZIhvcNAQELBQADggEBAHIyNT9VJKnOq2SfyDfz\nvMBuEw3sQL/9MnxIT2OTJoPl5Li8TbMjsRiWuKK1SGFKySGonZ3ESSMNeWCsND/K\nKZSz6Xc9KzZqBarbAtwc+F2Nl16NUYdmwHjtsJua0/SCw3JPvHn/+nBdc02BUVtO\noR8r5EAiDrZVDJx2muO0MtT3NjajZqxLTtF1okNCy0qBjhAOZCEQ6I2tlBjTmCfD\n1t6lrLDOsk/H98peegS8hAkyf6dRWuBxtz58Tcdd9aOUgkKgqMa+k0GyCkyL4rf5\n0H/g1pljylqDMCvv46fY6/MpRwyRNg2cGN+z/791zwDkYKtWNaiDmSMmVAd8BjWN\n75o=\n-----END CERTIFICATE-----\n",
-    "t284/ip.key": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCrYf+yk8QyFIr7\n/5S4eMhELJHj0dQWrj7YpB++HbFDDDa38y5xTp2NnMl0dCMVA2EAuOG36kyx8RVk\neKy97np5ufo/SDx+px7h2ywLARYMHWocNGmucstLxHU/TjjM+w4YG1WcQWepMCW6\n9tFVjCXcpuc/CqGYtouRurIVOUNXaRqY8kgYCZEA4Bw4OPZSSb+vC5xdbwnEfFaB\nqlk7YSUoiHFpR3nFAjlet20hIyFmN89i0b2PbC8/0M2fXgz7nsjtVgOaxkNtvxqy\nSIU/7di+VLuLd5LXw5EwkYeLntnd2qdHtvLP64EdEX0Az1q4VhYjJn1rUS6sSf2M\nkv7WLoC1AgMBAAECggEAKEARFT/yj193P9Vn+IY3ZJmCHvsQAE6miGtNYDFpiQlk\njYHByc8wngpxXtYKyjvbq5eAPZk7r3vjLhBQY6APaCjHTtb4jDdUP6+hkakM5EYB\nPoQJwPSJbe9DKR3GJdAdoIhE7DiJL7lU1yryAZEzcDXLsCjfSHYw48Yw3l6vQ+cS\n0nOddnglHjKlm0wzMcY2q3NmhdUvrU4V9T0GBBNwzQpDjSM2EfeycxVzYBZlK6+H\nV55L9BQWT5qGGluvf5cxkH9facIfgBGhuDJNfdd470WRfA0Fzls+Yzz1lJS4e9WF\ng7mhAuCtjdGSNJ2Mb/C9VC+rOJa1INjK5FzXo6XrkQKBgQDlYyMZzwCsTWbgFtO+\noqQhlK1mfTZph/f+tRHY+gZLWoIy5hjOYli99xkgJwQeUKffxKDtMD4MaBlIBfTm\nCxUH31R+a4bxaotpyw/MBWN2tEAloeGtwBB9A9WUYdkWDtPzfmR2/u9BL6vSFo3B\n1mZwK1vAoNLcGeQLx0WZY4SQhQKBgQC/RB02bOaFc1j4tD68FW4ETB9Q3s7hwEk6\nOcuYZkmgPrLgoyUrQn/C5vxk9czxrVyf+/gyStR3CDgpLgUEAdhPW30Ny7tLClbR\nWfvmeoNZ6iNXrTXQA16w2vfe5WRl/T0orq3WM0Mrwa929gT0exzFeZHOgzeLXbZt\noPcXYEi+cQKBgCWxWaY3BqRJf7sY5ShxL0k5Vhj+QD+tEQowlMMzqm8da0GT38Wi\nEXT9soo+/wVAOaWieNMg10FQpb7ZA7n9XjJR919iqeTnngr/TBQ5WnO6AMRuSlgz\ntEHmrGTag0KFozxiq32GPKhYfgJipF6SrXiHF2eaxatXMcrhrsUavkDFAoGARWaN\nwwXYz2t/SR799HlCJkUIx+tQ3hFLgNkfyviylnapqWEJR50lhq8RvgCCkN760QI4\nmOcWGOrelfKg10dkGcd0pODb4OqrfeNMx+CEcMfIczPiZswSO9H4RuStfWRaILzh\nTuvi36mz5VJ3kc5qLi1ifrCWIveqDjVt8wl428ECgYBUWRHzbW0HiW63Aig1djFh\nAqNOh8lx6E/QDk93zyz8Ss5Xqtl7JR0psxAJXFvcgxqlpxWcswFbzvS4Fk7cCR0T\n/sjGBAhU3R64ERxobCMcCF8CZVvNoF70kQUkL+60Bsg6EFuoRHhV8XmlxFb90yXs\nzDrdYfTbtELvylP+4mdqrg==\n-----END PRIVATE KEY-----\n",
-    "t284/localhost.pem": "-----BEGIN CERTIFICATE-----\nMIIDOjCCAiKgAwIBAgIUYGKgldWBR+ZXUJcmRoHcjZyR5R4wDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVd2VicG9kIHRlc3QgQ0EgKFQyODQpMB4XDTI2MTIwMzAx\nMTUzN1oXDTM2MTEzMDAxMTUzN1owFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjAN\nBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA12f2vFYJRtOfnFRCIs4jNwCYzgZb\nWTyqxXZkCT0xs503KN+1xONwZy9oBXGrw/lykLydqxotIt08qIo+VPHmZHkmyKKj\nEKWg1h/rj3VmNfRn0GxG6J98g3ompohcIq2oq19EqjrFx49iYr+d0eQXwid2nnPA\nMeN5kRbgTZQkA7OxQXUd5JmfNNjniTk7EXrbv5qooFCM3TsI3LRfAn/VFHQsTkLW\nt5BVFmZb+gvMVA6xT+n6GgUUHeeVAKccjcTJXC+7hv6lbcTI6OIfhe+OQv/dwYb1\nO5XnD0VO6/0V9ClP7a63zJQtFSqot/I0Ucf9x2/Kw20VCNVnfNHvBfRbtQIDAQAB\no3gwdjAUBgNVHREEDTALgglsb2NhbGhvc3QwCQYDVR0TBAIwADATBgNVHSUEDDAK\nBggrBgEFBQcDATAdBgNVHQ4EFgQUaFUOi9aPylfqwPUcJYKm5xX4jbswHwYDVR0j\nBBgwFoAUbt8xUdOhDtUszSUqe3x0vHejRTcwDQYJKoZIhvcNAQELBQADggEBAI7y\nVoZKQ8YbuV+bUuoN4lcGP8p6jZsdPNAUT0rtK45OVuLfA7x97MG+dcfAClNK9pAL\nTAh16wsx01fuTDywlLLhbnlIZ+N//Eu+SMkIpW0MlPQkYeCy7Kf8EYxnQZ3yJmoH\niQY0FDCT4vsRe0vdSmbxBraZVgZaasThydoZf3hTNuWH8nhpCiJwTCMrwSKWkFsx\nJmkhQpmM+oaRhXiuZ73GGwIDgKDc14nW1yHBuQOJYsML+OcYKzBukf4vxLEM9WGd\nDN3V+QXWMrUeSJ4souEtYFI35AoO1zw1BT0a2dRWq5GsUvrhvY8/Bn3wEKSY3RuA\nWZLQ+uEd7Mf7b/PZKKQ=\n-----END CERTIFICATE-----\n",
-    "t284/localhost.key": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDXZ/a8VglG05+c\nVEIiziM3AJjOBltZPKrFdmQJPTGznTco37XE43BnL2gFcavD+XKQvJ2rGi0i3Tyo\nij5U8eZkeSbIoqMQpaDWH+uPdWY19GfQbEbon3yDeiamiFwirairX0SqOsXHj2Ji\nv53R5BfCJ3aec8Ax43mRFuBNlCQDs7FBdR3kmZ802OeJOTsRetu/mqigUIzdOwjc\ntF8Cf9UUdCxOQta3kFUWZlv6C8xUDrFP6foaBRQd55UApxyNxMlcL7uG/qVtxMjo\n4h+F745C/93BhvU7lecPRU7r/RX0KU/trrfMlC0VKqi38jRRx/3Hb8rDbRUI1Wd8\n0e8F9Fu1AgMBAAECggEAJRRy70m6MBSG0cDZX6dvfWzfYPvMJsjgNryiDMsZbqte\nDu2vmxRxyXlqJSHDqSkcFRk65PTNF0bRRcwCXdoESIBocjo46skwLhvxj1DsxtXr\nNwAklq+5neJdm+Y2Qgv10IZGSi1y1V7z1z7X+oUSp+vmKfGQAKaBSz4OX5xkNLSd\npAIMUcFocKwKuqaaedT9vqOESXPbKY9fwfjcNWCxa0tTt2YWr/J/dARPdDRDzZUQ\n/oPSB7zCnsbvRFBxiw567Y4hNPasCypxBIuZs5JwyJxx1PjruijUD3AZFVpjsr7/\nTEod25zbHn3iqQ8WAgbh8kGTqnNY5/6Sd+lwe0WpIQKBgQDzudOC9exrCF6BTSU4\nNXxu32nqHRQIWIqKMVQGub7jWnVfMk/kGHnK9+bbLa2yQEV7ym9YY5SJuU7uppB5\nDOWZ00RgtV+QKJzSqPShmUjDnGXg7v/a+d2vv+YIRteT8Rmi+5Kj6hxGkbqqYedd\nE3sSDnlWlLbKsoGDdhaVljdtxQKBgQDiQQg48PmDOx1o4qFJ7qW+PxI2uWvz5IRa\nA5PaBTl3VmIUG3z+IB87mrsat8rUm/DoMk4+vXexGsz0M9vkbN5HQi/g8wEOQxGb\nKgzHUV3oenAK7WaUk4L/j6HjTPF5UV3weH5mGp1qm2w+8QjajcggsaH2PbvgOLn4\nu64Zgh2FMQKBgQDJwRso/sCdfYkVyjG0TPpboY/AoB+UJQ9SBDGFe79b3uboTfK6\nY9R2Qy6UY0S1GOUr61Cuv4gXVhHUFofj3Nw3sR6aW6nm4OeorvoKx6PnYZEoWU/t\nCggMU3NtiI8uRVguhchG7iZH+JyoLHFkqBqpwNeK54JFWu1BUMCzRW1O7QKBgQCI\n20F3//tNcAKYIQ3ixKIo88m2pG4yNvX/5M4YQLTEBNKKyx3OMevyh+PJg4cDF9ie\n+17tAHpX/Jgg1wWZpGjHvbdsYFExKUyLCOJ15jfhmb4QPg2graG9qEoKTc56zcb+\n4EPEyzCQ/bZ6VB5A5SY68HfBlRIBzQ5g8FWdRGFK4QKBgCuJCcW+stQIS2z8sWww\ndQ7Jzxv5k85lDKEZSd2nogyef9vTPD0ToT9cGIdUzNIqFhPoQ980bitxTsCsRTSr\nVerGjLjgV7BIOShA/sHlYKNyXFlUztzk3TtG58V2+yajUXpz3btl6m01R/ptY7pv\ndNmMR2JSdcad9r4tkINRPqSS\n-----END PRIVATE KEY-----\n",
-    "t284/tlsfiles.mjs": "// A TLS server with one of t284/'s certificates, by the tests' CA (t284/ca.pem): ip (its only SAN IP:127.0.0.1) or\n// localhost (its only SAN DNS:localhost). node's, in both modes.\nimport fs from \"node:fs\";\nimport https from \"node:https\";\nconst [port, name] = process.argv.slice(2);\nhttps.createServer({ cert: fs.readFileSync(\"t284/\" + name + \".pem\"), key: fs.readFileSync(\"t284/\" + name + \".key\") }, (req, res) => res.end(\"tls \" + req.url + \"\\n\")).listen(Number(port), \"127.0.0.1\");\n",
-    "t284/tlsip.py": "# A server's certificate checked for an IP address (server_hostname \"127.0.0.1\") as OpenSSL checks it: by its IP SANs.\nimport socket\nimport ssl\nimport sys\nimport urllib.request\n\nport = int(sys.argv[1])\nctx = ssl.create_default_context(cafile=\"t284/ca.pem\")\n\n\ndef connect(host):\n    try:\n        with socket.create_connection((\"127.0.0.1\", port), timeout=10) as raw, ctx.wrap_socket(raw, server_hostname=host) as s:\n            return \"ok \" + str(s.getpeercert()[\"subjectAltName\"])\n    except ssl.SSLCertVerificationError as e:\n        return \"%s %s\" % (type(e).__name__, e.reason)\n\n\nprint(\"127.0.0.1:\", connect(\"127.0.0.1\"))\nprint(\"localhost:\", connect(\"localhost\"))\ntry:\n    print(\"urlopen:\", urllib.request.urlopen(\"https://127.0.0.1:%d/u\" % port, context=ctx, timeout=10).read())\nexcept urllib.error.URLError as e:\n    print(\"urlopen:\", type(e.reason).__name__, e.reason.reason)\n",
-    "t284/tlsnoca.py": "# A context that loaded no CA trusts none (OpenSSL's); the default CAs (the tests' CA here: SSL_CERT_FILE for CPython,\n# NODE_EXTRA_CA_CERTS for node) only once it loads them.\nimport socket\nimport ssl\nimport sys\n\nport = int(sys.argv[1])\n\n\ndef connect(ctx):\n    try:\n        with socket.create_connection((\"127.0.0.1\", port), timeout=10) as raw, ctx.wrap_socket(raw, server_hostname=\"localhost\"):\n            return \"ok\"\n    except ssl.SSLCertVerificationError as e:\n        return \"%s %s\" % (type(e).__name__, e.reason)\n\n\nprint(\"no CA loaded:\", connect(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)))\nprint(\"create_default_context():\", connect(ssl.create_default_context()))\nc = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\nc.load_default_certs()\nprint(\"load_default_certs():\", connect(c))\n",
+    "cert-ip.pem": "-----BEGIN CERTIFICATE-----\nMIIDJjCCAg6gAwIBAgIUFJIKF7pn3jDQtRcEH1+bYaOYkZEwDQYJKoZIhvcNAQEL\nBQAwGTEXMBUGA1UEAwwOd2VicG9kIHRlc3QgaXAwIBcNMjYxMjAzMDExNzI5WhgP\nMjEyNjExMDkwMTE3MjlaMBkxFzAVBgNVBAMMDndlYnBvZCB0ZXN0IGlwMIIBIjAN\nBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzz2rCSjCSvgb+cL1NVFU0RlFCZDK\nN8vY+JxOr+KgFJhxzls4kGQb8uT3bUbwgMhHFvgydNlDimPe4H2o4vrpnoyj6cy+\nlQxJGsgXDbSQ1CnTSQRK8RyhHadMXEeWCTf9kypLuQr1GmrmZTQ4HQQ069XYpKBi\nYVxA05b2qb5QORj90vLH4ML3IVY5vS6EcLw+dZIb7vQAcGXY+snz6IqzJkFuGrfC\nuHkqJPWbpygx3DNjwm+a58L5V+jl3fGyhBBy4GgIB59Dr+1wmBoUf9gpBR7XfgTo\nIAKBhmyII32EKNEnDr+D7VSTHECn1p3UIifmKYDWbWXJzPhQxqZk4pzdcwIDAQAB\no2QwYjAdBgNVHQ4EFgQURnwmW7R5jPIr/QtV0USUh2QZ2qswHwYDVR0jBBgwFoAU\nRnwmW7R5jPIr/QtV0USUh2QZ2qswDwYDVR0TAQH/BAUwAwEB/zAPBgNVHREECDAG\nhwR/AAABMA0GCSqGSIb3DQEBCwUAA4IBAQBfPAPqU7sbnaAArw7BkO9/eyltHE0r\nM+xbVbKZOzWtAZnMpN9Gq/4Yzn3DmZSlrUQZbHCK70GDD4G4MLUh0XEdF0BDXlwC\ngTDUugoz10tSBbIM++BgCxy7bqy4mLuhVOzcW3egnpxWMnMybaIHuAOMAOSs9eti\nmR1EYp4aoc/G/+I1MVXrMCthc8255FEpBkxm1WGh4GLpEdreqDWRycU2ak5h/Pk3\nv16bWkSIpjrBlbodh8iVGAVBby561xrvBxo9PrYnWYzUHL7SD5PAxeZ+zHn8AO1V\nXti9LGj+v3QeqFa943jX1WSaYr+DmM2UEcYPSI5SL/2WWopsmBwUNKOJ\n-----END CERTIFICATE-----\n",
+    "key-ip.pem": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDPPasJKMJK+Bv5\nwvU1UVTRGUUJkMo3y9j4nE6v4qAUmHHOWziQZBvy5PdtRvCAyEcW+DJ02UOKY97g\nfaji+umejKPpzL6VDEkayBcNtJDUKdNJBErxHKEdp0xcR5YJN/2TKku5CvUaauZl\nNDgdBDTr1dikoGJhXEDTlvapvlA5GP3S8sfgwvchVjm9LoRwvD51khvu9ABwZdj6\nyfPoirMmQW4at8K4eSok9ZunKDHcM2PCb5rnwvlX6OXd8bKEEHLgaAgHn0Ov7XCY\nGhR/2CkFHtd+BOggAoGGbIgjfYQo0ScOv4PtVJMcQKfWndQiJ+YpgNZtZcnM+FDG\npmTinN1zAgMBAAECggEAKnI4CM03VkGRAUvkC0KYO6eQU1A7isgOrYTePPoOzYkX\nritS34gRjWNGJjSkZ8wde1/kfbhONBcWfCZgo/S+SsIFhIpx8ncstfaLejwkecAD\nTW46pz205izw3+mtmj/EiRLdpY3P+9QvUkUqxQ6qhC8tizJqVASgJnZCGSwopDjS\nd/XbdD3WsnUI6zuRB8JNQGlo2sEwYoaNfH2F3NyrljuGw24tzUcqCskMAPHSGrSb\n/kRy+NIeip6PFmUd7+SUeqt6emIf1Cq/iRX4ZoaS5T/+pd7rxhyYAeyrGt7AgO92\njcFdpA3WTHlIHsWVXMHw9qgr/1NPhAx4ToGi1mGbAQKBgQD7Dbkl7kpKz15IvoYJ\nki1heJSfGbOQ2JdUGvbPd1deKamYNb5VaQ8ovfpWoV9bzy6wufX/VzJvVDvkxhgo\nCSlc9Dxef/mQb2k1cVGiGOdAarXomnNW0GeMWdFaXlpbLnaG8tfhrbK4bwt3xTqx\nlf5v1lbvOh2qhIMoUyyRpN6+gQKBgQDTUvXJWPUUSy8gueoQCtYYkuaKC+33j5aG\nMH+BiwhV8S+gqoBfzHfYb+fIRkT5IgCzNQSnujJMeY5rNY9E7N2UsAnE197fjNSk\nqNe2zZELxlpwygVNPkf5atfr9lhc9FP1xm1DDbF8fpD3/vg3WSiIc1+O++kcHDsF\nQ6A/h7uJ8wKBgAyYa6mTgvat4LUVmfPw+YXiXtJ8n52swCrgD3HpMuDuhiu0xo/S\nbYhFv8GI5xfcFSOYsNbWsRkUyMx5g8y+aOzY9A5prUOp00VzIf1X8oIw2F+LIC5C\n1m8cMnyuLypT8m5i0KHp7QWDzLd9laxDMji6MDJgYAymCU6Enb/Q3bwBAoGBAISU\nG5eCs99Te/GwMeR2p/Mq1m/tJBKYhvsRGi2PqF8ivZqy3W88vEORkXzYeRVD++Ry\ncsU3z66i5HLmW0gGws0x1C8mr7DYjd/v/cW2GjWk78CrPcBEPquAGI71MmK+9p3P\nK2VSBfPxA8pSsC8pRIC2wVDXQlxcabrXvoWdBk95AoGBAPoGASgsdBb/XvtVqF4O\nZa0CaD7kvTVSZGdLzt6We3g9juWDJmp/H11gdK5R7RKA0rxne5kM+qwR4vS5YMKW\nzvqBUK4se1BhxbxzsWuHwJ1JXNFH7RFNJ7PTPtF9G/VuGM0KIy0mmPkoqrqcQjps\nNuldEi5qEBA/R8nrz04BwNBk\n-----END PRIVATE KEY-----\n",
+    "cert-dns.pem": "-----BEGIN CERTIFICATE-----\nMIIDLTCCAhWgAwIBAgIUNBYc8tW1Oqg9f6RybdhbNNBElGcwDQYJKoZIhvcNAQEL\nBQAwGjEYMBYGA1UEAwwPd2VicG9kIHRlc3QgZG5zMCAXDTI2MTIwMzAxMTcyOVoY\nDzIxMjYxMTA5MDExNzI5WjAaMRgwFgYDVQQDDA93ZWJwb2QgdGVzdCBkbnMwggEi\nMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDHakdSbjuafnhRVrzWootvhjsr\nSQnEmYrV3ynvPfDMnppJ55riETdJBpnnKWBuVHsxH8eaemElHDRSo3AcAM5V/5P+\nON3Cs4rXdwXsH4xKt0uUo6ng6LelFz2vs5KgvPdGTmPheGzBYMoQZ6OlYbxmwSPT\nW4LVq0FAymHyT5kGN//V9WgmWPOqSp7pKhqHWoZlVNzpvGGcAeXX0+4huL7Q51aB\nbnMR8XRrCelOxdpmdHnrgV5EflI+3rfBW8dpuoENzQyA95Zz0dD2GGs07v4718u+\nTJrl2PJf5rj6wwNdWWf6/YS8bDqZUks2/lIR1MyKA0uybEWY45TCh5aRetnhAgMB\nAAGjaTBnMB0GA1UdDgQWBBT2CBEQoJ9iJsjqirdfVl0O98ch0TAfBgNVHSMEGDAW\ngBT2CBEQoJ9iJsjqirdfVl0O98ch0TAPBgNVHRMBAf8EBTADAQH/MBQGA1UdEQQN\nMAuCCWxvY2FsaG9zdDANBgkqhkiG9w0BAQsFAAOCAQEAC+zdsZy7yFSDhVZRUKsc\nL9vyIUKCoS81X9/CcOgtnm5T4589wD1rOYv0wiUs17SqIEnWhD2i9cOepYSFtuy6\nmZarEXM0E9JImkxoJxEfDU0j0yltZXMTUKFgdrVDgPJH2oo+EWsBBzT93VGsDKpD\nCjuXdEw4jzhUdxESD79OhunEI6IYlzpX2NCWQI6PYWpHkUwpXAM7fLg85LKG2Q+o\nSDM7rtka085LakVuHAEh8t8CM/WwyxQUmxxqpM41nSV1nd0b2FXDKi3RpT/zQdsx\nOo8QtLFTkbleB5mc+4pCCqviB62u59/Iw3aYoabwODjXW6Sq5BNULVi16mWx57RR\ntQ==\n-----END CERTIFICATE-----\n",
+    "key-dns.pem": "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDHakdSbjuafnhR\nVrzWootvhjsrSQnEmYrV3ynvPfDMnppJ55riETdJBpnnKWBuVHsxH8eaemElHDRS\no3AcAM5V/5P+ON3Cs4rXdwXsH4xKt0uUo6ng6LelFz2vs5KgvPdGTmPheGzBYMoQ\nZ6OlYbxmwSPTW4LVq0FAymHyT5kGN//V9WgmWPOqSp7pKhqHWoZlVNzpvGGcAeXX\n0+4huL7Q51aBbnMR8XRrCelOxdpmdHnrgV5EflI+3rfBW8dpuoENzQyA95Zz0dD2\nGGs07v4718u+TJrl2PJf5rj6wwNdWWf6/YS8bDqZUks2/lIR1MyKA0uybEWY45TC\nh5aRetnhAgMBAAECggEADbyV9ikuxOkyW5QIhRaEWWXbPJOW7yqOhEYPqvHO3SGN\nykqAglMiRk8EmgZhJKiAJfWk99C3UWmcdxbYGa26iPUGmkwLhqZ8iXQi/c18igcP\nV0lg4ePWBrLPpoNNtfHebMLooXb8suN6d9/Tx4gwhLmIQL58iEB4ScDHN3xhM6rX\nsgRQLarwJLxZt0A4a4OriDoFWhti/PgmHxtvHuIxvE4ZGJp8K3krBxJzdRd3KXJS\ngAdw+UOLE5Ch6VPL5JMfLNwi938pHXxRhsRBMeuSkQdN4w4aY1Mh+2g9pubik6+n\nKDYNyIwAyKPiJZRuPDmGj1UjO76jTSLfgh+EyHNmCwKBgQDuUkVNtvpv3bjXImXU\ntvKUSUBFbwbA8sMmQ2ucxsh1hQ+tebxe7fCkTZnNARrbe30ZQJDu8zIg0CdmYoXc\nhaQznCIZMJtpSRrZti6HC8dlvExDhcG41AxGRFkiwnzIgsb6+yKPQuzIqItrLEn5\ntHgYrbDDhfmqMVvvsyHjvtvAdwKBgQDWNS1/dUnT6kFm8eU1lTMfDiCxq5rinlmJ\ncGydUs/Qteu2JWexauUj6cBgYHErYWXmpP0GAKkWPFliqwlzclywZbakSUr89VRh\np2ow7lXP3baFKq2s8KAONQBilKzIwcdBp8AUmb9VjQyxSid/XqbNKN1RCJac5D7E\n5p++G+dmZwKBgQDZtrK1Ijl6xFS9xCC+yDqnGJvsUlcbISsB44mFeVtbcKk30wQw\nvLGfh3y/eQjuBMvtq7w7blQXAdFciRi8siGlPDcyR+NRtYUf6nxqxmnsGK6a6LBm\nhuCHuJytUnroOgBI++9AbOUfEkn7KESUJzenY9UdaWEBB4JzYXPOOGdMVQKBgQCI\nvbGpp8nVSbkuakSTjAbyUCZ2xME+4S7vGaF8XJzk8vzhbcdf7okP/+wamfYkZyyR\nq8kJx+ook6XL4rtJwzuAL64D+fWwvTt8i06ypbKJ21Lkd3Ye7AyAhT0VsSsLjQgR\n1XA8tlj51+y+UEQefuGkHe4KCJ180gdv0nku9sklCQKBgQCEc1Y7LM3Dq9V0PIUU\nlhpBvbXCL2GYBL15joe9Sh5MUalU9EOdXiCGymY9n+LN8V34aJ8GSpNZSsRDr56u\nrQivdH8uJm0i46DTBVw6H3ym04+YkDl3beNwHSUbDo9RAL/9zunWc27wDN2pLiKj\nf5mxdYYjXCn+uUYw/jSA6+aoYA==\n-----END PRIVATE KEY-----\n",
+    "tlsserver2.mjs": "// A TLS server of a certificate and key given (tlsnames.py's): node's, in both modes.\nimport fs from \"node:fs\";\nimport https from \"node:https\";\nconst [port, cert, key] = process.argv.slice(2);\nhttps.createServer({ cert: fs.readFileSync(cert), key: fs.readFileSync(key) }, (req, res) => res.end(\"ok\\n\")).listen(Number(port), \"127.0.0.1\");\n",
+    "tlsnames.py": "# A server whose certificate names 127.0.0.1 only (IP SAN) or localhost only: the name checked is server_hostname,\n# an IP address's too; a context with no CAs loaded trusts none.\nimport socket\nimport ssl\nimport sys\n\nport, cafile = int(sys.argv[1]), sys.argv[2]\n\n\ndef hello(ctx, name):\n    try:\n        with socket.create_connection((\"127.0.0.1\", port), timeout=10) as raw:\n            with ctx.wrap_socket(raw, server_hostname=name) as s:\n                return \"ok \" + s.version()[:5]\n    except ssl.SSLCertVerificationError as e:\n        return \"verify: \" + e.verify_message\n\n\nctx = ssl.create_default_context(cafile=cafile)\nprint(\"127.0.0.1:\", hello(ctx, \"127.0.0.1\"))\nprint(\"localhost:\", hello(ctx, \"localhost\"))\nprint(\"no CAs:\", hello(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), \"127.0.0.1\"))\nprint(\"defaults:\", hello(ssl.create_default_context(), \"127.0.0.1\"))\n",
+    "subtimeout.py": "# (node children: they start at once, in both modes)\nimport subprocess\nimport time\n\nt = time.monotonic()\ntry:\n    subprocess.run([\"node\", \"-e\", \"console.log('early'); setTimeout(() => {}, 5000)\"], capture_output=True, timeout=1.5)\nexcept subprocess.TimeoutExpired as e:\n    print(\"TimeoutExpired\", e.timeout, time.monotonic() - t < 4)\np = subprocess.Popen([\"node\", \"-e\", \"console.log('a'); setTimeout(() => console.log('b'), 2000)\"], stdout=subprocess.PIPE, text=True)\ntry:\n    p.communicate(timeout=1)\nexcept subprocess.TimeoutExpired as e:\n    print(\"first:\", e.output)\nprint(\"then:\", p.communicate(), p.returncode)\n",
+    "nbconnect.py": "import errno\nimport select\nimport socket\nimport sys\n\ns = socket.socket()\ns.setblocking(False)\nr = s.connect_ex((\"127.0.0.1\", int(sys.argv[1])))\nprint(\"connect_ex:\", r in (0, errno.EINPROGRESS))\n_, w, _ = select.select([], [s], [], 10)\nprint(\"writable:\", w == [s], \"SO_ERROR:\", s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))\ns.setblocking(True)\ns.sendall(b\"GET /nb HTTP/1.0\\r\\n\\r\\n\")\ndata = b\"\"\nwhile chunk := s.recv(100):\n    data += chunk\nprint(data.split(b\"\\r\\n\\r\\n\")[1])\nr = socket.socket()\nr.setblocking(False)\nr.connect_ex((\"127.0.0.1\", 1))\nselect.select([], [r], [], 10)\nprint(\"refused:\", r.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == errno.ECONNREFUSED)\n",
+    "req-hashes.txt": "docopt==0.6.2 --hash=sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491\n",
     "t284/subtimeout.py": "# subprocess's timeouts while it reads the child's pipes: run(capture_output=True, timeout=...), communicate(timeout=...).\nimport subprocess\nimport sys\nimport time\n\nchild = [sys.executable, \"-c\", \"import time; time.sleep(20)\"]\nt = time.monotonic()\ntry:\n    subprocess.run(child, capture_output=True, timeout=2)\n    print(\"run: no TimeoutExpired\")\nexcept subprocess.TimeoutExpired:\n    print(\"run: TimeoutExpired\", time.monotonic() - t < 15)\np = subprocess.Popen(child, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\nt = time.monotonic()\ntry:\n    p.communicate(timeout=2)\n    print(\"communicate: no TimeoutExpired\")\nexcept subprocess.TimeoutExpired:\n    print(\"communicate: TimeoutExpired\", time.monotonic() - t < 15)\np.kill()\nprint(\"killed:\", p.communicate()[0], p.returncode)\n",
-    "t284/nbconnect.py": "# A non-blocking connect: EINPROGRESS, writable (select) once connected, SO_ERROR 0, and then the connection works.\nimport errno\nimport select\nimport socket\n\nsrv = socket.socket()\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen()\nsrv.settimeout(10)\nc = socket.socket()\nc.setblocking(False)\nprint(\"connect_ex:\", errno.errorcode.get(c.connect_ex(srv.getsockname()), \"0\"))\n_, w, _ = select.select([], [c], [], 10)\nprint(\"writable:\", w == [c], \"SO_ERROR:\", c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))\nc.setblocking(True)\na, _ = srv.accept()\nc.sendall(b\"ping\")\nprint(\"got:\", a.recv(4))\n",
     "t284/udp.py": "# UDP: CPython's works; webpod's Pyodide has none (README), but a program that tries gets an OSError it can catch,\n# not the end of its process.\nimport socket\n\ntry:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.bind((\"127.0.0.1\", 0))\n    u.settimeout(5)\n    u.sendto(b\"x\", u.getsockname())\n    u.recvfrom(10)\nexcept OSError:\n    pass\nprint(\"still running\")\n",
-    "t284/req-sdist.txt": "docopt==0.6.2 --hash=sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491\n",
     "t284/req-sdist-bad.txt": "docopt==0.6.2 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000\n",
     "t284/proj_iso/pyproject.toml": "[build-system]\nrequires = []\nbuild-backend = \"isobackend\"\nbackend-path = [\"_backend\"]\n",
     "t284/proj_iso/_backend/isobackend.py": "# A build backend that says whether the environment it builds in sees what it did not ask for (six, in the venv pip\n# installs into): pip's build isolation hides it.\nimport base64\nimport hashlib\nimport os\nimport zipfile\n\n\ndef _six():\n    try:\n        import six  # noqa: F401\n        return \"six importable\"\n    except ImportError:\n        return \"six not importable\"\n\n\ndef build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n    name = \"isoprobe-1.0-py3-none-any.whl\"\n    files = {\n        \"isoprobe.py\": \"SIX = %r\\n\" % _six(),\n        \"isoprobe-1.0.dist-info/METADATA\": \"Metadata-Version: 2.1\\nName: isoprobe\\nVersion: 1.0\\n\",\n        \"isoprobe-1.0.dist-info/WHEEL\": \"Wheel-Version: 1.0\\nGenerator: isobackend\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n\",\n    }\n    record = []\n    with zipfile.ZipFile(os.path.join(wheel_directory, name), \"w\") as z:\n        for path, text in files.items():\n            data = text.encode()\n            z.writestr(path, data)\n            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b\"=\").decode()\n            record.append(\"%s,sha256=%s,%d\" % (path, digest, len(data)))\n        record.append(\"isoprobe-1.0.dist-info/RECORD,,\")\n        z.writestr(\"isoprobe-1.0.dist-info/RECORD\", \"\\n\".join(record) + \"\\n\")\n    return name\n"
@@ -1668,68 +1667,85 @@
       "serve": {
         "cmd": [
           "node",
-          "t284/tlsfiles.mjs",
-          "8796",
-          "ip"
-        ],
-        "port": 8796
-      },
-      "cmd": [
-        "python3",
-        "t284/tlsip.py",
-        "8796"
-      ]
-    },
-    {
-      "name": "tls-ip-mismatch",
-      "serve": {
-        "cmd": [
-          "node",
-          "t284/tlsfiles.mjs",
-          "8797",
-          "localhost"
-        ],
-        "port": 8797
-      },
-      "cmd": [
-        "python3",
-        "t284/tlsip.py",
-        "8797"
-      ]
-    },
-    {
-      "name": "tls-no-ca",
-      "env": {
-        "SSL_CERT_FILE": "${dir}/t284/ca.pem",
-        "NODE_EXTRA_CA_CERTS": "${dir}/t284/ca.pem"
-      },
-      "serve": {
-        "cmd": [
-          "node",
-          "t284/tlsfiles.mjs",
+          "tlsserver2.mjs",
           "8798",
-          "localhost"
+          "cert-ip.pem",
+          "key-ip.pem"
         ],
         "port": 8798
       },
       "cmd": [
         "python3",
-        "t284/tlsnoca.py",
-        "8798"
+        "tlsnames.py",
+        "8798",
+        "cert-ip.pem"
+      ]
+    },
+    {
+      "name": "tls-dns-only",
+      "serve": {
+        "cmd": [
+          "node",
+          "tlsserver2.mjs",
+          "8799",
+          "cert-dns.pem",
+          "key-dns.pem"
+        ],
+        "port": 8799
+      },
+      "cmd": [
+        "python3",
+        "tlsnames.py",
+        "8799",
+        "cert-dns.pem"
       ]
     },
     {
       "name": "subprocess-timeout",
       "cmd": [
         "python3",
-        "t284/subtimeout.py"
+        "subtimeout.py"
       ]
     },
     {
-      "name": "socket-nonblocking-connect",
+      "name": "nonblocking-connect",
+      "serve": {
+        "cmd": [
+          "python3",
+          "aserver.py"
+        ],
+        "port": 8771
+      },
       "cmd": [
         "python3",
-        "t284/nbconnect.py"
+        "nbconnect.py",
+        "8771"
+      ]
+    },
+    {
+      "name": "pip-sdist-require-hashes",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "install",
+        "-q",
+        "--require-hashes",
+        "-r",
+        "req-hashes.txt"
+      ]
+    },
+    {
+      "name": "subprocess-timeout-python",
+      "cmd": [
+        "python3",
+        "t284/subtimeout.py"
       ]
     },
     {
@@ -1737,30 +1753,6 @@
       "cmd": [
         "python3",
         "t284/udp.py"
-      ]
-    },
-    {
-      "name": "pip-require-hashes-sdist",
-      "before": [
-        [
-          "python3",
-          "-m",
-          "venv",
-          ".venv"
-        ],
-        [
-          ".venv/bin/pip",
-          "install",
-          "-q",
-          "--require-hashes",
-          "-r",
-          "t284/req-sdist.txt"
-        ]
-      ],
-      "cmd": [
-        ".venv/bin/python",
-        "-c",
-        "import docopt; print(docopt.__version__)"
       ]
     },
     {

@@ -20,12 +20,13 @@ const host = globalThis[Symbol.for("webpod.host")];
 export const jspi = () => process.env.WEBPOD_PY_JSPI !== "0" && (typeof WebAssembly.Suspending === "function" || typeof WebAssembly.Suspender === "function");
 
 /**
- * In webpod's host mode (a Web Worker) without JSPI, which older Safari lacks, Python runs in the guest, whose node 22
- * has it: this error, before anything happened, is host mode's way there (the process starts again in the guest).
+ * In webpod's host mode (a Web Worker) without JSPI (browsers before Chrome 137, Firefox 153, Safari 27): Python cannot
+ * run, and it says so before anything happens, exit 126. (Not the guest: its node 22 runs Pyodide too slowly to be of
+ * use, and wrongly, on the emulated CPU.)
  */
-export function needsGuest() {
+export function unsupported() {
   if (!(host || typeof globalThis.WorkerGlobalScope === "function") || jspi()) return null;
-  return Object.assign(new Error("webpod: Python without WebAssembly stack switching (JSPI) is not supported in host mode"), { code: "ERR_WEBPOD_HOST_UNSUPPORTED" });
+  return "this browser has no WebAssembly JavaScript Promise Integration (JSPI), which Python needs here: Chrome 137+, Firefox 153+ or Safari 27+";
 }
 
 // CPython's options that take a value (the next argument, or the rest of this one).
