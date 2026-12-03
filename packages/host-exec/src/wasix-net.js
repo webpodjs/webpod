@@ -102,7 +102,7 @@ export function wasixNet(o) {
   };
   // A datagram: one record, if rx has room for it (else it is dropped, as a full socket buffer drops it).
   const datagram = (e, data, from) => {
-    if (!e.rx || e.rx.gone?.()) return;
+    if (!e.rx || e.rx.readerClosed()) return;
     const rec = new Uint8Array(DGRAM_HEADER + data.length), dv = new DataView(rec.buffer);
     dv.setUint32(0, data.length, true);
     const v4 = IPV4.exec(from.address);
