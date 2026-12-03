@@ -10,7 +10,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | jq | `@webpodjs/tool-jq` | `jq` | 1.8.2 (release tarball) | MIT, ICU, BSD-2-Clause |
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`,... (uutils, multicall) | 0.13.0 (git tag) | MIT |
-| cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
+| cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal, ssl; abi "wasix-lite": subprocess, sockets; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
 | git | `@webpodjs/tool-git` | `git` (abi wasix-lite: local commands, hooks, aliases, stash, gc; http(s) remotes through a JS remote helper, local and ssh ones) | 2.56.1 (release tarball) | GPL-2.0-only and the libraries' |
 | valkey | `@webpodjs/tool-valkey` | `valkey-server`, `valkey-cli` (also as `redis-server`, `redis-cli`) | 9.1.1 (valkey-wasm tag) | BSD-3-Clause, MIT |
 | postgres | `@webpodjs/tool-postgres` | `postgres`, `initdb`, `psql`, `pg_isready` (PGlite) | 19.0 (PGlite 0.6.1, npm) | Apache-2.0 OR PostgreSQL |
@@ -46,6 +46,9 @@ node scripts/tools/common/test.mjs <tool> <out> # its test.json: the packed tarb
   processes with the wasm: their locks), run by `--project`'s harness only. A tool of abi `wasix-lite` (git) runs on
   host mode's runner only (node's WASI has no `wasix_32v1`): `test.mjs` runs its cases on the native build alone, and
   `--project` compares the wasm with it, with each mode's own build running the verify commands (`case.mjs --verify`).
+  `hostTlsServer`: a case whose wasm does TLS with the case's own server (an https `serve` of node): host mode's
+  harness leaves it out, a host node's https server taking plaintext alone there (TLS ends at the page or the relay),
+  so the wasm's own handshake with it fails (curl's, CPython's ssl); their TLS is the pod's e2e (`curl-pod`).
 - `build.sh` calls `source_offer` where its wasm's part ends (before `--native`'s): what it fetched until then is the
   package's complete source (Releasing, below).
 
@@ -89,8 +92,8 @@ ports are the pod's).
   the real path (wasi-libc keeps `..` in getcwd).
 - **`common/webpod-wasix-*.c`** (`libwebpod-wasix.a`, `$WEBPOD_WASIX_LIBS`): for a program of wasix-lite (host-exec's
   runner of WASIX's `wasix_32v1` subset, docs/design/wasix-lite.md), what WASI preview 1 lacks on its imports:
-  `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, a `chdir` the
-  runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
+  `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, `getuid` and the
+  other ids (root's), a `chdir` the runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
   the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux;
   `posix_spawn`, `posix_spawnp` (the child starts in `getcwd()`; its file actions; what is ignored stays ignored),
   `waitpid`, `wait`, `system` and `popen` (`/bin/sh -c`: the guest's shell) on the runner's spawn route;
@@ -101,7 +104,9 @@ ports are the pod's).
   mode bits and `access`'s `X_OK` (root's: a file with an x bit) where host mode's runner gives them, in preview 1's
   filestat, which has no mode: the u32 at offset 20, in the padding after `filetype`, is `0x80000000 | (st_mode &
   07777)` (host mode's own extension, not WASIX's; 0 from another runner, Wasmer's or node's, which leaves
-  wasi-libc's answers: no mode bits, `X_OK` granted). Built with `$WEBPOD_WASIX_CFLAGS`
+  wasi-libc's answers: no mode bits, `X_OK` granted); `mmap`, `munmap`, `mprotect` and `msync` (wasi-libc's emulation,
+  a copy in the heap, with `msync`, and a shared writable mapping's writes written back to its file by `msync` and
+  `munmap`: not at once; a program includes `sys/mman.h` with `_WASI_EMULATED_MMAN` defined). Built with `$WEBPOD_WASIX_CFLAGS`
   (`common/wasix-include/`: wasi-libc's headers with what its wasip1 target leaves out: spawn.h, sys/wait.h, popen,
   netdb.h, the socket functions and options; sigset_t as musl's, a nonzero O_CLOEXEC, sockaddr_un's path) and linked
   before `$WEBPOD_POSIX` and `$WASI_LIBS`, whose answers for these it replaces.

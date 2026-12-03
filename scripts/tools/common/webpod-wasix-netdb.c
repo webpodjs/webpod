@@ -8,7 +8,11 @@
  * - no RFC 3484 sort of the addresses (musl's connects a UDP socket for each): the runner's order;
  * - AI_ADDRCONFIG takes both families as configured (musl's probes each with a UDP socket);
  * - getnameinfo's name of an address is /etc/hosts' or the loopback's (localhost), else the number: no DNS PTR;
- * - each struct addrinfo a block of its own, freed in a list from the one given (as glibc's freeaddrinfo). */
+ * - each struct addrinfo a block of its own, freed in a list from the one given (as glibc's freeaddrinfo);
+ * - the legacy functions, for what still calls them (OpenSSL's BIO_lookup's fallback, CPython's socket module):
+ *   gethostbyname is getaddrinfo's IPv4 addresses, gethostbyaddr getnameinfo's name (NI_NAMEREQD), their error h_errno
+ *   as musl's (HOST_NOT_FOUND, TRY_AGAIN, NO_RECOVERY); getservbyname and getservbyport /etc/services' (a numeric
+ *   name is none, as musl's), getprotobyname and getprotobynumber musl's table. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -498,4 +502,146 @@ int getnameinfo(const struct sockaddr *__restrict sa, socklen_t sl, char *__rest
     strcpy(serv, p);
   }
   return 0;
+}
+
+int h_errno;
+
+struct hostent *gethostbyname(const char *name) {
+  static struct hostent he;
+  static char canon[256], *aliases[1], *list[MAXADDRS + 1];
+  static struct in_addr addrs[MAXADDRS];
+  struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM, .ai_flags = AI_CANONNAME}, *res = NULL;
+  int e = getaddrinfo(name, NULL, &hints, &res);
+  if (e) {
+    h_errno = e == EAI_NONAME || e == EAI_NODATA ? HOST_NOT_FOUND : e == EAI_AGAIN ? TRY_AGAIN : NO_RECOVERY;
+    return NULL;
+  }
+  int n = 0;
+  for (struct addrinfo *p = res; p && n < MAXADDRS; p = p->ai_next) {
+    addrs[n] = ((struct sockaddr_in *)p->ai_addr)->sin_addr;
+    list[n] = (char *)&addrs[n];
+    n++;
+  }
+  list[n] = NULL;
+  aliases[0] = NULL;
+  snprintf(canon, sizeof canon, "%s", res->ai_canonname ? res->ai_canonname : name);
+  freeaddrinfo(res);
+  he = (struct hostent){.h_name = canon, .h_aliases = aliases, .h_addrtype = AF_INET, .h_length = 4, .h_addr_list = list};
+  return &he;
+}
+
+const char *hstrerror(int ecode) {
+  switch (ecode) {
+    case HOST_NOT_FOUND: return "Unknown host";
+    case TRY_AGAIN: return "Host name lookup failure";
+    case NO_RECOVERY: return "Unknown server error";
+    case NO_DATA: return "No address associated with name";
+    default: return "Unknown error";
+  }
+}
+
+void herror(const char *msg) {
+  fprintf(stderr, "%s%s%s\n", msg && *msg ? msg : "", msg && *msg ? ": " : "", hstrerror(h_errno));
+}
+
+struct hostent *gethostbyaddr(const void *a, socklen_t l, int af) {
+  static struct hostent he;
+  static char name[256], *aliases[1], *list[2];
+  static unsigned char addr[16];
+  union {
+    struct sockaddr_in sin;
+    struct sockaddr_in6 sin6;
+  } sa;
+  memset(&sa, 0, sizeof sa);
+  socklen_t sl;
+  if (af == AF_INET && l == 4) {
+    sa.sin.sin_family = AF_INET;
+    memcpy(&sa.sin.sin_addr, a, 4);
+    sl = sizeof sa.sin;
+  } else if (af == AF_INET6 && l == 16) {
+    sa.sin6.sin6_family = AF_INET6;
+    memcpy(&sa.sin6.sin6_addr, a, 16);
+    sl = sizeof sa.sin6;
+  } else {
+    h_errno = NO_RECOVERY;
+    errno = EINVAL;
+    return NULL;
+  }
+  int e = getnameinfo((struct sockaddr *)&sa, sl, name, sizeof name, NULL, 0, NI_NAMEREQD);
+  if (e) {
+    h_errno = e == EAI_AGAIN ? TRY_AGAIN : e == EAI_NONAME ? HOST_NOT_FOUND : NO_RECOVERY;
+    return NULL;
+  }
+  memcpy(addr, a, l);
+  list[0] = (char *)addr;
+  list[1] = NULL;
+  aliases[0] = NULL;
+  he = (struct hostent){.h_name = name, .h_aliases = aliases, .h_addrtype = af, .h_length = l, .h_addr_list = list};
+  return &he;
+}
+
+static struct servent *servent_of(const char *name, int port, const char *proto) {
+  static struct servent se;
+  static char sname[33], sproto[4], *aliases[1];
+  snprintf(sname, sizeof sname, "%s", name);
+  snprintf(sproto, sizeof sproto, "%s", proto);
+  aliases[0] = NULL;
+  se = (struct servent){.s_name = sname, .s_aliases = aliases, .s_port = htons(port), .s_proto = sproto};
+  return &se;
+}
+
+struct servent *getservbyname(const char *name, const char *prots) {
+  struct service servs[MAXSERVS];
+  int proto;
+  char *end = "";
+  /* a numeric port is not a service's record */
+  strtoul(name, &end, 10);
+  if (!*end) return NULL;
+  if (!prots) proto = 0;
+  else if (!strcmp(prots, "tcp")) proto = IPPROTO_TCP;
+  else if (!strcmp(prots, "udp")) proto = IPPROTO_UDP;
+  else return NULL;
+  int cnt = lookup_serv(servs, name, proto, 0, 0);
+  if (cnt <= 0) return NULL;
+  return servent_of(name, servs[0].port, servs[0].proto == IPPROTO_TCP ? "tcp" : "udp");
+}
+
+struct servent *getservbyport(int port, const char *prots) {
+  char buf[33] = "";
+  int p = ntohs((uint16_t)port);
+  if (prots && strcmp(prots, "tcp") && strcmp(prots, "udp")) return NULL;
+  int dgram = prots && !strcmp(prots, "udp");
+  reverse_services(buf, p, dgram);
+  if (!*buf && !prots) reverse_services(buf, p, 1), dgram = 1;
+  if (!*buf) return NULL;
+  return servent_of(buf, p, dgram ? "udp" : "tcp");
+}
+
+/* musl's protocols (src/network/proto.c) */
+static const struct { unsigned char num; const char *name; } protos[] = {
+    {0, "ip"}, {1, "icmp"}, {2, "igmp"}, {3, "ggp"}, {4, "ipencap"}, {5, "st"}, {6, "tcp"}, {8, "egp"}, {12, "pup"},
+    {17, "udp"}, {20, "hmp"}, {22, "xns-idp"}, {27, "rdp"}, {29, "iso-tp4"}, {36, "xtp"}, {37, "ddp"}, {38, "idpr-cmtp"},
+    {41, "ipv6"}, {43, "ipv6-route"}, {44, "ipv6-frag"}, {45, "idrp"}, {46, "rsvp"}, {47, "gre"}, {50, "esp"}, {51, "ah"},
+    {57, "skip"}, {58, "ipv6-icmp"}, {59, "ipv6-nonxt"}, {60, "ipv6-opts"}, {73, "rspf"}, {81, "vmtp"}, {89, "ospf"},
+    {94, "ipip"}, {98, "encap"}, {103, "pim"}, {108, "ipcomp"}, {132, "sctp"}, {136, "udplite"}, {255, "raw"},
+};
+
+static struct protoent *protoent_of(int i) {
+  static struct protoent pe;
+  static char *aliases[1];
+  aliases[0] = NULL;
+  pe = (struct protoent){.p_name = (char *)protos[i].name, .p_aliases = aliases, .p_proto = protos[i].num};
+  return &pe;
+}
+
+struct protoent *getprotobyname(const char *name) {
+  for (size_t i = 0; i < sizeof protos / sizeof *protos; i++)
+    if (!strcmp(name, protos[i].name)) return protoent_of(i);
+  return NULL;
+}
+
+struct protoent *getprotobynumber(int num) {
+  for (size_t i = 0; i < sizeof protos / sizeof *protos; i++)
+    if (protos[i].num == num) return protoent_of(i);
+  return NULL;
 }

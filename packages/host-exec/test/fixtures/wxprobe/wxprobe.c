@@ -15,9 +15,13 @@
  *                          sock-unix: over the loopback (127.0.0.1, ports of the system's) and in the directory; print,
  *                          exit 0; sock-sigpipe (dies of SIGPIPE).
  *   mode bits:             mode: stat, lstat, fstat and access of files its caller made (wx-mode-*: t_mode).
+ *   mmap:                  mman: anonymous, private and shared mappings, msync and munmap (webpod-wasix-mman.c).
  * Errors are printed by name (WASI's errno numbers are not Linux's). It runs in a directory of its own (it writes
  * files there: wx-*). */
 #define _GNU_SOURCE
+#ifdef __wasi__
+#define _WASI_EMULATED_MMAN /* (sys/mman.h: libwebpod-wasix's mmap) */
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +36,7 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -74,6 +79,7 @@ static const char *ename(int e) {
     case ETIMEDOUT: return "ETIMEDOUT";
     case ENETUNREACH: return "ENETUNREACH";
     case EFAULT: return "EFAULT";
+    case ENOMEM: return "ENOMEM";
     default: return "E?";
   }
 }
@@ -1349,6 +1355,80 @@ static int t_mode(void) {
   return 0;
 }
 
+/* ---- mmap (webpod-wasix-mman.c: a copy in the heap; a shared writable mapping's writes its file's by msync and munmap)
+ * of wx-mman, 70000 bytes; offsets of 64 KiB, a page of wasm's (16 of Linux's), and lengths that stay in the last page
+ * of the file's (Linux's: past it is SIGBUS) ---- */
+static char mman_buf[70000];
+static const char *mapped(void *p) { return p == MAP_FAILED ? ename(errno) : "mapped"; }
+static int t_mman(void) {
+  enum { SIZE = sizeof mman_buf, OFF = 65536 };
+  int fd = fresh("wx-mman");
+  for (int i = 0; i < SIZE; i++) mman_buf[i] = 'a' + i % 26;
+  write(fd, mman_buf, SIZE);
+
+  char *a = mmap(NULL, 100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int zero = a != MAP_FAILED;
+  for (int i = 0; zero && i < 100000; i++) zero = !a[i];
+  a[99999] = 7;
+  int kept = a[99999] == 7;
+  SAY("anonymous: zeroed %d, written %d, munmap %d\n", zero, kept, munmap(a, 100000));
+
+  char *p = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  SAY("private: the file's bytes %d\n", p != MAP_FAILED && !memcmp(p, mman_buf, SIZE));
+  p[0] = 'X';
+  char mine = p[0];
+  int un = munmap(p, SIZE);
+  SAY("its write its own: %c, munmap %d, the file's first byte %c\n", mine, un, slurp("wx-mman")[0]);
+
+  char *s = mmap(NULL, 5000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, OFF);
+  int same = s != MAP_FAILED && !memcmp(s, mman_buf + OFF, SIZE - OFF), past = 1;
+  for (int i = SIZE - OFF; s != MAP_FAILED && i < 5000; i++) past &= !s[i];
+  SAY("shared at %d: the file's bytes %d, zero past its end %d\n", OFF, same, past);
+  memcpy(s, "SHARED", 6);
+  s[4800] = 'Z';
+  SAY("msync MS_SYNC: %d\n", msync(s, 5000, MS_SYNC));
+  char got[9] = {0};
+  pread(fd, got, 6, OFF);
+  SAY("then the file at %d: %s\n", OFF, got);
+  memcpy(s + 100, "AT-UNMAP", 8);
+  SAY("munmap: %d\n", munmap(s, 5000));
+  memset(got, 0, sizeof got);
+  pread(fd, got, 8, OFF + 100);
+  struct stat st;
+  fstat(fd, &st);
+  SAY("then the file at %d: %s, its size %ld (a write past its end not in it)\n", OFF + 100, got, (long)st.st_size);
+
+  int ro = open("wx-mman", O_RDONLY);
+  char *r = mmap(NULL, SIZE, PROT_READ, MAP_SHARED, ro, 0);
+  close(ro);
+  memcpy(got, r + OFF, 6);
+  got[6] = 0;
+  SAY("read-only shared, its fd closed: %s at %d, munmap %d\n", got, OFF, munmap(r, SIZE));
+  int rw = open("wx-mman", O_RDWR);
+  char *w = mmap(NULL, 10, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+  close(rw);
+  memcpy(w, "0123456789", 10);
+  un = munmap(w, 10);
+  SAY("shared writable, its fd closed: munmap %d, the file %.12s\n", un, slurp("wx-mman"));
+
+  int rdonly = open("wx-mman", O_RDONLY), wronly = open("wx-mman", O_WRONLY);
+  errno = 0;
+  SAY("length 0: %s\n", mapped(mmap(NULL, 0, PROT_READ, MAP_PRIVATE, fd, 0)));
+  SAY("neither private nor shared: %s\n", mapped(mmap(NULL, 10, PROT_READ, 0, fd, 0)));
+  SAY("shared writable of an O_RDONLY fd: %s\n", mapped(mmap(NULL, 10, PROT_READ | PROT_WRITE, MAP_SHARED, rdonly, 0)));
+  SAY("private of an O_WRONLY fd: %s\n", mapped(mmap(NULL, 10, PROT_READ, MAP_PRIVATE, wronly, 0)));
+  SAY("a closed fd: %s\n", mapped(mmap(NULL, 10, PROT_READ, MAP_PRIVATE, 99, 0)));
+  char *x = mmap(NULL, 10, PROT_READ, MAP_PRIVATE, rdonly, 0);
+  SHOW("msync of it", msync(x, 10, MS_SYNC));
+  SHOW("msync MS_SYNC | MS_ASYNC", msync(x, 10, MS_SYNC | MS_ASYNC));
+  munmap(x, 10);
+  SHOW("msync of what munmap unmapped", msync(x, 10, MS_SYNC));
+  close(rdonly);
+  close(wronly);
+  close(fd);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   static const struct { const char *name; int (*run)(void); } tests[] = {
     {"dup", t_dup}, {"dup2", t_dup2}, {"dup3", t_dup3}, {"fcntl", t_fcntl}, {"pipe", t_pipe}, {"pipe2", t_pipe2},
@@ -1362,6 +1442,7 @@ int main(int argc, char **argv) {
     {"sock-tcp", t_sock_tcp}, {"sock-nonblock", t_sock_nonblock}, {"sock-refused", t_sock_refused}, {"sock-udp", t_sock_udp},
     {"sock-resolve", t_sock_resolve}, {"sock-opts", t_sock_opts}, {"sock-errors", t_sock_errors}, {"sock-child", t_sock_child},
     {"sock-bulk", t_sock_bulk}, {"sock-unix", t_sock_unix}, {"sock-sigpipe", t_sock_sigpipe}, {"mode", t_mode},
+    {"mman", t_mman},
   };
   setvbuf(stdout, NULL, _IOLBF, 0);
   self = getenv("WXPROBE_SELF") ? getenv("WXPROBE_SELF") : argv[0];
