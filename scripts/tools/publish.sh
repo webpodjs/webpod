@@ -1,9 +1,13 @@
 #!/bin/sh
 # Publishes reviewed tool packages (@webpodjs/tool-<name>, scripts/tools/README.md) to npm:
 #   scripts/tools/publish.sh [--dry-run] [--otp <code>] <SHA256SUMS> <tgz>...
-# Each tarball must be the reviewed one: its sha256 is checked against its line in SHA256SUMS ("<sha256>  <file>", as
-# scripts/tools/build.sh writes it; the reviews' sums), and its package.json is an @webpodjs/tool-* package with a
-# webpod manifest whose name and version match the file's name. Then, for each one that npm has not got at that version:
+# Each tarball must be the one built for npm: its sha256 is checked against its line in SHA256SUMS ("<sha256>  <file>",
+# as scripts/tools/build.sh writes it: develop's build, which content-digest.mjs compares with the reviewed one), and its
+# package.json is an @webpodjs/tool-* package with a webpod manifest whose name and version match the file's name. Its
+# sources must be in the sources repository (TOOL_SOURCES_REPO, https://github.com/mirrorange/webpod-tool-sources):
+# a directory <tool>/<version>/ there (<tool>: the name after @webpodjs/tool-, <version>: the package's), which the
+# package's webpod.source names (its tree/main/<tool>/<version> URL): a GPL package's source offer. Then, for each one
+# that npm has not got at that version:
 #   npm publish <tgz> --access public --tag latest
 # (a -wp.N version is a prerelease to npm, which publishes one only with --tag), and after it npm view checks
 # dist.shasum (the tarball's sha1) and dist.integrity (its sha512). A version npm has already is not published again:
@@ -28,6 +32,11 @@ shift
 sha() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
 sha1() { { sha1sum "$1" 2>/dev/null || shasum -a 1 "$1"; } | cut -d' ' -f1; }
 sri() { printf 'sha512-%s' "$(openssl dgst -sha512 -binary "$1" | openssl base64 -A)"; }
+repo=${TOOL_SOURCES_REPO:-https://github.com/mirrorange/webpod-tool-sources}
+# The sources repository's tree, without its files' contents (git's partial clone): the directories looked up below.
+sources=$(mktemp -d)
+trap 'rm -rf "$sources"' EXIT
+git clone -q --depth 1 --filter=blob:none --no-checkout "$repo.git" "$sources" || { echo "cannot read the sources repository $repo" >&2; exit 1; }
 [ -n "$dry" ] || npm whoami > /dev/null || { echo "npm whoami failed: log in to npm first (npm login)" >&2; exit 1; }
 
 # 1. Every tarball first: its sum and its package, before anything is published.
@@ -38,14 +47,18 @@ for tgz in "$@"; do
   got=$(sha "$tgz")
   [ "$got" = "$want" ] || { echo "$f: sha256 $got, $sums says $want" >&2; exit 1; }
   pj=$(tar -xzOf "$tgz" package/package.json)
-  printf '%s' "$pj" | node -e '
-    const p = JSON.parse(require("fs").readFileSync(0, "utf8")), f = process.argv[1];
+  dir=$(printf '%s' "$pj" | node -e '
+    const p = JSON.parse(require("fs").readFileSync(0, "utf8")), [f, repo] = process.argv.slice(1);
     if (!/^@webpodjs\/tool-[a-z0-9][a-z0-9.-]*$/.test(p.name ?? "")) throw new Error(f + ": " + p.name + " is not an @webpodjs/tool-* package");
     if (f !== p.name.slice(1).replace("/", "-") + "-" + p.version + ".tgz") throw new Error(f + ": its package is " + p.name + "@" + p.version);
     if (!p.webpod || typeof p.webpod !== "object") throw new Error(f + ": no webpod manifest");
     if (p.scripts && Object.keys(p.scripts).some((k) => /install|prepare/.test(k))) throw new Error(f + ": has install scripts");
-  ' "$f"
-  echo "ok   $f  sha256 $got"
+    const dir = p.name.slice("@webpodjs/tool-".length) + "/" + p.version, url = repo + "/tree/main/" + dir;
+    if (p.webpod.source !== url && !String(p.webpod.source ?? "").startsWith(url + "/")) throw new Error(f + ": its webpod.source is " + p.webpod.source + ", not its sources in " + url);
+    console.log(dir);
+  ' "$f" "$repo")
+  [ "$(git -C "$sources" ls-tree -d --name-only HEAD "$dir")" = "$dir" ] || { echo "$f: no $dir/ in $repo (its sources go there before it is published)" >&2; exit 1; }
+  echo "ok   $f  sha256 $got, sources $repo/tree/main/$dir"
 done
 
 # 2. Publish, then check what npm serves.
