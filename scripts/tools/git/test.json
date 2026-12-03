@@ -3199,6 +3199,50 @@
       ]
     },
     {
+      "name": "hook-not-executable",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/pre-commit": {
+          "content": "#!/usr/bin/env node\n// pre-commit: what it is given, and no TODO in src/main.c\nconst fs = require(\"fs\");\nconst env = [\"GIT_INDEX_FILE\", \"GIT_EDITOR\", \"GIT_PREFIX\"].map((k) => k + \"=\" + (process.env[k] ?? \"-\")).join(\" \");\nconsole.log(\"pre-commit [\" + process.argv.slice(2).join(\" \") + \"] in \" + process.cwd() + \": \" + env);\nif (fs.readFileSync(\"src/main.c\", \"utf8\").includes(\"TODO\")) {\n  console.error(\"pre-commit: src/main.c has a TODO\");\n  process.exit(1);\n}\n",
+          "mode": 420
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "second"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
       "name": "hook-commit-msg",
       "stderr": true,
       "extra": {
