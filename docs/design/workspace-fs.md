@@ -136,7 +136,16 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     skipped batches are answered 50 ms apart: reading every process's inotify fdinfo instead (again
     each 50 ms) and answering at once, the engine compiled about 1 150 more JIT modules during a
     host `npm install` of an Angular 22 app on WebKit, about 560 now (its memory about 250 MB
-    less).
+    less). With a watcher, the agent replays only what an inotify watch can see: a
+    change in a directory with a watch, or a modify of a file with one; the others make no event a
+    watcher could read (a watch is on an inode, and `IN_*` events of an entry go to its directory's
+    watches). Replays only make events: with `cache=none` every guest stat, listing and read asks
+    the FS Worker, so a skipped one leaves nothing stale. A directory the batch made in a watched
+    one gets up to 250 ms to be watched too, as a recursive watcher adds a watch when it reads the
+    create (a native one misses what is made in it before that too). A host `npm ci` into a
+    node_modules the guest's watcher ignores (@parcel/watcher's `ignore`, chokidar's `ignored`)
+    was four 9P round trips per file, about 50 ms each under TCG; now a batch of 1024 changes is a
+    stat of each directory in it, 0.7-6 s instead of 17-55 s.
   - The SDK sends one batch at a time (`packages/sdk/src/fs/workspace.ts`) and queues what comes
     meanwhile by path, in the order of each path's last change: a create or delete of a queued path
     replaces it at the end of the queue, a modify of a queued one adds nothing (a replay replays the

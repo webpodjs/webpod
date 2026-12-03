@@ -300,7 +300,13 @@ process in the guest has an inotify mark on that file system (the webpod kernel'
 `/proc/fs/fsnotify_watched`, read for each batch; with another kernel `/proc/*/fdinfo`, read again
 after 50 ms when there was none, 200 ms when there was one): a watcher that starts later reads the
 tree as it then is. A skipped batch is answered 50 ms after the previous skipped one at the
-soonest, so that a host writing many files sends a few batches a second.
+soonest, so that a host writing many files sends a few batches a second. While something watches
+it, only the changes an inotify watch can see are replayed: in a directory with a watch, and a
+modify of a file with one (the watches' inodes from every inotify fd's fdinfo, read once a batch);
+a directory the batch made in a watched one gets up to 250 ms to be watched too (a recursive
+watcher adds a watch when it reads the create) before its entries count as unwatched. With a
+fanotify fd in the guest, or no inotify watch on that file system (dnotify), every change is
+replayed. A batch that replayed nothing is answered as a skipped one.
 
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
 until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a

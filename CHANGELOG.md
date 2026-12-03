@@ -323,6 +323,14 @@ every commit.
   its memory about 250 MB less; npm is not slower. With a guest watcher every change is replayed
   as before. With this release's engine.
 
+- **A guest watcher no longer has the guest replay what it cannot see**: with
+  something in the guest watching the workspace, the agent replayed every change the page or a host
+  process made there, about 50 ms each under TCG, also those in directories no inotify watch is on;
+  a host `npm ci` of an Angular app (16k files) under a watcher that ignores node_modules kept the
+  guest busy for many minutes. Now only changes in a watched directory, and modifies of a watched
+  file, are replayed (a directory made in a watched one gets 250 ms to be watched too): a batch of
+  1024 changes takes 0.7-6 s instead of 17-55 s. With this release's engine.
+
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
   preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of
