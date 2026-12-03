@@ -16,6 +16,11 @@ every commit.
   1560 in WebKit, 938, 1124 and 988 now; git status 742, 869, 822, now 640, 711, 653 (native: 125 and 91 ms;
   `docs/host-exec.md`, "Performance").
 
+- **Host processes: JSPI**: `WebAssembly.Suspending` and `WebAssembly.promising` are the browser's in a
+  host process (node 22 has neither), checked with a wasm stack suspended while the process blocks in sync fs and
+  `spawnSync` (WebKit's waitGC slices) in Chromium 159, Firefox 159 and WebKit 27.2; wpm's runner sees it as the host's
+  `caps.jspi` (a tool's `needs.jspi`, Pyodide's).
+
 - **Tool packages: wpm**: command-line tools built for WebAssembly install as npm packages with a
   `webpod` manifest in their package.json (`@webpodjs/tool-<name>`, R3): `wpm install git` puts the package in
   `$HOME/.webpod/pkgs` and a launcher per command in `$HOME/.webpod/bin`, which runs the wasm on the host
