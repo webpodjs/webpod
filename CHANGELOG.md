@@ -4,7 +4,17 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.2.6 (2026-12-03)
+
+A fix release for memory. In Chromium, a page that had started about 900 host processes (a shell's
+loop of git commands, a test runner's or npm scripts' many processes) had no room left for
+ArrayBuffers and started no more: the FS Worker kept every ended process's rings. On WebKit the
+engine's Workers grew with the guest's work, the garbage of its vCPU threads never collected (three
+`npm ci` of an Angular app: 1.35 GB, now 0.56 GB; in Safari a guest `npm install`'s peak is about
+1.8 GB lower). And a data disk of 2 GiB in memory failed (0.2.5's known issue). The engine (its
+wasm), the FS Worker and `@webpodjs/abi` change. Every image's boot snapshot is bound to this
+engine; as every release, memory snapshots are bound to the engine build, so v0.2.5's do not
+resume.
 
 ### Fixed
 
@@ -31,6 +41,13 @@ every commit.
   wasm32's limit (2^31 − 1 bytes), and a smaller one was zeroed whole before the boot. Such a disk is sparse now: memory
   for what the guest writes, in chunks of 64 KiB (a second tab's FS Worker: 6 MiB at boot, 45 MiB after 32 MiB
   written); one that cannot get more memory fails the write (an I/O error in the guest), not the Worker.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.5: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
 
 ## v0.2.5 (2026-12-03)
 
