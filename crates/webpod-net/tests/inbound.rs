@@ -547,3 +547,109 @@ fn http_credit_backpressure() {
         "the guest's send buffer should fill while credit is exhausted"
     );
 }
+
+/// A guest server that answers one request with `response` and keeps the request's bytes as it got them.
+struct RawServer {
+    sock: SocketHandle,
+    got: Vec<u8>,
+    response: Vec<u8>,
+    sent: bool,
+}
+
+impl RawServer {
+    fn service(&mut self, h: &mut Harness) {
+        self.got.extend(h.recv_all(self.sock));
+        if !self.sent && self.got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let s = h.tcp(self.sock);
+            assert_eq!(s.send_slice(&self.response).unwrap(), self.response.len());
+            s.close();
+            self.sent = true;
+        }
+    }
+}
+
+#[test]
+fn http_field_bytes_are_bytestrings_both_ways() {
+    //: a value's bytes from 0x80 (raw UTF-8, latin1, C1, 0xA0 at its end) and the reason phrase's
+    // reach the page as a browser's Headers has them, one char per byte; the page's ByteString values
+    // reach the guest as their bytes.
+    let mut h = Harness::new(Router::default());
+    let response = [
+        &b"HTTP/1.1 200 \xe6\x88\x90\xe5\x8a\x9f \xe2\x82\xac\r\n"[..],
+        b"Content-Disposition: attachment; filename=\"\xe4\xb8\xad\xe6\x96\x87.txt\"\r\n",
+        b"X-Latin1: \xe9\xe0\xff\r\nX-C1: \x80\x85\x9f\r\nX-Nbsp: a\xa0 \r\nContent-Length: 2\r\n\r\nok",
+    ]
+    .concat();
+    let mut server = RawServer {
+        sock: listen(&mut h, 8100),
+        got: Vec::new(),
+        response,
+        sent: false,
+    };
+    let mut client = HttpClient::new();
+    let id = client.start(
+        &mut h.stack,
+        GuestRequest {
+            port: 8100,
+            method: "GET".into(),
+            target: "/h".into(),
+            headers: vec![
+                ("X-In".into(), "\u{e9}\u{80}\u{ff}".into()),
+                // Not a ByteString (a caller's own string): its UTF-8, as before.
+                ("X-Wide".into(), "\u{4e2d}".into()),
+                ("X-Crlf".into(), "a\r\nInjected: 1".into()),
+            ],
+            body_length: Some(0),
+        },
+    );
+    let mut evs = Vec::new();
+    for _ in 0..3000 {
+        h.step();
+        server.service(&mut h);
+        let e = h.stack.inbound_events();
+        evs.extend(client.process(&mut h.stack, &e));
+        if ended(id)(&evs) {
+            break;
+        }
+    }
+    let got = server.got.clone();
+    let has = |needle: &[u8]| got.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        has(b"\r\nX-In: \xe9\x80\xff\r\n"),
+        "{:?}",
+        String::from_utf8_lossy(&got)
+    );
+    assert!(has(b"\r\nX-Wide: \xe4\xb8\xad\r\n"));
+    assert!(has(b"\r\nX-Crlf: aInjected: 1\r\n"));
+    let Some(GuestEvent::Head {
+        status,
+        status_text,
+        headers,
+        ..
+    }) = evs.iter().find(|e| matches!(e, GuestEvent::Head { .. }))
+    else {
+        panic!("{evs:?}")
+    };
+    let latin1 = |b: &[u8]| b.iter().map(|&c| char::from(c)).collect::<String>();
+    assert_eq!(*status, 200);
+    assert_eq!(
+        *status_text,
+        latin1(b"\xe6\x88\x90\xe5\x8a\x9f \xe2\x82\xac")
+    );
+    let get = |n: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        get("content-disposition"),
+        Some(latin1(
+            b"attachment; filename=\"\xe4\xb8\xad\xe6\x96\x87.txt\""
+        ))
+    );
+    assert_eq!(get("x-latin1"), Some("\u{e9}\u{e0}\u{ff}".into()));
+    assert_eq!(get("x-c1"), Some("\u{80}\u{85}\u{9f}".into()));
+    assert_eq!(get("x-nbsp"), Some("a\u{a0}".into()));
+    assert_eq!(body_of(&evs, id), b"ok");
+}
