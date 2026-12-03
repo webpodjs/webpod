@@ -170,31 +170,105 @@ function isWebKit() {
 }
 
 /**
- * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
- * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
- * the inline budget in a tight WebContent memory. In WebKit, fewer objects are created in parallel:
- * Safari refuses createSyncAccessHandle ("I/O error") under npm's load with 16.
+ * New files' bytes held in memory while their OPFS objects are created (64 MiB by default), and
+ * small files' kept inline in memory and the metadata log (64 MiB by default): half as much on
+ * phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), in a tight WebContent
+ * memory (the FS Worker's wasm memory only grows). There more small files get an OPFS object
+ * of their own. In WebKit, fewer objects are created in parallel: Safari refuses
+ * createSyncAccessHandle ("I/O error") under npm's load with 16.
  */
 function limitBuffered(ws) {
   const nav = self.navigator ?? {};
   const ua = nav.userAgent ?? "";
   const constrained = constrainedHint ?? ((typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) || nav.userAgentData?.mobile === true ||
     /iPhone|iPad|iPod|Android|Mobile/.test(ua));
-  if (constrained) ws?.setBufferedMax?.(32 << 20);
+  if (constrained) {
+    ws?.setBufferedMax?.(32 << 20);
+    ws?.setInlineBudget?.(32 << 20);
+  }
   if (isWebKit()) ws?.setCreatingMax?.(4);
 }
 
+/** A pump's batch memory when it first needs some, and the most it grows to (a batch that would not fit ends early). */
+const BATCH_BYTES = 64 << 10;
+const BATCH_BYTES_MAX = 4 << 20;
+
 /**
- * Moves batches from the engine's request ring through `handle` into its reply ring. `signal`
- * ends it (a host session's detach); `spinUs`: polls the ring this long before sleeping.
+ * A pump's memory for its batches, reused batch after batch: its requests copied out of the ring
+ * (RingConsumer.tryPop makes an ArrayBuffer of each) and its replies out of wasm memory (p9FastView;
+ * p9Fast makes an ArrayBuffer of each). A burst of requests then leaves no garbage ArrayBuffers,
+ * which JavaScriptCore collects late: an npm install of an Angular app is 182k requests, 490 MB
+ *. Grows by doubling to fit, up to BATCH_BYTES_MAX; past it a batch ends early and a
+ * reply is a copy of its own.
+ */
+class BatchMemory {
+  #req = new Uint8Array(0);
+  #rep = new Uint8Array(0);
+  #repAt = 0;
+
+  /** Up to `max` requests from `rx` (released there at once), as views of this memory until the next drain. */
+  drain(rx, max) {
+    const out = [];
+    let at = 0;
+    this.#repAt = 0;
+    for (let m; out.length < max && (m = rx.peek()); ) {
+      const n = m.bytes.length;
+      if (at + n > this.#req.length) {
+        const size = grown(this.#req.length, at + n);
+        if (size > BATCH_BYTES_MAX && out.length > 0) break;
+        // (the requests so far keep their views of the old one)
+        this.#req = new Uint8Array(Math.max(size, n));
+        at = 0;
+      }
+      this.#req.set(m.bytes, at);
+      out.push(this.#req.subarray(at, at + n));
+      at += n;
+      m.release();
+    }
+    return out;
+  }
+
+  /** A reply of this batch: one that views wasm memory (p9FastView's) copied here, a promise or nothing as it is. */
+  keep(reply) {
+    if (!(reply instanceof Uint8Array)) return reply;
+    const n = reply.length;
+    if (this.#repAt + n > this.#rep.length) {
+      const size = grown(this.#rep.length, this.#repAt + n);
+      if (size > BATCH_BYTES_MAX) return reply.slice();
+      this.#rep = new Uint8Array(size);
+      this.#repAt = 0;
+    }
+    this.#rep.set(reply, this.#repAt);
+    const kept = this.#rep.subarray(this.#repAt, this.#repAt + n);
+    this.#repAt += n;
+    return kept;
+  }
+}
+
+/** `size` (BATCH_BYTES at least) doubled until it holds `need` bytes. */
+function grown(size, need) {
+  let s = Math.max(size, BATCH_BYTES);
+  while (s < need) s *= 2;
+  return s;
+}
+
+/** `target`'s 9P reply to `msg` (p9FastView where it has it: a WorkspaceFs; a WorkspaceClient has p9Fast), kept in `mem`. */
+const p9Of = (target, msg, mem) => (target.p9FastView ? mem.keep(target.p9FastView(msg)) : target.p9Fast(msg));
+
+/**
+ * Moves batches from the engine's request ring through `handle(batch, tx, mem)` into its reply
+ * ring. The batch's requests are views of `mem` (BatchMemory), valid until the next batch, and so
+ * are the replies `mem.keep` made. `signal` ends it (a host session's detach); `spinUs`: polls
+ * the ring this long before sleeping.
  */
 async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs = 0 } = {}) {
   const rx = new RingConsumer(memory, fromEngine);
   const tx = new RingProducer(memory, toEngine);
+  const mem = new BatchMemory();
   const ended = () => stopping || signal?.aborted;
   try {
     while (!ended()) {
-      const batch = rx.drain(256);
+      const batch = mem.drain(rx, 256);
       if (batch.length === 0) {
         if (spinUs > 0) {
           const until = performance.now() + spinUs / 1000;
@@ -205,7 +279,7 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
         continue;
       }
       lastActive = performance.now();
-      const replies = await handle(batch, tx);
+      const replies = await handle(batch, tx, mem);
       if (!signal) {
         for (const reply of replies) if (reply) await tx.pushAsync(reply);
         continue;
@@ -713,21 +787,21 @@ async function attachHost(m, sh) {
   sessions.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   if (sh) {
-    pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
-      const replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+    pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
+      const replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
       flushShare(sh);
       return replies;
     }, { signal: abort.signal, spinUs }));
     post({ type: "ready", id: sh.id, client });
     return;
   }
-  pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+  pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
     // The guest's changes first (guestIdle): a replay it has just begun (a deleted path made again, which a host
     // process must not open and write: the agent removes it after) makes this batch take the replays' way.
     await guestIdle();
     flushEvents();
     let replies;
-    if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+    if (!replays.busy) replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
     else {
       // The guest replays page and host changes for its watchers (replays.js): a created file is
       // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
@@ -744,7 +818,7 @@ async function attachHost(m, sh) {
           gate = wait && clearOf(reach.paths, true);
           if (gate) await gate;
         }
-        replies.push(await view.p9Fast(msg));
+        replies.push(await p9Of(view, msg, mem));
       }
     }
     await retryReplayed(view, batch, replies);
@@ -779,9 +853,9 @@ function onAttach(m) {
   }
   if (sh) {
     // Opened at the guest's first request: nothing is created for a pod that never mounts it.
-    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       const fs = sh.fs ?? (await shareFs(sh));
-      const replies = await Promise.all(batch.map((msg) => fs.p9Fast(msg)));
+      const replies = await Promise.all(batch.map((msg) => p9Of(fs, msg, mem)));
       if (sh.hosts.size) flushShare(sh);
       return replies;
     }));
@@ -791,13 +865,13 @@ function onAttach(m) {
   }
   if (id === "webpod-ws") {
     if (!workspace) throw new Error("attach webpod-ws: workspace disabled in init");
-    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       guestMounted = true;
       const making = hosts.size > 0 && batch.some(createsExclusive);
       if (making) guestInFlight++;
       try {
-        // p9Fast answers most requests synchronously; the others (OPFS calls that wait) as promises.
-        const replies = await Promise.all(batch.map((msg) => workspace.p9Fast(msg)));
+        // p9FastView answers most requests synchronously; the others (OPFS calls that wait) as promises.
+        const replies = await Promise.all(batch.map((msg) => p9Of(workspace, msg, mem)));
         // A replay may just have finished; host sessions see the guest's changes at once.
         if (replays.busy || hosts.size) flushEvents();
         return replies;

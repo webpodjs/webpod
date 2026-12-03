@@ -359,6 +359,16 @@ every commit.
   launcher that host processes' memory budget refused (exit 75) still started the tool. `process.exit()` now stops
   the process there, as node's does.
 
+- **WebKit: less memory while host processes work on files**: the FS Worker copied every 9P request
+  and reply into an ArrayBuffer of its own (an Angular app's `npm install`: 182k requests, 0.5 GB), and on WebKit every
+  new file's bytes once more for `createWritable`, garbage that JavaScriptCore collects late. Requests and replies now go
+  through memory each of its rings reuses batch after batch, and new files are written a piece at a time from buffers
+  pooled by size: WebKit's `write()` writes a view's whole ArrayBuffer whatever its offset and length, so a piece is a
+  whole buffer. WebKit's page process at that install's peak: 3.5–4.6 GB → 3.4–3.8 GB (6 and 7 runs; Chromium and
+  Firefox about the same); reading its `node_modules` once: +0.6 → +0.5 GB. On phones, tablets and devices with at most 4 GB, the
+  FS Worker keeps at most 32 MiB of small files inline in its memory (64 MiB elsewhere): there more of them get an OPFS
+  file of their own.
+
 - **WebKit: about 1 GB more in the page after an npm install**: a garbage collection of the FS Worker's
   heap that a burst of file system requests started (each request is copied into an ArrayBuffer: an Angular app's
   `npm install` makes 180k of them, 0.5 GB) ended only at the Worker's next ArrayBuffer, i.e. its next request: the page
