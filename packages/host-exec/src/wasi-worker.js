@@ -171,7 +171,7 @@ async function boot(m) {
     if (proc.exited) return;
     proc.exited = true;
     try { drainAll(); } catch {}
-    sink({ type: "exit", code, signal });
+    sink({ type: "exit", code, signal, ...(proc.stats?.() ?? {}) });
   };
   const fallback = (reason) => {
     if (proc.exited) return;
@@ -364,6 +364,8 @@ async function boot(m) {
     setWaitHook(wx.hooks.interrupt);
     const imp = w.imports.wasi_snapshot_preview1;
     let instance, code;
+    // (WEBPOD_HOST_STATS: its memory at its end, for the process side's stats trace)
+    if (r.env?.WEBPOD_HOST_STATS) proc.stats = () => ({ memoryBytes: instance?.exports.memory?.buffer.byteLength ?? 0 });
     try { instance = new WebAssembly.Instance(r.module, { wasi_snapshot_preview1: imp, wasi_unstable: imp, wasix_32v1: wx.imports }); }
     catch (e) { return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e)); }
     try { code = w.start(instance); }
@@ -442,6 +444,13 @@ async function boot(m) {
     // chdirs there), but for a command whose manifest says cwd "none".
     const wait = new Int32Array(new SharedArrayBuffer(4));
     const w = createWasi({ args: argv, env, cwd: s.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep: (ns) => waitGC(wait, 0, 0, Number(ns) / 1e6) });
+    // WEBPOD_HOST_STATS (as worker.js's): a WASIX program's end as a stats trace: its wasm memory, its threads.
+    const t0 = performance.now();
+    const statsTrace = (x, more) => {
+      if (!env.WEBPOD_HOST_STATS) return;
+      const mb = (b) => Math.round((b ?? 0) / 2 ** 20 * 10) / 10;
+      hostPost({ type: "trace", pid: proc.pid, text: "stats " + JSON.stringify({ pid: proc.pid, argv: argv.slice(0, 3).join(" ").slice(0, 80), code: x.code ?? null, signal: x.signal ?? null, wallMs: Math.round(performance.now() - t0), wasm: { memoryMB: mb(x.memoryBytes), ...more } }) });
+    };
     // The signals its program has a handler for (its thread's callback): to its owner, and a child's to the controller
     // too, so that another process's kill of it reaches the handler (kill-pid) rather than ending it.
     const announce = (signals) => { sink({ type: "signals", signals }); if (s.port) hostPost({ type: "signals", signals }); };
@@ -489,7 +498,7 @@ async function boot(m) {
       const stdio = { ...wasiStdio({ stdin, want: stdinDemand ? (bytes) => sink({ type: "stdin-want", bytes }) : undefined, write: out, tty: proc.tty, pipe: [stdin ? "socket" : "char", "socket", "socket"] }), full };
       // ---- its threads ----
       const threads = new Map(); // tid -> { tid, port, chan, word, gone }
-      let nextTid = WASIX_TID + 1, callback = null, announced = false;
+      let nextTid = WASIX_TID + 1, callback = null, announced = false, threadsMax = 0;
       const notify = (t) => { for (let k = 0; k < CHAN_SLOTS; k++) Atomics.notify(t.chan, k * 4); };
       const raiseIn = (t, n) => {
         if (!t || !(n > 0 && n < 64)) return;
@@ -669,7 +678,7 @@ async function boot(m) {
           hostPost({ type: "thread-end", tid: t.tid });
           kick();
         } else if (x.type === "out") { proc.effects = true; sink(x, [x.data.buffer]); }
-        else if (x.type === "exit") { endAll(); exit(x.code, x.signal); }
+        else if (x.type === "exit") { statsTrace({ ...x, memoryBytes: memory.buffer.byteLength }, { maxMemoryMB: (limits.maximum ?? limits.initial) / 16, threadsMax }); endAll(); exit(x.code, x.signal); }
         else if (x.type === "fallback" || (x.type === "error" && t.tid === WASIX_TID)) {
           endAll();
           if (x.type === "fallback" && !x.rerun) proc.effects = true;
@@ -691,6 +700,7 @@ async function boot(m) {
         const ch = new MessageChannel(), chan = new SharedArrayBuffer(CHAN_SLOTS * 16), word = new SharedArrayBuffer(WORD_BYTES);
         const t = { tid, port: ch.port1, chan: new Int32Array(chan), word: new Int32Array(word), gone: false, started: null };
         threads.set(tid, t);
+        threadsMax = Math.max(threadsMax, threads.size);
         ch.port1.onmessage = ({ data: x }) => fromThread(t, x);
         hostPost({ type: "wasix-thread", tid, port: ch.port2 }, [ch.port2]);
         ch.port1.postMessage({ type: "run", threaded: true, module: mod, memory, tid, startArg, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, chan, word, base: performance.timeOrigin, callback, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
@@ -760,7 +770,7 @@ async function boot(m) {
           // (what its sockets were sent goes out, their FIN after it)
           try { sockets.bye(); } catch {}
           hostPost({ type: "thread-end", tid: WASIX_TID });
-          if (x.type === "exit") return exit(x.code, x.signal);
+          if (x.type === "exit") { statsTrace(x, { threadsMax: 1 }); return exit(x.code, x.signal); }
           if (x.type === "fallback" && !x.rerun) proc.effects = true;
           fallback(x.type === "error" ? "its wasm thread did not start (" + x.message + ")" : x.reason);
         } else if (x.type === "signals") announce(x.signals);

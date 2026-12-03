@@ -659,7 +659,9 @@ napi-rs substitute and its Web Worker threads.
 them), the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its
 Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start
 message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms;
-for ES modules acorn's part, reads, and the rewrite cache's hits and stores). `WEBPOD_HOST_PROFILE=1` makes the process
+for ES modules acorn's part, reads, and the rewrite cache's hits and stores). A WASIX program's: its wall
+time from its Worker's start, its wasm memory at its end (`wasm.memoryMB`; a threads build's maximum, `maxMemoryMB`)
+and the most threads it had at once (`threadsMax`). `WEBPOD_HOST_PROFILE=1` makes the process
 `console.profile` from its start to its exit, for a DevTools client attached to its Worker
 .
 
