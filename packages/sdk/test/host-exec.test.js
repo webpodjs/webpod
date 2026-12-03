@@ -16,7 +16,8 @@ function hostWorkers(workerData) {
   const made = [];
   const create = () => {
     const w = new Worker(new URL(`./fixtures/${WORKER}`, import.meta.url), { workerData });
-    const adapter = { onmessage: null, onerror: null, postMessage: (m, t) => w.postMessage(m, t), terminate: () => ((adapter.terminated = true), void w.terminate()) };
+    // sent: the types of the messages the controller posted to it
+    const adapter = { onmessage: null, onerror: null, sent: [], postMessage: (m, t) => (adapter.sent.push(m?.type), w.postMessage(m, t)), terminate: () => ((adapter.terminated = true), void w.terminate()) };
     w.on("message", (data) => adapter.onmessage?.({ data }));
     w.on("error", (e) => adapter.onerror?.({ message: e.message }));
     made.push(adapter);
@@ -256,6 +257,21 @@ test("maxThreads: a thread past it is refused as node reports one that could not
   await until(() => workers.made.every((w) => w.terminated));
   const again = await pod.exec("node", js(["thread", "y"]));
   assert.equal(JSON.parse(again.stdout.trim().split("\n")[0]).got, "y");
+  await pod.dispose();
+});
+
+test("worker_threads: a thread whose end comes while its Worker boots is retired then, never started", async () => {
+  const { pod, workers } = await boot({ pool: 0, maxThreads: 1 });
+  // terminate() right after new Worker(): thread-end before the thread's Worker booted; its process goes on
+  const p = pod.spawn("node", js(["threadEnd"], ["sleep", 1500]));
+  await until(() => workers.made.length === 2 && workers.made[1].terminated, 1200);
+  assert.ok(workers.made[1].sent.includes("boot"));
+  assert.ok(!workers.made[1].sent.includes("start"));
+  assert.equal(workers.made[0].terminated, undefined);
+  // Its maxThreads slot is free while the process still runs.
+  const again = await pod.exec("node", js(["thread", "y"]));
+  assert.equal(JSON.parse(again.stdout.trim().split("\n")[0]).got, "y");
+  assert.equal((await p.exit).code, 0);
   await pod.dispose();
 });
 

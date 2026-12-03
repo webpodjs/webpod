@@ -285,9 +285,9 @@ export type WorkerToPage =
   | { type: "udp-bind"; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }
   | { type: "udp-close"; sid: number }
   | { type: "udp-send"; sid: number; family: 4 | 6; address: string; port: number; data: Uint8Array }
-  /** worker_threads: start a thread; it ended (its exit, terminate()). */
+  /** worker_threads: start a thread; it ended (its exit, terminate(): terminated, its parent waits until it stopped). */
   | ({ type: "thread" } & ThreadSpec)
-  | { type: "thread-end"; tid: number }
+  | { type: "thread-end"; tid: number; terminated?: boolean }
   /** A port's message (and what it transfers: realm ports) for thread tid (0: the main one) of its process. */
   | { type: "relay"; tid: number; msg: unknown; transfer: Transferable[] }
   /**

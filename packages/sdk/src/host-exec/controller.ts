@@ -273,6 +273,8 @@ export interface HostWorker {
   root?: HostWorker;
   /** The root's: all its process's threads by threadId, for the messages one relays to another (relay). */
   tids?: Map<number, HostWorker>;
+  /** Threads whose end came while their Worker still booted (#thread): retired once it booted, never started. */
+  endedThreads?: Set<number>;
   /** Called once when it is retired (a thread: its slot of maxThreads). */
   onRetire?: () => void;
   /** MB it holds of hostExec.memoryBudgetMB (a reserve granted). */
@@ -1142,6 +1144,8 @@ export class HostExecController implements HostExecSide {
         const t = rec.threads?.get(m.tid);
         rec.threads?.delete(m.tid);
         if (t) this.#retire(t);
+        // (terminate() right after new Worker(): its Worker still boots; it would start and hold a maxThreads slot)
+        else (rec.endedThreads ??= new Set()).add(m.tid);
         return;
       }
       case "relay": {
@@ -1337,7 +1341,7 @@ export class HostExecController implements HostExecSide {
       throw e;
     }
     w.onRetire = () => this.#threads--;
-    if (parent.dead) {
+    if (parent.dead || parent.endedThreads?.delete(m.tid)) {
       m.envPort.close();
       return this.#retire(w);
     }
