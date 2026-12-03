@@ -10,7 +10,7 @@ let boot = null;
 const controls = [];
 let onControl = null;
 // Unix sockets: an accepted connection gets "hello from <pid>" and FIN; the rest waits in unix for run().
-let myPid = 0;
+let myPid = 0, myArgv = null;
 const unix = [];
 let onUnix = null;
 const unixMessage = (match) => new Promise((resolve) => {
@@ -28,6 +28,11 @@ const datagrams = [];
 let onDatagram = null;
 
 parentPort.on("message", (m) => {
+  if (m.type === "mem") {
+    // (host-exec's mem-report.js: a memory of its own, and one it imports, which the sums leave to its maker)
+    const shared = { shared: true, initial: 65536, maximum: 1 << 20, bytes: 131072 };
+    return parentPort.postMessage({ type: "mem", id: m.id, report: { ...(myPid ? { pid: myPid, argv: myArgv } : { warm: true }), uptimeMs: 1, heap: null, memories: [{ label: "mock", origin: "new", ...shared }, { label: null, origin: "import", ...shared }], webWorkers: 0 } });
+  }
   if (m.type === "udp-message") {
     datagrams.push(m);
     onDatagram?.();
@@ -51,6 +56,7 @@ parentPort.on("message", (m) => {
 
 async function run(m) {
   myPid = m.pid;
+  myArgv = m.argv;
   const report = (x, t) => {
     if (m.port) m.port.postMessage(x, t);
     else parentPort.postMessage(x, t);
@@ -155,6 +161,9 @@ async function run(m) {
     } else if (op === "wasm") parentPort.postMessage({ type: "wasm-module", key: x[0], module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) });
     else if (op === "fallback") return report({ type: "fallback", reason: x[0], rerun: x[1] });
     else if (op === "hang") return;
+    // (its loop blocked for x[0] ms: no message is taken meanwhile)
+    else if (op === "block") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, x[0]);
+    else if (op === "wait") await new Promise((r) => setTimeout(r, x[0]));
     else if (op === "listen") {
       // tcp_wrap's listen: blocks on ctl for the controller's answer.
       const ctl = new Int32Array(boot.ctl, 0, 2);

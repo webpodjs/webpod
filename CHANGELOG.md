@@ -359,6 +359,14 @@ every commit.
   launcher that host processes' memory budget refused (exit 75) still started the tool. `process.exit()` now stops
   the process there, as node's does.
 
+- **WebKit: about 1 GB more in the page after an npm install**: a garbage collection of the FS Worker's
+  heap that a burst of file system requests started (each request is copied into an ArrayBuffer: an Angular app's
+  `npm install` makes 180k of them, 0.5 GB) ended only at the Worker's next ArrayBuffer, i.e. its next request: the page
+  process kept 1.0–1.4 GB of that garbage after the install, for as long as the pod made no file system request. On
+  WebKit the FS Worker now makes a small ArrayBuffer once a second for 30 s after its last request, and the garbage goes
+  within about 20 s (4.0 → 2.7 GB after that install). The FS Worker's `stats` reply has its wasm memory's size
+  (`wasmBytes`; it only grows: 0.1 → 0.2–0.3 GB in that install).
+
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2

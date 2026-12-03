@@ -5,6 +5,7 @@
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
+// -> { type: "mem", id } <- { type: "mem", id, report } (what its memory is, src/mem-report.js; any time)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
@@ -56,6 +57,9 @@ self.addEventListener("message", ({ data: m }) => {
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
+  } else if (m?.type === "mem") {
+    // (answered when the Worker's loop gets to it: a process busy in a long task, or waiting in Atomics.wait, later)
+    hostPost({ type: "mem", id: m.id, report: { ...(memWho ?? { warm: true }), uptimeMs: Math.round(workerNow()), ...(memReport ? memReport() : { heap: null, memories: [] }), webWorkers: liveThreadWorkers.size } });
   } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed" || m?.type === "child-exit") {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
@@ -85,6 +89,10 @@ self.addEventListener("message", ({ data: m }) => {
 }
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
+// The controller's mem message: this Worker's memory (memReport, once booted) and whose it is.
+let memReport = null, memWho = null;
+// The process's Web Workers of host.threadWorker (napi-rs substitutes' threads, light threads) not terminated.
+const liveThreadWorkers = new Set();
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
 let unixMessage = null;
 // Its UDP sockets' datagrams from the controller (udp-message).
@@ -144,10 +152,14 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
+  // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
+  installMemRegistry();
+  memReport = report;
+  if (m.thread) memWho = { tid: m.thread.tid, name: m.thread.name ?? "WorkerThread" };
   // On WebKit the waits of a napi-rs substitute's wasm go in slices, and its sched_yield between them lets a garbage
   // collection end (wasm-gc.js): the modules impl-napi.js compiles (host.gcWaits), instantiated here and in
   // the substitute's threads (threadEnd). Before node's bootstrap, whose WebAssembly.instantiate takes this Instance.
@@ -874,11 +886,13 @@ async function boot(m) {
   // Compiled wasm Modules shared by the page's processes: the controller hands over the ones it has (boot's
   // wasmModules) and keeps the ones a process compiles ({ type: "wasm-module" }).
   const modules = new Map(Object.entries(m.wasmModules ?? {}));
+  for (const [key, mod] of modules) labelModule(mod, key);
   host.wasmModule = (key, compile) => {
     let mod = modules.get(key);
     diag("wasm module " + key + (mod ? ", shared" : ""));
     if (!mod && compile) {
       mod = compile();
+      labelModule(mod, key);
       modules.set(key, mod);
       hostPost({ type: "wasm-module", key, module: mod });
     }
@@ -915,7 +929,14 @@ async function boot(m) {
   // On WebKit its Atomics.wait is waitGC too (appended: the script's lines keep their numbers; it waits in handlers only).
   // Its wasm's waits too, in a module host.gcWaits rewrote (wasm-gc.js).
   const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC, letGCRun as __webpodLetGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; import { patchWasmYield as __webpodWasmYield } from " + JSON.stringify(new URL("./wasm-gc.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC; __webpodWasmYield(__webpodLetGC);\n" : "";
-  host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
+  host.threadWorker = (source) => {
+    const w = new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
+    // (counted for the mem message until it is terminated)
+    liveThreadWorkers.add(w);
+    const end = w.terminate.bind(w);
+    w.terminate = () => { liveThreadWorkers.delete(w); end(); };
+    return w;
+  };
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
   // A substitute's wasm with its waits sliced, on WebKit (wasm-gc.js; null: as it is).
   host.gcWaits = isWebKit ? gcWaits : null;
@@ -995,6 +1016,7 @@ async function boot(m) {
   return (s) => {
     mark("start");
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
+    memWho = { ...memWho, pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv };
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
     if (host.env.WEBPOD_HOST_DIAG) installDiag();

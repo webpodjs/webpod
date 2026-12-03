@@ -134,7 +134,7 @@ To move to another node: change `images/node/source`, then `node-version.json` (
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.
 
-`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `wasm-gc.js`, `abi/`),
+`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `wasm-gc.js`, `mem-report.js`, `abi/`),
 `host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
 `brotli.wasm` and `zstd.wasm` (0.9, 0.8 and 0.5 MB, fetched for a process when it first uses one: `asset`s, below),
 `LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
@@ -225,6 +225,10 @@ Controller -> Worker:
   `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
 - A signal the process has no handler for is the controller's: `terminate()` (the default action of every signal
   but SIGCHLD, SIGCONT, SIGURG and SIGWINCH, which are ignored).
+- At any time (before `start` too): `{ type: "mem", id }`, answered by `{ type: "mem", id, report }` when the Worker's loop
+  gets to it: `report` is `{ warm? | pid, ppid, argv | tid, name, uptimeMs, heap, memories,
+  webWorkers }`, `memories` its `WebAssembly.Memory` objects alive, each `{ label, origin: "new" | "instance" | "import",
+  shared, initial, maximum, bytes }` (the SDK's `pod.hostExec._memReport()`).
 
 Worker -> its owner (the port, or the controller):
 

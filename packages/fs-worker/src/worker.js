@@ -54,8 +54,11 @@ const COMPLETION_HEADER = 12;
 /** When this Worker started and its wasm was ready (init's timing log line). */
 const started = performance.now();
 let wasmReady = 0;
+/** The wasm module's memory: its size is in stats (it only grows). */
+let wasmMemory = null;
 const ready = init().then((v) => {
   wasmReady = performance.now();
+  wasmMemory = v.memory;
   // WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB while the page lives
   //; one written with createWritable at its size. New files (workspace objects, the image's
   // chunk cache, snapshot blobs) are written that way where it exists (Safari 27, iOS 26; not iOS 18).
@@ -97,6 +100,14 @@ let lastActive = 0;
  * leaves gaps of a few hundred ms (waiting for the registry): a store in one of them holds its next requests up. */
 const QUIET_MS = 1000;
 const QUIET_MAX_MS = 10000;
+/**
+ * WebKit: a collection of this Worker's heap that a burst of requests started ends only where the thread reports extra
+ * memory (an ArrayBuffer's, as host-exec's pipe.js letGCRun): idle after the burst (these timers make no ArrayBuffer),
+ * its garbage stays until the next request, about 1 GB after an npm install of an Angular app. So once a second
+ * while a pump was active in the last IDLE_GC_MS, one small ArrayBuffer.
+ */
+const IDLE_GC_MS = 30000;
+let gcLitter = null;
 /** Resolves once no device had a request for QUIET_MS, or after QUIET_MAX_MS. */
 function quiet() {
   const t0 = performance.now();
@@ -428,6 +439,7 @@ async function onInit(m) {
       }
     }, 1000);
   }
+  if (isWebKit()) setInterval(() => performance.now() - lastActive < IDLE_GC_MS && (gcLitter = new ArrayBuffer(4096)), 1000);
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
   snapshots = await SnapshotStore.open(m.podId).catch((e) => {
     log("warn", `snapshots unavailable: ${e?.message ?? e}`);
@@ -850,7 +862,7 @@ self.onmessage = async ({ data: m }) => {
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
         return;
       case "stats":
-        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.() });
+        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null });
       case "snapshot":
         return post({ type: "snapshot", info: await addingChunks(() => takeSnapshot(m.name, m.meta)) });
       case "restore":
