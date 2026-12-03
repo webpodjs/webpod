@@ -122,10 +122,11 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
 - WebKit pages hold less memory during and after a host `npm install`.
 - Tabs of two versions share a pod (`shareTabs`): a tab still open on 0.2.x and one on 0.3.0 read and write the same
   workspace, either holding it, and when the holder closes the other takes it over.
-- *(pending)* An in-memory data disk of exactly 2 GiB (the vite plugin's default `dataSize`, 2^31, with
-  `dataBackend: "memory"` or a second tab's `onConflict: "ephemeral"`; an image's 2 GiB data disk of its boot
-  snapshot so too) makes the FS Worker fail with `RuntimeError: unreachable`, in 0.2.x as in 0.3.0-dev; 2 GiB less
-  1 MiB works.
+- An in-memory data disk of exactly 2 GiB (the vite plugin's default `dataSize`, 2^31, with `dataBackend: "memory"`
+  or a second tab's `onConflict: "ephemeral"`; an image's 2 GiB data disk of its boot snapshot so too) made 0.2.x's
+  FS Worker fail with `RuntimeError: unreachable`; 0.3.0's takes it. A tab still on 0.2.x does not: when an app
+  that sets `onConflict: "ephemeral"` is deployed as 0.3.0 and a 0.3.0 tab holds a pod, a 0.2.x tab opened on it
+  next (one left open from before) fails so. Reloading the old tabs after the deployment avoids it.
 
 ## Going back to 0.2.4
 
