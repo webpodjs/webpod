@@ -210,32 +210,6 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
   expect(runs.fetch.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand fetch runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
-//: the node image has no host shares: $HOME is read-only to host processes, and wpm's packages are the guest's.
-// wpm runs there (pod.tools', and the shell's through the node shim), and so do the tools it installs, as without host
-// mode: the guest's node runs rg's wasm, and git, whose manifest runs only the guest's own git there, has none.
-test('node image: wpm runs in the guest, where its packages are, and so do its tools', async ({ page }) => {
-  skipUnless('ripgrep', 'git');
-  test.skip(!nodeImage, 'no images/node in WEBPOD_E2E_ROOTS (scripts/stage-tools.sh, its fifth argument)');
-  test.setTimeout(600_000);
-  const { sh } = await bootPod(page, { image: 'node' });
-  const tools = await page.evaluate(async ([rg, git]) => {
-    const w = window as any, pod = w.__pod;
-    const installed = (await pod.tools.install([await w.__t.put(rg), await w.__t.put(git)])).map((p: { name: string }) => p.name);
-    return { installed, list: (await pod.tools.list()).map((p: { name: string }) => p.name), which: (await pod.tools.which('rg'))?.package };
-  }, [pkgOf('ripgrep')!, pkgOf('git')!]);
-  const runs: Record<string, Run> = {};
-  for (const [k, cmd] of Object.entries({
-    list: 'wpm list --json | node -p "JSON.parse(require(\'fs\').readFileSync(0)).list.map((p) => p.name).join(\' \')"',
-    rg: "printf 'a needle\\nno\\n' > n.txt && rg needle n.txt",
-    git: 'git --version; echo exit=$?',
-  })) runs[k] = await sh(cmd);
-  console.log(JSON.stringify({ tools, runs }));
-  expect(tools).toEqual({ installed: ['@webpodjs/tool-ripgrep', '@webpodjs/tool-git'], list: ['@webpodjs/tool-git', '@webpodjs/tool-ripgrep'], which: '@webpodjs/tool-ripgrep' });
-  expect(runs.list).toEqual({ code: 0, out: '@webpodjs/tool-git @webpodjs/tool-ripgrep\n' });
-  expect(runs.rg).toEqual({ code: 0, out: 'a needle\n' });
-  expect(runs.git.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\nexit=127\n$/);
-});
-
 test('cpython: -c, a script on stdin, and the guest, where it does not run (guestRun "none": 126)', async ({ page }) => {
   skipUnless('cpython');
   test.setTimeout(300_000);
@@ -457,4 +431,30 @@ test('memoryMB: two Pyodide processes (220 MB each) in a 300 MB budget run one a
   expect(queued!.s).toBeLessThan(queued!.a[1]);
   expect(together!.b[0]).toBeLessThan(together!.a[1]);
   expect(together!.d).toBeLessThan(together!.b[1]);
+});
+
+//: the node image has no host shares: $HOME is read-only to host processes, and wpm's packages are the guest's.
+// wpm runs there (pod.tools', and the shell's through the node shim), and so do the tools it installs, as without host
+// mode: the guest's node runs rg's wasm, and git, whose manifest runs only the guest's own git there, has none.
+test('node image: wpm runs in the guest, where its packages are, and so do its tools', async ({ page }) => {
+  skipUnless('ripgrep', 'git');
+  test.skip(!nodeImage, 'no images/node in WEBPOD_E2E_ROOTS (scripts/stage-tools.sh, its fifth argument)');
+  test.setTimeout(600_000);
+  const { sh } = await bootPod(page, { image: 'node' });
+  const tools = await page.evaluate(async ([rg, git]) => {
+    const w = window as any, pod = w.__pod;
+    const installed = (await pod.tools.install([await w.__t.put(rg), await w.__t.put(git)])).map((p: { name: string }) => p.name);
+    return { installed, list: (await pod.tools.list()).map((p: { name: string }) => p.name), which: (await pod.tools.which('rg'))?.package };
+  }, [pkgOf('ripgrep')!, pkgOf('git')!]);
+  const runs: Record<string, Run> = {};
+  for (const [k, cmd] of Object.entries({
+    list: 'wpm list --json | node -p "JSON.parse(require(\'fs\').readFileSync(0)).list.map((p) => p.name).join(\' \')"',
+    rg: "printf 'a needle\\nno\\n' > n.txt && rg needle n.txt",
+    git: 'git --version; echo exit=$?',
+  })) runs[k] = await sh(cmd);
+  console.log(JSON.stringify({ tools, runs }));
+  expect(tools).toEqual({ installed: ['@webpodjs/tool-ripgrep', '@webpodjs/tool-git'], list: ['@webpodjs/tool-git', '@webpodjs/tool-ripgrep'], which: '@webpodjs/tool-ripgrep' });
+  expect(runs.list).toEqual({ code: 0, out: '@webpodjs/tool-git @webpodjs/tool-ripgrep\n' });
+  expect(runs.rg).toEqual({ code: 0, out: 'a needle\n' });
+  expect(runs.git.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\nexit=127\n$/);
 });
