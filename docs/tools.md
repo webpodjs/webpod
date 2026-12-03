@@ -521,14 +521,14 @@ reason.
   process, plus the program's own memory. Each tool's module is compiled once (60 to 150 ms on its first start) and
   shared by the page's processes.
 
-### Many processes in Chromium (0.2.x)
+### Many processes in Chromium (0.2.5 and earlier)
 
-In 0.2.x the FS Worker kept 4 MiB for each session of a host process that had ended (a wait it left pending), as long
-as the pod ran: Chromium, whose ArrayBuffers share one limit (about 11 GB), then failed to start the next process
+Up to 0.2.5 the FS Worker kept 4 MiB for each session of a host process that had ended (a wait it left pending), as
+long as the pod ran: Chromium, whose ArrayBuffers share one limit (about 11 GB), then failed to start the next process
 after about 900 host processes on `node-fast` (three sessions each: the workspace, `$HOME`, `/tmp`) or 2,700 on
-`node` ("Array buffer allocation failed"), and the processes after it hung. Each tool command is a host process: 0.3.0
-releases a process's sessions as it ends, and a shell loop of 1,000 `git rev-parse` in a `node-fast` pod runs
-to its end in Chromium, Firefox and WebKit.
+`node` ("Array buffer allocation failed"), and the processes after it hung. Each tool command is a host process: 0.2.6
+and 0.3.0 release a process's sessions as it ends, and a shell loop of 1,000 `git rev-parse` in a `node-fast`
+pod runs to its end in Chromium, Firefox and WebKit.
 
 ## Why jq, coreutils and git need the image's program in the guest
 
