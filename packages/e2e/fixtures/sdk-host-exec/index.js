@@ -24,7 +24,7 @@ async function p9mem(files, dirs) {
   const seeded = reply("seeded");
   fsw.postMessage({ type: "seed", files, dirs });
   await seeded;
-  let chain = Promise.resolve();
+  let chain = Promise.resolve(), n = 0;
   const open = (client) => {
     const p = chain.then(async () => {
       const memory = new SharedArrayBuffer(GEN + 64);
@@ -33,10 +33,12 @@ async function p9mem(files, dirs) {
       const done = reply("attached");
       // The change events (fs.watch), as the FS Worker's host sessions have them.
       const events = new MessageChannel();
-      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4 }, [events.port1]);
+      const id = "s" + ++n;
+      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, client: id, events: events.port1, eventSeq: GEN + 4 }, [events.port1]);
       await done;
-      // p9-mem has no detach: the session stays until the page goes.
-      return { client, memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, events: events.port2, close() {} };
+      // Its end with its process's: every session the page ever opened would otherwise get each
+      // change's generation bump and events, a write of a later case the slower the more processes ran before it.
+      return { client, memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, events: events.port2, close: () => fsw.postMessage({ type: "detach", client: id }) };
     });
     chain = p.then(() => {}, () => {});
     return p;
