@@ -19,6 +19,8 @@ import type { Page } from '@playwright/test';
 const roots = (process.env.WEBPOD_E2E_ROOTS ?? '').split(delimiter).filter(Boolean);
 const toolsRoot = roots.map((r) => join(r, 'tools')).find((d) => existsSync(join(d, 'pkgs', 'pkgs.json')));
 const hostBuilt = existsSync(new URL('../../host-exec/dist/worker.js', import.meta.url));
+// The node image too (scripts/stage-tools.sh's fifth argument): no host shares.
+const nodeImage = roots.some((r) => existsSync(join(r, 'images', 'node', 'root.erofs')));
 const pkgs: string[] = toolsRoot ? JSON.parse(readFileSync(join(toolsRoot, 'pkgs', 'pkgs.json'), 'utf8')) : [];
 
 /** The package file of @webpodjs/tool-<name> in tools/pkgs/, or undefined (the test skips). */
@@ -81,8 +83,8 @@ type Run = { code: number | null; out: string };
  * window.__t.sh(cmd): the guest's root shell (stdout and stderr together, the exit code), PATH with wpm's launchers as
  * the image has them; window.__t.put(file): a package of tools/pkgs/ copied to /workspace/pkgs/.
  */
-async function bootPod(page: Page, { net = true, query = '' } = {}) {
-  await page.goto(`/pod-live/index.html?image=node-fast&host=1${net ? '&net=1' : ''}&tree=/tools/tree.bin&pod=e2e-tools-${Date.now()}${query}`);
+async function bootPod(page: Page, { net = true, query = '', image = 'node-fast' } = {}) {
+  await page.goto(`/pod-live/index.html?image=${image}&host=1${net ? '&net=1' : ''}&tree=/tools/tree.bin&pod=e2e-tools-${Date.now()}${query}`);
   const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string; bootedFrom?: string }> }).__ready);
   expect(ready.error, ready.log).toBeUndefined();
   await page.evaluate((registry) => {
@@ -208,6 +210,32 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
   expect(runs.fetch.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand fetch runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
+//: the node image has no host shares: $HOME is read-only to host processes, and wpm's packages are the guest's.
+// wpm runs there (pod.tools', and the shell's through the node shim), and so do the tools it installs, as without host
+// mode: the guest's node runs rg's wasm, and git, whose manifest runs only the guest's own git there, has none.
+test('node image: wpm runs in the guest, where its packages are, and so do its tools', async ({ page }) => {
+  skipUnless('ripgrep', 'git');
+  test.skip(!nodeImage, 'no images/node in WEBPOD_E2E_ROOTS (scripts/stage-tools.sh, its fifth argument)');
+  test.setTimeout(600_000);
+  const { sh } = await bootPod(page, { image: 'node' });
+  const tools = await page.evaluate(async ([rg, git]) => {
+    const w = window as any, pod = w.__pod;
+    const installed = (await pod.tools.install([await w.__t.put(rg), await w.__t.put(git)])).map((p: { name: string }) => p.name);
+    return { installed, list: (await pod.tools.list()).map((p: { name: string }) => p.name), which: (await pod.tools.which('rg'))?.package };
+  }, [pkgOf('ripgrep')!, pkgOf('git')!]);
+  const runs: Record<string, Run> = {};
+  for (const [k, cmd] of Object.entries({
+    list: 'wpm list --json | node -p "JSON.parse(require(\'fs\').readFileSync(0)).list.map((p) => p.name).join(\' \')"',
+    rg: "printf 'a needle\\nno\\n' > n.txt && rg needle n.txt",
+    git: 'git --version; echo exit=$?',
+  })) runs[k] = await sh(cmd);
+  console.log(JSON.stringify({ tools, runs }));
+  expect(tools).toEqual({ installed: ['@webpodjs/tool-ripgrep', '@webpodjs/tool-git'], list: ['@webpodjs/tool-git', '@webpodjs/tool-ripgrep'], which: '@webpodjs/tool-ripgrep' });
+  expect(runs.list).toEqual({ code: 0, out: '@webpodjs/tool-git @webpodjs/tool-ripgrep\n' });
+  expect(runs.rg).toEqual({ code: 0, out: 'a needle\n' });
+  expect(runs.git.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\nexit=127\n$/);
+});
+
 test('cpython: -c, a script on stdin, and the guest, where it does not run (guestRun "none": 126)', async ({ page }) => {
   skipUnless('cpython');
   test.setTimeout(300_000);
@@ -249,10 +277,12 @@ test('valkey: the server on the host, valkey-cli and the guest\'s own client rea
   expect(runs.guest.out).toBe('+PONG\r\n$1\r\nv\r\n');
 });
 
-test('postgres: the server on the host, psql with -c and a script piped in, pg_isready', async ({ page }) => {
+// A phone's memory budget (768 MB): postgres (800) takes it alone, and psql and pg_isready (48) start in
+// hostExec.memoryReserveMB beside it.
+test('postgres: the server on the host, psql with -c and a script piped in, pg_isready, in a phone\'s memory budget', async ({ page }) => {
   skipUnless('postgres');
   test.setTimeout(300_000);
-  const { sh, spawn, stop, until, install } = await bootPod(page);
+  const { sh, spawn, stop, until, install } = await bootPod(page, { query: '&memoryBudgetMB=768' });
   await install('postgres');
   const server = await spawn('postgres -D /workspace/pgdata -p 5433');
   const up = await until('pg_isready -h 127.0.0.1 -p 5433');
