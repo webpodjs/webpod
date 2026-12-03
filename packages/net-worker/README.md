@@ -19,6 +19,13 @@ produces frames into `toEngine`.
   shows no total size (curl's or npm's progress); a CORS proxy route keeps the length.
 - **Inbound**: page connections (`pod.fetch`, `pod.net.connect`, `pod.net.expose` previews)
   arrive as `inbound` MessagePorts and become TCP connections to the guest.
+- **Header bytes**: header values and reason phrases cross between the guest's bytes and the page's
+  ByteStrings one char per byte, as a browser's `fetch()` and `Headers` have them, both ways: a guest
+  server's raw UTF-8 or latin1 value reaches `pod.fetch` and previews as `fetch()` would show it, a
+  page's value reaches the guest as its bytes, and so between the guest's HTTP clients and `fetch()` (a
+  value from 0x80 was decoded as UTF-8: no ByteString, which `Headers` refused, and the other way its
+  chars' UTF-8). A char above U+00FF (no ByteString) goes as its UTF-8. A CORS proxy's JSON envelope
+  carries text: a value's bytes read as UTF-8, as before.
 
 `crates/webpod-net-wasm` is the wasm module (`NetPod`); `src/worker.js` moves frames and runs it.
 

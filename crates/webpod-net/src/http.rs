@@ -57,7 +57,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(RequestHead, usize)>, ParseEr
         .map(|h| {
             (
                 h.name.to_string(),
-                String::from_utf8_lossy(h.value).trim().to_string(),
+                headers::isomorphic_decode(headers::trim_ows(h.value)),
             )
         })
         .collect();
@@ -265,7 +265,9 @@ pub fn encode_response_head(
     } else {
         head.status_text.as_str()
     };
-    let mut out = format!("HTTP/1.1 {} {}\r\n", head.status, reason).into_bytes();
+    let mut out = format!("HTTP/1.1 {} ", head.status).into_bytes();
+    headers::isomorphic_encode(reason, &mut out);
+    out.extend_from_slice(b"\r\n");
     for (name, value) in &head.headers {
         if is_hop_by_hop(name) {
             continue;
@@ -305,8 +307,8 @@ pub fn encode_response_head(
 fn push_header(out: &mut Vec<u8>, name: &str, value: &str) {
     out.extend_from_slice(name.as_bytes());
     out.extend_from_slice(b": ");
-    // Never let a value inject extra header lines.
-    out.extend(value.bytes().filter(|&b| b != b'\r' && b != b'\n'));
+    // Its bytes (a ByteString's), never extra header lines.
+    headers::isomorphic_encode(value, out);
     out.extend_from_slice(b"\r\n");
 }
 
