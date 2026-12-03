@@ -4,7 +4,18 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.2.4 (2026-12-03)
+
+A fix release for six bugs 0.2.3 has: the engine's wasm JIT computed x86's one-operand 32-bit
+`MUL` / `IMUL` wrong, and with it V8's optimized divisions by constants (Pyodide in the guest's
+node failed); a 1 GiB pod had all its guest RAM resident from the boot on (Safari's WebContent
+process peaks about 1.1 GB lower now); a host `npm ci` while a guest process watches the project
+could still fail behind a backlog of the guest's replays (0.2.3's known issue); a gzip response
+through the browser's fetch was cut at its compressed length (pip); `hostExec` in a tab that does
+not hold the pod's workspace ran node in the guest; and a full disk hung the pod. The engine (its
+wasm, and the agent in its initramfs), the FS Worker, the net Worker and the SDK change; host-exec
+is 0.2.3's. Every image's boot snapshot is bound to this engine; as every release, memory snapshots
+are bound to the engine build, so v0.2.3's do not resume.
 
 ### Fixed
 
@@ -58,6 +69,13 @@ every commit.
   without being cached, as when the origin's quota is used up, and what has to be kept fails as it
   should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
   origin's estimate does not say it is full).
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.3: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
 
 ## v0.2.3 (2026-12-02)
 
