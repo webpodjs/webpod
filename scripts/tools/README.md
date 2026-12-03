@@ -9,7 +9,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT |
 | jq | `@webpodjs/tool-jq` | `jq` | 1.8.2 (release tarball) | MIT, ICU, BSD-2-Clause |
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
-| coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |
+| coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`,... (uutils, multicall) | 0.13.0 (git tag) | MIT |
 | cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal, ssl; abi "wasix-lite": subprocess, sockets; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
 | git | `@webpodjs/tool-git` | `git` (local commands; no processes, so no remotes, hooks or editors) | 2.56.1 (release tarball) | GPL-2.0-only and the libraries' |
 | valkey | `@webpodjs/tool-valkey` | `valkey-server`, `valkey-cli` (also as `redis-server`, `redis-cli`) | 9.1.1 (valkey-wasm tag) | BSD-3-Clause, MIT |
@@ -19,8 +19,8 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | duckdb | `@webpodjs/tool-duckdb` | `duckdb` (abi "node": DuckDB's CLI on duckdb-wasm) | 1.4.3 (duckdb-wasm 1.32.0, npm) | MIT and the libraries' |
 
 ```sh
-scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
-node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tarball's wasm against the native build (--native)
+scripts/tools/build.sh <tool> <out> [--native] # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
+node scripts/tools/common/test.mjs <tool> <out> # its test.json: the packed tarball's wasm against the native build (--native)
 ```
 
 ## A tool's directory
@@ -122,6 +122,7 @@ ports are the pod's).
   signal mask, the signals held and `h_errno` a thread's, and a new thread's mask its creator's
   (`common/webpod-wasix-thread.c`, `-Wl,--wrap=pthread_create`). The single-threaded objects are what they were.
   wasi-libc's threads have no `pthread_exit` (no unwinding without Wasm exceptions): a thread ends by returning.
+  CPython's threads build, for its evaluation: `CPYTHON_THREADS=1 scripts/tools/build.sh cpython <out>`.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.
 
@@ -132,7 +133,7 @@ update a new version (`-wp.1`). `.github/workflows/tools.yml` builds and tests e
 `scripts/tools/`) and keeps the tarballs as the run's artifact; publishing is by hand,
 `npm publish <tarball> --access public --tag latest` for each (`-wp.<n>` is a prerelease to npm, so the tag is needed).
 
-GPL software (git, pandoc, ...) is only ever a package of its own, downloaded at run time, with its complete source
+GPL software (git, pandoc,...) is only ever a package of its own, downloaded at run time, with its complete source
 (SOURCES.md, `webpod.source`), never part of webpod's Apache-2.0 packages. Its build.sh calls `source_offer`
 (common/toolchain.sh) with the upstream tarballs it unpacked: `<out>/sources/webpodjs-tool-<name>-<version>-source.tar`
 has them (as fetched, sha256-checked) and the recipe (scripts/tools' build.sh, common/ and the tool's directory, with

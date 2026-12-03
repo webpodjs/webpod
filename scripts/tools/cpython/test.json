@@ -21,7 +21,19 @@
     "proc/sub/": "",
     "net/get_http.py": "# urllib of http, a raw socket with select.poll, the resolver, a refused connection\nimport select, socket, urllib.error, urllib.request\nprint(urllib.request.urlopen(\"http://127.0.0.1:47821/hello\", timeout=30).read().decode(), end=\"\")\nreq = urllib.request.Request(\"http://localhost:47821/form\", data=b\"a=1&b=2\", method=\"POST\")\nprint(urllib.request.urlopen(req, timeout=30).read().decode(), end=\"\")\ntry:\n    urllib.request.urlopen(\"http://127.0.0.1:47821/missing\", timeout=30)\nexcept urllib.error.HTTPError as e:\n    print(\"HTTPError\", e.code, e.read().decode(), end=\"\")\ns = socket.create_connection((\"127.0.0.1\", 47821), timeout=30)\ns.sendall(b\"GET /raw HTTP/1.0\\r\\n\\r\\n\")\np = select.poll()\np.register(s, select.POLLIN)\nprint(\"poll\", [ev & select.POLLIN for _, ev in p.poll(30000)])\ndata = b\"\"\nwhile chunk := s.recv(4096):\n    data += chunk\nprint(data.split(b\"\\r\\n\")[0].decode(), data.endswith(b\"GET /raw\\n\"))\nprint(sorted({a[4][0] for a in socket.getaddrinfo(\"localhost\", 80, socket.AF_INET)}))\ntry:\n    socket.create_connection((\"127.0.0.1\", 47829), timeout=10)\nexcept OSError as e:\n    print(\"refused:\", type(e).__name__)\n",
     "net/get_tls.py": "# ssl: urllib and http.client of https with the test CA, and an untrusted chain\nimport http.client, ssl, urllib.error, urllib.request\nctx = ssl.create_default_context(cafile=\"ca.pem\")\nprint(urllib.request.urlopen(\"https://localhost:47822/tls\", context=ctx, timeout=30).read().decode(), end=\"\")\nc = http.client.HTTPSConnection(\"127.0.0.1\", 47822, context=ctx, timeout=30)\nc.request(\"GET\", \"/client\")\nr = c.getresponse()\nprint(r.status, r.read().decode(), end=\"\")\ntry:\n    urllib.request.urlopen(\"https://localhost:47822/\", context=ssl.create_default_context(), timeout=30)\nexcept urllib.error.URLError as e:\n    print(\"untrusted:\", type(e.reason).__name__)\n",
-    "mm.py": "# mmap (libwebpod-wasix's): a shared mapping's writes the file's at flush() and close(); read-only, copy-on-write,\n# anonymous and offset mappings; the process's ids\nimport mmap, os\nwith open(\"m.bin\", \"wb\") as f:\n    f.write(bytes(range(256)) * 300)\nwith open(\"m.bin\", \"r+b\") as f:\n    m = mmap.mmap(f.fileno(), 0)\n    print(len(m), m[:4], m[-2:], m.find(b\"\\x10\\x11\"))\n    m[0:5] = b\"HELLO\"\n    m.flush()\n    print(\"flushed:\", open(\"m.bin\", \"rb\").read(5))\n    m[10:13] = b\"BYE\"\n    m.close()\nprint(\"closed:\", open(\"m.bin\", \"rb\").read(13))\nwith open(\"m.bin\", \"rb\") as f:\n    r = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n    print(\"read-only:\", r[:5], r.size())\n    try:\n        r[0] = 1\n    except TypeError as e:\n        print(\"TypeError\", e)\n    r.close()\n    c = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)\n    c[0:5] = b\"COPY!\"\n    print(\"copy:\", c[:5], open(\"m.bin\", \"rb\").read(5))\n    c.close()\na = mmap.mmap(-1, 100000)\na.write(b\"anon\")\na.seek(0)\nprint(\"anonymous:\", a.read(4), a[99999])\nfd = os.open(\"m.bin\", os.O_RDONLY)\no = mmap.mmap(fd, 4, access=mmap.ACCESS_READ, offset=mmap.ALLOCATIONGRANULARITY)\nprint(\"at an offset:\", o[:4] == bytes(range(256)) [mmap.ALLOCATIONGRANULARITY % 256:][:4])\no.close()\nos.close(fd)\nprint(\"ids:\", [type(f()).__name__ for f in (os.getuid, os.geteuid, os.getgid, os.getegid)])\n"
+    "mm.py": "# mmap (libwebpod-wasix's): a shared mapping's writes the file's at flush() and close(); read-only, copy-on-write,\n# anonymous and offset mappings; the process's ids\nimport mmap, os\nwith open(\"m.bin\", \"wb\") as f:\n    f.write(bytes(range(256)) * 300)\nwith open(\"m.bin\", \"r+b\") as f:\n    m = mmap.mmap(f.fileno(), 0)\n    print(len(m), m[:4], m[-2:], m.find(b\"\\x10\\x11\"))\n    m[0:5] = b\"HELLO\"\n    m.flush()\n    print(\"flushed:\", open(\"m.bin\", \"rb\").read(5))\n    m[10:13] = b\"BYE\"\n    m.close()\nprint(\"closed:\", open(\"m.bin\", \"rb\").read(13))\nwith open(\"m.bin\", \"rb\") as f:\n    r = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n    print(\"read-only:\", r[:5], r.size())\n    try:\n        r[0] = 1\n    except TypeError as e:\n        print(\"TypeError\", e)\n    r.close()\n    c = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)\n    c[0:5] = b\"COPY!\"\n    print(\"copy:\", c[:5], open(\"m.bin\", \"rb\").read(5))\n    c.close()\na = mmap.mmap(-1, 100000)\na.write(b\"anon\")\na.seek(0)\nprint(\"anonymous:\", a.read(4), a[99999])\nfd = os.open(\"m.bin\", os.O_RDONLY)\no = mmap.mmap(fd, 4, access=mmap.ACCESS_READ, offset=mmap.ALLOCATIONGRANULARITY)\nprint(\"at an offset:\", o[:4] == bytes(range(256)) [mmap.ALLOCATIONGRANULARITY % 256:][:4])\no.close()\nos.close(fd)\nprint(\"ids:\", [type(f()).__name__ for f in (os.getuid, os.geteuid, os.getgid, os.getegid)])\n",
+    "thr/basics.py": "# threading's threads: start and join, their results, names and idents, the main thread, daemons, threading.local,\n# an exception in a thread (threading.excepthook), Timer, active_count and enumerate\nimport threading, time\nresults = [None] * 8\ndef work(i):\n    results[i] = sum(range(i * 1000))\nts = [threading.Thread(target=work, args=(i,), name=\"w%d\" % i) for i in range(8)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nprint(\"8 threads, each its result:\", results == [sum(range(i * 1000)) for i in range(8)])\nprint(\"their names:\", [t.name for t in ts] == [\"w%d\" % i for i in range(8)], \"alive after join:\", any(t.is_alive() for t in ts))\nbarrier, lock, idents = threading.Barrier(4), threading.Lock(), set()\ndef ident():\n    barrier.wait()\n    with lock:\n        idents.add(threading.get_ident())\n    barrier.wait()\nts = [threading.Thread(target=ident) for _ in range(3)]\nfor t in ts:\n    t.start()\nident()\nfor t in ts:\n    t.join()\nprint(\"4 at once, idents distinct:\", len(idents) == 4)\nprint(\"the main thread:\", threading.current_thread() is threading.main_thread(), threading.main_thread().name)\nseen = []\nt = threading.Thread(target=lambda: seen.append((threading.current_thread().name, threading.current_thread() is threading.main_thread())), name=\"named\")\nt.start()\nt.join()\nprint(\"in a thread:\", seen)\ndata = threading.local()\ndata.v = \"main\"\nout = []\ndef loc(i):\n    data.v = i\n    time.sleep(0.02)\n    out.append(data.v == i)\nts = [threading.Thread(target=loc, args=(i,)) for i in range(4)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nprint(\"threading.local: each its own\", all(out) and len(out) == 4, \", the main thread's\", data.v)\ncaught = []\nthreading.excepthook = lambda a: caught.append((a.exc_type.__name__, str(a.exc_value), a.thread.name))\nt = threading.Thread(target=lambda: 1 / 0, name=\"failing\")\nt.start()\nt.join()\nprint(\"an exception in a thread:\", caught)\nfired = threading.Event()\ntimer = threading.Timer(0.05, fired.set)\ntimer.start()\nprint(\"Timer fired:\", fired.wait(30))\ntimer.join()\nstop = threading.Event()\nd = threading.Thread(target=stop.wait, daemon=True, name=\"daemon\")\nd.start()\nprint(\"active_count with a daemon waiting:\", threading.active_count(), sorted(t.name for t in threading.enumerate()))\nprint(\"done (the daemon left running)\")\n",
+    "thr/sync.py": "# threading's locks and conditions: Lock (contended), RLock, Condition, Event, Semaphore, BoundedSemaphore, Barrier,\n# timeouts\nimport threading, time\ncounter, lock = 0, threading.Lock()\ndef inc(n):\n    global counter\n    for _ in range(n):\n        with lock:\n            counter += 1\nts = [threading.Thread(target=inc, args=(20000,)) for _ in range(4)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nprint(\"4 threads, 20000 each under a Lock:\", counter)\nr = threading.RLock()\nwith r:\n    with r:\n        print(\"RLock taken twice:\", True)\nheld, got = threading.Lock(), []\nheld.acquire()\nt0 = time.monotonic()\nt = threading.Thread(target=lambda: got.append(held.acquire(timeout=0.1)))\nt.start()\nt.join()\nprint(\"acquire(timeout=0.1) of one held:\", got, \", 0.09 s or more:\", time.monotonic() - t0 >= 0.09)\nheld.release()\ncond, items, total, done = threading.Condition(), [], [0], []\ndef consume():\n    while True:\n        with cond:\n            while not items:\n                cond.wait()\n            v = items.pop(0)\n        if v is None:\n            done.append(True)\n            return\n        total[0] += v\nc = threading.Thread(target=consume)\nc.start()\nfor i in list(range(1, 501)) + [None]:\n    with cond:\n        items.append(i)\n        cond.notify()\nc.join()\nprint(\"Condition, 1..500 to a consumer:\", total[0], done)\nwith cond:\n    print(\"Condition.wait(0.05) with no notify:\", cond.wait(0.05))\nev, woken = threading.Event(), []\nws = [threading.Thread(target=lambda: woken.append(ev.wait(30))) for _ in range(3)]\nfor w in ws:\n    w.start()\nev.set()\nfor w in ws:\n    w.join()\nprint(\"Event set, 3 waiting woke:\", woken)\nsem, inside, peak, plock = threading.Semaphore(2), [0], [0], threading.Lock()\ndef limited():\n    with sem:\n        with plock:\n            inside[0] += 1\n            peak[0] = max(peak[0], inside[0])\n        time.sleep(0.02)\n        with plock:\n            inside[0] -= 1\nts = [threading.Thread(target=limited) for _ in range(6)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nprint(\"Semaphore(2), 6 threads: at most 2 inside\", peak[0] <= 2)\nb = threading.BoundedSemaphore(1)\ntry:\n    b.release()\nexcept ValueError as e:\n    print(\"BoundedSemaphore released once too often:\", type(e).__name__)\nbar, after = threading.Barrier(3), []\nts = [threading.Thread(target=lambda: after.append(bar.wait() in (0, 1, 2))) for _ in range(2)]\nfor t in ts:\n    t.start()\nafter.append(bar.wait() in (0, 1, 2))\nfor t in ts:\n    t.join()\nprint(\"Barrier(3):\", after)\nbar = threading.Barrier(2)\nt = threading.Thread(target=lambda: (time.sleep(0.05), bar.abort()))\nt.start()\ntry:\n    bar.wait()\nexcept threading.BrokenBarrierError:\n    print(\"Barrier aborted: BrokenBarrierError\")\nt.join()\n",
+    "thr/queues.py": "# queue between threads: Queue (producers and consumers, join and task_done), PriorityQueue, LifoQueue, SimpleQueue,\n# Empty on a timeout\nimport queue, threading\nq, sums = queue.Queue(maxsize=8), []\ndef consumer():\n    s = 0\n    while (v := q.get()) is not None:\n        s += v\n        q.task_done()\n    q.task_done()\n    sums.append(s)\ncs = [threading.Thread(target=consumer) for _ in range(3)]\nfor c in cs:\n    c.start()\nps = [threading.Thread(target=lambda k=k: [q.put(k * 1000 + i) for i in range(1, 201)]) for k in range(2)]\nfor p in ps:\n    p.start()\nfor p in ps:\n    p.join()\nq.join()\nfor _ in cs:\n    q.put(None)\nfor c in cs:\n    c.join()\nprint(\"2 producers, 3 consumers, maxsize 8: total\", sum(sums), \"consumers\", len(sums))\npq = queue.PriorityQueue()\nt = threading.Thread(target=lambda: [pq.put((p, \"x%d\" % p)) for p in (5, 1, 4, 2, 3)])\nt.start()\nt.join()\nprint(\"PriorityQueue:\", [pq.get()[1] for _ in range(5)])\nlq = queue.LifoQueue()\nfor i in range(3):\n    lq.put(i)\nprint(\"LifoQueue:\", [lq.get() for _ in range(3)])\nsq, got = queue.SimpleQueue(), []\nt = threading.Thread(target=lambda: got.extend(sq.get() for _ in range(3)))\nt.start()\nfor i in \"abc\":\n    sq.put(i)\nt.join()\nprint(\"SimpleQueue:\", got)\ntry:\n    queue.Queue().get(timeout=0.05)\nexcept queue.Empty:\n    print(\"get(timeout=0.05) of an empty one: Empty\")\n",
+    "thr/pool.py": "# concurrent.futures.ThreadPoolExecutor: map, submit and as_completed, an exception, wait, the threads' names, submit\n# after shutdown\nimport concurrent.futures as cf, threading\nwith cf.ThreadPoolExecutor(max_workers=4) as ex:\n    print(\"map:\", list(ex.map(lambda x: x * x, range(12))))\n    fs = [ex.submit(sum, range(n)) for n in (10, 100, 1000)]\n    print(\"as_completed:\", sorted(f.result() for f in cf.as_completed(fs)))\n    bad = ex.submit(lambda: {}[\"missing\"])\n    print(\"an exception:\", type(bad.exception()).__name__)\n    done, pending = cf.wait([ex.submit(pow, 2, n) for n in range(8)], return_when=cf.ALL_COMPLETED)\n    print(\"wait:\", sorted(f.result() for f in done), len(pending))\nwith cf.ThreadPoolExecutor(max_workers=3, thread_name_prefix=\"pool\") as ex:\n    names = set(ex.map(lambda _: threading.current_thread().name, range(30)))\nprint(\"names:\", all(n.startswith(\"pool_\") for n in names), 1 <= len(names) <= 3)\ntry:\n    ex.submit(print, \"never\")\nexcept RuntimeError as e:\n    print(\"submit after shutdown:\", type(e).__name__)\n",
+    "thr/servers.py": "# socketserver's ThreadingTCPServer (ThreadingMixIn) and http.server's ThreadingHTTPServer, each on 127.0.0.1 (a port\n# of the system's), served by a thread, with clients in threads\nimport concurrent.futures as cf, http.server, os, socket, socketserver, threading, urllib.error, urllib.request\n\nclass Echo(socketserver.StreamRequestHandler):\n    def handle(self):\n        line = self.rfile.readline()\n        self.wfile.write(b\"echo \" + line + b\"in a thread of its own: \" + str(threading.current_thread() is not threading.main_thread()).encode() + b\"\\n\")\n\nclass Server(socketserver.ThreadingTCPServer):\n    daemon_threads = True\n    allow_reuse_address = True\n\nwith Server((\"127.0.0.1\", 0), Echo) as srv:\n    port = srv.server_address[1]\n    t = threading.Thread(target=srv.serve_forever)\n    t.start()\n    def client(i):\n        with socket.create_connection((\"127.0.0.1\", port), timeout=30) as s:\n            s.sendall(b\"client %d\\n\" % i)\n            data = b\"\"\n            while chunk := s.recv(4096):\n                data += chunk\n            return data.decode()\n    with cf.ThreadPoolExecutor(max_workers=4) as ex:\n        out = list(ex.map(client, range(6)))\n    print(\"ThreadingTCPServer, 6 clients:\", sorted(o.splitlines()[0] for o in out), all(o.endswith(\"True\\n\") for o in out))\n    srv.shutdown()\n    t.join()\n\nos.makedirs(\"site\", exist_ok=True)\nfor name, text in ((\"a.txt\", \"alpha\\n\"), (\"b.txt\", \"beta\\n\"), (\"c.txt\", \"gamma\\n\")):\n    with open(os.path.join(\"site\", name), \"w\") as f:\n        f.write(text)\n\nclass Quiet(http.server.SimpleHTTPRequestHandler):\n    def __init__(self, *a, **kw):\n        super().__init__(*a, directory=\"site\", **kw)\n    def log_message(self, *a):\n        pass\n\nwith http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), Quiet) as srv:\n    port = srv.server_address[1]\n    t = threading.Thread(target=srv.serve_forever)\n    t.start()\n    def get(name):\n        try:\n            with urllib.request.urlopen(\"http://127.0.0.1:%d/%s\" % (port, name), timeout=30) as r:\n                return name, r.status, r.read().decode().strip()\n        except urllib.error.HTTPError as e:\n            return name, e.code, \"\"\n    with cf.ThreadPoolExecutor(max_workers=4) as ex:\n        print(\"ThreadingHTTPServer:\", sorted(ex.map(get, [\"a.txt\", \"b.txt\", \"c.txt\", \"a.txt\", \"none.txt\"])))\n    srv.shutdown()\n    t.join()\n",
+    "thr/get_site.py": "# a client of python -m http.server (the case's server: ThreadingHTTPServer), from threads\nimport concurrent.futures as cf, urllib.error, urllib.request\ndef get(name):\n    try:\n        with urllib.request.urlopen(\"http://127.0.0.1:47831/\" + name, timeout=30) as r:\n            return name, r.status, r.read().decode().strip()\n    except urllib.error.HTTPError as e:\n        return name, e.code\nwith cf.ThreadPoolExecutor(max_workers=3) as ex:\n    for r in sorted(ex.map(get, [\"index.txt\", \"sub/deep.txt\", \"index.txt\", \"missing.txt\"])):\n        print(r)\n",
+    "thr/site/index.txt": "the site's index\n",
+    "thr/site/sub/deep.txt": "a file below\n",
+    "thr/procs.py": "# subprocess from threads: node children run at once by a pool, their outputs and exit codes\nimport concurrent.futures as cf, subprocess\ndef run(i):\n    r = subprocess.run([\"node\", \"-e\", \"console.log(%d * %d); process.exit(%d)\" % (i, i, i % 3)], capture_output=True, text=True)\n    return i, r.stdout.strip(), r.returncode\nwith cf.ThreadPoolExecutor(max_workers=4) as ex:\n    for r in sorted(ex.map(run, range(8))):\n        print(r)\n",
+    "thr/sockets.py": "# sockets between threads: a listener's thread accepts and answers, a client in the main thread; select in a thread;\n# a recv timeout in a thread\nimport select, socket, threading\nsrv = socket.socket()\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen()\nport = srv.getsockname()[1]\ndef serve(n):\n    for _ in range(n):\n        c, _ = srv.accept()\n        with c:\n            data = b\"\"\n            while not data.endswith(b\"\\n\"):\n                data += c.recv(100)\n            c.sendall(b\"got \" + data)\nt = threading.Thread(target=serve, args=(3,))\nt.start()\nfor i in range(3):\n    with socket.create_connection((\"127.0.0.1\", port), timeout=30) as s:\n        s.sendall(b\"line %d\\n\" % i)\n        print(s.recv(100).decode().strip())\nt.join()\na = socket.create_connection((\"127.0.0.1\", port), timeout=30)\nb, _ = srv.accept()\nseen = []\ndef watch():\n    r, _, _ = select.select([b], [], [], 30)\n    seen.append((len(r), b.recv(10)))\nw = threading.Thread(target=watch)\nw.start()\na.sendall(b\"ping\")\nw.join()\nprint(\"select in a thread:\", seen)\nb.settimeout(0.1)\nres = []\ndef timed():\n    try:\n        b.recv(10)\n    except TimeoutError:\n        res.append(\"timeout\")\nw = threading.Thread(target=timed)\nw.start()\nw.join()\nprint(\"recv with a timeout in a thread:\", res)\na.close(), b.close(), srv.close()\n",
+    "thr/signals.py": "# a signal from a thread (os.kill of the process): Python's handler runs in the main thread\nimport os, signal, threading, time\nran = []\nsignal.signal(signal.SIGUSR1, lambda s, f: ran.append(threading.current_thread().name))\nt = threading.Thread(target=lambda: os.kill(os.getpid(), signal.SIGUSR1))\nt.start()\nt.join()\nfor _ in range(300):\n    if ran:\n        break\n    time.sleep(0.01)\nprint(\"handler ran in:\", ran)\n",
+    "thr/db.py": "# sqlite3 from threads: one connection (check_same_thread=False) under a lock, each thread's rows\nimport sqlite3, threading\nprint(\"threadsafety:\", sqlite3.threadsafety)\ndb = sqlite3.connect(\":memory:\", check_same_thread=False)\ndb.execute(\"create table t (k integer, v text)\")\nlock = threading.Lock()\ndef fill(k):\n    for i in range(50):\n        with lock:\n            db.execute(\"insert into t values (?, ?)\", (k, \"%d-%d\" % (k, i)))\nts = [threading.Thread(target=fill, args=(k,)) for k in range(4)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nprint(db.execute(\"select k, count(*) from t group by k order by k\").fetchall())\n"
   },
   "cases": [
     {
@@ -275,6 +287,110 @@
       ],
       "hostOnly": true,
       "guest": true
+    },
+    {
+      "name": "threads-basics",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "basics.py"
+      ]
+    },
+    {
+      "name": "threads-sync",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "sync.py"
+      ]
+    },
+    {
+      "name": "threads-queue",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "queues.py"
+      ]
+    },
+    {
+      "name": "threads-pool",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "pool.py"
+      ]
+    },
+    {
+      "name": "threads-sqlite",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "db.py"
+      ]
+    },
+    {
+      "name": "threads-signal",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "signals.py"
+      ]
+    },
+    {
+      "name": "threads-sockets",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "sockets.py"
+      ]
+    },
+    {
+      "name": "threads-servers",
+      "threads": true,
+      "cwd": "thr",
+      "cmd": [
+        "python3.15",
+        "servers.py"
+      ]
+    },
+    {
+      "name": "threads-http-server",
+      "threads": true,
+      "cwd": "thr",
+      "serve": {
+        "cmd": [
+          "python3.15",
+          "-m",
+          "http.server",
+          "47831",
+          "--bind",
+          "127.0.0.1",
+          "--directory",
+          "site"
+        ],
+        "port": 47831
+      },
+      "cmd": [
+        "python3.15",
+        "get_site.py"
+      ]
+    },
+    {
+      "name": "threads-subprocess",
+      "threads": true,
+      "cwd": "thr",
+      "hostOnly": true,
+      "cmd": [
+        "python3.15",
+        "procs.py"
+      ]
     }
   ]
 }
