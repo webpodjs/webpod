@@ -3,8 +3,8 @@
 // memory where a host node Worker takes about 200 ms and 55 MB. The controller starts it for a child whose route is
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, options? }      <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit? }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options? }      <- { type: "booted" } | { type: "error" }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
 // <- { type: "reserve", mb, what } (blocks on ctl for { granted, over? } | { error }: then exit 75)
@@ -124,7 +124,9 @@ async function boot(m) {
   const outsideShares = (p) => { if (!proc.effects) fallback("writing " + p + ", outside the host's shares,"); };
   // /dev's devices (dev-vfs.js), as a node process has them: its terminal is the process's.
   const dev = devVfs({ host: { tty: proc.tty, write: (fd, b) => proc.out(fd, b.slice()) }, readTty: (buf) => (proc.tty[0] && proc.stdin ? proc.stdin.read(buf, false) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); crypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares }) }]);
+  // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
+  const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
+  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }]);
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "fchmod", "fchown", "futimes", "ftruncate"]) {
@@ -264,6 +266,8 @@ async function boot(m) {
   };
 
   return (s) => {
+    // Files of the guest's root as the controller has them now (rootFiles: the pod's CA), over the tree's.
+    if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     if (s.wasixThread) {
       sink = (msg, transfer) => s.port.postMessage(msg, transfer);
       s.port.onmessage = ({ data: r }) => { if (r?.type === "run") runThread(r); };

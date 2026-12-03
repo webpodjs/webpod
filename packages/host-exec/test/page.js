@@ -27,7 +27,11 @@ try {
   // node-fast's webpod-tmp share (fs-cp-mounts).
   // tree: wpm (dist/wpm/) where the npm tree has it, /usr/local/lib/node_modules/@webpodjs/wpm (the tools-* cases).
   const tree = await wpmTree();
-  const create = (network) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true });
+  // rootFiles: the pod's CA file as the SDK's controller hands it over, on a SharedArrayBuffer (wasix-root-files).
+  const ca = new TextEncoder().encode("-----BEGIN CERTIFICATE-----\nthe harness's pod CA\n-----END CERTIFICATE-----\n"), caShared = new Uint8Array(new SharedArrayBuffer(ca.length));
+  caShared.set(ca);
+  const rootFiles = [{ path: "/etc/webpod/pod-ca.pem", mode: 0o100644, data: caShared }];
+  const create = (network) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true, rootFiles });
   const host0 = await create(net ? NETWORK : null);
   // A case's `network`: a pod of its own, with the relay run.mjs started (&relay, &token: one whose
   // allow list has no room for the upstream, &token2) and its mock DNS server as the upstream resolver (&dns).

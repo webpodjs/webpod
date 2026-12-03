@@ -3,6 +3,7 @@
 import { wprobe, wprobeTool } from "./fixtures/wprobe/wprobe.js";
 import { wxprobe } from "./fixtures/wxprobe/wxprobe.js";
 import { xprobe } from "./fixtures/xprobe/xprobe.js";
+import { sockprobe } from "./fixtures/sockprobe/sockprobe.js";
 
 // (import "wasix_32v1" "proc_fork"), memory, an empty _start: a WASIX program, which runs on its thread.
 const FORK_WASM = Uint8Array.from(atob("AGFzbQEAAAABBAFgAAACGAEKd2FzaXhfMzJ2MQlwcm9jX2ZvcmsAAAMCAQAFAwEAAQcTAgZtZW1vcnkCAAZfc3RhcnQAAQoEAQIACw=="), (c) => c.charCodeAt(0));
@@ -68,7 +69,8 @@ export const wasiCases = [
     'ids: 0 null "pid 0 P ppid 0 PP other 71 tid 0 0 cpus yes" ""',
     'tty: 0 null "tty 58" ""',
     'alarm: 0 null "alarm 14 in time repeat yes stopped yes" ""',
-    'stubs: 0 null "fork 52 sock 52" ""',
+    // (sock_open is there since step 3)
+    'stubs: 0 null "fork 52 sock 0" ""',
     "trap: null SIGABRT true",
   ].join("\n") + "\n" },
   // A WASIX program's children (wasix-lite's stage 2: xprobe's spawn, proc_spawn3 and proc_join themselves): a
@@ -84,6 +86,9 @@ export const wasiCases = [
   // The permission bits a WASI program gets in filestat's padding (a runner's extension of ours, at 20:
   // 0x80000000 | st_mode & 07777), which libwebpod-wasix's access and stat read (git skips a hook without x bits)
   { name: "wasi-filestat-mode", hostOnly: true, files: { "xprobe.wasm": xprobe, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs');\nfs.chmodSync('xprobe.wasm', 0o755);\nfs.writeFileSync('run.sh', '#!/bin/sh\\n');\nfs.chmodSync('run.sh', 0o755);\nfs.writeFileSync('notes.txt', 'x');\nfs.chmodSync('notes.txt', 0o640);\nfs.mkdirSync('sub');\nfs.chmodSync('sub', 0o750);\n// each path's permission bits, as a WASI program reads them from fd_filestat_get's padding (its marker bit), the\n// rest of the padding zero\n// (absolute: xprobe has no crt-cwd, its wasi-libc starts at /)\nconst abs = (p) => require('path').resolve(p);\nprocess.stdout.write(spawnSync('./xprobe.wasm', ['mode', abs('run.sh'), abs('notes.txt'), abs('sub'), '/dev/null'], { encoding: 'utf8' }).stdout.split(process.cwd() + '/').join(''));\n" }, args: ["main.js"], stdout: "run.sh 0 755 1 0\nnotes.txt 0 640 1 0\nsub 0 750 1 0\n/dev/null 0 666 1 0\n" },
+  // The pod's CA file in the read-only tree (start's rootFiles, which the SDK's controller reads from the guest; the
+  // harness gives one): a node process, its worker_threads thread, a WASI child and a WASIX one (process and thread) read it
+  { name: "wasix-root-files", hostOnly: true, files: { "wprobe.wasm": wprobe, "sockprobe.wasm": sockprobe, "main.js": "const { execFileSync } = require('child_process'), fs = require('fs'), { Worker } = require('worker_threads');\nfor (const f of ['wprobe.wasm', 'sockprobe.wasm']) fs.chmodSync(f, 0o755);\nconst CA = '/etc/webpod/pod-ca.pem';\nconsole.log('node', JSON.stringify(fs.readFileSync(CA, 'utf8').split('\\n')[1]), fs.statSync(CA).mode.toString(8));\nconsole.log('wasi', JSON.stringify(execFileSync('./wprobe.wasm', ['cat', CA], { encoding: 'utf8' }).split('\\n')[1]));\nconsole.log('wasix', JSON.stringify(execFileSync('./sockprobe.wasm', ['cat', CA], { encoding: 'utf8' }).split('\\n')[1]));\nnew Worker(\"console.log('thread', JSON.stringify(require('fs').readFileSync('/etc/webpod/pod-ca.pem', 'utf8').split('\\\\n')[1]))\", { eval: true });\n" }, args: ["main.js"], stdout: "node \"the harness's pod CA\" 100644\nwasi \"the harness's pod CA\"\nwasix \"the harness's pod CA\"\nthread \"the harness's pod CA\"\n" },
   // test program (test/fixtures/wxprobe: libwebpod-wasix's dup, dup2, dup3, fcntl, pipe, pipe2,
   // poll, chdir, getpid, signal, sigaction, sigprocmask, alarm, setitimer on wasix-lite): every subcommand prints what
   // its native build prints, and ends as it does (but "ignored": a node parent cannot ignore a signal for its child)

@@ -623,6 +623,8 @@ int main(int argc, char **argv) {
   if (!strcmp(c, "big")) return run_big(argc, argv);
   if (!strcmp(c, "upload")) return run_upload(argc, argv);
   if (!strcmp(c, "eintr")) return run_eintr();
+  // cat <file>: a file of the read-only tree (the controller's rootFiles: the pod's CA)
+  if (!strcmp(c, "cat")) { FILE *f = fopen(argv[2], "r"); if (!f) { say("cat %s\n", en(-errno)); return 1; } char b[256]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) fwrite(b, 1, n, stdout); fclose(f); return 0; }
   fprintf(stderr, "sockprobe: no subcommand %s\n", c);
   return 2;
 }
