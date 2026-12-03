@@ -93,9 +93,13 @@ program runs on.
 | `resolve(host, port, *addrs, n)` | the net Worker's `lookup` (the guest's fake-IP table and the relay's DNS, as node's `dns.lookup`) | |
 
 A program's own TLS (curl on OpenSSL) goes through the net Worker as the guest's does: an intercepted https
-connection whose certificate the pod's CA signs. So the pod's CA must be readable where such a program looks:
-a file the runner provides as dev-vfs.js provides `/dev` (a path to settle, e.g. `/etc/ssl/webpod-ca.pem`), and
-`SSL_CERT_FILE` / `CURL_CA_BUNDLE` in the program's environment, as the agent sets them for guest processes.
+connection whose certificate the pod's CA signs, or, on a route that passes TLS through untouched (the relay's TCP),
+the server's own. Its CA files are the guest's, at the guest's paths: `/etc/webpod/pod-ca.pem` (the agent's
+`POD_CA_FILE`, ca.rs), the system bundle, and the hash directory `/etc/webpod/certs` once the agent indexed it.
+`SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE` and the others are the process's environment, as the agent set them
+for the shim; the runner adds only those missing. Host processes do not see the guest's root file system (their `/`
+is the read-only tree, npm's files), so the controller puts those files into the read-only tree it hands them, read
+from the guest once the agent installed the CA: the same paths on both sides, no file of the runner's own.
 
 ### 2.4 Threads (stage 4)
 
