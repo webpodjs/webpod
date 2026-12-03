@@ -4,7 +4,11 @@ All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpodjs/
 the built-in images and their boot snapshots, all built in one run so that the boot snapshots are
 bound to the engine of the same release (`docs/design/snapshot.md` §2).
 
-1. Cut `release/X.Y.Z` from `develop`; work for later releases goes on into `develop`.
+1. Cut `release/X.Y.Z` from `develop`; work for later releases goes on into `develop`. A patch release's branch
+   starts from the previous release's tag instead: pick that release's deploy-versions commit (`chore(deploy):
+   webpodexec.top and webpodsandbox.top serve vX.Y.Z`, made on `develop` after its deploy) into it first. The sites
+   are rebuilt from `deploy/*/versions`, and a version missing there stops being served: `deploy.sh` refuses to
+   deploy then (`deploy/check-versions.mjs`: every SDK version on npm from the oldest one listed on).
 2. Release candidates come from the release branch (`scripts/release/build-assets.sh X.Y.Z-rc.N`, below)
    and go through the gate (Linux e2e in the three browsers, real devices,
    the compatibility suite). A fix is a branch from `release/X.Y.Z`, merged there and then the release
