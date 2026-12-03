@@ -4,6 +4,7 @@
 // entry's source (entry) or URL. The thread scripts of napi-rs packages import @napi-rs/wasm-runtime (and through it
 // emnapi, @tybys/wasm-util and memfs's browser build); rolldown's is one self-contained file. builtins: the URLs of
 // the node builtins the graph may import (a light thread's node:worker_threads, impl-worker.js); any other is an error.
+import { esmScan } from "./acf-scan.js";
 const linked = new Map();
 export function linkModule(ctx, file, readText, readJson, entry = false, stack = [], builtins = null) {
   if (!entry && linked.has(file)) return linked.get(file);
@@ -36,10 +37,12 @@ export function linkModule(ctx, file, readText, readJson, entry = false, stack =
       if (d === "/") return null;
     }
   };
-  // The import specifiers' positions from node's own acorn (a bundle's text can look like an import statement); a
-  // file without a line that starts with import or export has none (rolldown's 1 MB script: no 200 ms parse).
+  // The import specifiers' positions from the ES module scan (acf-scan.js esmScan), else node's own acorn (a
+  // bundle's text can look like an import statement); a file without a line that starts with import or export has none
+  // (rolldown's 1 MB script: no 200 ms parse).
   let src = readText(file);
-  const sources = !/^[ \t]*(?:import|export)\b/m.test(src) ? [] : ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")
+  const scanned = () => esmScan(src)?.sources.map(([start, end, value]) => ({ start, end, value }));
+  const sources = !/^[ \t]*(?:import|export)\b/m.test(src) ? [] : scanned() ?? ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")
     .parse(src, { ecmaVersion: "latest", sourceType: "module" }).body
     .filter((n) => (n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source)
     .map((n) => n.source);
