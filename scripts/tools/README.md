@@ -11,7 +11,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`,... (uutils, multicall) | 0.13.0 (git tag) | MIT |
 | cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
-| git | `@webpodjs/tool-git` | `git` (abi wasix-lite: local commands, hooks, aliases, stash, gc; remotes in the guest's git) | 2.56.1 (release tarball) | GPL-2.0-only and the libraries' |
+| git | `@webpodjs/tool-git` | `git` (abi wasix-lite: local commands, hooks, aliases, stash, gc; http(s) remotes through a JS remote helper, local and ssh ones) | 2.56.1 (release tarball) | GPL-2.0-only and the libraries' |
 | valkey | `@webpodjs/tool-valkey` | `valkey-server`, `valkey-cli` (also as `redis-server`, `redis-cli`) | 9.1.1 (valkey-wasm tag) | BSD-3-Clause, MIT |
 | postgres | `@webpodjs/tool-postgres` | `postgres`, `initdb`, `psql`, `pg_isready` (PGlite) | 19.0 (PGlite 0.6.1, npm) | Apache-2.0 OR PostgreSQL |
 | php | `@webpodjs/tool-php` | `php` (CLI, `php -S`), `composer` (abi "node": php-wasm) | 8.4.28 (php-wasm 3.1.67, npm) | GPL-2.0-or-later, PHP-3.01 and the libraries' |
@@ -140,6 +140,5 @@ them (the tarball has the commit it was built at):
 
 ## Later
 
-- Sockets for WASI programs (wasix-lite's third step, docs/design/wasix-lite.md): git's remotes (a JS `git-remote-https`
-  helper first); until then clone, fetch, pull and push go to the guest's own git (`guestRun: "path"`), when it has
-  one.
+- Sockets and threads for WASI programs (wasix-lite's third and fourth steps, docs/design/wasix-lite.md): git://
+  remotes, and a sideband for git's local and ssh remotes (their server's messages as "remote: ", protocol v2).
