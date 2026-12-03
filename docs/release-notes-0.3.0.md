@@ -66,6 +66,11 @@ the guest touches it (0.2.4); the guest agent no longer scans every process each
 whether anything watches the workspace; the FS Worker reuses its buffers. A pod no longer runs out of memory in
 Chromium after about 900 host processes: the FS Worker kept 4 MiB for each process that had ended.
 
+### Fixed
+
+- vite dev with SolidStart on WebKit no longer misses the first save after a start (an upstream race in vite's
+  `fetchModule` that slow thread round trips widened; worker_threads' doorbells made them short).
+
 ## Tool packages
 
 `wpm install <name>` in a pod (or `pod.tools.install`, `Pod.boot({ tools })`, a project's `.webpod/tools.json`)
