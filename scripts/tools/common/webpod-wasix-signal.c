@@ -1,7 +1,8 @@
 /* webpod-wasix: signals on wasix-lite (common/webpod-wasix.h). The runner calls the export __wasm_signal for each
  * signal that comes (a kill of the process, a timer's SIGALRM, SIGPIPE; registered with callback_signal at start), at
  * a call's return or in a wait: the program's handler runs there, and the answer tells the runner what the call does
- * next (WASIX_SIGNAL_*: EINTR, go on, or the default action, which the runner takes: the process ends as by the signal).
+ * next (WASIX_SIGNAL_*: EINTR, go on, or the default action, which the runner takes: the process ends as by the
+ * signal).
  * The dispositions and the mask are the process's (one thread); what a parent ignored (proc_signals_get) starts
  * ignored. raise delivers to the program at once, as the kernel does to a process that raises a signal not blocked.
  * Replaces wasi-libc's emulation (libwasi-emulated-signal's signal.c: signal, raise, SIG_IGN, SIG_ERR). */
