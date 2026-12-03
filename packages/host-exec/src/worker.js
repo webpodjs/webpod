@@ -516,27 +516,65 @@ async function boot(m) {
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
-  // text names its dependencies' blobs): the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
+  // text names its dependencies' blobs): the modules of one, a strongly connected component of the graph (Tarjan's, on
+  // the engine's walk: each module's dependencies in order), become what source.cycle makes of them (src/impl-esm.js:
+  // stubs, each one's dependencies but the edges that close the cycle, "back"); where it makes nothing, the error says so
+  // (esmCycle), and src/impl-esm.js runs that graph itself. ----
   let deps = null;
   const blobs = new Map();
   // What it gives is in the ES module rewrite's cached text (src/impl-esm.js, scripts/rewrite-fingerprint.mjs).
   // rewrite fingerprint: begin
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   // rewrite fingerprint: end
-  const blobOf = (u, source, path = []) => {
-    if (blobs.has(u)) return blobs.get(u);
-    if (path.includes(u)) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });
-    const mine = (deps = []);
-    let text = source(u);
-    deps = null;
-    // Its dependencies' URLs (as the rewrite wrote them, JSON strings) -> their blobs', in one pass over the text.
-    const to = new Map([...new Set(mine)].map((d) => [JSON.stringify(d), JSON.stringify(blobOf(d, source, [...path, u]))]));
+  // u's blob of text, its dependencies' URLs ds (as the rewrite wrote them, JSON strings) -> their blobs', in one pass.
+  const made = (u, text, ds) => {
+    const to = new Map(ds.map((d) => [JSON.stringify(d), JSON.stringify(blobs.get(d))]));
     if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
     const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
     // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
     HostNode.stackSources.set(b, { name: u, column: 0 });
     return b;
+  };
+  const blobOf = (root, source) => {
+    if (blobs.has(root)) return blobs.get(root);
+    // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
+    // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
+    // before, "done": to one that has its blob), the order it was done in.
+    const at = new Map(), stack = [], path = new Set();
+    let index = 0, finished = 0;
+    const visit = (u) => {
+      const v = { index, low: index, on: true, text: null, deps: null, edges: [], done: 0 };
+      index++;
+      at.set(u, v);
+      stack.push(u);
+      path.add(u);
+      const mine = (deps = []);
+      v.text = source(u);
+      deps = null;
+      v.deps = [...new Set(mine)];
+      for (const d of v.deps) {
+        let w = at.get(d);
+        if (blobs.has(d)) v.edges.push([d, "done"]);
+        else if (!w) { visit(d); w = at.get(d); v.low = Math.min(v.low, w.low); v.edges.push([d, w.on ? "tree" : "done"]); }
+        else if (w.on) { v.low = Math.min(v.low, w.index); v.edges.push([d, path.has(d) ? "back" : "cross"]); }
+        else v.edges.push([d, "done"]);
+      }
+      path.delete(u);
+      v.done = finished++;
+      if (v.low !== v.index) return;
+      const scc = [];
+      let w;
+      do { w = stack.pop(); at.get(w).on = false; scc.push(w); } while (w !== u);
+      if (scc.length === 1 && !v.edges.some((e) => e[1] === "back")) { made(u, v.text, v.deps); return; }
+      // A cycle: its stubs, each one after those it imports (in the order the walk was done with them).
+      const nodes = scc.map((x) => ({ url: x, edges: at.get(x).edges, done: at.get(x).done })).sort((a, b) => a.done - b.done);
+      const stubs = source.cycle?.(nodes);
+      if (!stubs) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });
+      for (const n of nodes) { const s = stubs.get(n.url); if (s) made(n.url, s.text, s.deps); }
+    };
+    visit(root);
+    return blobs.get(root);
   };
   host.importModule = (url, source) => hostImport(blobOf(url, source));
 

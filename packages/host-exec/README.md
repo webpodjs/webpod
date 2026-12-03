@@ -28,7 +28,7 @@ Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/REA
 too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
 `localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
 processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs (one of 64 KB and more rewritten once: its rewrite is kept in the ACF cache's directory as `e<n>-...`, `src/impl-esm.js`; what the rewrite changes, a module's specifiers, `import()` calls and `Function` callees (a CommonJS module's or a script's `import()` calls too), is found by a scan of its tokens, `esmScan` in `src/acf-scan.js`, about four times as fast as acorn's parse, which takes over where it cannot tell, and always with `WEBPOD_ESM_SCAN=0`; `test/esm-corpus.mjs` checks it against acorn's AST on a corpus); the Service Worker loader of design §6 replaces
-`host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
+`host.importModule` / `host.moduleUrl` in `src/worker.js` later. A blob: URL cannot be part of a cycle (its text names its dependencies' blobs): a cycle's modules run on require()'s linker (below), each one from a stub blob in its place.
 
 Stacks follow V8's API on every engine (`src/stack-trace.js`). A CommonJS module is evaluated as
 `(function (exports, require, module, __filename, __dirname) { <source>\n})` named by its file (`//# sourceURL`), so its
@@ -49,8 +49,13 @@ instantiates it and whose second evaluates it; its import bindings are getters o
 live. What the function needs of the module's syntax (its imports and exports, `import.meta`, the assignments to the
 names it exports) comes from the same scan of its tokens, `esmSyncScan`, acorn's parse taking over where it cannot tell
 (a top-level await, say), while coverage instruments and with `WEBPOD_ESM_SCAN=0` (`test/esm-corpus.mjs` checks the
-function against the one acorn's AST makes); an import graph with a cycle, which blob: URLs cannot load, runs this way
-too (vite's config graph in SolidStart: 152 modules). Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
+function against the one acorn's AST makes). The modules of a cycle in an import graph, which blob: URLs cannot load,
+run this way too (`src/worker.js` finds the graph's strongly connected components on the engine's walk): linked and
+instantiated at once, each one evaluated from a stub that takes its place in the graph, which imports what the module
+imports but the edges that close the cycle, runs its body and re-exports its namespace, so the engine evaluates them
+where and in the order it would have (the rest of the graph is blobs; vite's config graph in SolidStart: 153 modules,
+a cycle of two). A cycle whose modules star-export one not of it (the stubs' exports would not be known) runs whole
+this way, its graph with it. Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
 `__esModule` facade, a graph with top-level await is `ERR_REQUIRE_ASYNC_MODULE` before anything in it runs (a later
 `import()` loads it as usual), and a cycle through require() is `ERR_REQUIRE_CYCLE_MODULE`; the `module-sync` export
 condition and `--no-experimental-require-module` are node's lib's own. Both ways share instances: a module require()
