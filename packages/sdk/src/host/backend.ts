@@ -76,9 +76,18 @@ export interface EngineOptions {
   /**
    * Milliseconds until the engine reports its channels. Default 60000. This and the other boot and
    * command timeouts count visible time only: a hidden page pauses them (browsers throttle hidden
-   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile.
+   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile. They count
+   * from the end of the engine's download (its wasm and guest package), which has a watch of its own:
+   * downloadStallMs.
    */
   engineTimeoutMs?: number;
+  /**
+   * Milliseconds a download the boot waits for may go without progress before it fails (saying how
+   * far it got): the engine's (its wasm and guest package), a boot snapshot's import, the image's
+   * chunks a cold boot reads until the agent says hello. On a slow network a download takes as long
+   * as it takes. Default 30000.
+   */
+  downloadStallMs?: number;
   /**
    * TCG translation buffer in MiB. QEMU-Wasm commits it whole (engine memory = RAM + tbSize +
    * 256 MiB); a boot uses about 80 MB of it. Default 256, 128 on phones, tablets and devices with
@@ -92,7 +101,10 @@ export interface EngineOptions {
   prepare?: boolean;
   /** An engine started ahead with `PodHost.prepare` (e.g. on page load), for this boot. */
   prepared?: PreparedEngine | Promise<PreparedEngine>;
-  /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
+  /**
+   * Milliseconds from channels to the agent's hello (guest boot). Default 120000. While the FS Worker's downloads
+   * make progress (a cold boot reads the image as it goes) it waits on, until they make none for downloadStallMs.
+   */
   bootTimeoutMs?: number;
   /**
    * Mount the FS Worker's host shares (`fsAttachment.hostShares`: `$HOME`, `/tmp`) in the guest, for host processes
@@ -325,7 +337,8 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
     } else {
       // Imported while the engine starts (it takes longer); the devices attach once it is done.
       const imported = (async () => {
-        const r = await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot");
+        // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s).
+        const r = await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000 });
         options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
         // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach.
         await fs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
@@ -397,6 +410,7 @@ async function bootEngine(
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
+    downloadStallMs: options.downloadStallMs,
     tbSize,
     constrained: constrainedDevice(),
     pumps: options.pumps,
@@ -491,6 +505,8 @@ async function bootEngine(
       transport: host.agent,
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
+      // A cold boot reads the image as it goes: on a slow network its downloads take longer.
+      helloDownloads: fsAttachment ? { stallMs: options.downloadStallMs ?? 30000, worker: fsAttachment.worker } : undefined,
       resume: snapshot !== undefined,
       // A guest process starts once the page's changes to the workspace are replayed in the guest.
       beforeSpawn: () => workspaceFs?.settle?.(),
