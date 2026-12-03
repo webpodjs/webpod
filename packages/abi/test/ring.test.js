@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import { Ring, RingConsumer, RingError, RingProducer, createRing, initRing, settleWaits, waitReadable } from "../dist/index.js";
+import { Ring, RingConsumer, RingError, RingProducer, createRing, initRing, releaseWaits, settleWaits, waitReadable } from "../dist/index.js";
 
 const bytes = (...v) => new Uint8Array(v);
 
@@ -136,6 +137,70 @@ test("idle waits share one waitAsync per word, and settleWaits ends it", async (
   } finally {
     Atomics.waitAsync = real;
   }
+});
+
+test("releaseWaits settles the waits a ring's sleeps left, and its sleeps wake", async () => {
+  const sab = createRing(256), sab2 = createRing(256);
+  const c = new RingConsumer(sab), c2 = new RingConsumer(sab2);
+  const created = [], notified = [];
+  const [realWait, realNotify] = [Atomics.waitAsync, Atomics.notify];
+  Atomics.waitAsync = (...a) => {
+    created.push(a[0].buffer);
+    return realWait(...a);
+  };
+  Atomics.notify = (...a) => {
+    notified.push(a[0].buffer);
+    return realNotify(...a);
+  };
+  try {
+    // An aborted sleep leaves its waitAsync to the next sleep, which reuses it; another ring has its own.
+    const a = new AbortController();
+    const one = waitReadable(c, { watchdogMs: 60000, signal: a.signal });
+    a.abort();
+    await one;
+    const two = waitReadable(c, { watchdogMs: 60000 });
+    const elsewhere = waitReadable(c2, { watchdogMs: 60000 });
+    assert.deepEqual([created, notified], [[sab, sab2], []]);
+    // releaseWaits: a notify on the ring's word settles its waitAsync, and the sleep on it wakes; the other ring's sleeps on.
+    releaseWaits(c);
+    await two;
+    assert.deepEqual(notified, [sab]);
+    let woke = false;
+    elsewhere.then(() => (woke = true));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(woke, false);
+    // The next sleep on the ring makes a new waitAsync.
+    await waitReadable(c, { watchdogMs: 5 });
+    assert.deepEqual(created, [sab, sab2, sab]);
+    await settleWaits();
+    await elsewhere;
+  } finally {
+    Atomics.waitAsync = realWait;
+    Atomics.notify = realNotify;
+  }
+});
+
+test("rings whose waits were released are not kept: their memory is freed", () => {
+  // A pending waitAsync that is never notified kept its ring, and what its reaction holds, for as long as the thread
+  // lived: 2000 rings of 4 MiB, each with an aborted sleep, released, then a collection.
+  const script = `
+    import("${new URL("../dist/index.js", import.meta.url).href}").then(async ({ RingConsumer, createRing, releaseWaits, waitReadable }) => {
+      for (let i = 0; i < 2000; i++) {
+        const c = new RingConsumer(createRing(4 << 20)), a = new AbortController();
+        const p = waitReadable(c, { watchdogMs: 60000, signal: a.signal });
+        a.abort();
+        await p;
+        releaseWaits(c);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      globalThis.gc();
+      await new Promise((r) => setTimeout(r, 50));
+      globalThis.gc();
+      console.log(Math.round(process.memoryUsage().arrayBuffers / 1e6));
+    });`;
+  const r = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(Number(r.stdout) < 500, `${r.stdout.trim()} MB of ArrayBuffers left`);
 });
 
 test("peek/release is zero-copy and idempotent until released", () => {
