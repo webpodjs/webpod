@@ -36,7 +36,20 @@ export interface ExposeOptions {
    * from this origin (`serviceWorker`, `scope`): only preview code you trust (docs/deploy.md).
    */
   relay?: string | false;
+  /**
+   * A web server that is starting answers 502, 503 or 504 for a while after it listens (nitro's 503, 'Vite environment
+   * "nitro" is unavailable'): a preview's navigation (a GET of a page) answered so within this many seconds of the
+   * first answer of its port is retried, the preview showing that the server is starting meanwhile (after 0.5, 1, 2
+   * and then every 4 s), and once the time is up, or another status comes, the server's own response is shown.
+   * Subresources, other methods and `pod.fetch` are never retried. `false` (or 0): no retry. Default
+   * `PREVIEW_START_RETRY_S` (20).
+   */
+  startRetry?: boolean | number;
 }
+
+/** ExposeOptions.startRetry's default, seconds. */
+export const PREVIEW_START_RETRY_S = 20;
+const startRetryOf = (o: ExposeOptions) => (o.startRetry === false ? 0 : typeof o.startRetry === "number" && o.startRetry >= 0 ? o.startRetry : PREVIEW_START_RETRY_S);
 
 type Container = ServiceWorkerContainer;
 
@@ -267,7 +280,7 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
     // Before the URL is out: a preview loading at once finds its owner.
     await confirmed((done) => {
       relay.registering.set(podId, done);
-      relay.bridge.postMessage({ type: "register", podId });
+      relay.bridge.postMessage({ type: "register", podId, port, startRetry: startRetryOf(options) });
     }, 5000);
     if (rooted && relay.root) return new URL("/", relay.scope).href;
     if (rooted && !warnedPrefix) {
@@ -294,7 +307,7 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
         ch.port1.close();
         done();
       };
-      active.postMessage({ type: "webpod-register", podId }, [ch.port2]);
+      active.postMessage({ type: "webpod-register", podId, port, startRetry: startRetryOf(options) }, [ch.port2]);
     }, 1000);
   }
   return new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, reg.scope).href;
