@@ -1,0 +1,57 @@
+{
+  "name": "duckdb",
+  "version": "1.4.3",
+  "revision": 1,
+  "title": "DuckDB",
+  "summary": "the DuckDB command line (duckdb), as duckdb-wasm, DuckDB's WebAssembly build",
+  "license": "MIT AND Apache-2.0 AND 0BSD",
+  "homepage": "https://duckdb.org",
+  "upstream": "duckdb-wasm 1.32.0 (DuckDB v1.4.3)",
+  "source": {
+    "url": "https://registry.npmjs.org/@duckdb/duckdb-wasm/-/duckdb-wasm-1.32.0.tgz",
+    "sha256": "13c29d80888b795cb493b281685d3d3e1738db2fad50d419e2884c6585789722",
+    "integrity": "sha512-IewXTNYEjsZCPE9weUWgtjGxUlMRo7qhX0GF6tq/KjK8bnY+RAl4cyUdYUfcdzbyb4b9ZxPC+FOsCcxgaKFWMg=="
+  },
+  "bundles": [
+    {
+      "name": "apache-arrow",
+      "version": "17.0.0",
+      "license": "Apache-2.0",
+      "source": "https://registry.npmjs.org/apache-arrow/-/apache-arrow-17.0.0.tgz",
+      "sha256": "3517f9ef256e9e5bf819f92652028545131660784c68818604e9025ec643b317"
+    },
+    {
+      "name": "flatbuffers",
+      "version": "24.12.23",
+      "license": "Apache-2.0",
+      "source": "https://registry.npmjs.org/flatbuffers/-/flatbuffers-24.12.23.tgz",
+      "sha256": "34365adda6849859c49f2336d6bb2bfdff25a48fd81d794ade1a4ace5f217457"
+    },
+    {
+      "name": "tslib",
+      "version": "2.9.1",
+      "license": "0BSD",
+      "source": "https://registry.npmjs.org/tslib/-/tslib-2.9.1.tgz",
+      "sha256": "8092ae46b512c361b086443cc1b6ae94bfe2587b75034663e4b89d24ba40670a"
+    }
+  ],
+  "notes": [
+    "DuckDB v1.4.3 as duckdb-wasm 1.32.0 (DuckDB's WebAssembly build, its npm release for node: the blocking API and the eh module), with the json, parquet and icu extensions the native CLI has linked in (their wasm builds, from DuckDB's extension repository), run as a node program (abi \"node\"): DuckDB's CLI (tools/shell: its options, dot commands, ~/.duckdbrc, output modes and duckbox's box renderer) ported to it (lib/duckdb.mjs), with the real file system, the environment, stdio and exit code of the process. A query's values are DuckDB's own text of them and its column types DuckDB's (the CLI's renderers' input), so its output is the native CLI's.",
+    "One thread (the build has no threads): what DuckDB does in parallel takes longer; `threads` is 1.",
+    "A database file opened for writing (and one ATTACHed for writing) is read into memory when opened and written back (a new file renamed over it) when DuckDB checkpoints it, after an append of 100000 rows or more, when it is detached and at the end: duckdb-wasm writes a file of node's at its end, not at a block's offset, so its checkpoints would corrupt it. Until then its changes are in the WAL next to it, as DuckDB's. A database is at most what a WebAssembly memory holds (about 2 GB); two processes writing one database are not kept apart (no file lock); spilling to disk is off (temp_directory '').",
+    "Remote files (http(s), s3, ...) are httpfs's (loaded when a statement names one, downloaded once into ~/.duckdb/extensions as other extensions are), each request a fetch of a node child process; on webpod's host they need the origin's CORS (or webpod's relay).",
+    "Not as the native CLI: no line editing, history or highlighting at the terminal (lines are read as typed); .excel, .once/.output -e/-x, .log and .backup/.restore/.save are not there; .shell, .system and `.output |cmd` run a shell command (its input when the output ends); EXPLAIN ANALYZE and PRAGMA enable_profiling time the wasm."
+  ],
+  "webpod": {
+    "abi": "node",
+    "commands": {
+      "duckdb": {
+        "main": "lib/duckdb.mjs"
+      }
+    },
+    "needs": {
+      "stdin": true,
+      "net": true
+    }
+  }
+}

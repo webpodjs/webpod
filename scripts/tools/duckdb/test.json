@@ -1,0 +1,966 @@
+{
+  "env": {
+    "TZ": "UTC"
+  },
+  "files": {
+    "data.csv": "id,name,score\n1,ann,9.5\n2,bob,7\n3,\"c, d\",8.25\n"
+  },
+  "cases": [
+    {
+      "name": "csv-data",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select name, score * 2 s from 'data.csv' where score > 7 order by id"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "modes-basic",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".mode list\nselect 1 a, 'x' b, null c;\n.mode csv\nselect 1 a, 'x,y' b, null c, 'é' d;\n.mode json\nselect 1 a, 'x\"y' b, null c, 1.5::double d, 'inf'::double e;\n.mode jsonlines\nselect * from range(3);\n.mode line\nselect 1 a, 'long name' bbbbbbb;\n.mode markdown\nselect 1 a, 'x' b;\n.mode table\nselect 1 a, 'x' b;\n.mode box\nselect 1 a, 'x\ny' b;\n.mode column\nselect 1 a, 'xyz' b;\n.mode quote\nselect 1 a, 'it''s' b, null c, 2.5 d, true e;\n.mode insert t\nselect 1 a, 'x' b, null c;\n.mode html\nselect '<a>' a;\n.mode tcl\nselect 'a\"b' a;\n.mode ascii\nselect 1 a, 2 b;\n.mode latex\nselect 1 a, 'x' b;\n.mode tabs\nselect 1 a, 2 b;\n.mode trash\nselect 1;\n",
+      "stderr": true
+    },
+    {
+      "name": "duckbox-types",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select 1::tinyint a, 2::smallint b, 3::bigint c, 4::hugeint d, 5::utinyint e, 6::ubigint f, 1.5::float g, 2.5::double h, 1.234::decimal(18,3) i, date '2024-01-02' j, timestamp '2024-01-02 03:04:05.123' k, time '01:02:03' l, interval 90 minute m, [1,2] n, {'a': 1} o, map {'k': 1} p, 'ab'::blob q, true r, uuid '00000000-0000-0000-0000-000000000001' s, '[1]'::json t, [[1]] u"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "duckbox-many-rows",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select range as i, 'v' || range as s from range(100)"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "duckbox-empty",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select 1 as a where false"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "duckbox-10rows",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select range i, range*2 j from range(10)"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "errors",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select * from nosuch;\nselect 1;\nselect 'a'::int;\nselec 1;\nselect ?;\nselect 2;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "errors-bail",
+      "cmd": [
+        "duckdb",
+        "-bail"
+      ],
+      "stdin": "select 1;\nselect * from nosuch;\nselect 2;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "multi-stmt",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select 1 a; select 2 b;\nselect 1; selec 2;\nselect 3 c; select * from nosuch; select 4;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "dot-commands",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create table t(a int, b varchar); insert into t values (1,'x'),(2,'y');\ncreate view v as select 1;\n.tables\n.schema\n.mode\n.headers off\n.mode list\nselect * from t;\n.nullvalue NIL\nselect null;\n.show\n.print hello world\n.bogus\n.mode bogus\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "file-db",
+      "cmd": [
+        "duckdb",
+        "test.db"
+      ],
+      "stdin": "create table t as select range i from range(5);\n",
+      "before": [],
+      "stderr": true
+    },
+    {
+      "name": "file-db-reopen",
+      "cmd": [
+        "duckdb",
+        "test.db",
+        "select sum(i) from t"
+      ],
+      "before": [
+        [
+          "duckdb",
+          "test.db",
+          "create table t as select range i from range(5)"
+        ]
+      ],
+      "stderr": true
+    },
+    {
+      "name": "csv-read",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select * from 'a.csv'"
+      ],
+      "extra": {
+        "a.csv": "x,y\n1,hello\n2,world\n"
+      },
+      "stderr": true
+    },
+    {
+      "name": "copy-parquet",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "copy (select range i from range(3)) to 'o.parquet'; select * from 'o.parquet';"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "explain",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "explain select 1"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "version",
+      "cmd": [
+        "duckdb",
+        "-version"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "pragma",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "pragma version; call pragma_version(); pragma table_info('nosuch');"
+      ],
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "returning",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create table t(a int);\ninsert into t values (1),(2) returning *;\nupdate t set a = a + 1 returning a;\n.changes on\ninsert into t values (5);\ndelete from t;\n",
+      "stderr": true
+    },
+    {
+      "name": "attach-new",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "attach 'other.db' as o;\ncreate table o.x as select 42 v;\ndetach o;\nattach 'other.db';\nselect * from other.x;\n.databases\n",
+      "stderr": true
+    },
+    {
+      "name": "attach-ro",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "attach 'other.db' (read_only); select * from other.x;"
+      ],
+      "before": [
+        [
+          "duckdb",
+          "other.db",
+          "create table x as select 7 v"
+        ]
+      ],
+      "stderr": true
+    },
+    {
+      "name": "persist-mixed",
+      "cmd": [
+        "duckdb",
+        "p.db",
+        "select count(*) from t"
+      ],
+      "before": [
+        [
+          "duckdb",
+          "p.db",
+          "create table t as select * from range(10)"
+        ],
+        [
+          "duckdb",
+          "p.db",
+          "insert into t select * from range(300000)"
+        ],
+        [
+          "duckdb",
+          "p.db",
+          "delete from t where range < 5"
+        ]
+      ],
+      "stderr": true
+    },
+    {
+      "name": "open-cmd",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".open o2.db\ncreate table z(a int);\ninsert into z values (1);\n.open o2.db\nselect * from z;\n.tables\n",
+      "stderr": true
+    },
+    {
+      "name": "readonly-flag",
+      "cmd": [
+        "duckdb",
+        "-readonly",
+        "r.db",
+        "select * from t; insert into t values (2);"
+      ],
+      "before": [
+        [
+          "duckdb",
+          "r.db",
+          "create table t as select 1 a"
+        ]
+      ],
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "csv-out",
+      "cmd": [
+        "duckdb",
+        "-csv",
+        "-c",
+        "select 1 a, 'x,y' b, 'q\"q' c, null d"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "json-out",
+      "cmd": [
+        "duckdb",
+        "-json",
+        "-c",
+        "select 1 a, 'x' b, [1,2] c, {'k': 1} d, 1.5 e, null f, 'ab'::blob g"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "line-out",
+      "cmd": [
+        "duckdb",
+        "-line",
+        "-c",
+        "select 1 a, 'long value' some_long_name from range(2)"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "box-trunc",
+      "cmd": [
+        "duckdb",
+        "-box",
+        "-c",
+        "select repeat('x', 100) a, 'new\nline' b"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "dump",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create table t(a int, b varchar, c double); insert into t values (1, 'it''s', 1.5), (2, null, null), (3, 'nl\nx', 2);\n.dump\n",
+      "stderr": true
+    },
+    {
+      "name": "schema-indent",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create table t(a int primary key, b varchar not null default 'x', c double, d timestamp, e varchar, f varchar, g varchar);\n.schema --indent\n.schema t\n.indexes\n",
+      "stderr": true
+    },
+    {
+      "name": "import",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".import --csv in.csv t\nselect * from t;\n",
+      "extra": {
+        "in.csv": "a,b\n1,x\n2,\"y,z\"\n3\n"
+      },
+      "stderr": true
+    },
+    {
+      "name": "help",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".help mode\n.help -all\n",
+      "stderr": true
+    },
+    {
+      "name": "echo",
+      "cmd": [
+        "duckdb",
+        "-echo"
+      ],
+      "stdin": "select 1; select 2;\n.print hi\n",
+      "stderr": true
+    },
+    {
+      "name": "nullvalue",
+      "cmd": [
+        "duckdb",
+        "-nullvalue",
+        "NIL",
+        "-list",
+        "-c",
+        "select null a, 1 b"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "separator",
+      "cmd": [
+        "duckdb",
+        "-separator",
+        "::",
+        "-newline",
+        "@@",
+        "-list",
+        "-c",
+        "select 1 a, 2 b"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "noheader",
+      "cmd": [
+        "duckdb",
+        "-noheader",
+        "-csv",
+        "-c",
+        "select 1 a"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "args-sql",
+      "cmd": [
+        "duckdb",
+        ":memory:",
+        "select 1 a",
+        ".mode csv",
+        "select 2 b"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "f-file",
+      "cmd": [
+        "duckdb",
+        "-f",
+        "s.sql"
+      ],
+      "extra": {
+        "s.sql": "select 1 x;\nselect * from nosuch;\nselect 2 y;\n"
+      },
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "init-file",
+      "cmd": [
+        "duckdb",
+        "-init",
+        "i.sql",
+        "-c",
+        "select 3"
+      ],
+      "extra": {
+        "i.sql": ".mode csv\n"
+      },
+      "stderr": true
+    },
+    {
+      "name": "column-width",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".mode column\n.width 10 -8\nselect 1 a, 'x' b;\n",
+      "stderr": true
+    },
+    {
+      "name": "large-number",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".large_number_rendering all\nselect 1234567 a, 98765432123 b;\n.thousand_sep ,\nselect 1234567 a, 1234.5 c;\n",
+      "stderr": true
+    },
+    {
+      "name": "maxrows",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".maxrows 6\nselect * from range(20);\n.maxrows 0\nselect * from range(30);\n",
+      "stderr": true
+    },
+    {
+      "name": "columns-mode",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".columns\nselect 1 a, 'x' b from range(3);\n",
+      "stderr": true
+    },
+    {
+      "name": "types-csv",
+      "cmd": [
+        "duckdb",
+        "-csv",
+        "-c",
+        "select 1::tinyint a, 2::utinyint b, 3.25::double c, 1e30::double d, date '2024-01-01' e, interval 1 day f, [1, NULL] g, true h, 'é' i"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "quote-mode",
+      "cmd": [
+        "duckdb",
+        "-quote",
+        "-c",
+        "select 1 a, 'x' b, 2::utinyint c, 'ab'::blob d, '[1]'::json e, 1.5 f"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "insert-mode",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".mode insert my_t\nselect 1 a, 'x''y' b, 'l1\nl2' c, null d, 'select' \"select\";\n",
+      "stderr": true
+    },
+    {
+      "name": "unicode-box",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select '中文字' a, 'é' b, '😀x' c"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "explain-analyze-free",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "explain select * from range(3) where range > 1"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "set-pragma",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "set threads=1;\npragma enable_profiling;\npragma disable_profiling;\nselect current_setting('threads') t;\n",
+      "stderr": true
+    },
+    {
+      "name": "show-describe",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create table t(a int, b varchar);\nshow tables;\ndescribe t;\nshow t;\nsummarize t;\n",
+      "stderr": true
+    },
+    {
+      "name": "params-err",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "prepare p as select $1 + 1 as r;\nexecute p(41);\nselect $1;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "transaction",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "begin;\ncreate table t(a int);\ninsert into t values (1);\nrollback;\nselect * from t;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "exit-code",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select 1;\n.exit 3\nselect 2;\n",
+      "stderr": true,
+      "code": 3
+    },
+    {
+      "name": "bail-dot",
+      "cmd": [
+        "duckdb",
+        "-bail"
+      ],
+      "stdin": ".bogus\nselect 1;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "comments-strings",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select 'a;b' x; -- trailing comment ; here\nselect $$dollar;quoted$$ y; /* block ; */ select 3 z;\n-- only comment\nselect\n  4 w\n  ;\n",
+      "stderr": true
+    },
+    {
+      "name": "multiline-error",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select 1,\n  2,\n  nosuchcol\nfrom range(1);\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "c-error-exit",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select * from nosuch"
+      ],
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "s-option",
+      "cmd": [
+        "duckdb",
+        "-s",
+        "select 5 v"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "cmd-then-stdin",
+      "cmd": [
+        "duckdb",
+        "-cmd",
+        ".mode csv"
+      ],
+      "stdin": "select 1 a;\n",
+      "stderr": true
+    },
+    {
+      "name": "read-nested",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".read a.sql\n.read nofile.sql\n",
+      "extra": {
+        "a.sql": "select 1 a;\n.read b.sql\nselect 3 c;\n",
+        "b.sql": "select 2 b;\n"
+      },
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "param-continue",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select ?; select 'after' x;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "wide-duckbox",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select 0 as column_number_0, 1 as column_number_1, 2 as column_number_2, 3 as column_number_3, 4 as column_number_4, 5 as column_number_5, 6 as column_number_6, 7 as column_number_7, 8 as column_number_8, 9 as column_number_9, 10 as column_number_10, 11 as column_number_11, 12 as column_number_12, 13 as column_number_13, 14 as column_number_14, 15 as column_number_15, 16 as column_number_16, 17 as column_number_17, 18 as column_number_18, 19 as column_number_19, 20 as column_number_20, 21 as column_number_21, 22 as column_number_22, 23 as column_number_23, 24 as column_number_24, 25 as column_number_25, 26 as column_number_26, 27 as column_number_27, 28 as column_number_28, 29 as column_number_29"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "many-cols-rows",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select range a, range*2 b, 'text ' || range c from range(1000)"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "nested-types-modes",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".mode list\nselect [1,2] a, {'x': [1]} b, map{'k':'v'} c, [[1],[2,3]] d;\n.mode json\nselect [1,2] a, {'x': 1} b;\n",
+      "stderr": true
+    },
+    {
+      "name": "timestamp-tz",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "set timezone='UTC';\nselect timestamptz '2024-01-02 03:04:05+00' t, time '12:00:00' tm, '1 year 2 months'::interval iv;\n",
+      "stderr": true
+    },
+    {
+      "name": "doubles",
+      "cmd": [
+        "duckdb",
+        "-list",
+        "-c",
+        "select 0.1::double a, 1/3 b, 1e300::double * 10 c, -0.0::double d, 'nan'::double e, 123456789.123::double f, 2::float/3 g"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "decimal-hugeint",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select 12345678901234567890123::hugeint h, 1.23456789012345678::decimal(38,17) d, 255::utinyint u"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "empty-input",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "",
+      "stderr": true
+    },
+    {
+      "name": "only-dot",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".mode csv\n",
+      "stderr": true
+    },
+    {
+      "name": "unterminated",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select 1\n",
+      "stderr": true
+    },
+    {
+      "name": "unterminated-string",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select 'abc\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "create-insert-select",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create table t(id integer primary key, name varchar, score double);\ninsert into t values (1, 'a', 1.5), (2, 'b', null);\nselect * from t order by id;\nupdate t set score = 9 where id = 2;\nselect * from t order by id;\ninsert into t values (1, 'dup', 0);\nselect count(*) from t;\n",
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "json-file",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select * from read_json_auto('d.json') order by a"
+      ],
+      "extra": {
+        "d.json": "[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":null}]"
+      },
+      "stderr": true
+    },
+    {
+      "name": "parquet-roundtrip",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "copy (select range i, 'v'||range s from range(5)) to 'x.parquet' (format parquet);\nselect * from 'x.parquet';\nselect * from parquet_metadata('x.parquet') limit 0;\n",
+      "stderr": true
+    },
+    {
+      "name": "copy-csv-overwrite",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "copy (select 1 a) to 'o.csv';\ncopy (select 2 a) to 'o.csv';\nselect * from 'o.csv';\n",
+      "stderr": true
+    },
+    {
+      "name": "glob-files",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select count(*) from read_csv('d/*.csv')"
+      ],
+      "extra": {
+        "d/1.csv": "a\n1\n",
+        "d/2.csv": "a\n2\n"
+      },
+      "stderr": true
+    },
+    {
+      "name": "show-mode-cmds",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": ".mode\n.mode box\n.mode\n.headers on\n.show\n",
+      "stderr": true
+    },
+    {
+      "name": "tables-pattern",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create table abc(a int); create table abd(a int); create view xyz as select 1; create schema s; create table s.abc(a int);\n.tables\n.tables ab%\n.tables s.%\n",
+      "stderr": true
+    },
+    {
+      "name": "missing-file",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select * from 'nofile.csv'"
+      ],
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "missing-file2",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select * from read_parquet('nofile.parquet')"
+      ],
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "ro-file",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "select * from 'r.csv';\n",
+      "extra": {
+        "r.csv": {
+          "content": "a\n1\n",
+          "mode": 292
+        }
+      },
+      "stderr": true
+    },
+    {
+      "name": "write-nodir",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "copy (select 1) to 'nodir/x.csv'"
+      ],
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "attach-missing-ro",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "attach 'nope.db' (read_only)"
+      ],
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "open-bad-db",
+      "cmd": [
+        "duckdb",
+        "bad.db",
+        "select 1"
+      ],
+      "extra": {
+        "bad.db": "not a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\nnot a database at all, really not\n"
+      },
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "dir-as-db",
+      "cmd": [
+        "duckdb",
+        "d",
+        "select 1"
+      ],
+      "extra": {
+        "d/x": "x"
+      },
+      "stderr": true,
+      "code": 1
+    },
+    {
+      "name": "icu",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select strftime(timestamp '2024-01-02 03:04:05', '%Y/%m/%d') s, date_part('year', date '2024-05-06') y"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "regex-string-fns",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select regexp_replace('abc123', '[0-9]+', 'X') r, upper('é') u, length('héllo') l, md5('x') m"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "generate-series",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select * from generate_series(1, 3) t(x)"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "window",
+      "cmd": [
+        "duckdb",
+        "-c",
+        "select x, sum(x) over (order by x) s from range(5) t(x)"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "macro",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create macro add1(a) as a + 1;\nselect add1(41) v;\n",
+      "stderr": true
+    },
+    {
+      "name": "sequence",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create sequence s;\nselect nextval('s') a;\nselect nextval('s') b;\n",
+      "stderr": true
+    },
+    {
+      "name": "enum-struct",
+      "cmd": [
+        "duckdb"
+      ],
+      "stdin": "create type mood as enum ('sad', 'ok');\ncreate table m(x mood);\ninsert into m values ('ok');\nselect x, x::varchar v from m;\ndescribe m;\n",
+      "stderr": true
+    },
+    {
+      "name": "persist-verify",
+      "cmd": [
+        "duckdb",
+        "v.db",
+        "create table t as select range i, 'r' || range s from range(1000)",
+        "insert into t select range + 1000, 'more' from range(200000)",
+        "delete from t where i % 3 = 0",
+        "checkpoint",
+        "update t set s = 'upd' where i < 10",
+        "create view vv as select count(*) c from t"
+      ],
+      "stderr": true,
+      "verify": [
+        [
+          "duckdb",
+          "-csv",
+          "v.db",
+          "select count(*), sum(i), min(s), max(s) from t",
+          "select * from vv"
+        ]
+      ]
+    },
+    {
+      "name": "persist-reopen",
+      "cmd": [
+        "duckdb",
+        "-csv",
+        "w.db",
+        "select count(*), sum(x) from t"
+      ],
+      "before": [
+        [
+          "duckdb",
+          "w.db",
+          "create table t(x int)"
+        ],
+        [
+          "duckdb",
+          "w.db",
+          "insert into t values (1), (2)"
+        ],
+        [
+          "duckdb",
+          "w.db",
+          "insert into t select * from range(300000)"
+        ]
+      ],
+      "stderr": true,
+      "verify": [
+        [
+          "duckdb",
+          "-csv",
+          "w.db",
+          "select count(*), sum(x) from t"
+        ]
+      ]
+    }
+  ]
+}
