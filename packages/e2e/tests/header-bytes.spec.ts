@@ -20,6 +20,9 @@ test('header bytes through pod.fetch and previews, to and from guest and host se
   await page.goto(`/pod-live/index.html?host=1&net=1&pod=e2e-hbytes-${Date.now()}`);
   const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
   expect(ready.error, ready.log).toBeUndefined();
+  // The guest's server is the guest's node: an image without one (base) has nothing to test here.
+  const guestNode = await page.evaluate(() => (window as any).__sh('command -v node || echo none'));
+  test.skip(guestNode.endsWith('none'), 'the staged base image has no node in the guest: stage node-fast as images/base');
   const r = await page.evaluate(async (relay) => {
     const w = window as any;
     const pod = w.__pod;
