@@ -78,7 +78,7 @@ function setup() {
     }
     return [false];
   };
-  return { x, p1, u8, dv, addr, open, recv, send, poll, conns, listens, sigpipes };
+  return { x, p1, u8, dv, addr, open, recv, send, poll, conns, listens, sigpipes, hooks };
 }
 const pattern = (n, k = 7) => Uint8Array.from({ length: n }, (_, i) => (i * k) % 251);
 
@@ -95,6 +95,27 @@ test("a non-blocking connect: EINPROGRESS, poll's FD_WRITE once connected, SO_ER
   assert.equal(t.x.sock_status(fd, OUT), 0);
   assert.equal(t.u8()[OUT], 1);
   assert.equal(t.x.sock_connect(fd, t.addr("198.18.0.7", 80)), 30); // EISCONN
+});
+
+test("poll_oneoff: a socket ready between its first look and the wait is not slept through to the clock's timeout", () => {
+  const t = setup(), fd = t.open();
+  assert.equal(t.x.sock_connect(fd, t.addr("198.18.0.7", 80)), E.INPROGRESS);
+  // the connect ends right after poll's first look at the socket
+  const kind = t.hooks.kinds.socket;
+  let looks = 0;
+  t.hooks.kinds.socket = { ...kind, waiter: (d, tag) => { const w = kind.waiter(d, tag); if (++looks === 1) t.conns[0].ev.onconnect(0); return w; } };
+  // FD_WRITE, and a clock of 3 s
+  const s = 4096, ev = 4096 + 96;
+  t.u8().fill(0, s, s + 96);
+  t.dv().setBigUint64(s, 7n, true); t.u8()[s + 8] = 2; t.dv().setUint32(s + 16, fd, true);
+  t.dv().setBigUint64(s + 48, 8n, true); t.u8()[s + 56] = 0; t.dv().setBigUint64(s + 48 + 24, 3_000_000_000n, true);
+  const t0 = performance.now();
+  assert.equal(t.p1.poll_oneoff(s, ev, 2, OUT), 0);
+  assert.ok(performance.now() - t0 < 1000, "waited " + Math.round(performance.now() - t0) + " ms");
+  assert.equal(t.dv().getUint32(OUT, true), 1);
+  assert.equal(t.dv().getBigUint64(ev, true), 7n);
+  assert.equal(t.dv().getUint16(ev + 8, true), 0);
+  t.hooks.kinds.socket = kind;
 });
 
 test("what arrives: past the ring the rest is held, the connection paused, and given at the doorbell a read rings", () => {
