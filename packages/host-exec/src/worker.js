@@ -915,7 +915,7 @@ async function boot(m) {
     // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
     //, the browser's.
     value: Object.freeze({
-      caps: Object.freeze({ stdin: true, net: false, spawn: true, threads: false, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
+      caps: Object.freeze({ stdin: true, net: true, spawn: true, threads: false, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
       wasmModule: (key, compile) => host.wasmModule(key, compile),
       lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
