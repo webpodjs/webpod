@@ -469,7 +469,8 @@ async function boot(m) {
   };
   const now = Date.now();
   const stdio = {
-    fstat: () => ({ dev: 1, mode: 0o10600, nlink: 1, uid: host.uid, gid: host.gid, rdev: 0, blksize: 4096, ino: 3, size: 0, blocks: 0, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now, isDir: false }),
+    // A pipe; no stdin is /dev/null (spawn's "ignore", a guest's `< /dev/null`), a character device.
+    fstat: (fd) => (fd === 0 && !stdinPipe ? dev.stat("/dev/null") : { dev: 1, mode: 0o10600, nlink: 1, uid: host.uid, gid: host.gid, rdev: 0, blksize: 4096, ino: 3, size: 0, blocks: 0, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now, isDir: false }),
     write: (fd, buf, off, len) => {
       if (host.outClosed[fd]) throw { code: "EPIPE", errno: -32 };
       host.write(fd, buf.subarray(off, off + len));

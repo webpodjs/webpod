@@ -1,3 +1,4 @@
+import { STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signal } from "../types.js";
@@ -393,7 +394,7 @@ export class HostExecController implements HostExecSide {
     const node = this.#enabled && !this.#disposed && this.#hostOk === true;
     const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
     const s = this.#sessions!;
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch"] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
