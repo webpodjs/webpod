@@ -31,9 +31,9 @@ const src = tool.source.npm ? "npm's " + tool.source.npm + ", " + tool.source.ur
 // its own build (bin/: not so a package of an upstream's WebAssembly build as it is).
 const recipe = readFileSync(join(toolDir, "build.sh"), "utf8");
 const wasiSdk = /WASI_|setup_rust/.test(recipe), crtCwd = /CRT_CWD|setup_rust/.test(recipe);
-const posix = recipe.includes("WEBPOD_POSIX"), posixExt = recipe.includes("WEBPOD_POSIX_CFLAGS");
+const posix = recipe.includes("WEBPOD_POSIX"), posixExt = recipe.includes("WEBPOD_POSIX_CFLAGS"), wasixLib = recipe.includes("WEBPOD_WASIX");
 const wasip1 = existsSync(join(pkg, "bin")) && readdirSync(join(pkg, "bin")).some((f) => f.endsWith(".wasm"));
-const common = [crtCwd && "`crt-cwd.c`: the working directory from `PWD`", posix && (posixExt ? "`webpod-posix.c`, `webpod-posix-ext.c`\n  and `include/`: what wasi-libc lacks" : "`webpod-posix.c`: what wasi-libc lacks")].filter(Boolean);
+const common = [crtCwd && "`crt-cwd.c`: the working directory from `PWD`", wasixLib && "`webpod-wasix-*.c` and `wasix-include/`:\n  wasix-lite's pipes, signals and processes", posix && (posixExt ? "`webpod-posix.c`, `webpod-posix-ext.c`\n  and `include/`: what wasi-libc lacks" : "`webpod-posix.c`: what wasi-libc lacks")].filter(Boolean);
 const patches = readdirSync(toolDir).filter((f) => f.endsWith(".patch")).sort();
 // The package's complete source (common/toolchain.sh's source_tar: the upstream files as fetched, the recipe, this
 // SOURCES.md), as the tool sources repository has it (webpod.source).
@@ -64,14 +64,16 @@ const sha = (f) => createHash("sha256").update(readFileSync(f)).digest("hex");
 writeFileSync(join(pkg, "README.md"), [
   "# " + name,
   "",
-  tool.title + " " + tool.version + ", " + tool.summary + (tool.webpod.abi !== "node"
+  tool.title + " " + tool.version + ", " + tool.summary + (tool.webpod.abi === "wasix-lite"
+    ? ": built for wasm32-wasip1 with wasix-lite's processes (WASIX's wasix_32v1 subset) from its upstream source, for webpod's host mode."
+    : tool.webpod.abi !== "node"
     ? ": built for wasm32-wasip1 from its upstream source, for webpod's host mode (and any WASI preview 1 runtime)."
     : wasip1 ? ": built for wasm32-wasip1 from its upstream source and run as a node program, for webpod's host mode (and node)."
     : ": run as a node program, for webpod's host mode (and node).") + " Upstream: " + tool.homepage + ".",
   "",
   "Commands: " + cmds.map((c) => "`" + c + "`").join(", ") + ".",
   "",
-  prebuilt ? "How it differs from upstream's own:" : "How it differs from upstream's own builds" + (wasip1 ? " (WASI preview 1 has no processes, signals or sockets):" : ":"),
+  prebuilt ? "How it differs from upstream's own:" : "How it differs from upstream's own builds" + (tool.webpod.abi === "wasix-lite" ? " (wasix-lite: WASI preview 1 with processes and signals, no sockets yet):" : wasip1 ? " (WASI preview 1 has no processes, signals or sockets):" : ":"),
   "",
   ...tool.notes.map((n) => "- " + n),
   "",

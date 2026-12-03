@@ -11,7 +11,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`,... (uutils, multicall) | 0.13.0 (git tag) | MIT |
 | cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
-| git | `@webpodjs/tool-git` | `git` (local commands; no processes, so no remotes, hooks or editors) | 2.56.1 (release tarball) | GPL-2.0-only and the libraries' |
+| git | `@webpodjs/tool-git` | `git` (abi wasix-lite: local commands, hooks, aliases, stash, gc; remotes in the guest's git) | 2.56.1 (release tarball) | GPL-2.0-only and the libraries' |
 | valkey | `@webpodjs/tool-valkey` | `valkey-server`, `valkey-cli` (also as `redis-server`, `redis-cli`) | 9.1.1 (valkey-wasm tag) | BSD-3-Clause, MIT |
 | postgres | `@webpodjs/tool-postgres` | `postgres`, `initdb`, `psql`, `pg_isready` (PGlite) | 19.0 (PGlite 0.6.1, npm) | Apache-2.0 OR PostgreSQL |
 | php | `@webpodjs/tool-php` | `php` (CLI, `php -S`), `composer` (abi "node": php-wasm) | 8.4.28 (php-wasm 3.1.67, npm) | GPL-2.0-or-later, PHP-3.01 and the libraries' |
@@ -43,7 +43,9 @@ node scripts/tools/common/test.mjs <tool> <out> # its test.json: the packed tarb
   output. A command with a `/` is a file a case made (a virtual environment's `bin/python`), run as it is in both.
   `verify`: commands of the native build run afterwards in both work directories, which must succeed and print the
   same (git fsck of the repository the wasm wrote). `hostOnly`: a case only host mode can give as natively (its host
-  processes with the wasm: their locks), run by `--project`'s harness only.
+  processes with the wasm: their locks), run by `--project`'s harness only. A tool of abi `wasix-lite` (git) runs on
+  host mode's runner only (node's WASI has no `wasix_32v1`): `test.mjs` runs its cases on the native build alone, and
+  `--project` compares the wasm with it, with each mode's own build running the verify commands (`case.mjs --verify`).
 - `build.sh` calls `source_offer` where its wasm's part ends (before `--native`'s): what it fetched until then is the
   package's complete source (Releasing, below).
 
@@ -141,6 +143,6 @@ them (the tarball has the commit it was built at):
 
 ## Later
 
-- Processes for WASI programs: wasix-lite's `proc_spawn` and `fd_pipe` (R3-B §3.2) would let git's start_command run
-  what it cannot now (remotes, hooks, editors, credential helpers, stash, gc); until then those fail as git reports
-  them, and the commands that always need them go to the guest's own git (`guestRun: "path"`), when it has one.
+- Sockets for WASI programs (wasix-lite's third step, docs/design/wasix-lite.md): git's remotes (a JS `git-remote-https`
+  helper first); until then clone, fetch, pull and push go to the guest's own git (`guestRun: "path"`), when it has
+  one.
