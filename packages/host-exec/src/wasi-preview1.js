@@ -310,8 +310,11 @@ export function createWasi(o) {
         const end = minTimeout === null ? Infinity : performance.now() + Number(minTimeout) / 1e6;
         // Several: a slice on each by turns (a thread waits on one address at a time). One may come back before it is
         // ready or the time is up (a WASIX thread's waits are slices too, for its signals: pipe.js setWaitHook).
-        if (waits.length) for (let i = 0; fired.length === 0 && performance.now() < end; i++) { waits[i % waits.length](waits.length > 1 ? Math.min(POLL_SLICE_MS, end - performance.now()) : end - performance.now()); fired = readyNow(); }
-        else if (minTimeout !== null) sleep(minTimeout);
+        // One that is ready since the first look has no waiter now: no wait (a socket's connect that ended in between
+        // was slept through to the clock's timeout: CPython's urllib). The clock alone: its sleep.
+        const fds = subs.filter((x) => x.tag !== 0).length;
+        if (waits.length && waits.length === fds) for (let i = 0; fired.length === 0 && performance.now() < end; i++) { waits[i % waits.length](waits.length > 1 ? Math.min(POLL_SLICE_MS, end - performance.now()) : end - performance.now()); fired = readyNow(); }
+        else if (!fds && minTimeout !== null) sleep(minTimeout);
         fired = readyNow();
         if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
       }
