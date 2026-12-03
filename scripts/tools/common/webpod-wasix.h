@@ -81,6 +81,92 @@ _Static_assert(sizeof(wasix_join_status_t) == 6, "api_wasix.h's __wasi_join_stat
 #define WASIX_JOIN_EXIT_SIGNAL 2
 #define WASIX_JOIN_STOPPED 3
 
+/* sockets (webpod-wasix-sock.c, webpod-wasix-netdb.c: stage 3): wasix_32v1's sock_* and resolve, and preview 1's
+ * sock_recv, sock_send and sock_shutdown (wasi/api.h's __wasi_sock_*) */
+int32_t __wasix_sock_open(int32_t af, int32_t type, int32_t proto, int32_t ret_fd) WASIX_IMPORT(sock_open);
+int32_t __wasix_sock_bind(int32_t fd, int32_t addr) WASIX_IMPORT(sock_bind);
+int32_t __wasix_sock_listen(int32_t fd, int32_t backlog) WASIX_IMPORT(sock_listen);
+int32_t __wasix_sock_accept_v2(int32_t fd, int32_t fdflags, int32_t ret_fd, int32_t ret_addr) WASIX_IMPORT(sock_accept_v2);
+int32_t __wasix_sock_connect(int32_t fd, int32_t addr) WASIX_IMPORT(sock_connect);
+int32_t __wasix_sock_recv_from(int32_t fd, int32_t iovs, int32_t iovs_len, int32_t riflags, int32_t ret_size, int32_t ret_roflags,
+                               int32_t ret_addr) WASIX_IMPORT(sock_recv_from);
+int32_t __wasix_sock_send_to(int32_t fd, int32_t iovs, int32_t iovs_len, int32_t siflags, int32_t addr, int32_t ret_size)
+    WASIX_IMPORT(sock_send_to);
+int32_t __wasix_sock_status(int32_t fd, int32_t ret_status) WASIX_IMPORT(sock_status);
+int32_t __wasix_sock_addr_local(int32_t fd, int32_t ret_addr) WASIX_IMPORT(sock_addr_local);
+int32_t __wasix_sock_addr_peer(int32_t fd, int32_t ret_addr) WASIX_IMPORT(sock_addr_peer);
+int32_t __wasix_sock_set_opt_flag(int32_t fd, int32_t opt, int32_t flag) WASIX_IMPORT(sock_set_opt_flag);
+int32_t __wasix_sock_get_opt_flag(int32_t fd, int32_t opt, int32_t ret_flag) WASIX_IMPORT(sock_get_opt_flag);
+int32_t __wasix_sock_set_opt_time(int32_t fd, int32_t opt, int32_t time) WASIX_IMPORT(sock_set_opt_time);
+int32_t __wasix_sock_get_opt_time(int32_t fd, int32_t opt, int32_t ret_time) WASIX_IMPORT(sock_get_opt_time);
+int32_t __wasix_sock_set_opt_size(int32_t fd, int32_t opt, int64_t size) WASIX_IMPORT(sock_set_opt_size);
+int32_t __wasix_sock_get_opt_size(int32_t fd, int32_t opt, int32_t ret_size) WASIX_IMPORT(sock_get_opt_size);
+int32_t __wasix_resolve(int32_t host, int32_t host_len, int32_t port, int32_t addrs, int32_t naddrs, int32_t ret_count)
+    WASIX_IMPORT(resolve);
+
+/* sock_open's address family (__wasi_address_family_t) and type (__wasi_sock_type_t); an address and port
+ * (__wasi_addr_port_t: 110 bytes, aligned to 2: the port the number itself, the address's bytes in network order, an
+ * IPv6 address's flow info and scope id in 16-bit halves, the high first) and an address (__wasi_addr_ip_t, resolve's);
+ * sock_set_opt_*'s options (__wasi_sock_option_t), the time of one (__wasi_option_timestamp_t), sock_status's states;
+ * wasix's flags of a call: riflags' RECV_DONT_WAIT, siflags' SEND_DONT_WAIT. */
+#define WASIX_AF_UNSPEC 0
+#define WASIX_AF_INET4 1
+#define WASIX_AF_INET6 2
+#define WASIX_AF_UNIX 3
+#define WASIX_SOCK_STREAM 1
+#define WASIX_SOCK_DGRAM 2
+#define WASIX_SOCK_RAW 3
+#define WASIX_SOCK_SEQPACKET 4
+typedef struct {
+  uint8_t tag;
+  union {
+    struct {
+      uint16_t port;
+      uint8_t addr[4];
+    } inet4;
+    struct {
+      uint16_t port;
+      uint8_t addr[16];
+      uint16_t flow_info1, flow_info0, scope_id1, scope_id0;
+    } inet6;
+    char unix_path[108];
+  } u;
+} __attribute__((__aligned__(2))) wasix_addr_port_t;
+_Static_assert(sizeof(wasix_addr_port_t) == 110 && __builtin_offsetof(wasix_addr_port_t, u) == 2, "api_wasix.h's __wasi_addr_port_t");
+_Static_assert(__builtin_offsetof(wasix_addr_port_t, u.inet6.flow_info1) == 20, "api_wasix.h's __wasi_addr_ip6_t");
+typedef struct {
+  uint8_t tag;
+  uint8_t pad;
+  uint8_t addr[16];
+} __attribute__((__aligned__(2))) wasix_addr_ip_t;
+_Static_assert(sizeof(wasix_addr_ip_t) == 18, "api_wasix.h's __wasi_addr_ip_t");
+typedef struct {
+  uint8_t tag; /* WASIX_OPTION_NONE, WASIX_OPTION_SOME */
+  uint64_t ns;
+} wasix_option_timestamp_t;
+_Static_assert(sizeof(wasix_option_timestamp_t) == 16, "api_wasix.h's __wasi_option_timestamp_t");
+#define WASIX_SOCK_OPTION_REUSE_PORT 1
+#define WASIX_SOCK_OPTION_REUSE_ADDR 2
+#define WASIX_SOCK_OPTION_NO_DELAY 3
+#define WASIX_SOCK_OPTION_ONLY_V6 5
+#define WASIX_SOCK_OPTION_BROADCAST 6
+#define WASIX_SOCK_OPTION_LISTENING 10
+#define WASIX_SOCK_OPTION_LAST_ERROR 11
+#define WASIX_SOCK_OPTION_KEEP_ALIVE 12
+#define WASIX_SOCK_OPTION_LINGER 13
+#define WASIX_SOCK_OPTION_RECV_BUF_SIZE 15
+#define WASIX_SOCK_OPTION_SEND_BUF_SIZE 16
+#define WASIX_SOCK_OPTION_RECV_TIMEOUT 19
+#define WASIX_SOCK_OPTION_SEND_TIMEOUT 20
+#define WASIX_SOCK_OPTION_TTL 23
+#define WASIX_SOCK_OPTION_PROTO 26
+#define WASIX_SOCK_STATUS_OPENING 0
+#define WASIX_SOCK_STATUS_OPENED 1
+#define WASIX_SOCK_STATUS_CLOSED 2
+#define WASIX_SOCK_STATUS_FAILED 3
+#define WASIX_RIFLAGS_RECV_DONT_WAIT 8
+#define WASIX_SIFLAGS_SEND_DONT_WAIT 1
+
 /* __wasm_signal's answer to the runner (signal.c): what the call the signal came in should do. */
 #define WASIX_SIGNAL_INTERRUPTED 0 /* a handler ran: a blocking call returns EINTR */
 #define WASIX_SIGNAL_DEFAULT 1     /* the default action: the runner ends the process as by the signal */
