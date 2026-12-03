@@ -66,6 +66,11 @@ the guest touches it (0.2.4); the guest agent no longer scans every process each
 whether anything watches the workspace; the FS Worker reuses its buffers. A pod no longer runs out of memory in
 Chromium after about 900 host processes: the FS Worker kept 4 MiB for each process that had ended.
 
+### Fixed
+
+- vite dev with SolidStart on WebKit no longer misses the first save after a start (an upstream race in vite's
+  `fetchModule` that slow thread round trips widened; worker_threads' doorbells made them short).
+
 ## Tool packages
 
 `wpm install <name>` in a pod (or `pod.tools.install`, `Pod.boot({ tools })`, a project's `.webpod/tools.json`)
@@ -114,8 +119,6 @@ How to install and pin them, where each runs, their commands, memory and limits:
   them in the guest with Turbopack (slow).
 - **SolidStart's first page on Firefox**: nitro answers 503 while its environment starts; the preview retries it,
   `pod.fetch` and `curl` in the pod see it.
-- **vite dev with SolidStart on WebKit can miss the first save after a start** (an upstream race in vite's
-  `fetchModule`, which host mode's slower thread round trips widen; the next save is seen) *(check)*.
 - **Host processes: no UDP beyond the pod's loopback** (a browser has none: mDNS, QUIC), **no TLS over a stream that
   is not a socket**, and **nx in its WebAssembly mode** (no daemon, no TUI). `docs/host-exec.md`, "Known gaps".
 - **pnpm 12's native binary runs in the guest** unless `WEBPOD_HOST_PNPM_WASM=1`.
