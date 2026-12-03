@@ -58,6 +58,27 @@ const describe = (v) => {
   return "#<" + name + ">";
 };
 const latin1 = new TextDecoder("latin1"), utf16 = new TextDecoder("utf-16le"), utf8 = new TextDecoder("utf-8");
+const fromCodes = (u) => {
+  let out = "";
+  for (let i = 0; i < u.length; i += 8192) out += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+  return out;
+};
+/**
+ * A one-byte string's chars, ISO-8859-1 as V8's are: TextDecoder's "latin1" is windows-1252 (WHATWG Encoding), whose
+ * 0x80 to 0x9F are other chars (0x80 "€", 0x85 "…"): those bytes' own codes then.
+ */
+const decodeOneByte = (b) => {
+  for (let i = 0; i < b.length; i++) if ((b[i] & 0xe0) === 0x80) return fromCodes(b);
+  return latin1.decode(b);
+};
+/** A two-byte string's UTF-16 code units as they are (TextDecoder's "utf-16le" makes a lone surrogate U+FFFD). */
+const decodeTwoByte = (b) => {
+  const s = utf16.decode(b);
+  if (!s.includes("\ufffd")) return s;
+  const u = new Uint16Array(b.length >> 1);
+  for (let i = 0; i < u.length; i++) u[i] = b[2 * i] | (b[2 * i + 1] << 8);
+  return fromCodes(u);
+};
 
 /** The Serializer and Deserializer classes; toBuffer turns released bytes into the realm's Buffer. */
 export function makeSerdes(toBuffer) {
@@ -366,8 +387,8 @@ export function makeSerdes(toBuffer) {
     #stringOf(t) {
       const n = this.#varint();
       const b = this.#rawCopy(n);
-      if (t === TAG.oneByte) return latin1.decode(b);
-      if (t === TAG.twoByte) { if (n & 1) throw failed(); return utf16.decode(b); }
+      if (t === TAG.oneByte) return decodeOneByte(b);
+      if (t === TAG.twoByte) { if (n & 1) throw failed(); return decodeTwoByte(b); }
       return utf8.decode(b);
     }
     #string() {
