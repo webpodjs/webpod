@@ -181,6 +181,8 @@ let chain = Promise.resolve(), nextClient = 0;
     const ctl = newCtl();
     if (!spec.thread) { kids.set(spec.pid, w); parents.set(spec.pid, spec.ppid); }
     w.onmessage = ({ data: m }) => {
+      // (the signals it has handlers for: another process's kill-pid reaches them, as the SDK's controller has it)
+      if (m.type === "signals") w.handled = new Set(m.signals);
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
       else if (m.type === "spawn") spawn(m, m.port);
@@ -188,10 +190,12 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
       // No guest here: it has a shell in /bin and /usr/bin (what the guest emulation below answers for), nothing else.
       else if (m.type === "guest-which") answerCtl(ctl, { found: m.candidates.some((c) => /^\/(?:usr\/)?bin\/(?:sh|bash|dash)$/.test(c)) });
-      // As the SDK's: a process here (a signal ends it, and its parent hears: child-exit), else none (no guest here).
+      // As the SDK's: a process here (its handler takes the signal, else it ends and its parent hears: child-exit), else
+      // none (no guest here).
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
-        if (k && m.signal) { const ppid = parents.get(pid); stop(k); kids.delete(pid); kids.get(ppid)?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
+        if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
+        else if (k && m.signal) { const ppid = parents.get(pid); stop(k); kids.delete(pid); kids.get(ppid)?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
         answerCtl(ctl, { errno: k ? 0 : 3 });
       }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;

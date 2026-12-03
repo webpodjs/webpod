@@ -135,6 +135,52 @@ when host mode starts and again once the CA is installed and settled (the hash d
 A process with threads has one fd table: its fd calls go through the process side, which then holds the 9P
 sessions (§4.2). A single-threaded program keeps them on its thread.
 
+The binaries (scripts/tools/common/toolchain.sh's `WASI_CC_THREADS`, `WASI_THREADS_LDFLAGS` and
+`setup_common_threads`, libwebpod-wasix's threads build) are wasi-libc's threads target, wasm32-wasip1-threads: a
+module imports `env.memory` (shared, its maximum the binary's: 1 GiB unless the tool gives another) and
+`wasi.thread-spawn`, and exports `memory`, `_start`, `wasi_thread_start` and `__wasm_signal`; `thread-spawn`
+answers a tid from 1 to 0x1FFFFFFF (wasi-libc asserts it) or a negative number (pthread_create's EAGAIN). wasi-libc's
+waits are the instruction `memory.atomic.wait32`, not `futex_wait`; it has no `pthread_exit` (no unwinding without
+Wasm exceptions): a thread ends when its start routine returns, `exit` or `proc_exit` in any thread ends the process,
+as `main`'s return and a trap in any thread do. The test program is wxprobe-threads.js
+(packages/host-exec/test/fixtures/wxprobe: its `thread-*` subcommands, the expected output native).
+
+Signals with threads, the runner's part as libwebpod-wasix has it (webpod-wasix-signal.c, webpod-wasix-thread.c): the
+dispositions are the process's; the mask and the signals held are a thread's, a new thread starts with its creator's
+mask, and `pthread_sigmask` is `sigprocmask`.
+
+- A signal of the process's (the owner's kill, a `proc_signal`, SIGALRM of `proc_raise_interval`, SIGCHLD) runs on the
+  main thread, the one of `_start`: the runner calls `__wasm_signal` there, at its next call's return or in its wait
+  (§4.4), and interrupts no other thread's wait. A signal the main thread blocks is held for it until it unblocks it,
+  even if another thread does not block it (Linux would give it to that thread).
+- A thread's own signal runs on that thread: SIGPIPE of its write (`__wasm_signal` on the thread that wrote, at that
+  call's return); `raise` and `kill` of the process itself are the library's, in the calling thread at once;
+  `thread_signal` is the target thread's (libwebpod-wasix has no `pthread_kill` yet).
+- `__wasm_signal`'s answer DEFAULT, on any thread, ends the process and all its threads, as by the signal.
+- A thread in `memory.atomic.wait32` (`pthread_join`, a mutex, a condition) takes a signal when its wait ends: the
+  runner cannot interrupt it, as it cannot a computation without calls; SIGKILL ends the process anyway.
+
+As built: a module that imports its memory runs with threads from its start (wasi-worker.js `threaded`). The
+process side reads the import's limits from the binary, makes the shared memory, and starts each thread as a thread
+Worker of the process (the controller's `wasix-thread`; the main thread's tid is 1, the others' from 2, at most 64 at
+once: past them `thread-spawn` is negative). `thread-spawn` and `thread_spawn_v2` answer once the new thread's Worker
+has its instance, so `pthread_create` returns with a thread that runs (a Worker takes tens of milliseconds to start), and
+one that does not start is EAGAIN. A thread keeps what is its own: argv, the environment, the clocks (one monotonic
+clock for the process, the process side's), random, its signals (a word of its own; the main thread's has the
+process's), `futex_wait` / `futex_wake` (`Atomics.wait` on the memory in 50 ms slices) and `thread_*`; every other
+call goes to the process side (§4.2). On WebKit the module's `memory.atomic.wait32` and `wait64` are rewritten into
+slices with `sched_yield` between them (wasm-gc.js), so that a thread blocked there lets its heap's collection
+end. `thread_exit` on a thread other than the main one ends it as its start routine's return would (a JavaScript
+exception thrown from the import unwinds its wasm frames: no Wasm exceptions are needed), `thread_join` waits for that
+thread's end, `thread_signal` puts the signal in that thread's word. The interval timer is the process side's, its
+SIGALRM the main thread's. Another process's kill of a host child that has a handler for the signal reaches the
+handler (a child's `signals` go to the controller too), where it ended the child before (wxprobe's thread-kill: a child
+signals its parent).
+
+Not done yet, for: `pthread_exit` (libwebpod-wasix can take over wasi-libc's pthread_create.c member, its
+`__pthread_exit` epilogue then `thread_exit`, which the runtime already unwinds) and `pthread_kill` (`thread_signal`
+of the tid that `thread_id` gives the new thread); the main thread's `thread_exit` still ends the process.
+
 ### 2.5 Not in it
 
 `proc_fork`, `proc_fork_env`, `proc_exec*`, `proc_snapshot` (ENOSYS), `stack_checkpoint`, `stack_restore` (a trap:
@@ -211,6 +257,17 @@ stdio for the program (what `2>&1` in a library does). `fd_fdstat_get` reports a
 With threads (stage 4) the table and the 9P sessions move to the process side and every fd call is a round trip
 there: fds are the process's, not a thread's, and a P9Vfs and its fids live in one Worker. Single-threaded
 programs (git, sqlite, coreutils) keep direct path.
+
+As built: the process side has the fd table (createWasi with `o.async`), its 9P sessions, the sockets
+(wasix-sock.js and wasix-net.js both there) and the children. A thread's call is a message with the call's arguments
+(pointers into the shared memory, which the process side reads and writes itself), answered in that thread's `chan`
+(a slot per depth: a signal handler that makes calls in a wait). The process side never waits: a call that would (a
+pipe's or socket's read or write, stdin, `poll_oneoff`, the owner's credit, a join, a resolve) is a generator that
+yields what it waits for, and is resumed once that is ready (looked at after every call and event of the process side,
+else by a timer from 1 to 16 ms) or its time is up. A signal the thread's program handled in such a wait (without
+SA_RESTART) cancels the call: the process side answers EINTR, or what the call did before the cancel came, so nothing
+it read is lost. A blocking write to a pipe writes all of it, as on Linux. `poll_oneoff` of clocks alone stays the
+thread's (a sleep). A file of the program's is opened in the process side's sessions, as before in the thread's.
 
 ### 4.3 A child's stdio
 

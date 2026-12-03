@@ -75,12 +75,14 @@ const wildcard = (a) => a === "0.0.0.0" || a === "::";
 /**
  * @param core createWasi(...).core
  * @param proc { call(msg, interruptible) -> reply (the process side's, wasi-worker.js), post(msg, transfer) to the
- *   process side, interrupt() (a wait's signals: throws EINTR's { wasi }), onPipe() (SIGPIPE) }
- * @returns {{ imports: object, hooks: object }} wasix_32v1's socket imports (wasixLite's proc.imports), and createWasi's
- *   hooks: kinds.socket and preview 1's sock_*
+ *   process side, interrupt() (a wait's signals: throws EINTR's { wasi }), onPipe() (SIGPIPE) }; or, on the process side
+ * of a program with threads (core.async), post() alone: its calls and waits are yielded (createWasi's o.async)
+ * @returns {{ imports: object, hooks: object, gens: object }} wasix_32v1's socket imports (wasixLite's proc.imports),
+ *   createWasi's hooks: kinds.socket and preview 1's sock_*, and the calls that can wait as generators (core.async's)
  */
 export function wasixSockets(core, proc) {
-  const { u8, dv, str, get, install, lowest } = core;
+  const { u8, dv, str, get, install, lowest, run } = core;
+  const async = !!core.async, now = core.now ?? (() => performance.now());
   const te = new TextEncoder();
   const u32 = (p, v) => dv().setUint32(p, v >>> 0, true);
   const fail = (e) => { throw { wasi: e }; };
@@ -101,13 +103,13 @@ export function wasixSockets(core, proc) {
     };
   };
   // A call about s: its buffers go with the first (the process side keeps them).
-  const call = (s, msg, interruptible = false) => {
+  function* call(s, msg, interruptible = false) {
     const m = { sid: s.sid, ...msg };
     if (!s.reg) Object.assign(m, s.sabs, { kind: s.type === DGRAM ? "dgram" : "stream", af: s.af });
-    const r = proc.call(m, interruptible);
+    const r = async ? yield { call: m, interruptible } : proc.call(m, interruptible);
     s.reg = true;
     return r;
-  };
+  }
   const sockOf = (fd) => { const d = get(fd); if (!d) fail(E.BADF); if (d.kind !== "socket") fail(E.NOTSOCK); return d; };
   const bell = (s) => { if (s.reg && !Atomics.exchange(s.st, BELL, 1)) proc.post({ type: "sock-bell", sid: s.sid }); };
   // After a read: the process side holds more for rx.
@@ -121,18 +123,20 @@ export function wasixSockets(core, proc) {
     s.connecting = false;
     if (state === ST.FAILED) s.failed = true; else s.connected = true;
   };
-  const deadline = (s, opt) => { const t = s.opts.times[opt]; return t ? performance.now() + Number(t) / 1e6 : Infinity; };
-  // Waits until ready() (true), or the deadline (false); a signal the program handled ends it with EINTR.
-  const wait = (s, ready, end = Infinity) => {
+  const deadline = (s, opt) => { const t = s.opts.times[opt]; return t ? now() + Number(t) / 1e6 : Infinity; };
+  // Waits until ready() (true), or the deadline (false); a signal the program handled ends it with EINTR (async: the
+  // wait yielded, EINTR thrown in).
+  function* wait(s, ready, end = Infinity) {
     for (;;) {
       const q = Atomics.load(s.st, SEQ);
       if (ready()) return true;
-      const left = end - performance.now();
+      const left = end - now();
       if (left <= 0) return false;
+      if (async) { yield { ready, end }; continue; }
       waitGC(s.st, SEQ, q, Math.min(left, SLICE_MS));
       proc.interrupt();
     }
-  };
+  }
   // The bytes of iovs ([ptr, len]) into one buffer, and out of one.
   const gather = (list) => {
     const out = new Uint8Array(list.reduce((n, [, l]) => n + l, 0)), m = u8();
@@ -191,9 +195,9 @@ export function wasixSockets(core, proc) {
     return got;
   };
   /** recv of a stream: bytes into list (with WAITALL all it takes, unless EOF, an error or a signal comes first); 0 at EOF. */
-  const recvStream = (s, list, flags, nb) => {
+  function* recvStream(s, list, flags, nb) {
     refresh(s);
-    if (!s.connected) { if (s.connecting && !nb && !(flags & RECV_DONTWAIT)) wait(s, () => (refresh(s), !s.connecting), deadline(s, OPT.RECV_TIMEOUT)); refresh(s); }
+    if (!s.connected) { if (s.connecting && !nb && !(flags & RECV_DONTWAIT)) yield* wait(s, () => (refresh(s), !s.connecting), deadline(s, OPT.RECV_TIMEOUT)); refresh(s); }
     if (!s.connected) fail(s.connecting ? E.AGAIN : s.failed ? Atomics.exchange(s.st, ERR, 0) || E.NOTCONN : E.NOTCONN);
     if (s.rdShut) return 0;
     const want = room(list), end = deadline(s, OPT.RECV_TIMEOUT), peek = !!(flags & RECV_PEEK), all = !!(flags & RECV_WAITALL) && !peek;
@@ -212,12 +216,12 @@ export function wasixSockets(core, proc) {
         if (err) return fail(Atomics.exchange(s.st, ERR, 0) || err);
         if (s.rx.closed()) return 0;
         if (nb || flags & RECV_DONTWAIT) { if (got > 0) return got; fail(E.AGAIN); }
-        if (!wait(s, () => s.rx.available() > 0 || s.rx.closed() || Atomics.load(s.st, ERR) !== 0, end)) { if (got > 0) return got; fail(E.AGAIN); }
+        if (!(yield* wait(s, () => s.rx.available() > 0 || s.rx.closed() || Atomics.load(s.st, ERR) !== 0, end))) { if (got > 0) return got; fail(E.AGAIN); }
       }
     } catch (e) { if (e?.wasi === E.INTR && got > 0) return got; throw e; }
-  };
+  }
   /** recv of a datagram socket: one datagram into list (cut to it: ro_flags' truncated), its sender. */
-  const recvDgram = (s, list, flags, nb) => {
+  function* recvDgram(s, list, flags, nb) {
     const end = deadline(s, OPT.RECV_TIMEOUT), head = new Uint8Array(DGRAM_HEADER), hv = new DataView(head.buffer);
     for (;;) {
       if (s.rx.available() >= DGRAM_HEADER) {
@@ -238,17 +242,17 @@ export function wasixSockets(core, proc) {
         return { n: flags & RECV_TRUNC ? len : got, truncated: len > got, from };
       }
       if (nb || flags & RECV_DONTWAIT) fail(E.AGAIN);
-      if (!wait(s, () => s.rx.available() >= DGRAM_HEADER, end)) fail(E.AGAIN);
+      if (!(yield* wait(s, () => s.rx.available() >= DGRAM_HEADER, end))) fail(E.AGAIN);
     }
-  };
+  }
   /**
    * send of a stream: what fits, or (blocking) all of it; a signal after some went: those. One the peer ended is EPIPE,
    * with SIGPIPE when sigpipe (fd_write's, as a pipe's; sock_send's has none: libwebpod-wasix raises it without
    * MSG_NOSIGNAL, which si_flags have not got).
    */
-  const sendStream = (s, list, flags, nb, sigpipe) => {
+  function* sendStream(s, list, flags, nb, sigpipe) {
     refresh(s);
-    if (!s.connected && s.connecting && !nb && !(flags & SEND_DONTWAIT)) { wait(s, () => (refresh(s), !s.connecting), deadline(s, OPT.SEND_TIMEOUT)); refresh(s); }
+    if (!s.connected && s.connecting && !nb && !(flags & SEND_DONTWAIT)) { yield* wait(s, () => (refresh(s), !s.connecting), deadline(s, OPT.SEND_TIMEOUT)); refresh(s); }
     // (one never connected, or whose connect failed and was told: EPIPE, as Linux's)
     if (!s.connected) { if (s.connecting) fail(E.AGAIN); const err = s.failed ? Atomics.exchange(s.st, ERR, 0) : 0; if (err) fail(err); if (sigpipe) proc.onPipe(); fail(E.PIPE); }
     const broken = () => s.wrShut || Atomics.load(s.st, STATE) === ST.CLOSED || Atomics.load(s.st, ERR) !== 0 || s.tx.readerClosed();
@@ -267,41 +271,41 @@ export function wasixSockets(core, proc) {
           const n = s.tx.writeSync(m.subarray(b + off, b + l), true);
           if (n > 0) { off += n; total += n; bell(s); continue; }
           if (nb || flags & SEND_DONTWAIT) { if (total > 0) return total; fail(E.AGAIN); }
-          if (!wait(s, () => s.tx.free() > 0 || broken(), end)) { if (total > 0) return total; fail(E.AGAIN); }
+          if (!(yield* wait(s, () => s.tx.free() > 0 || broken(), end))) { if (total > 0) return total; fail(E.AGAIN); }
         }
       }
     } catch (e) { if (e?.wasi === E.INTR && total > 0) return total; throw e; }
     return total;
-  };
+  }
   /** A datagram to a: its socket bound first (an ephemeral port, as Linux's autobind). */
-  const sendDgram = (s, list, a) => {
+  function* sendDgram(s, list, a) {
     if (!a) fail(E.DESTADDRREQ);
     const data = gather(list), n = data.length;
     if (n > DGRAM_MAX) fail(E.MSGSIZE);
-    bindDgram(s, { address: s.af === "inet6" ? "::" : "0.0.0.0", port: 0 }, true);
+    yield* bindDgram(s, { address: s.af === "inet6" ? "::" : "0.0.0.0", port: 0 }, true);
     proc.post({ type: "sock-send-to", sid: s.sid, address: a.address, port: a.port, family: a.family === 6 ? 6 : 4, data }, [data.buffer]);
     // (the process side says it on stderr once, as for a host node process)
     if (!loopback(a.address)) fail(E.NETUNREACH);
     return n;
-  };
-  const bindDgram = (s, a, implicit = false) => {
+  }
+  function* bindDgram(s, a, implicit = false) {
     if (s.local) { if (implicit) return; fail(E.INVAL); }
-    const r = call(s, { op: "sock-bind", family: s.af === "inet6" ? 6 : 4, address: a.address, port: a.port, reuse: s.opts.reuseaddr || s.opts.reuseport, v6only: s.opts.v6only });
+    const r = yield* call(s, { op: "sock-bind", family: s.af === "inet6" ? 6 : 4, address: a.address, port: a.port, reuse: s.opts.reuseaddr || s.opts.reuseport, v6only: s.opts.v6only });
     if (r.errno) fail(r.errno);
     s.local = { address: a.address, port: r.port };
-  };
+  }
   // The size of the next datagram in rx (0: none).
   const nextDgram = (s) => { if (s.rx.available() < DGRAM_HEADER) return 0; const h = new Uint8Array(4); s.rx.peek(h); return new DataView(h.buffer).getUint32(0, true); };
-  const recv = (d, list, flags) => {
+  function* recv(d, list, flags) {
     const s = d.s, nb = !!d.nonblock;
-    if (s.type === DGRAM) { const r = recvDgram(s, list, flags, nb); return r; }
-    return { n: recvStream(s, list, flags, nb), truncated: false, from: s.peer };
-  };
-  const send = (d, list, flags, to = null, sigpipe = false) => {
+    if (s.type === DGRAM) return yield* recvDgram(s, list, flags, nb);
+    return { n: yield* recvStream(s, list, flags, nb), truncated: false, from: s.peer };
+  }
+  function* send(d, list, flags, to = null, sigpipe = false) {
     const s = d.s;
-    if (s.type === DGRAM) return sendDgram(s, list, to ?? s.peer);
-    return sendStream(s, list, flags, !!d.nonblock, sigpipe);
-  };
+    if (s.type === DGRAM) return yield* sendDgram(s, list, to ?? s.peer);
+    return yield* sendStream(s, list, flags, !!d.nonblock, sigpipe);
+  }
 
   // ---- the description's hooks (createWasi's kinds) ----
   const readable = (s) => {
@@ -318,9 +322,10 @@ export function wasixSockets(core, proc) {
     return !s.connected || s.wrShut || s.tx.free() > 0 || Atomics.load(s.st, STATE) === ST.CLOSED || Atomics.load(s.st, ERR) !== 0;
   };
   const kind = {
-    rw(d, list, write, pos) {
+    // (a generator: createWasi's rw)
+    *rw(d, list, write, pos) {
       if (pos !== undefined) fail(70); // ESPIPE
-      return write ? send(d, list, 0, null, true) : recv(d, list, 0).n;
+      return write ? yield* send(d, list, 0, null, true) : (yield* recv(d, list, 0)).n;
     },
     close(d) {
       const s = d.s;
@@ -350,22 +355,22 @@ export function wasixSockets(core, proc) {
   // ---- the imports ----
   const wrap = (fn) => (...a) => { try { return fn(...a) ?? E.SUCCESS; } catch (e) { return core.errno(e); } };
   const iovs = (p, n) => { const d = dv(), out = []; for (let i = 0; i < n; i++) out.push([d.getUint32(p + i * 8, true), d.getUint32(p + i * 8 + 4, true)]); return out; };
-  const accept = (fd, flags) => {
+  function* accept(fd, flags) {
     const d = sockOf(fd), s = d.s;
     if (!s.listening) fail(E.INVAL);
     for (;;) {
       if (Atomics.load(s.st, ACCEPTQ) <= 0) {
         if (d.nonblock) fail(E.AGAIN);
-        if (!wait(s, () => Atomics.load(s.st, ACCEPTQ) > 0, deadline(s, OPT.ACCEPT_TIMEOUT))) fail(E.AGAIN);
+        if (!(yield* wait(s, () => Atomics.load(s.st, ACCEPTQ) > 0, deadline(s, OPT.ACCEPT_TIMEOUT)))) fail(E.AGAIN);
       }
-      const n = make(s.af, STREAM);
-      const r = proc.call({ op: "sock-accept", sid: s.sid, accepted: { sid: n.sid, ...n.sabs } });
+      const n = make(s.af, STREAM), m = { op: "sock-accept", sid: s.sid, accepted: { sid: n.sid, ...n.sabs } };
+      const r = async ? yield { call: m } : proc.call(m);
       if (r.errno === E.AGAIN && !d.nonblock) continue;
       if (r.errno) fail(r.errno);
       Object.assign(n, { reg: true, connected: true, local: addrOf(s, r.local ?? s.local), peer: addrOf(s, r.peer) });
       return { fd: install(lowest(0), { kind: "socket", s: n, nonblock: !!(flags & 4) }), peer: n.peer };
     }
-  };
+  }
   const imports = {
     sock_open: wrap((af, type, proto, out) => {
       const family = FAMILY[af];
@@ -376,15 +381,19 @@ export function wasixSockets(core, proc) {
       u32(out, install(lowest(0), { kind: "socket", s: make(family, t) }));
     }),
     sock_pair: () => E.NOTSUP,
-    sock_bind: wrap((fd, p) => {
+  };
+  // The calls that can wait or ask the process side (generators: core.async's; run in place otherwise).
+  const wrapGen = core.wrapGen;
+  const gens = {
+    sock_bind: wrapGen(function* (fd, p) {
       const s = sockOf(fd).s, a = readAddr(p);
       if (!famOk(s, a)) return E.AFNOSUPPORT;
       if (s.af === "unix") {
         if (s.local) return E.INVAL;
-        const r = call(s, { op: "sock-bind", path: abs(a.path) });
+        const r = yield* call(s, { op: "sock-bind", path: abs(a.path) });
         if (r.errno) return r.errno;
         s.local = { family: "unix", path: a.path };
-      } else if (s.type === DGRAM) bindDgram(s, a);
+      } else if (s.type === DGRAM) yield* bindDgram(s, a);
       else {
         // a stream's: kept for its listen (a client's local port is the net Worker's); port 0 an ephemeral one now (its
         // getsockname says it, as Linux's), another at the listen if that one is taken
@@ -395,31 +404,31 @@ export function wasixSockets(core, proc) {
         bound.add(s);
       }
     }),
-    sock_listen: wrap((fd, backlog) => {
+    sock_listen: wrapGen(function* (fd, backlog) {
       const s = sockOf(fd).s;
       if (s.type === DGRAM) return E.NOTSUP;
       if (s.connected || s.connecting) return E.INVAL;
       if (s.listening) return;
       if (s.af === "unix") {
         if (!s.local) return E.INVAL;
-        const r = call(s, { op: "sock-listen", backlog });
+        const r = yield* call(s, { op: "sock-listen", backlog });
         if (r.errno) return r.errno;
       } else {
         const a = s.local ?? { address: s.af === "inet6" ? "::" : "0.0.0.0", port: 0 };
-        let r = call(s, { op: "sock-listen", address: a.address, port: a.port, backlog });
-        for (let i = 0; r.errno === E.ADDRINUSE && s.anyPort && i < 16; i++) r = call(s, { op: "sock-listen", address: a.address, port: ephemeral(s, a.address), backlog });
+        let r = yield* call(s, { op: "sock-listen", address: a.address, port: a.port, backlog });
+        for (let i = 0; r.errno === E.ADDRINUSE && s.anyPort && i < 16; i++) r = yield* call(s, { op: "sock-listen", address: a.address, port: ephemeral(s, a.address), backlog });
         if (r.errno) return r.errno;
         s.local = { family: s.af === "inet6" ? 6 : 4, address: a.address, port: r.port };
         bound.add(s);
       }
       s.listening = true;
     }),
-    sock_accept_v2: wrap((fd, flags, out, addr) => {
-      const r = accept(fd, flags);
+    sock_accept_v2: wrapGen(function* (fd, flags, out, addr) {
+      const r = yield* accept(fd, flags);
       u32(out, r.fd);
       writeAddr(addr, r.peer);
     }),
-    sock_connect: wrap((fd, p) => {
+    sock_connect: wrapGen(function* (fd, p) {
       const d = sockOf(fd), s = d.s, a = readAddr(p);
       refresh(s);
       if (s.type === DGRAM) {
@@ -435,11 +444,11 @@ export function wasixSockets(core, proc) {
       if (s.failed) return E.INVAL;
       if (!famOk(s, a)) return E.AFNOSUPPORT;
       let r;
-      if (s.af === "unix") r = call(s, { op: "sock-connect", path: abs(a.path) });
+      if (s.af === "unix") r = yield* call(s, { op: "sock-connect", path: abs(a.path) });
       else {
         const to = v4of(a.address);
         if (to === null) return E.NETUNREACH;
-        r = call(s, { op: "sock-connect", address: to, port: a.port });
+        r = yield* call(s, { op: "sock-connect", address: to, port: a.port });
       }
       if (r.errno) return r.errno;
       s.connecting = true;
@@ -447,10 +456,12 @@ export function wasixSockets(core, proc) {
       if (!s.local && s.af !== "unix" && r.local) s.local = r.local;
       if (d.nonblock) return E.INPROGRESS;
       // (a signal meanwhile: EINTR, the connection goes on as Linux's)
-      if (!wait(s, () => Atomics.load(s.st, STATE) !== ST.CONNECTING, deadline(s, OPT.CONNECT_TIMEOUT))) return E.INPROGRESS;
+      if (!(yield* wait(s, () => Atomics.load(s.st, STATE) !== ST.CONNECTING, deadline(s, OPT.CONNECT_TIMEOUT)))) return E.INPROGRESS;
       refresh(s);
       if (s.failed) return Atomics.exchange(s.st, ERR, 0) || E.CONNREFUSED;
     }),
+  };
+  Object.assign(imports, {
     sock_status: wrap((fd, out) => {
       const s = sockOf(fd).s;
       refresh(s);
@@ -510,28 +521,31 @@ export function wasixSockets(core, proc) {
     }),
     sock_join_multicast_v4: () => E.NOTSUP, sock_leave_multicast_v4: () => E.NOTSUP, sock_join_multicast_v6: () => E.NOTSUP, sock_leave_multicast_v6: () => E.NOTSUP,
     sock_send_file: () => E.NOTSUP,
+  });
+  Object.assign(gens, {
     // (ri_data, ri_len, ri_flags, *ro_datalen, *ro_flags, *addr)
-    sock_recv_from: wrap((fd, iov, n, flags, outLen, outFlags, addr) => {
-      const d = sockOf(fd), r = recv(d, iovs(iov, n), flags);
+    sock_recv_from: wrapGen(function* (fd, iov, n, flags, outLen, outFlags, addr) {
+      const d = sockOf(fd), r = yield* recv(d, iovs(iov, n), flags);
       u32(outLen, r.n);
       dv().setUint16(outFlags, r.truncated ? RO_TRUNCATED : 0, true);
       writeAddr(addr, addrOf(d.s, r.from));
     }),
     // (si_data, si_len, si_flags, *addr, *so_datalen)
-    sock_send_to: wrap((fd, iov, n, flags, addr, out) => {
+    sock_send_to: wrapGen(function* (fd, iov, n, flags, addr, out) {
       const d = sockOf(fd), s = d.s;
-      if (s.type === DGRAM) { const a = readAddr(addr); if (!famOk(s, a)) return E.AFNOSUPPORT; u32(out, send(d, iovs(iov, n), flags, a)); return; }
+      if (s.type === DGRAM) { const a = readAddr(addr); if (!famOk(s, a)) return E.AFNOSUPPORT; u32(out, yield* send(d, iovs(iov, n), flags, a)); return; }
       // (a stream's: the address does not count, as Linux's)
-      u32(out, send(d, iovs(iov, n), flags));
+      u32(out, yield* send(d, iovs(iov, n), flags));
     }),
     // (host, host_len, port, *addrs, naddrs, *n): __wasi_addr_ip_t's, 18 bytes each (tag, the address at 2)
-    resolve: wrap((hp, hn, port, addrs, max, out) => {
+    resolve: wrapGen(function* (hp, hn, port, addrs, max, out) {
       const host = str(hp, hn).replace(/\0.*$/, "");
       if (!host) return E.INVAL;
       let list;
       if (parse6(host)) list = [host];
       else {
-        const r = proc.call({ op: "resolve", host });
+        const m = { op: "resolve", host };
+        const r = async ? yield { call: m } : proc.call(m);
         if (r.errno) return r.errno;
         list = r.addresses ?? [];
       }
@@ -549,17 +563,23 @@ export function wasixSockets(core, proc) {
       if (!list.length) return E.NOENT;
       u32(out, k);
     }),
-  };
-  const hooks = {
-    kinds: { socket: kind },
-    sock_accept: wrap((fd, flags, out) => { u32(out, accept(fd, flags).fd); }),
+    // preview 1's (createWasi's hooks below)
+    sock_accept: wrapGen(function* (fd, flags, out) { u32(out, (yield* accept(fd, flags)).fd); }),
     // (ri_data, ri_len, ri_flags, *ro_datalen, *ro_flags)
-    sock_recv: wrap((fd, iov, n, flags, outLen, outFlags) => {
-      const r = recv(sockOf(fd), iovs(iov, n), flags);
+    sock_recv: wrapGen(function* (fd, iov, n, flags, outLen, outFlags) {
+      const r = yield* recv(sockOf(fd), iovs(iov, n), flags);
       u32(outLen, r.n);
       dv().setUint16(outFlags, r.truncated ? RO_TRUNCATED : 0, true);
     }),
-    sock_send: wrap((fd, iov, n, flags, out) => { u32(out, send(sockOf(fd), iovs(iov, n), flags)); }),
+    sock_send: wrapGen(function* (fd, iov, n, flags, out) { u32(out, yield* send(sockOf(fd), iovs(iov, n), flags)); }),
+  });
+  const runs = (name) => (...a) => run(gens[name](...a));
+  for (const name of ["sock_bind", "sock_listen", "sock_accept_v2", "sock_connect", "sock_recv_from", "sock_send_to", "resolve"]) imports[name] = runs(name);
+  const hooks = {
+    kinds: { socket: kind },
+    sock_accept: runs("sock_accept"),
+    sock_recv: runs("sock_recv"),
+    sock_send: runs("sock_send"),
     sock_shutdown: wrap((fd, how) => {
       const s = sockOf(fd).s;
       if (!(how & 3)) return E.INVAL;
@@ -569,5 +589,5 @@ export function wasixSockets(core, proc) {
       if (how & SHUT_WR && !s.wrShut) { s.wrShut = true; s.tx.close(); bell(s); }
     }),
   };
-  return { imports, hooks };
+  return { imports, hooks, gens };
 }

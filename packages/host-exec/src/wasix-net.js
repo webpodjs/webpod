@@ -20,7 +20,8 @@ const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 /**
  * @param o.net netClient(...) (null without the net Worker: no TCP), o.udp udpClient(...), o.unix unixClient(...),
- *   o.answer(id, reply) a call's answer (wasi-worker.js), o.iface the guest's NIC's address (a connection's local one)
+ *   o.answer(id, reply) a call's answer (wasi-worker.js), o.iface the guest's NIC's address (a connection's local one),
+ * o.onEvent() after a socket's state or rings changed
  * @returns {{ handles(op): boolean, call(x), message(x), onController(m), bye() }}
  */
 export function wasixNet(o) {
@@ -31,7 +32,7 @@ export function wasixNet(o) {
   const listeners = new Map(); // port -> a listening socket
   const selfConnects = new Map(); // port -> [client, ...]
   const txBuf = new Uint8Array(TX_CHUNK);
-  const bump = (e) => { if (!e.st) return; Atomics.add(e.st, SEQ, 1); Atomics.notify(e.st, SEQ); };
+  const bump = (e) => { if (!e.st) return; Atomics.add(e.st, SEQ, 1); Atomics.notify(e.st, SEQ); o.onEvent?.(); };
   const setState = (e, v) => { if (!e.st) return; Atomics.store(e.st, STATE, v); bump(e); };
   // The buffers the thread made for a socket (its first call, or an accept's).
   const rings = (e, x) => Object.assign(e, { st: new Int32Array(x.st), rx: new PipeWriter(x.rx), tx: new PipeReader(x.tx) });

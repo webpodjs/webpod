@@ -1046,7 +1046,7 @@ async function boot(m) {
     // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
     //, the browser's.
     value: Object.freeze({
-      caps: Object.freeze({ stdin: true, net: true, spawn: true, threads: false, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
+      caps: Object.freeze({ stdin: true, net: true, spawn: true, threads: true, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
       wasmModule: (key, compile) => host.wasmModule(key, compile),
       lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
@@ -1115,7 +1115,8 @@ async function boot(m) {
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
   // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
-  host.onSignals = (signals) => sink({ type: "signals", signals });
+  // (a child's go to its owner, and to the controller too: another process's kill of it then reaches its handler)
+  host.onSignals = (signals) => { sink({ type: "signals", signals }); if (sink !== hostPost) hostPost({ type: "signals", signals }); };
   // process.kill: a child's pid is its kill (0: the check, alive until reaped); another pid goes to the controller,
   // which answers as kill(2) does, 0 or the errno (its table has the host processes and the guest children, the guest
   // any other pid below the host ones: kill(2) there with this process's uid). The process's own (or its group's) is

@@ -145,6 +145,16 @@ every commit.
   `abi: "wasix-lite"` run on the light WASI runner (`needs` up to `stdin` and `spawn`), and `webpod.host.caps` says
   `wasixLite` and `spawn`.
 
+- **Host processes: a WASIX program's threads, wasix-lite's fourth step** (cinder; bramble's threads build of
+  the toolchain and libwebpod-wasix): a wasm32-wasip1-threads program (wasi-threads' `thread-spawn`, an
+  imported shared memory; WASIX's `thread_spawn_v2`, `futex_*`, `thread_join`, `thread_signal`) runs its threads as
+  Workers of the process on one shared memory: pthread's threads, mutexes, conditions, thread-local storage. Its fd
+  table, cwd, children, sockets and timer are the process's, on its process side, which every thread's calls reach
+  (a blocking one waits there without holding the process: `EINTR` or `SA_RESTART` when a signal comes); a signal of
+  the process's runs on the main thread, a thread's own `SIGPIPE` on it, and `exit` or a signal's end on any thread
+  ends the process. Tool packages of `abi: "wasix-lite"` may need `threads`; `webpod.host.caps.threads` is true.
+  Another process's kill of a host child with a handler for the signal now reaches the handler (it ended the child).
+
 - **Host processes: a WASIX program's sockets, wasix-lite's third step** (vale; umber's libwebpod-wasix sockets
   and resolver): `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`,
   `shutdown`, `getsockname`, `getpeername`, the options and `getaddrinfo` of a WASIX program are a host node process's
