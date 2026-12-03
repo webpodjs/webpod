@@ -230,4 +230,6 @@ if (command.length) {
 }
 sock.end();
 await closed;
-process.exit(0);
+// (once stdout and stderr have written what they were given: to a pipe they write later, and an exit would cut it)
+let open = 2;
+for (const s of [process.stdout, process.stderr]) s.write("", () => { if (--open === 0) process.exit(0); });
