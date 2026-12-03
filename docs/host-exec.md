@@ -290,6 +290,109 @@ for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such 
 (a `binding.gyp`, no install or preinstall script) exits 0 at once instead (`route` in
 `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
 
+## Tools (wpm)
+
+Command-line tools built for WebAssembly (git, ripgrep, jq, sqlite3, pandoc,...) install as **tool
+packages**: npm packages whose `package.json` has a `webpod` field, the manifest. `wpm` installs them
+from the npm registry into `$HOME/.webpod`, with a launcher per command in `$HOME/.webpod/bin`. A
+launcher is a node script: the guest's shell runs it through the node shim, so a tool's wasm runs on the
+host (on webpod's WASI, its compiled Module shared by the page's processes) and a host process's
+children find it on `PATH` as well. Without host mode the guest's node runs the same launcher, on its own
+WASI, unless a native program of the same name comes later on `PATH` (the image's own `git`): that one
+runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`).
+
+```sh
+wpm install git # @webpodjs/tool-git, its latest version
+wpm install git@2.52.0-wp.1 rg # a version (or a dist-tag); @scope/name and npm:<name> as they are
+wpm install./tool.tgz # a tarball
+wpm install # what the nearest.webpod/tools.json pins
+wpm install --save jq # and pin it there
+wpm install coreutils --commands sha256sum,sort # only these commands get launchers
+wpm list | wpm which git | wpm remove git # --json: machine-readable output
+```
+
+`git` stands for `@webpodjs/tool-git`, webpod's own build (`rg` for `@webpodjs/tool-ripgrep`, `sqlite3`
+for `@webpodjs/tool-sqlite`); a few packages without a manifest
+(`pandoc-wasm`, `@yowasp/clang`) are known to wpm by a recipe. Several versions of a package can be
+installed; the last one installed is each of its commands' default.
+
+### The manifest
+
+```json
+{
+  "name": "@webpodjs/tool-coreutils", "version": "0.13.0-wp.1", "license": "MIT",
+  "webpod": {
+    "abi": "wasip1",
+    "commands": {
+      "ls": { "wasm": "bin/coreutils.wasm", "argv0": "ls" },
+      "git": { "wasm": "bin/git.wasm", "env": { "GIT_EXEC_PATH": "${pkg}/libexec" } },
+      "pandoc": { "wasm": "bin/pandoc.wasm", "cwd": "argv" },
+      "psql": { "abi": "node", "main": "bin/psql.cjs", "needs": { "stdin": true } }
+    },
+    "needs": { "stdin": false, "net": false, "spawn": false, "threads": false },
+    "guest": ["--paginate"],
+    "source": "https://example.org/coreutils-0.13.0.tar.gz"
+  }
+}
+```
+
+A command's fields override the package's:
+
+| Field | |
+|---|---|
+| `abi` | `wasip1`: `wasm` runs on WASI preview 1; `node`: `main` runs as a node program; `wasix-lite`: the WASIX subset the host will run (not yet: such a command exits 126) |
+| `wasm`, `main` | a file of the package |
+| `args` | arguments before the user's |
+| `argv0` | the program's `argv[0]` (multicall binaries; `${pkg}/bin/git` for a program that finds its files from it); the command's name by default |
+| `env` | variables added; `${pkg}` (the package's directory), `${cwd}` and `${home}` are replaced (in `args` and `argv0` too) |
+| `cwd` | WASI preview 1 has no working directory: `chdir` (default) sets `PWD` for a build that links webpod's `crt-cwd.o` (it changes to `$PWD` before `main`); `argv` makes the arguments that name existing files absolute (third-party builds); `none` |
+| `needs` | what the program needs of the host: `stdin`, `net`, `spawn`, `threads` (of a wasm program: the host's WASI gives them or not; a `node` program has node's own), `jspi` (JS Promise Integration: Pyodide); when the host cannot give one, the command runs in the guest from the start (`jspi`: it exits 126, the guest's node has none) |
+| `guest` | when the command runs in the guest: a list of arguments (one ending with `=` matches by its prefix), or `{ args, subcommands, options }`: `subcommands` match the first argument that is no option, past the values of `options` (`{ "subcommands": ["clone", "push"], "options": ["-C", "-c"] }`: `git -C x push` runs in the guest, `git log push` does not), and `subcommandArgs` arguments of one subcommand only (`{ "commit": ["-S", "--gpg-sign="] }`: `git commit -S`, not `git log -S`) |
+| `guestRun` | what runs it in the guest: `wasm` (default: the guest's node runs the same wasm, unless a program of that name comes later on `PATH`), `path`: only such a program (the image's or apk's `git`), else it exits 127, for a program whose wasm the guest's WASI does no better than the host's; `none`: only such a program, else it exits 126 (CPython: the guest node's WASI crashes on it) |
+| `shadow` | `false`: the command comes after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`), for what a system has already (coreutils' `ls`, `cat`: the guest's see the guest's `/proc` and `/etc`); `wpm install --shadow` puts it before them anyway |
+| `source` | the program's source (GPL-licensed programs: required); `wpm list` shows it |
+
+A wasm program sees `/` (the process's files: the host's or the guest's) and nothing else. Commands
+are named `[a-z0-9][a-z0-9._+-]*`; `node`, `npm`, `npx`, `corepack`, `pnpm`, `yarn`, `wpm` and the
+shells are not a tool's, and a command another package has is taken only with `--force`.
+
+### Files
+
+| Path | |
+|---|---|
+| `$HOME/.webpod/pkgs/<name>@<version>/` | an installed package (`webpod.json`: a recipe's manifest) |
+| `$HOME/.webpod/bin/<command>` | its launcher: `#!/usr/bin/env node`, then `// webpod:tool <package dir> <command>` (spawn-route reads it) |
+| `$HOME/.webpod/bin-low/<command>` | the launcher of a `"shadow": false` command |
+| `$HOME/.webpod/state.json` | what is installed, and each command's default version |
+| `.webpod/tools.json` | a project's pins (below) |
+
+`WPM_HOME` replaces `$HOME/.webpod`. With `node-fast` and `hostExec`, `$HOME` is a host share kept
+in OPFS per pod: the guest and host processes see the same tools, a pod booted without `hostExec` has
+another `/root` (its data disk) and none of them, and each new pod downloads its own.
+
+### A project's tools
+
+`.webpod/tools.json` pins versions for the directory it is in and those below:
+
+```json
+{ "tools": { "git": { "version": "2.52.0-wp.1", "integrity": "sha512-..." } } }
+```
+
+A command of a package pinned there runs that version; when it is not installed, the command exits 127
+and says `wpm install` (which installs what the file pins, each tarball checked against its
+`integrity`). A pin chooses among the versions of the package that has the command: it cannot make
+`git` another package's.
+
+### Security
+
+wpm runs in the pod: its requests are a host process's (through the net Worker, under the pod's
+routes and deny rules) or the guest's, to `npm_config_registry` (npm's registry by default). A
+tarball's sha512 `integrity` is checked against the registry's, and against the pin's when there is
+one; no package script runs (a third-party package's dependencies are installed without theirs); a
+package unpacks to files and directories under its own directory, at most `WPM_MAX_SIZE` bytes (1
+GiB, its gzip stream too). A package's name and version (a tarball's, a pin's, a lazy tool's) must be
+npm's and semver's, or wpm refuses it: none names a directory outside `pkgs/`. A tool's wasm has the files and stdio of its process, no more.
+
 ## Security
 
 What host processes run is the code `npm install` brings, install scripts included: arbitrary
@@ -359,6 +462,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 The task that closes one updates this list when it is merged:
 
+- Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
 - WASI: a program the guest's shell starts with its stdin from a file or `/dev/null` (`rg x < /dev/null`) gets it
   through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: the guest's agent
   tells the host which fds are terminals, not what the others are.

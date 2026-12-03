@@ -115,7 +115,8 @@ if (args[0] === "--native") {
     const dir = join(base, c.name);
     mkdirSync(dir, { recursive: true });
     for (const [p, text] of Object.entries(c.files ?? {})) { mkdirSync(dirname(join(dir, p)), { recursive: true }); writeFileSync(join(dir, p), text); }
-    const r = spawnSync(process.execPath, c.args, { cwd: dir, input: c.stdin ?? "", env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env }, encoding: "utf8" });
+    // WPM_DIR: wpm (dist/wpm/) for the tools-* cases, at /usr/local/lib/node_modules/@webpodjs/wpm in host mode
+    const r = spawnSync(process.execPath, c.args, { cwd: dir, input: c.stdin ?? "", env: { PATH: process.env.PATH, HOME: process.env.HOME, WPM_DIR: join(root, "dist/wpm"), ...c.env }, encoding: "utf8" });
     return { name: c.name, code: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr };
   });
   rmSync(base, { recursive: true, force: true });

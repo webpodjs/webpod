@@ -16,6 +16,14 @@ every commit.
   1560 in WebKit, 938, 1124 and 988 now; git status 742, 869, 822, now 640, 711, 653 (native: 125 and 91 ms;
   `docs/host-exec.md`, "Performance").
 
+- **Tool packages: wpm**: command-line tools built for WebAssembly install as npm packages with a
+  `webpod` manifest in their package.json (`@webpodjs/tool-<name>`, R3): `wpm install git` puts the package in
+  `$HOME/.webpod/pkgs` and a launcher per command in `$HOME/.webpod/bin`, which runs the wasm on the host
+  (webpod's WASI, the compiled Module shared by the page's processes) and in the guest without host mode (its
+  node's WASI, or a native program of the same name further on `PATH`). `.webpod/tools.json` pins a project's
+  versions; every tarball's sha512 is checked and no package script runs. What the host cannot give a tool (its
+  manifest's `needs`, `guest` arguments) runs it in the guest (`docs/host-exec.md`, "Tools (wpm)").
+
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:

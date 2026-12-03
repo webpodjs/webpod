@@ -187,6 +187,28 @@ const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
 for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));
 
+// 5b. wpm: the tool packages' installer and runner, a package of its own (dist/wpm/, which the npm
+// tree and the node images carry at /usr/local/lib/node_modules/@webpodjs/wpm), and dist/wpm-files.json, its files
+// for the tests' tree. resolve.cjs is resolve.js as CommonJS, npm.cjs substitutes.js's npmLib (FETCH's).
+{
+  const tools = join(here, "src", "tools"), wpm = join(dist, "wpm");
+  const resolveJs = readFileSync(join(tools, "resolve.js"), "utf8");
+  const names = [...resolveJs.matchAll(/^export (?:const|function) (\w+)/gm)].map((m) => m[1]);
+  const { npmLib } = await import(new URL("../src/substitutes.js", import.meta.url).href);
+  const files = {
+    "package.json": JSON.stringify({ name: "@webpodjs/wpm", version: JSON.parse(readFileSync(join(here, "package.json"), "utf8")).version, description: "webpod's tool packages: wpm and the launchers' runner (built from @webpodjs/host-exec's src/tools/)", license: "Apache-2.0", bin: { wpm: "bin/wpm.cjs" } }, null, 2) + "\n",
+    "bin/wpm.cjs": readFileSync(join(tools, "wpm.cjs"), "utf8"),
+    "lib/run.cjs": readFileSync(join(tools, "run.cjs"), "utf8"),
+    "lib/resolve.cjs": "\"use strict\";\n" + resolveJs.replace(/^export /gm, "") + "\nmodule.exports = { " + names.join(", ") + " };\n",
+    "lib/npm.cjs": "\"use strict\";\n// @webpodjs/host-exec's src/substitutes.js npmLib, the registry client of its FETCH.\nmodule.exports = " + npmLib.toString() + ";\n",
+  };
+  for (const [f, text] of Object.entries(files)) {
+    mkdirSync(join(wpm, f, ".."), { recursive: true });
+    writeFileSync(join(wpm, f), text, { mode: f.startsWith("bin/") ? 0o755 : 0o644 });
+  }
+  writeFileSync(join(dist, "wpm-files.json"), JSON.stringify(files));
+}
+
 // 6. Licenses: Node's LICENSE as it is (lib/ and the deps above), and our notices.
 copyFileSync(join(src, "LICENSE"), join(dist, "LICENSE.node"));
 cpSync(join(here, "THIRD_PARTY_NOTICES.md"), join(dist, "THIRD_PARTY_NOTICES.md"));
