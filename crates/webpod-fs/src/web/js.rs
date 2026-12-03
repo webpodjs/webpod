@@ -1,3 +1,8 @@
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::pin;
+use std::task::Poll;
+
 use js_sys::{Function, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -26,6 +31,63 @@ pub(crate) fn js_err(v: JsValue) -> Error {
         return named(e.name(), e.message());
     }
     Error::Io(v.as_string().unwrap_or_else(|| format!("{v:?}")))
+}
+
+/// `f`'s output, or `None` when `ms` pass first (`f` is dropped then: what it awaited may still settle later).
+pub(crate) async fn within<F: Future>(ms: u32, f: F) -> Option<F::Output> {
+    let (mut f, mut timer) = (pin!(f), pin!(sleep_ms(ms)));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = f.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+thread_local! {
+    /// How long the origin's storage may take to answer a first call (an OPFS probe, a Web Lock
+    /// request that does not wait) before it counts as not responding, in ms: WebKit's storage of
+    /// a site left inconsistent (its website data deleted in part) never answers. iOS's
+    /// probe takes up to about 0.5 s.
+    static TIMEOUT_MS: Cell<u32> = const { Cell::new(10_000) };
+    /// What of the origin's storage did not answer in time, the first one.
+    static STALLED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// See [`TIMEOUT_MS`].
+pub(crate) fn storage_timeout_ms() -> u32 {
+    TIMEOUT_MS.with(Cell::get)
+}
+
+/// `ms` as seconds, for messages: "10 s", "0.5 s".
+pub(crate) fn seconds(ms: u32) -> String {
+    match ms % 1000 {
+        0 => format!("{} s", ms / 1000),
+        _ => format!("{:.1} s", f64::from(ms) / 1000.0),
+    }
+}
+
+/// Sets [`storage_timeout_ms`] (at least 1 ms).
+pub fn set_storage_timeout_ms(ms: u32) {
+    TIMEOUT_MS.with(|t| t.set(ms.max(1)));
+}
+
+/// Records that `what` of the origin's storage did not answer (the first such record stays): the
+/// later probes fail at once, and what opens next is in memory.
+pub fn note_stalled(what: &str) {
+    STALLED.with(|s| {
+        s.borrow_mut().get_or_insert_with(|| what.to_string());
+    });
+}
+
+/// What of the origin's storage did not answer in time, if anything did not: the pod's volumes
+/// and workspace are then in memory (`Ephemeral::Stalled`).
+pub fn storage_stalled() -> Option<String> {
+    STALLED.with(|s| s.borrow().clone())
 }
 
 /// Resolves after `ms` (a macrotask even for 0, so that queued requests go first).

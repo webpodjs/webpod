@@ -471,7 +471,8 @@ impl WorkspaceFs {
         })
     }
 
-    /// `""` when persistent, else why not: `"no-opfs"`, `"locked"` or `"memory"` (`openShare`).
+    /// `""` when persistent, else why not: `"no-opfs"`, `"locked"`, `"memory"` (`openShare`) or
+    /// `"stalled"` (the origin's storage did not answer: `storageStalled`).
     #[wasm_bindgen(getter)]
     pub fn ephemeral(&self) -> String {
         match self.ephemeral {
@@ -479,6 +480,7 @@ impl WorkspaceFs {
             Ephemeral::NoOpfs => "no-opfs",
             Ephemeral::Locked => "locked",
             Ephemeral::Memory => "memory",
+            Ephemeral::Stalled => "stalled",
         }
         .into()
     }
@@ -967,6 +969,28 @@ pub fn set_writable_create(on: bool) {
 pub fn sync_handle_retries() -> Array {
     let (n, ms) = super::js::sync_handle_retries();
     Array::of2(&n.into(), &ms.into())
+}
+
+/// What of the origin's storage did not answer in time (WebKit's storage of a site left
+/// inconsistent), `""` when everything did: the pod's volumes and workspace opened in memory then
+/// (`ephemeral` `"stalled"`), and the FS Worker says so.
+#[wasm_bindgen(js_name = storageStalled)]
+pub fn storage_stalled() -> String {
+    super::js::storage_stalled().unwrap_or_default()
+}
+
+/// Records that `what` of the origin's storage did not answer (the FS Worker saw a call pending
+/// too long): what opens next (volumes, the workspace, a share) is in memory, at once.
+#[wasm_bindgen(js_name = markStorageStalled)]
+pub fn mark_storage_stalled(what: &str) {
+    super::js::note_stalled(what);
+}
+
+/// How long a first call to the origin's storage (the OPFS probe, a volume's Web Lock) may take
+/// before it counts as not responding, in ms (default 10000; init `storageTimeoutMs`).
+#[wasm_bindgen(js_name = setStorageTimeoutMs)]
+pub fn set_storage_timeout_ms(ms: u32) {
+    super::js::set_storage_timeout_ms(ms);
 }
 
 /// The pod's two block devices for the FS Worker: `webpod-root` (lazy read-only base image)
