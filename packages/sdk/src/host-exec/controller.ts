@@ -6,7 +6,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -322,6 +322,15 @@ interface Entry {
  */
 const HOST_PID_BASE = 32768;
 
+// The pod's CA as the agent installs it (crates/webpod-agent/src/ca.rs): its file, the profile that names the files and
+// variables (SSL_CERT_FILE, SSL_CERT_DIR, CURL_CA_BUNDLE, ...), and the hash directory it makes of the system bundle.
+const CA_PROFILE = "/etc/profile.d/webpod-ca.sh";
+const POD_CA_FILE = "/etc/webpod/pod-ca.pem";
+const CA_HASH_DIR = "/etc/webpod/certs";
+// OpenSSL's default CA file in webpod's WASIX builds (their openssldir /etc/ssl, as Alpine's: CPython's ssl without
+// SSL_CERT_FILE), which the agent's install leaves as the guest had it: Alpine's a link to the bundle.
+const OPENSSL_CA_FILE = "/etc/ssl/cert.pem";
+
 /** Where host pids start: HOST_PID_BASE, or above the guest's pid_max when its agent names a larger one. */
 function hostPidBase(backend: PodBackend, log: (level: string, text: string) => void): number {
   const agent = (backend as { agent?: unknown }).agent;
@@ -374,6 +383,8 @@ export class HostExecController implements HostExecSide {
   readonly #memQueue: { rec: HostWorker; fits: () => boolean; fitsSpare: () => boolean; grant: (spare: boolean) => void; timer: ReturnType<typeof setTimeout> }[] = [];
   /** What host processes report as their CPUs (boot's cpus). */
   readonly #cpus: number;
+  /** The pod's CA files and variables as the guest has them (#loadCa), for host processes' starts; null: none yet. */
+  #ca: { files: RootFile[]; env: Record<string, string>; key: string } | null = null;
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
@@ -473,6 +484,11 @@ export class HostExecController implements HostExecSide {
     }
     if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
     await this._reloadTables();
+    // The pod's CA for host processes: read now (a pod booted with it), and again once the agent installed it and
+    // once it settled (its hash directory then).
+    const ca = this.#backend as { caInstalled?: Promise<unknown> | null; caSettled?: Promise<unknown> | null };
+    void this.#loadCa();
+    for (const p of [ca.caInstalled, ca.caSettled]) void p?.then(() => this.#loadCa(), () => {});
     this.#fill();
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
@@ -607,6 +623,72 @@ export class HostExecController implements HostExecSide {
   /** @internal */
   _guestTable(): string[] {
     return this.#guestTable;
+  }
+
+  /**
+   * The pod's CA files from the guest: its file, the system bundle and the hash
+   * directory the agent's profile names, and OpenSSL's default file (/etc/ssl/cert.pem: Alpine's link to the bundle),
+   * for host processes' read-only tree at the same paths (start's rootFiles: a WASIX program's TLS, curl's, CPython's,
+   * trusts what the guest's does), on one SharedArrayBuffer. Its variables too, for host
+   * processes without them (a pod.spawn's; the shim's have the guest's). Nothing while there is no CA in the guest.
+   */
+  async #loadCa(): Promise<void> {
+    const fs = this.#backend.fs;
+    let profile: string;
+    try {
+      profile = await fs.readFile(CA_PROFILE, "utf8");
+    } catch {
+      return;
+    }
+    const env: Record<string, string> = {};
+    for (const line of profile.split("\n")) {
+      const m = /^export ([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trim());
+      if (m) env[m[1]] = m[2];
+    }
+    const paths = new Set([POD_CA_FILE, ...[env.SSL_CERT_FILE, env.CURL_CA_BUNDLE].filter((p): p is string => !!p && p.startsWith("/"))]);
+    // The same profile and the same bundle (the hash directory's fingerprint of it, ca.rs's .source) as last time: the
+    // same files (no 140 reads of the hash directory again).
+    const indexed = env.SSL_CERT_DIR === CA_HASH_DIR;
+    const source = indexed ? await fs.readFile(`${CA_HASH_DIR}/.source`, "utf8").catch(() => "") : "";
+    const key = profile + "\0" + source;
+    if (this.#ca?.key === key && source) return;
+    if (indexed) {
+      for (const e of await fs.readdir(CA_HASH_DIR).catch(() => [])) if (e.type === "file" && !e.name.startsWith(".")) paths.add(`${CA_HASH_DIR}/${e.name}`);
+    }
+    // OpenSSL's default file as the guest has it: a link (and the file it leads to), or a file
+    const links: { path: string; mode: number; data: Uint8Array }[] = [];
+    const st = await fs.lstat(OPENSSL_CA_FILE).catch(() => null);
+    if (st?.type === "symlink") {
+      const target = await fs.readlink(OPENSSL_CA_FILE).catch(() => "");
+      if (target) {
+        links.push({ path: OPENSSL_CA_FILE, mode: 0o120777, data: new TextEncoder().encode(target) });
+        const out: string[] = [];
+        for (const c of (target.startsWith("/") ? target : `/etc/ssl/${target}`).split("/")) if (c === "..") out.pop(); else if (c && c !== ".") out.push(c);
+        paths.add(`/${out.join("/")}`);
+      }
+    } else if (st?.type === "file") paths.add(OPENSSL_CA_FILE);
+    const read = await Promise.all([...paths].map((path) => fs.readFile(path).then((data) => ({ path, mode: 0o100644, data }), () => null)));
+    const got = [...read.filter((f) => f !== null), ...links];
+    if (!got.some((f) => f.path === POD_CA_FILE)) return;
+    const sab = new SharedArrayBuffer(got.reduce((n, f) => n + f.data.length, 0));
+    let at = 0;
+    const files = got.map((f) => {
+      const data = new Uint8Array(sab, at, f.data.length);
+      data.set(f.data);
+      at += f.data.length;
+      return { path: f.path, mode: f.mode, data };
+    });
+    this.#ca = { files, env, key };
+  }
+
+  /** @internal A start's rootFiles (the pod's CA), when there are some. */
+  _rootStart(): { rootFiles?: RootFile[] } {
+    return this.#ca ? { rootFiles: this.#ca.files } : {};
+  }
+
+  /** @internal The pod's CA variables, for a host process's environment (its own win). */
+  _caEnv(): Record<string, string> {
+    return this.#ca?.env ?? {};
   }
 
   /** @internal */
@@ -915,7 +997,7 @@ export class HostExecController implements HostExecSide {
    * A booted Worker: a host node one, else (wasi) one of host-exec's wasi-worker.js next to it, for a wasm child:
    * the same sessions and tree, no node lib, net or pool.
    */
-  async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false): Promise<HostWorker> {
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false, net = !wasi): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -971,12 +1053,12 @@ export class HostExecController implements HostExecSide {
       const { memory, req, rep, gen, eventSeq, quiet, append } = s;
       return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
     };
-    let net: MessagePort | undefined;
-    if (this.#backend.hostNet && !wasi) {
+    let netPort: MessagePort | undefined;
+    if (this.#backend.hostNet && net) {
       const ch = new MessageChannel();
       this.#backend.hostNet.open(client, ch.port1);
       rec.netId = client;
-      net = ch.port2;
+      netPort = ch.port2;
     }
     w.postMessage(
       {
@@ -992,13 +1074,13 @@ export class HostExecController implements HostExecSide {
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
-        ...(net ? { net } : {}),
+        ...(netPort ? { net: netPort } : {}),
         // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
         options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
         ...(thread ? { thread } : {}),
         ...(wasi ? {} : { wasi: true }),
       },
-      [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
+      [...(netPort ? [netPort] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
     try {
       await booted;
@@ -1392,7 +1474,7 @@ export class HostExecController implements HostExecSide {
     const o = this.#o;
     const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}), ...(m.nodeOptions !== undefined ? { nodeOptions: m.nodeOptions } : {}) };
     w.w.postMessage(
-      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true },
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...this._rootStart() },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
@@ -1422,7 +1504,7 @@ export class HostExecController implements HostExecSide {
       }
     };
     const o = this.#o;
-    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true }, [m.port]);
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...this._rootStart() }, [m.port]);
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
@@ -1431,7 +1513,8 @@ export class HostExecController implements HostExecSide {
     await this._acquire(force);
     let w: HostWorker;
     try {
-      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true) : await this._worker();
+      // (a wasi one's process side has the sockets of a WASIX program)
+      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true, true) : await this._worker();
     } catch (e) {
       this._release();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });
@@ -1487,6 +1570,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.detached ? { detached: true } : {}),
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
+        ...this._rootStart(),
       },
       [port],
     );
@@ -1956,7 +2040,10 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit });
+      // (the pod's CA variables it has not got, as the guest's processes have them from the agent; its files)
+      const ca = c._caEnv(), own = { ...o.env, ...this.#req.env };
+      for (const k of Object.keys(ca)) if (!(k in own)) env[k] = ca[k];
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._rootStart() });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);

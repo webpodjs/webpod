@@ -198,7 +198,10 @@ export function wasixProcess(o) {
     let r;
     try { r = route({ file, args: x.args, env: routeEnv, cwd: x.cwd }, { fs: routeFs, execPath: o.execPath, wasm: { has: () => false }, wasi: true, listed }); }
     catch (e) { return { errno: ERRNO_OF[e?.code] ?? E.IO }; }
-    if (r.kind === "guest" && r.reason === "not found on the host" && !inGuest(file, routeEnv, x.cwd)) return { errno: E.NOENT };
+    // (and a guest child the route did not look for, sh -c's shell as named: of a path neither the host nor the guest
+    // has, ENOENT, as execve's; CPython's subprocess tries PATH's directories in turn)
+    const unseen = r.reason === "not found on the host" || (file.includes("/") && routeFs.kind(abs(file, x.cwd)) === null);
+    if (r.kind === "guest" && unseen && !inGuest(file, routeEnv, x.cwd)) return { errno: E.NOENT };
     // its environment its own (the route's adds PWD, a launcher's own variables), its PATH as given
     const childEnv = r.env ? { ...r.env } : { ...env };
     if (x.search) { if ("PATH" in env) childEnv.PATH = env.PATH; else delete childEnv.PATH; }

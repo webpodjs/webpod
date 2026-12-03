@@ -35,7 +35,8 @@ export const SIGNAL_NAMES = [null, "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIG
  * @param {object} [proc] the process: pid, ppid, cpus, signals ([{ sig, disp }]: 0 default, 1 ignore, from its parent),
  *   tty() -> { cols, rows } of its terminal, setRaw(raw) its terminal's raw mode, pending() -> signals that came meanwhile,
  *   onCallback() once the program has a signal callback, call(msg, interruptible) -> reply, the process side's answer
- *   (spawn, join, signal: stage 2), env (the process's, a child's when its proc_spawn gives none)
+ *   (spawn, join, signal: stage 2), env (the process's, a child's when its proc_spawn gives none), imports: more of
+ *   wasix_32v1's (stage 3's sockets, wasix-sock.js), which replace the stubs, looked at for signals after each call too
  * @returns {{ imports: object, hooks: { afterCall, interrupt, onPipe, raise } }} imports.wasix_32v1, and createWasi's
  *   hooks (give createWasi an o.hooks object and Object.assign these into it); interrupt() is for a wait's slices (it
  *   throws EINTR's { wasi } when the program handled a signal that came)
@@ -282,7 +283,7 @@ export function wasixLite(core, proc = {}) {
     thread_sleep: wrap((ns) => { core.sleep(BigInt(ns)); }),
     thread_id: (out) => (u32(out, 0), E.SUCCESS),
     thread_parallelism: (out) => (u32(out, proc.cpus ?? globalThis.navigator?.hardwareConcurrency ?? 1), E.SUCCESS),
-  });
+  }, proc.imports);
   for (const [name, fn] of Object.entries(imp)) {
     if (TRAPS.has(name) || name === "proc_exit2" || name === "thread_exit") continue;
     imp[name] = (...a) => { const r = fn(...a); afterCall(); return r; };

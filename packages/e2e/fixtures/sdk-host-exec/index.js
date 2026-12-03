@@ -101,8 +101,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const out = document.getElementById("out");
 const only = new URLSearchParams(location.search).get("only")?.split(",");
 // The guest shim's cases (shim: tty, control messages) and the runtime fallbacks are the Worker's, not pod.spawn's; the
-// files a page has not got (missingAssets), host-exec's harness's.
-const sdkCases = cases.filter((c) => !c.shim && !c.fallback && !c.missingAssets);
+// files a page has not got (missingAssets), host-exec's harness's; a podCa case's CA file is the harness's (the SDK's
+// controller reads the pod's from the guest: packages/sdk's tests).
+const sdkCases = cases.filter((c) => !c.shim && !c.fallback && !c.missingAssets && !c.podCa);
 const list = (only ? sdkCases.filter((c) => only.includes(c.name)) : sdkCases);
 
 async function main() {

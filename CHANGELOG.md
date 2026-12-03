@@ -145,6 +145,25 @@ every commit.
   `abi: "wasix-lite"` run on the light WASI runner (`needs` up to `stdin` and `spawn`), and `webpod.host.caps` says
   `wasixLite` and `spawn`.
 
+- **Host processes: a WASIX program's sockets, wasix-lite's third step** (vale; umber's libwebpod-wasix sockets
+  and resolver): `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`,
+  `shutdown`, `getsockname`, `getpeername`, the options and `getaddrinfo` of a WASIX program are a host node process's
+  sockets: TCP on the net Worker's host connections (the pod's routes, egress mode, CORS proxy, relay and deny rules), a
+  listen held in the guest by the agent and reached by previews and `pod.fetch`, UDP and unix sockets between host
+  processes, names through the net Worker. Non-blocking connect with `poll` and `SO_ERROR`, `poll` and `select` on
+  sockets, `MSG_PEEK`, `MSG_WAITALL`, `MSG_DONTWAIT`, `SO_RCVTIMEO`, `EINTR` in a blocking call as for a pipe,
+  `SIGPIPE`; the bytes go through rings of the socket's own. The pod's CA files (`/etc/webpod/pod-ca.pem`, the system
+  bundle, `/etc/webpod/certs`) are in host processes' read-only tree, read from the guest once the agent installed the
+  CA (start's `rootFiles`), and a `pod.spawn`'s host process gets the CA's variables (`SSL_CERT_FILE`,
+  `CURL_CA_BUNDLE`,...) it has not got. Tool packages of `abi: "wasix-lite"` may need `net`; `webpod.host.caps.net`
+  is true. curl runs so as a host process: HTTP, its own TLS trusting the
+  pod's CA, unix sockets (`tests/curl-pod.spec.ts`, staged by `scripts/stage-tool.sh curl`); the tools'
+  `--project` cases spawn a `wasix-lite` command's wasm, which the light WASI runner takes.
+  OpenSSL's default CA file (`/etc/ssl/cert.pem`, Alpine's link to the bundle) is in host processes' read-only tree
+  too, as the guest has it: CPython's ssl without `SSL_CERT_FILE` ( `@webpodjs/tool-cpython`;
+  `tests/cpython-pod.spec.ts`, staged by `scripts/stage-tool.sh cpython`). A WASIX program's child of a shell's path
+  neither the host nor the guest has is ENOENT, `sh -c`'s too: CPython's subprocess tries PATH's directories in turn.
+
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:

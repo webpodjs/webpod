@@ -28,6 +28,11 @@ try {
   // tree: wpm (dist/wpm/) where the npm tree has it, /usr/local/lib/node_modules/@webpodjs/wpm (the tools-* cases).
   const tree = await wpmTree();
   const create = (network, missingAssets) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true, missingAssets });
+  // A case's podCa: the pod's CA file in its processes' starts, as the SDK's controller hands it over (rootFiles), on a
+  // SharedArrayBuffer.
+  const ca = new TextEncoder().encode("-----BEGIN CERTIFICATE-----\nthe harness's pod CA\n-----END CERTIFICATE-----\n"), caShared = new Uint8Array(new SharedArrayBuffer(ca.length));
+  caShared.set(ca);
+  const caFiles = [{ path: "/etc/webpod/pod-ca.pem", mode: 0o100644, data: caShared }];
   const host0 = await create(net ? NETWORK : null);
   // A case's `network`: a pod of its own, with the relay run.mjs started (&relay, &token: one whose
   // allow list has no room for the upstream, &token2) and its mock DNS server as the upstream resolver (&dns).
@@ -47,6 +52,7 @@ try {
     const host = hosts.get(key);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
+    host.setRootFiles(c.podCa ? caFiles : null);
     // maxRequests: the 9P requests its processes make at most.
     const req0 = c.maxRequests !== undefined ? await host.requests() : 0;
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null, timeoutMs: c.timeoutMs });

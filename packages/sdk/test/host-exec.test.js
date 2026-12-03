@@ -610,6 +610,65 @@ test("wasm children: runner wasi is a Worker of wasi-worker.js next to workerUrl
   await pod.dispose();
 });
 
+test("a WASIX program's sockets: a wasi child's process side has a host socket of the net Worker, its wasm thread none", async () => {
+  const be = backend();
+  const net = { opened: [] };
+  be.hostNet = { open: (id, port) => (net.opened.push(id), port.close()), close: () => {} };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: () => workers.create(), preflight: ok, pool: 0 } });
+  const r = await pod.exec("node", js(["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["wasiInfo"])] }]));
+  assert.equal(JSON.parse(JSON.parse(r.stdout.trim()).stdout).net, true);
+  const t = await pod.exec("node", js(["wasixThread"]));
+  assert.equal(JSON.parse(t.stdout).thread.net, false);
+  // the top-level node process, the wasi child, the second node process (its thread: none)
+  assert.equal(net.opened.length, 3);
+  await pod.dispose();
+});
+
+test("the pod's CA: its files from the guest go to every start as rootFiles (one SharedArrayBuffer), its variables to a top-level process's environment", async () => {
+  const be = backend();
+  const fs = be.fs;
+  await fs.mkdir("/workspace", { recursive: true });
+  for (const d of ["/etc/profile.d", "/etc/webpod/certs", "/etc/ssl/certs"]) await fs.mkdir(d, { recursive: true });
+  // as the agent's ca.rs writes them once it indexed the bundle
+  await fs.writeFile("/etc/profile.d/webpod-ca.sh", "# Written by webpod-agent: trust the Pod CA.\nexport SSL_CERT_FILE=/etc/webpod/pod-ca.pem\nexport CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt\nexport SSL_CERT_DIR=/etc/webpod/certs\nexport NODE_EXTRA_CA_CERTS=/etc/webpod/pod-ca.pem\n");
+  await fs.writeFile("/etc/webpod/pod-ca.pem", "POD CA\n");
+  await fs.writeFile("/etc/ssl/certs/ca-certificates.crt", "SYSTEM\nPOD CA\n");
+  // OpenSSL's default file, Alpine's link to the bundle
+  await fs.symlink("certs/ca-certificates.crt", "/etc/ssl/cert.pem");
+  await fs.writeFile("/etc/webpod/certs/0123abcd.0", "ONE\n");
+  await fs.writeFile("/etc/webpod/certs/.source", "fingerprint\n");
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: () => workers.create(), preflight: ok, pool: 0 } });
+  // (read from the guest as host mode starts: the processes from then on have them)
+  let got;
+  for (let i = 0; i < 100 && !got?.files.length; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 20));
+    got = JSON.parse((await pod.exec("node", js(["rootFiles"]))).stdout);
+  }
+  const files = got.files.sort((a, b) => a[0].localeCompare(b[0]));
+  assert.deepEqual(files, [["/etc/ssl/cert.pem", "120777", "certs/ca-certificates.crt", true], ["/etc/ssl/certs/ca-certificates.crt", "100644", "SYSTEM\nPOD CA\n", true], ["/etc/webpod/certs/0123abcd.0", "100644", "ONE\n", true], ["/etc/webpod/pod-ca.pem", "100644", "POD CA\n", true]]);
+  assert.deepEqual([got.SSL_CERT_FILE, got.SSL_CERT_DIR, got.CURL_CA_BUNDLE], ["/etc/webpod/pod-ca.pem", "/etc/webpod/certs", "/etc/ssl/certs/ca-certificates.crt"]);
+  // the spawn's own wins; a child, a wasi child and a WASIX program's thread get the files too
+  const own = JSON.parse((await pod.exec("node", js(["rootFiles"]), { env: { SSL_CERT_FILE: "/mine.pem" } })).stdout);
+  assert.equal(own.SSL_CERT_FILE, "/mine.pem");
+  const kids = await pod.exec("node", js(["spawn", { runner: "node", argv: ["node", ...js(["rootFiles"])] }], ["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["wasiInfo"])] }]));
+  const [child, wasi] = kids.stdout.trim().split("\n").map((l) => JSON.parse(JSON.parse(l).stdout));
+  assert.equal(child.files.length, 4);
+  assert.equal(wasi.rootFiles.length, 4);
+  const t = JSON.parse((await pod.exec("node", js(["wasixThread"]))).stdout).thread;
+  assert.equal(t.rootFiles.length, 4);
+  await pod.dispose();
+});
+
+test("no CA in the guest: no rootFiles, no variables", async () => {
+  const { pod } = await boot();
+  const got = JSON.parse((await pod.exec("node", js(["rootFiles"]))).stdout);
+  assert.deepEqual(got, { files: [], SSL_CERT_FILE: null, SSL_CERT_DIR: null, CURL_CA_BUNDLE: null });
+  await pod.dispose();
+});
+
 test("a WASIX parent's dispositions: a child's spawn signals go to its start", async () => {
   const be = backend();
   await be.fs.mkdir("/workspace", { recursive: true });

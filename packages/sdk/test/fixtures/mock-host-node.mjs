@@ -79,7 +79,7 @@ async function run(m) {
   };
   // A WASIX program's wasm thread: says on its port what it was booted and started with.
   if (m.wasixThread) {
-    m.port.postMessage({ pid: m.pid, ppid: m.ppid, uid: m.uid, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), wasi: boot.wasi ?? null, net: !!boot.net, sources: !!boot.sources });
+    m.port.postMessage({ pid: m.pid, ppid: m.ppid, uid: m.uid, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), wasi: boot.wasi ?? null, net: !!boot.net, sources: !!boot.sources, ...(m.rootFiles ? { rootFiles: m.rootFiles.map((f) => f.path) } : {}) });
     return;
   }
   // A worker_threads thread (boot.thread): answers the first message on its environment port with what it was
@@ -175,7 +175,9 @@ async function run(m) {
     //: whether it has a stdin (none: a guest's < /dev/null)
     else if (op === "stdin") out(1, JSON.stringify({ stdin: m.stdin !== null }) + "\n");
     // A wasi child's: its start's module, and what its boot had.
-    else if (op === "wasiInfo") out(1, JSON.stringify({ wasm: m.wasm ?? null, wasi: boot.wasi ?? null, sources: !!boot.sources, net: !!boot.net, ...(m.signals ? { signals: m.signals } : {}) }) + "\n");
+    else if (op === "wasiInfo") out(1, JSON.stringify({ wasm: m.wasm ?? null, wasi: boot.wasi ?? null, sources: !!boot.sources, net: !!boot.net, ...(m.signals ? { signals: m.signals } : {}), ...(m.rootFiles ? { rootFiles: m.rootFiles.map((f) => f.path) } : {}) }) + "\n");
+    //: start's rootFiles (their bytes, one SharedArrayBuffer for all) and the CA's variables of its environment
+    else if (op === "rootFiles") out(1, JSON.stringify({ files: (m.rootFiles ?? []).map((f) => [f.path, f.mode.toString(8), new TextDecoder().decode(f.data.slice()), f.data.buffer instanceof SharedArrayBuffer]), SSL_CERT_FILE: m.env.SSL_CERT_FILE ?? null, SSL_CERT_DIR: m.env.SSL_CERT_DIR ?? null, CURL_CA_BUNDLE: m.env.CURL_CA_BUNDLE ?? null }) + "\n");
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;

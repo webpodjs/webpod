@@ -3,8 +3,8 @@
 // memory where a host node Worker takes about 200 ms and 55 MB. The controller starts it for a child whose route is
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, options? }      <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit? }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options? }      <- { type: "booted" } | { type: "error" }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
 // <- { type: "reserve", mb, what } (blocks on ctl for { granted, over? } | { error }: then exit 75)
@@ -27,8 +27,12 @@
 //   port -> { type: "run", module, argv, env, cwd, pid, ppid, uid, gid, umask, tty, size?, stdin, stdinDemand, outCredit, word, chan, signals? }
 //   port <- { type: "out" | "exit" | "fallback" | "signals" | "tty" | "stdin-want", ... } | { type: "error", message }
 // port <- { type: "call", id, op: "spawn" | "join" | "signal",... } | { type: "call-cancel", id }
+//   port <- { type: "call", id, op: "sock-bind" | "sock-listen" | "sock-accept" | "sock-connect" | "resolve", ... }
+// | { type: "sock-bell" | "sock-close", sid } | { type: "sock-send-to", sid, address, port, family, data }
 // Its children are the process side's, as a node process's (spawn, reap, kill, kill-pid,
-// guest-which); start's signals, its parent's dispositions, go to the thread's proc_signals_get.
+// guest-which); start's signals, its parent's dispositions, go to the thread's proc_signals_get. So are its sockets (
+// wasix-net.js, on boot's net port, a host node process's listen, udp-* and unix-* with the controller; the thread's side
+// wasix-sock.js).
 "use strict";
 const hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 const PROTOCOL = 1;
@@ -52,13 +56,16 @@ self.addEventListener("message", ({ data: m }) => {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
   } else if (m?.type === "out-closed" || m?.type === "signal" || m?.type === "child-exit") booting?.then(() => control?.(m), () => {});
+  // (a WASIX program's sockets: the controller's for its unix and UDP sockets)
+  else if (m?.type === "udp-message" || (typeof m?.type === "string" && m.type.startsWith("unix-"))) booting?.then(() => netMessage?.(m), () => {});
 });
+let netMessage = null;
 
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES }, { wasixProcess }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -117,7 +124,9 @@ async function boot(m) {
   const outsideShares = (p) => { if (!proc.effects) fallback("writing " + p + ", outside the host's shares,"); };
   // /dev's devices (dev-vfs.js), as a node process has them: its terminal is the process's.
   const dev = devVfs({ host: { tty: proc.tty, write: (fd, b) => proc.out(fd, b.slice()) }, readTty: (buf) => (proc.tty[0] && proc.stdin ? proc.stdin.read(buf, false) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); crypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares }) }]);
+  // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
+  const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
+  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }]);
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "fchmod", "fchown", "futimes", "ftruncate"]) {
@@ -230,13 +239,16 @@ async function boot(m) {
     const hooks = {};
     w = createWasi({ args: r.argv, env: r.env, cwd: r.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep, hooks });
     let announced = false;
+    // Its sockets: their rings this thread's, the rest the process side's calls.
+    const sockets = wasixSockets(w.core, { call, post: (msg, transfer) => sink(msg, transfer), interrupt: () => wx.hooks.interrupt(), onPipe: () => wx.hooks.onPipe() });
     wx = wasixLite(w.core, {
       pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, pending, call, env: r.env, signals: r.signals ?? [],
       tty: () => ({ cols: r.size?.cols ?? 80, rows: r.size?.rows ?? 24 }),
       setRaw: (raw) => sink({ type: "tty", fd: 0, raw }),
       onCallback: () => { if (!announced) { announced = true; sink({ type: "signals", signals: CATCHABLE }); } },
+      imports: sockets.imports,
     });
-    Object.assign(hooks, wx.hooks);
+    Object.assign(hooks, wx.hooks, sockets.hooks);
     setWaitHook(wx.hooks.interrupt);
     const imp = w.imports.wasi_snapshot_preview1;
     let instance, code;
@@ -254,6 +266,8 @@ async function boot(m) {
   };
 
   return (s) => {
+    // Files of the guest's root as the controller has them now (rootFiles: the pod's CA), over the tree's.
+    if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     if (s.wasixThread) {
       sink = (msg, transfer) => s.port.postMessage(msg, transfer);
       s.port.onmessage = ({ data: r }) => { if (r?.type === "run") runThread(r); };
@@ -347,12 +361,25 @@ async function boot(m) {
       });
       control = (x) => (x?.type === "child-exit" ? kids.childExit(x.pid, x.signal) : take(x));
       if (s.port) s.port.onmessage = ({ data: x }) => take(x);
+      // Its sockets, as a host node process's: boot's net port to the net Worker (its listens the
+      // controller's and the agent's), UDP and unix sockets with the controller. A listen is visible (its port is taken).
+      const warn = (why) => { try { sink({ type: "out", fd: 2, data: te.encode("webpod: " + why + "\n") }); } catch {} };
+      const net = m.net ? netClient(m.net, { warn, listen: (address, port) => { proc.effects = true; return ctlCall({ type: "listen", address, port, uid: proc.uid }); }, unlisten: (req) => hostPost({ type: "unlisten", req }) }) : null;
+      const sockets = wasixNet({
+        net, answer, iface: m.ifaces?.[0]?.address,
+        udp: udpClient({ post: hostPost, call: ctlCall, warn }),
+        unix: unixClient({ post: hostPost, call: ctlCall, vfs, abs: (p) => p, setTimeout: (f, ms) => setTimeout(f, ms) }),
+      });
+      netMessage = (x) => sockets.onController(x);
       const ch = new MessageChannel();
       ch.port1.onmessage = ({ data: x }) => {
-        if (x.type === "call") { proc.effects = true; kids.call(x); }
+        if (x.type === "call") { proc.effects = true; if (sockets.handles(x.op)) sockets.call(x); else kids.call(x); }
+        else if (x.type === "sock-bell" || x.type === "sock-close" || x.type === "sock-send-to") sockets.message(x);
         else if (x.type === "call-cancel") kids.cancel(x.id);
         else if (x.type === "out") { proc.effects = true; sink(x, [x.data.buffer]); }
         else if (x.type === "exit" || x.type === "fallback" || x.type === "error") {
+          // (what its sockets were sent goes out, their FIN after it)
+          try { sockets.bye(); } catch {}
           hostPost({ type: "thread-end", tid: WASIX_TID });
           if (x.type === "exit") return exit(x.code, x.signal);
           if (x.type === "fallback" && !x.rerun) proc.effects = true;

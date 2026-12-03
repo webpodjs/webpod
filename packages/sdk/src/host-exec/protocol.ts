@@ -137,6 +137,19 @@ export interface StartMessage {
   wasixThread?: boolean;
   /** The signal dispositions its WASIX parent gave it (ChildSpec.signals): a WASIX program's proc_signals_get. */
   signals?: { sig: number; disp: number }[];
+  /**
+   * Files of the guest's root put over the read-only tree as it starts (host-exec's ro-tree.js add): the pod's CA, its
+   * system bundle and the agent's hash directory as the guest has them, on one
+   * SharedArrayBuffer for every process.
+   */
+  rootFiles?: RootFile[];
+}
+
+/** A file of the guest's root (StartMessage.rootFiles): its absolute path, mode (S_IFREG and the bits) and bytes; or a link (S_IFLNK), its target's. */
+export interface RootFile {
+  path: string;
+  mode: number;
+  data: Uint8Array;
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
