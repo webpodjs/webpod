@@ -7,9 +7,10 @@
 // FROM STDIN (its data from the script, up to a line \., or psql's stdin) and TO STDOUT, and its exit codes (1, 2 for a
 // connection, 3 for ON_ERROR_STOP).
 import { spawnSync } from "node:child_process";
-import { closeSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, writeSync } from "node:fs";
 import os from "node:os";
 import readline from "node:readline";
+import { isatty } from "node:tty";
 import { connect, keepSession } from "./pgwire.mjs";
 
 const VERSION = "psql (PostgreSQL) 19.0";
@@ -117,6 +118,9 @@ const WIDE = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF
 const width = (s) => { let w = 0; for (const ch of s) w += WIDE.test(ch) ? 2 : /\p{Mn}/u.test(ch) ? 0 : 1; return w; };
 const NUMERIC = new Set([20, 21, 23, 700, 701, 1700, 26, 28, 5069, 29, 790]);
 const out = (s) => process.stdout.write(s);
+// The exit once stdout and stderr are written out: to a pipe node writes what does not fit at once later, and
+// process.exit drops it (psql ... | less, a COPY TO STDOUT's data).
+const exitWritten = (code) => { let n = 2; const done = () => --n || process.exit(code); process.stdout.write("", done); process.stderr.write("", done); };
 const cellText = (v) => (v === null ? conf.null : v);
 const rowsWord = (n) => "(" + n + (n === 1 ? " row)" : " rows)");
 // A cell's lines as aligned output shows them (pg_wcsformat): a tab as spaces to the next multiple of 8 columns, \r
@@ -479,7 +483,7 @@ async function meta(line, src, file) {
     case "?": out("General\n  \\q                     quit psql\nInformational\n  \\d[t|i|v|s|n|u] [NAME] describe\n  \\l                     list databases\nFormatting\n  \\x [on|off]            toggle expanded output\n  \\echo [-n] [STRING]    write string to standard output\nInput/Output\n  \\copy ...              perform SQL COPY with data stream to the client host\n  \\i FILE                execute commands from file\nVariables\n  \\set [NAME [VALUE]]    set internal variable, or list all if no parameters\n  \\unset NAME            unset (delete) internal variable\nConnection\n  \\conninfo              display information about current connection\n"); return true;
     default:
       logError("invalid command \\" + cmd);
-      if (process.stdin.isTTY && !actions.length) process.stderr.write("Try \\? for help.\n");
+      if (isatty(0) && !actions.length) process.stderr.write("Try \\? for help.\n");
       return false;
   }
 }
@@ -552,7 +556,22 @@ function source(text) {
   return src;
 }
 let stdinSrc = null;
-const stdinSource = () => (stdinSrc ??= source((() => { try { return readFileSync(0, "utf8"); } catch { return ""; } })()));
+// stdin whole, to its end: a pipe's writer may not have written all yet (and node makes stdin's pipe non-blocking once
+// process.stdin is touched: a read is EAGAIN then, not the end of the script)
+function readStdin() {
+  const chunks = [], buf = Buffer.alloc(1 << 16), wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    let n;
+    try { n = readSync(0, buf, 0, buf.length, null); } catch (e) {
+      if (e.code === "EAGAIN") { Atomics.wait(wait, 0, 0, 5); continue; }
+      break; // (EOF; no stdin, a directory)
+    }
+    if (n === 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+const stdinSource = () => (stdinSrc ??= source(readStdin()));
 // (-c's: stdin read when a COPY wants its data, not before)
 const stdinLater = { copy: (file) => stdinSource().copy(file) };
 
@@ -659,7 +678,7 @@ if (actions.length) {
     code = r || kind === "f" ? 0 : 1;
     if (!r && kind === "c" && isOn("ON_ERROR_STOP")) break;
   }
-} else if (process.stdin.isTTY) {
+} else if (isatty(0)) {
   out("psql (" + VERSION.split(" ")[2] + ", server " + (pg.parameters.server_version ?? "?") + ")\nType \"help\" for help.\n\n");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const lines = rl[Symbol.asyncIterator]();
@@ -692,6 +711,7 @@ if (actions.length) {
   if (r === "stop") code = 3;
 }
 if (conf.single) await pg.query(code === 0 ? "COMMIT" : "ROLLBACK");
-await restore();
+// (a server gone meanwhile has no session to put back)
+try { await restore(); } catch {}
 pg.close();
-process.exit(code);
+exitWritten(code);

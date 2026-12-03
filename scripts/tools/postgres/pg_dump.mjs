@@ -112,8 +112,11 @@ if (!isMainThread) {
     worker.on("error", (e) => { server?.destroy(); done({ status: 1, stdout: "", stderr: "pg_dump: error: " + (e?.message ?? e) + "\n" }); });
   });
   const finish = (r) => { process.stdout.write(r.stdout); process.stderr.write(r.stderr); };
+  // (the exit once stdout and stderr are written out: to a pipe, pg_dump | psql, node writes what does not fit at once
+  // later, and process.exit drops it)
+  const exitWritten = (code) => { let n = 2; const done = () => --n || process.exit(code); process.stdout.write("", done); process.stderr.write("", done); };
 
-  if (info) { const r = await run(pass, null); finish(r); process.exit(r.status); }
+  if (info) { const r = await run(pass, null); finish(r); exitWritten(r.status); await new Promise(() => {}); }
   if (!/^p(lain)?$/i.test(format)) fail("this pg_dump writes plain text only (-Fp): there is no pg_restore here to read another format");
   // A connection URI as the database.
   if (conn.db && /^postgres(ql)?:\/\//.test(conn.db)) {
@@ -139,7 +142,8 @@ if (!isMainThread) {
   const r = await run([...pass, "-U", user, "-f", OUT, db], server);
 
   // (pg_dump's own SETs and PREPAREs undone: PGlite's session is every connection's)
-  await restore();
+  // (a server gone meanwhile has no session to put back: pg_dump says what happened)
+  try { await restore(); } catch {}
   pg.close();
 
   finish(r);
@@ -147,5 +151,5 @@ if (!isMainThread) {
     if (file !== null && file !== "-") writeFileSync(file, r.dump);
     else process.stdout.write(r.dump);
   }
-  process.exit(r.status);
+  exitWritten(r.status);
 }
