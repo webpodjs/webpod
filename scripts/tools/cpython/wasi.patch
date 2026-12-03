@@ -13,7 +13,7 @@ index 4a956cd..cb29f9a 100644
  if _mswindows:
      import _winapi
 diff --git a/Modules/_posixsubprocess.c b/Modules/_posixsubprocess.c
-index f42c990..2c38ba8 100644
+index f42c990..c21aa1a 100644
 --- a/Modules/_posixsubprocess.c
 +++ b/Modules/_posixsubprocess.c
 @@ -631,6 +631,7 @@ reset_signal_handlers(const sigset_t *child_sigmask)
@@ -24,7 +24,7 @@ index f42c990..2c38ba8 100644
  /*
   * This function is code executed in the child process immediately after
   * (v)fork to set things up and call exec().
-@@ -960,6 +961,111 @@ do_fork_exec(char *const exec_array[],
+@@ -960,6 +961,143 @@ do_fork_exec(char *const exec_array[],
      _exit(255);
      return 0;  /* Dead code to avoid a potential compiler warning. */
  }
@@ -32,13 +32,25 @@ index f42c990..2c38ba8 100644
 +
 +/* WASI (wasix-lite, webpod's build): no fork. The child is libwebpod-wasix's posix_spawn of each path of exec_array in
 + * turn, as child_exec execs each (the first error not ENOENT or ENOTDIR is the one reported), with file actions that
-+ * are child_exec's dup2s and its chdir; what fails is reported as child_exec reports it, on errpipe_write
-+ * ("OSError:<errno>:" for an exec, ":noexec:chdir" for the cwd), for subprocess.py's exception, with a pid of no
-+ * child (its waitpid: ECHILD). restore_signals: SIGPIPE and SIGXFSZ default in the child. A child has no fds above 2 (wasix-lite's
-+ * proc_spawn3), so close_fds has nothing to close (pass_fds: subprocess_fork_exec refuses it); there is no session,
-+ * process group, user, group or umask to change. */
++ * are child_exec's dup2s, its chdir and its close_fds; what fails is reported as child_exec reports it, on
++ * errpipe_write ("OSError:<errno>:" for an exec, ":noexec" for a bad fd of the child's 0 to 2, ":noexec:chdir" for the
++ * cwd), for subprocess.py's exception, with a pid of no child (its waitpid: ECHILD). restore_signals: SIGPIPE and
++ * SIGXFSZ default in the child. Of the fds above 2 not close-on-exec, host mode gives a node child the pipes' ends
++ *: close_fds closes them all, as child_exec's _close_open_fds, and the fds the dup2s of #12607 move to are
++ * closed after them (child_exec's are not inheritable: issue32270). pass_fds: subprocess_fork_exec refuses it. There is
++ * no session, process group, user, group or umask to change. */
 +#include <spawn.h>
 +#define WASI_NO_PID ((pid_t)0x7fffffff)
++
++/* (an fd from fd up the parent has not open, so the child neither: child_exec's dup) */
++static int
++wasi_unused_fd(int fd)
++{
++    while (fcntl(fd, F_GETFD) >= 0) {
++        fd++;
++    }
++    return fd;
++}
 +
 +static pid_t
 +wasi_spawn_failed(int errpipe_write, int err, const char *msg)
@@ -70,6 +82,12 @@ index f42c990..2c38ba8 100644
 +             PyObject *preexec_fn,
 +             PyObject *preexec_fn_args_tuple)
 +{
++    const int to_dup[3] = {p2cread, c2pwrite, errwrite};
++    for (int i = 0; i < 3; i++) {
++        if (to_dup[i] != -1 && fcntl(to_dup[i], F_GETFD) < 0) {
++            return wasi_spawn_failed(errpipe_write, errno, "noexec");
++        }
++    }
 +    if (cwd) {
 +        struct stat st;
 +        errno = 0;
@@ -81,15 +99,17 @@ index f42c990..2c38ba8 100644
 +    posix_spawnattr_t attr;
 +    posix_spawn_file_actions_init(&fa);
 +    posix_spawnattr_init(&attr);
-+    /* (fds 0 and 1 another dup2 would take first, kept where none is: #12607) */
-+    int high = 1000;
++    /* (fds 0 and 1 another dup2 would take first, moved where none is: #12607) */
++    int moved[2], n_moved = 0, high = 3;
 +    if (c2pwrite == 0) {
++        high = wasi_unused_fd(high);
 +        posix_spawn_file_actions_adddup2(&fa, c2pwrite, high);
-+        c2pwrite = high++;
++        c2pwrite = moved[n_moved++] = high++;
 +    }
 +    if (errwrite == 0 || errwrite == 1) {
++        high = wasi_unused_fd(high);
 +        posix_spawn_file_actions_adddup2(&fa, errwrite, high);
-+        errwrite = high++;
++        errwrite = moved[n_moved++] = high++;
 +    }
 +    if (p2cread != -1) {
 +        posix_spawn_file_actions_adddup2(&fa, p2cread, 0);
@@ -99,6 +119,18 @@ index f42c990..2c38ba8 100644
 +    }
 +    if (errwrite != -1) {
 +        posix_spawn_file_actions_adddup2(&fa, errwrite, 2);
++    }
++    for (int i = 0; i < n_moved; i++) {
++        posix_spawn_file_actions_addclose(&fa, moved[i]);
++    }
++    if (close_fds) {
++        long max_fd = safe_get_max_fd();
++        for (int fd = 3; fd < max_fd; fd++) {
++            int flags = fcntl(fd, F_GETFD);
++            if (flags >= 0 && !(flags & FD_CLOEXEC)) {
++                posix_spawn_file_actions_addclose(&fa, fd);
++            }
++        }
 +    }
 +    if (cwd) {
 +        posix_spawn_file_actions_addchdir_np(&fa, cwd);
@@ -136,12 +168,12 @@ index f42c990..2c38ba8 100644
  
  /*[clinic input]
  _posixsubprocess.fork_exec as subprocess_fork_exec
-@@ -1051,6 +1157,23 @@ subprocess_fork_exec_impl(PyObject *module, PyObject *process_args,
+@@ -1051,6 +1189,23 @@ subprocess_fork_exec_impl(PyObject *module, PyObject *process_args,
          return NULL;
      }
  
 +#ifdef __wasi__
-+    /* (WASI: no fork for preexec_fn; a child has fds 0 to 2 alone, the file actions' of do_fork_exec) */
++    /* (WASI: no fork for preexec_fn; pass_fds: a wasm child gets no fds above 2, a node child pipes' ends alone) */
 +    if (preexec_fn != Py_None) {
 +        PyErr_SetString(PyExc_RuntimeError, "preexec_fn is not supported on WASI");
 +        return NULL;
@@ -160,7 +192,7 @@ index f42c990..2c38ba8 100644
      if (close_fds && errpipe_write < 3) {  /* precondition */
          PyErr_SetString(PyExc_ValueError, "errpipe_write must be >= 3");
          return NULL;
-@@ -1235,8 +1358,10 @@ subprocess_fork_exec_impl(PyObject *module, PyObject *process_args,
+@@ -1235,8 +1390,10 @@ subprocess_fork_exec_impl(PyObject *module, PyObject *process_args,
          preexec_fn_args_tuple = PyTuple_New(0);
          if (!preexec_fn_args_tuple)
              goto cleanup;
@@ -171,7 +203,7 @@ index f42c990..2c38ba8 100644
      }
  
      /* NOTE: When old_sigmask is non-NULL, do_fork_exec() may use vfork(). */
-@@ -1297,8 +1422,10 @@ subprocess_fork_exec_impl(PyObject *module, PyObject *process_args,
+@@ -1297,8 +1454,10 @@ subprocess_fork_exec_impl(PyObject *module, PyObject *process_args,
      }
  #endif
  
@@ -247,7 +279,7 @@ index 6f7ff1b..94e772c 100755
      py_cv_module__tkinter=n/a
      py_cv_module__interpreters=n/a
 diff --git a/configure.ac b/configure.ac
-index 9923805..c478a63 100644
+index 9923805..dcc3259 100644
 --- a/configure.ac
 +++ b/configure.ac
 @@ -5003,9 +5003,6 @@ dnl the check does not work on cross compilation case...
@@ -260,15 +292,15 @@ index 9923805..c478a63 100644
  
  AC_MSG_RESULT([$ipv6])
  
-@@ -8107,7 +8104,7 @@ AS_CASE([$ac_sys_system],
-   dnl The _scproxy module is available on macOS
-   [Darwin], [],
-   [iOS], [
+@@ -8160,7 +8157,7 @@ AS_CASE([$ac_sys_system],
+     )
+   ],
+   [WASI], [
 -    dnl subprocess and multiprocessing are not supported (no fork syscall).
 +    dnl multiprocessing is not supported (no fork syscall); subprocess is posix_spawn (webpod: libwebpod-wasix).
      dnl curses and tkinter user interface are not available.
-     dnl gdbm and nis aren't available
-     dnl Stub implementations are provided for pwd, grp etc APIs
+     dnl dbm and gdbm aren't available, too.
+     dnl pwd, grp APIs, and resource functions (get/setrusage) are stubs.
 @@ -8171,7 +8168,6 @@ AS_CASE([$ac_sys_system],
        [_gdbm],
        [_multiprocessing],
