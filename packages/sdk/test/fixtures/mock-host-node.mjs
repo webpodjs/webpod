@@ -155,6 +155,8 @@ async function run(m) {
     }
     //: whether it has a stdin (none: a guest's < /dev/null)
     else if (op === "stdin") out(1, JSON.stringify({ stdin: m.stdin !== null }) + "\n");
+    // A wasi child's: its start's module, and what its boot had.
+    else if (op === "wasiInfo") out(1, JSON.stringify({ wasm: m.wasm ?? null, wasi: boot.wasi ?? null, sources: !!boot.sources, net: !!boot.net }) + "\n");
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
@@ -313,8 +315,8 @@ async function run(m) {
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
-      const stdin = c.runner === "node" ? createPipe(1 << 12) : null;
-      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2 }, [ch.port2]);
+      const stdin = c.runner === "node" || c.runner === "wasi" ? createPipe(1 << 12) : null;
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}) }, [ch.port2]);
       if (c.input !== undefined) {
         if (stdin) { const w = new PipeWriter(stdin); await w.write(te.encode(c.input)); w.close(); }
         else { ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }); ch.port1.postMessage({ type: "stdin-end" }); }

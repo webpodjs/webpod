@@ -512,6 +512,21 @@ test("_memReport: each Worker's memory, summed; one that does not answer in time
   await pod.dispose();
 });
 
+test("wasm children: runner wasi is a Worker of wasi-worker.js next to workerUrl, started with its module", async () => {
+  const be = backend();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers(), urls = [];
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: (u) => (urls.push(u), workers.create()), preflight: ok, pool: 0 } });
+  const r = await pod.exec("node", js(["wasiInfo"], ["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["wasiInfo"], ["exit", 3])] }]));
+  const [top, child] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  // The node Worker is told it may route children there; the wasi one gets no node lib nor socket.
+  assert.equal(top.wasi, true);
+  assert.equal(child.code, 3);
+  assert.deepEqual(JSON.parse(child.stdout), { wasm: "/workspace/t.wasm", wasi: null, sources: false, net: false });
+  assert.deepEqual(urls, ["https://hx.test/host-exec/worker.js", "https://hx.test/host-exec/wasi-worker.js"]);
+  await pod.dispose();
+});
+
 test("npm and npx run node with their cli", async () => {
   const { pod } = await boot();
   assert.equal((await pod.exec("npm", ["install", "--no-audit"])).stdout, "npm install --no-audit\n");

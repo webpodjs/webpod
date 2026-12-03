@@ -6,6 +6,9 @@
  * pool), then started once. A top-level process reports on the Worker itself; a child of another
  * host process on the MessagePort it was started with (its owner: the parent Worker, or the
  * controller for spawnSync and guest children).
+ *
+ * A wasm child (ChildSpec runner "wasi") is a Worker of host-exec's dist/wasi-worker.js instead: the same boot and
+ * start (start's wasm: the module), no node in it.
  */
 
 /** One 9P session of the FS Worker's workspace. */
@@ -75,6 +78,8 @@ export interface BootMessage {
   options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; asyncBatches?: boolean; debug?: boolean };
   /** A worker_threads thread of a process (ThreadSpec), booted as one. */
   thread?: { tid: number; name: string };
+  /** The controller starts wasm children on dist/wasi-worker.js (ChildSpec runner "wasi"): the route may pick them. */
+  wasi?: boolean;
 }
 
 /**
@@ -101,6 +106,11 @@ export interface StartMessage {
   stdin: SharedArrayBuffer | null;
   /** Owner of a child process; absent for a top-level one. */
   port?: MessagePort;
+  /** A wasi Worker's program: its module's path (argv is the program's, argv[0] included). */
+  wasm?: string;
+  /** A wasi Worker's program: the MB its tool's manifest declares (memoryMB), reserved before it starts, and for whom. */
+  memoryMB?: number;
+  what?: string;
   /** Fallback tables' patterns: node children whose script they name run in the guest (spawn-route.js listedIn). */
   guest?: string[];
   /** A child with an IPC channel (fork): its fd (NODE_CHANNEL_FD), carried on `port` as ipc / ipc-end messages. */
@@ -139,7 +149,7 @@ export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 export interface ChildSpec {
   pid: number;
   ppid: number;
-  runner: "node" | "guest";
+  runner: "node" | "wasi" | "guest";
   file: string;
   argv: string[];
   env: Record<string, string>;
@@ -151,6 +161,11 @@ export interface ChildSpec {
   ipc?: number;
   /** node children: fds 3 and up (spawn's stdio), each with the pipe of what comes in on it (see FdPipe). */
   fds?: FdPipe[];
+  /** wasi children: the module's path. */
+  wasm?: string;
+  /** wasi children: the memory their tool's manifest declares, and what they are (its reserve's words). */
+  memoryMB?: number;
+  what?: string;
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */

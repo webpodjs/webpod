@@ -820,7 +820,11 @@ export class HostExecController implements HostExecSide {
     }
   }
 
-  async #boot(identity = this._identity(), thread?: { tid: number; name: string }): Promise<HostWorker> {
+  /**
+   * A booted Worker: a host node one, else (wasi) one of host-exec's wasi-worker.js next to it, for a wasm child:
+   * the same sessions and tree, no node lib, net or pool.
+   */
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -828,7 +832,7 @@ export class HostExecController implements HostExecSide {
     let tree: SharedArrayBuffer | ArrayBuffer | undefined;
     let sources: SharedArrayBuffer | undefined;
     try {
-      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), this.#loadSources()]);
+      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), wasi ? undefined : this.#loadSources()]);
     } catch (e) {
       for (const p of opened) void p.then((s) => s.close(), () => {});
       throw e;
@@ -838,9 +842,10 @@ export class HostExecController implements HostExecSide {
       for (const s of all) s.close();
       throw new WebPodError("DISPOSED", "pod has been disposed");
     }
-    const url = this.#o.workerUrl!;
+    const url = wasi ? wasiWorkerUrl(this.#o.workerUrl!) : this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
-    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -876,7 +881,7 @@ export class HostExecController implements HostExecSide {
       return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
     };
     let net: MessagePort | undefined;
-    if (this.#backend.hostNet) {
+    if (this.#backend.hostNet && !wasi) {
       const ch = new MessageChannel();
       this.#backend.hostNet.open(client, ch.port1);
       rec.netId = client;
@@ -899,6 +904,7 @@ export class HostExecController implements HostExecSide {
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
         ...(thread ? { thread } : {}),
+        ...(wasi ? {} : { wasi: true }),
       },
       [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
@@ -1262,7 +1268,7 @@ export class HostExecController implements HostExecSide {
     await this._acquire(force);
     let w: HostWorker;
     try {
-      w = await this._worker();
+      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true) : await this._worker();
     } catch (e) {
       this._release();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });
@@ -1311,6 +1317,7 @@ export class HostExecController implements HostExecSide {
         stdin: spec.stdin ?? null,
         port,
         guest: this.#guestTable,
+        ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.detached ? { detached: true } : {}),
@@ -1568,6 +1575,15 @@ export class HostExecController implements HostExecSide {
 }
 
 const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
+
+/** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
+function wasiWorkerUrl(workerUrl: string): string {
+  try {
+    return new URL("wasi-worker.js", new URL(workerUrl, globalThis.location?.href)).href;
+  } catch {
+    return workerUrl.replace(/[^/]*$/, "wasi-worker.js");
+  }
+}
 
 const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
 
