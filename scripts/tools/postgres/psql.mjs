@@ -396,9 +396,13 @@ async function slashCopy(text, src, file) {
   const sql = "COPY " + p.before + (p.from ? " FROM STDIN " : " TO STDOUT ") + p.after;
   let data = null, fd = null;
   const CHUNK = 1 << 16, chunks = (b) => { const a = []; for (let o = 0; o < b.length; o += CHUNK) a.push(b.subarray(o, o + CHUNK)); return a; };
+  // (a program's exit that is not 0 fails the command, after its COPY's count, as psql's pclose_check)
+  let progErr = null;
+  const exited = (r) => { if (r.status !== 0) progErr = p.program + ": " + (r.signal ? "child process was terminated by signal " + (os.constants.signals[r.signal] ?? r.signal) : "child process exited with exit code " + r.status); };
   if (p.from && p.program !== null) {
     const r = spawnSync("/bin/sh", ["-c", p.program], { stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1 << 30 });
     if (r.error) { logError("could not execute command \"" + p.program + "\": " + strerror(r.error)); return false; }
+    exited(r);
     data = chunks(r.stdout);
   } else if (p.from && p.file !== null) {
     try { data = chunks(readFileSync(p.file)); } catch (e) { logError(p.file + ": " + strerror(e)); return false; }
@@ -414,13 +418,14 @@ async function slashCopy(text, src, file) {
     if (r.notice) { report(r.notice, null); continue; }
     if (r.copyOut) {
       if (fd !== null) for (const d of r.copyOut) writeSync(fd, d);
-      else if (p.program !== null) spawnSync("/bin/sh", ["-c", p.program], { input: Buffer.concat(r.copyOut), stdio: ["pipe", "inherit", "inherit"] });
-      else for (const d of r.copyOut) process.stdout.write(d);
+      else if (p.program === null) for (const d of r.copyOut) process.stdout.write(d);
     }
-    // (COPY n, but for data written to stdout)
+    // (COPY n, but for data written to stdout; a program's output after it, as psql's at its pclose)
     if (r.command && !isOn("QUIET") && (p.from || !p.stdio)) out(r.command + "\n");
+    if (r.copyOut && fd === null && p.program !== null) exited(spawnSync("/bin/sh", ["-c", p.program], { input: Buffer.concat(r.copyOut), stdio: ["pipe", "inherit", "inherit"] }));
   }
   if (fd !== null) closeSync(fd);
+  if (progErr !== null) { logError(progErr); ok = false; }
   return ok;
 }
 
