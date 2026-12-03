@@ -16,8 +16,7 @@ const main = %(main)s;
 const args = ["--webpod-as", %(name)s, "--webpod-exe", %(exe)s%(more)s];
 if (fs.existsSync(main)) {
   process.argv.splice(2, 0, ...args);
-  // (host mode's ERR_WEBPOD_HOST_UNSUPPORTED uncaught: the process starts again in the guest)
-  import(require("url").pathToFileURL(main).href).catch((e) => { if (e?.code === "ERR_WEBPOD_HOST_UNSUPPORTED") throw e; console.error(e); process.exit(1); });
+  import(require("url").pathToFileURL(main).href).catch((e) => { console.error(e); process.exit(1); });
 } else {
   const r = require("child_process").spawnSync(%(base)s, [...args.slice(2), ...process.argv.slice(2)], { stdio: "inherit" });
   if (r.error) { console.error(%(name)s + ": " + main + " is gone, and so is " + %(base)s + ": python -m venv --clear makes the environment again"); process.exit(127); }

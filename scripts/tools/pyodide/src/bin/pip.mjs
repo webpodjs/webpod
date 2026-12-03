@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // pip, pip3, pip3.14 (@webpodjs/tool-pyodide): python -m pip (lib/webpod_py/pip.py: micropip's resolver, installing
 // into the active virtual environment or the user's site-packages).
-import { needsGuest, run, withJspi } from "../lib/runtime.mjs";
+import { run, unsupported, withJspi } from "../lib/runtime.mjs";
 
-const guest = needsGuest();
-if (guest) throw guest;
+const no = unsupported();
+if (no) { process.stderr.write("pip: " + no + "\n"); process.exit(126); }
 
 const again = await withJspi(new URL(import.meta.url).pathname);
 if (again !== null) process.exit(again);

@@ -1,6 +1,8 @@
 """TLS clients for sockets.py's sockets: ssl.SSLContext.wrap_socket's handshake is node's (tls.connect over the
-connection), with what the context was given: its verify mode and check_hostname, load_verify_locations' CAs (beside
-node's own, and NODE_EXTRA_CA_CERTS'), load_cert_chain's client certificate, set_alpn_protocols. The socket it returns
+connection), with what the context was given: its verify mode and check_hostname (of server_hostname, an IP address's
+too), the CAs it loaded and only those, as OpenSSL's (load_verify_locations'; load_default_certs' and
+set_default_verify_paths': SSL_CERT_FILE / SSL_CERT_DIR, else the system's bundle, else node's roots and
+NODE_EXTRA_CA_CERTS'), load_cert_chain's client certificate, set_alpn_protocols. The socket it returns
 reads and writes the plaintext, and answers getpeercert, cipher, version, selected_alpn_protocol as ssl's do. Pyodide's
 _ssl is a stub (no OpenSSL): no TLS servers, no other sockets' TLS."""
 import os
@@ -25,7 +27,7 @@ _VERIFY = {"UNABLE_TO_VERIFY_LEAF_SIGNATURE": "unable to get local issuer certif
 def _state(ctx):
     st = ctx.__dict__.get("_webpod")
     if st is None:
-        st = ctx.__dict__["_webpod"] = {"ca": [], "cert": None, "key": None, "password": None, "alpn": []}
+        st = ctx.__dict__["_webpod"] = {"ca": [], "defaults": False, "cert": None, "key": None, "password": None, "alpn": []}
     return st
 
 
@@ -40,8 +42,16 @@ class SSLSocket(sockets.socket):
     def _start(self, ctx, hostname):
         st = _state(ctx)
         verify = ctx.verify_mode != ssl.CERT_NONE
-        opts = {"servername": hostname if hostname and not _is_ip(hostname) else "", "verify": verify,
-                "checkHostname": bool(ctx.check_hostname and verify), "alpn": st["alpn"], "ca": st["ca"],
+        ca, node_roots = list(st["ca"]), False
+        if st["defaults"]:
+            found = _default_cas()
+            if found is None:
+                node_roots = True
+            else:
+                ca += found
+        opts = {"servername": hostname if hostname and not _is_ip(hostname) else "", "hostname": hostname or "",
+                "verify": verify, "checkHostname": bool(ctx.check_hostname and verify), "alpn": st["alpn"], "ca": ca,
+                "nodeRoots": node_roots,
                 "cert": st["cert"] or "", "key": st["key"] or "", "passphrase": st["password"] or ""}
         r = run_sync(js.startTLS(self._id, to_js(opts, dict_converter=__import__("js").Object.fromEntries)))
         e = getattr(r, "error", None)
@@ -49,7 +59,7 @@ class SSLSocket(sockets.socket):
             code = str(getattr(e, "code", "") or "")
             msg = str(getattr(e, "message", e))
             if code in _VERIFY:
-                why = _VERIFY[code] or ("Hostname mismatch, certificate is not valid for '%s'." % hostname)
+                why = _VERIFY[code] or ("%s mismatch, certificate is not valid for '%s'." % ("IP address" if _is_ip(hostname or "") else "Hostname", hostname))
                 err = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: %s (_ssl.c:1032)" % why)
                 err.verify_code, err.verify_message, err.reason, err.library = 0, why, "CERTIFICATE_VERIFY_FAILED", "SSL"
                 raise err
@@ -125,6 +135,33 @@ def _date(s):
     return time.strftime("%b %e %H:%M:%S %Y GMT", t)
 
 
+# (OpenSSL's default bundle on the usual systems: Alpine's and Debian's, Fedora's, macOS's)
+_BUNDLES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem")
+
+
+def _default_cas():
+    """The default verify paths' certificates (SSL_CERT_FILE, SSL_CERT_DIR, else the system's bundle), or None when
+    there are none: node's roots then."""
+    out = []
+    f, d = os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR")
+    for p in [f] if f else ([] if d else [b for b in _BUNDLES if os.path.isfile(b)][:1]):
+        try:
+            out.append(_pem(p))
+        except OSError:
+            pass
+    if d:
+        for x in d.split(os.pathsep):
+            if os.path.isdir(x):
+                for n in sorted(os.listdir(x)):
+                    p = os.path.join(x, n)
+                    if os.path.isfile(p) and (n.endswith((".pem", ".crt")) or n[-2:-1] == "."):
+                        try:
+                            out.append(_pem(p))
+                        except OSError:
+                            pass
+    return out or (None if not (f or d) else out)
+
+
 def _is_ip(h):
     import ipaddress
     try:
@@ -137,6 +174,14 @@ def _is_ip(h):
 def install():
     C = ssl.SSLContext
     wrap0, verify0, chain0, alpn0 = C.wrap_socket, C.load_verify_locations, C.load_cert_chain, C.set_alpn_protocols
+    defaults0 = C.set_default_verify_paths
+
+    def set_default_verify_paths(self):
+        _state(self)["defaults"] = True
+        try:
+            defaults0(self)
+        except Exception:
+            pass
 
     def load_verify_locations(self, cafile=None, capath=None, cadata=None):
         st = _state(self)
@@ -190,6 +235,7 @@ def install():
         sock.close()
         return s._start(self, server_hostname)
 
+    C.set_default_verify_paths = set_default_verify_paths
     C.load_verify_locations = load_verify_locations
     C.load_cert_chain = load_cert_chain
     C.set_alpn_protocols = set_alpn_protocols

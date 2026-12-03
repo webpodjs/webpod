@@ -58,6 +58,11 @@ class socket:
     def __new__(cls, family=-1, type=-1, proto=-1, fileno=None):
         fam = _socket.AF_INET if family == -1 else family
         typ = _socket.SOCK_STREAM if type == -1 else type
+        if cls is socket and fileno is None and fam in (_socket.AF_INET, _socket.AF_INET6, getattr(_socket, "AF_UNIX", 1)) and not (fam != getattr(_socket, "AF_UNIX", 1) and (typ & 0xF) == _socket.SOCK_STREAM):
+            # (emscripten's sockets of these end the process: UDP's needs node's 'ws'; no Unix sockets)
+            what = "Unix sockets" if fam == getattr(_socket, "AF_UNIX", 1) else "UDP and raw sockets"
+            raise OSError(errno.EAFNOSUPPORT if fam == getattr(_socket, "AF_UNIX", 1) else errno.EPROTONOSUPPORT,
+                          "%s are not supported here (webpod's Python has TCP sockets only)" % what)
         if cls is socket and (fam not in (_socket.AF_INET, _socket.AF_INET6) or (typ & 0xF) != _socket.SOCK_STREAM or fileno is not None):
             return _orig_socket(family, type, proto, fileno)
         return object.__new__(cls)
@@ -112,10 +117,14 @@ class socket:
 
     def getsockopt(self, level, opt, buflen=None):
         if opt == getattr(_socket, "SO_ERROR", 4):
-            return 0
+            return self._so_error()
         if opt == getattr(_socket, "SO_TYPE", 3):
             return _socket.SOCK_STREAM
         return 0
+
+    def _so_error(self):
+        code = str(js.soError(self._id)) if self._id is not None else ""
+        return _CODES.get(code, errno.EIO) if code else 0
 
     # --- connecting ---
     def _addr(self, address):
@@ -127,7 +136,13 @@ class socket:
     def connect(self, address):
         self._checkopen()
         host, port = self._addr(address)
+        if self._id is not None:
+            raise OSError(errno.EISCONN, "Transport endpoint is already connected")
         if self._timeout == 0.0:
+            # (under way: select / poll say it is writable once it is done, SO_ERROR how it went)
+            self._id = int(js.connectStart(host, port))
+            if self._nodelay:
+                js.noDelay(self._id, True)
             raise BlockingIOError(errno.EINPROGRESS, "Operation now in progress")
         r = run_sync(js.connect(host, port, _ms(self._timeout)))
         e = getattr(r, "error", None)

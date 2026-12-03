@@ -416,10 +416,12 @@ def _patch_micropip():
             if "Can't find a pure Python 3 wheel" not in str(e):
                 raise
             # Only an sdist (or other platforms' wheels): the newest sdist that satisfies it, built.
-            path = await _build_sdist(x, req, self.index_urls)
-            if path is None:
+            built = await _build_sdist(x, req, self.index_urls)
+            if built is None:
                 raise
-            await self.add_wheel(W.WheelInfo.from_url("emfs:" + path), req.extras, specifier=str(req.specifier))
+            w = W.WheelInfo.from_url("emfs:" + built[0])
+            w._webpod_sdist_sha256 = built[1]
+            await self.add_wheel(w, req.extras, specifier=str(req.specifier))
 
     T.Transaction.check_version_satisfied = check_version_satisfied
     T.Transaction._add_requirement_from_pyodide_lock = from_lock
@@ -500,9 +502,11 @@ async def _cached(sha256, ext, get):
 def _builder(x):
     """build.py's install(requirements, target): a build environment's packages, by this pip."""
     async def install(requirements, target):
+        # (no hash checking for a build's requirements: pip's build isolation does none)
         o2 = argparse_namespace(x.o, target=target, reqs=list(requirements), requirement=None, constraint=None,
                                 editable=None, quiet=x.o.quiet + 2, upgrade=False, force_reinstall=False,
-                                no_deps=False, dry_run=False, no_warn_script_location=True, user=False, prefix=None)
+                                no_deps=False, dry_run=False, no_warn_script_location=True, user=False, prefix=None,
+                                require_hashes=False)
         await cmd_install(o2)
     return install
 
@@ -555,7 +559,8 @@ async def _build_sdist(x, req, index_urls):
         return await r.bytes()
 
     data = await _cached(sha, "." + f["filename"].split(".", 1)[1], get) if sha else await get()
-    return await _build_path(x, data, f["filename"])
+    # (the sdist's hash is the one a requirement's --hash names: check_hashes)
+    return await _build_path(x, data, f["filename"]), hashlib.sha256(data).hexdigest()
 
 
 async def _build_path(x, data, filename):
@@ -630,7 +635,7 @@ def check_hashes(o, reqs, wheels):
         return
     for w in wheels:
         allowed = reqs.hashes.get(canonical(w.name))
-        got = hashlib.sha256(w._data).hexdigest()
+        got = getattr(w, "_webpod_sdist_sha256", None) or hashlib.sha256(w._data).hexdigest()
         if not allowed:
             raise PipError("ERROR: In --require-hashes mode, all requirements must have their versions pinned with ==. These do not:\n    %s==%s --hash=sha256:%s" % (w.name, w.version, got))
         if got not in allowed:
