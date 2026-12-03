@@ -89,8 +89,11 @@ ports are the pod's).
   runner of WASIX's `wasix_32v1` subset, docs/design/wasix-lite.md), what WASI preview 1 lacks on its imports:
   `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, a `chdir` the
   runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
-  the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux. Built with `$WEBPOD_WASIX_CFLAGS` (`common/wasix-include/`: wasi-libc's headers with
-  what its wasip1 target leaves out, sigset_t as musl's, a nonzero O_CLOEXEC) and linked before `$WEBPOD_POSIX` and
+  the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux;
+  `posix_spawn`, `posix_spawnp` (the child starts in `getcwd()`; its file actions; what is ignored stays ignored),
+  `waitpid`, `wait`, `system` and `popen` (`/bin/sh -c`: the guest's shell) on the runner's spawn route. Built
+  with `$WEBPOD_WASIX_CFLAGS` (`common/wasix-include/`: wasi-libc's headers with what its wasip1 target leaves out:
+  spawn.h, sys/wait.h, popen; sigset_t as musl's, a nonzero O_CLOEXEC) and linked before `$WEBPOD_POSIX` and
   `$WASI_LIBS`, whose answers for these it replaces. `packages/host-exec/test/fixtures/wxprobe` is its test program.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.

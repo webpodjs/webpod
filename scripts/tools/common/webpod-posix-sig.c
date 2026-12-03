@@ -1,12 +1,16 @@
-/* webpod-posix's answers for the parent, kill, signals and timers (common/webpod-posix.h): the program itself only.
+/* webpod-posix's answers for the parent, its children (none: waitpid ECHILD), kill, signals and timers
+ * (common/webpod-posix.h): the program itself only.
  * An archive member of their own, of just what webpod-wasix (webpod-wasix-*.c, wasix-lite's) defines too: a program
  * linked with libwebpod-wasix.a before libwebpod-posix.a gets those, and this member is not linked. */
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
 #include "include/webpod-posix.h"
+#include "include/sys/wait.h"
 
 pid_t getppid(void) { return 1; }
+pid_t waitpid(pid_t pid, int *status, int options) { (void)pid; (void)status; (void)options; errno = ECHILD; return -1; }
+pid_t wait(int *status) { return waitpid(-1, status, 0); }
 /* The program itself (raise); there is no other process it could signal. */
 int kill(pid_t pid, int sig) {
   if (pid == 0 || pid == getpid()) return sig ? raise(sig) : 0;
