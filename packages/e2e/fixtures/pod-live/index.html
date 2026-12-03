@@ -5,7 +5,7 @@
 <script type="module">
   // A pod kept running for the test to drive: the QEMU-Wasm engine (/engine/), the FS Worker
   // (/fs-worker/) with /workspace and the base image (/images/base/), as staged for pod-boot.
-  // ?pod=<id>. window.__ready resolves to { storage, error? }; then window.__pod, window.__sh(cmd)
+  // ?pod=<id>. window.__ready resolves to { storage, bootedFrom, error? }; then window.__pod, window.__sh(cmd)
   // (root shell, stdout + stderr) and window.__log(). &exec=1: in the fixture's execution origin
   // (another site, http://127.0.0.1:4178), the FS Worker passed as data. &host=1: host node
   // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1). &shares=1: with the FS
@@ -13,9 +13,12 @@
   // fragment (#token=): a net Worker (/net-worker/) with that relay, the DNS resolver upstream through it.
   // &engine=<manifest url>: another engine (e.g. /slow/300000/engine/engine-manifest.json, a slow network);
   // &stallMs=<ms>: engine.downloadStallMs; &prepare=0: engine.prepare false (the boot downloads the engine).
-  // &image=<dir>: the image from there (e.g. /slow/100000/images/base/); &boot=<dir>: engine.bootSnapshot (the FS
-  // Worker as a factory, to boot cold when it does not resume; the machine the snapshot's, with &net=1 and
-  // &data=<bytes>, its data disk's size, for its devices); &helloMs=<ms>: engine.bootTimeoutMs.
+  // &image=<name>: /images/<name>/ instead of base, its build.json's host shares, and its boot snapshot
+  // (boot/boot.json) when it has one (the SDK boots cold when it does not resume); &image=<dir>: the image from there
+  // (e.g. /slow/100000/images/base/). &boot=<dir>: engine.bootSnapshot (the FS Worker as a factory, to boot cold when
+  // it does not resume; the machine the snapshot's, with &net=1 and &data=<bytes>, its data disk's size, for its
+  // devices); &helloMs=<ms>: engine.bootTimeoutMs. &tree=<url>: hostExec.tree (npm's read-only tree;
+  // scripts/stage-tools.sh's has wpm). &memoryBudgetMB=<n>: hostExec.memoryBudgetMB.
   import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
@@ -24,20 +27,24 @@
   window.__ready = (async () => {
     const exec = q.get("exec") === "1" ? `http://127.0.0.1:${Number(location.port) + 5}/sdk/exec-frame.html` : undefined;
     try {
+      const image = q.get("image") ?? "base", named = !image.includes("/"), at = named ? "/images/" + image + "/" : image;
+      const build = !named || image === "base" ? {} : await (await fetch(at + "build.json")).json();
+      const found = named && image !== "base" && (await fetch(at + "boot/boot.json", { method: "HEAD" })).ok ? at + "boot/" : undefined;
+      const boot = q.get("boot") ?? found;
       const init = {
         podId: q.get("pod") ?? "e2e-pod-live",
-        imageUrl: `${q.get("image") ?? "/images/base/"}root.erofs`,
-        manifestUrl: `${q.get("image") ?? "/images/base/"}root.erofs.wpim`,
-        dataSize: q.has("data") ? Number(q.get("data")) : 256 << 20,
+        imageUrl: at + "root.erofs",
+        manifestUrl: at + "root.erofs.wpim",
+        dataSize: q.has("data") ? Number(q.get("data")) : found && !q.has("boot") ? 2 ** 31 : 256 << 20,
         // Host processes need the whole workspace shared (nothing kept on the data disk).
         workspace: { mountPoint: "/workspace", ...(q.get("host") === "1" ? { localPaths: [] } : {}) },
         // &shares=1: the host shares (host processes' $HOME and /tmp).
-        ...(q.get("shares") === "1" ? { shares: ["webpod-home", "webpod-tmp"] } : {}),
+        ...(q.get("shares") === "1" ? { shares: ["webpod-home", "webpod-tmp"] } : build.shares ? { shares: build.shares } : {}),
       };
       const options = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
-      const boot = q.get("boot") ?? undefined;
+      // A factory with a boot snapshot: one that does not resume boots cold on a new FS Worker.
       const fs = exec ? { url: "/fs-worker/worker.js", init, options } : boot ? () => fsWorker("/fs-worker/worker.js", init, options) : await fsWorker("/fs-worker/worker.js", init, options);
-      const hostExec = q.get("host") === "1" ? { node: true, workerUrl: "/host-exec/dist/worker.js", onLog: (l, t) => l !== "debug" && log(`[hostExec ${l}] ${t}`) } : undefined;
+      const hostExec = q.get("host") === "1" ? { node: true, workerUrl: "/host-exec/dist/worker.js", ...(q.get("tree") ? { tree: q.get("tree") } : {}), ...(q.get("memoryBudgetMB") ? { memoryBudgetMB: Number(q.get("memoryBudgetMB")) } : {}), onLog: (l, t) => l !== "debug" && log(`[hostExec ${l}] ${t}`) } : undefined;
       const relay = q.get("relay");
       const netOptions = { onLog: (l, t) => log(`[net ${l}] ${t}`) };
       // &net=1: a net Worker without a relay (previews, pod.fetch and pod.net.connect reach the guest's and host processes' ports).
