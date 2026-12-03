@@ -50,8 +50,8 @@ every commit.
   CA (start's `rootFiles`), and a `pod.spawn`'s host process gets the CA's variables (`SSL_CERT_FILE`,
   `CURL_CA_BUNDLE`,...) it has not got. Tool packages of `abi: "wasix-lite"` may need `net`; `webpod.host.caps.net`
   is true. curl runs so as a host process: HTTP, its own TLS trusting the
-  pod's CA, unix sockets (`tests/curl-pod.spec.ts`, staged by `scripts/stage-curl.sh`); the tools' `--project` cases
-  spawn a `wasix-lite` command's wasm, which the light WASI runner takes.
+  pod's CA, unix sockets (`tests/curl-pod.spec.ts`, staged by `scripts/stage-tool.sh curl`); the tools'
+  `--project` cases spawn a `wasix-lite` command's wasm, which the light WASI runner takes.
 
 - **Host processes: a WASIX program's children, wasix-lite's second step** (cinder; umber's libwebpod-wasix
   `posix_spawn`, `waitpid`, `system`, `popen`): `proc_spawn3` / `proc_spawn2` start a child as a host process's

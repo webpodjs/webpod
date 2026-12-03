@@ -10,7 +10,7 @@ import { ports } from './env';
 // (SSL_CERT_FILE, CURL_CA_BUNDLE, ...) into a pod.spawn's environment; without them curl's own default (the system
 // bundle) is there too. Against the fixture's echo servers (http and https, the latter with a CA of its own the
 // browser is told to take) and a real site, registry.npmjs.org (unless WEBPOD_E2E_OFFLINE=1). The base image (no node
-// in the guest). Staged by scripts/stage-pod.sh, and in the same roots by scripts/stage-curl.sh: curl/tool.tgz.
+// in the guest). Staged by scripts/stage-pod.sh, and in the same roots by scripts/stage-tool.sh curl: curl/tool.tgz.
 const hostBuilt = existsSync(new URL('../../host-exec/dist/worker.js', import.meta.url));
 const curlStaged = (process.env.WEBPOD_E2E_ROOTS ?? '').split(':').some((r) => r && existsSync(r + '/curl/tool.tgz'));
 const CURL = '/workspace/curl/package/bin/curl.wasm';
@@ -20,7 +20,7 @@ type Ran = { runner: string; code: number | null; signal: string | null; out: st
 test('curl on the host: its sockets through the net Worker, its TLS trusting the pod CA', async ({ page }) => {
   test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
-  test.skip(!curlStaged, 'stage curl/tool.tgz: sh scripts/stage-curl.sh <webpodjs-tool-curl-*.tgz> <roots>');
+  test.skip(!curlStaged, 'stage curl/tool.tgz: sh scripts/stage-tool.sh curl <webpodjs-tool-curl-*.tgz> <roots>');
   test.setTimeout(300_000);
   await page.goto(`/pod-live/index.html?host=1&net=1&pod=e2e-curl-${Date.now()}`);
   const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
