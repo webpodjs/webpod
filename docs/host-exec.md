@@ -357,6 +357,11 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 The task that closes one updates this list when it is merged:
 
+- An ES module the realm's engine loads has two namespace objects: `import * as` in another module gets that of the
+  wrapper its importers load (`webpod-esm:`, which records the module's namespace for a later `require()`), `import()`
+  and `require()` get the module's own. In node they are one (`import * as ns` and `await import()` give the same
+  object).
+
 - WASI: a program the guest's shell starts with its stdin from a file or `/dev/null` (`rg x < /dev/null`) gets it
   through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: the guest's agent
   tells the host which fds are terminals, not what the others are.
