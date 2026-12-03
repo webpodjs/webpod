@@ -44,7 +44,8 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   output. A command with a `/` is a file a case made (a virtual environment's `bin/python`), run as it is in both.
   `verify`: commands of the native build run afterwards in both work directories, which must succeed and print the
   same (git fsck of the repository the wasm wrote). `hostOnly`: a case only host mode can give as natively (its host
-  processes with the wasm: their locks), run by `--project`'s harness only.
+  processes with the wasm: their locks), run by `--project`'s harness only. There a command of abi `wasix-lite` is
+  its wasm spawned, which the light WASI runner takes (its sockets and processes; node:wasi is preview 1's).
 - For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
   source next to it (Releasing, below).
 

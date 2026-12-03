@@ -31,8 +31,8 @@ const plan = ([cmd, ...args], cwd) => {
   const sub = (s) => String(s).replaceAll("${pkg}", pkg).replaceAll("${cwd}", cwd);
   const env = { PWD: cwd };
   for (const [k, v] of Object.entries(def.env ?? {})) env[k] = sub(v);
-  const node = (def.abi ?? m.abi) === "node";
-  return { node, file: join(pkg, node ? def.main : def.wasm), argv: [sub(def.argv0 ?? cmd), ...(def.args ?? []).map(sub), ...args], env };
+  const abi = def.abi ?? m.abi, node = abi === "node";
+  return { node, wasix: abi === "wasix-lite", file: join(pkg, node ? def.main : def.wasm), argv: [sub(def.argv0 ?? cmd), ...(def.args ?? []).map(sub), ...args], env };
 };
 
 if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
@@ -81,16 +81,20 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   // on some programs' work: CPython's).
   const wasmtime = (c) => { const p = plan(c, cwd); return [process.env.CASE_WASMTIME, ["run", "-C", "cache=y", "-S", "inherit-env=y", "--dir", "/::/", ...Object.entries(p.env).flatMap(([k, v]) => ["--env", k + "=" + v]), "--argv0", p.argv[0], p.file, ...p.argv.slice(1)]]; };
   // ("node": a script of the case's, on this node, in both modes: a client of the tool's server; a command with a "/":
-  // a file the case made)
-  const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : cmd.includes("/") ? [join(cwd, cmd), args, cmd] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+  // a file the case made. An abi wasix-lite command in host mode: its wasm spawned, which the host's light WASI runner
+  // takes, with its sockets and processes, the manifest's
+  // variables added.)
+  const wasixHost = globalThis[Symbol.for("webpod.host")]?.caps?.wasixLite;
+  const wasix = (p) => [p.file, p.argv.slice(1), p.argv[0], p.env];
+  const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : cmd.includes("/") ? [join(cwd, cmd), args, cmd] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : wasixHost && plan([cmd, ...args], cwd).wasix ? wasix(plan([cmd, ...args], cwd)) : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
   // (native: the native build's commands first on PATH, as the package's are in a pod, for what a tool runs by name)
   const env = { ...process.env, PWD: cwd, ...caseEnv, ...(mode === "native" ? { PATH: join(here, "native") + ":" + process.env.PATH } : {}) };
   // A command's process group, what it started too (php -S of a php), ends with it (not in webpod's host: no groups).
   const group = !globalThis[Symbol.for("webpod.wasm.module")];
   const reap = (p) => { if (group) try { process.kill(-p.pid, "SIGKILL"); } catch {} };
   const run = (cmdline, input) => new Promise((ok, no) => {
-    const [file, argv, argv0] = command(cmdline);
-    const p = spawn(file, argv, { argv0, cwd, env, detached: group, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    const [file, argv, argv0, own] = command(cmdline);
+    const p = spawn(file, argv, { argv0, cwd, env: { ...env, ...own }, detached: group, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
     const out = [], err = [];
     p.stdout.on("data", (d) => out.push(d));
     p.stderr.on("data", (d) => err.push(d));
@@ -105,8 +109,8 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   }
   // serve: the server, up once its port takes a connection (60 s at most).
   const start = async () => {
-    const [file, argv, argv0] = command(c.serve.cmd);
-    server = spawn(file, argv, { argv0, cwd, env, detached: group, stdio: ["ignore", "pipe", "pipe"] });
+    const [file, argv, argv0, own] = command(c.serve.cmd);
+    server = spawn(file, argv, { argv0, cwd, env: { ...env, ...own }, detached: group, stdio: ["ignore", "pipe", "pipe"] });
     server.stdout.on("data", (d) => { serverOut += d; });
     server.stderr.on("data", (d) => { serverOut += d; });
     const exited = new Promise((ok) => server.on("exit", (code) => ok(code)));
