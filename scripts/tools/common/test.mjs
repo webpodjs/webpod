@@ -6,6 +6,7 @@
 // <out> is scripts/tools/build.sh's, with --native (<out>/pkg/<tool>, <out>/native/<tool>). Cases that read stdin are
 // left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them), and so are those that start a
 // shell ("shell": true) or the guest's programs (guest: true: sh, cat): the harness has no guest to run them.
+// hostOnly ones (what only host mode does as natively: its host processes with the wasm) are only the project's.
 // TOOLS_ONLY=<case>,<case>: those.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -51,7 +52,8 @@ if (meta.testRunner === "wasmtime") {
   env.CASE_WASMTIME = join(cache, "wasmtime-v" + v + "-" + arch + "-linux", "wasmtime");
 }
 let failed = 0;
-for (const c of spec.cases) {
+const cases = spec.cases.filter((c) => !c.hostOnly);
+for (const c of cases) {
   const run = (mode) => {
     const t0 = Date.now();
     const r = spawnSync(process.execPath, ["case.mjs", mode, c.name], { cwd: dir, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
@@ -77,5 +79,5 @@ for (const c of spec.cases) {
     + (vok ? "" : "\n  verify " + JSON.stringify(wv).slice(0, 1500) + "\n  native " + JSON.stringify(nv).slice(0, 1500)));
 }
 rmSync(dir, { recursive: true, force: true });
-console.log(tool + ": " + (spec.cases.length - failed) + "/" + spec.cases.length + " cases as native");
+console.log(tool + ": " + (cases.length - failed) + "/" + cases.length + " cases as native" + (cases.length < spec.cases.length ? " (" + (spec.cases.length - cases.length) + " host-only left out)" : ""));
 process.exitCode = failed ? 1 : 0;

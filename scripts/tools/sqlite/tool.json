@@ -21,7 +21,7 @@
   ],
   "notes": [
     "The shell of the release's amalgamation with the options its configure gives the shell (FTS4, R-Tree, DBSTAT, the bytecode and statement tables, `.archive` with zlib, ...) and FTS5; single-threaded (SQLITE_THREADSAFE=0), no loadable extensions.",
-    "File locking is SQLite's own for WASI, the dot-file lock (`<db>.lock`): no WAL mode (it needs shared memory), and processes that lock with POSIX locks (a native sqlite3 in the guest) do not see it. webpod's host processes (node:sqlite, better-sqlite3) take the same lock.",
+    "File locking is SQLite's own for WASI, the dot-file lock (`<db>.lock`): no WAL mode (it needs shared memory), and processes that lock with POSIX locks (a native sqlite3 in the guest) do not see it. webpod's host processes (node:sqlite, better-sqlite3) take the same lock. On webpod's host, where the runner names the process (`WEBPOD_LOCK_OWNER`), the lock is a symbolic link to its owner, as host processes make theirs (lock-owner.c): they wait for it however long its transaction, and take it over once its process is gone (killed); elsewhere it is SQLite's own directory.",
     "No line editing (no readline), and no `.system`, `.shell`, `.once -e` or `.excel` (no processes: they report that they failed)."
   ],
   "webpod": {

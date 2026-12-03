@@ -1,7 +1,8 @@
 {
   "files": {
     "schema.sql": "create table people(id integer primary key, name text not null, score real);\ninsert into people(name, score) values ('ann', 9.5), ('bob', 7), ('Ćeslav', 8.25);\ncreate index people_score on people(score);\n",
-    "data.csv": "id,name,score\n1,ann,9.5\n2,bob,7\n3,\"c, d\",8\n"
+    "data.csv": "id,name,score\n1,ann,9.5\n2,bob,7\n3,\"c, d\",8\n",
+    "hostlock.cjs": "// The shell and node:sqlite on one database at once (T297): the shell holds a write transaction for longer than host\n// mode gives a lock that names no owner (10 s), and node:sqlite's writes are refused all along, then go in once it has\n// committed; the shell killed in a transaction, node:sqlite's next write goes in at once, what it left rolled back.\n// The shell is this case's: native/sqlite3, or the package's as case.mjs runs it (wasm-run), from the case's directory.\nconst { spawn } = require(\"child_process\");\nconst { basename, join, resolve } = require(\"path\");\nconst { DatabaseSync } = require(\"node:sqlite\");\nconst dir = process.cwd(), root = resolve(dir, \"../..\"), mode = basename(resolve(dir, \"..\")).slice(5), name = basename(dir);\nconst cmd = (args) => mode === \"native\" ? [join(root, \"native\", \"sqlite3\"), args, \"sqlite3\"] : [process.execPath, [join(root, \"case.mjs\"), \"wasm-run\", name, JSON.stringify([\"sqlite3\", ...args])], undefined];\n// a shell on a pipe: each statement sent once it has answered the one before\nfunction shell(args) {\n  const [file, argv, argv0] = cmd(args);\n  const p = spawn(file, argv, { argv0, stdio: [\"pipe\", \"pipe\", \"pipe\"] });\n  let out = \"\", err = \"\", waiting = null;\n  p.stdout.on(\"data\", (d) => { out += d; if (waiting && waiting.until.test(out)) { const w = waiting; waiting = null; w.ok(); } });\n  p.stderr.on(\"data\", (d) => (err += d));\n  p.stdin.on(\"error\", () => {});\n  const exited = new Promise((ok) => p.on(\"exit\", (code, signal) => ok(signal ?? code)));\n  return {\n    send: (sql, until) => new Promise((ok) => { waiting = { until, ok }; p.stdin.write(sql); }),\n    end: async () => { p.stdin.end(); console.log(\"shell: exit \" + (await exited) + (err ? \", \" + err.trim() : \"\")); },\n    kill: async () => { p.kill(\"SIGKILL\"); console.log(\"shell: \" + (await exited)); },\n  };\n}\nconst write = (v) => {\n  const db = new DatabaseSync(\"h.db\", { timeout: 0 });\n  try { db.exec(\"INSERT INTO t VALUES (\" + v + \")\"); return \"inserted \" + v; } catch (e) { return e.message; } finally { db.close(); }\n};\nconst rows = () => {\n  const db = new DatabaseSync(\"h.db\", { timeout: 0 });\n  try { return db.prepare(\"SELECT group_concat(a) AS a FROM (SELECT a FROM t ORDER BY a)\").get().a; } finally { db.close(); }\n};\nconst ready = \"SELECT 'ready';\\n\", READY = /^ready$/m;\n(async () => {\n  const db = new DatabaseSync(\"h.db\");\n  db.exec(\"CREATE TABLE t (a)\");\n  db.close();\n  let s = shell([\"h.db\"]);\n  await s.send(\"BEGIN IMMEDIATE;\\nINSERT INTO t VALUES (1);\\n\" + ready, READY);\n  console.log(\"in the shell's transaction:\", write(2));\n  await new Promise((ok) => setTimeout(ok, 11000));\n  console.log(\"11 s later:\", write(3));\n  await s.send(\"COMMIT;\\nSELECT 'committed';\\n\", /^committed$/m);\n  console.log(\"after its commit:\", write(4));\n  await s.end();\n  console.log(\"rows:\", rows());\n  s = shell([\"h.db\"]);\n  await s.send(\"BEGIN IMMEDIATE;\\nINSERT INTO t VALUES (5);\\n\" + ready, READY);\n  console.log(\"in the shell's transaction:\", write(6));\n  await s.kill();\n  console.log(\"the shell killed:\", write(7));\n  console.log(\"rows:\", rows());\n})();\n"
   },
   "cases": [
     {
@@ -267,6 +268,14 @@
       "cmd": [
         "sqlite3",
         "t.db"
+      ]
+    },
+    {
+      "name": "host-lock",
+      "hostOnly": true,
+      "cmd": [
+        "node",
+        "hostlock.cjs"
       ]
     }
   ]
