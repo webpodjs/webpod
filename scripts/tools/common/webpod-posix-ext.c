@@ -1,8 +1,8 @@
 /* The rest of webpod-posix (webpod-posix.c: system()), for the programs that call more of POSIX than wasi-libc has and
  * are built with its declarations (common/include: webpod-posix.h, pwd.h, grp.h, sys/wait.h, termios.h): the answers
  * of a single-user system (root) without processes, signals from outside, timers or a terminal, never a pretended
- * success. Its own archive member: programs that only call system() link what they did. The parent's id, kill,
- * signals and timers are another's (webpod-posix-sig.c). */
+ * success. Its own archive member: programs that only call system() link what they did. The parent's id, waitpid,
+ * kill, signals and timers are another's (webpod-posix-sig.c). */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -76,8 +76,6 @@ int execv(const char *path, char *const argv[]) { return execve(path, argv, NULL
 int execvp(const char *file, char *const argv[]) { return execve(file, argv, NULL); }
 int execl(const char *path, const char *arg, ...) { (void)arg; return execve(path, NULL, NULL); }
 int execlp(const char *file, const char *arg, ...) { (void)arg; return execve(file, NULL, NULL); }
-pid_t waitpid(pid_t pid, int *status, int options) { (void)pid; (void)status; (void)options; errno = ECHILD; return -1; }
-pid_t wait(int *status) { return waitpid(-1, status, 0); }
 #undef chdir
 int webpod_chdir(const char *path) {
   char *real = realpath(path, NULL);

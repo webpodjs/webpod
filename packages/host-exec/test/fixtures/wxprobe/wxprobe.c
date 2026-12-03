@@ -6,18 +6,25 @@
  *                          sigmask, alarm, itimer: print, exit 0;
  *                          resethand (dies of SIGUSR2), sigpipe (dies of SIGPIPE), term (dies of SIGTERM),
  *                          ignored (exit 0: what the parent ignored stays ignored; run with SIGINT ignored)
+ *   step 2 (processes):    spawn, spawn-pipe, spawn-stdin, spawn-stderr, spawn-open, spawn-cwd, spawn-env,
+ *                          spawn-exit, spawn-notfound, wait-any, wait-nohang, kill-child, spawn-sigdisp: children of
+ *                          wxprobe itself (WXPROBE_SELF, else argv[0]: its child-* subcommands); system, popen: of
+ *                          /bin/sh. Print, exit 0.
  * Errors are printed by name (WASI's errno numbers are not Linux's). It runs in a directory of its own (it writes
  * files there: wx-*). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -34,6 +41,9 @@ static const char *ename(int e) {
     case EEXIST: return "EEXIST";
     case ESRCH: return "ESRCH";
     case EMFILE: return "EMFILE";
+    case ECHILD: return "ECHILD";
+    case ENOEXEC: return "ENOEXEC";
+    case EACCES: return "EACCES";
     default: return "E?";
   }
 }
@@ -472,14 +482,317 @@ static int t_ignored(void) {
   return 0;
 }
 
+
+/* step 2: processes. The children are wxprobe's own child-* subcommands (a wasm child on the runner, the same program
+ * natively), /bin/sh's for system and popen. */
+extern char **environ;
+static const char *self;
+static int child_main(int argc, char **argv) {
+  const char *c = argv[1] + 6;
+  if (!strcmp(c, "echo")) {
+    for (int i = 2; i < argc; i++) printf("%s%s", argv[i], i + 1 < argc ? " " : "");
+    printf("\n");
+  } else if (!strcmp(c, "cat")) {
+    char b[512];
+    ssize_t n;
+    while ((n = read(0, b, sizeof b)) > 0) write(1, b, n);
+  } else if (!strcmp(c, "stderr")) {
+    fprintf(stderr, "%s\n", argc > 2 ? argv[2] : "");
+  } else if (!strcmp(c, "exit")) {
+    return argc > 2 ? atoi(argv[2]) : 0;
+  } else if (!strcmp(c, "pwd")) {
+    char b[512];
+    printf("%s\n", getcwd(b, sizeof b) ? b : "?");
+  } else if (!strcmp(c, "env")) {
+    const char *v = argc > 2 ? getenv(argv[2]) : NULL;
+    printf("%s\n", v ? v : "<unset>");
+  } else if (!strcmp(c, "sleep")) {
+    struct timespec t = {atoi(argv[2]) / 1000, (atoi(argv[2]) % 1000) * 1000000};
+    nanosleep(&t, NULL);
+  } else if (!strcmp(c, "sigint")) {
+    raise(SIGINT);
+    printf("survived\n");
+  } else {
+    return 2;
+  }
+  return 0;
+}
+
+/* a child of wxprobe's: child-<what> with its arguments, the file actions fa, the attributes attr */
+static pid_t child(const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr, char *const *envp, const char *what, ...) {
+  char *argv[8] = {(char *)self};
+  char name[32];
+  snprintf(name, sizeof name, "child-%s", what);
+  argv[1] = name;
+  va_list ap;
+  va_start(ap, what);
+  for (int i = 2; i < 7 && (argv[i] = va_arg(ap, char *)); i++);
+  va_end(ap);
+  pid_t pid = -1;
+  int e = strchr(self, '/') ? posix_spawn(&pid, self, fa, attr, argv, envp ? envp : environ)
+                            : posix_spawnp(&pid, self, fa, attr, argv, envp ? envp : environ);
+  if (e) {
+    printf("spawn %s: %s\n", what, ename(e));
+    return -1;
+  }
+  return pid;
+}
+static void show_status(const char *label, pid_t pid) {
+  int st = 0;
+  pid_t r = waitpid(pid, &st, 0);
+  if (r != pid) SAY("%s: waitpid %ld %s\n", label, (long)r, ename(errno));
+  else if (WIFEXITED(st)) SAY("%s: exit %d\n", label, WEXITSTATUS(st));
+  else if (WIFSIGNALED(st)) SAY("%s: signal %d\n", label, WTERMSIG(st));
+  else SAY("%s: status %#x\n", label, st);
+}
+static char *drain(int fd) {
+  static char b[4096];
+  size_t n = 0;
+  ssize_t r;
+  while (n < sizeof b - 1 && (r = read(fd, b + n, sizeof b - 1 - n)) > 0) n += r;
+  b[n] = 0;
+  return b;
+}
+/* a child's output through a pipe on its fd (1 or 2) */
+static pid_t piped(int to, int *out, const char *what, const char *arg) {
+  int p[2];
+  pipe(p);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, p[1], to);
+  posix_spawn_file_actions_addclose(&fa, p[0]);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  pid_t pid = child(&fa, NULL, NULL, what, arg, (char *)0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[1]);
+  *out = p[0];
+  return pid;
+}
+
+static int t_spawn(void) {
+  fflush(stdout);
+  pid_t pid = child(NULL, NULL, NULL, "echo", "a", "b", (char *)0);
+  SAY("a pid: %d\n", pid > 0);
+  show_status("echo", pid);
+  return 0;
+}
+
+static int t_spawn_pipe(void) {
+  int r;
+  pid_t pid = piped(1, &r, "echo", "piped");
+  SAY("got: %s", drain(r));
+  close(r);
+  show_status("echo", pid);
+  return 0;
+}
+
+static int t_spawn_stderr(void) {
+  int r;
+  pid_t pid = piped(2, &r, "stderr", "oops");
+  SAY("got: %s", drain(r));
+  close(r);
+  show_status("stderr", pid);
+  return 0;
+}
+
+static int t_spawn_stdin(void) {
+  int in[2], out[2];
+  pipe(in);
+  pipe(out);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+  posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+  posix_spawn_file_actions_addclose(&fa, in[0]);
+  posix_spawn_file_actions_addclose(&fa, in[1]);
+  posix_spawn_file_actions_addclose(&fa, out[0]);
+  posix_spawn_file_actions_addclose(&fa, out[1]);
+  pid_t pid = child(&fa, NULL, NULL, "cat", (char *)0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(in[0]);
+  close(out[1]);
+  write(in[1], "line1\nline2\n", 12);
+  close(in[1]);
+  SAY("cat gave back: %s", drain(out[0]));
+  close(out[0]);
+  show_status("cat", pid);
+  return 0;
+}
+
+static int t_spawn_open(void) {
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 1, "wx-spawn-out", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  pid_t pid = child(&fa, NULL, NULL, "echo", "to", "the", "file", (char *)0);
+  posix_spawn_file_actions_destroy(&fa);
+  show_status("echo", pid);
+  SAY("file: %s", slurp("wx-spawn-out"));
+  return 0;
+}
+
+static int t_spawn_cwd(void) {
+  char start[512], want[512];
+  getcwd(start, sizeof start);
+  mkdir("wx-sub", 0755);
+  chdir("wx-sub");
+  getcwd(want, sizeof want);
+  int r;
+  pid_t pid = piped(1, &r, "pwd", NULL);
+  char *got = drain(r);
+  close(r);
+  got[strcspn(got, "\n")] = 0;
+  SAY("the child starts in getcwd(): %d\n", !strcmp(got, want));
+  show_status("pwd", pid);
+  posix_spawn_file_actions_t fa;
+  int p[2];
+  pipe(p);
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addchdir_np(&fa, "..");
+  posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+  posix_spawn_file_actions_addclose(&fa, p[0]);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  pid = child(&fa, NULL, NULL, "pwd", (char *)0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[1]);
+  got = drain(p[0]);
+  close(p[0]);
+  got[strcspn(got, "\n")] = 0;
+  SAY("addchdir_np(\"..\"): %d\n", !strcmp(got, start));
+  show_status("pwd", pid);
+  return 0;
+}
+
+static int t_spawn_env(void) {
+  int r;
+  char *only[] = {"WX=1", NULL};
+  int p[2];
+  pipe(p);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+  posix_spawn_file_actions_addclose(&fa, p[0]);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  pid_t pid = child(&fa, NULL, only, "env", "WX", (char *)0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[1]);
+  SAY("its own environment: %s", drain(p[0]));
+  close(p[0]);
+  show_status("env", pid);
+  setenv("WX2", "two", 1);
+  pid = piped(1, &r, "env", "WX2");
+  SAY("the process's: %s", drain(r));
+  close(r);
+  show_status("env", pid);
+  return 0;
+}
+
+static int t_spawn_exit(void) {
+  show_status("exit 7", child(NULL, NULL, NULL, "exit", "7", (char *)0));
+  show_status("exit 0", child(NULL, NULL, NULL, "exit", "0", (char *)0));
+  return 0;
+}
+
+static int t_spawn_notfound(void) {
+  pid_t pid;
+  char *argv[] = {"wx-no-such-command", NULL};
+  SAY("posix_spawnp of nothing on PATH: %s\n", ename(posix_spawnp(&pid, "wx-no-such-command", NULL, NULL, argv, environ)));
+  SAY("posix_spawn of no file: %s\n", ename(posix_spawn(&pid, "/wx-no-such-dir/x", NULL, NULL, argv, environ)));
+  return 0;
+}
+
+static int t_wait_any(void) {
+  child(NULL, NULL, NULL, "exit", "4", (char *)0);
+  child(NULL, NULL, NULL, "exit", "5", (char *)0);
+  int a = 0, b = 0;
+  wait(&a);
+  wait(&b);
+  int x = WEXITSTATUS(a), y = WEXITSTATUS(b);
+  SAY("both: %d %d\n", x < y ? x : y, x < y ? y : x);
+  SHOW("then none", wait(&a));
+  SHOW("waitpid of no child", waitpid(12345, &a, 0));
+  return 0;
+}
+
+static int t_wait_nohang(void) {
+  pid_t pid = child(NULL, NULL, NULL, "sleep", "300", (char *)0);
+  int st;
+  SHOW("WNOHANG while it runs", waitpid(pid, &st, WNOHANG));
+  SAY("then: %d\n", waitpid(pid, &st, 0) == pid);
+  SAY("exit %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  return 0;
+}
+
+static int t_kill_child(void) {
+  pid_t pid = child(NULL, NULL, NULL, "sleep", "5000", (char *)0);
+  struct timespec t = {0, 100 * 1000000};
+  nanosleep(&t, NULL);
+  SHOW("kill SIGTERM", kill(pid, SIGTERM));
+  show_status("sleep", pid);
+  return 0;
+}
+
+static int t_spawn_sigdisp(void) {
+  signal(SIGINT, SIG_IGN);
+  int r;
+  pid_t pid = piped(1, &r, "sigint", NULL);
+  SAY("SIGINT ignored, the child: %s", drain(r));
+  close(r);
+  show_status("sigint", pid);
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  sigset_t def;
+  sigemptyset(&def);
+  sigaddset(&def, SIGINT);
+  posix_spawnattr_setsigdefault(&attr, &def);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+  pid = child(NULL, &attr, NULL, "sigint", (char *)0);
+  posix_spawnattr_destroy(&attr);
+  show_status("POSIX_SPAWN_SETSIGDEF SIGINT", pid);
+  return 0;
+}
+
+static int t_system(void) {
+  fflush(stdout);
+  int st = system("exit 7");
+  SAY("system exit 7: %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  st = system("echo from-sh");
+  SAY("system echo: exit %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  SAY("system(NULL): %d\n", system(NULL) != 0);
+  return 0;
+}
+
+static int t_popen(void) {
+  FILE *f = popen("echo from-popen", "r");
+  char line[128] = {0};
+  if (f && fgets(line, sizeof line, f)) SAY("read: %s", line);
+  SAY("pclose: %d\n", f ? pclose(f) : -1);
+  f = popen("cat > wx-popen-w", "w");
+  if (f) fputs("written\n", f);
+  SAY("pclose: %d\n", f ? pclose(f) : -1);
+  SAY("file: %s", slurp("wx-popen-w"));
+  f = popen("exit 3", "r");
+  int st = f ? pclose(f) : -1;
+  SAY("pclose of exit 3: %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  errno = 0;
+  int refused = popen("true", "x") == NULL;
+  SAY("popen mode x: %d %s\n", refused, ename(errno));
+  return 0;
+}
+
 int main(int argc, char **argv) {
   static const struct { const char *name; int (*run)(void); } tests[] = {
     {"dup", t_dup}, {"dup2", t_dup2}, {"dup3", t_dup3}, {"fcntl", t_fcntl}, {"pipe", t_pipe}, {"pipe2", t_pipe2},
     {"pipe-full", t_pipe_full}, {"poll", t_poll}, {"cwd", t_cwd}, {"ids", t_ids}, {"signal", t_signal},
     {"sigaction", t_sigaction}, {"sigmask", t_sigmask}, {"alarm", t_alarm}, {"itimer", t_itimer},
     {"resethand", t_resethand}, {"sigpipe", t_sigpipe}, {"term", t_term}, {"ignored", t_ignored},
+    {"spawn", t_spawn}, {"spawn-pipe", t_spawn_pipe}, {"spawn-stdin", t_spawn_stdin}, {"spawn-stderr", t_spawn_stderr},
+    {"spawn-open", t_spawn_open}, {"spawn-cwd", t_spawn_cwd}, {"spawn-env", t_spawn_env}, {"spawn-exit", t_spawn_exit},
+    {"spawn-notfound", t_spawn_notfound}, {"wait-any", t_wait_any}, {"wait-nohang", t_wait_nohang},
+    {"kill-child", t_kill_child}, {"spawn-sigdisp", t_spawn_sigdisp}, {"system", t_system}, {"popen", t_popen},
   };
   setvbuf(stdout, NULL, _IOLBF, 0);
+  self = getenv("WXPROBE_SELF") ? getenv("WXPROBE_SELF") : argv[0];
+  if (argc > 1 && !strncmp(argv[1], "child-", 6)) return child_main(argc, argv);
   for (size_t i = 0; argc > 1 && i < sizeof tests / sizeof *tests; i++)
     if (!strcmp(argv[1], tests[i].name)) return tests[i].run();
   fprintf(stderr, "wxprobe: unknown subcommand %s\n", argc > 1 ? argv[1] : "(none)");
