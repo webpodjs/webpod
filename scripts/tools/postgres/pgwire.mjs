@@ -1,5 +1,5 @@
 // A PostgreSQL frontend/backend protocol client (version 3, the simple query protocol) for psql: startup with
-// trust, cleartext or MD5 password authentication, queries and their results, errors and notices.
+// trust, cleartext or MD5 password authentication, queries and their results, errors and notices, COPY's data.
 import { createHash } from "node:crypto";
 import net from "node:net";
 
@@ -46,10 +46,15 @@ export async function connect({ host = "127.0.0.1", port = 5432, user = "postgre
     else if (t === "E") throw new PgError(fields(body));
     else if (t === "Z") break;
   }
+  let status = "I";
   return {
     parameters,
-    // sql's results, in order: { command, fields: [{ name, type }], rows: [[text | null]] } or { error } or { notice }.
-    async query(sql) {
+    // the transaction status of the last ReadyForQuery: I, T (in a transaction) or E (a failed one)
+    get status() { return status; },
+    // sql's results, in order: { command, fields: [{ name, type }], rows: [[text | null]] } or { error } or { notice };
+    // a COPY TO STDOUT's { command, copyOut: [its data's chunks] }. A COPY FROM STDIN's data is copy.in()'s chunks
+    // (its error: a CopyFail).
+    async query(sql, copy = {}) {
       msg("Q", cstr(sql));
       const out = [];
       let cur = null;
@@ -68,13 +73,36 @@ export async function connect({ host = "127.0.0.1", port = 5432, user = "postgre
         else if (t === "E") { out.push({ error: fields(body) }); cur = null; }
         else if (t === "N") out.push({ notice: fields(body) });
         else if (t === "S") { const e = body.indexOf(0); parameters[body.toString("utf8", 0, e)] = body.toString("utf8", e + 1, body.length - 1); }
-        else if (t === "Z") return { results: out, status: String.fromCharCode(body[0]) };
-        else if (t === "G") { msg("f", cstr("COPY from stdin is not supported by this psql")); }
-        else if (t === "H") { cur = { copy: [] }; }
-        else if (t === "d" && cur?.copy) cur.copy.push(Buffer.from(body));
+        else if (t === "Z") { status = String.fromCharCode(body[0]); return { results: out, status }; }
+        else if (t === "G") {
+          let data;
+          try { data = await (copy.in?.() ?? []); } catch (e) { msg("f", cstr(String(e?.message ?? e))); continue; }
+          for (const d of data) msg("d", Buffer.from(d));
+          msg("c", Buffer.alloc(0));
+        }
+        else if (t === "H") cur = { copyOut: [] };
+        else if (t === "d" && cur?.copyOut) cur.copyOut.push(Buffer.from(body));
         else if (t === "c") {}
       }
     },
     close() { if (!closed) { msg("X", Buffer.alloc(0)); sock.end(); } },
+  };
+}
+
+// PGlite is one backend for every connection (pgserve.mjs): a session's settings and SQL PREPAREs stay for the others.
+// What a client's session set, put back at its end as a postgres's session ends them: keepSession(pg) when it begins,
+// the function it gives when it ends (its transaction first rolled back, as a postgres does at a disconnect).
+export async function keepSession(pg) {
+  const SETTINGS = "SELECT name, setting FROM pg_catalog.pg_settings WHERE context IN ('user', 'superuser')";
+  const PREPARED = "SELECT name FROM pg_catalog.pg_prepared_statements WHERE from_sql";
+  const rows = async (sql) => (await pg.query(sql)).results.find((r) => r.rows)?.rows ?? [];
+  const settings = new Map(await rows(SETTINGS)), prepared = new Set((await rows(PREPARED)).map((r) => r[0]));
+  const lit = (v) => "'" + String(v).replaceAll("'", "''") + "'";
+  return async () => {
+    if (pg.status !== "I") await pg.query("ROLLBACK");
+    for (const [name, setting] of await rows(SETTINGS)) {
+      if (settings.has(name) && settings.get(name) !== setting) await pg.query("SELECT pg_catalog.set_config(" + lit(name) + ", " + lit(settings.get(name)) + ", false)");
+    }
+    for (const [name] of await rows(PREPARED)) if (!prepared.has(name)) await pg.query("DEALLOCATE \"" + name.replaceAll("\"", "\"\"") + "\"");
   };
 }
