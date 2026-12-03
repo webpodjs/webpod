@@ -115,7 +115,10 @@ test('hostExec in a tab that does not hold the workspace: node in the guest, on 
 // default dataSize and that of every image's boot snapshot: it was one allocation of 2^31 bytes, past wasm32's isize::MAX,
 // and the FS Worker panicked ("RuntimeError: unreachable"). It is sparse now: memory for what the guest writes.
 const GIB2 = 2 ** 31;
-const fsMemory = (page: Page) => page.evaluate(() => (window as any).__fsStats().then((s: { wasmBytes: number }) => s.wasmBytes) as Promise<number>);
+// (0.2.x's FS Worker has no wasmBytes in its stats's: there the boot and the writes are the check, which failed
+// before: the Worker panicked)
+const fsMemory = (page: Page) => page.evaluate(() => (window as any).__fsStats().then((s: { wasmBytes?: number }) => s.wasmBytes ?? null) as Promise<number | null>);
+const mib = (n: number | null) => (n === null ? 'n/a' : (n / 2 ** 20).toFixed(0));
 
 test('a second tab of a pod with a 2 GiB data disk: in memory, sparse', async ({ context, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
@@ -134,8 +137,8 @@ test('a second tab of a pod with a 2 GiB data disk: in memory, sparse', async ({
   const before = await fsMemory(b);
   expect(await sh(b, 'dd if=/dev/urandom of=/var/big bs=1M count=32 2>/dev/null && md5sum /var/big > /tmp/big.md5 && sync && echo 3 > /proc/sys/vm/drop_caches && md5sum /var/big | cmp - /tmp/big.md5 && wc -c < /var/big')).toBe('33554432');
   const after = await fsMemory(b);
-  console.log(browserName, `second tab's FS Worker: ${(before / 2 ** 20).toFixed(0)} MiB of wasm memory, ${(after / 2 ** 20).toFixed(0)} MiB after 32 MiB written`);
-  expect(after).toBeLessThan(512 * 2 ** 20);
+  console.log(browserName, `second tab's FS Worker: ${mib(before)} MiB of wasm memory, ${mib(after)} MiB after 32 MiB written`);
+  if (after !== null) expect(after).toBeLessThan(512 * 2 ** 20);
   await b.evaluate(() => (window as any).__pod.dispose());
   await a.evaluate(() => (window as any).__pod.dispose());
 });
@@ -150,7 +153,7 @@ test('dataBackend "memory" with a 2 GiB data disk boots, sparse', async ({ page,
   const out = await sh(page, 'dd if=/dev/zero of=/var/zero bs=1M count=64 2>/dev/null; dd if=/dev/urandom of=/var/rand bs=1M count=16 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches; cat /var/zero /var/rand | wc -c');
   expect(out).toBe('83886080');
   const after = await fsMemory(page);
-  console.log(browserName, `FS Worker with a 2 GiB disk in memory: ${(before / 2 ** 20).toFixed(0)} MiB of wasm memory, ${(after / 2 ** 20).toFixed(0)} MiB after 80 MiB written (64 of zeros)`);
-  expect(after).toBeLessThan(512 * 2 ** 20);
+  console.log(browserName, `FS Worker with a 2 GiB disk in memory: ${mib(before)} MiB of wasm memory, ${mib(after)} MiB after 80 MiB written (64 of zeros)`);
+  if (after !== null) expect(after).toBeLessThan(512 * 2 ** 20);
   await page.evaluate(() => (window as any).__pod.dispose());
 });
