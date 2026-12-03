@@ -45,6 +45,11 @@ every commit.
   surrogate as U+FFFD, in every `v8.deserialize` of host processes: worker_threads messages, child_process's
   advanced serialization, `v8.deserialize` itself. They are the bytes' and code units' chars now, as V8's.
 
+- **Host processes: a typed array over a SharedArrayBuffer in a worker_threads message is shared**:
+  such a view (an `Int32Array` for `Atomics`, a `DataView`) came to the other thread as a copy of plain memory, so
+  what one thread stored the other never saw. It shares the memory now, as node's, but on Firefox, where it is still
+  a copy (Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes).
+
 - **`pod.fetch` and previews: header values and reason phrases with a byte from 0x80**: the net Worker
   decoded a guest server's header values as UTF-8, so one with a byte from 0x80 (a `Content-Disposition`'s
   `filename="..."` in UTF-8 as it is, a latin1 value) was no ByteString: `pod.fetch` and the preview worker dropped
