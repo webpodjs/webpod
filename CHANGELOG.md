@@ -359,6 +359,14 @@ every commit.
 
 ### Fixed
 
+- **WebKit: the engine's memory no longer grows with the guest's work**: a vCPU thread's garbage was never
+  collected (JavaScriptCore counts the engine's shared wasm memory in each engine thread's heap size, so its collections
+  were gigabytes of allocation apart), and it made plenty: TB regions were built in JavaScript arrays, and TCI's calls of
+  the Int128 helpers (every 128-bit guest access, SSE loads and stores) went through libffi's JavaScript. Three `npm ci`
+  of an Angular app in one pod (install scripts included) left the engine's Workers at 1.35 GB, now 0.56 GB (WebKit; three runs each), as fast.
+  `tb-regions.js` writes into buffers it reuses (the modules are the same bytes), and
+  `patches/0010-tci-direct-i128.patch` calls those helpers directly.
+
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory
