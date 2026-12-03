@@ -604,6 +604,14 @@ every commit.
 
 ### Fixed
 
+- **Host processes: `worker.terminate()` stops the thread before it resolves**: a thread that does not
+  return to its event loop (a tight loop) went on running after `await worker.terminate()`, 2 s in Chromium (which ends
+  such a Worker by force only then), some ms in Firefox and WebKit, and changed what it shares with others meanwhile
+  (a SharedArrayBuffer counter kept going); thread pools that cancel a task by terminating its thread (tinypool,
+  piscina) saw it. A thread now runs holding a Web Lock of its own, which its parent takes before the 'exit'. A thread
+  terminated before it ran exits with 0, as node's, and no longer starts later: the SDK started one whose end came while
+  its Worker still booted, which then held a `maxThreads` slot until its process ended.
+
 - **Host processes: node-gyp-build's install tests stay on the host**: the install script of
   bufferutil, utf-8-validate, msgpackr-extract and the other node-gyp-build packages loads the package's prebuild to see
   that it loads, which a host process cannot (no substitute), so the test ran again in the guest: a guest node for each
