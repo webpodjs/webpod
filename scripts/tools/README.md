@@ -92,8 +92,8 @@ ports are the pod's).
   the real path (wasi-libc keeps `..` in getcwd).
 - **`common/webpod-wasix-*.c`** (`libwebpod-wasix.a`, `$WEBPOD_WASIX_LIBS`): for a program of wasix-lite (host-exec's
   runner of WASIX's `wasix_32v1` subset, docs/design/wasix-lite.md), what WASI preview 1 lacks on its imports:
-  `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, a `chdir` the
-  runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
+  `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, `getuid` and the
+  other ids (root's), a `chdir` the runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
   the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux;
   `posix_spawn`, `posix_spawnp` (the child starts in `getcwd()`; its file actions; what is ignored stays ignored),
   `waitpid`, `wait`, `system` and `popen` (`/bin/sh -c`: the guest's shell) on the runner's spawn route;
@@ -104,7 +104,9 @@ ports are the pod's).
   mode bits and `access`'s `X_OK` (root's: a file with an x bit) where host mode's runner gives them, in preview 1's
   filestat, which has no mode: the u32 at offset 20, in the padding after `filetype`, is `0x80000000 | (st_mode &
   07777)` (host mode's own extension, not WASIX's; 0 from another runner, Wasmer's or node's, which leaves
-  wasi-libc's answers: no mode bits, `X_OK` granted). Built with `$WEBPOD_WASIX_CFLAGS`
+  wasi-libc's answers: no mode bits, `X_OK` granted); `mmap`, `munmap`, `mprotect` and `msync` (wasi-libc's emulation,
+  a copy in the heap, with `msync`, and a shared writable mapping's writes written back to its file by `msync` and
+  `munmap`: not at once; a program includes `sys/mman.h` with `_WASI_EMULATED_MMAN` defined). Built with `$WEBPOD_WASIX_CFLAGS`
   (`common/wasix-include/`: wasi-libc's headers with what its wasip1 target leaves out: spawn.h, sys/wait.h, popen,
   netdb.h, the socket functions and options; sigset_t as musl's, a nonzero O_CLOEXEC, sockaddr_un's path) and linked
   before `$WEBPOD_POSIX` and `$WASI_LIBS`, whose answers for these it replaces.

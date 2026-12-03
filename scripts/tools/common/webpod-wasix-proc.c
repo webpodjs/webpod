@@ -1,6 +1,6 @@
 /* webpod-wasix: the process on wasix-lite (common/webpod-wasix.h): its id and its parent's (proc_id, proc_parent, as a
- * host process's getpid and getppid), and its working directory, which the runner keeps too (a child's, a path a
- * call of the runner's resolves). */
+ * host process's getpid and getppid), its user and group (root's: the pod's), and its working directory, which the
+ * runner keeps too (a child's, a path a call of the runner's resolves). */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +32,12 @@ pid_t getppid(void) {
   }
   return (pid_t)ppid;
 }
+
+/* (weak: webpod-posix's, the same answers, where a program links it too) */
+__attribute__((weak)) uid_t getuid(void) { return 0; }
+__attribute__((weak)) uid_t geteuid(void) { return 0; }
+__attribute__((weak)) gid_t getgid(void) { return 0; }
+__attribute__((weak)) gid_t getegid(void) { return 0; }
 
 /* chdir (linked with -Wl,--wrap=chdir: WEBPOD_WASIX_LIBS): wasi-libc's, which keeps the libc's cwd (relative paths
  * resolve from it, getcwd returns it), to the directory's real path (wasi-libc's keeps the path as given, "a/.."
