@@ -109,6 +109,11 @@ export interface EngineOptions {
 
 export interface EngineBackend extends AgentBackend {
   readonly host: PodHost;
+  /**
+   * The pod CA's install in the guest (caCertificate, or the net Worker's): its files are there once this resolves (the
+   * hash directory once caSettled does); null without one. Host processes' read-only tree takes them.
+   */
+  readonly caInstalled: Promise<void> | null;
   readonly console: ByteChannel;
   readonly exited: Promise<EngineExit>;
   /** Boot milestones, ms since boot started (also on `host.timeline`). */
@@ -490,6 +495,7 @@ async function bootEngine(
   }
   const hostShares = options.hostShares === true ? (fsAttachment?.hostShares ?? []) : [];
   let caSettled: Promise<string[]> | null = null;
+  let caInstalled: Promise<void> | null = null;
   try {
     // TLS interception: the net Worker's CA unless the caller brings one.
     const caCertificate = options.caCertificate ?? ((await options.net?.caCertificate?.()) || undefined);
@@ -528,6 +534,8 @@ async function bootEngine(
     ]);
     caSettled = ca ? ca.then((r) => r.settled) : null;
     caSettled?.catch(() => {});
+    caInstalled = ca ? ca.then(() => {}) : null;
+    caInstalled?.catch(() => {});
   } catch (e) {
     await host.stop();
     throw e;
@@ -601,6 +609,9 @@ async function bootEngine(
     onAgentRestart: (listener) => ready.onAgentRestart(listener),
     get caSettled() {
       return caSettled;
+    },
+    get caInstalled() {
+      return caInstalled;
     },
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
