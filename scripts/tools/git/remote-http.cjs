@@ -137,17 +137,25 @@ async function readConfig() {
 }
 
 // Credentials (git's http_auth): the URL's user and password, else git credential fill once a server asks (401); a
-// success approves them, a 401 with them rejects them.
-const auth = { fields: null, approved: false };
-{
-  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/@]*)@/.exec(url);
+// success approves them, a 401 with them rejects them. They are the origin's of the URL they are for (auth.origin) and
+// go to it alone, as curl's (no credentials to another host, port or scheme a redirect leads to): after a redirect to
+// another origin they are that URL's (git's credential_from_url), filled for it once it asks.
+const auth = {};
+function authFrom(u) {
+  Object.assign(auth, { fields: null, approved: false, user: undefined, pass: undefined, origin: new URL(u).origin });
+  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/@]*)@/.exec(u);
   if (m) {
     const [user, pass] = m[1].split(":");
     auth.user = decodeURIComponent(user);
     // (a user and password of the URL are approved and rejected as filled ones are: credential helpers keep them)
-    if (pass !== undefined) { auth.pass = decodeURIComponent(pass); auth.fields = [["url", url]]; }
+    if (pass !== undefined) { auth.pass = decodeURIComponent(pass); auth.fields = [["url", u]]; }
   }
 }
+authFrom(url);
+const hasAuth = () => auth.user !== undefined && auth.pass !== undefined;
+// (the extra headers that are credentials, http.<url>.extraHeader's, go to the remote's origin alone, as curl's)
+const configOrigin = new URL(url).origin;
+const credentialHeader = (name) => /^(authorization|proxy-authorization|cookie)$/i.test(name);
 const credentialText = (fields) => fields.map(([k, v]) => k + "=" + v + "\n").join("") + "\n";
 async function credentialFill() {
   const r = await gitText(["credential", "fill"], "url=" + url + "\n\n");
@@ -156,6 +164,7 @@ async function credentialFill() {
   const get = (k) => auth.fields.find(([x]) => x === k)?.[1];
   auth.user = get("username");
   auth.pass = get("password");
+  auth.origin = new URL(url).origin;
 }
 async function credentialApprove() {
   if (auth.approved || !auth.fields) return;
@@ -172,8 +181,11 @@ const agents = { "http:": new http.Agent({ keepAlive: true }), "https:": new htt
 function request(method, target, headers, body) {
   const u = new URL(target);
   const h = { "User-Agent": config.userAgent ?? AGENT, Accept: "*/*", Pragma: "no-cache", ...headers };
-  for (const x of config.extraHeaders) { const i = x.indexOf(":"); if (i > 0) h[x.slice(0, i).trim()] = x.slice(i + 1).trim(); }
-  if (auth.user !== undefined && auth.pass !== undefined) h.Authorization = "Basic " + Buffer.from(auth.user + ":" + auth.pass).toString("base64");
+  for (const x of config.extraHeaders) {
+    const i = x.indexOf(":"), name = x.slice(0, i).trim();
+    if (i > 0 && (u.origin === configOrigin || !credentialHeader(name))) h[name] = x.slice(i + 1).trim();
+  }
+  if (hasAuth() && u.origin === auth.origin) h.Authorization = "Basic " + Buffer.from(auth.user + ":" + auth.pass).toString("base64");
   if (body) h["Content-Length"] = String(body.length);
   const mod = u.protocol === "https:" ? https : http;
   const t0 = Date.now();
@@ -201,12 +213,13 @@ function showHttpMessage(headers, body) {
 }
 
 // The ref advertisement of a service (discover_refs): GET info/refs?service=..., following redirects (the initial request
-// only, http.followRedirects), the base URL then the redirect's.
+// only, http.followRedirects), the base URL then the redirect's. A 401 with credentials is their failure (git's
+// HTTP_NOAUTH), without them a fill: for the redirect's URL once there was one (git's http_request_reauth).
 let lastDiscovery = null;
 async function discoverRefs(service, forPush) {
   if (lastDiscovery?.service === service) return lastDiscovery;
-  const tail = "info/refs" + (url.includes("?") ? "&" : "?") + "service=" + service;
-  let target = url + tail, r;
+  const tail = "info/refs" + (url.includes("?") ? "&" : "?") + "service=" + service, asked = url + tail;
+  let target = asked, r;
   for (let hops = 0; ; hops++) {
     try { r = await request("GET", target, { "Cache-Control": "no-cache" }); } catch (e) { die("unable to access '" + anonymize(url) + "': " + e.message); }
     if ([301, 302, 303, 307, 308].includes(r.status) && r.headers.location && config.followRedirects !== "false" && hops < 20) {
@@ -214,8 +227,12 @@ async function discoverRefs(service, forPush) {
       target = new URL(r.headers.location, target).href;
       continue;
     }
-    if (r.status === 401 && !(auth.user !== undefined && auth.pass !== undefined) && hops < 20) {
+    if (r.status === 401 && !hasAuth() && hops < 20) {
       await readAll(r.res);
+      if (target !== url + tail && target.endsWith(tail)) {
+        url = target.slice(0, -tail.length);
+        authFrom(url);
+      }
       await credentialFill();
       continue;
     }
@@ -228,10 +245,11 @@ async function discoverRefs(service, forPush) {
   if (r.status < 200 || r.status >= 300) { showHttpMessage(r.headers, body); die("unable to access '" + anonymize(url) + "': The requested URL returned error: " + r.status); }
   await credentialApprove();
   if (target !== url + tail) {
-    if (!target.endsWith(tail)) die("unable to update url base from redirection:\n  asked for: " + url + tail + "\n   redirect: " + target);
+    if (!target.endsWith(tail)) die("unable to update url base from redirection:\n  asked for: " + asked + "\n   redirect: " + target);
     url = target.slice(0, -tail.length);
-    if (options.verbosity) warning("redirecting to " + anonymize(url));
+    if (new URL(url).origin !== auth.origin) authFrom(url);
   }
+  if (options.verbosity && !asked.startsWith(url)) warning("redirecting to " + anonymize(url));
   const type = String(r.headers["content-type"] ?? "").split(";")[0].trim();
   if (type !== "application/x-" + service + "-advertisement") die(anonymize(url) + " is not a smart HTTP server: webpod's git has no dumb HTTP transport");
   // "# service=<service>" and what follows up to a flush, then the refs (a v0 advertisement) up to the next flush
@@ -368,7 +386,7 @@ async function postRpc(service, body, gzip, childIn) {
   let r;
   for (let tries = 0; ; tries++) {
     try { r = await request("POST", url + service, headers, payload); } catch (e) { error("RPC failed; " + e.message); return false; }
-    if (r.status === 401 && !(auth.user !== undefined && auth.pass !== undefined) && tries < 2) { await readAll(r.res); await credentialFill(); continue; }
+    if (r.status === 401 && !hasAuth() && tries < 2) { await readAll(r.res); await credentialFill(); continue; }
     break;
   }
   if (r.status !== 200) {
