@@ -320,6 +320,14 @@ async function run(m) {
       env.port1.close();
       ctl.port1.close();
     }
+    else if (op === "threadEnd") {
+      // [op]: starts thread 1 and ends it at once, before its Worker booted (terminate() right after new Worker()).
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      parentPort.postMessage({ type: "thread-end", tid: 1, terminated: true });
+      env.port1.close();
+      ctl.port1.close();
+    }
     else if (op === "wasixThread") {
       // A WASIX program's process: starts its wasm thread, prints what the thread says and its own pid, then
       // ends it (thread-end) unless [op, false].
