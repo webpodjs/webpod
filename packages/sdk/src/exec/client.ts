@@ -10,7 +10,7 @@ import type { PodSnapshots } from "../host/backend.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
-import type { HostExecFallback, HostExecSide, HostExecStatus, HostRunner } from "../host-exec/controller.js";
+import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner } from "../host-exec/controller.js";
 import { type RouteContext, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, readableFromPort, writableToPort } from "./wire.js";
 
@@ -53,10 +53,17 @@ class RemoteHostExec implements HostExecSide {
   readonly #listeners = new Set<(e: HostExecFallback) => void>();
   #state: RemoteHostExecState;
   readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
+  readonly #memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>;
 
-  constructor(state: RemoteHostExecState, setEnabled: (on: boolean) => Promise<RemoteHostExecState>) {
+  constructor(state: RemoteHostExecState, setEnabled: (on: boolean) => Promise<RemoteHostExecState>, memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>) {
     this.#state = state;
     this.#setEnabled = setEnabled;
+    this.#memReport = memReport;
+  }
+
+  /** @internal The execution origin's controller's _memReport. */
+  _memReport(options?: { timeoutMs?: number }): Promise<HostMemReport> {
+    return this.#memReport(options);
   }
 
   get status(): HostExecStatus {
@@ -416,7 +423,11 @@ function remoteBackend(
       }
     : null;
   let timeline = reply.timeline;
-  const hostExec = new RemoteHostExec(reply.hostExec, (on) => call<RemoteHostExecState>("hostExec.enabled", [on]));
+  const hostExec = new RemoteHostExec(
+    reply.hostExec,
+    (on) => call<RemoteHostExecState>("hostExec.enabled", [on]),
+    (options) => call<HostMemReport>("hostExec.memReport", [options ?? {}]),
+  );
   return {
     executionOrigin: frame.url,
     hostExec,

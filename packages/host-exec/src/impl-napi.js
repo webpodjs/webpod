@@ -834,6 +834,22 @@ function napiRsThreads(ctx, threadScript) {
   // and id in the buffer (status 2), for the thread to fetch with a buffer of that size ("__webpod_more__").
   const S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFREG = 0o100000;
   const te = new TextEncoder();
+  // A call whose answer the VFS's directory listings give (P9Vfs.entryType): a path that is not there (ENOENT), readlink
+  // of one that is a file or a directory (EINVAL); null: node's fs is asked. The error as json() would give node's, without
+  // making it: node's has a stack (rolldown's resolver in vite dev's start, about 700 of them at 0.2 ms each, an
+  // lstat of a path that is not there most). Only absolute paths; open only without O_CREAT and for reading.
+  const KNOWN = { lstatSync: "lstat", statSync: "stat", readlinkSync: "readlink", openSync: "open" };
+  const known = (type, args) => {
+    const syscall = KNOWN[type], p = args[0];
+    if (!syscall || typeof p !== "string" || !p.startsWith("/")) return null;
+    if (type === "openSync" && !(args[1] === undefined || args[1] === 0 || args[1] === "r")) return null;
+    let t;
+    try { t = ctx.host.vfs.entryType?.(p); } catch { return null; }
+    const error = (code, errno, what) => ({ errno, code, syscall, path: p, message: code + ": " + what + ", " + syscall + " '" + p + "'", stack: "", __error__: "Error" });
+    if (t === null) return error("ENOENT", -2, "no such file or directory");
+    if (type === "readlinkSync" && (t === "file" || t === "dir")) return error("EINVAL", -22, "invalid argument");
+    return null;
+  };
   const fsProxy = (nodeFs) => {
     const pending = new Map();
     let nextCall = 0;
@@ -873,6 +889,8 @@ function napiRsThreads(ctx, threadScript) {
         pending.delete(payload[0]);
         return answer(sab, p.status, p.type, p.bytes);
       }
+      const fast = known(type, payload);
+      if (fast) return answer(sab, 1, ...encode(fast));
       let r;
       try { r = [0, ...encode(call(type, payload))]; }
       catch (err) {

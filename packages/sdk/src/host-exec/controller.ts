@@ -1,10 +1,12 @@
+import { STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
+import { ProcessOutput } from "../output.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signal } from "../types.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, type ReserveResult, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -169,6 +171,42 @@ export interface PodHostExec {
   /** false: processes started from now on run in the guest; running ones are not affected. */
   enabled: boolean;
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
+  /**
+   * @internal A debugging aid: what each host Worker's memory is, asked of all of them (HostMemReport). Not a
+   * stable API.
+   */
+  _memReport?(options?: { timeoutMs?: number }): Promise<HostMemReport>;
+}
+
+/** A sum of wasm Memories: how many, their bytes now, and what they may grow to (their maximum, else their bytes). */
+export interface HostMemSum {
+  count: number;
+  bytes: number;
+  maximum: number;
+}
+
+/** pod.hostExec._memReport()'s answer. */
+export interface HostMemReport {
+  /** Date.now() when it was asked. */
+  at: number;
+  /** The controller's page (in an execution origin, its frame): its JS heap where the engine tells it (Chromium). */
+  page: { heap: { used: number; total: number; limit: number } | null };
+  /**
+   * Each host Worker's (pre-warmed ones, processes, their worker_threads threads). stuck: it did not answer in
+   * timeoutMs (busy in a long task, or waiting): its last answer, from lastAt, or only its pid. buffers: the bytes of
+   * the SharedArrayBuffers the page made for it (ctl: its spawnSync and listen answers; its 9P sessions' rings).
+   */
+  workers: (HostMemWorkerReport & { stuck?: boolean; lastAt?: number; buffers: { ctl: number; sessions: number } })[];
+  totals: {
+    workers: number;
+    stuck: number;
+    /** The Workers' JS heaps in use, where they tell it. */
+    heapUsed: number | null;
+    /** The page's SharedArrayBuffers for the Workers (their buffers). */
+    buffers: number;
+    /** The wasm Memories (an imported one is its maker's), the shared ones, and by label ("?": no label). */
+    wasm: HostMemSum & { shared: HostMemSum; byLabel: Record<string, HostMemSum> };
+  };
 }
 
 /** What a Pod drives: the controller itself, or its proxy for a pod in an execution origin. */
@@ -235,6 +273,8 @@ export interface HostWorker {
   /** MB it holds of hostExec.memoryBudgetMB (a reserve granted). */
   memoryMB?: number;
   dead: boolean;
+  /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
+  mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
 }
 
 /** A process of the table: a node Worker or a guest child of a host process. */
@@ -248,6 +288,10 @@ interface Entry {
   exited?: boolean;
   /** A node child's parent: told of its end (child-exit) when another process's kill ends it. */
   owner?: HostWorker | null;
+  /** A node child's StartMessage.outCredit: released when its owner is gone (an adopted detached child). */
+  outCredit?: SharedArrayBuffer;
+  /** A guest child's: its output goes on without its owner's acks (its owner is gone). */
+  untaken?: () => void;
   kill(signal: Signal): void;
 }
 
@@ -313,12 +357,15 @@ export class HostExecController implements HostExecSide {
   #live = 0;
   #threads = 0;
   #clients = 0;
+  #memIds = 0;
   /** The fallback tables' patterns host processes route their node children by (the image's, the learned one). */
   #guestTable: string[] = [];
   #listenReqs = 0;
   /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
   readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
   readonly #unixConns = new Map<number, [HostWorker, HostWorker]>();
+  /** UDP between host processes: the pod's host UDP ports. */
+  readonly #udp = new UdpPorts<HostWorker>();
   #unixIds = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
@@ -435,7 +482,7 @@ export class HostExecController implements HostExecSide {
     const node = this.#enabled && !this.#disposed && this.#hostOk === true;
     const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
     const s = this.#sessions!;
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch"] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
@@ -659,11 +706,67 @@ export class HostExecController implements HostExecSide {
       if (e.ppid !== pid) continue;
       if (e.detached && !e.exited) {
         e.ppid = 1;
+        // Nobody takes its output any more (its owner's port is gone): its writes do not wait for it.
+        outUntaken(e.outCredit);
+        e.untaken?.();
         continue;
       }
       this._killChildren(e.pid, signal);
       e.kill(signal);
     }
+  }
+
+  /**
+   * @internal A debugging aid: asks every host Worker what its memory is (host-exec's src/mem-report.js: its JS
+   * heap where the engine tells it, its WebAssembly.Memory objects) and sums the answers. A Worker that does not answer
+   * within timeoutMs (default 1 s) is listed with its last answer, as stuck.
+   */
+  async _memReport(options: { timeoutMs?: number } = {}): Promise<HostMemReport> {
+    const timeoutMs = options.timeoutMs ?? 1000, id = ++this.#memIds, at = Date.now();
+    // (the page's SharedArrayBuffers for it: its spawnSync / listen answers, its 9P sessions' rings)
+    const buffers = (rec: HostWorker) => ({ ctl: rec.ctl.byteLength, sessions: [rec.session, ...rec.shares].reduce((n, s) => n + s.memory.byteLength, 0) });
+    const workers = await Promise.all(
+      [...this.#workers].filter((w) => !w.dead).map(
+        (rec) =>
+          new Promise<HostMemReport["workers"][number]>((resolve) => {
+            const mem = (rec.mem ??= { last: null, waiting: new Map() });
+            const timer = setTimeout(() => {
+              mem.waiting.delete(id);
+              resolve({ ...(mem.last ? { ...mem.last.report, lastAt: mem.last.at } : { ...(rec.pid !== undefined ? { pid: rec.pid } : {}), uptimeMs: 0, heap: null, memories: [], webWorkers: 0 }), buffers: buffers(rec), stuck: true });
+            }, timeoutMs);
+            mem.waiting.set(id, (report) => {
+              clearTimeout(timer);
+              resolve({ ...report, buffers: buffers(rec) });
+            });
+            try {
+              rec.w.postMessage({ type: "mem", id });
+            } catch {
+              // a Worker that cannot take it: it times out
+            }
+          }),
+      ),
+    );
+    const sum = (): HostMemSum => ({ count: 0, bytes: 0, maximum: 0 });
+    const wasm = { ...sum(), shared: sum(), byLabel: {} as Record<string, HostMemSum> };
+    let heapUsed: number | null = null;
+    for (const w of workers) {
+      if (w.heap) heapUsed = (heapUsed ?? 0) + w.heap.used;
+      for (const m of w.memories) {
+        if (m.origin === "import") continue;
+        for (const s of [wasm, ...(m.shared ? [wasm.shared] : []), (wasm.byLabel[m.label ?? "?"] ??= sum())]) {
+          s.count++;
+          s.bytes += m.bytes;
+          s.maximum += m.maximum ?? m.bytes;
+        }
+      }
+    }
+    const pm = (globalThis.performance as { memory?: { usedJSHeapSize: number; totalJSHeapSize: number; jsHeapSizeLimit: number } } | undefined)?.memory;
+    return {
+      at,
+      page: { heap: pm ? { used: pm.usedJSHeapSize, total: pm.totalJSHeapSize, limit: pm.jsHeapSizeLimit } : null },
+      workers,
+      totals: { workers: workers.length, stuck: workers.filter((w) => w.stuck).length, heapUsed, buffers: workers.reduce((n, w) => n + w.buffers.ctl + w.buffers.sessions, 0), wasm },
+    };
   }
 
   /** @internal Terminates a Worker and ends its session. */
@@ -689,6 +792,7 @@ export class HostExecController implements HostExecSide {
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
     this.#unixGone(w);
+    this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
     this.#unreserve(w);
@@ -979,6 +1083,13 @@ export class HostExecController implements HostExecSide {
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         return;
+      case "mem": {
+        const mem = (rec.mem ??= { last: null, waiting: new Map() });
+        mem.last = { at: Date.now(), report: m.report };
+        mem.waiting.get(m.id)?.(m.report);
+        mem.waiting.delete(m.id);
+        return;
+      }
       case "trace":
         // WEBPOD_HOST_DIAG's traces are for someone looking into a stuck process: shown as warnings.
         return this.#log(m.text.startsWith("diag ") ? "warn" : "debug", `host-exec [${m.pid}] ${m.text}`);
@@ -1002,6 +1113,15 @@ export class HostExecController implements HostExecSide {
       case "unix-close":
         this.#unixConns.delete(m.cid);
         return;
+      case "udp-bind":
+        return void writeCtl(rec.ctl, this.#udp.bind(rec, m));
+      case "udp-close":
+        return this.#udp.close(rec, m.sid);
+      case "udp-send": {
+        const r = this.#udp.route(rec, m);
+        if (r && !r[0].dead) r[0].w.postMessage(r[1], [r[1].data.buffer]);
+        return;
+      }
       case "thread":
         return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
       case "thread-end": {
@@ -1242,7 +1362,7 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}) };
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
     // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
@@ -1274,9 +1394,11 @@ export class HostExecController implements HostExecSide {
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.detached ? { detached: true } : {}),
+        ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
       },
       [port],
     );
+    if (parent?.dead) outUntaken(spec.outCredit);
   }
 
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
@@ -1299,18 +1421,43 @@ export class HostExecController implements HostExecSide {
     const signal = (sig: Signal) => {
       if (!ended) void this.#signalGroup(p, sig);
     };
+    // Its output goes to the owner OUT_WINDOW ahead of what the owner took (out-ack: a stuck owner's port took the
+    // guest's whole output); an owner that does not say (an older host-exec) gets it as it comes.
+    let ahead = 0, released = false;
+    const credit: (() => void)[] = [];
+    // Once its owner is gone (killed with it, or adopted: _killChildren), its output goes as it comes: nobody to say
+    // it took it.
+    const release = () => {
+      released = true;
+      for (const wake of credit.splice(0)) wake();
+    };
     port.onmessage = ({ data }) => {
-      const x = data as { type: string; data?: Uint8Array; signal?: string };
-      if (x.type === "stdin" && x.data) stdinChain = stdinChain.then(() => stdin.write(x.data!)).catch(() => {});
+      const x = data as { type: string; data?: Uint8Array; signal?: string; bytes?: number; ack?: boolean };
+      // (ack: the owner's write waits until this one is the guest's)
+      if (x.type === "stdin" && x.data)
+        stdinChain = stdinChain
+          .then(() => stdin.write(x.data!))
+          .catch(() => {})
+          .then(() => {
+            if (x.ack && !ended) port.postMessage({ type: "stdin-ack" });
+          });
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
       else if (x.type === "kill") signal(signalName(x.signal));
+      else if (x.type === "out-ack") {
+        ahead -= x.bytes ?? 0;
+        for (const wake of credit.splice(0)) wake();
+      }
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: signal, ...(spec.detached ? { detached: true } : {}) });
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => (release(), signal(sig)), untaken: release, ...(spec.detached ? { detached: true } : {}) });
+    // An owner that acknowledges its output (outAcks) waits for its stdin writes too, once told they are acknowledged.
+    if (spec.outAcks) port.postMessage({ type: "acks" });
     if (this.#gone.delete(spec.pid)) signal("SIGKILL");
     const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
       for (const reader = s.getReader(); ;) {
+        while (spec.outAcks && ahead >= OUT_WINDOW && !released) await new Promise<void>((r) => credit.push(r));
         const { done, value } = await reader.read();
         if (done) return;
+        ahead += value.length;
         port.postMessage({ type: "out", fd, data: value });
       }
     };
@@ -1322,6 +1469,7 @@ export class HostExecController implements HostExecSide {
           port.postMessage({ type: "exit", code: st.code, signal: st.signal });
         },
         (e) => {
+          release();
           // The agent restarted: the session that ran it killed it.
           if (e instanceof WebPodError && e.code === "AGENT_RESTARTED") return void port.postMessage({ type: "exit", code: null, signal: "SIGKILL" });
           // It never started: its output may never end.
@@ -1545,7 +1693,7 @@ function base64(u: Uint8Array): string {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | ReserveResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
@@ -1611,7 +1759,9 @@ class HostProcess implements BackendProcess {
   readonly #req: BackendSpawnRequest;
   readonly #argv: string[];
   readonly #pidValue: number;
-  readonly #out: [ReadableStreamDefaultController<Uint8Array> | null, ReadableStreamDefaultController<Uint8Array> | null] = [null, null];
+  /** Its stdout and stderr: a pipe's, what the Worker wrote taken once it is read (its StartMessage.outCredit). */
+  readonly #out: [ProcessOutput, ProcessOutput] = [new ProcessOutput(), new ProcessOutput()];
+  readonly #credit = outCredit();
   readonly #pipe: SharedArrayBuffer;
   readonly #writer: PipeWriter;
   #resolveExit!: (s: ExitStatus) => void;
@@ -1633,8 +1783,8 @@ class HostProcess implements BackendProcess {
     const o = c._options();
     this.#pipe = createPipe(o.stdinBytes ?? 1 << 16);
     this.#writer = new PipeWriter(this.#pipe);
-    this.stdout = new ReadableStream({ start: (ctrl) => void (this.#out[0] = ctrl) });
-    this.stderr = new ReadableStream({ start: (ctrl) => void (this.#out[1] = ctrl) });
+    this.stdout = this.#out[0].stream;
+    this.stderr = this.#out[1].stream;
     this.stdin = new WritableStream({
       write: (chunk) => this.#writeStdin(chunk),
       close: () => this.#closeStdin(),
@@ -1661,7 +1811,7 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable() });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), outCredit: this.#credit });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
@@ -1671,8 +1821,10 @@ class HostProcess implements BackendProcess {
 
   #onReport(m: WorkerToPage): void {
     if (this.#state !== "running") return;
-    if (m.type === "out") this.#out[m.fd - 1]?.enqueue(m.data);
-    else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
+    if (m.type === "out") {
+      const n = m.data.length;
+      this.#out[m.fd - 1]?.push(m.data, () => outTaken(this.#credit, n));
+    } else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
     else if (m.type === "fallback") {
       if (m.rerun && this.#replay) this.#toGuest(m.reason);
       else this.#fail(m.reason);
@@ -1689,7 +1841,7 @@ class HostProcess implements BackendProcess {
     try {
       p = c._backend().spawn(this.#req);
     } catch (e) {
-      this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+      this.#out[1].push(te.encode(`webpod: ${(e as Error).message}\n`));
       return this.#finish({ code: 127, signal: null });
     }
     this.#guest = p;
@@ -1702,7 +1854,7 @@ class HostProcess implements BackendProcess {
       for (const r = s.getReader(); ;) {
         const { done, value } = await r.read();
         if (done) return;
-        this.#out[i]?.enqueue(value);
+        await new Promise<void>((took) => this.#out[i].push(value, took));
       }
     };
     const outs = Promise.all([pump(p.stdout, 0), pump(p.stderr, 1)]).catch(() => {});
@@ -1712,7 +1864,7 @@ class HostProcess implements BackendProcess {
         this.#finish(st);
       },
       (e) => {
-        this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+        this.#out[1].push(te.encode(`webpod: ${(e as Error).message}\n`));
         this.#finish({ code: 127, signal: null });
       },
     );
@@ -1723,7 +1875,7 @@ class HostProcess implements BackendProcess {
   /** A runtime fallback after visible effects: cannot rerun. */
   #fail(reason: string): void {
     this.#c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
-    this.#out[1]?.enqueue(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
+    this.#out[1].push(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
     this.#finish({ code: EXIT_FALLBACK, signal: null });
   }
 
@@ -1731,13 +1883,7 @@ class HostProcess implements BackendProcess {
     if (this.#state === "done") return;
     this.#state = "done";
     this.#end();
-    for (const ctrl of this.#out) {
-      try {
-        ctrl?.close();
-      } catch {
-        // already closed or errored
-      }
-    }
+    for (const o of this.#out) o.end();
     this.#writer.close();
     this.#c._unregister(this.#pidValue);
     this.#resolveExit(status);
@@ -1786,3 +1932,70 @@ class HostProcess implements BackendProcess {
     // No tty on the host (pty requests run in the guest).
   }
 }
+
+/**
+ * The pod's host UDP ports (host-exec's src/udp-socket.js udpPorts, the same rules): a socket bound to the wildcard or
+ * the loopback of its family (else EADDRNOTAVAIL), port 0 an ephemeral one (Linux's 32768 to 60999), a port taken
+ * EADDRINUSE unless both have SO_REUSEADDR; a datagram goes to the socket bound to its address before one bound to the
+ * wildcard, the last bound of several, a dual-stack socket's IPv4 senders IPv4-mapped. A sid is its owner's only (another
+ * Worker's close or send of it does nothing), and only the loopback is delivered to, whatever a Worker sends.
+ */
+class UdpPorts<O> {
+  readonly #sockets = new Map<number, { sid: number; owner: O; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }>();
+  #next = 0;
+
+  bind(owner: O, m: { family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }): UdpBindResult {
+    const { family, address, reuse, v6only } = m;
+    const bindable = family === 4 ? address === "0.0.0.0" || /^127\.\d+\.\d+\.\d+$/.test(address) : address === "::" || address === "::1";
+    if (!bindable) return { error: -99 };
+    let port = m.port;
+    if (port === 0) {
+      for (let i = 0; i < 1000 && (port === 0 || this.#taken(family, address, port, v6only, false)); i++) port = 32768 + Math.floor(Math.random() * 28232);
+      if (this.#taken(family, address, port, v6only, false)) return { error: -98 };
+    } else if (this.#taken(family, address, port, v6only, reuse)) return { error: -98 };
+    const sid = ++this.#next;
+    this.#sockets.set(sid, { sid, owner, family, address, port, reuse: !!reuse, v6only: !!v6only });
+    return { sid, port };
+  }
+
+  close(owner: O, sid: number): void {
+    if (this.#sockets.get(sid)?.owner === owner) this.#sockets.delete(sid);
+  }
+
+  gone(owner: O): void {
+    for (const [sid, s] of this.#sockets) if (s.owner === owner) this.#sockets.delete(sid);
+  }
+
+  route(owner: O, m: { sid: number; address: string; port: number; data: Uint8Array }): [O, UdpToWorker] | null {
+    const from = this.#sockets.get(m.sid);
+    if (from?.owner !== owner || !loopback(m.address)) return null;
+    const all = [...this.#sockets.values()].filter((s) => s.port === m.port && this.#takes(s, m.address));
+    const to = all.filter((s) => !wildcard(s.address)).at(-1) ?? all.at(-1);
+    if (!to) return null;
+    let src = wildcard(from.address) ? (isV4(m.address) ? "127.0.0.1" : v4Part(m.address) ? "::ffff:127.0.0.1" : "::1") : from.address;
+    if (to.family === 6 && isV4(src)) src = `::ffff:${src}`;
+    return [to.owner, { type: "udp-message", sid: to.sid, data: m.data, from: { address: src, family: to.family, port: from.port } }];
+  }
+
+  #taken(family: 4 | 6, address: string, port: number, v6only: boolean, reuse: boolean): boolean {
+    for (const s of this.#sockets.values()) {
+      if (s.port !== port || (reuse && s.reuse)) continue;
+      if (s.family === family ? s.address === address || wildcard(s.address) || wildcard(address) : s.family === 6 ? s.address === "::" && !s.v6only : address === "::" && !v6only) return true;
+    }
+    return false;
+  }
+
+  #takes(s: { family: 4 | 6; address: string; v6only: boolean }, dest: string): boolean {
+    const d4 = v4Part(dest);
+    if (s.family === 4) return d4 !== null && (s.address === d4 || s.address === "0.0.0.0");
+    if (d4 !== null && isV4(dest)) return s.address === "::" && !s.v6only;
+    return s.address === dest || s.address === "::";
+  }
+}
+
+const isV4 = (a: string) => !a.includes(":");
+/** The pod's loopback, where host processes' UDP goes (host-exec's udp-socket.js loopback). */
+const loopback = (a: string) => /^127\.\d+\.\d+\.\d+$/.test(a) || a === "::1" || /^::ffff:127\.\d+\.\d+\.\d+$/i.test(a);
+const wildcard = (a: string) => a === "0.0.0.0" || a === "::";
+/** An address's IPv4 part (127.0.0.1 of ::ffff:127.0.0.1), or null for IPv6. */
+const v4Part = (a: string): string | null => (isV4(a) ? a : (/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(a)?.[1] ?? null));

@@ -18,8 +18,9 @@ const SYMLOOP_MAX: usize = 40;
 /// 1k of them past 4 KiB, 129 past 64 KiB) inline; a dirty inline file is logged whole at each
 /// sync, so the limit also bounds what an fsync of a small file writes.
 pub(crate) const INLINE_MAX: u64 = 16 << 10;
-/// Total inline bytes kept in memory; beyond it, files go to the content store.
-const INLINE_BUDGET: u64 = 64 << 20;
+/// Total inline bytes kept in memory by default ([`Workspace::set_inline_budget`]); beyond it,
+/// files go to the content store.
+pub const INLINE_BUDGET: u64 = 64 << 20;
 
 /// Options for [`Workspace::open`].
 pub struct WorkspaceOptions {
@@ -116,6 +117,7 @@ pub struct Workspace<C, L> {
     events: Vec<Event>,
     opts: WorkspaceOptions,
     pub(crate) inline_bytes: u64,
+    inline_budget: u64,
 }
 
 fn valid_name(name: &[u8]) -> R<()> {
@@ -346,6 +348,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             events: Vec::new(),
             opts,
             inline_bytes,
+            inline_budget: INLINE_BUDGET,
         })
     }
 
@@ -578,7 +581,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         n.target = target.to_vec();
         n.attr.size = target.len() as u64;
         n.attr.rdev = rdev;
-        let inline = kind == Kind::File && self.inline_bytes < INLINE_BUDGET;
+        let inline = kind == Kind::File && self.inline_bytes < self.inline_budget;
         if inline {
             n.inline = Some(Vec::new());
         }
@@ -875,7 +878,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             let inline = self.nodes[&ino].inline.is_some();
             if inline
                 && (size > INLINE_MAX
-                    || self.inline_bytes + size.saturating_sub(old_size) > INLINE_BUDGET)
+                    || self.inline_bytes + size.saturating_sub(old_size) > self.inline_budget)
             {
                 self.spill(ino).await?;
             }
@@ -992,7 +995,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let end = offset.checked_add(data.len() as u64).ok_or(Errno::EFBIG)?;
         if self.nodes[&ino].inline.is_some() {
             let growth = end.saturating_sub(a.size);
-            if end <= INLINE_MAX && self.inline_bytes + growth <= INLINE_BUDGET {
+            if end <= INLINE_MAX && self.inline_bytes + growth <= self.inline_budget {
                 let now = self.now();
                 let n = self.node_mut(ino)?;
                 let d = n.inline.as_mut().expect("inline");
@@ -1282,6 +1285,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
 
     pub fn content_mut(&mut self) -> &mut C {
         &mut self.content
+    }
+
+    /// The most bytes of small files kept inline (in memory and the metadata log;
+    /// [`INLINE_BUDGET`] by default): new ones past it go to the content store. Files already
+    /// inline stay so.
+    pub fn set_inline_budget(&mut self, bytes: u64) {
+        self.inline_budget = bytes;
     }
 
     /// Log files, e.g. to simulate a crash in tests.

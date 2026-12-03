@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The host-exec browser tests: serves the package (COOP/COEP), opens test/page.html in each browser and checks every
-// case of cases.js against its expected stdout, exit code and stderr.
+// case of cases.js against its expected stdout, exit code and stderr, and that its processes left no Worker running
+// (a --project command too).
 //   node test/run.mjs                      Chromium and WebKit (BROWSERS=chromium,webkit,firefox to choose)
 //   node test/run.mjs --native             the same cases on the local node, to check the expectations themselves
 //   node test/run.mjs --net [--no-internet] the host socket cases (net-cases.js) through a net Worker; the DNS ones
@@ -50,6 +51,8 @@ function check(c, r) {
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
   if (c.sessions !== undefined && r.sessions !== c.sessions) errs.push("9P sessions left open " + r.sessions + ", expected " + c.sessions);
+  // (a process's children end with it, but detached ones: a Worker left running is one that did not end)
+  if (r.live?.workers) errs.push("Workers left running: " + r.live.running.join(", "));
   // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.
   let at = 0;
   for (const e of c.events ?? []) {
@@ -344,11 +347,12 @@ if (args[0] === "--serve") {
         for (const r of results) {
           const n = projectNative.find((x) => x.name === r.name);
           const c = projectCmds.find((x) => x.name === r.name);
-          const ok = !r.fallback && r.code === n.code && (c.compare === "code" || r.stdout === n.stdout);
+          const ok = !r.fallback && r.code === n.code && (c.compare === "code" || r.stdout === n.stdout) && !r.live?.workers;
           if (!ok) failed++;
           console.log((ok ? "ok   " : "FAIL ") + name + " " + r.name + ": " + (r.fallback ? "fallback (" + r.fallback.reason + ")" : "exit " + r.code + (r.signal ? " (" + r.signal + ")" : "")) + ", " + r.ms + " ms (native exit " + n.code + ", " + n.ms + " ms)"
             + (r.stdout !== n.stdout && (c.compare !== "code" || !ok || process.env.VERBOSE) ? "\n  stdout " + JSON.stringify(r.stdout.slice(0, 1500)) + "\n  native " + JSON.stringify(n.stdout.slice(0, 1500)) : "")
             + (!ok || process.env.VERBOSE || c.verbose ? "\n  stderr " + (c.verbose ? r.stderr : r.stderr.slice(-3000)).replace(/\n/g, "\n         ") : "")
+            + (r.live?.workers ? "\n  Workers left running: " + r.live.running.join(", ") : "")
             + (r.stats?.length ? "\n  " + r.stats.join("\n  ") : "")
             + (ok && c.compare === "code" && r.stdout.length < 300 ? "\n  host:   " + r.stdout.trim() + "\n  native: " + n.stdout.trim() : ""));
         }

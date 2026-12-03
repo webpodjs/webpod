@@ -6,6 +6,7 @@
 // sure, it gives up (null) and the caller parses: a labelled for await, or one whose head or body it cannot delimit, an
 // eval("...") string with an await, a / it cannot tell (a regular expression or a division) after a function body, a
 // bracket that does not match, an HTML comment.
+// The same tokens give what webpod_esm's rewrite of an ES module needs (esmScan, below).
 // One scan at a time: its state is this module's (functions that stay the same from one scan to the next, which V8
 // keeps optimized).
 import { ACF_TEXT, AcfInsertions, acfBodyStart } from "./acf-rewrite.js";
@@ -525,12 +526,19 @@ const functions = (b, evals, callers) => {
 export let acfScanFailed = 0;
 
 const kept = (x) => x.used;
-const scan = (code, module, topLevel, evals) => {
+const begin = (code) => {
   src = code; n = code.length;
   // About one token in five characters.
   k = 0; cap = (n >> 2) + 64; sawNl = 1;
   ty = new Uint8Array(cap); pc = new Uint8Array(cap); st = new Int32Array(cap); en = new Int32Array(cap); nl = new Uint8Array(cap); mt = new Int32Array(cap); kind = new Uint8Array(cap);
   stack.length = 0; tplHead.length = 0; frames.length = 0; used.length = 0;
+};
+const done = () => {
+  src = ""; ty = pc = nl = kind = E8; st = en = mt = E32; f = null;
+  stack.length = 0; tplHead.length = 0; frames.length = 0; used.length = 0;
+};
+const scan = (code, module, topLevel, evals) => {
+  begin(code);
   try {
     acfScanFailed = tokens();
     if (acfScanFailed) return null;
@@ -538,10 +546,7 @@ const scan = (code, module, topLevel, evals) => {
     enter(new Frame(module, k, -1, -1, true));
     acfScanFailed = functions(b, evals, !topLevel);
     return acfScanFailed ? null : b.edits(kept);
-  } finally {
-    src = ""; ty = pc = nl = kind = E8; st = en = mt = E32; f = null;
-    stack.length = 0; tplHead.length = 0; frames.length = 0; used.length = 0;
-  }
+  } finally { done(); }
 };
 
 // The engines optimize the scan's functions as they run, for what each branch has seen: code optimized in the middle
@@ -562,9 +567,179 @@ const WARM = [
 ].join("\n");
 const WARM_MIN = 64 * 1024;
 let warmed = false;
+const warm = () => { warmed = true; for (let i = 0; i < 8; i++) { scan(WARM, true, true, true); esm(WARM_ESM); } };
 
 /** The edits of acfEdits(src, parse(src), ...) for code, or null where the scan cannot tell (the caller parses). */
 export function acfScan(code, { module = false, topLevel = true, evals = true } = {}) {
-  if (!warmed && code.length >= WARM_MIN) { warmed = true; for (let i = 0; i < 8; i++) scan(WARM, true, true, true); }
+  if (!warmed && code.length >= WARM_MIN) warm();
   return scan(code, module, topLevel, evals);
+}
+
+// ---- ES modules: what webpod_esm's rewrite of a module for the realm's engine needs (impl-esm.js), from the
+// tokens instead of acorn's AST: the module specifiers of its imports and exports from (with their with { ... }),
+// whether it has a default export, its import() calls and its Function / new Function callees. Where it is not sure, it
+// gives up (null) and the caller parses: a specifier, an attribute or an export name with an escape, import( or
+// Function( followed by a { other than a method's (of an object or a class: a call before a block?), a declaration it
+// does not know. ----
+let sources = [], calls = [], callees = [], hasDefault = false;
+// The open brackets at a token (their tokens; a template's ${ is its TPL token).
+const opens = [];
+/** Whether the name at token t is a method's (in an object's or a class's body, at a key's place). */
+const method = (t) => {
+  const o = opens.length ? opens[opens.length - 1] : -1;
+  return o >= 0 && ty[o] === PUNC && pc[o] === LBRACE && (kind[o] === B_CLASS || kind[o] === B_OBJECT) && keyStart(t - 1);
+};
+/** A string token's value, or null (it has an escape). */
+const strValue = (t) => { const s = src.slice(st[t] + 1, en[t] - 1); return s.indexOf("\\") < 0 ? s : null; };
+/** Whether token t, an export name, is default (a string one checked for escapes before). */
+const isDefault = (t) => is(t, "default") || (ty[t] === STR && en[t] - st[t] === 9 && src.startsWith("default", st[t] + 1));
+/** The module specifier at token q (a string) and its with { ... }, to sources: the token after them, or -1. */
+const specifier = (q) => {
+  if (ty[q] !== STR) return -1;
+  const value = strValue(q);
+  if (value === null) return -1;
+  let w = q + 1, attributes, close = -1;
+  if (is(w, "with") && isP(w + 1, LBRACE)) {
+    const rb = mt[w + 1], pairs = [];
+    for (let a = w + 2; a < rb; ) {
+      if (!(ty[a] === NAME || ty[a] === STR) || !isP(a + 1, COLON) || ty[a + 2] !== STR) return -1;
+      const key = ty[a] === NAME ? src.slice(st[a], en[a]) : strValue(a), v = strValue(a + 2);
+      if (key === null || v === null || key.indexOf("\\") >= 0 || pairs.some((p) => p[0] === key)) return -1;
+      pairs.push([key, v]);
+      a += 3;
+      if (isP(a, COMMA)) a++;
+      else if (a !== rb) return -1;
+    }
+    if (pairs.length) { attributes = Object.fromEntries(pairs); close = en[rb]; }
+    w = rb + 1;
+  } else if (is(w, "assert")) return -1;
+  sources.push([st[q], en[q], value, attributes, close]);
+  return w;
+};
+/** The pass over the tokens; 0, or why not. */
+const esmPass = () => {
+  opens.length = 0;
+  for (let t = 0; t < k; t++) {
+    const y = ty[t];
+    if (y === PUNC) {
+      const p = pc[t];
+      if (p === LPAREN || p === LBRACK || p === LBRACE) opens.push(t);
+      else if (p === RPAREN || p === RBRACK || p === RBRACE) opens.pop();
+      continue;
+    }
+    if (y === TPL) { if (kind[t] === T_HEAD) opens.push(t); else if (kind[t] === T_TAIL) opens.pop(); continue; }
+    if (y !== NAME || dotted(t)) continue;
+    const len = en[t] - st[t], c = src.charCodeAt(st[t]), depth = opens.length;
+    if (len === 6 && c === 105 && is(t, "import")) {
+      if (isP(t + 1, LPAREN)) {
+        const close = mt[t + 1];
+        if (isP(close + 1, LBRACE)) { if (method(t)) continue; return 31; }
+        // Its first argument: to a comma outside brackets, or its ).
+        let q = t + 2, last = -1;
+        while (q < close) {
+          if (ty[q] === PUNC) {
+            const p = pc[q];
+            if (p === COMMA) break;
+            if (p === LPAREN || p === LBRACK || p === LBRACE) { last = mt[q]; q = last + 1; continue; }
+          } else if (ty[q] === TPL && kind[q] === T_HEAD) { last = mt[q]; q = last + 1; continue; }
+          last = q++;
+        }
+        if (last < 0) return 32;
+        calls.push([st[t], st[t + 2], en[last]]);
+        continue;
+      }
+      if (depth || isP(t + 1, DOT)) continue;
+      // import "x"; import a, * as b from "x"; import { c as d, "e" as f } from "x"
+      let q = t + 1;
+      if (ty[q] !== STR) {
+        while (q < k && (ty[q] === NAME || isP(q, COMMA) || isP(q, STAR) || isP(q, LBRACE))) q = isP(q, LBRACE) ? mt[q] + 1 : q + 1;
+        if (!is(q - 1, "from")) return 33;
+      }
+      const after = specifier(q);
+      if (after < 0) return 34;
+      t = after - 1;
+      continue;
+    }
+    if (len === 6 && c === 101 && !depth && is(t, "export")) {
+      const q = t + 1;
+      if (is(q, "default")) { hasDefault = true; continue; }
+      if (isP(q, STAR)) {
+        // export * from "x"; export * as a from "x"
+        let r = q + 1;
+        if (is(r, "as")) {
+          const x = r + 1;
+          if (ty[x] === STR ? strValue(x) === null : ty[x] !== NAME) return 35;
+          if (isDefault(x)) hasDefault = true;
+          r = x + 1;
+        }
+        if (!is(r, "from")) return 36;
+        const after = specifier(r + 1);
+        if (after < 0) return 37;
+        t = after - 1;
+        continue;
+      }
+      if (isP(q, LBRACE)) {
+        // export { a, b as c, d as default } [from "x"]: the names exported are before each , and the }.
+        const rb = mt[q];
+        for (let a = q + 1; a <= rb; a++) {
+          if (a !== rb && !isP(a, COMMA)) continue;
+          const x = a - 1;
+          if (ty[x] === STR && strValue(x) === null) return 38;
+          if (x > q && isDefault(x)) hasDefault = true;
+        }
+        if (is(rb + 1, "from")) {
+          const after = specifier(rb + 2);
+          if (after < 0) return 39;
+          t = after - 1;
+        } else t = rb;
+      }
+      continue;
+    }
+    if (len === 8 && c === 70 && is(t, "Function")) {
+      // Not a declaration's name (function Function, class Function); a call's, an optional one's, a new's.
+      const b = t - 1, x = t + 1;
+      if (b >= 0 && (is(b, "function") || is(b, "class") || (isP(b, STAR) && is(b - 1, "function")))) continue;
+      // In parentheses, (Function)(...) and new (Function)(...): acorn's callee is the name in them, not told here.
+      if (isP(b, LPAREN) && mt[b] === x) {
+        let lb = b, rx = x;
+        while (isP(lb - 1, LPAREN) && mt[lb - 1] === rx + 1) { lb--; rx++; }
+        if (isP(rx + 1, LPAREN) || (isP(rx + 1, QDOT) && isP(rx + 2, LPAREN)) || (is(lb - 1, "new") && !dotted(lb - 1))) return 41;
+        continue;
+      }
+      if (isP(x, LPAREN)) {
+        if (isP(mt[x] + 1, LBRACE)) { if (method(t)) continue; return 40; }
+        callees.push([st[t], en[t]]);
+      } else if ((isP(x, QDOT) && isP(x + 1, LPAREN)) || (b >= 0 && is(b, "new") && !dotted(b) && !(isP(x, DOT) || isP(x, QDOT) || isP(x, LBRACK) || ty[x] === TPL))) {
+        callees.push([st[t], en[t]]);
+      }
+    }
+  }
+  return 0;
+};
+const WARM_ESM = WARM + "\nimport a, * as b from 'a'; import { c as d, 'e' as f } from \"b\" with { type: 'json' }; import 'c'; export * from 'd'; export * as g from 'e'; export { h, i as default } from 'f'; export default 1; export { j }; export const k = new Function('a', 'return import(a)'), l = Function('b'); import.meta.url;";
+const esm = (code) => {
+  begin(code);
+  sources = []; calls = []; callees = []; hasDefault = false;
+  try {
+    esmScanFailed = tokens() || esmPass();
+    return esmScanFailed ? null : { sources, hasDefault, calls, callees };
+  } finally {
+    done();
+    sources = calls = callees = null;
+    opens.length = 0;
+  }
+};
+
+/** Why the last esmScan gave up (0: it did not), for tests. */
+export let esmScanFailed = 0;
+
+/**
+ * An ES module's syntax as webpod_esm's rewrite takes it, or null where the scan cannot tell (the caller parses):
+ * sources: [start, end, specifier, attributes (undefined without), end of its with { ... } (-1 without)] of each import
+ * and export from, in order; hasDefault; calls: [start, start of the first argument, its end] of each import(...);
+ * callees: [start, end] of each Function called or constructed.
+ */
+export function esmScan(code) {
+  if (!warmed && code.length >= WARM_MIN) warm();
+  return esm(code);
 }

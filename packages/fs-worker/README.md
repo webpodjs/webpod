@@ -45,7 +45,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // the ops before it are done and the guest replayed
                                          // the creates and deletes so far
 { type: "stats" } // -> { type: "stats", root: { fetchedBytes, transferredBytes,
-                                         // packed, packFallback?, fetchRequests, cacheHits, memoryHits } }
+                                         // packed, packFallback?, fetchRequests, cacheHits, memoryHits },
+                                         // workspace: content stats, wasmBytes: the wasm memory's size }
 { type: "trace" } // -> { type: "trace", manifest, chunks }: boot profile
 { type: "snapshot", name, meta? } // -> { type: "snapshot", info }: data disk + workspace
 { type: "restore", name, force? } // -> { type: "restored", info }: only before attach

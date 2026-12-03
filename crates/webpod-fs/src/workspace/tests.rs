@@ -603,6 +603,28 @@ fn deleting_inline_files_frees_the_budget() {
     assert_eq!(ws.inline_bytes, 49 * 4096);
 }
 
+#[test]
+fn a_lower_inline_budget_sends_new_small_files_to_the_store() {
+    let mut ws = fresh();
+    for i in 0..4 {
+        mkfile(&mut ws, ROOT_INO, &format!("a{i}"), &[1u8; 4096]);
+    }
+    assert_eq!(ws.inline_bytes, 4 * 4096);
+    // (a constrained device's FS Worker) below what is inline already: those stay inline,
+    // new ones go to the store
+    ws.set_inline_budget(2 * 4096);
+    let b = mkfile(&mut ws, ROOT_INO, "b", &[2u8; 4096]);
+    assert_eq!(ws.inline_bytes, 4 * 4096);
+    assert_eq!(read_all(&mut ws, b), [2u8; 4096]);
+    let a3 = ws.resolve(b"/workspace/a3", true).unwrap();
+    assert_eq!(read_all(&mut ws, a3), [1u8; 4096]);
+    block_on(ws.sync()).unwrap();
+    let mut ws = reopen(ws, true);
+    assert_eq!(ws.inline_bytes, 4 * 4096);
+    let b = ws.resolve(b"/workspace/b", true).unwrap();
+    assert_eq!(read_all(&mut ws, b), [2u8; 4096]);
+}
+
 /// A log file whose writes fail while `fail` is set (a full origin, an I/O error).
 #[derive(Default)]
 struct FlakyLog {
