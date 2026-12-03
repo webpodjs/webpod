@@ -72,6 +72,8 @@ fbc720fcc90fb44396985646f67e4d19be03e0c0539f7138ed9dc6efba49dc49 third_party/utf
 734d7fb3eb56f0a04e6b7ab0c5d3634624a8bfaa2acc87a2c03a029b20868cf8 third_party/yyjson/LICENSE
 8b7bc50ec3ecee27224e17d4d316a939fa2ddda9c88e0ddc2f059ce432edbfb9 third_party/zstd/LICENSE
 EOF
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   case $(uname -m) in x86_64) a=amd64 s=7a9e36141a71a353f54dfbeed607a5218c3425ce2d417610da08443259a12f7c ;; aarch64 | arm64) a=arm64 s=6893c384ecd182bce637e18a715f750e8c79b8650504f5d61865c702ee523d9a ;; *) die "duckdb: no DuckDB CLI release for $(uname -m)" ;; esac
   z=$(fetch "https://github.com/duckdb/duckdb/releases/download/v1.4.3/duckdb_cli-linux-$a.zip" "$s" "duckdb_cli-1.4.3-linux-$a.zip")

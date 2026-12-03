@@ -52,7 +52,9 @@ export function serve(db, { port, host, maxConnections = 100, log = () => {} }) 
             for (const seg of job.of ? [{ bytes: farewell(c) }] : job.segments) {
               // (a Parse of the connection's unnamed statement: the one before closed first, as postgres replaces its own)
               if (seg.close) await run(Buffer.concat([message("C", Buffer.from("S" + c.prefix + "\0")), FLUSH]), () => {});
-              await run(seg.bytes, (d) => (job.whole ? out.push(Buffer.from(d)) : write(d)));
+              // (a chunk is PGlite's memory, which its next one overwrites: copied, for the socket may write it later, to a
+              // client that reads slower than this writes)
+              await run(seg.bytes, (d) => (job.whole ? out.push(Buffer.from(d)) : write(Buffer.from(d))));
             }
           });
         } catch (e) { write(errorMessage("XX000", String(e?.message ?? e))); }

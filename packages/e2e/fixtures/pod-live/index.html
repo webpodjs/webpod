@@ -11,9 +11,14 @@
   // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1). &shares=1: with the FS
   // Worker's host shares (their $HOME and /tmp). &relay=<ws url>&dns=<host:port>, the relay's token in the
   // fragment (#token=): a net Worker (/net-worker/) with that relay, the DNS resolver upstream through it.
+  // &engine=<manifest url>: another engine (e.g. /slow/300000/engine/engine-manifest.json, a slow network);
+  // &stallMs=<ms>: engine.downloadStallMs; &prepare=0: engine.prepare false (the boot downloads the engine).
   // &image=<name>: /images/<name>/ instead of base, its build.json's host shares, and its boot snapshot
-  // (boot/boot.json) when it has one (the SDK boots cold when it does not resume). &tree=<url>: hostExec.tree (npm's
-  // read-only tree; scripts/stage-tools.sh's has wpm). &memoryBudgetMB=<n>: hostExec.memoryBudgetMB.
+  // (boot/boot.json) when it has one (the SDK boots cold when it does not resume); &image=<dir>: the image from there
+  // (e.g. /slow/100000/images/base/). &boot=<dir>: engine.bootSnapshot (the FS Worker as a factory, to boot cold when
+  // it does not resume; the machine the snapshot's, with &net=1 and &data=<bytes>, its data disk's size, for its
+  // devices); &helloMs=<ms>: engine.bootTimeoutMs. &tree=<url>: hostExec.tree (npm's read-only tree;
+  // scripts/stage-tools.sh's has wpm). &memoryBudgetMB=<n>: hostExec.memoryBudgetMB.
   import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
@@ -22,14 +27,15 @@
   window.__ready = (async () => {
     const exec = q.get("exec") === "1" ? `http://127.0.0.1:${Number(location.port) + 5}/sdk/exec-frame.html` : undefined;
     try {
-      const image = q.get("image") ?? "base", at = "/images/" + image + "/";
-      const build = image === "base" ? {} : await (await fetch(at + "build.json")).json();
-      const boot = image !== "base" && (await fetch(at + "boot/boot.json", { method: "HEAD" })).ok ? at + "boot/" : undefined;
+      const image = q.get("image") ?? "base", named = !image.includes("/"), at = named ? "/images/" + image + "/" : image;
+      const build = !named || image === "base" ? {} : await (await fetch(at + "build.json")).json();
+      const found = named && image !== "base" && (await fetch(at + "boot/boot.json", { method: "HEAD" })).ok ? at + "boot/" : undefined;
+      const boot = q.get("boot") ?? found;
       const init = {
         podId: q.get("pod") ?? "e2e-pod-live",
         imageUrl: at + "root.erofs",
         manifestUrl: at + "root.erofs.wpim",
-        dataSize: boot ? 2 ** 31 : 256 << 20,
+        dataSize: q.has("data") ? Number(q.get("data")) : found && !q.has("boot") ? 2 ** 31 : 256 << 20,
         // Host processes need the whole workspace shared (nothing kept on the data disk).
         workspace: { mountPoint: "/workspace", ...(q.get("host") === "1" ? { localPaths: [] } : {}) },
         // &shares=1: the host shares (host processes' $HOME and /tmp).
@@ -47,10 +53,19 @@
       const pod = await Pod.boot({
         // Unset with hostExec would be the SDK's own execution origin.
         executionOrigin: exec ?? false,
-        // With a boot snapshot, its own (boot.json's).
-        memory: boot ? undefined : "512MiB",
+        // A boot snapshot's machine is its boot.json's.
+        ...(boot ? {} : { memory: "512MiB" }),
         network,
-        engine: { manifestUrl: "/engine/engine-manifest.json", fs, net, bootSnapshot: boot, onLog: (l, t) => log(`[engine ${l}] ${t}`) },
+        engine: {
+          manifestUrl: q.get("engine") ?? "/engine/engine-manifest.json",
+          ...(q.has("stallMs") ? { downloadStallMs: Number(q.get("stallMs")) } : {}),
+          ...(q.get("prepare") === "0" ? { prepare: false } : {}),
+          ...(boot ? { bootSnapshot: boot } : {}),
+          ...(q.has("helloMs") ? { bootTimeoutMs: Number(q.get("helloMs")) } : {}),
+          fs,
+          net,
+          onLog: (l, t) => log(`[engine ${l}] ${t}`),
+        },
         hostExec,
       });
       window.__pod = pod;

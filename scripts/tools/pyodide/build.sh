@@ -46,6 +46,8 @@ lic https://raw.githubusercontent.com/emscripten-core/emscripten/5.0.3/system/li
 lic https://raw.githubusercontent.com/emscripten-core/emscripten/5.0.3/system/lib/libcxxabi/LICENSE.TXT e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c libcxxabi-LICENSE.TXT
 (cd "$PKG/licenses" && unzip -p "$PKG/lib/stdlib/tzdata-2025.3-py2.py3-none-any.whl" tzdata-2025.3.dist-info/licenses/LICENSE > tzdata-LICENSE \
   && unzip -p "$PKG/lib/stdlib/tzdata-2025.3-py2.py3-none-any.whl" tzdata-2025.3.dist-info/licenses/licenses/LICENSE_APACHE > tzdata-LICENSE_APACHE) || die "pyodide: tzdata's license"
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   py=$WORK/cpython-native
   unpack https://github.com/astral-sh/python-build-standalone/releases/download/20251217/cpython-3.14.2+20251217-x86_64-unknown-linux-gnu-install_only.tar.gz 5770ce51ee3010cc93951c4f78a84a6d284a129484d040ac23cb762f4005da44 cpython-3.14.2+20251217-x86_64-unknown-linux-gnu-install_only.tar.gz "$py"

@@ -9,8 +9,9 @@
 # package's webpod.source names (its tree/main/<tool>/<version> URL): a GPL package's source offer. Then, for each one
 # that npm has not got at that version:
 #   npm publish <tgz> --access public --tag latest
-# (a -wp.N version is a prerelease to npm, which publishes one only with --tag), and after it npm view checks
-# dist.shasum (the tarball's sha1) and dist.integrity (its sha512). A version npm has already is not published again:
+# (a -wp.N version is a prerelease to npm, which publishes one only with --tag), all of them first (one OTP, or npm's
+# own prompt for one when --otp is not given), and then npm view checks dist.shasum (the tarball's sha1) and
+# dist.integrity (its sha512) of each, waiting up to 5 minutes for a new package to show (npm takes a while). A version npm has already is not published again:
 # its shasum must be this tarball's, else it stops. --dry-run checks and runs npm publish --dry-run. npm's own login
 # (npm whoami) is the publisher's; this script reads no token.
 set -eu
@@ -61,7 +62,8 @@ for tgz in "$@"; do
   echo "ok   $f  sha256 $got, sources $repo/tree/main/$dir"
 done
 
-# 2. Publish, then check what npm serves.
+# 2. Publish every one npm has not got (it may not show a package published a moment ago: npm answers that it has it).
+published=
 for tgz in "$@"; do
   f=$(basename "$tgz")
   # a path npm takes for a file (not a GitHub shorthand: user/repo)
@@ -73,12 +75,47 @@ for tgz in "$@"; do
     echo "skip $id: on npm already, this tarball"
     continue
   fi
+  # npm's log (stderr) kept to read its error; its stdout stays the terminal, where npm asks for an OTP without --otp
+  log=$(mktemp)
+  st=0
   # shellcheck disable=SC2086
-  npm publish "$tgz" --access public --tag latest $dry $otp
-  [ -z "$dry" ] || continue
-  shasum=$(npm view "$id" dist.shasum)
+  npm publish "$tgz" --access public --tag latest $dry $otp 2> "$log" || st=$?
+  cat "$log" >&2
+  if [ "$st" -ne 0 ]; then
+    if grep -qi 'previously published\|cannot publish over' "$log"; then
+      echo "$id: npm has it already (it does not show it yet)"
+    else
+      rm -f "$log"
+      echo "$id: npm publish failed (above); run this again (with a new --otp): what is published is skipped" >&2
+      exit 1
+    fi
+  fi
+  rm -f "$log"
+  published="$published $tgz"
+done
+[ -z "$dry" ] || exit 0
+
+# 3. What npm serves, once it shows each one.
+late=
+for tgz in $published; do
+  f=$(basename "$tgz")
+  id=$(tar -xzOf "$tgz" package/package.json | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log(p.name + "@" + p.version)')
+  shasum=
+  i=0
+  while [ $i -lt 30 ]; do
+    shasum=$(npm view "$id" dist.shasum 2>/dev/null || true)
+    [ -z "$shasum" ] || break
+    i=$((i + 1))
+    sleep 10
+  done
+  if [ -z "$shasum" ]; then
+    echo "$id: published, npm does not show it after 5 minutes: run this again later, it checks it then"
+    late=1
+    continue
+  fi
   integrity=$(npm view "$id" dist.integrity)
   [ "$shasum" = "$(sha1 "$tgz")" ] || { echo "$id: npm's shasum $shasum is not $f's" >&2; exit 1; }
   [ "$integrity" = "$(sri "$tgz")" ] || { echo "$id: npm's integrity $integrity is not $f's" >&2; exit 1; }
   echo "published $id  shasum $shasum"
 done
+[ -z "$late" ] || exit 1

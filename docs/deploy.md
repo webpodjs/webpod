@@ -297,6 +297,13 @@ The guest's server sees the paths it serves wherever the preview runs. What its 
   cookies follow the browser's third-party cookie policy (Firefox keeps them partitioned by the
   app's site, Chromium only `Partitioned` ones, Safari none). A guest's `Set-Cookie` never reaches
   the browser (a service worker's response cannot set cookies), nor the browser's cookies the guest.
+- **Header bytes**: a response's header values and reason phrase reach the preview's page as the guest
+  sent them, one char per byte, as a browser's `fetch()` has them (raw UTF-8 such as a
+  `Content-Disposition`'s `filename="..."`, latin1), and a page's request header values reach the guest
+  as their bytes. Chromium's service worker converts what goes through it: in a Chromium preview
+  such a value or status text comes as its chars' UTF-8 (a byte from 0x80 as two), and a request
+  header's bytes reach the worker decoded as UTF-8 (nothing when they are not UTF-8). `pod.fetch`, and
+  Firefox's and Safari's previews, have the bytes.
 
 **On the app's origin** (`relay: false`; before 0.2.0 the default): the preview service worker serves previews
 under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`.
@@ -427,7 +434,10 @@ A static host on **another site** than the app (another registrable domain: not 
 shares the app's cookies and counts as same-site; the SDK refuses an execution origin on the app's
 site, and warns when it cannot tell, such as two names under `co.uk`). It serves the SDK's
 `dist/` (as `sdk/`, with `exec-frame.html`), the engine, the FS and net Workers and the images,
-and `sdk/webpod-exec.json` listing the app origins that may attach
+host-exec's `dist/` as a whole (as `host-exec/`: besides `worker.js` and `host-node.js`, the files the frame
+fetches for its Workers, `node-lib.json`, the wasm builds and host-node.js's chunks `host-node-*.js`, which
+`host-node-chunks.json` lists; a missing chunk is a warning naming it and its URL, and the process that needed it
+falls back to the guest), and `sdk/webpod-exec.json` listing the app origins that may attach
 (`{ "hosts": ["https://app.example.com"] }`; the frame refuses others). Headers:
 
 | Path | Headers |

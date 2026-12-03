@@ -363,6 +363,9 @@ impl NetPod {
         set("relayConnections", e.relay_connections);
         set("relayStreams", e.relay_streams);
         set("queuedCompletions", e.queued_completions);
+        set("queuedBytes", e.queued_bytes);
+        set("heldBytes", e.held_bytes);
+        set("heldPeak", e.held_peak);
         set("pageConnections", self.bridge.connections());
         let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
         let bytes = js_sys::ArrayBuffer::from(memory.buffer()).byte_length();

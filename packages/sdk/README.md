@@ -226,7 +226,13 @@ another pod:
 import { exportTar, importTar } from "@webpodjs/sdk";
 const tar = await new Response(exportTar(pod.fs, "/workspace")).blob(); // files read as it streams
 await importTar(other.fs, tar, "/workspace"); // -> { files, dirs, symlinks, skipped }; skips ".."
+await exportTar(pod.fs, "/workspace").pipeTo(await handle.createWritable()); // an OPFS file, Safari too
 ```
+
+Each chunk `exportTar` gives is a buffer of its own (a view of a larger one is copied): WebKit's
+`FileSystemWritableFileStream.write(view)` writes a view's whole buffer, not the view. The chunks of
+`fs.createReadStream` and of a process's `stdout` and `stderr` are buffers of their own too (the agent's
+protocol and host processes copy them); a stream of views of your own needs `chunk.slice()` before such a write.
 
 ## Engine (webpod-host)
 
@@ -260,6 +266,14 @@ Boot and command timeouts (`engine.engineTimeoutMs`, `engine.bootTimeoutMs`, age
 Worker requests) count visible time only, so a pod booted or used in a background tab does not fail
 for time it never got. A timeout that fires after the page was hidden during the wait says so:
 `guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`.
+
+Downloads are not timed: on a slow network a first boot takes as long as it takes. The engine's
+(its wasm and guest package, about 29 MB): `engine.engineTimeoutMs` counts from its end, and the
+download fails only when it makes no progress for `engine.downloadStallMs` (default 30 s), as
+`downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. The same goes for a boot
+snapshot's import (27 MB for the node image; one cut short leaves what it stored to the next
+visit) and for the image's chunks a cold boot reads before the agent says hello
+(`engine.bootTimeoutMs` waits on while the FS Worker downloads).
 
 ## Guest networking (egress)
 

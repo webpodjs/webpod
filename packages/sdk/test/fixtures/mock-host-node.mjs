@@ -48,7 +48,10 @@ parentPort.on("message", (m) => {
   } else if (m.type === "boot") {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
-    parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    // bootMs: a boot that takes a while, as a real one's 200 ms.
+    const booted = () => parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    if (workerData?.bootMs) setTimeout(booted, workerData.bootMs);
+    else booted();
   } else if (m.type === "start") {
     void run(m).catch((e) => parentPort.postMessage({ type: "error", message: String(e?.stack ?? e) }));
   }
@@ -63,6 +66,11 @@ async function run(m) {
     // A detached child's end goes to the controller too (host-exec's worker.js).
     if (m.port && m.detached && (x.type === "exit" || x.type === "fallback")) parentPort.postMessage({ type: "detached-exit" });
   };
+  // A WASIX program's wasm thread: says on its port what it was booted and started with.
+  if (m.wasixThread) {
+    m.port.postMessage({ pid: m.pid, ppid: m.ppid, uid: m.uid, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), wasi: boot.wasi ?? null, net: !!boot.net, sources: !!boot.sources });
+    return;
+  }
   // A worker_threads thread (boot.thread): answers the first message on its environment port with what it was
   // started with, then exits with code 3 (or hangs, for "thread-hang" threads).
   if (boot.thread) {
@@ -155,6 +163,8 @@ async function run(m) {
     }
     //: whether it has a stdin (none: a guest's < /dev/null)
     else if (op === "stdin") out(1, JSON.stringify({ stdin: m.stdin !== null }) + "\n");
+    // A wasi child's: its start's module, and what its boot had.
+    else if (op === "wasiInfo") out(1, JSON.stringify({ wasm: m.wasm ?? null, wasi: boot.wasi ?? null, sources: !!boot.sources, net: !!boot.net }) + "\n");
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
@@ -310,11 +320,21 @@ async function run(m) {
       env.port1.close();
       ctl.port1.close();
     }
+    else if (op === "wasixThread") {
+      // A WASIX program's process: starts its wasm thread, prints what the thread says and its own pid, then
+      // ends it (thread-end) unless [op, false].
+      const ch = new MessageChannel();
+      parentPort.postMessage({ type: "wasix-thread", tid: 1, port: ch.port2 }, [ch.port2]);
+      const got = await new Promise((r) => ch.port1.once("message", r));
+      out(1, JSON.stringify({ self: m.pid, thread: got }) + "\n");
+      if (x[0] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
+      ch.port1.close();
+    }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
-      const stdin = c.runner === "node" ? createPipe(1 << 12) : null;
-      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2 }, [ch.port2]);
+      const stdin = c.runner === "node" || c.runner === "wasi" ? createPipe(1 << 12) : null;
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}) }, [ch.port2]);
       if (c.input !== undefined) {
         if (stdin) { const w = new PipeWriter(stdin); await w.write(te.encode(c.input)); w.close(); }
         else { ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }); ch.port1.postMessage({ type: "stdin-end" }); }

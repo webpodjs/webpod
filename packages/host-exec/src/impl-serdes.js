@@ -71,6 +71,33 @@ const describe = (v) => {
   return "#<" + name + ">";
 };
 const latin1 = new TextDecoder("latin1"), utf16 = new TextDecoder("utf-16le"), utf8 = new TextDecoder("utf-8");
+const te = new TextEncoder();
+//: an ASCII string written by TextEncoder in one pass, others' chars copied with a typed array (two JS loops over
+// a 32 KB string's chars took 110 to 250 µs: worker_threads messages).
+const NOT_ONE_BYTE = /[^\x00-\xff]/;
+const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+/**
+ * A one-byte string's chars, ISO-8859-1 as V8's are: TextDecoder's "latin1" is windows-1252 (WHATWG Encoding), whose
+ * 0x80 to 0x9F are other chars (0x80 "€", 0x85 "…"): those bytes' own codes then. A short one's codes at once (a call of
+ * TextDecoder costs more); a long one's bytes looked at four at a time, a byte by itself where one of them has its top bit.
+ */
+const decodeOneByte = (b) => {
+  if (b.length <= 64) return String.fromCharCode.apply(null, b);
+  const n4 = b.byteOffset % 4 === 0 ? b.length >> 2 : 0, words = new Uint32Array(b.buffer, b.byteOffset, n4);
+  for (let w = 0; w < n4; w++) if (words[w] & 0x80808080) for (let i = 4 * w; i < 4 * w + 4; i++) if ((b[i] & 0xe0) === 0x80) return fromCodes(b);
+  for (let i = 4 * n4; i < b.length; i++) if ((b[i] & 0xe0) === 0x80) return fromCodes(b);
+  return latin1.decode(b);
+};
+const fromCodes = (u) => {
+  let out = "";
+  for (let i = 0; i < u.length; i += 8192) out += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+  return out;
+};
+/** A two-byte string's UTF-16 code units as they are (TextDecoder's "utf-16le" makes a lone surrogate U+FFFD). */
+const decodeTwoByte = (b) => {
+  const s = utf16.decode(b);
+  return s.includes("\ufffd") ? fromCodes(littleEndian ? new Uint16Array(b.buffer, b.byteOffset, b.length / 2) : Uint16Array.from({ length: b.length / 2 }, (_, i) => b[2 * i] | (b[2 * i + 1] << 8))) : s;
+};
 
 /** The Serializer and Deserializer classes; toBuffer turns released bytes into the realm's Buffer. */
 export function makeSerdes(toBuffer) {
@@ -153,16 +180,28 @@ export function makeSerdes(toBuffer) {
       this.#raw(b);
     }
     #string(s) {
-      let one = true;
-      for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0xff) { one = false; break; }
-      if (one) {
-        this.#byte(TAG.oneByte);
-        this.#varint(s.length);
-        this.#reserve(s.length);
-        for (let i = 0; i < s.length; i++) this.#buf[this.#len++] = s.charCodeAt(i);
+      const length = s.length, start = this.#len;
+      this.#byte(TAG.oneByte);
+      this.#varint(length);
+      this.#reserve(length);
+      let buf = this.#buf, at = this.#len;
+      if (length <= 64) {
+        // Short (keys, paths): a loop, which TextEncoder's call costs more than.
+        let i = 0;
+        for (; i < length; i++) { const c = s.charCodeAt(i); if (c > 0xff) break; buf[at + i] = c; }
+        if (i === length) { this.#len = at + length; return; }
+      } else {
+        // ASCII: as many UTF-8 bytes as chars; a char past 0x7F stops it short (it takes two or more).
+        const r = te.encodeInto(s, buf.subarray(at, at + length));
+        if (r.read === length && r.written === length) { this.#len = at + length; return; }
+      }
+      if (length > 64 && !NOT_ONE_BYTE.test(s)) {
+        for (let i = 0; i < length; i++) buf[at + i] = s.charCodeAt(i);
+        this.#len = at + length;
         return;
       }
-      const bytes = s.length * 2;
+      this.#len = start;
+      const bytes = length * 2;
       let n = 1;
       for (let x = bytes; x >= 128; x = Math.floor(x / 128)) n++;
       // The reader expects two-byte strings aligned.
@@ -170,7 +209,12 @@ export function makeSerdes(toBuffer) {
       this.#byte(TAG.twoByte);
       this.#varint(bytes);
       this.#reserve(bytes);
-      for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); this.#buf[this.#len++] = c & 0xff; this.#buf[this.#len++] = c >> 8; }
+      buf = this.#buf; at = this.#len;
+      if (littleEndian && (buf.byteOffset + at) % 2 === 0) {
+        const u16 = new Uint16Array(buf.buffer, buf.byteOffset + at, length);
+        for (let i = 0; i < length; i++) u16[i] = s.charCodeAt(i);
+      } else for (let i = 0; i < length; i++) { const c = s.charCodeAt(i); buf[at + 2 * i] = c & 0xff; buf[at + 2 * i + 1] = c >> 8; }
+      this.#len = at + bytes;
     }
     #receiver(v) {
       const seen = this.#ids.get(v);
@@ -356,7 +400,20 @@ export function makeSerdes(toBuffer) {
     transferArrayBuffer(id, ab) { this.#transfers.set(id >>> 0, ab); }
 
     #byte() { if (this.#pos >= this.#bytes.length) throw failed(); return this.#bytes[this.#pos++]; }
-    #varint() { return Number(this.#varint64()); }
+    // In Numbers up to seven bytes (49 bits: lengths, ids, counts), else as BigInt.
+    #varint() {
+      const at = this.#pos, bytes = this.#bytes;
+      let n = 0, mul = 1;
+      for (let i = 0; i < 7; i++) {
+        if (this.#pos >= bytes.length) throw failed();
+        const b = bytes[this.#pos++];
+        n += (b & 0x7f) * mul;
+        if (!(b & 0x80)) return n;
+        mul *= 128;
+      }
+      this.#pos = at;
+      return Number(this.#varint64());
+    }
     #varint64() {
       let n = 0n, shift = 0n;
       for (;;) {
@@ -394,8 +451,8 @@ export function makeSerdes(toBuffer) {
     #stringOf(t) {
       const n = this.#varint();
       const b = this.#rawCopy(n);
-      if (t === TAG.oneByte) return latin1.decode(b);
-      if (t === TAG.twoByte) { if (n & 1) throw failed(); return utf16.decode(b); }
+      if (t === TAG.oneByte) return decodeOneByte(b);
+      if (t === TAG.twoByte) { if (n & 1) throw failed(); return decodeTwoByte(b); }
       return utf8.decode(b);
     }
     #string() {

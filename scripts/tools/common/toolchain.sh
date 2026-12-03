@@ -19,11 +19,13 @@ mkdir -p "$TOOLS_CACHE"
 
 die() { echo "$*" >&2; exit 1; }
 
-# fetch <url> <sha256> <name>: the file, downloaded once into $TOOLS_CACHE as <name>; its path on stdout.
+# fetch <url> <sha256> <name>: the file, downloaded once into $TOOLS_CACHE as <name>; its path on stdout. What a tool's
+# build.sh fetches is its source's (SOURCES_LOG: source_offer), the toolchains' not.
 fetch() {
   f=$TOOLS_CACHE/$3
   [ -f "$f" ] || { curl -fsSL --retry 3 -o "$f.part" "$1" && mv "$f.part" "$f"; } || die "$1: download failed"
   echo "$2 $f" | sha256sum -c --quiet - >/dev/null 2>&1 || { rm -f "$f"; die "$3: not the sha256 expected ($2)"; }
+  [ -z "${SOURCES_LOG:-}" ] || echo "$3" >> "$SOURCES_LOG"
   echo "$f"
 }
 
@@ -33,23 +35,46 @@ unpack() {
   rm -rf "$4" && mkdir -p "$4" && tar -xf "$t" -C "$4" --strip-components=1
 }
 
-# fetch_git <repository> <tag> <commit> <dir>: the tag's tree, which must be that commit.
+# fetch_git <repository> <tag> <commit> <dir>: the tag's tree, which must be that commit (in the source: its git
+# archive, <repository's name>-<tag>.tar.gz).
 fetch_git() {
   rm -rf "$4"
   git -c advice.detachedHead=false clone -q --depth 1 --branch "$2" "$1" "$4" || die "$1: no tag $2"
   [ "$(git -C "$4" rev-parse HEAD)" = "$3" ] || die "$1: $2 is $(git -C "$4" rev-parse HEAD), not $3"
+  [ -z "${SOURCES_LOG:-}" ] || echo "git $4 $(basename "$1".git)-$2" >> "$SOURCES_LOG"
 }
 
-# source_offer <file>...: a GPL tool's complete source, <out>/sources/webpodjs-tool-<name>-<version>-source.tar: the
-# upstream tarballs it was built from (the files of $TOOLS_CACHE that unpack fetched, sha256-checked) and the recipe
-# (scripts/tools' build.sh, common/ and the tool's directory). Rebuild: TOOLS_CACHE=<its upstream/> scripts/tools/build.sh.
+# source_offer [<file>...]: where a tool's build.sh says what its package's complete source has (before --native's
+# part): the files of $TOOLS_CACHE named, else every one it fetched so far (fetch, unpack, fetch_git's tag). After its
+# package (build.sh), source_tar makes <out>/sources/webpodjs-tool-<name>-<version>-source.tar of them (upstream/, as
+# fetched, sha256-checked; a git tag as its git archive), the recipe (scripts/tools' build.sh, README.md, common/ and
+# the tool's directory) and the package's SOURCES.md: what the tool sources repository has in <name>/<version>/
+# (webpod.source). Rebuild: TOOLS_CACHE=<its upstream/> scripts/tools/build.sh <name> <out>. No file of it may be over
+# 100 MiB (GitHub's limit for a file of a repository): an upstream file that is (php's WordPress Playground tarball)
+# is there in parts of 95 MiB, <file>.part-00, -01,..., with <file>.sha256 (cat <file>.part-* > <file>).
 source_offer() {
+  if [ $# -gt 0 ]; then printf '%s\n' "$@"; else cat "$SOURCES_LOG"; fi | awk '!seen[$0]++' > "$WORK/.source-offer"
+  SOURCES_LOG=
+}
+source_tar() {
+  [ -f "$WORK/.source-offer" ] || die "$tool: its build.sh does not call source_offer"
   v=$(node -p "const t = require(process.argv[1]); t.version + '-wp.' + t.revision" "$TOOLS/$tool/tool.json")
   n=webpodjs-tool-$tool-$v-source
   rm -rf "${WORK:?}/$n" && mkdir -p "$WORK/$n/upstream" "$WORK/$n/scripts/tools" "$OUT/sources"
-  for f; do cp "$TOOLS_CACHE/$f" "$WORK/$n/upstream/"; done
+  while read -r f; do
+    case $f in
+      "git "*) d=${f#git }; a=${d##* }; d=${d% *}; git -C "$d" archive --format=tar.gz --prefix="$a/" -o "$WORK/$n/upstream/$a.tar.gz" HEAD;;
+      *) cp "$TOOLS_CACHE/$f" "$WORK/$n/upstream/";;
+    esac
+  done < "$WORK/.source-offer"
+  for f in $(cd "$WORK/$n/upstream" && find. -maxdepth 1 -type f -size +104857600c | sed 's|^\./||' | LC_ALL=C sort); do
+    (cd "$WORK/$n/upstream" && sha256sum "$f" > "$f.sha256" && split -b 99614720 -d -a 2 "$f" "$f.part-" && rm "$f")
+  done
   cp "$TOOLS/build.sh" "$TOOLS/README.md" "$WORK/$n/scripts/tools/"
   cp -R "$TOOLS/common" "$TOOLS/$tool" "$WORK/$n/scripts/tools/"
+  cp "$PKG/SOURCES.md" "$WORK/$n/"
+  big=$(cd "$WORK" && find "$n" -type f -size +104857600c -printf '%p (%s bytes)\n')
+  [ -z "$big" ] || die "$tool: files of its source over 100 MiB (GitHub's limit): $big"
   tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$WORK" -cf "$OUT/sources/$n.tar" "$n"
 }
 
@@ -78,13 +103,26 @@ setup_common() {
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/crt-cwd.c" -o "$WORK/common/crt-cwd.o"
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix.c" -o "$WORK/common/webpod-posix.o"
   $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix-ext.c" -o "$WORK/common/webpod-posix-ext.o"
-  rm -f "$WORK/common/libwebpod-posix.a" && $WASI_AR rcs "$WORK/common/libwebpod-posix.a" "$WORK/common/webpod-posix.o" "$WORK/common/webpod-posix-ext.o"
+  $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix-sig.c" -o "$WORK/common/webpod-posix-sig.o"
+  rm -f "$WORK/common/libwebpod-posix.a" && $WASI_AR rcs "$WORK/common/libwebpod-posix.a" "$WORK/common/webpod-posix.o" "$WORK/common/webpod-posix-ext.o" "$WORK/common/webpod-posix-sig.o"
   CRT_CWD=$WORK/common/crt-cwd.o
   WEBPOD_POSIX=$WORK/common/libwebpod-posix.a
   # For a program that calls more of it than system(): its declarations (common/include: webpod-posix.h, pwd.h, grp.h,
   # sys/wait.h), which wasi-libc's headers leave out.
   WEBPOD_POSIX_CFLAGS="-I$TOOLS/common/include -include $TOOLS/common/include/webpod-posix.h"
-  export CRT_CWD WEBPOD_POSIX WEBPOD_POSIX_CFLAGS
+  # WEBPOD_WASIX: for a program of wasix-lite (docs/design/wasix-lite.md), what WASI preview 1 lacks and wasix_32v1's
+  # subset has (webpod-wasix-*.c: file descriptors, poll, the process, signals, sleeping), in place of wasi-libc's
+  # failing answers and webpod-posix's (webpod-posix-sig.c). Its programs are compiled with WEBPOD_WASIX_CFLAGS (common/wasix-include,
+  # before the sysroot's headers and webpod-posix's) and linked with WEBPOD_WASIX_LIBS before WEBPOD_POSIX and
+  # WASI_LIBS (the first archive with a symbol is the one it comes from).
+  WEBPOD_WASIX_CFLAGS="-I$TOOLS/common/wasix-include"
+  for f in fd poll proc signal time; do
+    $WASI_CC $WASI_CFLAGS $WEBPOD_WASIX_CFLAGS -c "$TOOLS/common/webpod-wasix-$f.c" -o "$WORK/common/webpod-wasix-$f.o"
+  done
+  rm -f "$WORK/common/libwebpod-wasix.a" && $WASI_AR rcs "$WORK/common/libwebpod-wasix.a" "$WORK/common/webpod-wasix-fd.o" "$WORK/common/webpod-wasix-poll.o" "$WORK/common/webpod-wasix-proc.o" "$WORK/common/webpod-wasix-signal.o" "$WORK/common/webpod-wasix-time.o"
+  WEBPOD_WASIX=$WORK/common/libwebpod-wasix.a
+  WEBPOD_WASIX_LIBS="-Wl,--wrap=chdir $WEBPOD_WASIX"
+  export CRT_CWD WEBPOD_POSIX WEBPOD_POSIX_CFLAGS WEBPOD_WASIX WEBPOD_WASIX_CFLAGS WEBPOD_WASIX_LIBS
 }
 
 # Rust: rustup's RUST_TOOLCHAIN with wasm32-wasip1 (CARGO: its cargo), the C compiler of crates' C parts (cc's
@@ -105,7 +143,10 @@ setup_wasmtime() {
   case $(uname -m) in x86_64) a=x86_64 s=$WASMTIME_SHA256_x86_64;; aarch64 | arm64) a=aarch64 s=$WASMTIME_SHA256_aarch64;; *) die "no wasmtime for $(uname -m)";; esac
   d=$TOOLS_CACHE/wasmtime-v$WASMTIME_VERSION-$a-linux
   if [ ! -x "$d/wasmtime" ]; then
+    # (a toolchain: not the source's)
+    l=${SOURCES_LOG:-} && SOURCES_LOG=
     unpack "https://github.com/bytecodealliance/wasmtime/releases/download/v$WASMTIME_VERSION/wasmtime-v$WASMTIME_VERSION-$a-linux.tar.xz" "$s" "wasmtime-v$WASMTIME_VERSION-$a-linux.tar.xz" "$d.part"
+    SOURCES_LOG=$l
     rm -rf "$d" && mv "$d.part" "$d"
   fi
   WASMTIME=$d/wasmtime

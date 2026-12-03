@@ -60,6 +60,9 @@ Object.assign(impls, {
         // onread in the frame the handle was made in (impl-acf.js), when it is a handle of tcp_wrap's.
         const onread = ctx.acf ? ctx.acf.callback(this, "onread") : this.onread;
         if (typeof item === "number") { s[0] = item; onread?.call(this, undefined); return; }
+        // A copy in a buffer this Worker allocates, not the one transferred from the net Worker: JavaScriptCore schedules
+        // its collections by what the Worker allocates, not by what it gets by transfer, and without the copy an npm
+        // install's npm Worker grew by up to 3 GB on WebKit. Keep it.
         const ab = new ArrayBuffer(item.length);
         new Uint8Array(ab).set(item);
         this.bytesRead += item.length;

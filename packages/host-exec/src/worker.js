@@ -100,8 +100,13 @@ let udpMessage = null;
 
 /** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
 const ENV_BYTES = 1 << 20;
-// host.threadIds: the process's next thread id, then a bit per thread id (65536 of them) for the threads that run.
-const THREAD_IDS_BYTES = 4 + 8192;
+// host.threadIds: the process's next thread id, then a bit per thread id (65536 of them) for the threads that run, then
+// the doorbells of the threads' mailboxes (impl-messaging.js): this buffer's tag (random, set where it is made) and a
+// counter per thread id below BELLS.
+const BELL_TAG = 1 + 2048, BELLS = 4096;
+const THREAD_IDS_BYTES = (BELL_TAG + 1 + BELLS) * 4;
+// (tag * BELLS + thread id + 1 stays an Int32: a mailbox's header has it)
+const newThreadIds = () => { const b = new SharedArrayBuffer(THREAD_IDS_BYTES); new Int32Array(b)[BELL_TAG] = 1 + Math.floor(Math.random() * 524286); return b; };
 function sharedEnv(sab, initial) {
   const hdr = new Int32Array(sab, 0, 3), bytes = new Uint8Array(sab, 12);
   let version = -1, cache = {};
@@ -526,7 +531,8 @@ async function boot(m) {
   const outsideShares = (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,");
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares }) }], stdio);
+  const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
   // (the read-only tree's onWrite comes before its EROFS). /dev's devices change nothing (a write of /dev/tty is output,
   // host.write's).
@@ -578,6 +584,12 @@ async function boot(m) {
   host.threadStarted = (tid) => { const b = threadBit(tid); if (b) Atomics.or(b[0], b[1], b[2]); };
   host.threadEnded = (tid) => { const b = threadBit(tid); if (b) Atomics.and(b[0], b[1], ~b[2]); };
   host.threadAlive = (tid) => { const b = threadBit(tid); return !b || (Atomics.load(b[0], b[1]) & b[2]) !== 0; };
+  host.bells = () => {
+    const ids = host.threadIds;
+    if (!ids || ids.byteLength < THREAD_IDS_BYTES) return null;
+    const board = new Int32Array(ids), tag = Atomics.load(board, BELL_TAG);
+    return tag ? { board, base: BELL_TAG + 1, count: BELLS, tag } : null;
+  };
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
@@ -618,7 +630,10 @@ async function boot(m) {
     const p = listedIn(host.guestPatterns, script) ?? listedIn(projectTable(), script);
     return p && "listed in a fallback table (" + p + ")";
   };
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute, listed }); };
+  // A wasm program on the light WASI runner (wasi-worker.js), where the controller has one (boot's wasi); not
+  // with an IPC channel (a WASI program has none).
+  const wasi = m.wasi === true;
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed }); };
   // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
   // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
@@ -646,7 +661,9 @@ async function boot(m) {
     return out;
   };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
+  // A wasi child's: its module's path, its environment (the command's own added: a tool launcher's), and the memory its
+  // manifest declares (memoryMB, what: the runner reserves it before the program starts).
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
   // What arrives before node binds it waits; once either side ended it, writes are dropped.
   const ipcChannel = (post) => {
@@ -1010,6 +1027,20 @@ async function boot(m) {
     e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
     return e;
   };
+  // host-node.js's chunks (src/lazy.js), from the page as assets: host-node-<name>.js next to this Worker, as
+  // host-node.js. Without one (a deployment that left it out, a failed request) the process falls back (before any
+  // effect) or the call that needed it throws, naming the file and its URL.
+  HostNode.setChunkHost((name) => {
+    const file = "host-node-" + name + ".js", url = new URL("./" + file, self.location.href).href;
+    const r = ctlCall({ type: "asset", name: file }, true);
+    if (r.bytes) return { text: td.decode(r.bytes), url };
+    const why = r.error ?? "no answer";
+    const what = "host mode's " + file + " (" + (why.includes(url) ? why : url + ": " + why) + ")";
+    host.forceFallback(what);
+    const e = new Error("webpod: " + what + " could not be loaded; WEBPOD_NODE=guest runs this on regular node");
+    e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+    throw e;
+  });
   const sources = await libSources;
   mark("bootNode");
   const booted = HostNode.bootNode({
@@ -1021,6 +1052,8 @@ async function boot(m) {
   return (s) => {
     mark("start");
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
+    // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
+    if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     memWho = { ...memWho, pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv };
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
@@ -1042,11 +1075,11 @@ async function boot(m) {
       host.thread.envBoxes = s.thread?.envBoxes ?? null;
       host.thread.initial = s.thread?.initial ?? [];
       host.thread.nodeOptions = s.thread?.nodeOptions;
-      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(THREAD_IDS_BYTES);
+      host.threadIds = s.thread?.threadIds ?? newThreadIds();
       host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
       if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
     } else {
-      host.threadIds = new SharedArrayBuffer(THREAD_IDS_BYTES);
+      host.threadIds = newThreadIds();
       host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
     }
     if (s.uid !== undefined) host.uid = s.uid;

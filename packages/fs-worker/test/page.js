@@ -424,6 +424,13 @@ async function run() {
   await fs.settle();
   await replayQ;
   const within = (p, ms) => Promise.race([p, new Promise((res) => setTimeout(() => res("timeout"), ms))]);
+  // The guest's replays of what a host just made, done: their events come in their own time (on WebKit often after
+  // the settle and the queue awaited above them), and a delete under a directory whose replay has it renamed away is
+  // reported at that name (te.~wp/f), its own replay then failing to make the path again.
+  const replaysDone = async (paths) => {
+    for (let i = 0; i < 200 && !paths.every((p) => replayed.some((x) => x.path === p && !x.deleted)); i++) await new Promise((res) => setTimeout(res, 15));
+    await replayQ;
+  };
   const holdFor = (path) => {
     let made;
     const at = new Promise((res) => (made = res));
@@ -436,7 +443,7 @@ async function run() {
   }
   await hx(h1, [p9(72, 504, u32(0), "td3", u32(0o755), u32(0xffffffff))]);
   await fs.settle();
-  await replayQ;
+  await replaysDone(["/workspace/td1", "/workspace/td1/f", "/workspace/td2", "/workspace/td2/f", "/workspace/td3"]);
   let madeAt = holdFor("/workspace/td1/f");
   rep = await hx(h1, [p9(110, 510, u32(0), u32(71), u16(1), "td1"), p9(76, 511, u32(71), "f", u32(0)), p9(120, 512, u32(71))]);
   let tMade = await within(madeAt, 3000);
@@ -463,7 +470,7 @@ async function run() {
     p9(14, 542, u32(80), "f", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 543, u32(80)), p9(110, 544, u32(0), u32(81), u16(1), "te"),
     p9(14, 545, u32(81), "g", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 546, u32(81))]);
   await fs.settle();
-  await replayQ;
+  await replaysDone(["/workspace/te", "/workspace/te/f", "/workspace/te/g"]);
   madeAt = holdFor("/workspace/te/f");
   rep = await hx(h1, [p9(110, 550, u32(0), u32(82), u16(1), "te"), p9(76, 551, u32(82), "f", u32(0)), p9(120, 552, u32(82))]);
   tMade = await within(madeAt, 3000);
@@ -498,7 +505,7 @@ async function run() {
   deleteHold = { ms: 300, slow: 48, onSend: (p) => p === "/workspace/te/h" && sent() };
   await hx(h1, [p9(110, 580, u32(0), u32(87), u16(1), "te"), p9(14, 581, u32(87), "h", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 582, u32(87))]);
   await fs.settle();
-  await replayQ;
+  await replaysDone(["/workspace/te/h"]);
   rep = await hx(h1, [p9(110, 583, u32(0), u32(88), u16(1), "te"), p9(76, 584, u32(88), "h", u32(0)), p9(120, 585, u32(88))]);
   await within(sentAt, 3000);
   let raced = await within(hx(h1, [p9(110, 586, u32(0), u32(89), u16(2), "te", "h"), p9(12, 587, u32(89), u32(0o1001)),

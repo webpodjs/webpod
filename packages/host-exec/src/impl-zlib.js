@@ -1,11 +1,12 @@
-// internalBinding('zlib') on pako's port of zlib (dist/vendor.js: pakoZlib), with node_zlib.cc's
-// semantics: write/writeSync into the caller's buffers, writeState = [availOutAfter, availInAfter],
+// internalBinding('zlib') on pako's port of zlib (the chunk "pako", src/lazy.js: loaded when first used), with
+// node_zlib.cc's semantics: write/writeSync into the caller's buffers, writeState = [availOutAfter, availInAfter],
 // UNZIP detects gzip, GUNZIP continues across concatenated members, errors through onerror.
 // Brotli and zstd: the official C sources (brotli 1.1.0, zstd 1.5.7, the versions node 22 has) compiled to wasm
 // (scripts/wasm-codecs.mjs), fetched when a process first uses one (host.codecWasm); without them HostUnsupported.
 // Inflate runs on zlib 1.3.1 itself compiled to wasm (wasm/zlib/build.sh, embedded by build.mjs as zlibInflateWasm,
 // base64) when the bundle has it: about 3x pako's speed. Deflate stays on pako (standard zlib's output).
 import { impls } from "./impls.js";
+import { lazy } from "./lazy.js";
 
 // One inflate z_stream in the wasm module's memory (wasm32: z_stream is 56 bytes, uLong 4).
 class WasmInflate {
@@ -156,7 +157,10 @@ function slideHash(s) {
 
 Object.assign(impls, {
   zlib: (ctx, b) => {
-    const { inflate: I, deflate: D, ZStream, crc32: crc, messages } = pakoZlib;
+    // pako's port of zlib (the chunk "pako", src/lazy.js): deflate, and inflate without the wasm one, loaded when first
+    // used.
+    let I, D, ZStream, crc, messages;
+    const pako = () => { if (!D) ({ inflate: I, deflate: D, ZStream, crc32: crc, messages } = lazy("pako")); };
     const NONE = 0, DEFLATE = 1, INFLATE = 2, GZIP = 3, GUNZIP = 4, DEFLATERAW = 5, INFLATERAW = 6, UNZIP = 7;
     const Z_OK = 0, Z_STREAM_END = 1, Z_NEED_DICT = 2, Z_BUF_ERROR = -5, Z_FINISH = 4;
     const codes = { 1: "Z_STREAM_END", 2: "Z_NEED_DICT", "-1": "Z_ERRNO", "-2": "Z_STREAM_ERROR", "-3": "Z_DATA_ERROR", "-4": "Z_MEM_ERROR", "-5": "Z_BUF_ERROR", "-6": "Z_VERSION_ERROR" };
@@ -192,6 +196,7 @@ Object.assign(impls, {
           if (this.dictionary && m === INFLATERAW) this.w.setDictionary(this.dictionary);
           return;
         }
+        pako();
         this.strm = new ZStream();
         if (m === DEFLATE || m === GZIP || m === DEFLATERAW) err = D.deflateInit2(this.strm, level, 8, wb, memLevel, strategy);
         else err = I.inflateInit2(this.strm, wb);
@@ -242,7 +247,7 @@ Object.assign(impls, {
         if (err === Z_OK || err === Z_STREAM_END) return null;
         if (err === Z_BUF_ERROR) return s.avail_out !== 0 && flush === Z_FINISH ? ["unexpected end of file", err] : null;
         if (err === Z_NEED_DICT) return [this.dictionary ? "Bad dictionary" : "Missing dictionary", err];
-        return [s.msg || messages[err] || "Zlib error", err];
+        return [s.msg || (pako(), messages[err]) || "Zlib error", err];
       }
       fail(err, msg) { this.onerror?.(msg, err, codes[err] ?? "Z_UNKNOWN"); }
       writeSync(flush, input, inOff, inLen, out, outOff, outLen) {
@@ -352,7 +357,7 @@ Object.assign(impls, {
       ...b, Zlib,
       BrotliEncoder: codecClass("brotli", "brotli-enc", false), BrotliDecoder: codecClass("brotli", "brotli-dec", false),
       ZstdCompress: codecClass("zstd", "zstd-c", true), ZstdDecompress: codecClass("zstd", "zstd-d", true),
-      crc32: (data, value = 0) => { const bytes = typeof data === "string" ? new TextEncoder().encode(data) : u8(data); return crc(value, bytes, bytes.length, 0) >>> 0; },
+      crc32: (data, value = 0) => { pako(); const bytes = typeof data === "string" ? new TextEncoder().encode(data) : u8(data); return crc(value, bytes, bytes.length, 0) >>> 0; },
     };
   },
 });
