@@ -10,7 +10,7 @@ use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemS
 use super::chunk_cache::{file, made, make_subdir};
 use super::js::{
     await_promise, js_err, no_space_if_full, sleep_ms, storage, storage_stalled, writable_create,
-    write_whole_js,
+    write_whole_from,
 };
 use super::{VolumeLock, probe_opfs_sync};
 use crate::error::{Error, Result};
@@ -375,20 +375,48 @@ async fn create_writable(
             }
         }
     };
+    if writable_rounds(&fh, ino, bg).await? {
+        return Ok(Made::Written);
+    }
+    bg.borrow_mut().writable_gave_up += 1;
+    create_sync(dir, ino, bg).await
+}
+
+/// [`create_writable`]'s writes, each copying the object's bytes a piece at a time (pooled buffers
+/// outside wasm memory, not a copy of the whole object): true once a write held the bytes as
+/// they are, or the object was removed meanwhile (the caller removes the file); false when they
+/// kept changing for [`WRITABLE_ROUNDS`] writes.
+async fn writable_rounds(
+    fh: &web_sys::FileSystemFileHandle,
+    ino: Ino,
+    bg: &Rc<RefCell<Background>>,
+) -> Result<bool> {
     for round in 0..WRITABLE_ROUNDS {
-        let (bytes, version) = {
-            let b = bg.borrow();
-            match b.creating.get(&ino) {
-                // Removed meanwhile: the caller removes the file.
-                Some(c) if !c.removed => (js_sys::Uint8Array::from(&c.data[..]).into(), c.version),
-                _ => return Ok(Made::Written),
-            }
+        let (version, len) = match bg.borrow().creating.get(&ino) {
+            Some(c) if !c.removed => (c.version, c.data.len()),
+            // Removed meanwhile: the caller removes the file.
+            _ => return Ok(true),
         };
         if round > 0 {
             bg.borrow_mut().writable_again += 1;
         }
-        if let Err(e) = write_whole_js(&fh, &bytes).await {
-            return Err(write_failed(bg, e).await);
+        // Each piece from the bytes as they are then: a change meanwhile bumps the version, and the
+        // object is written again.
+        let written = write_whole_from(fh, len, |off, buf| {
+            let bg = bg.borrow();
+            let Some(c) = bg.creating.get(&ino).filter(|c| !c.removed) else {
+                return false;
+            };
+            let end = c.data.len().min(off + buf.length() as usize).max(off);
+            buf.subarray(0, (end - off) as u32)
+                .copy_from(&c.data[off..end]);
+            true
+        })
+        .await;
+        match written {
+            Err(e) => return Err(write_failed(bg, e).await),
+            Ok(false) => return Ok(true),
+            Ok(true) => {}
         }
         let mut b = bg.borrow_mut();
         if b.creating
@@ -396,11 +424,10 @@ async fn create_writable(
             .is_none_or(|c| c.removed || c.version == version)
         {
             b.writable += 1;
-            return Ok(Made::Written);
+            return Ok(true);
         }
     }
-    bg.borrow_mut().writable_gave_up += 1;
-    create_sync(dir, ino, bg).await
+    Ok(false)
 }
 
 impl Background {

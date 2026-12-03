@@ -26,6 +26,7 @@ pinned to commit `0ef7b4e2`.
 | `patches/0006-jit-evict-clock.patch` | JIT eviction: an eighth at a time with a second chance for entries that ran (CLOCK); evicted TBs warm up in TCI again (see "TB regions") |
 | `patches/0007-ctpop.patch` | `ctpop` (x86 POPCNT): the backend took the wrong operands, and the 32-bit wasm left an i32 in an i64 register (see "Guest boot") |
 | `patches/0008-jsc-gc-pressure.patch` | each TB module instantiation calls `Module.webpodJitAllocated` (`webpod-pre.js`: on JavaScriptCore, GC pressure so that evicted modules are collected; see "Browser notes") |
+| `patches/0009-mul2-i32.patch` | `mulu2_i32` / `muls2_i32` (x86's one-operand MUL / IMUL r32, EDX:EAX = EAX * r/m32) in TB modules: the backend multiplied whole registers, whose high halves are not the i32's (see "Guest boot") |
 | `guest/` | kernel config and patches (`guest/patches/`), initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
@@ -109,6 +110,15 @@ model V8's own code is faster too (Chromium, same engine: a node workload 79-100
 needed `patches/0007-ctpop.patch`: the wasm32 backend emitted `ctpop` with the wrong operands (a
 guest whose kernel patches its `hweight` to POPCNT hung at boot, in TCI as in wasm), and its 32-bit
 form left an i32 where the module expects an i64 (the module failed validation).
+`patches/0009-mul2-i32.patch`: the wasm32 backend multiplied the whole 64-bit registers for
+`mulu2_i32` and `muls2_i32`, where an i32 is only the low half (a 64-bit register truncated to it is
+the same register, `TCG_TARGET_HAS_extr_i64_i32` 0): MUL r32's EDX was a signed product's high half
+when the source register's high half was ones, IMUL r32's an unsigned one's for a negative i32 (and
+zero-extended registers, the usual case). TCI had them right, so only hot TBs computed them wrong:
+the divisions by constants V8's optimized code makes multiplies (`(x / 7) | 0`, wasm `i32.div_s`),
+and Pyodide in the guest's node then failed ("memory access out of bounds", an `OverflowError` in
+zipimport). QEMU's `tests/tcg/i386/test-i386.c` built for x86-64 had MUL r32 as its only difference
+from native QEMU 8.2's TCG with every TB compiled (`jitThreshold` 1).
 
 `guest/init` (initramfs PID 1):
 

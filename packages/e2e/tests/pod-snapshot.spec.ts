@@ -61,3 +61,25 @@ for (const m of MODES) {
     expect(resume.wsHeld).toBe('ws before');
   });
 }
+
+// A 1 GiB pod (node-fast's boot snapshot, the Vite plugin's cold boots): the engine takes its RAM from above the break,
+// as a smaller pod's (it went through emscripten's anonymous mmap, which memsets it whole), and the snapshot keeps
+// it as well.
+test('memory snapshot of a 1 GiB pod, then a fresh engine resumes from it', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  const pod = `snap-1g-${browserName}-${Date.now()}`;
+  const run = async (phase: string) => {
+    await page.goto(`/pod-snapshot/index.html?pod=${pod}&phase=${phase}&memory=1GiB`);
+    return page.evaluate(() => (window as unknown as { __podSnapshot: Promise<Record<string, any>> }).__podSnapshot);
+  };
+  const take = await run('take');
+  expect(take.error, take.log).toBeUndefined();
+  expect(take.afterSnapshot).toBe('before snapshot');
+  const resume = await run('resume');
+  expect(resume.error, resume.log).toBeUndefined();
+  expect(resume.bootedFrom).toBe('snapshot');
+  expect(resume.marker).toBe('before snapshot');
+  expect(resume.ram).toBe('tmpfs only');
+  expect(Number(/MemTotal:\s+(\d+)/.exec(resume.memTotal)?.[1])).toBeGreaterThan(900 * 1024);
+});

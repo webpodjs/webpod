@@ -1,0 +1,81 @@
+[
+ {
+  "name": "gen",
+  "args": [
+   "big-gen.cjs"
+  ],
+  "timeoutMs": 600000
+ },
+ {
+  "name": "node-1",
+  "args": [
+   "one.cjs",
+   "node"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "node-nolist-1",
+  "args": [
+   "one.cjs",
+   "node-nolist"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "wasi-1",
+  "args": [
+   "one.cjs",
+   "wasi"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "node-2",
+  "args": [
+   "one.cjs",
+   "node"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "node-nolist-2",
+  "args": [
+   "one.cjs",
+   "node-nolist"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "wasi-2",
+  "args": [
+   "one.cjs",
+   "wasi"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "node-3",
+  "args": [
+   "one.cjs",
+   "node"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "node-nolist-3",
+  "args": [
+   "one.cjs",
+   "node-nolist"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "wasi-3",
+  "args": [
+   "one.cjs",
+   "wasi"
+  ],
+  "compare": "code"
+ }
+]

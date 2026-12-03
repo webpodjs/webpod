@@ -51,9 +51,9 @@ p.stdout.pipeTo(terminal.writable); // ReadableStream<Uint8Array>; stderr separa
 const w = p.stdin.getWriter(); // WritableStream<Uint8Array>, or pass { stdin: stream | bytes | string }
 await p.resize({ cols: 120, rows: 40 });
 await p.kill("SIGINT");
-await p.exit; // { code: number | null, signal: Signal | null }
+await p.exit; // { code: number | null, signal: Signal | null }, dropped when some output was ("Output")
 
-await pod.exec("ls", ["-l"]); // { code, signal, stdout, stderr } as text
+await pod.exec("ls", ["-l"]); // { code, signal, stdout, stderr } as text, 16 MiB of each at most
 await pod.fs.writeFile("/workspace/a.txt", "hi");
 await pod.fs.readFile("/workspace/a.txt", "utf8");
 await pod.fs.readdir("/"); await pod.fs.mkdir("/x", { recursive: true }); await pod.fs.stat("/x"); await pod.fs.rm("/x", { recursive: true });
@@ -61,8 +61,8 @@ await pod.dispose(); // further calls fail with DISPOSED
 ```
 
 Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`,
-`ENOSPC` (storage full), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`, `AGENT_RESTARTED`: the guest agent
-started a new session, below).
+`ENOSPC` (storage full), `ENOBUFS` (`pod.exec` past `maxBuffer`), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`,
+`AGENT_RESTARTED`: the guest agent started a new session, below).
 
 **The guest agent restarting.** When the agent in the guest is killed or runs out of memory (pod-init starts it again
 a second later), or its stream breaks, it starts a new session. What it ran has ended: a process's `exit` rejects with
@@ -88,6 +88,32 @@ Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` 
 (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send
 COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before
 booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
+
+## Output
+
+A process's `stdout` and `stderr` are byte streams. While nothing reads one (no `getReader()`, `for await`, `pipeTo`
+or `new Response(...)` on it, or after its reader's `releaseLock()`), it does not hold the process up: the pod takes
+what the process writes and keeps the last `outputBuffer` bytes of it, 1 MiB per stream by default
+(`SpawnOptions.outputBuffer`, or `Pod.boot({ outputBuffer })` for the pod's processes); older bytes are dropped, and a
+reader that comes later starts with those kept. From a stream something reads nothing is dropped: the process waits while
+`outputBuffer` bytes of it are not read, as a pipe's writer waits for its reader, so a reader that holds the stream and
+does not read holds the process. After `cancel()` the rest goes nowhere and the process goes on. Guest and host
+processes alike, and in an execution origin.
+
+`p.dropped` (`{ stdout, stderr }`) counts the bytes dropped so far; `exit` carries it when it is not zero
+(`{ code: 0, signal: null, dropped: { stdout: 2097152, stderr: 0 } }`), and a process's first drop logs a warning. An
+app that waits for `exit` before it reads the output gets the last `outputBuffer` bytes of it: use `pod.exec`, which
+reads both streams as they come, or a larger `outputBuffer` (`Infinity` keeps everything).
+
+`pod.exec` collects `maxBuffer` bytes of each stream at most, 16 MiB by default. Past it the process is killed (SIGKILL)
+and `exec` rejects with `ENOBUFS`, as node's `child_process.exec` does; `truncate: "tail"` keeps the last
+`maxBuffer` bytes instead and lets the process run on (the result's `dropped` says how many went).
+
+```js
+const dev = pod.spawn("npm", ["run", "dev"]); // logs nobody reads: the last 1 MiB of each stream is kept
+const test = await pod.exec("npm", ["test"], { maxBuffer: 64 << 20 });
+const build = await pod.exec("make", [], { maxBuffer: 1 << 20, truncate: "tail" }); // build.dropped?.stdout
+```
 
 ## Execution origin
 
@@ -125,6 +151,10 @@ rewritten; requests ask the guest for identity encoding (synthetic responses are
 `Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry
 `Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
 isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
+A navigation (a GET of a page) that the server answers with 502, 503 or 504 within 20 s of its port's first answer
+(a dev server that is starting) is retried after 0.5, 1, 2 and then every 4 s, the preview showing that the server is
+starting meanwhile; then the server's own response is shown. Subresources, other methods and `pod.fetch` are not
+retried; `expose(port, { startRetry: false })` turns it off, a number sets the seconds.
 With `relay: false` previews run on the app's origin, with the app's privileges: only preview code
 you trust there. With a `relay` (by default the SDK's own, `Pod.defaultPreviewRelay`) they run on a
 preview origin, which serves `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js`
@@ -146,9 +176,9 @@ that sends WebSockets aimed at the preview origin (absolute paths such as Vite's
 
 `createAgentBackend({ transport: { readable, writable }, mounts? })` speaks the guest agent protocol
 (docs/agent-protocol.md) over any byte stream, e.g. the `org.webpod.agent` channel webpod-host
-exposes, and returns a `PodBackend` for `Pod.boot({ backend })`. Output is acknowledged only as the
-page reads it, so a slow consumer backpressures the guest process; stdin writes wait for agent
-credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
+exposes, and returns a `PodBackend` for `Pod.boot({ backend })`. Output is acknowledged only as it is
+read, so a slow consumer backpressures the guest process (`pod.spawn`'s streams read it as "Output" says); stdin writes
+wait for agent credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
 
 Pass `caCertificate` (the Pod CA PEM from webpod-net, never the key) to have the agent append it to
 every guest trust store and CA env var before the backend resolves (fast path, milliseconds);

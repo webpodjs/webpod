@@ -1,0 +1,273 @@
+{
+  "files": {
+    "data.json": "{\n \"users\": [\n  {\n   \"name\": \"ann\",\n   \"age\": 31,\n   \"tags\": [\n    \"a\",\n    \"b\"\n   ]\n  },\n  {\n   \"name\": \"bob\",\n   \"age\": 25,\n   \"tags\": []\n  },\n  {\n   \"name\": \"Ćeslav\",\n   \"age\": 40,\n   \"tags\": [\n    \"c\"\n   ]\n  }\n ],\n \"meta\": {\n  \"count\": 3,\n  \"big\": 12345678901234567890,\n  \"pi\": 3.14159\n }\n}\n",
+    "lines.jsonl": "{\"id\":1,\"v\":\"x\"}\n{\"id\":2,\"v\":\"y\"}\n{\"id\":3,\"v\":null}\n",
+    "lib/util.jq": "def double: . * 2;\n",
+    "prog.jq": ".users | map(.name)\n",
+    "bad.json": "{\"a\": 1,,}\n"
+  },
+  "cases": [
+    {
+      "name": "version",
+      "cmd": [
+        "jq",
+        "--version"
+      ]
+    },
+    {
+      "name": "pretty",
+      "cmd": [
+        "jq",
+        ".",
+        "data.json"
+      ]
+    },
+    {
+      "name": "compact",
+      "cmd": [
+        "jq",
+        "-c",
+        ".users[] | {name, n: (.tags | length)}",
+        "data.json"
+      ]
+    },
+    {
+      "name": "raw",
+      "cmd": [
+        "jq",
+        "-r",
+        ".users[].name",
+        "data.json"
+      ]
+    },
+    {
+      "name": "big-number",
+      "cmd": [
+        "jq",
+        ".meta.big, (.meta.big + 1), .meta.pi",
+        "data.json"
+      ]
+    },
+    {
+      "name": "arithmetic",
+      "cmd": [
+        "jq",
+        "-n",
+        "[range(5)] | add, (10 / 3), (1e1000 | tostring), ([range(200000)] | add)"
+      ]
+    },
+    {
+      "name": "regex",
+      "cmd": [
+        "jq",
+        "-c",
+        ".users[].name | select(test(\"^[a-b]\")), (\"2024-01-02\" | capture(\"(?<y>\\\\d+)-(?<m>\\\\d+)\")), (\"a1b22\" | gsub(\"[0-9]+\"; \"#\"))",
+        "data.json"
+      ]
+    },
+    {
+      "name": "dates",
+      "env": {
+        "TZ": "UTC"
+      },
+      "cmd": [
+        "jq",
+        "-n",
+        "1700000000 | todate, (\"2015-03-05T23:51:47Z\" | fromdate), (0 | strftime(\"%A %B %d %Y %H:%M\")), (1700000000 | gmtime | mktime), (0 | localtime | mktime), (86400 | strflocaltime(\"%Y-%m-%d\"))"
+      ]
+    },
+    {
+      "name": "module",
+      "cmd": [
+        "jq",
+        "-L",
+        "lib",
+        "-n",
+        "include \"util\"; 21 | double"
+      ]
+    },
+    {
+      "name": "from-file",
+      "cmd": [
+        "jq",
+        "-c",
+        "-f",
+        "prog.jq",
+        "data.json"
+      ]
+    },
+    {
+      "name": "args-env",
+      "env": {
+        "FOO": "bar"
+      },
+      "cmd": [
+        "jq",
+        "-c",
+        "-n",
+        "--arg",
+        "x",
+        "1",
+        "--argjson",
+        "y",
+        "{\"z\":2}",
+        "[$x, $y, $ENV.FOO, env.FOO]"
+      ]
+    },
+    {
+      "name": "slurp",
+      "cmd": [
+        "jq",
+        "-s",
+        "length",
+        "lines.jsonl"
+      ]
+    },
+    {
+      "name": "rawfile-slurpfile",
+      "cmd": [
+        "jq",
+        "-c",
+        "-n",
+        "--rawfile",
+        "r",
+        "prog.jq",
+        "--slurpfile",
+        "s",
+        "lines.jsonl",
+        "[$r, ($s | length)]"
+      ]
+    },
+    {
+      "name": "parse-error",
+      "code": 5,
+      "stderr": true,
+      "cmd": [
+        "jq",
+        ".",
+        "bad.json"
+      ]
+    },
+    {
+      "name": "runtime-error",
+      "code": 5,
+      "stderr": true,
+      "cmd": [
+        "jq",
+        "-n",
+        "{} | .a.b.c = 1 | .a + 1"
+      ]
+    },
+    {
+      "name": "missing-file",
+      "code": 2,
+      "stderr": true,
+      "cmd": [
+        "jq",
+        ".",
+        "nope.json"
+      ]
+    },
+    {
+      "name": "exit-status",
+      "code": 1,
+      "cmd": [
+        "jq",
+        "-e",
+        ".meta.missing",
+        "data.json"
+      ]
+    },
+    {
+      "name": "formats",
+      "cmd": [
+        "jq",
+        "-r",
+        ".users[] | [.name, .age] | @csv, @sh, @base64, @uri, @html, @json",
+        "data.json"
+      ]
+    },
+    {
+      "name": "sort-group",
+      "cmd": [
+        "jq",
+        "-c",
+        ".users | (sort_by(.age) | map(.name)), (group_by(.age > 30) | map(length)), (map(.tags[]) | unique)",
+        "data.json"
+      ]
+    },
+    {
+      "name": "paths-limit",
+      "cmd": [
+        "jq",
+        "-c",
+        "[paths] | length, ([limit(3; repeat(1))]), (map_values(length) | to_entries | map(.key))",
+        "data.json"
+      ]
+    },
+    {
+      "name": "strings",
+      "cmd": [
+        "jq",
+        "-n",
+        "-c",
+        "\"a,b, c\" | [splits(\", *\")], (\"abc\" | explode | implode), (\"ĆESLAV\" | ascii_downcase), (\"x\" * 3), ltrimstr(\"a\")"
+      ]
+    },
+    {
+      "name": "indent-tab",
+      "cmd": [
+        "jq",
+        "--tab",
+        ".meta",
+        "data.json"
+      ]
+    },
+    {
+      "name": "input-filename",
+      "cmd": [
+        "jq",
+        "input_filename",
+        "data.json",
+        "lines.jsonl"
+      ]
+    },
+    {
+      "name": "stream",
+      "cmd": [
+        "jq",
+        "-c",
+        "--stream",
+        ".",
+        "lines.jsonl"
+      ]
+    },
+    {
+      "name": "halt-error",
+      "code": 3,
+      "stderr": true,
+      "cmd": [
+        "jq",
+        "-n",
+        "\"bye\\n\" | halt_error(3)"
+      ]
+    },
+    {
+      "name": "stdin",
+      "stdin": "{\"a\":1}\n",
+      "cmd": [
+        "jq",
+        ".a"
+      ]
+    },
+    {
+      "name": "stdin-slurp",
+      "stdin": "1 2 3",
+      "cmd": [
+        "jq",
+        "-s",
+        "add"
+      ]
+    }
+  ]
+}

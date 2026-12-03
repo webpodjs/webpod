@@ -71,6 +71,8 @@ struct Inner {
     lock: RefCell<Option<VolumeLock>>,
     fifo: Fifo,
     events: RefCell<Vec<(String, crate::workspace::Event)>>,
+    /// The last synchronous reply of `p9FastView`, which its view shows (until the next call).
+    reply: RefCell<Vec<u8>>,
 }
 
 /// Releases the ticket when dropped, also on error paths.
@@ -128,6 +130,7 @@ impl Inner {
             fifo: Fifo::default(),
             events: RefCell::new(Vec::new()),
             creds: RefCell::new(HashMap::new()),
+            reply: RefCell::new(Vec::new()),
         }
     }
 
@@ -198,6 +201,41 @@ impl WorkspaceFs {
     /// The key of this view's 9P session.
     fn session(&self) -> String {
         self.client.clone().unwrap_or_default()
+    }
+
+    /// `p9Fast` (`view`: `p9FastView`): the reply itself if the request completed synchronously,
+    /// a copy or (`view`) a view of `Inner::reply`; else a promise of a copy.
+    fn p9_now(&self, msg: Vec<u8>, view: bool) -> JsValue {
+        let inner = self.inner.clone();
+        let (origin, session) = (self.guest(), self.session());
+        let mut fut = Box::pin(async move {
+            inner
+                .run(origin, &session, |mut ws, mut p9| async move {
+                    let r = p9.handle(&mut ws, &msg).await;
+                    (ws, p9, Ok(r))
+                })
+                .await
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(None)) => JsValue::UNDEFINED,
+            Poll::Ready(Ok(Some(r))) if view => {
+                let mut kept = self.inner.reply.borrow_mut();
+                *kept = r;
+                // SAFETY: the caller copies the view before it calls into this module again,
+                // which could grow the memory (detaching the view's buffer) or replace `kept`.
+                unsafe { Uint8Array::view(&kept) }.into()
+            }
+            Poll::Ready(Ok(Some(r))) => bytes(r),
+            Poll::Ready(Err(e)) => Promise::reject(&e).into(),
+            // Polled again by the promise's executor, whose waker replaces the no-op one.
+            Poll::Pending => {
+                future_to_promise(
+                    async move { fut.await.map(|r| r.map_or(JsValue::UNDEFINED, bytes)) },
+                )
+                .into()
+            }
+        }
     }
 }
 
@@ -580,22 +618,25 @@ impl WorkspaceFs {
     /// those of `p9` and the path methods.
     #[wasm_bindgen(js_name = p9Fast)]
     pub fn p9_fast(&self, msg: Vec<u8>) -> JsValue {
-        let inner = self.inner.clone();
-        let (origin, session) = (self.guest(), self.session());
-        let mut fut = Box::pin(async move {
-            inner
-                .run(origin, &session, |mut ws, mut p9| async move {
-                    let r = p9.handle(&mut ws, &msg).await;
-                    (ws, p9, Ok(r.map_or(JsValue::UNDEFINED, bytes)))
-                })
-                .await
-        });
-        let mut cx = Context::from_waker(Waker::noop());
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(Ok(v)) => v,
-            Poll::Ready(Err(e)) => Promise::reject(&e).into(),
-            // Polled again by the promise's executor, whose waker replaces the no-op one.
-            Poll::Pending => future_to_promise(fut).into(),
+        self.p9_now(msg, false)
+    }
+
+    /// [`WorkspaceFs::p9_fast`] for a caller that copies the reply before it calls into this
+    /// module again: a reply that completed synchronously is a view of this module's memory (no
+    /// `ArrayBuffer` of its own), valid until then. A promise's reply is a copy, as `p9Fast`'s.
+    /// The FS Worker's pumps copy replies into memory they reuse batch after batch: a fresh
+    /// `ArrayBuffer` per reply is garbage that JavaScriptCore collects late.
+    #[wasm_bindgen(js_name = p9FastView)]
+    pub fn p9_fast_view(&self, msg: Vec<u8>) -> JsValue {
+        self.p9_now(msg, true)
+    }
+
+    /// Sets how many bytes of small files are kept inline in memory at most (default 64 MiB; the
+    /// FS Worker uses less on constrained devices); new ones past it go to the content store.
+    #[wasm_bindgen(js_name = setInlineBudget)]
+    pub fn set_inline_budget(&self, bytes: f64) {
+        if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
+            ws.set_inline_budget(bytes as u64);
         }
     }
 

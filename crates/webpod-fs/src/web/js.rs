@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::Poll;
 
-use js_sys::{Function, Promise, Reflect};
+use js_sys::{Function, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -192,26 +192,107 @@ pub(crate) fn set_writable_create(on: bool) {
     WRITABLE_CREATE.with(|w| w.set(on));
 }
 
-/// Replaces `fh`'s contents with `data` through a `FileSystemWritableFileStream` (written to a
-/// swap file, in place at `close`): aborted, the file is left as it was.
-pub(crate) async fn write_whole(fh: &FileSystemFileHandle, data: &[u8]) -> Result<(), Error> {
-    // A copy outside wasm memory: that memory may be a SharedArrayBuffer, which write() refuses.
-    write_whole_js(fh, &js_sys::Uint8Array::from(data).into()).await
+/// The largest piece [`write_whole_from`] writes at a time, and the smallest one it pools.
+const WRITE_CHUNK: usize = 1 << 20;
+const POOLED_MIN: usize = 4 << 10;
+/// Buffers of each size kept for later writes at most (as many as writes go on at once in
+/// WebKit: its `CREATING_MAX`).
+const WRITE_BUFS_KEPT: usize = 4;
+
+thread_local! {
+    /// Buffers outside wasm memory for [`write_whole_from`], by size (`POOLED_MIN << i`), kept
+    /// for the next writes: a copy of a file's whole contents for each write is garbage, which
+    /// JavaScriptCore collects late.
+    static WRITE_BUFS: RefCell<Vec<Vec<Uint8Array>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// [`write_whole`] of bytes already copied out of wasm memory (a `Uint8Array`); a failure is
-/// ENOSPC when the origin is full ([`no_space_if_full`]).
-pub(crate) async fn write_whole_js(
+/// The pieces `(offset, size)` a write of `len` bytes goes in: [`WRITE_CHUNK`]s, then each
+/// power of two of the rest down to [`POOLED_MIN`] it has, then the rest below that.
+fn pieces(len: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while len - off >= WRITE_CHUNK {
+        out.push((off, WRITE_CHUNK));
+        off += WRITE_CHUNK;
+    }
+    let mut size = WRITE_CHUNK / 2;
+    while size >= POOLED_MIN {
+        if len - off >= size {
+            out.push((off, size));
+            off += size;
+        }
+        size /= 2;
+    }
+    if off < len {
+        out.push((off, len - off));
+    }
+    out
+}
+
+/// Where a buffer of `size` bytes is pooled: a power of two from [`POOLED_MIN`] to [`WRITE_CHUNK`].
+fn pool_index(size: usize) -> Option<usize> {
+    ((POOLED_MIN..=WRITE_CHUNK).contains(&size) && size.is_power_of_two())
+        .then(|| (size / POOLED_MIN).trailing_zeros() as usize)
+}
+
+/// A buffer of `size` bytes outside wasm memory: a pooled one for a [`pool_index`] size (give it
+/// back with [`give_write_buf`]), else a new one.
+fn take_write_buf(size: usize) -> Uint8Array {
+    pool_index(size)
+        .and_then(|i| WRITE_BUFS.with(|b| b.borrow_mut().get_mut(i).and_then(Vec::pop)))
+        .unwrap_or_else(|| Uint8Array::new_with_length(size as u32))
+}
+
+fn give_write_buf(buf: Uint8Array) {
+    let Some(i) = pool_index(buf.length() as usize) else {
+        return;
+    };
+    WRITE_BUFS.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.len() <= i {
+            b.resize_with(i + 1, Vec::new);
+        }
+        if b[i].len() < WRITE_BUFS_KEPT {
+            b[i].push(buf);
+        }
+    });
+}
+
+/// Replaces `fh`'s contents with `data` through a `FileSystemWritableFileStream` (written to a
+/// swap file, in place at `close`): aborted, the file is left as it was ([`write_whole_from`]).
+pub(crate) async fn write_whole(fh: &FileSystemFileHandle, data: &[u8]) -> Result<(), Error> {
+    write_whole_from(fh, data.len(), |off, buf| {
+        buf.copy_from(&data[off..off + buf.length() as usize]);
+        true
+    })
+    .await
+    .map(|_| ())
+}
+
+/// Replaces `fh`'s contents through a `FileSystemWritableFileStream` (written to a swap file, in
+/// place at `close`) with `len` bytes that `copy(offset, buf)` puts into buffers outside wasm
+/// memory, a piece at a time ([`pieces`]): that memory may be a SharedArrayBuffer, which write()
+/// refuses, and may grow while a write waits. Each piece is a whole buffer: WebKit writes a
+/// view's whole ArrayBuffer, whatever its offset and length, so the buffers are pooled by
+/// size, a power of two (the rest below [`POOLED_MIN`] gets one of its own). `copy` returning
+/// false gives up: the stream is aborted, the file left as it was, and the result is false. A
+/// failure is ENOSPC when the origin is full ([`no_space_if_full`]).
+pub(crate) async fn write_whole_from(
     fh: &FileSystemFileHandle,
-    bytes: &JsValue,
-) -> Result<(), Error> {
-    match write_whole_inner(fh, bytes).await {
-        Ok(()) => Ok(()),
+    len: usize,
+    mut copy: impl FnMut(usize, &Uint8Array) -> bool,
+) -> Result<bool, Error> {
+    match write_from_inner(fh, len, &mut copy).await {
+        Ok(done) => Ok(done),
         Err(e) => Err(no_space_if_full(e).await),
     }
 }
 
-async fn write_whole_inner(fh: &FileSystemFileHandle, bytes: &JsValue) -> Result<(), Error> {
+async fn write_from_inner(
+    fh: &FileSystemFileHandle,
+    len: usize,
+    copy: &mut impl FnMut(usize, &Uint8Array) -> bool,
+) -> Result<bool, Error> {
     let create: Function = get(fh, "createWritable")?
         .dyn_into()
         .map_err(|_| Error::Io("createWritable unavailable".into()))?;
@@ -227,17 +308,30 @@ async fn write_whole_inner(fh: &FileSystemFileHandle, bytes: &JsValue) -> Result
         };
         Ok(r.map_err(js_err)?.unchecked_into())
     };
-    let written = match call("write", Some(bytes)) {
-        Ok(p) => await_promise(p).await.map(|_| ()),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = written {
+    let abort = || async {
         if let Ok(p) = call("abort", None) {
             let _ = await_promise(p).await;
         }
-        return Err(e);
+    };
+    for (off, size) in pieces(len) {
+        let buf = take_write_buf(size);
+        if !copy(off, &buf) {
+            give_write_buf(buf);
+            abort().await;
+            return Ok(false);
+        }
+        // Consumed by the time its promise settles: `buf` goes back to the pool then.
+        let written = match call("write", Some(&buf)) {
+            Ok(p) => await_promise(p).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        give_write_buf(buf);
+        if let Err(e) = written {
+            abort().await;
+            return Err(e);
+        }
     }
-    await_promise(call("close", None)?).await.map(|_| ())
+    await_promise(call("close", None)?).await.map(|_| true)
 }
 
 pub(crate) fn get(target: &JsValue, key: &str) -> Result<JsValue, Error> {

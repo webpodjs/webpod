@@ -470,6 +470,48 @@ test("wasm Modules a process compiled go to the Workers booted later; a session'
   await pod.dispose();
 });
 
+test("_memReport: each Worker's memory, summed; one that does not answer in time is stuck, with its last answer", async () => {
+  const { pod } = await boot({ pool: 1 });
+  const p = pod.spawn("node", js(["out", 1, "up\n"], ["block", 800], ["out", 1, "done\n"], ["wait", 700], ["out", 1, "blocking\n"], ["block", 800], ["hang"]));
+  const pid = await p.pid;
+  let out = "";
+  const reader = p.stdout.getReader();
+  const read = async (s) => {
+    while (!out.includes(s)) {
+      const { value, done } = await reader.read();
+      assert.ok(!done, "the process ended before " + s);
+      out += new TextDecoder().decode(value);
+    }
+  };
+  await read("up\n");
+  // blocked, never answered: only its pid
+  let r = await pod.hostExec._memReport({ timeoutMs: 300 });
+  const mine = () => r.workers.find((w) => w.pid === pid);
+  assert.deepEqual(mine(), { pid, uptimeMs: 0, heap: null, memories: [], webWorkers: 0, buffers: { ctl: 8 + (16 << 20), sessions: 64 }, stuck: true });
+  await read("done\n");
+  r = await pod.hostExec._memReport({ timeoutMs: 300 });
+  assert.equal(mine().stuck, undefined);
+  assert.deepEqual(mine().argv.slice(1, 2), ["-e"]);
+  assert.equal(mine().memories.length, 2);
+  // the process and the pre-warmed Worker: their own memories (the imported ones are their makers')
+  assert.equal(r.workers.length, 2);
+  assert.equal(r.workers.filter((w) => w.warm).length, 1);
+  assert.deepEqual(r.totals.wasm, { count: 2, bytes: 262144, maximum: 2 << 20, shared: { count: 2, bytes: 262144, maximum: 2 << 20 }, byLabel: { mock: { count: 2, bytes: 262144, maximum: 2 << 20 } } });
+  assert.equal(r.totals.stuck, 0);
+  assert.equal(r.totals.buffers, 2 * (8 + (16 << 20) + 64));
+  assert.equal(typeof r.at, "number");
+  // blocked again: its last answer, stuck
+  await read("blocking\n");
+  r = await pod.hostExec._memReport({ timeoutMs: 300 });
+  assert.equal(mine().stuck, true);
+  assert.equal(typeof mine().lastAt, "number");
+  assert.equal(mine().memories.length, 2);
+  assert.equal(r.totals.stuck, 1);
+  p.kill("SIGKILL");
+  await p.exit;
+  await pod.dispose();
+});
+
 test("npm and npx run node with their cli", async () => {
   const { pod } = await boot();
   assert.equal((await pod.exec("npm", ["install", "--no-audit"])).stdout, "npm install --no-audit\n");
@@ -712,6 +754,64 @@ test("children: host node and guest children, stdio over their ports", async () 
   assert.deepEqual([cat.code, cat.stdout], [0, "guest stdin"]);
   assert.ok(be.spawned.some((s) => s.command === "echo" && s.args.join(" ") === "from guest"));
   await pod.dispose();
+});
+
+test("output flow: host children wait for what their owner takes, guest children go OUT_WINDOW ahead", async () => {
+  const { pod } = await boot();
+  // A host child gets the outCredit its owner made.
+  const child = JSON.parse((await pod.exec("node", js(["spawn", { runner: "node", argv: ["node", ...js(["credit"])], credit: true }]))).stdout.trim());
+  assert.deepEqual(JSON.parse(child.stdout), { outCredit: true });
+  // A guest child: about OUT_WINDOW (1 MB) of its 3 MB until the owner takes it, then the rest; its stdin acknowledged.
+  const g = JSON.parse((await pod.exec("node", js(["guestWindow", 3 << 20]))).stdout.trim());
+  assert.equal(g.acks, true);
+  assert.equal(g.stdinAcked, 48);
+  assert.ok(g.early >= 1 << 20 && g.early < (1 << 20) + (1 << 18), "early " + g.early);
+  assert.deepEqual([g.total, g.code], [3 << 20, 0]);
+  await pod.dispose();
+});
+
+test("a top-level host process's output: taken at once while nothing reads it (the last outputBuffer bytes kept), else as the app reads", async () => {
+  const { pod } = await boot();
+  const deadline = (p, ms = 5000) => {
+    let timer;
+    return Promise.race([p, new Promise((r) => (timer = setTimeout(() => r("waits"), ms)))]).finally(() => clearTimeout(timer));
+  };
+  // Nothing reads it: it ends, the last 1 MiB of its 3 MiB kept; it had its outCredit and did not wait for it.
+  const p = pod.spawn("node", js(["bigw", 3 << 20]));
+  assert.deepEqual(await deadline(p.exit), { code: 0, signal: null, dropped: { stdout: 2 << 20, stderr: 0 } });
+  assert.deepEqual(p.dropped, { stdout: 2 << 20, stderr: 0 });
+  assert.equal((await new Response(p.stdout).arrayBuffer()).byteLength, 1 << 20);
+  assert.equal(JSON.parse(await new Response(p.stderr).text()).credit, true);
+  // A reader that does not read holds it (outputBuffer, then the Worker's 1 MB); reading, it gets all of it.
+  const q = pod.spawn("node", js(["bigw", 3 << 20]));
+  const reader = q.stdout.getReader();
+  assert.equal(await deadline(q.exit, 300), "waits");
+  let n = 0;
+  for (let r = await reader.read(); !r.done; r = await reader.read()) n += r.value.length;
+  assert.equal(n, 3 << 20);
+  assert.deepEqual(await q.exit, { code: 0, signal: null });
+  assert.ok(JSON.parse(await new Response(q.stderr).text()).maxAhead <= 1 << 20);
+  await pod.dispose();
+});
+
+test("a host process's output after its reader cancelled goes nowhere (no TypeError from the closed stream)", async () => {
+  const { pod } = await boot();
+  const errors = [];
+  const onError = (e) => errors.push(e);
+  process.on("uncaughtException", onError);
+  try {
+    const p = pod.spawn("node", js(["out", 1, "first\n"], ["sleep", 100], ["out", 1, "more\n"], ["out", 2, "err\n"], ["exit", 0]));
+    const reader = p.stdout.getReader();
+    assert.equal(new TextDecoder().decode((await reader.read()).value), "first\n");
+    await reader.cancel();
+    const err = new Response(p.stderr).text();
+    assert.deepEqual(await p.exit, { code: 0, signal: null, dropped: { stdout: 5, stderr: 0 } });
+    assert.equal(await err, "err\n");
+    assert.deepEqual(errors, []);
+  } finally {
+    process.off("uncaughtException", onError);
+    await pod.dispose();
+  }
 });
 
 test("a guest child's signals go to its process group (agents with kill), else to it", async () => {
@@ -1020,6 +1120,35 @@ test("pipe: wraps around a small ring, EOF after close", async () => {
   await writing;
   assert.deepEqual(got, [...Array(100).keys()]);
   assert.throws(() => createPipe(100), RangeError);
+});
+
+test("memory: processes that declare theirs share memoryBudgetMB, first come first served; alone, one gets what it asks; a wait past memoryWaitMs fails", async () => {
+  const logs = [];
+  const { pod } = await boot({ memoryBudgetMB: 300, memoryWaitMs: 400, onLog: (_l, t) => logs.push(t) });
+  const t0 = Date.now(), at = () => Date.now() - t0;
+  const run = (args) => pod.exec("node", js(...args)).then((r) => ({ ...JSON.parse(r.stdout.trim().split("\n")[0]), done: at() }));
+  // a (200) holds for 250 ms; b (200) waits for it; c (50) fits next to a, but comes after b: it waits too.
+  const a = run([["reserve", 200, "a"], ["sleep", 250]]);
+  await new Promise((r) => setTimeout(r, 60));
+  const b = run([["reserve", 200, "b"]]);
+  await new Promise((r) => setTimeout(r, 30));
+  const c = run([["reserve", 50, "c"]]);
+  const [ra, rb, rc] = await Promise.all([a, b, c]);
+  assert.deepEqual([ra.granted, rb.granted, rc.granted, ra.memory], [true, true, true, true]);
+  assert.ok(rb.done >= ra.done - 30 && rc.done >= ra.done - 30, JSON.stringify([ra, rb, rc]));
+  // alone above the budget: granted, with a warning
+  const big = await run([["reserve", 900, "big"]]);
+  assert.deepEqual([big.granted, big.over], [true, true]);
+  assert.ok(logs.some((l) => /big takes 900 MB, more than hostExec.memoryBudgetMB \(300\)/.test(l)), logs.join("\n"));
+  // held past memoryWaitMs: the waiter's error says why
+  const hold = run([["reserve", 250, "hold"], ["sleep", 900]]);
+  await new Promise((r) => setTimeout(r, 60));
+  const late = await run([["reserve", 100, "late"]]);
+  assert.match(late.error, /^late needs 100 MB of host memory, and host processes' 300 MB \(hostExec.memoryBudgetMB\) were taken for 0 s: 250 MB by 1 other process$/);
+  assert.equal((await hold).granted, true);
+  // a reserve after one that ended is free again
+  assert.equal((await run([["reserve", 300, "after"]])).granted, true);
+  await pod.dispose();
 });
 
 test("pipe: the bytes written right before the close are read before EOF", async () => {

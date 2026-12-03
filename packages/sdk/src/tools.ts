@@ -1,0 +1,113 @@
+import { WebPodError } from "./errors.js";
+import type { ExecResult, SpawnOptions } from "./types.js";
+
+/** Where the node images carry wpm. */
+export const WPM = "/usr/local/lib/node_modules/@webpodjs/wpm/bin/wpm.cjs";
+
+/** A tool package of a pod (`wpm list`). */
+export interface ToolPackage {
+  name: string;
+  version: string;
+  integrity: string;
+  /** `wasip1`, `wasix-lite` or `node` (null: not downloaded yet). */
+  abi: string | null;
+  commands: string[];
+  /** Whether one of its commands runs this version by default. */
+  default: boolean;
+  /** Bytes unpacked (0: not downloaded yet). */
+  size: number;
+  license?: string;
+  source?: string;
+  /** Registered with its integrity (`register`, an image's build.json `tools`), downloaded on first use. */
+  lazy?: string;
+}
+
+/** A tool package pinned by version and integrity: an image's build.json `tools`, `BootOptions.tools`. */
+export interface ToolLock {
+  name: string;
+  version: string;
+  integrity: string;
+  commands: string[];
+}
+
+/** What a command runs (`wpm which`), for a directory. */
+export interface ToolCommand {
+  command: string;
+  package: string | null;
+  version: string | null;
+  abi: string | null;
+  file: string | null;
+  installed: boolean;
+  /** The project's .webpod/tools.json that picks the version. */
+  pinnedBy?: string;
+}
+
+export interface ToolOptions {
+  /** The directory wpm runs in: its .webpod/tools.json (default /workspace). */
+  cwd?: string;
+  /** `--save`: pin what is installed in the nearest .webpod/tools.json. */
+  save?: boolean;
+  /** `--force`: take commands another package has. */
+  force?: boolean;
+}
+
+/**
+ * The pod's tool packages (docs/host-exec.md, "Tools (wpm)"): wpm run in the pod, on the host with
+ * hostExec, else by the guest's node. Its downloads are the pod's: through the net Worker, under its
+ * routes and deny rules; the page sends no request.
+ */
+export interface PodTools {
+  /**
+   * Installs packages: specs (`git`, `git@2.52.0-wp.1`, `@scope/name`), or locks, each checked against
+   * its integrity (an image's build.json `tools`: what `register` made lazy, downloaded now, for an app
+   * that must work offline); none: what the nearest .webpod/tools.json pins.
+   */
+  install(specs?: string | Array<string | ToolLock>, options?: ToolOptions): Promise<ToolPackage[]>;
+  /** Launchers for locked packages, downloaded on their first use (an image's build.json `tools`). */
+  register(locks: ToolLock[], options?: Pick<ToolOptions, "force">): Promise<ToolPackage[]>;
+  list(): Promise<ToolPackage[]>;
+  /** Removes packages (a name, a command, or name@version), with the launchers only they had. */
+  remove(names: string | string[]): Promise<string[]>;
+  /** What `command` runs in `options.cwd`; null when it is no tool's. */
+  which(command: string, options?: Pick<ToolOptions, "cwd">): Promise<ToolCommand | null>;
+}
+
+type Exec = (command: string, args: string[], options: SpawnOptions) => Promise<ExecResult>;
+
+export function podTools(exec: Exec): PodTools {
+  const wpm = async <T>(op: string, args: string[], cwd = "/workspace"): Promise<T> => {
+    const r = await exec("node", [WPM, op, ...args, "--json"], { cwd });
+    let out: Record<string, unknown> | null = null;
+    try {
+      out = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");
+    } catch {
+      // not wpm's output
+    }
+    if (out && typeof out === "object" && op in out && r.code === 0) return out[op] as T;
+    const message = (out?.error as { message?: string } | undefined)?.message ?? (r.stderr.trim() || `exit ${r.code}`);
+    if (/Cannot find module|MODULE_NOT_FOUND/.test(r.stderr)) throw new WebPodError("UNSUPPORTED", `this pod's image has no wpm (${WPM}): the node and node-fast images carry it`);
+    throw new WebPodError("EINVAL", `wpm ${op}: ${message.replace(/^wpm: /, "")}`);
+  };
+  const flags = (o: ToolOptions = {}) => [...(o.save ? ["--save"] : []), ...(o.force ? ["--force"] : [])];
+  const isLock = (x: unknown): x is ToolLock => typeof x === "object" && x !== null && typeof (x as ToolLock).name === "string";
+  return {
+    async install(specs = [], options = {}) {
+      const list = Array.isArray(specs) ? specs : [specs];
+      const names = list.filter((s): s is string => typeof s === "string");
+      const out: ToolPackage[] = names.length || !list.length ? await wpm("install", [...flags(options), ...names], options.cwd) : [];
+      for (const l of list.filter(isLock)) out.push(...(await wpm<ToolPackage[]>("install", [...flags(options), "--integrity", l.integrity, `${l.name}@${l.version}`], options.cwd)));
+      return out;
+    },
+    register: (locks, options = {}) => (locks.length ? wpm("install", [...flags(options), "--lazy", JSON.stringify(locks)]) : Promise.resolve([])),
+    list: () => wpm("list", []),
+    remove: (names) => wpm("remove", Array.isArray(names) ? names : [names]),
+    async which(command, options = {}) {
+      try {
+        return await wpm<ToolCommand>("which", [command], options.cwd);
+      } catch (e) {
+        if (e instanceof WebPodError && /no tool command/.test(e.message)) return null;
+        throw e;
+      }
+    },
+  };
+}

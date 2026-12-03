@@ -135,12 +135,12 @@ const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, 
 const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "inspector", "acf", "udp"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
-// The await rewrite's scan (acf-scan.js), its state its own.
-const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn acfScan;\n})();\n";
-// The file locks of host processes (host-lock.js: SQLite's and lmdb's); SQLite's wasm instance of a process
-// (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and better-sqlite3's binding, impl-better-sqlite3.js, which
-// process.dlopen loads: impl-napi.js), their names their own.
-const sqliteParts = "const hostLocks = (() => {\n" + part("host-lock.js") + "\nreturn hostLocks;\n})();\n"
+// The await rewrite's scan (acf-scan.js) and the ES module one on its tokens, their state their own.
+const acfScan = "const { acfScan, esmScan } = (() => {\n" + part("acf-scan.js") + "\nreturn { acfScan, esmScan };\n})();\n";
+// The file locks of host processes (host-lock.js: SQLite's and lmdb's; their owner's name, which WASI programs get:
+// impl-wasi.js); SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and
+// better-sqlite3's binding, impl-better-sqlite3.js, which process.dlopen loads: impl-napi.js), their names their own.
+const sqliteParts = "const { hostLocks, lockOwner } = (() => {\n" + part("host-lock.js") + "\nreturn { hostLocks, lockOwner };\n})();\n"
   + "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
   + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n"
   // lmdb's binding (impl-lmdb.js), which process.dlopen loads too.
@@ -182,10 +182,32 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "dev-vfs.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "dev-vfs.js", "mem-report.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
 for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));
+
+// 5b. wpm: the tool packages' installer and runner, a package of its own (dist/wpm/, which the npm
+// tree and the node images carry at /usr/local/lib/node_modules/@webpodjs/wpm), and dist/wpm-files.json, its files
+// for the tests' tree. resolve.cjs is resolve.js as CommonJS, npm.cjs substitutes.js's npmLib (FETCH's).
+{
+  const tools = join(here, "src", "tools"), wpm = join(dist, "wpm");
+  const resolveJs = readFileSync(join(tools, "resolve.js"), "utf8");
+  const names = [...resolveJs.matchAll(/^export (?:const|function) (\w+)/gm)].map((m) => m[1]);
+  const { npmLib } = await import(new URL("../src/substitutes.js", import.meta.url).href);
+  const files = {
+    "package.json": JSON.stringify({ name: "@webpodjs/wpm", version: JSON.parse(readFileSync(join(here, "package.json"), "utf8")).version, description: "webpod's tool packages: wpm and the launchers' runner (built from @webpodjs/host-exec's src/tools/)", license: "Apache-2.0", bin: { wpm: "bin/wpm.cjs" } }, null, 2) + "\n",
+    "bin/wpm.cjs": readFileSync(join(tools, "wpm.cjs"), "utf8"),
+    "lib/run.cjs": readFileSync(join(tools, "run.cjs"), "utf8"),
+    "lib/resolve.cjs": "\"use strict\";\n" + resolveJs.replace(/^export /gm, "") + "\nmodule.exports = { " + names.join(", ") + " };\n",
+    "lib/npm.cjs": "\"use strict\";\n// @webpodjs/host-exec's src/substitutes.js npmLib, the registry client of its FETCH.\nmodule.exports = " + npmLib.toString() + ";\n",
+  };
+  for (const [f, text] of Object.entries(files)) {
+    mkdirSync(join(wpm, f, ".."), { recursive: true });
+    writeFileSync(join(wpm, f), text, { mode: f.startsWith("bin/") ? 0o755 : 0o644 });
+  }
+  writeFileSync(join(dist, "wpm-files.json"), JSON.stringify(files));
+}
 
 // 6. Licenses: Node's LICENSE as it is (lib/ and the deps above), and our notices.
 copyFileSync(join(src, "LICENSE"), join(dist, "LICENSE.node"));

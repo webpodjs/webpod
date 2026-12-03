@@ -321,7 +321,7 @@ index 3a64dd8..750c30a 100644
    system_ss.add(files('tpm.c'))
  endif
 diff --git a/tcg/region.c b/tcg/region.c
-index 6626e6a..9afee70 100644
+index 6626e6a..db90141 100644
 --- a/tcg/region.c
 +++ b/tcg/region.c
 @@ -556,6 +556,14 @@ static int alloc_code_gen_buffer_anon(size_t size, int prot,
@@ -330,7 +330,7 @@ index 6626e6a..9afee70 100644
  
 +#if defined(EMSCRIPTEN) && defined(CONFIG_WEBPOD_CHARDEV)
 +    /* webpod: fresh zero memory above the break, see qemu_ram_mmap(). */
-+    buf = size <= (1u << 30) ? sbrk(size) : MAP_FAILED;
++    buf = sbrk((intptr_t)size);
 +    if (buf == (void *)-1) {
 +        buf = MAP_FAILED;
 +    }
@@ -570,22 +570,24 @@ index 797b640..c9c481a 100644
          .state = MAIN_LOOP_POLL_FILL,
          .timeout = UINT32_MAX,
 diff --git a/util/mmap-alloc.c b/util/mmap-alloc.c
-index 8c8708c..5f59f57 100644
+index 8c8708c..505cd81 100644
 --- a/util/mmap-alloc.c
 +++ b/util/mmap-alloc.c
-@@ -252,6 +252,21 @@ void *qemu_ram_mmap(int fd,
+@@ -252,6 +252,23 @@ void *qemu_ram_mmap(int fd,
  {
  #if defined(EMSCRIPTEN)
      void *ptr;
 +#ifdef CONFIG_WEBPOD_CHARDEV
 +    /*
 +     * webpod: anonymous RAM comes straight from above the break. That memory was never used: wasm
-+     * memory starts and grows zero-filled, and the break never goes down (built with
-+     * --disable-malloc-trim), so emscripten's anonymous mmap would only memset zeros again
-+     * (~0.45 ms/MiB: guest RAM and the TCG buffer at every boot and resume).
++     * memory starts and grows zero-filled, and the break never goes down (emscripten's sbrk()
++     * refuses to lower it; built with --disable-malloc-trim), so emscripten's anonymous mmap would
++     * only memset zeros again: ~0.45 ms/MiB at every boot and resume, and the whole of guest RAM
++     * resident from the start instead of the pages the guest touches. Any size: sbrk() takes its
++     * increment as a uintptr_t, so one call reaches as far as the memory can grow.
 +     */
-+    if (fd == -1 && size + align <= (1u << 30)) {
-+        ptr = sbrk(size + align);
++    if (fd == -1 && size + align > size) {
++        ptr = sbrk((intptr_t)(size + align));
 +        if (ptr == (void *)-1) {
 +            return MAP_FAILED;
 +        }
