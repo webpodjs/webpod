@@ -137,6 +137,16 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     each 50 ms) and answering at once, the engine compiled about 1 150 more JIT modules during a
     host `npm install` of an Angular 22 app on WebKit, about 560 now (its memory about 250 MB
     less).
+  - The SDK sends one batch at a time (`packages/sdk/src/fs/workspace.ts`) and queues what comes
+    meanwhile by path, in the order of each path's last change: a create or delete of a queued path
+    replaces it at the end of the queue, a modify of a queued one adds nothing (a replay replays the
+    path as it then is). A batch takes 1024 changes at most, so that later changes to the paths of a
+    long backlog merge in the queue, and is acknowledged up to the last seq none of whose changes
+    still waits (the queue is in seq order: each change keeps the seq of its events message). A
+    host `npm ci` of an Angular app (16k files) makes about 57k changes, 20k replays now, and
+    replacing node_modules (a delete, then a create and modifies of each file) one per file; while
+    a guest watcher kept the guest replaying, two of them in a row queued 134k changes, and queue
+    17k (the paths) now.
 
 ## 4. SDK and tabs
 

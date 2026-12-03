@@ -116,6 +116,71 @@ test("a replay the consumer confirms is reported back with the batch's seq", asy
   }
 });
 
+test("changes that come while a batch is out merge by path, in the order of their last change", async () => {
+  const batches = [];
+  const told = [];
+  let release;
+  const { broadcast, close } = setup({ onPageChanges: (b) => (batches.push(b), new Promise((r) => (release = r))) }, undefined, undefined, { replayed: (seq) => told.push(seq) });
+  const page = (type, path) => ({ origin: "page", type, path: `/workspace/${path}` });
+  try {
+    broadcast([page("create", "first")], 1);
+    await new Promise((r) => setTimeout(r, 20));
+    // npm ci again: the old tree removed (children first), the new one made (directories first), files written.
+    broadcast([page("delete", "dir/f"), page("delete", "dir")], 3);
+    broadcast([page("create", "dir"), page("create", "dir/f"), page("modify", "dir/f"), page("modify", "dir")], 5);
+    broadcast([page("modify", "old"), page("modify", "old"), page("modify", "dir/f"), page("create", "gone"), page("delete", "gone")], 6);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(batches.length, 1);
+    release(true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(batches[1], [
+      { type: "create", path: "/workspace/dir" },
+      { type: "create", path: "/workspace/dir/f" },
+      { type: "modify", path: "/workspace/old" },
+      { type: "delete", path: "/workspace/gone" },
+    ]);
+    release(true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(told, [1, 6]);
+  } finally {
+    close();
+  }
+});
+
+test("a long backlog goes in batches of 1024, each acknowledged up to the last seq it took all of", async () => {
+  const batches = [];
+  const told = [];
+  let release;
+  const { broadcast, close } = setup({ onPageChanges: (b) => (batches.push(b.length), new Promise((r) => (release = r))) }, undefined, undefined, { replayed: (seq) => told.push(seq) });
+  const creates = (from, n) => Array.from({ length: n }, (_, i) => ({ origin: "page", type: "create", path: `/workspace/f${from + i}` }));
+  const replayed = async () => {
+    release(true);
+    await new Promise((r) => setTimeout(r, 20));
+  };
+  try {
+    // Sent at once (nothing out yet), then the rest while it is out: 1000 of seq 3 and 34 of seq 4.
+    broadcast(creates(0, 1), 1);
+    broadcast(creates(1, 1000), 3);
+    broadcast(creates(1001, 34), 4);
+    await new Promise((r) => setTimeout(r, 20));
+    await replayed();
+    await replayed();
+    await replayed();
+    assert.deepEqual(batches, [1, 1024, 10]);
+    assert.deepEqual(told, [1, 3, 4]);
+    // One message of 2000 (a page rm -r): the first part of it acknowledges nothing.
+    batches.length = told.length = 0;
+    broadcast(creates(2000, 2000), 9);
+    await new Promise((r) => setTimeout(r, 20));
+    await replayed();
+    await replayed();
+    assert.deepEqual(batches, [1024, 976]);
+    assert.deepEqual(told, [9]);
+  } finally {
+    close();
+  }
+});
+
 test("with a replay consumer, changes resolve at once and settle() waits for their replay", async () => {
   let release;
   let settles = 0;
