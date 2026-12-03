@@ -586,6 +586,9 @@ async function bootEngine(
           localPaths: fs.shares.find((s) => !s.host)?.localPaths ?? [],
           open: (client, identity) => fs.openHostSession(client, identity),
           shares: hostShares.map((h) => ({ prefix: h.mountPoint, open: (client: string, identity: HostIdentity) => fs.openHostSession(`${client}@${h.id}`, identity, h.id) })),
+          // Another tab of the pod holds the workspace (shareTabs) until this one takes it over.
+          held: () => fs.ephemeral?.workspace !== "shared",
+          onHeld: (listener: () => void) => fs.onWorkspaceHeld?.(listener) ?? (() => {}),
         }
       : null,
     hostNet:
