@@ -52,8 +52,10 @@ static int to_wasix(const struct sockaddr *addr, socklen_t len, wasix_addr_port_
       return 0;
     }
     case AF_UNIX: {
+      /* up to the whole struct's length, the path up to its NUL, as Linux takes it */
+      if (len <= offsetof(struct sockaddr_un, sun_path) || len > sizeof(struct sockaddr_un)) return EINVAL;
       size_t n = len - offsetof(struct sockaddr_un, sun_path);
-      if (len <= offsetof(struct sockaddr_un, sun_path) || n > sizeof out->u.unix_path) return EINVAL;
+      if (n > sizeof ((struct sockaddr_un *)0)->sun_path) n = sizeof ((struct sockaddr_un *)0)->sun_path;
       const char *path = ((const struct sockaddr_un *)addr)->sun_path;
       n = strnlen(path, n);
       if (n >= sizeof out->u.unix_path) return EINVAL;
