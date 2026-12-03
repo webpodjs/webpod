@@ -710,6 +710,69 @@ export const cases = [
     args: ["main.cjs"],
     stdout: "0  0 0 0 0 \n3 r 4 5 6 7 s\n8 r 4 5 6 9 s\n",
   },
+  // A cycle in a graph the realm's engine loads (its modules run on the sync linker, each from a stub): the engine's order with modules not of it between its modules (z, w), an edge across it (v to y) and the edges that close it, a hoisted function and a binding in its TDZ read across it, star and named re-exports through it (of one of it, of one not), its namespace from import() (the static one, no second evaluation) and require().
+  {
+    name: "esm-cycle-scc",
+    files: {"main.mjs":"import { log } from './log.mjs';\nimport { x, xs, vstar, fromW } from './x.mjs';\nimport * as nsY from './y.mjs';\nimport './after.mjs';\nlog('main ' + x + ' ' + xs + ' ' + vstar + ' ' + fromW + ' ' + nsY.y);\nconst dy = await import('./y.mjs');\nlog('dynamic same ' + (dy === nsY) + ' evaluated ' + globalThis.evals.y);\nconst { createRequire } = await import('node:module');\nlog('require ' + createRequire(import.meta.url)('./y.mjs').y);\nconsole.log(globalThis.order.join('\\n'));\n","log.mjs":"globalThis.order = [];\nglobalThis.evals = {};\nexport const log = (s) => globalThis.order.push(s);\nexport const seen = (n) => { globalThis.evals[n] = (globalThis.evals[n] ?? 0) + 1; log('eval ' + n); };\n","x.mjs":"import { seen } from './log.mjs';\nimport { y, fromZ } from './y.mjs';\nimport { w } from './w.mjs';\nimport { v } from './v.mjs';\nexport * from './v.mjs';\nexport { w as fromW } from './w.mjs';\nseen('x');\nexport const x = 'X' + y + w + v;\nexport const xs = fromZ;\nexport function hoistedX() { return 'hx'; }\n","y.mjs":"import { seen } from './log.mjs';\nimport { z } from './z.mjs';\nimport { hoistedX, x } from './x.mjs';\nseen('y');\nlet tdz;\ntry { x; } catch (e) { tdz = e.name; }\nexport const y = 'Y' + z + hoistedX() + tdz;\nexport { z as fromZ };\n","z.mjs":"import { seen } from './log.mjs';\nseen('z');\nexport const z = 'Z';\n","w.mjs":"import { seen } from './log.mjs';\nseen('w');\nexport const w = 'W';\n","v.mjs":"import { seen } from './log.mjs';\nimport { y } from './y.mjs';\nimport { x } from './x.mjs';\nseen('v');\nexport const v = 'V' + y.length;\nexport const vstar = 'VS';\n","after.mjs":"import { seen } from './log.mjs';\nimport { y } from './y.mjs';\nseen('after');\nexport const a = y;\n"},
+    args: ["main.mjs"],
+    stdout: "eval z\neval y\neval w\neval v\neval x\neval after\nmain XYZhxReferenceErrorWV18 Z VS W YZhxReferenceError\ndynamic same true evaluated 1\nrequire YZhxReferenceError\n",
+  },
+  // A top-level await in a cycle: the module that imports it waits, a module after it does not.
+  {
+    name: "esm-cycle-scc-tla",
+    files: {"main.mjs":"import './pre.mjs';\nimport { a } from './a.mjs';\nimport './sib.mjs';\nconsole.log(globalThis.o.join(' '), a);\n","pre.mjs":"globalThis.o = ['pre'];\n","a.mjs":"import { b } from './b.mjs';\nglobalThis.o.push('a ' + b);\nexport const a = 'a' + b;\n","b.mjs":"import { a } from './a.mjs';\nglobalThis.o.push('b start');\nawait new Promise((r) => setTimeout(r, 5));\nglobalThis.o.push('b end');\nexport const b = 'B';\n","sib.mjs":"globalThis.o.push('sib');\n"},
+    args: ["main.mjs"],
+    stdout: "pre b start sib b end a B aB\n",
+  },
+  // A cycle whose evaluation throws: the error, the same one, of each of its modules again, imported or required, and of a module that imports one.
+  {
+    name: "esm-cycle-scc-error",
+    files: {"main.mjs":"let first;\nconst show = (what, e) => console.log(what, e?.message, first === undefined ? ((first = e), 'first') : e === first);\ntry { await import('./a.mjs'); console.log('a ok'); } catch (e) { show('import a', e); }\ntry { await import('./b.mjs'); console.log('b ok'); } catch (e) { show('import b', e); }\ntry { await import('./c.mjs'); console.log('c ok'); } catch (e) { show('import c', e); }\nconst { createRequire } = await import('node:module');\nconst require = createRequire(import.meta.url);\nfor (const f of ['./a.mjs', './b.mjs']) { try { require(f); console.log(f, 'ok'); } catch (e) { show('require ' + f, e); } }\nconsole.log('evaluated', globalThis.n);\n","a.mjs":"import { b } from './b.mjs';\nglobalThis.n = (globalThis.n ?? 0) + 1;\nexport const a = 1;\n","b.mjs":"import { a } from './a.mjs';\nglobalThis.n = (globalThis.n ?? 0) + 10;\nthrow new Error('b fails');\nexport const b = 2;\n","c.mjs":"import { a } from './a.mjs';\nexport const c = a;\n"},
+    args: ["main.mjs"],
+    stdout: "import a b fails first\nimport b b fails true\nimport c b fails true\nrequire ./a.mjs b fails true\nrequire ./b.mjs b fails true\nevaluated 10\n",
+  },
+  // A cycle's first body calls what the engine evaluates only after it (p, q: after the cycle's module b, under a): instantiated already, as in the engine, its function declarations callable, its var undefined, its let in its TDZ, its namespace's names.
+  {
+    name: "esm-cycle-scc-after",
+    files: {"main.mjs":"import './a.mjs';\n","a.mjs":"import { b } from './b.mjs';\nimport { g, v, k } from './p.mjs';\nimport * as ns from './p.mjs';\nexport function f() { return g(); }\nexport function fv() { return String(v); }\nexport function fns() { return typeof ns.g + ' ' + Reflect.ownKeys(ns).filter((x) => typeof x === 'string').join(','); }\nexport function fk() { try { return k; } catch (e) { return e.name; } }\nconsole.log('a', b, k);\n","b.mjs":"import { f, fv, fns, fk } from './a.mjs';\nconsole.log('b1', f(), fv(), fns(), fk());\nexport const b = 'B';\n","p.mjs":"import { q } from './q.mjs';\nconsole.log('p', q());\nexport function g() { return 'g' + q(); }\nexport var v = 1;\nexport let k = 'K';\n","q.mjs":"console.log('q');\nexport function q() { return 'Q'; }\n"},
+    args: ["main.mjs"],
+    stdout: "b1 gQ undefined function g,k,v ReferenceError\nq\np Q\na B K\n",
+  },
+  // A module before a cycle throws (the graph does not get to the cycle): the cycle's modules, imported or required later, give that error, as node's.
+  {
+    name: "esm-cycle-scc-dep-error",
+    files: {"main.mjs":"try { await import('./a.mjs'); } catch (e) { console.log('import', e.message); }\nconst { createRequire } = await import('node:module');\nconst require = createRequire(import.meta.url);\nfor (const f of ['./a.mjs', './b.mjs']) { try { require(f); console.log(f, 'ok'); } catch (e) { console.log('require', f, e.code ?? e.message); } }\nfor (const f of ['./a.mjs', './b.mjs']) { try { await import(f); console.log('import', f, 'ok'); } catch (e) { console.log('import', f, e.code ?? e.message); } }\n","a.mjs":"import './gp.mjs';\nimport { b } from './b.mjs';\nexport const a = 1;\n","b.mjs":"import { a } from './a.mjs';\nexport const b = 2;\n","gp.mjs":"throw new Error('gp failed');\n"},
+    args: ["main.mjs"],
+    stdout: "import gp failed\nrequire ./a.mjs gp failed\nrequire ./b.mjs gp failed\nimport ./a.mjs gp failed\nimport ./b.mjs gp failed\n",
+  },
+  // A graph with a cycle that has its stubs and one after it that has none (it star-exports a module the engine evaluates before it): the whole graph on the sync linker, as node's order; the first cycle's modules imported and required after it, its modules then.
+  {
+    name: "esm-cycle-scc-fallback",
+    files: {"main.mjs":"const { s, o, e } = await import('./g.mjs');\nconsole.log('main', s, o, e);\nconst ns = await import('./s2.mjs');\nconsole.log('s2', ns.s2);\nconst { createRequire } = await import('node:module');\nconsole.log('require', createRequire(import.meta.url)('./s1.mjs').s);\n","g.mjs":"import { s } from './s1.mjs';\nimport { o, e } from './o1.mjs';\nexport { s, o, e };\n","s1.mjs":"import { s2 } from './s2.mjs';\nexport const s = 'S' + s2;\nconsole.log('s1');\n","s2.mjs":"import { s } from './s1.mjs';\nexport const s2 = '2';\nconsole.log('s2');\n","o1.mjs":"export * from './ext.mjs';\nimport { o2 } from './o2.mjs';\nexport const o = 'O' + o2;\nconsole.log('o1');\n","o2.mjs":"import { o } from './o1.mjs';\nexport const o2 = '2';\nconsole.log('o2');\n","ext.mjs":"export const e = 'E';\nconsole.log('ext');\n"},
+    args: ["main.mjs"],
+    stdout: "s2\ns1\next\no2\no1\nmain S2 O2 E\ns2 2\nrequire S2\n",
+  },
+  // A graph whose link fails (a SyntaxError, an export not found) after a cycle: nothing ran, and a later import of the cycle's module evaluates it, as node's.
+  {
+    name: "esm-cycle-scc-link-error",
+    files: {"main.mjs":"for (const f of ['./bad-syntax.mjs', './bad-export.mjs']) { try { await import(f); } catch (e) { console.log(f, e.name); } }\nconst ns = await import('./s1.mjs');\nconsole.log('s1', ns.s);\n","bad-syntax.mjs":"import { s } from './s1.mjs';\nimport './syntax.mjs';\nconsole.log(s);\n","syntax.mjs":"export const x = ;\n","bad-export.mjs":"import { s } from './s1.mjs';\nimport { nope } from './plain.mjs';\nconsole.log(s, nope);\n","plain.mjs":"export const yes = 1;\n","s1.mjs":"import { s2 } from './s2.mjs';\nexport const s = 'S' + s2;\nconsole.log('s1');\n","s2.mjs":"import { s } from './s1.mjs';\nexport const s2 = '2';\nconsole.log('s2');\n"},
+    args: ["main.mjs"],
+    stdout: "./bad-syntax.mjs SyntaxError\n./bad-export.mjs SyntaxError\ns2\ns1\ns1 S2\n",
+  },
+  // A cycle that star-exports a module not of it (the stubs' exports would not be known): the whole graph runs on the sync linker, in the same order.
+  {
+    name: "esm-cycle-scc-star",
+    files: {"main.mjs":"import './pre.mjs';\nimport { a, e } from './a.mjs';\nconsole.log(a, e, globalThis.o.join(' '));\n","pre.mjs":"globalThis.o = [];\n","a.mjs":"import { b } from './b.mjs';\nexport * from './ext.mjs';\nglobalThis.o.push('a');\nexport const a = 'a' + b;\n","b.mjs":"import { a } from './a.mjs';\nglobalThis.o.push('b');\nexport const b = 'B';\n","ext.mjs":"globalThis.o.push('ext');\nexport const e = 'E';\n"},
+    args: ["main.mjs"],
+    stdout: "aB E b ext a\n",
+  },
+  // Known gap (docs/host-exec.md): a module of such a cycle has two namespaces, the cycle's own (its modules', require()'s) and the one modules not of it get (import, import()); node's is one (true four times).
+  {
+    name: "esm-cycle-scc-namespaces", hostOnly: true,
+    files: {"main.mjs":"import * as ns from './a.mjs';\nimport { self } from './a.mjs';\nconst d = await import('./a.mjs');\nconst { createRequire } = await import('node:module');\nconst r = createRequire(import.meta.url)('./a.mjs');\nconsole.log('static-dynamic', ns === d, 'inside-outside', self() === ns, 'require-inside', r === self(), 'require-outside', r === ns, ns.b(), self().a);\n","a.mjs":"import * as me from './a.mjs';\nimport { b } from './b.mjs';\nexport const self = () => me;\nexport const a = 1;\nexport { b };\n","b.mjs":"import { a } from './a.mjs';\nexport const b = () => a;\n"},
+    args: ["main.mjs"],
+    stdout: "static-dynamic true inside-outside false require-inside true require-outside false 1 1\n",
+  },
   {
     name: "require-esm-graph",
     files: {
