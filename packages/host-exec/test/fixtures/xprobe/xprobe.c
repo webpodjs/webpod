@@ -2,6 +2,7 @@
 // WASIX's yet: libwebpod-wasix is the C group's), one subcommand per behaviour. Built with wasi-sdk 34 by build.sh
 // (the module in xprobe.js, base64).
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -396,6 +397,20 @@ int main(int argc, char **argv) {
       e = __wasi_poll_oneoff(&sub, &ev, 1, &k);
     }
     printf("%s %d got %d %d\n", argv[2], e, ngot, ngot ? got[0] : 0);
+    return 0;
+  }
+  if (!strcmp(c, "mode")) {
+    // the permission bits in filestat's padding (at 20: 0x80000000 | st_mode & 07777), fd_filestat_get's of each path
+    for (int i = 2; i < argc; i++) {
+      int fd = open(argv[i], O_RDONLY);
+      __wasi_filestat_t st;
+      memset(&st, 0xff, sizeof st);
+      int e = fd < 0 ? -1 : __wasi_fd_filestat_get(fd, &st);
+      uint32_t m;
+      memcpy(&m, (char *)&st + 20, 4);
+      printf("%s %d %o %d %d\n", argv[i], e, m & 07777, !!(m & 0x80000000u), ((unsigned char *)&st)[17] | ((unsigned char *)&st)[18] | ((unsigned char *)&st)[19]);
+      if (fd >= 0) close(fd);
+    }
     return 0;
   }
   if (!strcmp(c, "spawn") && argc > 3) return run_spawn(argc, argv);
