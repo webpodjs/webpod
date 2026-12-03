@@ -292,6 +292,9 @@ Object.assign(impls, {
         if (s.peerClosed && !s.queue.length) closeOne(p);
       });
     };
+    // Its peer closed: what it received and nobody took yet comes first (once it is started, or taken), then its
+    // 'close', as node's.
+    const peerGone = (p) => { const s = S.get(p); if (s.queue.length) { s.peerClosed = true; flush(p); } else closeOne(p); };
     const closeOne = (p) => {
       const s = S.get(p);
       if (s.closed) return;
@@ -330,7 +333,7 @@ Object.assign(impls, {
       const s = S.get(p);
       for (;;) {
         if (s.closed) return;
-        if (s.closeAt === s.rseq) { s.closeAt = -1; if (s.queue.length && s.started) { s.peerClosed = true; flush(p); } else closeOne(p); return; }
+        if (s.closeAt === s.rseq) { s.closeAt = -1; peerGone(p); return; }
         const w = s.web.get(s.rseq);
         if (w) { s.web.delete(s.rseq); s.rseq++; s.queue.push(w); continue; }
         if (!s.inbox || s.inbox.empty()) return;
@@ -492,7 +495,7 @@ Object.assign(impls, {
       if (st.broadcast) throw dataCloneError("A BroadcastChannel cannot be transferred");
       if (st.remote) pump(t);
       unclaim(st.inbox);
-      if (st.remote && !st.web.size && st.closeAt < 0 && st.queue.every((m) => !m.ports.length)) {
+      if (st.remote && !st.peerClosed && !st.web.size && st.closeAt < 0 && st.queue.every((m) => !m.ports.length)) {
         // As it is: its realm port takes its undelivered realm messages along, its mailboxes the rest, and what it
         // received and nobody took goes in the mark (without ports in it: no relay here, which would need this thread
         // to live on). A relay on its way here goes on from here to where the end is (onRelay).
@@ -513,7 +516,9 @@ Object.assign(impls, {
       S.get(local).sseq = n;
       // The port here that sends to it from now on.
       let sender = null;
-      if (st.remote) {
+      // (one whose peer closed: what it received, then its close, through the new channel)
+      if (st.remote && st.peerClosed) { st.remote.onmessage = null; try { st.remote.close(); } catch {} }
+      if (st.remote && !st.peerClosed) {
         // What it already received goes first, then this thread relays both ways.
         sender = local;
         for (const m of queued.slice(n)) send(local, m.data, []);
@@ -654,7 +659,7 @@ Object.assign(impls, {
         if (s.remote && !s.closed && !s.broadcast && !s.held) { s.webSent = true; try { s.remote.postMessage({ k: 1, s: s.sseq }); } catch {} }
         const peer = s.peer;
         closeOne(this);
-        if (peer) closeOne(peer);
+        if (peer) peerGone(peer);
       },
       ref() { S.get(this).refd = true; live(this); },
       unref() { S.get(this).refd = false; live(this); },
@@ -688,8 +693,7 @@ Object.assign(impls, {
         const x = S.get(p);
         if (x.far !== tid || x.env || x.closed || (ids && !ids.has(id))) continue;
         pump(p);
-        if (x.closed) continue;
-        if (x.queue.length && x.started) { x.peerClosed = true; flush(p); } else closeOne(p);
+        if (!x.closed) peerGone(p);
       }
     };
     // The ids of this thread's ports to another thread (for its exit).
@@ -697,7 +701,9 @@ Object.assign(impls, {
     const take = (p) => {
       const s = S.get(p);
       if (s.remote && !s.broadcast) pump(p);
-      return s.queue.length ? s.queue.shift() : null;
+      const m = s.queue.length ? s.queue.shift() : null;
+      if (s.peerClosed && !s.queue.length) closeOne(p);
+      return m;
     };
     return {
       MessagePort, MessageChannel,
