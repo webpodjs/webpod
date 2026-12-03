@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The host-exec browser tests: serves the package (COOP/COEP), opens test/page.html in each browser and checks every
-// case of cases.js against its expected stdout, exit code and stderr.
+// case of cases.js against its expected stdout, exit code and stderr, and that its processes left no Worker running
+// (a --project command too).
 //   node test/run.mjs                      Chromium and WebKit (BROWSERS=chromium,webkit,firefox to choose)
 //   node test/run.mjs --native             the same cases on the local node, to check the expectations themselves
 //   node test/run.mjs --net [--no-internet] the host socket cases (net-cases.js) through a net Worker; the DNS ones
@@ -42,11 +43,16 @@ const args = process.argv.slice(2);
 function check(c, r) {
   const errs = [];
   // A case that falls back (shim bridge): rerun as expected instead of an exit code.
-  if (c.fallback) { if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun); }
+  if (c.fallback) {
+    if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun);
+    else if (c.fallback.reason && !c.fallback.reason.test(r.fallback.reason ?? "")) errs.push("fallback reason " + JSON.stringify(r.fallback.reason) + ", expected " + c.fallback.reason);
+  }
   else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
   if (c.sessions !== undefined && r.sessions !== c.sessions) errs.push("9P sessions left open " + r.sessions + ", expected " + c.sessions);
+  // (a process's children end with it, but detached ones: a Worker left running is one that did not end)
+  if (r.live?.workers) errs.push("Workers left running: " + r.live.running.join(", "));
   // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.
   let at = 0;
   for (const e of c.events ?? []) {
@@ -112,7 +118,8 @@ if (args[0] === "--native") {
     const dir = join(base, c.name);
     mkdirSync(dir, { recursive: true });
     for (const [p, text] of Object.entries(c.files ?? {})) { mkdirSync(dirname(join(dir, p)), { recursive: true }); writeFileSync(join(dir, p), text); }
-    const r = spawnSync(process.execPath, c.args, { cwd: dir, input: c.stdin ?? "", env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env }, encoding: "utf8" });
+    // WPM_DIR: wpm (dist/wpm/) for the tools-* cases, at /usr/local/lib/node_modules/@webpodjs/wpm in host mode
+    const r = spawnSync(process.execPath, c.args, { cwd: dir, input: c.stdin ?? "", env: { PATH: process.env.PATH, HOME: process.env.HOME, WPM_DIR: join(root, "dist/wpm"), ...c.env }, encoding: "utf8" });
     return { name: c.name, code: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr };
   });
   rmSync(base, { recursive: true, force: true });
@@ -340,11 +347,12 @@ if (args[0] === "--serve") {
         for (const r of results) {
           const n = projectNative.find((x) => x.name === r.name);
           const c = projectCmds.find((x) => x.name === r.name);
-          const ok = !r.fallback && r.code === n.code && (c.compare === "code" || r.stdout === n.stdout);
+          const ok = !r.fallback && r.code === n.code && (c.compare === "code" || r.stdout === n.stdout) && !r.live?.workers;
           if (!ok) failed++;
           console.log((ok ? "ok   " : "FAIL ") + name + " " + r.name + ": " + (r.fallback ? "fallback (" + r.fallback.reason + ")" : "exit " + r.code + (r.signal ? " (" + r.signal + ")" : "")) + ", " + r.ms + " ms (native exit " + n.code + ", " + n.ms + " ms)"
             + (r.stdout !== n.stdout && (c.compare !== "code" || !ok || process.env.VERBOSE) ? "\n  stdout " + JSON.stringify(r.stdout.slice(0, 1500)) + "\n  native " + JSON.stringify(n.stdout.slice(0, 1500)) : "")
             + (!ok || process.env.VERBOSE || c.verbose ? "\n  stderr " + (c.verbose ? r.stderr : r.stderr.slice(-3000)).replace(/\n/g, "\n         ") : "")
+            + (r.live?.workers ? "\n  Workers left running: " + r.live.running.join(", ") : "")
             + (r.stats?.length ? "\n  " + r.stats.join("\n  ") : "")
             + (ok && c.compare === "code" && r.stdout.length < 300 ? "\n  host:   " + r.stdout.trim() + "\n  native: " + n.stdout.trim() : ""));
         }

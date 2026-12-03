@@ -6,7 +6,7 @@
 // below the package's JS (its src/*.cpp: Env, Txn, Dbi, Cursor, Compression, the write instructions its JS puts in
 // shared buffers for a writer thread, the cursor's positioning) is mirrored here on a store of its own, so that lmdb's
 // JS (its encodings, caching, write batching and transactions) runs as it is, in node_modules and in a bundle alike.
-//   The store: one file beside the environment's data.mdb (<dir>/.webpod-lmdb, or <file>.webpod-lmdb with noSubdir; a
+//   The store: one file beside the environment's data.mdb (<dir>/data.webpod.mdb, or <file>.webpod-lmdb with noSubdir; a
 // data.mdb there is not read: a native lmdb in the guest has its own), a header and the transactions' records after it
 // (put, del, del-value, clear, drop, a named database's creation), appended by one writer at a time and never changed:
 // readers take no lock. A process keeps the keys in memory (strings of their bytes, which JS orders as LMDB's memcmp
@@ -202,6 +202,23 @@ const writeOut = (fs, fd, t, at) => {
     at += c.length;
   }
 };
+
+// An environment directory's store: <dir>/data.webpod.mdb. It was <dir>/.webpod-lmdb, a dot file, which a clean of the
+// directory's files that skips dot files (gatsby's delete of its cache: globby's `.cache/**`, dot: false) left behind,
+// as it does not native lmdb's data.mdb. A
+// store of the old name moves to the new one when the new one is not there, its lock first (a writer holding it is still
+// waited for); a rename that finds nothing is another process's move. Where it cannot move (read-only), the old one is
+// used.
+function storeIn(fs, dir) {
+  const file = dir + "/data.webpod.mdb", old = dir + "/.webpod-lmdb";
+  const there = (f) => { try { fs.lstatSync(f); return true; } catch { return false; } };
+  if (there(file) || !there(old)) return file;
+  try {
+    if (there(old + ".lock") && !there(file + ".lock")) try { fs.renameSync(old + ".lock", file + ".lock"); } catch (e) { if (e?.code !== "ENOENT") throw e; }
+    fs.renameSync(old, file);
+  } catch (e) { if (e?.code !== "ENOENT") return old; }
+  return file;
+}
 
 class Store {
   constructor(ctx, file, readOnly) {
@@ -546,7 +563,7 @@ export function lmdbBinding(ctx, version) {
     constructor() { this.address = st.put(this); this.store = null; this.$txn = null; this.renewed = false; this.writer = null; this.flags = 0; this.jsFlags = 0; }
     open(options, flags, jsFlags) {
       const p = path.resolve(String(options.path));
-      const file = flags & MDB_NOSUBDIR ? p + ".webpod-lmdb" : p + "/.webpod-lmdb";
+      const file = flags & MDB_NOSUBDIR ? p + ".webpod-lmdb" : storeIn(ctx.requireBuiltin("fs"), p);
       let store = st.stores.get(file);
       if (!store) { store = new Store(ctx, file, !!(flags & MDB_RDONLY)); store.flags = flags | MDB_NOTLS; st.stores.set(file, store); }
       store.refs++;
@@ -639,6 +656,8 @@ export function lmdbBinding(ctx, version) {
       env.read();
       const db = env.store.openDb(typeof name === "string" ? name : null, flags & ~versions, !!(flags & MDB_CREATE));
       this.dbi = db ? db.id : 0xffffffff;
+      // (whether a database has versions is its Dbi's, not in the file: getAsync's values leave them out)
+      if (db && this.hasVersions) (env.versioned ??= new Set()).add(db.id);
     }
     get db() { return this.env.store?.dbis.get(this.dbi) ?? null; }
     close() { st.drop(this.address); }
@@ -942,24 +961,42 @@ export function lmdbBinding(ctx, version) {
   }
 
   // (2.8, 3.x) Asynchronous gets (getAsync): a read instruction (read.js recordReadInstruction: the read transaction's
-  // address, the dbi, the key's size, the key) done on a later turn, its value copied into a results buffer of this
-  // thread's (getSharedBuffer's, by its id: rc, the buffer's id, the offset, the size over the instruction), then
-  // setReadCallback's function called with its id.
-  let readCallback = null, results = null, resultsOff = 0;
-  const resultBuffers = new Map();
+  // address, the dbi, the key's size, the key) done on a later turn, its value put in this thread's results buffer
+  // (getSharedBuffer's, by its id: rc, the buffer's id, the offset, the size over the instruction), then
+  // setReadCallback's function called with its id. lmdb's JS keeps what getSharedBuffer gives for an id for good
+  // (natively a 256 KB buffer of values, a new one when it is full: memory that grows with the reads), so the results
+  // buffer is a view, of a resizable buffer and tracking its length, of the last value read only, which getAsync's
+  // new Uint8Array(buffer, offset, size) copies whole (offset and size are an ArrayBuffer's): each value its own, the
+  // reads keeping no memory. Without the value's version (useVersions), as getAsync's offset past it is not applied;
+  // a value larger than the buffer can be, in a new one (by a new id).
+  let readCallback = null, results = null, resultsId = 0, resultsOff = 0;
   const RESULTS = 0x40000;
+  // (an engine without resizable ArrayBuffers: as natively, results buffers of 256 KB, a new one when one is full, kept,
+  // each value in one with its version, which getAsync's offset steps over)
+  const resizable = typeof ArrayBuffer.prototype.resize === "function", resultBuffers = new Map();
   const startRead = (address, callbackId) => later(() => {
     const { ab, off } = st.at(address), dv = new DataView(ab);
     const txn = st.get(dv.getFloat64(off, true)), env = txn.env, keySize = dv.getUint32(off + 12, true);
     env.read();
-    const db = env.store?.dbis.get(dv.getUint32(off + 8, true) & 0xffff), e = db?.map.get(str(new Uint8Array(ab, off + 16, keySize)));
+    const id = dv.getUint32(off + 8, true) & 0xffff, db = env.store?.dbis.get(id), e = db?.map.get(str(new Uint8Array(ab, off + 16, keySize)));
     if (!e) dv.setUint32(off, MDB_NOTFOUND >>> 0, true);
     else {
-      const v = db.dup ? bytesOf(e.vals[0]) : env.store.value(e);
-      if (!results || RESULTS - resultsOff < v.length) { results = { id: resultBuffers.size + 1, ab: new ArrayBuffer(Math.max(RESULTS, v.length)) }; resultBuffers.set(results.id, results.ab); resultsOff = 0; }
-      new Uint8Array(results.ab, resultsOff, v.length).set(v);
-      dv.setUint32(off, 1, true); dv.setUint32(off + 4, results.id, true); dv.setUint32(off + 8, resultsOff, true); dv.setUint32(off + 12, v.length, true);
-      resultsOff = (resultsOff + v.length + 7) & ~7;
+      const v = db.dup ? bytesOf(e.vals[0]) : env.store.value(e), data = env.versioned?.has(id) ? v.subarray(8) : v;
+      if (!resizable) {
+        if (!results || RESULTS - resultsOff < v.length) { results = new ArrayBuffer(Math.max(RESULTS, v.length)); resultBuffers.set(++resultsId, results); resultsOff = 0; }
+        new Uint8Array(results, resultsOff, v.length).set(v);
+        dv.setUint32(off, 1, true); dv.setUint32(off + 4, resultsId, true); dv.setUint32(off + 8, resultsOff, true); dv.setUint32(off + 12, v.length, true);
+        resultsOff = (resultsOff + v.length + 7) & ~7;
+        return readCallback?.(callbackId);
+      }
+      if (!results || results.buffer.maxByteLength < data.length) {
+        results?.buffer.resize(0);
+        results = new Uint8Array(new ArrayBuffer(0, { maxByteLength: Math.max(RESULTS, 2 ** Math.ceil(Math.log2(data.length))) }));
+        resultsId++;
+      }
+      results.buffer.resize(data.length);
+      results.set(data);
+      dv.setUint32(off, 1, true); dv.setUint32(off + 4, resultsId, true); dv.setUint32(off + 8, 0, true); dv.setUint32(off + 12, v.length, true);
     }
     readCallback?.(callbackId);
   });
@@ -1084,7 +1121,7 @@ export function lmdbBinding(ctx, version) {
     exports.enableThreadSafeCalls = () => {};
     exports.startRead = startRead;
     exports.setReadCallback = (f) => { readCallback = f; };
-    exports.getSharedBuffer = (id) => resultBuffers.get(id);
+    exports.getSharedBuffer = (id) => (!resizable ? resultBuffers.get(id) : id === resultsId ? results : undefined);
   }
   if (v3) {
     // A value's bytes from offset on replaced (in the write transaction open, else in one of its own).

@@ -1,0 +1,42 @@
+{
+  "name": "ripgrep",
+  "version": "16.0.0",
+  "revision": 1,
+  "title": "ripgrep",
+  "summary": "a line-oriented search tool that recursively searches directories for a regex pattern",
+  "license": "(Unlicense OR MIT) AND BSD-3-Clause WITH PCRE2-exception",
+  "homepage": "https://github.com/BurntSushi/ripgrep",
+  "rust": true,
+  "source": {
+    "git": "https://github.com/BurntSushi/ripgrep",
+    "tag": "16.0.0",
+    "commit": "669cb4c755db20b26c3af3d923c042ae224c7496"
+  },
+  "bundles": [
+    {
+      "name": "PCRE2",
+      "version": "10.45",
+      "license": "BSD-3-Clause WITH PCRE2-exception",
+      "source": "the pcre2-sys 0.2.10 crate (crates.io; its checksum is in ripgrep's Cargo.lock)"
+    }
+  ],
+  "notes": [
+    "Built as upstream's release binaries are (cargo's release-lto profile, the pcre2 feature), but PCRE2 has no JIT on wasm: `-P` patterns run in its interpreter.",
+    "With no path given, stdin is searched when it is a pipe, a file or a socket, as on Unix: on WASI that is the file type the runner reports for it (a pipe is a stream socket to uvwasi and webpod, \"unknown\" to wasmtime). Upstream's WASI build never searches it (`wasi-stdin.patch`).",
+    "Following symbolic links (`-L`) checks for loops by device and inode, as on Unix: the same-file crate has no WASI implementation upstream (`same-file-wasi.patch`, from WASI's filestat).",
+    "No `--pre` preprocessors and no `-z`/`--search-zip` (both run other programs), no `--one-file-system` (WASI has no device numbers to compare across mounts). Errors give WASI's error numbers (\"os error 44\" for ENOENT)."
+  ],
+  "webpod": {
+    "abi": "wasip1",
+    "commands": {
+      "rg": {
+        "wasm": "bin/rg.wasm",
+        "cwd": "chdir"
+      }
+    },
+    "needs": {
+      "stdin": true
+    },
+    "memoryMB": 112
+  }
+}

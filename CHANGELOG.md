@@ -8,10 +8,136 @@ every commit.
 
 ### Added
 
+- **Host processes: directory walks and WASI programs make fewer 9P round trips**: a stat in a
+  directory the process listed, right after the one before it there, brings the next entries' stats in the same round
+  trip (node's readdir and stat of each entry; a WASI program's `fd_readdir` and `path_filestat_get`), a WASI program's stats
+  list a directory after 4 misses in a row there (git's index refresh), its read-only `path_open` brings the file's attributes
+  and first 64 KB, and its readdir is one round trip. rg over 2000 files took 1358 ms in Chromium, 1718 in Firefox,
+  1560 in WebKit, 938, 1124 and 988 now; git status 742, 869, 822, now 640, 711, 653 (native: 125 and 91 ms;
+  `docs/host-exec.md`, "Performance").
+
+- **Host processes: JSPI**: `WebAssembly.Suspending` and `WebAssembly.promising` are the browser's in a
+  host process (node 22 has neither), checked with a wasm stack suspended while the process blocks in sync fs and
+  `spawnSync` (WebKit's waitGC slices) in Chromium 159, Firefox 159 and WebKit 27.2; wpm's runner sees it as the host's
+  `caps.jspi` (a tool's `needs.jspi`, Pyodide's).
+
+- **Tool packages: wpm**: command-line tools built for WebAssembly install as npm packages with a
+  `webpod` manifest in their package.json (`@webpodjs/tool-<name>`, R3): `wpm install git` puts the package in
+  `$HOME/.webpod/pkgs` and a launcher per command in `$HOME/.webpod/bin`, which runs the wasm on the host
+  (webpod's WASI, the compiled Module shared by the page's processes) and in the guest without host mode (its
+  node's WASI, or a native program of the same name further on `PATH`). `.webpod/tools.json` pins a project's
+  versions; every tarball's sha512 is checked and no package script runs. What the host cannot give a tool (its
+  manifest's `needs`, `guest` arguments) runs it in the guest (`docs/host-exec.md`, "Tools (wpm)"). The `node` and
+  `node-fast` images and npm's tree carry wpm, and their `PATH` (host processes' default too) has `/root/.webpod/bin`
+  before the image's programs and `/root/.webpod/bin-low` (a manifest's `"shadow": false` commands) after them;
+  the SDK has `pod.tools` (`install`, `register`, `list`, `remove`, `which`) and `Pod.boot`'s `tools`, an image's
+  build.json `tools` (`webpod-build build --tools`, `--env`): launchers for locked packages, downloaded on first use.
+
+- **Host processes: a memory budget**: a tool whose manifest declares its `memoryMB` (Pyodide's 220)
+  starts on the host once `hostExec.memoryBudgetMB` (2048 MB, 768 on phones) has room for it, first come first served,
+  alone whatever it asks; past `hostExec.memoryWaitMs` (120 s) it exits 75 and says why. Node processes declare
+  none: `maxProcesses` limits them as before.
+
+- **Tool packages: ripgrep, jq, sqlite3 and coreutils**: the first packages for wpm
+  (above), built for wasm32-wasip1 from upstream's source by `scripts/tools/build.sh` (wasi-sdk 34, Rust 1.100.1; the
+  same bytes on any machine), with their licenses and a SOURCES.md, and tested against a native build of the same
+  source (`test.json`, `.github/workflows/tools.yml`; publishing is by hand, `scripts/tools/README.md`):
+  `@webpodjs/tool-ripgrep` 16.0.0 (`rg`), `@webpodjs/tool-jq` 1.8.2, `@webpodjs/tool-sqlite` 3.54.1 (`sqlite3`, its
+  `<db>.lock` in host processes' form: below) and `@webpodjs/tool-coreutils` 0.13.0 (uutils' multicall program: `ls`,
+  `cat`, `sort`, `sha256sum`,..., after the image's own on `PATH`, `"shadow": false`). A package's version is
+  upstream's with `-wp.<revision>`. WASI preview 1 has no processes, sockets, file modes or time zones (local time is
+  UTC).
+
+- **Tool packages: git**: `@webpodjs/tool-git` 2.56.1: git's local commands (init,
+  add, commit, status, diff, log, branch, switch, merge, rebase, cherry-pick, reset, tag, grep, blame, archive,...)
+  on the host, as a native git of the same source gives them. A WASI program starts no process, so remotes, hooks,
+  editors, credential helpers, signing, `stash`, `gc`, `worktree` and `submodule` are not there: the manifest sends
+  the subcommands and options that always need them to the guest's own git when it has one (`apk add git`; `guestRun:
+  "path"`, `subcommandArgs`), and git says what to do where it cannot start one. WASI has no mode bits: the index
+  keeps its modes and a file a checkout writes over keeps its own, but one git creates is not executable (a 100755
+  file a checkout or `git apply` makes). GPL-2.0: its complete source is published with it
+  (`webpodjs-tool-git-<version>-source.tar`).
+
+- **Tool packages: CPython**: `@webpodjs/tool-cpython` 3.15.2, CPython's own WASI build
+  with zlib, bz2, lzma, sqlite3 and decimal's C implementation: `python3.15` and `cpython`, an offline script
+  interpreter that starts in 0.2 s (`python`, `python3` and `pip` are Pyodide's, below). No processes, threads,
+  sockets or `ssl`. It runs on the host only (`guestRun: "none"`): in the guest, another `python3.15` on `PATH`, else
+  exit 126.
+
+- **Tool packages: Python with pip and its servers (Pyodide)**:
+  `@webpodjs/tool-pyodide` 314.0.8, Pyodide's CPython 3.14.2 for emscripten as a node program: `python`, `python3`,
+  `python3.14`, `pip`, `pip3` and `pip3.14`. CPython's own command line (`-c`, `-m`, scripts, the REPL, its tracebacks
+  and exit codes), `python -m venv`, pip on micropip (PyPI's wheels, Pyodide's builds of numpy and the other binary
+  packages, sdists and editable installs built by their PEP 517 backend), `subprocess` on node's `child_process`,
+  blocking sockets and TLS clients on node's (requests, urllib3, redis-py), asyncio's servers on `node:net` (uvicorn,
+  FastAPI, aiohttp, websockets) and WSGI's on node's http server (`flask run`, Django's `runserver`, gunicorn, `python
+  -m http.server`), their reloaders keeping the port. It needs JSPI: the browser's in host mode (Chrome 137, Firefox
+  153 and Safari 27 on; without it `python` and `pip` say so and exit 126), node 22's `--experimental-wasm-jspi` in
+  the guest. It declares 220 MB for `hostExec.memoryBudgetMB`. No threads, UDP or TLS servers.
+
+- **Tool packages: PostgreSQL**: `@webpodjs/tool-postgres`
+  19.0.0, PGlite 0.6.1 (PostgreSQL 19.0) as a server on a TCP port, for psql, pg, Prisma, Drizzle or Django in the
+  pod: `postgres` (it initializes a missing data directory; `-D memory://`), `initdb`, `pg_isready`, `psql` (a
+  JavaScript one over the protocol: `-c`, `-f`, scripts on stdin, its output formats, meta-commands and variables,
+  `COPY... FROM STDIN` and `TO STDOUT`, `\copy`) and `pg_dump` (PostgreSQL 19's, plain text). PGlite is one backend
+  for all connections: a transaction is served alone, the others waiting (a long one stalls them). Any user and
+  password are accepted, as it is for the pod's own clients; no TLS, unix sockets or replication.
+
+- **Tool packages: Valkey**: `@webpodjs/tool-valkey` 9.1.1: `valkey-server` (also `redis-server`)
+  on `node:net`, with Lua, streams, pub/sub, transactions and RDB persistence as valkey-server's (saved in the
+  server's process: no fork, so no AOF), and `valkey-cli` (`redis-cli`), a JavaScript one with its options and its
+  formatting of replies, not its modes. No threads, TLS, cluster or replication.
+
+- **Tool packages: PHP and Composer**: `@webpodjs/tool-php` 8.4.28 as
+  php-wasm 3.1.67 (WordPress Playground's build): `php` (the CLI, `php -S`) with the real file system, PHP's own ini
+  defaults and its usual extensions (curl, gd, mbstring, openssl, PDO with SQLite and MySQL, zip, OPcache with a file
+  cache,...; not intl), its processes node's child processes (`proc_open` of an array without a shell), its sockets
+  `node:net`'s, and `composer` (2.11.3) installing from Packagist. No Fibers; file locks hold within a process only;
+  the libraries are php-wasm's, some old (OpenSSL 1.1.1t). GPL-2.0-or-later: its complete source, with the libraries
+  compiled into its wasm, is published with it.
+
+- **Tool packages: DuckDB**: `@webpodjs/tool-duckdb` 1.4.3 as duckdb-wasm 1.32.0: DuckDB's CLI
+  (its options, dot commands, `~/.duckdbrc`, output modes and box renderer: the native CLI's output) with the json,
+  parquet and icu extensions. A database opened for writing and its WAL are files DuckDB writes itself, so what a
+  process committed before it was killed is replayed by the next one; processes take DuckDB's locks on a database as
+  natively (a writer keeps the others out), a killed one's taken as gone; httpfs's remote files and `INSTALL` go
+  through the network. One thread, no fsync; it declares 544 MB for `hostExec.memoryBudgetMB`.
+
+- **Host processes: a tool's locks name their owner**: a WASI program's environment has
+  `WEBPOD_LOCK_OWNER` (`<pid>.<tid>.<session>`, the process as host processes name a lock's owner) and a tool's node
+  program has `globalThis[Symbol.for("webpod.host")].lockOwner()`: a lock file made in that form (a symbolic link to
+  its owner, as `host-lock.js` makes them) is held as host processes hold theirs, and taken over only once its owner
+  is gone. `@webpodjs/tool-sqlite`'s `sqlite3` makes its `<db>.lock` so: it and node:sqlite or better-sqlite3 on one
+  database exclude each other, and a killed shell's lock is taken over at once (SQLite's own lock, a directory, after
+  10 s; `docs/host-exec.md`, "WASI").
+
+- **Host processes: wasm programs on a light WASI runner**: a host process's child that is a wasm program
+  (an executable WASI module, or a tool launcher whose plan, wpm's runner's `resolveTool` with the project's pin, is a
+  command of `abi: "wasip1"` needing nothing but stdin) runs on `dist/wasi-worker.js`, a Worker without node's lib, instead
+  of a host node process running the launcher: `git --version` (git 2.52 wasm32-wasip1) took 256 ms in Chromium, 320 ms
+  in Firefox and 255 ms in WebKit, now 25, 48 and 33 ms; about 4 MB a process where node's was about 48 MB. Exit codes,
+  stdin and fds 0 to 2's types, kills as node:wasi's in a node child; the manifest's `memoryMB` reserved first;
+  `WEBPOD_LOCK_OWNER` the process's own (host-lock.js's owner); a trap is SIGABRT; a module that needs more than WASI
+  preview1 runs in the guest. What the plan does not give it (a missing version, the manifest's guest arguments) is
+  the launcher's, as before. `WEBPOD_WASI=0` in the child's environment: as before.
+
+- **Host processes: WASIX programs, wasix-lite's first step**: a wasm child
+  that imports `wasix_32v1` (libwebpod-wasix's builds) runs on the light WASI runner too, its wasm on a
+  thread of the process (a second Worker, started and ended with it by the controller): `dup`, `dup2` and
+  `FD_CLOEXEC` on open file descriptions, one-way pipes with `poll`, `getcwd` / `chdir`, its pid and parent's, and
+  signals (its callback gets those its owner sends, in a wait too: `EINTR` or `SA_RESTART`). Spawning,
+  sockets and threads are the next steps (`ENOSYS` now); `webpod.host.caps` says nothing of it yet.
+
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
   php-wasm walks the root and found none of them.
+
+- **Host processes: `dgram` and `module.syncBuiltinESMExports()`**: UDP sockets between host processes
+  on the pod's loopback (bind, ephemeral ports, `EADDRINUSE`, `reuseAddr`, send, connect, IPv6 and dual-stack), where
+  `dgram.createSocket` sent the process to the guest; a datagram elsewhere fails with `ENETUNREACH` and says why
+  (a browser has no UDP). `syncBuiltinESMExports()` reaches `import { readFileSync } from 'fs'` after a patch of
+  `require('fs')` (mocks), as node's.
 
 - **A pod goes on after its guest agent restarts**: when the agent in the guest is
   killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, the
@@ -45,6 +171,23 @@ every commit.
   pnpm 11's ESM bin runs without AsyncLocalStorage across `await` as pnpm's others, and the rewrite of a module of 64
   KB and more is cached next to the AsyncLocalStorage rewrite's (`docs/host-exec.md`, "Performance").
   `WEBPOD_HOST_STATS` has a process's start phases and compile counts ("Diagnostics").
+
+- **Host processes: ES modules start sooner, and a 0 ms timer is not clamped to 4 ms**:
+  what host mode rewrites in an ES module (its specifiers, `import()` calls, `Function` callees) is found by a token
+  scan, about four times as fast as acorn's parse, which it falls back to where the scan is not sure
+  (`WEBPOD_ESM_SCAN=0`: acorn's always; the two agree on the 11,605 files of the fixtures' `node_modules`); an ES
+  module's file is read in one 9P round trip instead of three; napi-rs threads' scripts are linked on the scan's
+  specifiers (about 85 ms less in each process that loads rolldown's or oxc-parser's binding); a lookup below a
+  directory that is not there is ENOENT from the listings up its path, and the failing `lstat`, `readlink` and `open`
+  calls of napi-rs threads (rolldown's resolver: about 750 in SolidStart's start, each making node's error with its
+  stack) are answered from them. vite dev with SolidStart is ready in 3.28 s instead of 3.51 in Chromium, vite with
+  react in 1.48 s instead of 1.63. A chain of `setTimeout(f, 0)` took 4 ms a step in the three browsers (HTML's clamp
+  of nested timers), 1.2 to 1.4 ms now (node: 1 ms): debounces, polls and schedulers.
+
+- **Host processes: a read of a small file zeroes less**: the workspace's 9P server zeroed a buffer of a
+  read's count before reading (node's `readFile` asks for 512 KiB, then once more at the end), 1 MiB for each module
+  of a few KB; it is what the file has past the offset now, the same bytes. 2,000 files of 200 B to 40 KB read as
+  `readFile` does: WebKit 449-644 ms, now 348-420 ms (Chromium and Firefox about the same).
 
 - **Host processes: `vm` contexts**: `vm.createContext`, `runInContext`,
   `runInNewContext`, `vm.Script` and `compileFunction` with a parsing context work in host
@@ -203,6 +346,19 @@ every commit.
   operator and the upstream, which sees the relay's address; `network.dns: false` keeps them in the
   pod (`docs/deploy.md`).
 
+- **Host processes: TLS servers**: `https.createServer`, `tls.createServer` and
+  `http2.createSecureServer` hung on the host, waiting for a handshake no connection made. They take their connections
+  as they come now, plaintext, as TLS sockets with the handshake done (`encrypted`, ALPN `http/1.1` when the server
+  offers it): the page's (previews, and `pod.fetch` of `https://localhost:<port>`, which took `http:` only), whose
+  channel is what protects them, and host clients' to the pod's localhost, whose TLS is plaintext at both ends and
+  goes to such a server only: to another listener (a proxy, a port forwarder) it is refused, so the plaintext stays in
+  the browser (`docs/host-exec.md`, "Security"). Such a client checks the server's certificate as node does
+  (`authorized`, `rejectUnauthorized` and `getPeerCertificate()` are native node's for the chain the server was given,
+  against its `ca` or `NODE_EXTRA_CA_CERTS`). vite dev over https and `next dev --experimental-https` run on the host.
+  No HTTP/2 (an h2-only server answers HTTP/1.1, as node's does), no SNI and no client certificates; a client in the
+  guest that does TLS itself gets a failed handshake, and a host process cannot do TLS to a server in the guest's
+  localhost ("Known gaps").
+
 - **Host processes: stdio above fd 2**: `spawn`'s `stdio` entries at fds 3 and up
   work between host processes: `'pipe'` is a pipe both ways, as libuv's socketpair (the child reads
   and writes it with fs, `fs.createReadStream(null, { fd })` or a `net.Socket({ fd })`, the parent
@@ -253,9 +409,144 @@ every commit.
   project finds its 253 entries and takes 12 s instead of 16 in Chromium, 15 instead of 22 in WebKit, 15
   instead of 22 in Firefox (2.6 s instead of 4.2 natively). Angular 22 used node:sqlite instead, and now
   lmdb's file as natively: a second build takes 9 s instead of 10 in Chromium, 13 instead of 16 in WebKit,
-  13 in Firefox either way.
+  13 in Firefox either way. A process's asynchronous gets keep no memory (native lmdb keeps every 256 KB
+  of values read until the process ends).
+
+- **Host processes: napi-rs addons as their wasm32-wasi builds**: any napi-rs
+  platform package (`<name>-linux-x64-gnu`,...) loads as `<name>-wasm32-wasi` of the same version: the copy npm
+  installed beside it, else the registry's, fetched into `/workspace/.webpod/cache/npm-wasm` with the dependencies its
+  tarball does not bundle (`@napi-rs/wasm-runtime`, emnapi; every tarball's sha512 checked). @tailwindcss/oxide's
+  (tailwind 4's scanner: `@tailwindcss/cli`, its vite and PostCSS plugins), oxc's, unrs-resolver's (jest 30),
+  @rspack/binding's and the others' run on the host (0.2 loaded rolldown's alone so), and an addon required late
+  (after a server listened) stays there instead of ending with 70. Their wasm threads are Web Workers, or
+  `worker_threads` threads for those whose synchronous calls wait for threads that read files (oxide's;
+  `WEBPOD_NAPI_THREADS`). On WebKit their waits, and any `Atomics.wait` of a host process, go in 100 ms slices so that
+  JavaScriptCore's garbage collections end (a process with five such addons stopped 5 times in 5), and Buffers and
+  `TextDecoder` over their shared memory decode as node's on every browser (rsbuild dev's CSS). A react-router 7 build
+  with tailwind 4 (0.2.x's known issue) runs on the host. `docs/host-exec.md`, "Native addons".
+
+- **Host processes: @swc/core, @parcel/watcher, sass-embedded and sharp's wasm build** (aster; cinder): @swc/core (napi-rs, with no wasm32-wasi build) loads as @swc/wasm of the same version, its API (transform,
+  parse, print, minify, the `*File` calls) and its `.swcrc` as @swc/core's binding reads them
+  (`@vitejs/plugin-react-swc`, @swc/cli, swc-loader, @swc/jest: native's output in the three browsers; `bundle`, wasm
+  plugins, `jsc.baseUrl` and `jsc.paths` fall back). @parcel/watcher's binding is host mode's own, on the mounts'
+  change events, batched and ignored (`ignore` globs) as the native watcher's, with its snapshots (`@tailwindcss/cli
+  --watch`). sass-embedded loads as sass of the same version, which has its JS API (0.2.0's known issue: its
+  compiler ran in the guest; `docs/host-exec.md`, "Package redirects"). sharp's wasm build (`@img/sharp-wasm32`, which
+  sharp's loader goes on to) finishes its operations: emscripten's threads found a global `postMessage` (a host
+  process has none now, as node), and an SVG input aborted on randomness drawn into shared memory (crypto, below);
+  sharp 0.35's encodes are native's, byte for byte, in Chromium.
+
+- **Host processes: TypeScript 7's tsc and pnpm 12 as their wasm builds** (aster; cinder;
+  sparrow; aspen): both are native executables. TypeScript 7's tsc (Go) runs as the same version's wasip1
+  build, fetched on first use and compiled once for the page's processes: TypeScript's own
+  `@typescript/typescript-wasip1-wasm` from 7.1 on, else ours, `@webpodjs/typescript-wasip1`, built from the 7.0 tags
+  unmodified (`scripts/typescript-wasip1`, `.github/workflows/typescript-wasip1.yml`), else it runs in the guest, as
+  its `--watch`, `--lsp` and `--api` do (no file watcher, one thread). `tsc -b` of create-vite's react-ts template on
+  7.0.2 gives native's diagnostics, exit codes and `.tsbuildinfo` files in 3.2-3.9 s (4.2-4.7 s the first time; native
+  0.5 s). pnpm 12 runs as `@pnpm/wasm` when a host process's environment has `WEBPOD_HOST_PNPM_WASM=1`, its 40 to 60
+  wasm threads light threads (a module Web Worker without node's lib, not counted against `hostExec.maxThreads`;
+  `WEBPOD_LIGHT_THREADS=0`: none): an install of 41 packages takes 23 s in Chromium, 25 s in WebKit and 34 s in
+  Firefox (457 s in the guest); without it pnpm 12 runs in the guest, as before. `process.execve` runs its program as
+  a child on the process's stdio and ends as it ends, and `worker_threads` messages of plain objects are serialized
+  without an exception per object (round trips with a thread: 1.2k a second in Chromium, 13k now; Firefox 1.7k, 5k).
+  `docs/host-exec.md`, "Native executables".
+
+- **Host processes: node:sqlite**: `require('node:sqlite')` had no binding, so a process
+  that used it ran in the guest (pnpm 11, whose store index is a `DatabaseSync`). `DatabaseSync` and `StatementSync`
+  are node's now, on SQLite 3.54.1's official wasm build (node 22.23.5's SQLite version; `@sqlite.org/sqlite-wasm`)
+  and the process's files: parameters, rows, errors (`ERR_SQLITE_ERROR` with its `errcode`), read-only and URI
+  databases. There is no WAL (`journal_mode=WAL` stays a rollback journal) and its locks are `<db>.lock` files every
+  host process sees ("Known gaps"); user functions, aggregates, sessions, extensions and `backup` fall back. The wasm
+  is host-exec's `dist/sqlite3.wasm` (and `brotli.wasm` and `zstd.wasm`, below), beside its Worker: the page fetches
+  it for the processes, whose Workers send no request (`connect-src 'none'`), so a deployment that serves the Worker's
+  directory as it is serves them too.
+
+- **Host processes: zlib's brotli and zstd**: `zlib.brotli*` and `zlib.zstd*` were unsupported: a
+  server whose compression middleware answered a browser's `accept-encoding: br` fell back after it listened (exit
+  70). They are brotli 1.1.0's and zstd 1.5.7's official C sources (node 22.23.5's versions) compiled to wasm, fetched
+  when a process first uses one, with node's parameters, dictionaries and errors, and node's bytes. A deflate stream's
+  `params()` changes its level and strategy as node's does (compression middleware, tar writers).
+
+- **Host processes: crypto**: asymmetric keys and their operations on the
+  browser's WebCrypto: RSA, RSA-PSS, EC (P-256, P-384, P-521), Ed25519 and X25519 keys in PEM, DER and JWK, signatures
+  (`createSign`, `crypto.sign`: PKCS#1 v1.5, PSS, ECDSA, Ed25519), `generateKeyPair`, RSA-OAEP, ECDH and X25519; what
+  node does synchronously runs on the page's `crypto.subtle` while the process waits (jsonwebtoken 9's 1000 RS256
+  signatures: 1.2 s in Chromium, 1.1 s in WebKit, 3.1 s in Firefox, 0.7 s natively; the tokens are native's). SHA-3,
+  SHAKE, SHA-512/224 and /256, PBKDF2, HKDF, scrypt and AES (ECB, CBC, CTR, GCM, its tag compared in constant time)
+  with node's errors, WebCrypto's digests, HMAC, PBKDF2 and HKDF, and random fills of a view of shared memory. What
+  WebCrypto lacks (secp256k1, DSA, DH, Ed448, X448, RSA PKCS#1 v1.5 encryption, encrypted PEM) and the other ciphers
+  (CCM, OCB, ChaCha20-Poly1305, DES) fall back.
+
+- **Host processes: ES module graphs with a cycle**: the browser's module loader cannot
+  link one, so such a graph (yargs' ES build: postcss-cli) sent the whole process to the guest (0.2's known gap). Its
+  `import()` now runs it through host mode's own loader, the one `require()` of an ES module uses: node's order and
+  live bindings, a top-level await waited for as node waits (postcss-cli 12: 1.4 s instead of 104 s in Chromium). A
+  top-level `for await` in such a graph still falls back.
+
+- **Host processes: more of node's API** (sparrow; aster; meadow;
+  cinder; flint): `NODE_OPTIONS`, read as node reads it (its `--require` and `--import` preloads and
+  its other options; it ends at a word that is no option; node's exit 9 for what it refuses), and `.env` files
+  (`--env-file`, `--env-file-if-exists`, `util.parseEnv`, `process.loadEnvFile`); `node --version`, `--help` and
+  `--completion-bash` print on the host; `node -e` and `--input-type=module -e` with module syntax,
+  `import.meta.resolve` of a module that is not there, import attributes checked where node checks them (tsx's JSON
+  imports), and `WebAssembly.compileStreaming` and `instantiateStreaming` of node's `Response` (`fetch()`'s);
+  `fs.cpSync`, `fs.mkdtemp` with a relative prefix, `copyFile` with `COPYFILE_FICLONE_FORCE` (ENOTSUP, as on ext4:
+  pnpm 11 hard-links its packages instead of copying them) and BYOB readers of byte streams; `perf_hooks`' histograms
+  and `monitorEventLoopDelay`, `performance.timeOrigin`, `process.availableMemory`, `constrainedMemory`,
+  `resourceUsage` and `threadCpuUsage`, `util.getCallSites`, `navigator.language` and ICU's default locale from
+  `LANG`; `dns.resolve4` and `resolve6` (the addresses `dns.lookup` gives), `net.BlockList` and `net.SocketAddress`;
+  `node:wasi` with the preopens it is given, and only those, and the process's stdout and stderr. A program that is
+  nowhere is ENOENT for `spawn`, as node's (jest's watchman probe printed the SDK's error).
 
 ### Changed
+
+- **Host processes: the pool grows while processes start one after another**: a process that starts
+  within 5 s of the last and finds no booted Worker in the pool (npm's scripts, a test runner's workers, `spawnSync` in
+  a loop) waits about 200 ms for one's boot; the pool then keeps `hostExec.poolBurst` Workers (3, 2 on phones, as far
+  as `memoryBudgetMB` has room for them at 32 MB each) and goes back to `pool` (1) 5 s after the last such miss,
+  ending the others. `node -e 0` back to back: medians 123, 153 and 122 ms to 67, 68 and 66 (Chromium, Firefox,
+  WebKit), means 104, 118, 86 to 82, 89, 69; `spawnSync` children 92, 108, 90 to 27, 78, 50 (means 103, 106, 94 to
+  87, 87, 64).
+
+- **Host processes: a third of host-node.js loads when a process first needs it**: pako (zlib's
+  deflate), V8 coverage, prisma's engine script and the bindings `process.dlopen` loads (lmdb, better-sqlite3,
+  node-sqlite3, parcel, sharp, bcrypt and argon2, extract-zip) are files of their own, `host-node-<name>.js`
+  (0.44 MB; host-node.js is 0.86 MB), which every Worker parsed at its start: a new Worker's `importScripts` 86, 81
+  and 49 ms to 61, 58 and 36 (Chromium, Firefox, WebKit), `node -e 0` in a new Worker 175, 200, 164 to 146, 169,
+  150. The page gives them as assets (the SDK's `HOST_CHUNKS`), fetched ahead once the first Worker booted and the
+  page is idle (on constrained devices when first asked for). **Deployments**: they are in host-exec's `dist/`,
+  listed in `host-node-chunks.json`, and must be served next to `worker.js` (an execution origin that copies the
+  package's `dist/` whole has them); without one a warning names it and its URL, and the process that needed it
+  falls back to the guest (`packages/host-exec/README.md`, "Chunks").
+
+- **Output nothing reads no longer holds a process up; `pod.exec` has a `maxBuffer`**: a guest process
+  whose stdout or stderr the app did not read stopped once 256 KB of it waited (the agent's window), one whose stdout
+  alone the app read stopped on its stderr, and a host process's output piled up in the page without end. Now a stream
+  nothing reads (no reader, or its reader released) keeps the last `outputBuffer` bytes, 1 MiB by default
+  (`SpawnOptions.outputBuffer`, `Pod.boot({ outputBuffer })`), and drops the older ones: `p.dropped` counts them,
+  `exit` carries them when not zero, and a process's first drop logs a warning. From a stream that is read nothing is
+  dropped: the process waits while `outputBuffer` is not read, a host process too (it never waited for the app). An app
+  that waits for `exit` before it reads gets the last `outputBuffer` bytes: use `pod.exec`, or a larger
+  `outputBuffer` (`Infinity` keeps all). `pod.exec` collects 16 MiB of each stream at most (`maxBuffer`): past it the
+  process is killed and `exec` rejects with `ENOBUFS`, as node's `exec`; `truncate: "tail"` keeps the last bytes
+  instead (the SDK README, "Output"). The same in an execution origin, where the app's page holds the buffer.
+
+- **A preview waits for a server that is starting**: a dev server answers 502, 503 or 504 for a while
+  after it listens (SolidStart's nitro: 503 'Vite environment "nitro" is unavailable' for a few seconds, on Firefox
+  nearly every time). A preview's navigation (a GET of a page) answered so within 20 s of its port's first answer is
+  retried by the preview worker, after 0.5, 1, 2 and then every 4 s, the preview saying that the server is starting
+  meanwhile; once the 20 s are up, or another status comes, the server's own response is shown. Subresources, other
+  methods and `pod.fetch` are never retried. `pod.net.expose(port, { startRetry: false })` turns it off, a number
+  sets the seconds (`ExposeOptions.startRetry`; PodPreview's `options` and PodProvider's `preview` take it too).
+
+- **Less engine memory while host processes write the workspace**: the guest agent
+  learns whether anything in the guest watches the workspace (and so needs the page's changes
+  replayed) from one small read of `/proc/fs/fsnotify_watched`, a guest kernel patch, where it
+  read every process's inotify fdinfo each 50 ms; the batches it skips are answered 50 ms apart,
+  so the host's changes come in a few batches a second. During a host `npm install` of an
+  Angular 22 app on WebKit the engine compiles about 560 JIT modules for this instead of 1 150,
+  its memory about 250 MB less; npm is not slower. With a guest watcher every change is replayed
+  as before. With this release's engine.
 
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
@@ -291,7 +582,140 @@ every commit.
   rewrite their big sources again). Of the other versions a process's first write there keeps the most
   recently written one, another release's on the same workspace, and removes the rest.
 
+- **Host processes: what host mode cannot do falls back instead of failing**: a binding function that
+  host mode does not implement returned undefined, so the program crashed with a TypeError (no fallback) or went on
+  with a wrong result. Every one of them, and a binding host mode does not have, now throws
+  `ERR_WEBPOD_HOST_UNSUPPORTED`; before the process's first side effect it runs the process again in the guest at
+  once, even where the program would catch the error (test runners' workers, CLIs that print errors; not in a thread
+  or a forked child), after it the process ends with 70, and `WEBPOD_NODE_TRACE=1` prints which one. `inspector.url()`
+  is undefined (vitest's start).
+
+- **Host processes report the CPUs their pools fit in**: `os.cpus()`, `os.availableParallelism()` and
+  `navigator.hardwareConcurrency` were the device's cores, while `hostExec.maxProcesses` and `maxThreads` let fewer
+  run: on a 32-core device piscina's default pool failed (`ERR_WORKER_INIT_FAILED`: 48 threads, 16 allowed) and
+  jest-worker's 31 children waited for good. They are the device's cores now, at most `maxProcesses` - 2 and half of
+  `maxThreads` (6 with the defaults), in a process's threads and children too.
+
+- **`pod.spawn` and host processes' children check node's options as the shim does**: the shim
+  runs node on the host only with the options it knows, but `pod.spawn` and a host process's node children sent only
+  some (`--inspect`, `--prof`,...) to the guest and did not look at `NODE_OPTIONS`. All three check the command line
+  and `NODE_OPTIONS` against one list now, split as node splits it (a double-quoted value with a space is one word):
+  another option runs the process in the guest, with `node option <name>` as the fallback's reason.
+
 ### Fixed
+
+- **Host processes: node-gyp-build's install tests stay on the host**: the install script of
+  bufferutil, utf-8-validate, msgpackr-extract and the other node-gyp-build packages loads the package's prebuild to see
+  that it loads, which a host process cannot (no substitute), so the test ran again in the guest: a guest node for each
+  such package. In an Angular 22 `npm ci` (msgpackr-extract's) that was 10 s and about 700 engine JIT modules: npm ci
+  goes from 62–68 s to 49–51 on Chromium, from 67 to 53 on Firefox and from 35 to 23 on WebKit now, and that of a
+  project with ws's bufferutil and utf-8-validate from 13.5 s to 2.9. When the prebuild the guest's node picks is one it
+  loads, as the file says (an x86-64 N-API object needing only libraries and symbols the image has, from a table
+  generated from it: `docs/host-exec.md`, "Package adjustments"), the test passes on the host, as in the guest, and
+  `node_modules` is the same; otherwise it runs in the guest as before. The guest's node shim also learned a program
+  that fell back by `.bin` when it was started through `node_modules/.bin` (which matched nothing): it learns the
+  package of the script's real path now, and nothing from an install script.
+
+- **`pod.fetch` and previews: header values and reason phrases with a byte from 0x80**: the net Worker
+  decoded a guest server's header values as UTF-8, so one with a byte from 0x80 (a `Content-Disposition`'s
+  `filename="..."` in UTF-8 as it is, a latin1 value) was no ByteString: `pod.fetch` and the preview worker
+  dropped it without a word, and a reason phrase with one came as an empty `statusText`. A page's header value
+  went to the guest as its chars' UTF-8 (`é` as two bytes), and so did the guest's HTTP clients' through
+  `fetch()` (theirs from 0x80 dropped on the way out, `fetch()`'s doubled on the way back). Values and reason
+  phrases cross as ByteStrings now, one char per byte, as a browser's `fetch()` has them, for guest and host
+  processes' servers alike; a Chromium preview gets what Chromium's service worker makes of them (`docs/deploy.md`,
+  "Paths in a preview"). A CORS proxy's envelope carries them as before.
+
+- **Host processes: gatsby's build after its develop**: host mode's lmdb store was a dot file,
+  `<dir>/.webpod-lmdb`, which gatsby's delete of its cache (globby's `.cache/**`, dot files left out) left behind, as it
+  does not native lmdb's `data.mdb`: the build found the query results' hashes of the develop before it, wrote no static
+  query result into the `public/` emptied before it, and failed (`ENOENT … lstat public/page-data/sq/d/<hash>.json`,
+  without that cache "Query was not run and no cached result was found"). The store is `<dir>/data.webpod.mdb` now (its
+  lock `data.webpod.mdb.lock`); one of the old name moves there when it opens.
+
+- **A data disk of 2 GiB in memory**: the FS Worker panicked ("RuntimeError: unreachable") when a pod's
+  data disk was in memory and 2 GiB, the Vite plugin's default `dataSize` and every image's boot snapshot's: a second
+  tab of the pod (`onConflict: "ephemeral"`), `dataBackend: "memory"`. It was one allocation of the whole size, past
+  wasm32's limit (2^31 − 1 bytes), and a smaller one was zeroed whole before the boot. Such a disk is sparse now: memory
+  for what the guest writes, in chunks of 64 KiB (a second tab's FS Worker: 6 MiB at boot, 45 MiB after 32 MiB
+  written); one that cannot get more memory fails the write (an I/O error in the guest), not the Worker. 0.2.x has the
+  same bug.
+
+- **Host processes: the image's platform files**: host processes see the image's
+  `/etc/alpine-release` and `/etc/os-release` (a link to `/usr/lib/os-release`, as in the image) and the names of its
+  OpenSSL libraries in `/usr/lib` now, so that what tells its platform by them takes the guest's: node-gyp-build 4.x
+  took a glibc prebuild where the guest's node takes the musl one (utf-8-validate), and prisma's platform detection
+  took the pod for Debian (`debian-openssl-1.1.x`, with a warning that it found no OpenSSL) where the guest says
+  `linux-musl-openssl-3.0.x`. They are generated from the image (`packages/host-exec/scripts/guest-files.mjs`, checked
+  against `images/node-fast/source` by the build); the libraries' names are links to `/.webpod/guest-only/...`, which
+  is not there (the libraries are the guest's).
+
+- **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
+  parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
+  reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory
+  limit), and `pipe()` of a big file into a child that did not read held all of it. Now a writer waits once 1 MB is not
+  taken, as a full pipe's on Linux (a Linux pipe: 64 KB); the guest shim's processes wait for the guest's reader. A
+  process the app started (`pod.spawn`, `pod.exec`) waits for the app's reader as a guest one does (under
+  Changed).
+
+- **A host process's output after its reader cancelled**: `pod.spawn`'s host processes went on
+  writing into the cancelled stream, and each later chunk threw a TypeError in the page ("Controller is already
+  closed"). What comes after a cancel goes nowhere now, as for a guest process.
+
+- **Host processes: nothing of the program runs after `process.exit()`**: its code went on until the
+  controller ended the Worker, a child's a little longer under the SDK than under host-exec's test harness: a tool's
+  launcher that host processes' memory budget refused (exit 75) still started the tool. `process.exit()` now stops
+  the process there, as node's does.
+
+- **WebKit: less memory while host processes work on files**: the FS Worker copied every 9P request
+  and reply into an ArrayBuffer of its own (an Angular app's `npm install`: 182k requests, 0.5 GB), and on WebKit every
+  new file's bytes once more for `createWritable`, garbage that JavaScriptCore collects late. Requests and replies now go
+  through memory each of its rings reuses batch after batch, and new files are written a piece at a time from buffers
+  pooled by size: WebKit's `write()` writes a view's whole ArrayBuffer whatever its offset and length, so a piece is a
+  whole buffer. WebKit's page process at that install's peak: 3.5–4.6 GB → 3.4–3.8 GB (6 and 7 runs; Chromium and
+  Firefox about the same); reading its `node_modules` once: +0.6 → +0.5 GB. On phones, tablets and devices with at most 4 GB, the
+  FS Worker keeps at most 32 MiB of small files inline in its memory (64 MiB elsewhere): there more of them get an OPFS
+  file of their own.
+
+- **WebKit: about 1 GB more in the page after an npm install**: a garbage collection of the FS Worker's
+  heap that a burst of file system requests started (each request is copied into an ArrayBuffer: an Angular app's
+  `npm install` makes 180k of them, 0.5 GB) ended only at the Worker's next ArrayBuffer, i.e. its next request: the page
+  process kept 1.0–1.4 GB of that garbage after the install, for as long as the pod made no file system request. On
+  WebKit the FS Worker now makes a small ArrayBuffer once a second for 30 s after its last request, and the garbage goes
+  within about 20 s (4.0 → 2.7 GB after that install). The FS Worker's `stats` reply has its wasm memory's size
+  (`wasmBytes`; it only grows: 0.1 → 0.2–0.3 GB in that install).
+
+- **Host processes: a guest's `< /dev/null` is no stdin**: a node or WASI program the guest's shell
+  started with its stdin from `/dev/null` got an empty pipe on the host, so `rg x < /dev/null` read it and exited 1
+  instead of searching the cwd. The agent tells the host what the shim's fds 0 to 2 are (HostSpawn's `stdio`, to a host
+  whose HostExecInfo names the runner `stdio`; `docs/agent-protocol.md`), and `/dev/null` is no stdin there, as spawn's
+  `"ignore"`: a read ends at once, a WASI program finds `/dev/null`, and node's `fs.fstatSync(0)` is that character
+  device (for `"ignore"` too, which was a pipe). It takes the new agent (the engine); with an older agent or host
+  nothing changes. A file or another device as stdin still comes through a pipe (Known gaps).
+
+- **`exportTar` piped into an OPFS file on WebKit**: WebKit's
+  `FileSystemWritableFileStream.write(view)` writes the view's whole buffer, not the view, and a chunk of
+  `exportTar` could be a view of a larger buffer (of a file's read stream, or a file that grew meanwhile, cut to its
+  size): such a chunk is copied now, so the file read back is the tar.
+
+- **A first boot on a slow network**: the engine's download (its wasm and guest package, 29 MB) counted
+  in the 60 s the host waits for the engine's channels: at 0.45 MB/s a first boot failed with `ENGINE_UNAVAILABLE:
+  engine did not report its channels`, and so did the next one, the download cut short having left nothing in the
+  HTTP cache. The engine Worker downloads both itself now (the wasm compiled as it streams in) and reports their
+  progress; the deadline counts from the end of the download, which fails only when it makes no progress for
+  `engine.downloadStallMs` (default 30 s), saying how far it got: `downloading the engine (12.3 / 28.8 MB) made no
+  progress for 30 s`. A download that fails says which asset and why (`engine wasm <url>: HTTP 503`). With this
+  release's engine (`engine-worker.js`); with an older one the deadline counts from the boot, as before.
+
+- **A boot snapshot on a slow network**: its import was one FS Worker request with 30 s to answer; the
+  node image's (27 MB) takes 60 s at 0.45 MB/s, so the pod booted cold after 30 s, and the next visit downloaded it
+  all again (or booted cold for good, the cold boot having written the data disk). The import fails now only when the
+  FS Worker's downloads make no progress for `engine.downloadStallMs`, saying how much came (`fetch-boot-snapshot:
+  its download made no progress for 30 s (12.3 MB downloaded)`), and one that has taken 5 s stores the RAM it
+  downloaded as it arrives (in ranges of 1 MiB, the next one asked for as each comes in): an import cut short leaves
+  it to the next one, which downloads only the rest. A cold boot's image reads counted in the 120 s the host waits for
+  the agent's hello (`engine.bootTimeoutMs`); it waits on past them while the FS Worker downloads. The FS Worker
+  reports its downloads as `{ type: "download", bytes }`.
 
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
@@ -303,18 +727,26 @@ every commit.
   that file now, its size too (`git hash-object --stdin` hashed an empty blob). No stdin (spawn's `'ignore'`) is
   `/dev/null`'s, a character device, as in node: ripgrep searched an empty stdin instead of the cwd.
 
-- **A gzip response cut at its compressed length**: a host process's or the guest's HTTP(S) through the
-  browser's fetch got a body the browser had decoded, framed by the target's `Content-Length`, the coded body's,
-  when the target did not expose `Content-Encoding` to the page (only safelisted headers are readable; PyPI's JSON
-  API: 9,567 of 40,256 bytes, so pip failed). Such a response's `Content-Length` is dropped now and its body sent
-  chunked, as for one whose coding the page sees; only a visible `identity` keeps it. 0.2.x has the same bug.
+- **Host processes: no Worker `close()` on the global**: a sloppy function's `this.close()` closed the
+  process's Worker (gone, no exit) where node throws a TypeError; `reportError()` failed the process, `onerror` and the
+  rejection handlers were the Worker's. They are not globals now, as in node.
 
-- **hostExec in a tab that does not hold the pod's workspace runs node in the guest**: of a
-  pod in several tabs (`shareTabs`), only the tab that holds the workspace serves host sessions. In
-  another one `pod.hostExec.status` said "on" and each node spawn first booted a host Worker the FS
-  Worker refused, then ran in the guest (exit 127 with "webpod: ENOENT" where the guest has no node).
-  There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
-  the workspace over (the other one closed) it turns "on" for the processes started from then on.
+- **Host processes: a server's connections have the addresses node gives them**: every connection
+  a host process's server got came from `127.0.0.1` port 0, at the address it listened on (`0.0.0.0`, `::`), and a
+  host client's to the pod's localhost from `10.0.2.15`. As node has a loopback connection now: its local end the
+  address it came to (an unspecified one's loopback, `::ffff:127.0.0.1` on `::`), its peer that family's loopback on
+  a port of the ephemeral range (`req.socket.remoteAddress`, express's `req.ip`), a client's local end `127.0.0.1`
+  (else the guest's address). A pod e2e (`host-listen.spec.ts`) checks what servers listen on (`127.0.0.1`,
+  `0.0.0.0`, `::`, `::1`, `localhost`, none, port 0), `EADDRINUSE` against another host process, the same one and
+  the guest's programs, a port free again after its server or process ended, half-open connections, and that the
+  guest, host processes, `pod.fetch`, `pod.net.connect` and previews reach them, host processes a guest server
+  (`docs/host-exec.md`, "Servers"; what node does otherwise, in "Known gaps").
+
+- **Host processes: the guest reaches their servers before it has its lease**: a guest connection to a
+  host process's server in the guest's first seconds was reset (`wget` killed by SIGPIPE, curl's "Connection reset
+  by peer"), and so was a host process's connection to a guest server (ECONNRESET): the agent forwards them by the
+  guest's default route, which boot does not wait for (its DHCP lease; a resumed snapshot gets one within a second
+  or so). The agent waits for it now, up to 10 s. With this release's engine.
 
 - **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
   reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
@@ -423,14 +855,6 @@ every commit.
   to `/data` then waited for good): the next agent process ends those processes and thaws it
   first. With this release's engine.
 
-- **A full disk no longer hangs the pod**: where the browser's
-  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
-  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
-  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
-  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
-  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
-  origin's estimate does not say it is full).
-
 - **SolidStart dev and other rolldown users on WebKit could stop for good**: the idle threads of
   a napi-rs substitute's wasm (rolldown's, oxc's) wait in `memory.atomic.wait32`, where JavaScriptCore keeps the
   thread's heap: a collection of it cannot end, the page's GC helper threads wait in it, and another heap's
@@ -447,6 +871,70 @@ every commit.
   the preview once the server says it listens (its "listening on", vite's "Local:"), and
   `<PodPreview>` (`@webpodjs/react`) has a Retry button after a failure.
 
+- **Host processes: signals and `process.kill` as on Linux**: a host process's end
+  killed everything below it, `detached` children too (a daemon a tool started ended with the tool); a detached child
+  is adopted now, as by init, and goes on until it exits, is killed or the pod ends. A guest child's signals reach its
+  process group, what it started too (`concurrently -k` of `sh -c "cd srv && node app.js"` left node running).
+  `process.kill` of another pid answers as kill(2): ESRCH for none (`kill(pid, 0)` always said yes), a guest process
+  gets the signal with the caller's uid (it got none), and a node child's parent hears of its end, also when it was
+  killed before its Worker was up. The guest's part (the agent's `Kill`, a process group for each spawn without a pty;
+  `docs/agent-protocol.md`) comes with this release's engine; with an older agent only the guest child itself gets a
+  signal, as before.
+
+- **Host processes: Angular's parallel TypeScript on WebKit and Firefox, and `ng serve`'s rebuilds**:
+  piscina's worker waits for its tasks in `Atomics.wait` and takes them with `receiveMessageOnPort`, which has only
+  the messages that carry no port or shared memory. On WebKit and Firefox the first task, which brings ports, never
+  came (a message posted on a port still on its way to a thread is delivered there in a later event): `ng build`
+  stopped at its first synchronous round trip. Such messages go with the message that carries the port now. And the
+  task of each `ng serve` rebuild never came on any browser ("Changes detected. Rebuilding..." and nothing more):
+  piscina's threads start with `PISCINA_DISABLE_ATOMICS=1` (not listed in their environment), so their tasks come in
+  events, as in WebContainers.
+
+- **Host processes: stack traces as V8's**: an anonymous function's CallSite had a
+  name (Firefox's `outer/<`, a CommonJS module's `eval`), on WebKit the `bindings` package (node-gyp addons' loader:
+  better-sqlite3 before 13, sqlite3) found no file in its callers' frames and threw, and deprecation warnings
+  (punycode's, `Buffer()`'s) were printed for code under `node_modules` too, as node does not.
+
+- **Host processes: npm's `node-gyp rebuild` of a `"gypfile": false` package**: npm 10 and 11 installing
+  from a lockfile run the default install script, `node-gyp rebuild`, of a package with a `binding.gyp` whose
+  package.json says `"gypfile": false` (the lockfile does not keep the field; npm/cli#9837): better-sqlite3 13's `npm
+  ci` failed, as node-gyp needs Python and make, which the guest has not. A host process's `sh -c "node-gyp rebuild"`
+  for npm's install event in such a package exits 0 at once now, as npm without a lockfile (`WEBPOD_COMPAT=0`: not;
+  `docs/host-exec.md`, "Package adjustments").
+
+## v0.2.4 (2026-12-03)
+
+A fix release for six bugs 0.2.3 has: the engine's wasm JIT computed x86's one-operand 32-bit
+`MUL` / `IMUL` wrong, and with it V8's optimized divisions by constants (Pyodide in the guest's
+node failed); a 1 GiB pod had all its guest RAM resident from the boot on (Safari's WebContent
+process peaks about 1.1 GB lower now); a host `npm ci` while a guest process watches the project
+could still fail behind a backlog of the guest's replays (0.2.3's known issue); a gzip response
+through the browser's fetch was cut at its compressed length (pip); `hostExec` in a tab that does
+not hold the pod's workspace ran node in the guest; and a full disk hung the pod. The engine (its
+wasm, and the agent in its initramfs), the FS Worker, the net Worker and the SDK change; host-exec
+is 0.2.3's. Every image's boot snapshot is bound to this engine; as every release, memory snapshots
+are bound to the engine build, so v0.2.3's do not resume.
+
+### Fixed
+
+- **The guest's hot code multiplied wrong, and divisions by constants with it**: the engine's wasm
+  JIT computed x86's one-operand `MUL` / `IMUL r32` (EDX:EAX = EAX * r/m32) from whole 64-bit registers, whose high
+  halves are not the operands': EDX came out as a signed product's high half for an unsigned multiply, an unsigned
+  one's for a negative signed one. Only code run often enough to be compiled to wasm was wrong, and V8's optimized
+  code (JS and wasm) divides by constants that way (`(x / 7) | 0`, `i32.div_s` by a constant): Pyodide in the guest's
+  node failed after about two minutes ("memory access out of bounds", or an `OverflowError` in zipimport), and any
+  guest program could compute such a division wrong without a sign. Native QEMU 8.2 and the engine's interpreter
+  had it right. Pyodide in the guest now prints what a real CPU does (in five to seven minutes). Earlier engines
+  have the same bug.
+
+- **A 1 GiB pod had all its guest RAM resident from the boot on**: the engine takes a pod's
+  RAM and its TCG buffer from above its wasm memory's break, zero memory of which only the pages the guest touches
+  count, but only up to 1 GiB with the alignment; a 1 GiB pod (node-fast's boot snapshot, the Vite plugin's cold boots)
+  went through emscripten's anonymous `mmap`, which memsets it whole. Its page held about 925 MB more from the first
+  second: node-fast resumed from its snapshot, the engine's memory has 269 MB resident instead of 1 195 and the page
+  process 0.85 GB instead of 1.77 in Chromium (WebKit 1.07 instead of 1.98, Firefox 0.77 instead of 1.69). A boot is up
+  to 1 s shorter (the memset). Any size comes from the break now.
+
 - **Host processes: `npm ci` while a guest process watches the project, behind a backlog of its replays**: with the guest still replaying the removal of a big `node_modules` for a watcher there (@parcel/watcher
   in the guest, one started with `WEBPOD_NODE=guest`), a host `npm ci` could still fail with `ENOTEMPTY` (v0.2.3's
   known issue), or exit 0 with `node_modules` a file short: a host process writing a path again whose delete the guest
@@ -458,6 +946,34 @@ every commit.
   this release's engine). Such an `npm ci` (Angular 22's 254 packages, Chromium) also takes 26–38 s instead of
   43–61 s, about as long as without the watcher: the FS Worker no longer looks through all the replays it expects at
   every change.
+
+- **A gzip response cut at its compressed length**: a host process's or the guest's HTTP(S) through the
+  browser's fetch got a body the browser had decoded, framed by the target's `Content-Length`, the coded body's,
+  when the target did not expose `Content-Encoding` to the page (only safelisted headers are readable; PyPI's JSON
+  API: 9,567 of 40,256 bytes, so pip failed). Such a response's `Content-Length` is dropped now and its body sent
+  chunked, as for one whose coding the page sees; only a visible `identity` keeps it.
+
+- **hostExec in a tab that does not hold the pod's workspace runs node in the guest**: of a
+  pod in several tabs (`shareTabs`), only the tab that holds the workspace serves host sessions. In
+  another one `pod.hostExec.status` said "on" and each node spawn first booted a host Worker the FS
+  Worker refused, then ran in the guest (exit 127 with "webpod: ENOENT" where the guest has no node).
+  There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
+  the workspace over (the other one closed) it turns "on" for the processes started from then on.
+
+- **A full disk no longer hangs the pod**: where the browser's
+  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
+  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
+  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
+  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
+  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
+  origin's estimate does not say it is full).
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.3: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
 
 ## v0.2.3 (2026-12-02)
 

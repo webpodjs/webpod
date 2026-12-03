@@ -15,7 +15,7 @@
 // (it needs Service-Worker-Allowed: / when it is not at the root; without, the scope stays this
 // directory and previews keep their prefix, which "ready" tells by its scope).
 (() => {
-  type Bridge = { type: "register" | "unregister"; podId: string };
+  type Bridge = { type: "register" | "unregister"; podId: string; port?: number; startRetry?: number };
   const here = new URL(location.href);
   const worker = new URL("./preview-serviceworker.js", here);
   worker.searchParams.set("coep", here.searchParams.get("coep") ?? "require-corp");
@@ -101,7 +101,8 @@
               ch.port1.close();
               port.postMessage({ type: "registered", podId });
             };
-            w.postMessage({ type: "webpod-register", podId }, [ch.port2]);
+            // (its port's start retry, ExposeOptions.startRetry: the worker's)
+            w.postMessage({ type: "webpod-register", podId, port: m.port, startRetry: m.startRetry }, [ch.port2]);
           } else if (m.type === "unregister") {
             pods.delete(m.podId);
             w.postMessage({ type: "webpod-unregister", podId: m.podId });

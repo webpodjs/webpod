@@ -50,6 +50,12 @@ if has npm; then
   for dir in $(node -e 'import("./scripts/release/packages.mjs").then((m) => console.log([...m.PACKAGES, ...m.PRIVATE_PACKAGES].map((p) => p.dir).join(" ")))'); do
     (cd "packages/$dir" && npm pack --silent --pack-destination "$out" >/dev/null)
   done
+  # host-node.js's chunks (packages/host-exec/README.md, "Chunks"): every one its build lists is in the package, which
+  # the execution origin serves whole (deploy/webpodexec-top/build.sh); a process that needs a missing one falls back.
+  tgz="$out/webpodjs-host-exec-$version.tgz"
+  for f in $(node -e 'console.log(JSON.parse(require("fs").readFileSync("packages/host-exec/dist/host-node-chunks.json", "utf8")).map((c) => c.file).join(" "))'); do
+    tar -tzf "$tgz" | grep -qx "package/dist/$f" || { echo "$tgz has no dist/$f (host-node-chunks.json lists it)" >&2; exit 1; }
+  done
   ls "$out"/webpodjs-*.tgz
 fi
 
@@ -67,13 +73,14 @@ if has images; then
     pack "$dir" "$out/webpod-image-$name-$version.tar.zst"
   done
   # npm's tree for host processes: the node image's npm and corepack, the guest's versions, with
-  # their links in /usr/local/bin (corepack enable finds its install directory by them).
+  # their links in /usr/local/bin (corepack enable finds its install directory by them), and its wpm.
   if [ -f "$work/node/root.erofs" ]; then
     fsck.erofs --extract="$work/node-root" --preserve-perms --no-preserve-owner "$work/node/root.erofs" > /dev/null
     r="$work/node-root/usr/local"
     node packages/host-exec/test/npm-tree.mjs "$r/lib/node_modules/npm" /usr/local/lib/node_modules/npm \
       "$r/lib/node_modules/corepack" /usr/local/lib/node_modules/corepack \
-      "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack \
+      "$r/lib/node_modules/@webpodjs/wpm" /usr/local/lib/node_modules/@webpodjs/wpm \
+      "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack "$r/bin/wpm" /usr/local/bin/wpm \
       "$out/webpod-npm-tree-$version.bin"
   fi
   rm -rf "$work"

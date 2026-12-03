@@ -11,6 +11,7 @@ export type WebPodErrorCode =
   | "EBUSY"
   | "EIO"
   | "ENOSPC"
+  | "ENOBUFS"
   | "ECONNREFUSED"
   | "ECONNRESET"
   | "ABORTED"

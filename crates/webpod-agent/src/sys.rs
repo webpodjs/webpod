@@ -382,6 +382,26 @@ pub fn isatty(fd: libc::c_int) -> bool {
     unsafe { libc::isatty(fd) == 1 }
 }
 
+/// What `fd` is, as HostSpawn's `stdio` says it (webpod_agent_proto::stdio_kind).
+pub fn stdio_kind(fd: libc::c_int) -> u8 {
+    use webpod_agent_proto::stdio_kind as k;
+    // SAFETY: stat is plain old data; fstat fills it or fails.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return k::OTHER;
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFCHR if isatty(fd) => k::TERMINAL,
+        libc::S_IFCHR if st.st_rdev == libc::makedev(1, 3) => k::NULL,
+        libc::S_IFCHR => k::CHAR,
+        libc::S_IFIFO => k::PIPE,
+        libc::S_IFSOCK => k::SOCKET,
+        libc::S_IFREG => k::FILE,
+        libc::S_IFDIR => k::DIR,
+        _ => k::OTHER,
+    }
+}
+
 /// The terminal size of `fd`: (cols, rows).
 pub fn get_winsize(fd: libc::c_int) -> io::Result<(u16, u16)> {
     let mut ws = winsize(0, 0);

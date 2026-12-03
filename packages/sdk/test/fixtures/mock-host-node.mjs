@@ -10,7 +10,7 @@ let boot = null;
 const controls = [];
 let onControl = null;
 // Unix sockets: an accepted connection gets "hello from <pid>" and FIN; the rest waits in unix for run().
-let myPid = 0;
+let myPid = 0, myArgv = null;
 const unix = [];
 let onUnix = null;
 const unixMessage = (match) => new Promise((resolve) => {
@@ -27,13 +27,25 @@ const unixMessage = (match) => new Promise((resolve) => {
 const relays = [];
 let onRelay = null;
 let started = null;
+// UDP: the datagrams the controller hands over, for run()'s udp-recv.
+const datagrams = [];
+let onDatagram = null;
+
 parentPort.on("message", (m) => {
+  if (m.type === "mem") {
+    // (host-exec's mem-report.js: a memory of its own, and one it imports, which the sums leave to its maker)
+    const shared = { shared: true, initial: 65536, maximum: 1 << 20, bytes: 131072 };
+    return parentPort.postMessage({ type: "mem", id: m.id, report: { ...(myPid ? { pid: myPid, argv: myArgv } : { warm: true }), uptimeMs: 1, heap: null, memories: [{ label: "mock", origin: "new", ...shared }, { label: null, origin: "import", ...shared }], webWorkers: 0 } });
+  }
   if (m.type === "relay" && boot?.thread) {
     const { port, sab } = m.msg;
     parentPort.postMessage({ type: "relay", tid: 0, msg: { echo: m.msg.text, from: boot.thread.tid, relay: started?.relay, shared: sab instanceof SharedArrayBuffer, port }, transfer: [port] }, [port]);
   } else if (m.type === "relay" || m.type === "relay-bounced") {
     relays.push(m);
     onRelay?.();
+  } else if (m.type === "udp-message") {
+    datagrams.push(m);
+    onDatagram?.();
   } else if (m.type === "signal" || m.type === "resize" || m.type === "out-closed" || m.type === "child-exit") {
     controls.push(m);
     onControl?.();
@@ -46,7 +58,10 @@ parentPort.on("message", (m) => {
   } else if (m.type === "boot") {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
-    parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    // bootMs: a boot that takes a while, as a real one's 200 ms.
+    const booted = () => parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    if (workerData?.bootMs) setTimeout(booted, workerData.bootMs);
+    else booted();
   } else if (m.type === "start") {
     void run(m).catch((e) => parentPort.postMessage({ type: "error", message: String(e?.stack ?? e) }));
   }
@@ -55,12 +70,18 @@ parentPort.on("message", (m) => {
 async function run(m) {
   myPid = m.pid;
   started = m;
+  myArgv = m.argv;
   const report = (x, t) => {
     if (m.port) m.port.postMessage(x, t);
     else parentPort.postMessage(x, t);
     // A detached child's end goes to the controller too (host-exec's worker.js).
     if (m.port && m.detached && (x.type === "exit" || x.type === "fallback")) parentPort.postMessage({ type: "detached-exit" });
   };
+  // A WASIX program's wasm thread: says on its port what it was booted and started with.
+  if (m.wasixThread) {
+    m.port.postMessage({ pid: m.pid, ppid: m.ppid, uid: m.uid, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), wasi: boot.wasi ?? null, net: !!boot.net, sources: !!boot.sources });
+    return;
+  }
   // A worker_threads thread (boot.thread): answers the first message on its environment port with what it was
   // started with, then exits with code 3 (or hangs, for "thread-hang" threads).
   if (boot.thread) {
@@ -111,6 +132,50 @@ async function run(m) {
     }
     else if (op === "exit") return exit(x[0]);
     else if (op === "cpus") out(1, boot.cpus + "\n");
+    //: whether its owner takes its output (start's outCredit); output in 64 KB chunks
+    else if (op === "credit") out(1, JSON.stringify({ outCredit: !!m.outCredit }) + "\n");
+    else if (op === "big") { for (let n = 0; n < x[0]; n += 65536) out(1, "x".repeat(Math.min(65536, x[0] - n))); }
+    else if (op === "bigw") {
+      // As worker.js writes: waiting while 1 MB of what it wrote is not taken (outCredit); how far ahead it got, on stderr.
+      const c = m.outCredit ? new Int32Array(m.outCredit) : null;
+      let sent = 0, maxAhead = 0;
+      for (let n = 0; n < x[0]; n += 65536) {
+        const k = Math.min(65536, x[0] - n);
+        if (c) for (;;) { const ahead = (sent - Atomics.load(c, 0)) | 0; if (ahead <= 0 || ahead + k <= 1 << 20 || Atomics.load(c, 1)) break; Atomics.wait(c, 0, Atomics.load(c, 0), 1000); }
+        maxAhead = Math.max(maxAhead, (sent - (c ? Atomics.load(c, 0) : 0)) | 0);
+        sent = (sent + k) | 0;
+        out(1, "x".repeat(k));
+      }
+      out(2, JSON.stringify({ credit: !!c, maxAhead }) + "\n");
+    }
+    else if (op === "guestWindow") {
+      // A guest cat of n bytes, this owner taking none of its output for a while: what came meanwhile, then all of it.
+      const n = x[0], ch = new MessageChannel(), pid = Atomics.add(pids, 0, 1);
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "guest", file: "cat", argv: ["cat"], env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: null, outAcks: true, port: ch.port2 }, [ch.port2]);
+      let acks = false, got = 0, taking = false, stdinAcked = 0;
+      const ended = new Promise((resolve) => ch.port1.on("message", (r) => {
+        if (r.type === "acks") acks = true;
+        else if (r.type === "stdin-ack") stdinAcked++;
+        else if (r.type === "out") { got += r.data.length; if (taking) ch.port1.postMessage({ type: "out-ack", bytes: r.data.length }); }
+        else if (r.type === "exit") resolve(r);
+      }));
+      await new Promise((r) => setTimeout(r, 50));
+      const chunk = te.encode("y".repeat(65536));
+      for (let k = 0; k < n; k += chunk.length) ch.port1.postMessage({ type: "stdin", data: chunk, ack: acks });
+      ch.port1.postMessage({ type: "stdin-end" });
+      await new Promise((r) => setTimeout(r, 500));
+      const early = got;
+      taking = true;
+      ch.port1.postMessage({ type: "out-ack", bytes: got });
+      const st = await ended;
+      ch.port1.close();
+      parentPort.postMessage({ type: "reap", pid });
+      out(1, JSON.stringify({ acks, stdinAcked, early, total: got, code: st.code }) + "\n");
+    }
+    //: whether it has a stdin (none: a guest's < /dev/null)
+    else if (op === "stdin") out(1, JSON.stringify({ stdin: m.stdin !== null }) + "\n");
+    // A wasi child's: its start's module, and what its boot had.
+    else if (op === "wasiInfo") out(1, JSON.stringify({ wasm: m.wasm ?? null, wasi: boot.wasi ?? null, sources: !!boot.sources, net: !!boot.net }) + "\n");
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
@@ -119,6 +184,9 @@ async function run(m) {
     } else if (op === "wasm") parentPort.postMessage({ type: "wasm-module", key: x[0], module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) });
     else if (op === "fallback") return report({ type: "fallback", reason: x[0], rerun: x[1] });
     else if (op === "hang") return;
+    // (its loop blocked for x[0] ms: no message is taken meanwhile)
+    else if (op === "block") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, x[0]);
+    else if (op === "wait") await new Promise((r) => setTimeout(r, x[0]));
     else if (op === "listen") {
       // tcp_wrap's listen: blocks on ctl for the controller's answer.
       const ctl = new Int32Array(boot.ctl, 0, 2);
@@ -135,6 +203,15 @@ async function run(m) {
       while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    }
+    else if (op === "reserve") {
+      // A tool's memoryMB: blocks on ctl for the controller's answer ({ granted } or { error }), when it answers.
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "reserve", mb: x[0], what: x[1] });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, JSON.stringify({ t: x[1], memory: !!boot.memory, ...JSON.parse(td.decode(new Uint8Array(boot.ctl, 12, n).slice())) }) + "\n");
     }
     else if (op === "killPid") {
       // process.kill of another pid: blocks on ctl for the controller's answer ({ errno }).
@@ -154,6 +231,23 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unix-unlisten") parentPort.postMessage({ type: "unix-unlisten", req: x[0] });
+    // UDP: bind (blocks on ctl), send, and the next datagram that comes.
+    else if (op === "udp-bind") {
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "udp-bind", family: x[0], address: x[1], port: x[2], reuse: !!x[3], v6only: false });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    } else if (op === "udp-send") {
+      const data = te.encode(x[3]);
+      parentPort.postMessage({ type: "udp-send", sid: x[0], family: 4, address: x[1], port: x[2], data }, [data.buffer]);
+    } else if (op === "udp-close") parentPort.postMessage({ type: "udp-close", sid: x[0] });
+    else if (op === "udp-recv") {
+      if (!datagrams.length) await new Promise((r) => (onDatagram = () => { onDatagram = null; r(); }));
+      const d = datagrams.shift();
+      out(1, JSON.stringify({ sid: d.sid, data: td.decode(d.data), from: d.from }) + "\n");
+    }
     else if (op === "crypto") {
       // impl-crypto.js's synchronous WebCrypto calls ({ hex } is bytes): blocks on ctl for the controller's answer.
       const bytes = (a) => (Array.isArray(a) ? a.map(bytes) : a && typeof a === "object" ? (typeof a.hex === "string" ? Uint8Array.from(a.hex.match(/../g) ?? [], (h) => parseInt(h, 16)) : Object.fromEntries(Object.entries(a).map(([k, v]) => [k, bytes(v)]))) : a);
@@ -259,11 +353,21 @@ async function run(m) {
       env.port1.close();
       ctl.port1.close();
     }
+    else if (op === "wasixThread") {
+      // A WASIX program's process: starts its wasm thread, prints what the thread says and its own pid, then
+      // ends it (thread-end) unless [op, false].
+      const ch = new MessageChannel();
+      parentPort.postMessage({ type: "wasix-thread", tid: 1, port: ch.port2 }, [ch.port2]);
+      const got = await new Promise((r) => ch.port1.once("message", r));
+      out(1, JSON.stringify({ self: m.pid, thread: got }) + "\n");
+      if (x[0] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
+      ch.port1.close();
+    }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
-      const stdin = c.runner === "node" ? createPipe(1 << 12) : null;
-      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, port: ch.port2 }, [ch.port2]);
+      const stdin = c.runner === "node" || c.runner === "wasi" ? createPipe(1 << 12) : null;
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}) }, [ch.port2]);
       if (c.input !== undefined) {
         if (stdin) { const w = new PipeWriter(stdin); await w.write(te.encode(c.input)); w.close(); }
         else { ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }); ch.port1.postMessage({ type: "stdin-end" }); }

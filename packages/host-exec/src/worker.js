@@ -5,6 +5,7 @@
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
+// -> { type: "mem", id } <- { type: "mem", id, report } (what its memory is, src/mem-report.js; any time)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
@@ -58,12 +59,17 @@ self.addEventListener("message", ({ data: m }) => {
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
+  } else if (m?.type === "mem") {
+    // (answered when the Worker's loop gets to it: a process busy in a long task, or waiting in Atomics.wait, later)
+    hostPost({ type: "mem", id: m.id, report: { ...(memWho ?? { warm: true }), uptimeMs: Math.round(workerNow()), ...(memReport ? memReport() : { heap: null, memories: [] }), webWorkers: liveThreadWorkers.size } });
   } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed" || m?.type === "child-exit") {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
   } else if (m?.type === "relay" || m?.type === "relay-bounced") {
     booting?.then(() => relayIn?.(m), () => {});
+  } else if (m?.type === "udp-message") {
+    booting?.then(() => udpMessage?.(m), () => {});
   }
 });
 // Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
@@ -71,22 +77,32 @@ self.addEventListener("message", ({ data: m }) => {
 // there is no global postMessage, as in node (emscripten's pthreads on worker_threads hook parentPort only without
 // one: @img/sharp-wasm32), nor importScripts (@tybys/wasm-util takes a realm with it and no require for a worker
 // thread, whose postMessage it then calls: @pnpm/wasm's file system), nor XMLHttpRequest (axios takes its xhr adapter
-// when there is one, whose requests keep no process alive: gatsby build's adapters request ended it, exit 0). (The
-// getter-only globals, self among them, become ordinary ones at start.)
+// when there is one, whose requests keep no process alive: gatsby build's adapters request ended it, exit 0), nor what
+// would end or stop this Worker where node has nothing: close() (a sloppy function's this.close() closed it,
+// the process gone without an exit), reportError() (an error event of the Worker: the owner took the process for
+// failed), and the error and rejection event handlers onerror, onunhandledrejection, onrejectionhandled and
+// onmessageerror (one returning true kept an error from the owner): there they are ordinary globals a program may
+// set. (The getter-only globals, self among them, become ordinary ones at start.)
 {
   let onmessage = null;
   Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
   // (A [Global] interface's operations are the global object's own properties, as well as on its prototypes.)
   for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
-    for (const k of ["postMessage", "importScripts", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
+    for (const k of ["postMessage", "importScripts", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload", "close", "reportError", "onerror", "onunhandledrejection", "onrejectionhandled", "onmessageerror"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
   }
 }
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
+// The controller's mem message: this Worker's memory (memReport, once booted) and whose it is.
+let memReport = null, memWho = null;
+// The process's Web Workers of host.threadWorker (napi-rs substitutes' threads, light threads) not terminated.
+const liveThreadWorkers = new Set();
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
 let unixMessage = null;
 // Its ports' messages the controller relayed (relay, relay-bounced: impl-messaging.js).
 let relayIn = null;
+// Its UDP sockets' datagrams from the controller (udp-message).
+let udpMessage = null;
 
 /** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
 const ENV_BYTES = 1 << 20;
@@ -147,10 +163,14 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
+  // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
+  installMemRegistry();
+  memReport = report;
+  if (m.thread) memWho = { tid: m.thread.tid, name: m.thread.name ?? "WorkerThread" };
   // On WebKit the waits of a napi-rs substitute's wasm go in slices, and its sched_yield between them lets a garbage
   // collection end (wasm-gc.js): the modules impl-napi.js compiles (host.gcWaits), instantiated here and in
   // the substitute's threads (threadEnd). Before node's bootstrap, whose WebAssembly.instantiate takes this Instance.
@@ -222,10 +242,26 @@ async function boot(m) {
   waitHooks = host;
   // Where stdio and the exit go: the owner's port (a child process) or the controller.
   let sink = hostPost;
+  // What this process wrote to its owner (stdout, stderr, fds 3 and up) and the owner has not taken yet (with a
+  // reader stuck, its queue grew without end): past OUT_WINDOW bytes a write waits, as on a full pipe (node writes to a
+  // pipe synchronously on Linux). Start's outCredit, which the owner advances (protocol.ts outTaken); without it (an
+  // older owner) nothing waits, nor once nobody takes them (its [1]: a detached child's owner gone).
+  let outCredit = null, outSent = 0;
+  const OUT_WINDOW = 1 << 20;
+  const waitOut = (n) => {
+    if (!outCredit) return;
+    for (let k = 1; ; k++) {
+      const taken = Atomics.load(outCredit, 0), ahead = (outSent - taken) | 0;
+      if (ahead <= 0 || ahead + n <= OUT_WINDOW || Atomics.load(outCredit, 1)) break;
+      if (waitGC(outCredit, 0, taken, 1000) === "timed-out" && k % 5 === 0) diag("output not taken for " + k + " s, " + ahead + " bytes ahead");
+    }
+    outSent = (outSent + n) | 0;
+  };
   host.write = (fd, s) => {
     host.effects = true;
     // A copy of its own (a node Buffer's slice() is a view, often of the shared pool): its buffer is transferred.
     const data = typeof s === "string" ? te.encode(s) : copyBytes(s);
+    waitOut(data.length);
     sink({ type: "out", fd, data }, [data.buffer]);
   };
 
@@ -472,7 +508,8 @@ async function boot(m) {
   };
   const now = Date.now();
   const stdio = {
-    fstat: () => ({ dev: 1, mode: 0o10600, nlink: 1, uid: host.uid, gid: host.gid, rdev: 0, blksize: 4096, ino: 3, size: 0, blocks: 0, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now, isDir: false }),
+    // A pipe; no stdin is /dev/null (spawn's "ignore", a guest's `< /dev/null`), a character device.
+    fstat: (fd) => (fd === 0 && !stdinPipe ? dev.stat("/dev/null") : { dev: 1, mode: 0o10600, nlink: 1, uid: host.uid, gid: host.gid, rdev: 0, blksize: 4096, ino: 3, size: 0, blocks: 0, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now, isDir: false }),
     write: (fd, buf, off, len) => {
       if (host.outClosed[fd]) throw { code: "EPIPE", errno: -32 };
       host.write(fd, buf.subarray(off, off + len));
@@ -500,7 +537,8 @@ async function boot(m) {
   const outsideShares = (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,");
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares }) }], stdio);
+  const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
   // (the read-only tree's onWrite comes before its EROFS). /dev's devices change nothing (a write of /dev/tty is output,
   // host.write's).
@@ -656,6 +694,10 @@ async function boot(m) {
   // Unix sockets with the pod's other host processes (src/unix-socket.js), registered with the controller.
   host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, setTimeout: hostSetTimeout });
   unixMessage = (msg) => host.unix.onMessage(msg);
+  // UDP with the pod's other host processes (src/udp-socket.js): a bound socket is a side effect (others reach it).
+  host.udp = udpClient({ post: hostPost, call: ctlCall, warn: (why) => host.write(2, "webpod: " + why + "\n") });
+  for (const k of ["bind", "send"]) { const f = host.udp[k]; host.udp[k] = (...a) => { host.effects = true; return f(...a); }; }
+  udpMessage = (msg) => host.udp.onMessage(msg);
   const noWasm = { has: () => false };
   const substitute = ({ pkg, version }) => host.wasmPackage(pkg, version);
   // The fallback tables for this process's node children: the image's and the learned one (start's guest, from the
@@ -665,7 +707,10 @@ async function boot(m) {
     const p = listedIn(host.guestPatterns, script) ?? listedIn(projectTable(), script);
     return p && "listed in a fallback table (" + p + ")";
   };
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute, listed }); };
+  // A wasm program on the light WASI runner (wasi-worker.js), where the controller has one (boot's wasi); not
+  // with an IPC channel (a WASI program has none).
+  const wasi = m.wasi === true;
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed }); };
   // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
   // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
@@ -693,7 +738,9 @@ async function boot(m) {
     return out;
   };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
+  // A wasi child's: its module's path, its environment (the command's own added: a tool launcher's), and the memory its
+  // manifest declares (memoryMB, what: the runner reserves it before the program starts).
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
   // What arrives before node binds it waits; once either side ended it, writes are dropped.
   const ipcChannel = (post) => {
@@ -747,9 +794,13 @@ async function boot(m) {
     const ended = new Set();
     const endOf = (fd) => { if (!ended.has(fd)) { ended.add(fd); ev.onend(fd); } };
     let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false, handled = [];
+    // A guest child's stdin writes the controller has not written yet.
+    let stdinAcks = false;
+    const stdinWaits = [];
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
+      for (const r of stdinWaits.splice(0)) r();
       children.delete(pid);
       childEnds.delete(pid);
       o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") endOf(fd); });
@@ -761,10 +812,24 @@ async function boot(m) {
     };
     // Output after the end (a killed child's, still on the way: Firefox delivers what was queued on the closed port) is
     // no data of the stream any more.
+    // What this process took of the child's out messages: a node child's outCredit, a guest child's out-ack (the
+    // controller sends it OUT_WINDOW ahead): when its stream gave them to the program (ev.ondata's took: a paused one
+    // does not), when they went on to this process's own output, at once when they go nowhere.
+    let credit = guest ? null : new SharedArrayBuffer(8);
+    const took = (n) => {
+      if (!n) return;
+      if (guest) { chan.port1.postMessage({ type: "out-ack", bytes: n }); return; }
+      const i = new Int32Array(credit);
+      Atomics.add(i, 0, n);
+      Atomics.notify(i, 0);
+    };
     const out = (fd, data) => {
-      if (exited) return;
+      if (exited) return took(data.length);
       const x = o.stdio[fd];
-      if (x === "pipe") { if (!ended.has(fd)) ev.ondata(fd, data); } else if (x === "inherit") host.write(fd, data); else if (fd > 2 && x && typeof x === "object") host.write(x.fd, data);
+      if (x === "pipe") { if (!ended.has(fd)) ev.ondata(fd, data, took); else took(data.length); }
+      else if (x === "inherit") { host.write(fd, data); took(data.length); }
+      else if (fd > 2 && x && typeof x === "object") { host.write(x.fd, data); took(data.length); }
+      else took(data.length);
     };
     const listen = () => {
       chan.port1.onmessage = ({ data: x }) => {
@@ -775,6 +840,9 @@ async function boot(m) {
         else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
         else if (x.type === "fallback") fellBack(x);
         else if (x.type === "signals") handled = x.signals;
+        // A guest child's controller says it acknowledges stdin (acks), then each write marked so (stdin-ack).
+        else if (x.type === "acks") stdinAcks = true;
+        else if (x.type === "stdin-ack") stdinWaits.shift()?.();
       };
     };
     // A host child that falls back: its Worker goes; with nothing visible done yet it runs again
@@ -793,7 +861,8 @@ async function boot(m) {
         chan.port1.close();
         chan = new HostMessageChannel();
         listen();
-        hostPost({ type: "spawn", ...spec(o, { kind: "guest", argv: o.args, reason: x.reason }, pid), port: chan.port2 }, [chan.port2]);
+        credit = null;
+        hostPost({ type: "spawn", ...spec(o, { kind: "guest", argv: o.args, reason: x.reason }, pid), outAcks: true, port: chan.port2 }, [chan.port2]);
         if (endedStdin) chan.port1.postMessage({ type: "stdin-end" });
         return;
       }
@@ -801,7 +870,7 @@ async function boot(m) {
       finish(70, null);
     };
     listen();
-    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), ...(extra.length ? { fds: extra.map(({ fd, sab }) => ({ fd, sab })) } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
+    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), ...(extra.length ? { fds: extra.map(({ fd, sab }) => ({ fd, sab })) } : {}), ...(credit ? { outCredit: credit } : { outAcks: true }), stdin: sab, port: chan.port2 }, [chan.port2]);
     // A host child with a handler for the signal (its "signals") takes it there (watch mode's SIGTERM, a server's
     // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
@@ -815,11 +884,17 @@ async function boot(m) {
     childEnds.set(pid, finish);
     return {
       pid,
+      // A write to the child's stdin or a pipe at fd 3 and up: the promise of its end in the pipe (the program's stream
+      // waits for it:, a child that does not read held everything written to it), none when it is posted.
       write: (fd, b) => {
         wroteStdin = true;
         const copy = copyBytes(b);
-        if (fd > 2) { const p = fdWriters.get(fd); if (p) p.chain = p.chain.then(() => p.w.write(copy)); }
-        else if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy));
+        if (fd > 2) { const p = fdWriters.get(fd); if (p) return (p.chain = p.chain.then(() => p.w.write(copy))); return null; }
+        if (guest) {
+          chan.port1.postMessage({ type: "stdin", data: copy, ...(stdinAcks ? { ack: true } : {}) }, [copy.buffer]);
+          return stdinAcks ? new Promise((r) => stdinWaits.push(r)) : null;
+        }
+        return stdin ? (writes = writes.then(() => stdin.write(copy))) : null;
       },
       end: (fd = 0) => {
         if (fd > 2) { const p = fdWriters.get(fd); if (p) p.chain = p.chain.then(() => p.w.close()); return; }
@@ -906,16 +981,36 @@ async function boot(m) {
   // Compiled wasm Modules shared by the page's processes: the controller hands over the ones it has (boot's
   // wasmModules) and keeps the ones a process compiles ({ type: "wasm-module" }).
   const modules = new Map(Object.entries(m.wasmModules ?? {}));
+  for (const [key, mod] of modules) labelModule(mod, key);
   host.wasmModule = (key, compile) => {
     let mod = modules.get(key);
     diag("wasm module " + key + (mod ? ", shared" : ""));
     if (!mod && compile) {
       mod = compile();
+      labelModule(mod, key);
       modules.set(key, mod);
       hostPost({ type: "wasm-module", key, module: mod });
     }
     return mod;
   };
+  // What wpm's runner (src/tools/run.cjs) finds in a host process: the host's means for a tool's wasm (what it
+  // cannot give, the tool's manifest sends to the guest), the page's shared Modules, and reserve(mb, what): the
+  // memory a tool's manifest declares, blocking until the controller grants it ({ granted, over? }) or says why
+  // not ({ error }); none when the controller does not answer reserves (an older SDK's). lockOwner(): this process (its
+  // thread) as host-lock.js names a lock's owner, "<pid>.<tid>.<session>", a WASI program's WEBPOD_LOCK_OWNER:
+  // for a tool's node program's lock files, whose owner another process tells gone by its session (the pids count
+  // from 32768 again after a reload) or by kill(pid, 0).
+  Object.defineProperty(globalThis, Symbol.for("webpod.host"), {
+    // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
+    //, the browser's.
+    value: Object.freeze({
+      caps: Object.freeze({ stdin: true, net: false, spawn: false, threads: false, wasixLite: false, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
+      wasmModule: (key, compile) => host.wasmModule(key, compile),
+      lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
+      ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
+    }),
+    configurable: true,
+  });
   // A wasm build of host-exec's next to this Worker (the controller's HOST_ASSETS: sqlite3.wasm, brotli.wasm,
   // zstd.wasm), compiled once for the
   // page's processes; null without one (the build has no such file), and the binding that asked falls back. The page
@@ -933,7 +1028,14 @@ async function boot(m) {
   // On WebKit its Atomics.wait is waitGC too (appended: the script's lines keep their numbers; it waits in handlers only).
   // Its wasm's waits too, in a module host.gcWaits rewrote (wasm-gc.js).
   const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC, letGCRun as __webpodLetGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; import { patchWasmYield as __webpodWasmYield } from " + JSON.stringify(new URL("./wasm-gc.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC; __webpodWasmYield(__webpodLetGC);\n" : "";
-  host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
+  host.threadWorker = (source) => {
+    const w = new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
+    // (counted for the mem message until it is terminated)
+    liveThreadWorkers.add(w);
+    const end = w.terminate.bind(w);
+    w.terminate = () => { liveThreadWorkers.delete(w); end(); };
+    return w;
+  };
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
   // A substitute's wasm with its waits sliced, on WebKit (wasm-gc.js; null: as it is).
   host.gcWaits = isWebKit ? gcWaits : null;
@@ -944,6 +1046,7 @@ async function boot(m) {
     reportStats(code);
     host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
     host.unix.bye();
+    host.udp.bye();
     // A thread's realm messages on its ports, which its parent waits for (impl-messaging.js).
     const fences = host.thread ? host.fences?.() : undefined;
     const held = host.thread ? host.heldPorts?.() : undefined;
@@ -991,6 +1094,7 @@ async function boot(m) {
     drainAll();
     host.net?.bye?.();
     host.unix.bye();
+    host.udp.bye();
     sink({ type: "exit", code: null, signal: sigName(signum) });
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
@@ -1000,6 +1104,20 @@ async function boot(m) {
     e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
     return e;
   };
+  // host-node.js's chunks (src/lazy.js), from the page as assets: host-node-<name>.js next to this Worker, as
+  // host-node.js. Without one (a deployment that left it out, a failed request) the process falls back (before any
+  // effect) or the call that needed it throws, naming the file and its URL.
+  HostNode.setChunkHost((name) => {
+    const file = "host-node-" + name + ".js", url = new URL("./" + file, self.location.href).href;
+    const r = ctlCall({ type: "asset", name: file }, true);
+    if (r.bytes) return { text: td.decode(r.bytes), url };
+    const why = r.error ?? "no answer";
+    const what = "host mode's " + file + " (" + (why.includes(url) ? why : url + ": " + why) + ")";
+    host.forceFallback(what);
+    const e = new Error("webpod: " + what + " could not be loaded; WEBPOD_NODE=guest runs this on regular node");
+    e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+    throw e;
+  });
   const sources = await libSources;
   mark("bootNode");
   const booted = HostNode.bootNode({
@@ -1011,6 +1129,9 @@ async function boot(m) {
   return (s) => {
     mark("start");
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
+    // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
+    if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
+    memWho = { ...memWho, pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv };
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
     if (host.env.WEBPOD_HOST_DIAG) installDiag();
@@ -1069,6 +1190,7 @@ async function boot(m) {
       };
       if (channel) host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }
+    outCredit = s.outCredit ? new Int32Array(s.outCredit) : null;
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
     for (const { fd, sab } of Array.isArray(s.fds) ? s.fds : []) {

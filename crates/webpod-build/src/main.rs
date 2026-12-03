@@ -16,13 +16,17 @@ const USAGE: &str = "usage:
   webpod-build build <source> -o OUT_DIR [--platform os/arch] [--creds user:pass]
                      [--chunk-size BYTES] [--compress lz4|lz4hc|...] [--add DIR]...
                      [--mkfs PATH] [--keep-tar] [--share webpod-home|webpod-tmp]...
+                     [--env KEY=VALUE]... [--tools FILE]
       Build a webpod image from an OCI image. <source> is a registry reference
       (alpine:3.20, ghcr.io/org/img@sha256:...), oci:DIR (OCI image layout) or
       docker-archive:FILE (docker save). Writes OUT_DIR/root.erofs, root.erofs.wpim,
       image.json and build.json. --add puts a host directory on top of the image
       (root-owned). --share declares a host share (build.json \"shares\"): its pods attach
       that 9P device after the workspace's and its boot snapshot has it (host processes'
-      $HOME and /tmp with hostExec). Needs mkfs.erofs (erofs-utils >= 1.7). Registry
+      $HOME and /tmp with hostExec). --env sets a variable of the image's environment
+      (image.json, over its OCI config's). --tools FILE (a JSON list of { name, version,
+      integrity, commands }) is build.json \"tools\": tool packages its pods get wpm's launchers
+      for, downloaded on first use. Needs mkfs.erofs (erofs-utils >= 1.7). Registry
       blobs are cached in $WEBPOD_BUILD_CACHE (default ~/.cache/webpod-build).
   webpod-build prefetch <image.erofs> <trace.json>... [-o OUT]
       Merge boot traces (FS Worker \"trace\" replies: {manifest, chunks}) recorded against
@@ -79,6 +83,8 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
     let mut keep_tar = false;
     let mut add = Vec::new();
     let mut shares: Vec<String> = Vec::new();
+    let mut env = Vec::new();
+    let mut tools = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| USAGE.to_string());
@@ -110,6 +116,22 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
                     shares.push(v);
                 }
             }
+            "--env" => {
+                let v = val()?;
+                let (k, x) = v
+                    .split_once('=')
+                    .filter(|(k, _)| !k.is_empty())
+                    .ok_or("--env wants KEY=VALUE")?;
+                env.push((k.to_string(), x.to_string()));
+            }
+            "--tools" => {
+                let f = val()?;
+                let text = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| format!("{f}: {e}"))?;
+                build::check_tools(&v).map_err(|e| format!("{f}: {e}"))?;
+                tools = Some(v);
+            }
             _ if source.is_none() && !a.starts_with('-') => source = Some(a.clone()),
             _ => return Err(USAGE.into()),
         }
@@ -132,6 +154,8 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
         cache,
         add,
         shares,
+        env,
+        tools,
     };
     let summary = build::build(&opts)?;
     println!(

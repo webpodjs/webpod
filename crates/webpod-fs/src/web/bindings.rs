@@ -71,6 +71,8 @@ struct Inner {
     lock: RefCell<Option<VolumeLock>>,
     fifo: Fifo,
     events: RefCell<Vec<(String, crate::workspace::Event)>>,
+    /// The last synchronous reply of `p9FastView`, which its view shows (until the next call).
+    reply: RefCell<Vec<u8>>,
 }
 
 /// Releases the ticket when dropped, also on error paths.
@@ -128,6 +130,7 @@ impl Inner {
             fifo: Fifo::default(),
             events: RefCell::new(Vec::new()),
             creds: RefCell::new(HashMap::new()),
+            reply: RefCell::new(Vec::new()),
         }
     }
 
@@ -198,6 +201,41 @@ impl WorkspaceFs {
     /// The key of this view's 9P session.
     fn session(&self) -> String {
         self.client.clone().unwrap_or_default()
+    }
+
+    /// `p9Fast` (`view`: `p9FastView`): the reply itself if the request completed synchronously,
+    /// a copy or (`view`) a view of `Inner::reply`; else a promise of a copy.
+    fn p9_now(&self, msg: Vec<u8>, view: bool) -> JsValue {
+        let inner = self.inner.clone();
+        let (origin, session) = (self.guest(), self.session());
+        let mut fut = Box::pin(async move {
+            inner
+                .run(origin, &session, |mut ws, mut p9| async move {
+                    let r = p9.handle(&mut ws, &msg).await;
+                    (ws, p9, Ok(r))
+                })
+                .await
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(None)) => JsValue::UNDEFINED,
+            Poll::Ready(Ok(Some(r))) if view => {
+                let mut kept = self.inner.reply.borrow_mut();
+                *kept = r;
+                // SAFETY: the caller copies the view before it calls into this module again,
+                // which could grow the memory (detaching the view's buffer) or replace `kept`.
+                unsafe { Uint8Array::view(&kept) }.into()
+            }
+            Poll::Ready(Ok(Some(r))) => bytes(r),
+            Poll::Ready(Err(e)) => Promise::reject(&e).into(),
+            // Polled again by the promise's executor, whose waker replaces the no-op one.
+            Poll::Pending => {
+                future_to_promise(
+                    async move { fut.await.map(|r| r.map_or(JsValue::UNDEFINED, bytes)) },
+                )
+                .into()
+            }
+        }
     }
 }
 
@@ -578,22 +616,25 @@ impl WorkspaceFs {
     /// those of `p9` and the path methods.
     #[wasm_bindgen(js_name = p9Fast)]
     pub fn p9_fast(&self, msg: Vec<u8>) -> JsValue {
-        let inner = self.inner.clone();
-        let (origin, session) = (self.guest(), self.session());
-        let mut fut = Box::pin(async move {
-            inner
-                .run(origin, &session, |mut ws, mut p9| async move {
-                    let r = p9.handle(&mut ws, &msg).await;
-                    (ws, p9, Ok(r.map_or(JsValue::UNDEFINED, bytes)))
-                })
-                .await
-        });
-        let mut cx = Context::from_waker(Waker::noop());
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(Ok(v)) => v,
-            Poll::Ready(Err(e)) => Promise::reject(&e).into(),
-            // Polled again by the promise's executor, whose waker replaces the no-op one.
-            Poll::Pending => future_to_promise(fut).into(),
+        self.p9_now(msg, false)
+    }
+
+    /// [`WorkspaceFs::p9_fast`] for a caller that copies the reply before it calls into this
+    /// module again: a reply that completed synchronously is a view of this module's memory (no
+    /// `ArrayBuffer` of its own), valid until then. A promise's reply is a copy, as `p9Fast`'s.
+    /// The FS Worker's pumps copy replies into memory they reuse batch after batch: a fresh
+    /// `ArrayBuffer` per reply is garbage that JavaScriptCore collects late.
+    #[wasm_bindgen(js_name = p9FastView)]
+    pub fn p9_fast_view(&self, msg: Vec<u8>) -> JsValue {
+        self.p9_now(msg, true)
+    }
+
+    /// Sets how many bytes of small files are kept inline in memory at most (default 64 MiB; the
+    /// FS Worker uses less on constrained devices); new ones past it go to the content store.
+    #[wasm_bindgen(js_name = setInlineBudget)]
+    pub fn set_inline_budget(&self, bytes: f64) {
+        if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
+            ws.set_inline_budget(bytes as u64);
         }
     }
 
@@ -1833,17 +1874,26 @@ fn json_str(v: &JsValue, path: &[&str]) -> Option<String> {
         .or_else(|| cur.as_f64().map(|n| n.to_string()))
 }
 
+/// A published volume's pack ranges: at most this many bytes, 4 at a time. On a slow network a
+/// range takes a while (1 MiB at 0.45 MB/s, shared by 4: 9 s), and what an import cut short stored
+/// is the ranges it had.
+const IMPORT_RANGE: usize = 1 << 20;
+
+/// A boot snapshot's import that has taken this long (ms) stores its RAM as it arrives.
+const SLOW_IMPORT_MS: f64 = 5000.0;
+
 /// Imports one published volume (`url`, a `webpod-build` output) into `store`: through its pack
 /// when there is a usable one (the missing chunks in a few coalesced ranges, 4 at a time), else
-/// from the raw blob. `on_chunk` sees the chunks a pack delivered, which are stored too unless
-/// `persist` is false. Returns the bytes downloaded.
+/// from the raw blob. `on_chunk` sees the chunks a pack delivered (and whether they were stored),
+/// which are stored too when `persist()`, asked for each range, says so. Returns the bytes
+/// downloaded.
 async fn import_published<S: crate::snapshot::BlobStore>(
     url: &str,
     packed: Option<&str>,
     m: &Manifest,
     store: &mut S,
-    persist: bool,
-    mut on_chunk: impl FnMut(usize, Vec<u8>),
+    persist: impl FnMut() -> bool,
+    mut on_chunk: impl FnMut(usize, Vec<u8>, bool),
 ) -> crate::Result<u64> {
     if let Some(pu) = packed {
         let mut pf = PackedFetcher::new(HttpRangeFetcher::new(pu), m);
@@ -1853,7 +1903,7 @@ async fn import_published<S: crate::snapshot::BlobStore>(
             fetcher,
             m,
             store,
-            4 << 20,
+            IMPORT_RANGE,
             4,
             persist,
             &mut on_chunk,
@@ -1943,15 +1993,30 @@ impl SnapshotStore {
             }
             meta.insert("kind".into(), "boot".into());
             // The RAM is restored next: what was downloaded (verified) stays in memory for
-            // prefetch-memory, and is stored after the resume (persistRam).
+            // prefetch-memory, and is stored after the resume (persistRam). But once the import has
+            // taken SLOW_IMPORT_MS (a slow network: the writes wait for nothing then), each range is
+            // stored as it arrives, so that an import cut short (the page closed, a stalled
+            // download) leaves it to the next one.
             let (url, packed, ram_m) = published_volume(&base_url, &hdr, "ram").await?;
             let mut known = HashMap::new();
-            let mut fetched =
-                import_published(&url, packed.as_deref(), &ram_m, s.store(), false, |i, d| {
-                    known.insert(*ram_m.hash(i), Rc::<[u8]>::from(d));
-                })
-                .await
-                .map_err(err_js)?;
+            let mut kept = HashSet::new();
+            let t0 = js_sys::Date::now();
+            let mut fetched = import_published(
+                &url,
+                packed.as_deref(),
+                &ram_m,
+                s.store(),
+                || js_sys::Date::now() - t0 >= SLOW_IMPORT_MS,
+                |i, d, stored| {
+                    let h = *ram_m.hash(i);
+                    if stored {
+                        kept.insert(h);
+                    }
+                    known.insert(h, Rc::<[u8]>::from(d));
+                },
+            )
+            .await
+            .map_err(err_js)?;
             // What the store had (another pod of the origin imported it) is read back while
             // the data disk and the device state are imported.
             let mut reader = s.store().clone();
@@ -1959,12 +2024,18 @@ impl SnapshotStore {
             let rest = async {
                 let (url, packed, m) = published_volume(&base_url, &hdr, "data").await?;
                 let mut fresh = HashSet::new();
-                let mut n =
-                    import_published(&url, packed.as_deref(), &m, s.store(), true, |i, _| {
+                let mut n = import_published(
+                    &url,
+                    packed.as_deref(),
+                    &m,
+                    s.store(),
+                    || true,
+                    |i, _, _| {
                         fresh.insert(*m.hash(i));
-                    })
-                    .await
-                    .map_err(err_js)?;
+                    },
+                )
+                .await
+                .map_err(err_js)?;
                 // What the store had is read back: a chunk cut short (writes are not atomic without
                 // createWritable, iOS 18) is downloaded again.
                 if discard_corrupt(&m, s.store(), &fresh)
@@ -1972,9 +2043,16 @@ impl SnapshotStore {
                     .map_err(err_js)?
                     > 0
                 {
-                    n += import_published(&url, packed.as_deref(), &m, s.store(), true, |_, _| {})
-                        .await
-                        .map_err(err_js)?;
+                    n += import_published(
+                        &url,
+                        packed.as_deref(),
+                        &m,
+                        s.store(),
+                        || true,
+                        |_, _, _| {},
+                    )
+                    .await
+                    .map_err(err_js)?;
                 }
                 let dev_file = json_str(&hdr, &["devstate", "file"])
                     .ok_or_else(|| JsValue::from_str("boot.json: no devstate"))?;
@@ -2007,14 +2085,15 @@ impl SnapshotStore {
                 Err(_) => {
                     for (h, d) in &known {
                         put_chunk(s.store(), h, d).await.map_err(err_js)?;
+                        kept.insert(*h);
                     }
                     fetched += import_published(
                         &url,
                         packed.as_deref(),
                         &ram_m,
                         s.store(),
-                        false,
-                        |i, d| {
+                        || false,
+                        |i, d, _| {
                             known.insert(*ram_m.hash(i), Rc::<[u8]>::from(d));
                         },
                     )
@@ -2026,7 +2105,9 @@ impl SnapshotStore {
                 }
             };
             *prefetched.borrow_mut() = Some(loaded);
-            unpersisted.borrow_mut().extend(known);
+            unpersisted
+                .borrow_mut()
+                .extend(known.into_iter().filter(|(h, _)| !kept.contains(h)));
             let vols = [("ram", ram_m), ("data", data_m), ("devstate", dev_m)];
             let info = SnapshotInfo {
                 name,

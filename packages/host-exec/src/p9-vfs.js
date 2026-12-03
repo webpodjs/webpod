@@ -7,6 +7,9 @@
 // this mount (absolute, or ".." above its root) is handed back to the mount table as P9Escape.
 const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, MKNOD: 18, RENAME: 20, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
 const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR = 24;
+// Prefetched stats: the first batch, the most in one (a directory of node_modules/.pnpm may have tens of thousands
+// of entries), the misses in a row in a directory not listed that list it; the bytes a read-ahead reads with an open.
+const PREFETCH_FIRST = 32, PREFETCH = 256, PREFETCH_STREAK = 4, AHEAD = 65536;
 const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
 const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFLNK = 0o120000;
 const DT = { 1: "fifo", 2: "char", 4: "dir", 6: "block", 8: "file", 10: "link", 12: "socket" };
@@ -100,6 +103,11 @@ export class P9Vfs {
     // here; lookups: per directory, the entryType calls before its listing is read (false: not to be read, a symlink
     // on its path).
     this.kinds = new Map(); this.lookups = new Map();
+    // What a directory's readdir gave the program: its
+    // names in order, for the stats of the next ones, fetched in one round trip at the second miss there (prefetch).
+    // A prefetch's answers are kept unless something changed meanwhile: anyone else (gen), a tree here (mutTree), or
+    // something in that directory (dirMut).
+    this.listings = new Map(); this.dirMut = new Map(); this.mutTree = 0; this.streak = { dir: null, n: 0 };
     this.cstats = { statHits: 0, statMisses: 0, dirHits: 0, flushes: 0 };
     const r = this.rpc(new Enc(T.VERSION).u32(msize).str("9P2000.L").done());
     this.msize = r.u32();
@@ -230,7 +238,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /**
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
@@ -285,8 +293,10 @@ export class P9Vfs {
     const key = this.keyOf(path);
     if (key === null) return;
     const parentKey = key.slice(0, Math.max(0, key.lastIndexOf("/")));
-    for (const k of [key, parentKey]) { this.stats.delete(k + "\0" + 1); this.stats.delete(k + "\0" + 0); }
+    for (const k of [key, parentKey]) { this.stats.delete(k + "\0" + 1); this.stats.delete(k + "\0" + 0); this.dirMut.set(k, (this.dirMut.get(k) ?? 0) + 1); }
     if (tree) {
+      this.mutTree++;
+      for (const k of [...this.listings.keys()]) if (k === key || k.startsWith(key + "/")) this.listings.delete(k);
       const pre = key + "/";
       for (const k of [...this.stats.keys()]) if (k.startsWith(pre)) this.stats.delete(k);
       for (const [k, d] of [...this.dirs]) if (k === key || k.startsWith(pre)) { this.dirs.delete(k); this.clunk(d.fid); }
@@ -309,7 +319,8 @@ export class P9Vfs {
   fd(fd) { const f = this.fds.get(fd); if (!f) throw this.err(9); return f; }
 
   // ---- the VFS interface (impl-fs.js) ----
-  stat(path, follow) { const finish = this.begin("stat", path, follow); this.drain?.(); return finish(); }
+  /** list: a stat of a program that walks directories (WASI's): see prefetchAt. */
+  stat(path, follow, list) { const finish = list ? this.statBegin(path, follow, true) : this.begin("stat", path, follow); this.drain?.(); return finish(); }
   /**
    * Two-phase operations for a batch of asynchronous fs calls (impl-fs.js): begin(op,...args) sends what it
    * can and returns finish(), to be called after drain(); a batch of n calls then waits once instead of n times.
@@ -328,13 +339,14 @@ export class P9Vfs {
     if (op === "rename") return this.renameBegin(...a);
     return () => this[op](...a);
   }
-  statBegin(path, follow) {
+  statBegin(path, follow, list = false) {
     if (!this.gen) return () => this.withFid(path, follow, (fid) => this.getattr(fid));
     this.fresh();
     const key = this.keyOf(path);
     const ck = key + "\0" + (follow ? 1 : 0);
     const hit = key !== null && this.stats.get(ck);
-    if (hit) { this.cstats.statHits++; return () => { if (hit.err) throw hit.err; return hit.st; }; }
+    if (hit) { this.cstats.statHits++; if (this.listings.size) this.prefetchAhead(key); return () => { if (hit.err) throw hit.err; return hit.st; }; }
+    if (key !== null && (this.listings.size || list)) this.prefetchAt(key, list);
     if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); return () => { throw err; }; }
     this.cstats.statMisses++;
     const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
@@ -393,7 +405,106 @@ export class P9Vfs {
     this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
     return this.attrs(new Dec(attr));
   }
-  fstat(fd) { return this.getattr(this.fd(fd).fid); }
+  fstat(fd) { const f = this.fd(fd), a = f.ahead && this.aheadOf(f); if (a?.st) { const st = a.st; a.st = null; return st; } return this.getattr(f.fid); }
+  /**
+   * open() for reading with its first bytes and attributes in the same round trip (WASI's path_open for reading,
+   * as rg and git grep open each file, fstat it and read it): a Tgetattr and a Tread of up to AHEAD bytes on its fid go
+   * with the open's, for the first fstat and the reads within them (read, fstat).
+   */
+  openAhead(path, flags) {
+    if (!this.post || !this.gen) return this.open(path, flags);
+    let attr, data;
+    const want = Math.min(this.msize - IOHDR, AHEAD);
+    const sent = { send: (fid) => {
+      this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
+      this.post(new Enc(T.READ).u32(fid).u64(0).u32(want).done(), (r) => { data = r; });
+    } };
+    const finish = this.openBegin(path, flags, 0, sent);
+    this.drain?.();
+    const fd = finish(), f = this.fd(fd), key = this.keyOf(path);
+    if (!f.dir && sent.took && key !== null && !this.lerror(attr) && !this.lerror(data)) {
+      const d = new Dec(data), n = d.u32();
+      f.ahead = { st: this.attrs(new Dec(attr)), bytes: d.bytes(n).slice(), eof: n < want, key, g: this.seenGen, t: this.mutTree, m: this.dirMut.get(key) ?? 0 };
+    }
+    return fd;
+  }
+  /** An fd's read-ahead while it is current: nobody else changed the tree since, nor this client the file. */
+  aheadOf(f) {
+    const a = f.ahead;
+    if (this.seenGen === a.g && Atomics.load(this.gen, 0) === a.g && this.mutTree === a.t && (this.dirMut.get(a.key) ?? 0) === a.m) return a;
+    f.ahead = null;
+    return null;
+  }
+  /**
+   * A stat that missed in a directory the program listed here (listings): when it follows the last one there in
+   * readdir's order (an entry or a few after it: a walk, git's index in name order), the stats of the entries from this
+   * one on go out in the same round trip (prefetch), PREFETCH_FIRST of them, more as the walk goes on (prefetchAhead).
+   * Stats here and there in a big directory (node's resolution after a readdir) fetch nothing more.
+   */
+  prefetchAt(key, list) {
+    const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
+    let L = this.listings.get(dir);
+    // A directory not listed, for a stat that may list it (list: WASI's: git refreshes its index in the index's order,
+    // without a readdir): listed at the PREFETCH_STREAK-th miss there in a row, in one round trip.
+    if (!L) {
+      if (!list || !key) return;
+      if (this.streak.dir !== dir) this.streak = { dir, n: 0 };
+      if (++this.streak.n < PREFETCH_STREAK) return;
+      this.streak = { dir: null, n: 0 };
+      try { const fin = this.readdirBegin(this.prefix + (dir ? "/" + dir : "")); this.drain?.(); fin(); } catch { return; }
+      L = this.listings.get(dir);
+      if (!L) return;
+      L.last = L.names.indexOf(name) - 1;
+    }
+    const j = L.index ? L.index.get(name) : L.names.indexOf(name);
+    if (j === undefined || j < 0) return;
+    const seq = L.last !== undefined && j > L.last && j - L.last <= 4;
+    L.last = j;
+    if (!seq) return;
+    L.index ??= new Map(L.names.map((n, k) => [n, k]));
+    this.prefetch(dir, L, j, name);
+  }
+  /** A hit on a prefetched entry near the end of what was fetched: the next ones (twice as many), without waiting. */
+  prefetchAhead(key) {
+    const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), L = this.listings.get(dir);
+    if (!L?.index) return;
+    const j = L.index.get(key.slice(i + 1));
+    if (j === undefined) return;
+    L.last = j;
+    if (L.next >= L.names.length || j < L.next - L.batch / 2) return;
+    L.batch = Math.min(PREFETCH, L.batch * 2);
+    this.prefetch(dir, L, L.next, null);
+  }
+  prefetch(dir, L, from, skip) {
+    const dfid = dir === "" ? this.root : this.dirs.get(dir)?.fid;
+    if (dfid === undefined) return;
+    const g = this.seenGen, t = this.mutTree, m = this.dirMut.get(dir) ?? 0;
+    let j = from, n = 0;
+    for (; j < L.names.length && n < L.batch; j++) {
+      const name = L.names[j], key = dir ? dir + "/" + name : name;
+      if (name === skip || this.stats.has(key + "\0" + 0)) continue;
+      n++;
+      const fid = this.fid();
+      let walk;
+      this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(name).done(), (r) => { walk = r; });
+      this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => this.prefetched(key, walk, r, g, t, dir, m));
+      this.clunk(fid);
+    }
+    L.next = Math.max(L.next, j);
+    this.cstats.prefetches = (this.cstats.prefetches ?? 0) + 1;
+  }
+  /** A prefetched stat, kept as statBegin keeps one (not a hard-linked file's; a symlink's as lstat's only). */
+  prefetched(key, walk, attr, g, t, dir, m) {
+    if (this.seenGen !== g || Atomics.load(this.gen, 0) !== g || this.mutTree !== t || (this.dirMut.get(dir) ?? 0) !== m) return;
+    if (!walk || this.lerror(walk) || this.lerror(attr)) return;
+    const w = new Dec(walk);
+    if (w.u16() !== 1) return;
+    const q = w.qid(), st = this.attrs(new Dec(attr));
+    if (!st.isDir && st.nlink !== 1) return;
+    this.stats.set(key + "\0" + 0, { st });
+    if (!(q.type & QTSYMLINK)) this.stats.set(key + "\0" + 1, { st });
+    this.cstats.prefetched = (this.cstats.prefetched ?? 0) + 1;
+  }
   /**
    * What path is, from its directory's listing: "file", "dir", null (nothing there), or undefined (not known here: a
    * symlink, another kind, no listing; stat it). The listing is read at the second lookup in a directory (one
@@ -632,6 +743,15 @@ export class P9Vfs {
     // After appends the server placed: the position is the end of the file.
     if (pos < 0 && f.atEnd) { f.pos = this.getattr(f.fid).size; f.atEnd = false; }
     const at = pos < 0 ? f.pos : pos;
+    // What openAhead read with the open, while nothing changed it: a read within it, or past its end at the file's end.
+    const a = f.ahead && this.aheadOf(f);
+    if (a && (at + len <= a.bytes.length || a.eof)) {
+      const k = Math.max(0, Math.min(len, a.bytes.length - at));
+      buf.set(a.bytes.subarray(at, at + k), off);
+      if (pos < 0) f.pos += k;
+      this.cstats.aheadReads = (this.cstats.aheadReads ?? 0) + 1;
+      return k;
+    }
     // One Tread carries at most msize - IOHDR bytes: keep reading until len or EOF, as v9fs does, since
     // callers take a short read from a regular file as its end (fs.promises.readFile does).
     let k = 0;
@@ -715,28 +835,37 @@ export class P9Vfs {
    * plain (listingOf): null then.
    */
   readdirBegin(path, plain = false) {
-    if (!this.post || !this.gen) return () => (plain ? null : this.readdir(path));
+    if (!this.post || !this.gen) return () => (plain ? null : this.readdirOne(path));
     this.fresh();
     const names = this.namesOf(path);
     let from = this.root, base = 0;
     for (let k = names.length; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
     const rest = names.slice(base);
-    if (rest.length > MAX_WALK) return () => (plain ? null : this.readdir(path));
+    if (rest.length > MAX_WALK) return () => (plain ? null : this.readdirOne(path));
     const fid = this.fid(), count = this.msize - IOHDR, e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
     for (const n of rest) e.str(n);
-    let walk, lopen, rd;
+    let walk, lopen, rd, dwalk;
     this.post(e.done(), (r) => { walk = r; });
     this.post(new Enc(T.LOPEN).u32(fid).u32(O.DIRECTORY).done(), (r) => { lopen = r; });
     this.post(new Enc(T.READDIR).u32(fid).u64(0).u32(count).done(), (r) => { rd = r; });
+    // The program's listing: the directory's own fid too, for the cache (its entries' stats walk from it).
+    const key = names.join("/"), g = this.seenGen, dfid = !plain && key && !this.dirs.has(key) ? this.fid() : null;
+    if (dfid !== null) { const e2 = new Enc(T.WALK).u32(from).u32(dfid).u16(rest.length); for (const n of rest) e2.str(n); this.post(e2.done(), (r) => { dwalk = r; }); }
     return () => {
       const qids = [];
       if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
       const walked = !this.lerror(walk) && qids.length === rest.length;
+      const fresh = this.seenGen === g && Atomics.load(this.gen, 0) === g;
+      if (dfid !== null) {
+        const ok = walked && !this.lerror(dwalk) && new Dec(dwalk).u16() === rest.length;
+        if (ok && fresh && qids.every((q) => q.type & QTDIR) && !this.dirs.has(key)) this.cacheDir(key, dfid, qids[qids.length - 1]);
+        else if (ok) this.clunk(dfid); else this.freeFids.push(dfid);
+      }
       if (!walked || qids.some((q) => q.type & QTSYMLINK) || this.lerror(lopen) || this.lerror(rd)) {
         if (walked) this.clunk(fid); else this.freeFids.push(fid);
         if (plain) return null;
         this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1;
-        return this.readdir(path);
+        return this.readdirOne(path);
       }
       try {
         const out = [];
@@ -748,6 +877,7 @@ export class P9Vfs {
           d = this.rpc(new Enc(T.READDIR).u32(fid).u64(offset).u32(count).done());
         }
         this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
+        if (!plain && fresh && this.seenGen === g) this.listings.set(key, { names: out.map((x) => x[0]), index: null, last: undefined, next: 0, batch: PREFETCH_FIRST });
         return out;
       } finally { this.clunk(fid); }
     };
@@ -773,7 +903,9 @@ export class P9Vfs {
       this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
     };
   }
-  readdir(path) {
+  /** A directory's entries: in one round trip where readdirBegin can (WASI's fd_readdir), else readdirOne. */
+  readdir(path) { if (!this.post || !this.gen) return this.readdirOne(path); const fin = this.readdirBegin(path); this.drain?.(); return fin(); }
+  readdirOne(path) {
     return this.withFid(path, true, (fid, r) => {
       if (!(r.qid.type & QTDIR)) throw this.err(20);
       this.rpc(new Enc(T.LOPEN).u32(fid).u32(O.DIRECTORY).done());
@@ -1009,7 +1141,7 @@ export class MountVfs {
   find(path) { for (const m of this.mounts) if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; throw { code: "ENOENT", errno: -2 }; }
   on(path, f) { path = clean(path); for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = clean(e.path); } } throw { code: "ELOOP", errno: -40 }; }
   fd(fd) { const f = this.fds.get(fd); if (!f) throw { code: "EBADF", errno: -9 }; return f; }
-  stat(p, follow) { return this.on(p, (v, p) => v.stat(p, follow)); }
+  stat(p, follow, list) { return this.on(p, (v, p) => v.stat(p, follow, list)); }
   /** P9Vfs.begin across the mounts: a P9Escape (at begin or at finish) restarts the call one-phase. */
   begin(op, ...a) {
     if (op === "stat" || op === "open" || op === "mkdir" || op === "mkdirp" || op === "readdir") a[0] = clean(a[0]);
@@ -1050,6 +1182,8 @@ export class MountVfs {
   knownDir(p) { p = clean(p); try { return !!this.find(p).vfs.knownDir?.(p); } catch { return false; } }
   access(p, m) { return this.on(p, (v, p) => v.access(p, m)); }
   open(p, flags, mode) { return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
+  /** open() for reading with a read-ahead where the mount has one (P9Vfs.openAhead). */
+  openAhead(p, flags) { return this.on(p, (v, p) => { const inner = v.openAhead ? v.openAhead(p, flags) : v.open(p, flags, 0o666); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
   /** What p is, where its mount knows (P9Vfs.entryType): "file", "dir", null (nothing), else undefined. */
   entryType(p) { return this.on(p, (v, p) => v.entryType?.(p)); }
   /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */

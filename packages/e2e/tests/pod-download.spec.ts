@@ -1,0 +1,148 @@
+import { test, expect } from './fixtures';
+
+// Downloads on a slow network. The engine's: a first boot on 0.45 MB/s spent more than the boot deadline (60 s
+// until the engine's channels) downloading its 29 MB and failed as ENGINE_UNAVAILABLE "engine did not report its
+// channels". The deadline now counts from the end of the download, which fails only when it makes no progress for
+// engine.downloadStallMs, saying how far it got. A boot snapshot's import and a cold boot's image reads: the
+// import was one FS Worker request with 30 s to answer, the image's reads counted in the agent's hello timeout; both
+// wait on now while the FS Worker's downloads make progress, and an import cut short leaves what it stored to the
+// next one. Served through the static server's /slow/ modes (lib/static.mjs). Staged like pod-boot
+// (scripts/stage-pod.sh), with an engine dist whose engine-worker.js reports its download
+// (engines/qemu-wasm/host/engine-worker.js since); the boot snapshot tests need images/base/boot/.
+const enabled = !!process.env.WEBPOD_E2E_POD;
+
+type Ready = { error?: string; log?: string; bootedFrom?: string };
+type BootEvent = { at: number; event: string };
+
+/** 0.3 MB/s for each asset: the guest package (22 MB) takes 74 s, longer than the 60 s deadline. */
+const RATE = 300_000;
+
+test('a first boot on a slow network downloads the engine longer than the boot deadline and boots', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(360_000);
+  const t0 = Date.now();
+  await page.goto(`/pod-live/index.html?pod=e2e-slow-${Date.now()}&engine=/slow/${RATE}/engine/engine-manifest.json`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const timeline = await page.evaluate(() => (window as any).__pod.backend.timeline as BootEvent[]);
+  const at = (event: string) => timeline.find((e) => e.event === event)?.at;
+  console.log(browserName, `ready after ${Date.now() - t0} ms`, 'downloaded@' + at('downloaded'), 'channels@' + at('channels'));
+  // From the start of the boot: longer than the deadline that used to count it.
+  expect(at('downloaded')).toBeGreaterThan(60_000);
+  expect(at('channels')).toBeGreaterThan(at('downloaded')!);
+  expect(await page.evaluate(() => (window as any).__sh('echo booted') as Promise<string>)).toBe('booted');
+  await page.evaluate(() => (window as any).__pod.dispose());
+});
+
+for (const prepare of [true, false]) {
+  const how = prepare ? 'prepared ahead' : 'downloaded by the boot';
+  test(`a download that stalls fails after downloadStallMs, saying how far it got (${how})`, async ({ page }) => {
+    test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+    test.setTimeout(120_000);
+    // Each asset's first MB, then nothing: 2 of 28.8 MB (the wasm's 6.7 and the guest package's 22.1).
+    const t0 = Date.now();
+    await page.goto(`/pod-live/index.html?pod=e2e-stall-${Date.now()}&engine=/slow/stall-1000000/engine/engine-manifest.json&stallMs=3000${prepare ? '' : '&prepare=0'}`);
+    const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);
+    console.log(`failed after ${Date.now() - t0} ms: ${ready.error}`);
+    expect(ready.error).toBe('WebPodError: ENGINE_UNAVAILABLE: downloading the engine (2.0 / 28.8 MB) made no progress for 3 s');
+    expect(Date.now() - t0).toBeLessThan(30_000);
+  });
+
+  test(`a download cut short fails saying which asset (${how})`, async ({ page }) => {
+    test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+    test.setTimeout(120_000);
+    await page.goto(`/pod-live/index.html?pod=e2e-reset-${Date.now()}&engine=/slow/reset-1000000/engine/engine-manifest.json${prepare ? '' : '&prepare=0'}`);
+    const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);
+    console.log(ready.error);
+    expect(ready.error).toMatch(/^WebPodError: ENGINE_UNAVAILABLE: engine stopped during boot: (prepare: )?(guest package|engine wasm) http:\/\/\S+\/slow\/reset-1000000\/engine\/(webpod-guest\.data|qemu-system-x86_64\.wasm): \S/);
+  });
+}
+
+/** The staged boot snapshot's data disk size (the pod's must be the same to resume it), or null without one. */
+async function bootSnapshotData(request: import('@playwright/test').APIRequestContext): Promise<number | null> {
+  const r = await request.get('/images/base/boot/boot.json');
+  return r.ok() ? Number((await r.json()).data.size) : null;
+}
+
+const ready = (page: import('@playwright/test').Page) => page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);
+const podLog = (page: import('@playwright/test').Page) => page.evaluate(() => (window as any).__log() as string);
+/** "boot snapshot <url>: 9.5 MB fetched" of the engine's log. */
+const fetchedMb = (log: string) => Number(/boot snapshot \S+: ([\d.]+) MB fetched/.exec(log)?.[1]);
+
+// 50 kB/s for each response, four ranges at a time: the base image's boot snapshot (9.9 MB) takes about a minute.
+const SLOW_BOOT = '/slow/50000/images/base/boot/';
+
+test('a boot snapshot imported on a slow network takes longer than a request has to answer and resumes', async ({ page, request, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  const data = await bootSnapshotData(request);
+  test.skip(data === null, 'no boot snapshot staged under images/base/boot/');
+  test.setTimeout(300_000);
+  const t0 = Date.now();
+  await page.goto(`/pod-live/index.html?pod=e2e-slow-boot-${Date.now()}&boot=${SLOW_BOOT}&data=${data}&net=1`);
+  const r = await ready(page);
+  expect(r.error, r.log).toBeUndefined();
+  const log = await podLog(page);
+  console.log(browserName, `ready after ${Date.now() - t0} ms from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched`);
+  expect(r.bootedFrom, log).toBe('snapshot');
+  expect(Date.now() - t0).toBeGreaterThan(30_000);
+  expect(fetchedMb(log)).toBeGreaterThan(9);
+  expect(await page.evaluate(() => (window as any).__sh('echo resumed') as Promise<string>)).toBe('resumed');
+  await page.evaluate(() => (window as any).__pod.dispose());
+});
+
+test('a boot snapshot import cut short leaves what it stored to the next one', async ({ page, request, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  const data = await bootSnapshotData(request);
+  test.skip(data === null, 'no boot snapshot staged under images/base/boot/');
+  test.setTimeout(300_000);
+  const pod = `e2e-resume-boot-${Date.now()}`;
+  // The first visit leaves after 50 s: the RAM's first eight ranges are in (each 1 MiB, 21 s at 50 kB/s, four at a
+  // time), stored once the import has taken 5 s.
+  await page.goto(`/pod-live/index.html?pod=${pod}&boot=${SLOW_BOOT}&data=${data}&net=1`);
+  await page.waitForTimeout(50_000);
+  await page.goto('about:blank');
+  await page.goto(`/pod-live/index.html?pod=${pod}&boot=/images/base/boot/&data=${data}&net=1`);
+  const r = await ready(page);
+  expect(r.error, r.log).toBeUndefined();
+  const log = await podLog(page);
+  console.log(browserName, `second visit from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched`);
+  expect(r.bootedFrom, log).toBe('snapshot');
+  // Of 9.9 MB: not what the first visit stored (8 MiB of the RAM's pack).
+  expect(fetchedMb(log)).toBeLessThan(5);
+  expect(await page.evaluate(() => (window as any).__sh('echo resumed') as Promise<string>)).toBe('resumed');
+  await page.evaluate(() => (window as any).__pod.dispose());
+});
+
+test('a boot snapshot import that stalls gives up after downloadStallMs, saying how far it got, and boots cold', async ({ page, request, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  const data = await bootSnapshotData(request);
+  test.skip(data === null, 'no boot snapshot staged under images/base/boot/');
+  test.setTimeout(180_000);
+  // Each response's first 200 kB, then nothing: boot.json and the manifests come, the RAM's ranges stall.
+  await page.goto(`/pod-live/index.html?pod=e2e-stall-boot-${Date.now()}&boot=/slow/stall-200000/images/base/boot/&data=${data}&net=1&stallMs=3000`);
+  const r = await ready(page);
+  expect(r.error, r.log).toBeUndefined();
+  const log = await podLog(page);
+  const why = /boot snapshot not resumed \((.*)\); cold boot/.exec(log)?.[1];
+  console.log(browserName, r.bootedFrom, why);
+  expect(r.bootedFrom).toBe('cold');
+  expect(why).toMatch(/^ENGINE_UNAVAILABLE: device worker \/fs-worker\/worker\.js: fetch-boot-snapshot: its download made no progress for 3 s \([\d.]+ MB downloaded\)$/);
+  expect(await page.evaluate(() => (window as any).__sh('echo cold') as Promise<string>)).toBe('cold');
+  await page.evaluate(() => (window as any).__pod.dispose());
+});
+
+test('a cold boot that reads the image slowly takes longer than the hello timeout and boots', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(240_000);
+  // The base image's cold boot reads about 1 MB of it, at 50 kB/s for each response: past the 8 s hello timeout.
+  const t0 = Date.now();
+  await page.goto(`/pod-live/index.html?pod=e2e-slow-image-${Date.now()}&image=/slow/50000/images/base/&helloMs=8000`);
+  const r = await ready(page);
+  expect(r.error, r.log).toBeUndefined();
+  const timeline = await page.evaluate(() => (window as any).__pod.backend.timeline as BootEvent[]);
+  const at = (event: string) => timeline.find((e) => e.event === event)?.at ?? NaN;
+  console.log(browserName, `ready after ${Date.now() - t0} ms, channels@${at('channels')} hello@${at('agent hello')}`);
+  expect(at('agent hello') - at('channels')).toBeGreaterThan(8000);
+  expect(await page.evaluate(() => (window as any).__sh('echo booted') as Promise<string>)).toBe('booted');
+  await page.evaluate(() => (window as any).__pod.dispose());
+});

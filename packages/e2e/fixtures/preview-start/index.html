@@ -1,0 +1,117 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>preview start</title>
+<pre id="log"></pre>
+<script type="module">
+  // A preview's first navigations while its server starts, of a pod whose guest is
+  // simulated (the memory backend's net, as preview-root's): servers that answer 503 for a while, or always, a POST, and
+  // pod.fetch. ?relay=<url of preview-relay.html>: port 8005's preview through it. No engine needed.
+  import { Pod } from "/sdk/index.js";
+  import { createMemoryBackend } from "/sdk/testing/index.js";
+
+  const q = new URLSearchParams(location.search);
+  const logEl = document.getElementById("log");
+  const t0 = performance.now();
+  const ms = () => Math.round(performance.now() - t0);
+  const log = (s) => (logEl.textContent += ms() + " " + s + "\n");
+  const seen = []; // [port, method, target, ms]
+  const first = {}; // port -> ms of its first request
+  const page = (port, name, status) => '<!doctype html><title>' + name + '</title><body><h1>' + name + '</h1><script>parent.postMessage({ guest: { port: ' + port + ', page: "' + name + '", status: ' + status + ' } }, "*");<\/script>';
+  const FORM = (port) => '<!doctype html><title>form</title><body><form method="post" action="post"><input name="a" value="1"></form><script>parent.postMessage({ guest: { port: ' + port + ', page: "form", status: 200 } }, "*"); document.forms[0].submit();<\/script>';
+  // What each port's server answers: [status, html].
+  const servers = {
+    8000: (m, t) => (t - first[8000] < 3000 ? [503, page(8000, "starting-503", 503)] : [200, page(8000, "ready", 200)]),
+    8001: () => [503, page(8001, "always-503", 503)],
+    8002: (m) => (m.method === "POST" ? [503, page(8002, "post-503", 503)] : [200, FORM(8002)]),
+    8003: (m, t) => (t - first[8003] < 3000 ? [503, "fetch 503"] : [200, "fetch 200"]),
+    8004: (m, t) => (t - first[8004] < 3000 ? [503, page(8004, "starting-503", 503)] : [200, page(8004, "ready", 200)]),
+    8005: () => [503, page(8005, "relay-503", 503)],
+  };
+  const enc = (s) => new TextEncoder().encode(s).buffer;
+  const sink = {
+    openPort(port) {
+      let req = null;
+      const reply = (m, t) => port.postMessage(m, t ?? []);
+      port.onmessage = ({ data: m }) => {
+        if (m.t === "http") req = m;
+        else if (m.t === "end" && req) {
+          const t = ms();
+          first[req.port] ??= t;
+          seen.push([req.port, req.method, req.target, t]);
+          const [status, body] = servers[req.port](req, t);
+          reply({ t: "head", status, statusText: status === 200 ? "OK" : "Service Unavailable", headers: [["content-type", "text/html; charset=utf-8"]] });
+          const b = enc(body);
+          reply({ t: "data", chunk: b }, [b]);
+          reply({ t: "end" });
+        }
+      };
+      port.start();
+    },
+  };
+
+  const within = (p, limit, what) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(what + ": timeout")), limit))]);
+  window.__previewStart = (async () => {
+    const r = { seen, loads: {}, starting: {} };
+    try {
+      const pod = await Pod.boot({ backend: createMemoryBackend({ net: sink }) });
+      const here = { serviceWorker: "/sdk/preview-serviceworker.js", relay: false };
+      const urls = {
+        8000: await within(pod.net.expose(8000, here), 30000, "expose 8000"),
+        8001: await within(pod.net.expose(8001, here), 30000, "expose 8001"),
+        8002: await within(pod.net.expose(8002, here), 30000, "expose 8002"),
+        8004: await within(pod.net.expose(8004, { ...here, startRetry: false }), 30000, "expose 8004"),
+      };
+      if (q.get("relay")) urls[8005] = await within(pod.net.expose(8005, { relay: q.get("relay"), startRetry: 2 }), 30000, "expose 8005");
+      log("previews " + JSON.stringify(urls));
+      const loads = {};
+      const waiters = [];
+      addEventListener("message", (e) => {
+        const g = e.data?.guest;
+        if (!g) return;
+        (loads[g.port] ??= []).push({ ...g, ms: ms() });
+        log(JSON.stringify(g));
+        for (const w of waiters.splice(0)) w();
+      });
+      // A guest page of port's other than skip's, its loads in order.
+      const loaded = (port, skip, limit) => within((async () => {
+        for (;;) {
+          const l = (loads[port] ?? []).find((x) => x.page !== skip);
+          if (l) return l;
+          await new Promise((ok) => waiters.push(ok));
+        }
+      })(), limit, "port " + port);
+      const frames = {};
+      for (const [port, url] of Object.entries(urls)) {
+        const f = document.createElement("iframe");
+        f.style.cssText = "width: 400px; height: 80px";
+        if (port === "8005") f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
+        document.body.appendChild(f);
+        frames[port] = f;
+        r.starting[port] = 0;
+        f.src = url;
+      }
+      // The page between the retries (same origin: readable), seen while waiting.
+      const peek = setInterval(() => {
+        for (const [port, f] of Object.entries(frames)) {
+          try { if (f.contentDocument?.title === "Starting…") r.starting[port]++; } catch {}
+        }
+      }, 100);
+      // pod.fetch: the server's 503, never retried.
+      const res = await pod.fetch("http://localhost:8003/");
+      r.fetch = { status: res.status, body: await res.text(), ms: ms() };
+      const [a, b, c, d, e] = await Promise.all([
+        loaded(8000, undefined, 30000),
+        loaded(8001, undefined, 40000),
+        loaded(8002, "form", 30000),
+        loaded(8004, undefined, 30000),
+        urls[8005] ? loaded(8005, undefined, 30000) : null,
+      ]);
+      clearInterval(peek);
+      Object.assign(r.loads, { 8000: a, 8001: b, 8002: c, 8004: d, 8005: e });
+      r.first = first;
+    } catch (e) {
+      r.error = String(e?.message ?? e);
+    }
+    return r;
+  })();
+</script>

@@ -1,10 +1,12 @@
+import { STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
+import { ProcessOutput } from "../output.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signal } from "../types.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -89,6 +91,17 @@ export interface HostExecOptions {
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
   /**
+   * Booted Workers kept ready while processes start in a burst: when one started soon after another finds no
+   * booted Worker (it waits for one's start, about 200 ms), up to this many are kept for the next few seconds, and the
+   * pool goes back to `pool` (the others ended) once none was missed for that long. Each idle Worker counts as 32 MB of memoryBudgetMB. Default
+   * 3, 2 on constrained devices (with `pool: 0`, 0); 0: `pool` only.
+   */
+  poolBurst?: number;
+  /** @internal How long a burst lasts after its last miss (ms; POOL_BURST_MS). */
+  poolBurstMs?: number;
+  /** @internal How long after the first Worker's boot the chunks are fetched ahead (ms; CHUNKS_AHEAD_MS). */
+  chunksAheadMs?: number;
+  /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
    * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
    * report the device's cores as their CPUs (os.cpus(), os.availableParallelism(), navigator.hardwareConcurrency),
@@ -101,6 +114,14 @@ export interface HostExecOptions {
    * (its 'error' is ERR_WORKER_INIT_FAILED). Default twice maxProcesses.
    */
   maxThreads?: number;
+  /**
+   * Host memory, in MB, for the processes that declare theirs (a tool package's manifest `memoryMB`: Pyodide's 220;
+   * docs/host-exec.md, "Tools (wpm)"): one that would take more waits until enough is free, and one alone gets what
+   * it asks. A node process declares none: maxProcesses alone limits those. Default 2048, 768 on constrained devices.
+   */
+  memoryBudgetMB?: number;
+  /** How long a process waits for its memory before it fails with an error that says so (ms). Default 120000. */
+  memoryWaitMs?: number;
   /** node's path in the image. Default /usr/local/bin/node. */
   execPath?: string;
   /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
@@ -150,6 +171,42 @@ export interface PodHostExec {
   /** false: processes started from now on run in the guest; running ones are not affected. */
   enabled: boolean;
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
+  /**
+   * @internal A debugging aid: what each host Worker's memory is, asked of all of them (HostMemReport). Not a
+   * stable API.
+   */
+  _memReport?(options?: { timeoutMs?: number }): Promise<HostMemReport>;
+}
+
+/** A sum of wasm Memories: how many, their bytes now, and what they may grow to (their maximum, else their bytes). */
+export interface HostMemSum {
+  count: number;
+  bytes: number;
+  maximum: number;
+}
+
+/** pod.hostExec._memReport()'s answer. */
+export interface HostMemReport {
+  /** Date.now() when it was asked. */
+  at: number;
+  /** The controller's page (in an execution origin, its frame): its JS heap where the engine tells it (Chromium). */
+  page: { heap: { used: number; total: number; limit: number } | null };
+  /**
+   * Each host Worker's (pre-warmed ones, processes, their worker_threads threads). stuck: it did not answer in
+   * timeoutMs (busy in a long task, or waiting): its last answer, from lastAt, or only its pid. buffers: the bytes of
+   * the SharedArrayBuffers the page made for it (ctl: its spawnSync and listen answers; its 9P sessions' rings).
+   */
+  workers: (HostMemWorkerReport & { stuck?: boolean; lastAt?: number; buffers: { ctl: number; sessions: number } })[];
+  totals: {
+    workers: number;
+    stuck: number;
+    /** The Workers' JS heaps in use, where they tell it. */
+    heapUsed: number | null;
+    /** The page's SharedArrayBuffers for the Workers (their buffers). */
+    buffers: number;
+    /** The wasm Memories (an imported one is its maker's), the shared ones, and by label ("?": no label). */
+    wasm: HostMemSum & { shared: HostMemSum; byLabel: Record<string, HostMemSum> };
+  };
 }
 
 /** What a Pod drives: the controller itself, or its proxy for a pod in an execution origin. */
@@ -162,9 +219,16 @@ export interface HostExecSide extends PodHostExec {
 }
 
 const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
+/** How long the pool keeps its burst size after the last take that found no booted Worker. */
+const POOL_BURST_MS = 5000;
+/** What an idle booted Worker counts as of memoryBudgetMB while the pool bursts (WebKit: 17-27 MB, Chromium: 10). */
+const IDLE_WORKER_MB = 32;
+/** How long after the first Worker's boot host-node.js's chunks are fetched ahead (once the page is idle too). */
+const CHUNKS_AHEAD_MS = 2000;
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
-const DEFAULT_ENV = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME: "/root" };
+// PATH: the node images' (images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
+const DEFAULT_ENV = { PATH: "/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low", HOME: "/root" };
 const ENOBUFS = -105;
 const ETIMEDOUT = -110;
 const ENOENT = -2;
@@ -211,7 +275,11 @@ export interface HostWorker {
   tids?: Map<number, HostWorker>;
   /** Called once when it is retired (a thread: its slot of maxThreads). */
   onRetire?: () => void;
+  /** MB it holds of hostExec.memoryBudgetMB (a reserve granted). */
+  memoryMB?: number;
   dead: boolean;
+  /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
+  mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
 }
 
 /** A process of the table: a node Worker or a guest child of a host process. */
@@ -225,6 +293,10 @@ interface Entry {
   exited?: boolean;
   /** A node child's parent: told of its end (child-exit) when another process's kill ends it. */
   owner?: HostWorker | null;
+  /** A node child's StartMessage.outCredit: released when its owner is gone (an adopted detached child). */
+  outCredit?: SharedArrayBuffer;
+  /** A guest child's: its output goes on without its owner's acks (its owner is gone). */
+  untaken?: () => void;
   kill(signal: Signal): void;
 }
 
@@ -266,9 +338,23 @@ export class HostExecController implements HostExecSide {
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
   readonly #warm: Promise<HostWorker>[] = [];
+  /** The pooled Workers that have booted (a take of one that has not is a miss). */
+  readonly #ready = new WeakSet<Promise<HostWorker>>();
+  /** The pool's size now: pool, or the burst's after a miss (until #burstTimer). */
+  #poolTarget = 1;
+  #burstTimer: ReturnType<typeof setTimeout> | null = null;
+  #lastTake = -Infinity;
+  #chunksAhead = false;
+  #chunksTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
   readonly #maxThreads: number;
+  readonly #memBudget: number;
+  /** The processes holding memory (memoryMB, a reserve granted), and the MB they hold. */
+  readonly #memHeld = new Set<HostWorker>();
+  #memUsed = 0;
+  /** Reserves waiting, first come first served. */
+  readonly #memQueue: { rec: HostWorker; fits: () => boolean; grant: () => void; timer: ReturnType<typeof setTimeout> }[] = [];
   /** What host processes report as their CPUs (boot's cpus). */
   readonly #cpus: number;
   #status: HostExecStatus;
@@ -276,12 +362,15 @@ export class HostExecController implements HostExecSide {
   #live = 0;
   #threads = 0;
   #clients = 0;
+  #memIds = 0;
   /** The fallback tables' patterns host processes route their node children by (the image's, the learned one). */
   #guestTable: string[] = [];
   #listenReqs = 0;
   /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
   readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
   readonly #unixConns = new Map<number, [HostWorker, HostWorker]>();
+  /** UDP between host processes: the pod's host UDP ports. */
+  readonly #udp = new UdpPorts<HostWorker>();
   #unixIds = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
@@ -310,6 +399,8 @@ export class HostExecController implements HostExecSide {
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     this.#maxThreads = options.maxThreads ?? 2 * this.#max;
+    this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
+    this.#poolTarget = options.pool ?? 1;
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
@@ -396,7 +487,7 @@ export class HostExecController implements HostExecSide {
     const node = this.#enabled && !this.#disposed && this.#hostOk === true;
     const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
     const s = this.#sessions!;
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch"] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
@@ -460,6 +551,9 @@ export class HostExecController implements HostExecSide {
     await this.#announce();
     this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = null;
+    if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
     const warm = this.#warm.splice(0);
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
@@ -579,6 +673,11 @@ export class HostExecController implements HostExecSide {
     if (identity && !same(identity)) return this.#boot(identity);
     // A few from the pool, then a new one whose failure is the caller's: when every boot fails (the FS Worker cannot
     // open a session), taking the next pooled one and refilling would go on for ever and freeze the page.
+    // A miss right after another take (not the first process, whose Worker may still boot with the pod) is a burst.
+    const now = Date.now();
+    const soon = now - this.#lastTake < (this.#o.poolBurstMs ?? POOL_BURST_MS);
+    this.#lastTake = now;
+    if (soon && (!this.#warm.length || !this.#ready.has(this.#warm[0]))) this.#burst();
     for (let tries = 0; tries < 3 && this.#warm.length > 0; tries++) {
       const p = this.#warm.shift()!;
       this.#fill();
@@ -612,11 +711,67 @@ export class HostExecController implements HostExecSide {
       if (e.ppid !== pid) continue;
       if (e.detached && !e.exited) {
         e.ppid = 1;
+        // Nobody takes its output any more (its owner's port is gone): its writes do not wait for it.
+        outUntaken(e.outCredit);
+        e.untaken?.();
         continue;
       }
       this._killChildren(e.pid, signal);
       e.kill(signal);
     }
+  }
+
+  /**
+   * @internal A debugging aid: asks every host Worker what its memory is (host-exec's src/mem-report.js: its JS
+   * heap where the engine tells it, its WebAssembly.Memory objects) and sums the answers. A Worker that does not answer
+   * within timeoutMs (default 1 s) is listed with its last answer, as stuck.
+   */
+  async _memReport(options: { timeoutMs?: number } = {}): Promise<HostMemReport> {
+    const timeoutMs = options.timeoutMs ?? 1000, id = ++this.#memIds, at = Date.now();
+    // (the page's SharedArrayBuffers for it: its spawnSync / listen answers, its 9P sessions' rings)
+    const buffers = (rec: HostWorker) => ({ ctl: rec.ctl.byteLength, sessions: [rec.session, ...rec.shares].reduce((n, s) => n + s.memory.byteLength, 0) });
+    const workers = await Promise.all(
+      [...this.#workers].filter((w) => !w.dead).map(
+        (rec) =>
+          new Promise<HostMemReport["workers"][number]>((resolve) => {
+            const mem = (rec.mem ??= { last: null, waiting: new Map() });
+            const timer = setTimeout(() => {
+              mem.waiting.delete(id);
+              resolve({ ...(mem.last ? { ...mem.last.report, lastAt: mem.last.at } : { ...(rec.pid !== undefined ? { pid: rec.pid } : {}), uptimeMs: 0, heap: null, memories: [], webWorkers: 0 }), buffers: buffers(rec), stuck: true });
+            }, timeoutMs);
+            mem.waiting.set(id, (report) => {
+              clearTimeout(timer);
+              resolve({ ...report, buffers: buffers(rec) });
+            });
+            try {
+              rec.w.postMessage({ type: "mem", id });
+            } catch {
+              // a Worker that cannot take it: it times out
+            }
+          }),
+      ),
+    );
+    const sum = (): HostMemSum => ({ count: 0, bytes: 0, maximum: 0 });
+    const wasm = { ...sum(), shared: sum(), byLabel: {} as Record<string, HostMemSum> };
+    let heapUsed: number | null = null;
+    for (const w of workers) {
+      if (w.heap) heapUsed = (heapUsed ?? 0) + w.heap.used;
+      for (const m of w.memories) {
+        if (m.origin === "import") continue;
+        for (const s of [wasm, ...(m.shared ? [wasm.shared] : []), (wasm.byLabel[m.label ?? "?"] ??= sum())]) {
+          s.count++;
+          s.bytes += m.bytes;
+          s.maximum += m.maximum ?? m.bytes;
+        }
+      }
+    }
+    const pm = (globalThis.performance as { memory?: { usedJSHeapSize: number; totalJSHeapSize: number; jsHeapSizeLimit: number } } | undefined)?.memory;
+    return {
+      at,
+      page: { heap: pm ? { used: pm.usedJSHeapSize, total: pm.totalJSHeapSize, limit: pm.jsHeapSizeLimit } : null },
+      workers,
+      totals: { workers: workers.length, stuck: workers.filter((w) => w.stuck).length, heapUsed, buffers: workers.reduce((n, w) => n + w.buffers.ctl + w.buffers.sessions, 0), wasm },
+    };
   }
 
   /** @internal Terminates a Worker and ends its session. */
@@ -642,22 +797,93 @@ export class HostExecController implements HostExecSide {
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
     this.#unixGone(w);
+    this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
     if (w.root && w.root.tids?.get(w.tid!) === w) w.root.tids.delete(w.tid!);
+    this.#unreserve(w);
     w.onRetire?.();
   }
 
+  // ---- memory: processes that declare theirs share memoryBudgetMB ----
+  #reserve(rec: HostWorker, asked: number, what: string): void {
+    if (rec.dead) return;
+    const mb = Math.max(0, Math.ceil(Number(asked) || 0));
+    this.#unreserve(rec, false);
+    const grant = () => {
+      const over = this.#memUsed + mb > this.#memBudget;
+      if (over) this.#log("warn", `host-exec: ${what} takes ${mb} MB, more than hostExec.memoryBudgetMB (${this.#memBudget}) leaves; nothing else holds any`);
+      rec.memoryMB = mb;
+      this.#memUsed += mb;
+      this.#memHeld.add(rec);
+      writeCtl(rec.ctl, over ? { granted: true, over: true } : { granted: true });
+    };
+    const fits = () => this.#memUsed + mb <= this.#memBudget || this.#memHeld.size === 0;
+    if (!this.#memQueue.length && fits()) return grant();
+    const wait = this.#o.memoryWaitMs ?? 120_000;
+    const timer = setTimeout(() => {
+      const i = this.#memQueue.findIndex((q) => q.rec === rec);
+      if (i < 0) return;
+      this.#memQueue.splice(i, 1);
+      writeCtl(rec.ctl, { error: `${what} needs ${mb} MB of host memory, and host processes' ${this.#memBudget} MB (hostExec.memoryBudgetMB) were taken for ${Math.round(wait / 1000)} s: ${this.#memUsed} MB by ${this.#memHeld.size} other process${this.#memHeld.size === 1 ? "" : "es"}` });
+      this.#pumpMemory();
+    }, wait);
+    this.#memQueue.push({ rec, fits, grant, timer });
+  }
+
+  #unreserve(w: HostWorker, pump = true): void {
+    const i = this.#memQueue.findIndex((q) => q.rec === w);
+    if (i >= 0) clearTimeout(this.#memQueue.splice(i, 1)[0].timer);
+    if (this.#memHeld.delete(w)) {
+      this.#memUsed -= w.memoryMB ?? 0;
+      w.memoryMB = 0;
+    }
+    if (pump) this.#pumpMemory();
+  }
+
+  #pumpMemory(): void {
+    while (this.#memQueue.length) {
+      const q = this.#memQueue[0];
+      if (!q.fits()) return;
+      this.#memQueue.shift();
+      clearTimeout(q.timer);
+      q.grant();
+    }
+  }
+
   #fill(): void {
-    const pool = this.#o.pool ?? 1;
-    while (this.#enabled && !this.#disposed && this.#warm.length < pool) {
+    while (this.#enabled && !this.#disposed && this.#warm.length < this.#poolTarget) {
       const p = this.#boot();
-      p.catch(() => {});
+      p.then(() => this.#ready.add(p), () => {});
       this.#warm.push(p);
     }
   }
 
-  async #boot(identity = this._identity(), thread?: { tid: number; name: string }): Promise<HostWorker> {
+  /**
+   * A take found no booted Worker: processes start faster than one boots (npm scripts, test workers). The pool keeps
+   * poolBurst for POOL_BURST_MS after the last miss, as far as the memory budget leaves room for idle Workers.
+   */
+  #burst(): void {
+    const pool = this.#o.pool ?? 1;
+    const burst = this.#o.poolBurst ?? (pool === 0 ? 0 : constrainedDevice() ? 2 : 3);
+    const room = Math.floor((this.#memBudget - this.#memUsed) / IDLE_WORKER_MB);
+    const target = Math.max(pool, Math.min(burst, room, this.#max - 1));
+    if (target <= pool || this.#disposed) return;
+    this.#poolTarget = target;
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = setTimeout(() => {
+      this.#burstTimer = null;
+      this.#poolTarget = pool;
+      // The idle Workers past the pool end now (booting ones once booted).
+      for (const p of this.#warm.splice(pool)) void p.then((w) => this.#retire(w), () => {});
+    }, this.#o.poolBurstMs ?? POOL_BURST_MS);
+  }
+
+  /**
+   * A booted Worker: a host node one, else (wasi) one of host-exec's wasi-worker.js next to it, for a wasm child:
+   * the same sessions and tree, no node lib, net or pool.
+   */
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -665,7 +891,7 @@ export class HostExecController implements HostExecSide {
     let tree: SharedArrayBuffer | ArrayBuffer | undefined;
     let sources: SharedArrayBuffer | undefined;
     try {
-      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), this.#loadSources()]);
+      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), wasi ? undefined : this.#loadSources()]);
     } catch (e) {
       for (const p of opened) void p.then((s) => s.close(), () => {});
       throw e;
@@ -675,9 +901,10 @@ export class HostExecController implements HostExecSide {
       for (const s of all) s.close();
       throw new WebPodError("DISPOSED", "pod has been disposed");
     }
-    const url = this.#o.workerUrl!;
+    const url = wasi ? wasiWorkerUrl(this.#o.workerUrl!) : this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
-    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -713,7 +940,7 @@ export class HostExecController implements HostExecSide {
       return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
     };
     let net: MessagePort | undefined;
-    if (this.#backend.hostNet) {
+    if (this.#backend.hostNet && !wasi) {
       const ch = new MessageChannel();
       this.#backend.hostNet.open(client, ch.port1);
       rec.netId = client;
@@ -728,12 +955,15 @@ export class HostExecController implements HostExecSide {
         ctl: rec.ctl,
         pids: this.#pids,
         cpus: this.#cpus,
+        // It answers reserve.
+        memory: true,
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
         ...(thread ? { thread } : {}),
+        ...(wasi ? {} : { wasi: true }),
       },
       [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
@@ -744,7 +974,27 @@ export class HostExecController implements HostExecSide {
       throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec Worker ${url}: ${(e as Error).message}`);
     }
     if (this.#shim) this.#setHostOk(true);
+    this.#fetchChunksAhead();
     return rec;
+  }
+
+  /**
+   * host-node.js's chunks (HOST_CHUNKS), fetched once the first Worker has booted and the page is idle, so a process
+   * that first needs one later (offline too) has it from the page: what host-node.js carried before. Not on
+   * constrained devices: there each is fetched when a process first asks for it.
+   */
+  #fetchChunksAhead(): void {
+    if (this.#chunksAhead || constrainedDevice()) return;
+    this.#chunksAhead = true;
+    this.#chunksTimer = setTimeout(() => {
+      this.#chunksTimer = null;
+      const fetchAll = () => {
+        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name).catch(() => {});
+      };
+      const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
+      if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
+      else fetchAll();
+    }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
   }
 
   /** An asset file next to the Worker: only HOST_ASSETS' names, never a URL of the process's. */
@@ -753,8 +1003,15 @@ export class HostExecController implements HostExecSide {
     let p = this.#assets.get(name);
     if (!p) {
       p = (async () => {
-        const res = await fetch(new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)));
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        // Its URL in the error: a deployment that left the file out says which (the log's warning, the process's).
+        const url = new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+        let res: Response;
+        try {
+          res = await fetch(url);
+        } catch (e) {
+          throw new Error(`${url}: ${(e as Error).message}`);
+        }
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
         return new Uint8Array(await res.arrayBuffer());
       })();
       // A failed request is tried again by the next process that asks.
@@ -833,9 +1090,18 @@ export class HostExecController implements HostExecSide {
         return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
       case "guest-which":
         return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
+      case "reserve":
+        return this.#reserve(rec, m.mb, m.what ?? "a host process");
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         return;
+      case "mem": {
+        const mem = (rec.mem ??= { last: null, waiting: new Map() });
+        mem.last = { at: Date.now(), report: m.report };
+        mem.waiting.get(m.id)?.(m.report);
+        mem.waiting.delete(m.id);
+        return;
+      }
       case "trace":
         // WEBPOD_HOST_DIAG's traces are for someone looking into a stuck process: shown as warnings.
         return this.#log(m.text.startsWith("diag ") ? "warn" : "debug", `host-exec [${m.pid}] ${m.text}`);
@@ -859,8 +1125,19 @@ export class HostExecController implements HostExecSide {
       case "unix-close":
         this.#unixConns.delete(m.cid);
         return;
+      case "udp-bind":
+        return void writeCtl(rec.ctl, this.#udp.bind(rec, m));
+      case "udp-close":
+        return this.#udp.close(rec, m.sid);
+      case "udp-send": {
+        const r = this.#udp.route(rec, m);
+        if (r && !r[0].dead) r[0].w.postMessage(r[1], [r[1].data.buffer]);
+        return;
+      }
       case "thread":
         return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
+      case "wasix-thread":
+        return void this.#wasixThread(rec, m).catch((e) => this.#log("warn", `host-exec: the wasm thread of ${rec.pid}: ${(e as Error).message}`));
       case "thread-end": {
         const t = rec.threads?.get(m.tid);
         rec.threads?.delete(m.tid);
@@ -1085,13 +1362,41 @@ export class HostExecController implements HostExecSide {
     );
   }
 
+  /**
+   * A WASIX program's wasm thread (host-exec's wasi-worker.js): a wasi Worker booted with `parent`'s identity and
+   * sessions of its own, started with the port its process sends the program on; it ends with the process (#retire) or
+   * at its thread-end. Not a worker_threads thread: maxThreads does not count it.
+   */
+  async #wasixThread(parent: HostWorker, m: Extract<WorkerToPage, { type: "wasix-thread" }>): Promise<void> {
+    let w: HostWorker;
+    try {
+      w = await this.#boot(parent.identity, undefined, true);
+    } catch (e) {
+      m.port.postMessage({ type: "error", message: (e as Error).message });
+      throw e;
+    }
+    if (parent.dead) return this.#retire(w);
+    (parent.threads ??= new Map()).set(m.tid, w);
+    w.pid = parent.pid;
+    w.ppid = parent.ppid;
+    w.report = (r) => {
+      if (r.type === "error") {
+        this.#log("warn", `host-exec: the wasm thread of ${parent.pid} failed: ${r.message}`);
+        parent.threads?.delete(m.tid);
+        this.#retire(w);
+      }
+    };
+    const o = this.#o;
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true }, [m.port]);
+  }
+
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
   async #child(spec: ChildSpec, port: MessagePort, parent: HostWorker | null, force = false): Promise<void> {
     if (spec.runner === "guest") return this.#guestChild(spec, port);
     await this._acquire(force);
     let w: HostWorker;
     try {
-      w = await this._worker();
+      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true) : await this._worker();
     } catch (e) {
       this._release();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });
@@ -1111,7 +1416,7 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}) };
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
     // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
@@ -1141,12 +1446,15 @@ export class HostExecController implements HostExecSide {
         port,
         guest: this.#guestTable,
         relay: true,
+        ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.detached ? { detached: true } : {}),
+        ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
       },
       [port],
     );
+    if (parent?.dead) outUntaken(spec.outCredit);
   }
 
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
@@ -1169,18 +1477,43 @@ export class HostExecController implements HostExecSide {
     const signal = (sig: Signal) => {
       if (!ended) void this.#signalGroup(p, sig);
     };
+    // Its output goes to the owner OUT_WINDOW ahead of what the owner took (out-ack: a stuck owner's port took the
+    // guest's whole output); an owner that does not say (an older host-exec) gets it as it comes.
+    let ahead = 0, released = false;
+    const credit: (() => void)[] = [];
+    // Once its owner is gone (killed with it, or adopted: _killChildren), its output goes as it comes: nobody to say
+    // it took it.
+    const release = () => {
+      released = true;
+      for (const wake of credit.splice(0)) wake();
+    };
     port.onmessage = ({ data }) => {
-      const x = data as { type: string; data?: Uint8Array; signal?: string };
-      if (x.type === "stdin" && x.data) stdinChain = stdinChain.then(() => stdin.write(x.data!)).catch(() => {});
+      const x = data as { type: string; data?: Uint8Array; signal?: string; bytes?: number; ack?: boolean };
+      // (ack: the owner's write waits until this one is the guest's)
+      if (x.type === "stdin" && x.data)
+        stdinChain = stdinChain
+          .then(() => stdin.write(x.data!))
+          .catch(() => {})
+          .then(() => {
+            if (x.ack && !ended) port.postMessage({ type: "stdin-ack" });
+          });
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
       else if (x.type === "kill") signal(signalName(x.signal));
+      else if (x.type === "out-ack") {
+        ahead -= x.bytes ?? 0;
+        for (const wake of credit.splice(0)) wake();
+      }
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: signal, ...(spec.detached ? { detached: true } : {}) });
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => (release(), signal(sig)), untaken: release, ...(spec.detached ? { detached: true } : {}) });
+    // An owner that acknowledges its output (outAcks) waits for its stdin writes too, once told they are acknowledged.
+    if (spec.outAcks) port.postMessage({ type: "acks" });
     if (this.#gone.delete(spec.pid)) signal("SIGKILL");
     const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
       for (const reader = s.getReader(); ;) {
+        while (spec.outAcks && ahead >= OUT_WINDOW && !released) await new Promise<void>((r) => credit.push(r));
         const { done, value } = await reader.read();
         if (done) return;
+        ahead += value.length;
         port.postMessage({ type: "out", fd, data: value });
       }
     };
@@ -1192,6 +1525,7 @@ export class HostExecController implements HostExecSide {
           port.postMessage({ type: "exit", code: st.code, signal: st.signal });
         },
         (e) => {
+          release();
           // The agent restarted: the session that ran it killed it.
           if (e instanceof WebPodError && e.code === "AGENT_RESTARTED") return void port.postMessage({ type: "exit", code: null, signal: "SIGKILL" });
           // It never started: its output may never end.
@@ -1371,6 +1705,15 @@ export class HostExecController implements HostExecSide {
 
 const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
 
+/** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
+function wasiWorkerUrl(workerUrl: string): string {
+  try {
+    return new URL("wasi-worker.js", new URL(workerUrl, globalThis.location?.href)).href;
+  } catch {
+    return workerUrl.replace(/[^/]*$/, "wasi-worker.js");
+  }
+}
+
 const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
 
 /**
@@ -1415,7 +1758,7 @@ function base64(u: Uint8Array): string {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
@@ -1481,7 +1824,9 @@ class HostProcess implements BackendProcess {
   readonly #req: BackendSpawnRequest;
   readonly #argv: string[];
   readonly #pidValue: number;
-  readonly #out: [ReadableStreamDefaultController<Uint8Array> | null, ReadableStreamDefaultController<Uint8Array> | null] = [null, null];
+  /** Its stdout and stderr: a pipe's, what the Worker wrote taken once it is read (its StartMessage.outCredit). */
+  readonly #out: [ProcessOutput, ProcessOutput] = [new ProcessOutput(), new ProcessOutput()];
+  readonly #credit = outCredit();
   readonly #pipe: SharedArrayBuffer;
   readonly #writer: PipeWriter;
   #resolveExit!: (s: ExitStatus) => void;
@@ -1503,8 +1848,8 @@ class HostProcess implements BackendProcess {
     const o = c._options();
     this.#pipe = createPipe(o.stdinBytes ?? 1 << 16);
     this.#writer = new PipeWriter(this.#pipe);
-    this.stdout = new ReadableStream({ start: (ctrl) => void (this.#out[0] = ctrl) });
-    this.stderr = new ReadableStream({ start: (ctrl) => void (this.#out[1] = ctrl) });
+    this.stdout = this.#out[0].stream;
+    this.stderr = this.#out[1].stream;
     this.stdin = new WritableStream({
       write: (chunk) => this.#writeStdin(chunk),
       close: () => this.#closeStdin(),
@@ -1531,7 +1876,7 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
@@ -1541,8 +1886,10 @@ class HostProcess implements BackendProcess {
 
   #onReport(m: WorkerToPage): void {
     if (this.#state !== "running") return;
-    if (m.type === "out") this.#out[m.fd - 1]?.enqueue(m.data);
-    else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
+    if (m.type === "out") {
+      const n = m.data.length;
+      this.#out[m.fd - 1]?.push(m.data, () => outTaken(this.#credit, n));
+    } else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
     else if (m.type === "fallback") {
       if (m.rerun && this.#replay) this.#toGuest(m.reason);
       else this.#fail(m.reason);
@@ -1559,7 +1906,7 @@ class HostProcess implements BackendProcess {
     try {
       p = c._backend().spawn(this.#req);
     } catch (e) {
-      this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+      this.#out[1].push(te.encode(`webpod: ${(e as Error).message}\n`));
       return this.#finish({ code: 127, signal: null });
     }
     this.#guest = p;
@@ -1572,7 +1919,7 @@ class HostProcess implements BackendProcess {
       for (const r = s.getReader(); ;) {
         const { done, value } = await r.read();
         if (done) return;
-        this.#out[i]?.enqueue(value);
+        await new Promise<void>((took) => this.#out[i].push(value, took));
       }
     };
     const outs = Promise.all([pump(p.stdout, 0), pump(p.stderr, 1)]).catch(() => {});
@@ -1582,7 +1929,7 @@ class HostProcess implements BackendProcess {
         this.#finish(st);
       },
       (e) => {
-        this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+        this.#out[1].push(te.encode(`webpod: ${(e as Error).message}\n`));
         this.#finish({ code: 127, signal: null });
       },
     );
@@ -1593,7 +1940,7 @@ class HostProcess implements BackendProcess {
   /** A runtime fallback after visible effects: cannot rerun. */
   #fail(reason: string): void {
     this.#c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
-    this.#out[1]?.enqueue(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
+    this.#out[1].push(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
     this.#finish({ code: EXIT_FALLBACK, signal: null });
   }
 
@@ -1601,13 +1948,7 @@ class HostProcess implements BackendProcess {
     if (this.#state === "done") return;
     this.#state = "done";
     this.#end();
-    for (const ctrl of this.#out) {
-      try {
-        ctrl?.close();
-      } catch {
-        // already closed or errored
-      }
-    }
+    for (const o of this.#out) o.end();
     this.#writer.close();
     this.#c._unregister(this.#pidValue);
     this.#resolveExit(status);
@@ -1656,3 +1997,70 @@ class HostProcess implements BackendProcess {
     // No tty on the host (pty requests run in the guest).
   }
 }
+
+/**
+ * The pod's host UDP ports (host-exec's src/udp-socket.js udpPorts, the same rules): a socket bound to the wildcard or
+ * the loopback of its family (else EADDRNOTAVAIL), port 0 an ephemeral one (Linux's 32768 to 60999), a port taken
+ * EADDRINUSE unless both have SO_REUSEADDR; a datagram goes to the socket bound to its address before one bound to the
+ * wildcard, the last bound of several, a dual-stack socket's IPv4 senders IPv4-mapped. A sid is its owner's only (another
+ * Worker's close or send of it does nothing), and only the loopback is delivered to, whatever a Worker sends.
+ */
+class UdpPorts<O> {
+  readonly #sockets = new Map<number, { sid: number; owner: O; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }>();
+  #next = 0;
+
+  bind(owner: O, m: { family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }): UdpBindResult {
+    const { family, address, reuse, v6only } = m;
+    const bindable = family === 4 ? address === "0.0.0.0" || /^127\.\d+\.\d+\.\d+$/.test(address) : address === "::" || address === "::1";
+    if (!bindable) return { error: -99 };
+    let port = m.port;
+    if (port === 0) {
+      for (let i = 0; i < 1000 && (port === 0 || this.#taken(family, address, port, v6only, false)); i++) port = 32768 + Math.floor(Math.random() * 28232);
+      if (this.#taken(family, address, port, v6only, false)) return { error: -98 };
+    } else if (this.#taken(family, address, port, v6only, reuse)) return { error: -98 };
+    const sid = ++this.#next;
+    this.#sockets.set(sid, { sid, owner, family, address, port, reuse: !!reuse, v6only: !!v6only });
+    return { sid, port };
+  }
+
+  close(owner: O, sid: number): void {
+    if (this.#sockets.get(sid)?.owner === owner) this.#sockets.delete(sid);
+  }
+
+  gone(owner: O): void {
+    for (const [sid, s] of this.#sockets) if (s.owner === owner) this.#sockets.delete(sid);
+  }
+
+  route(owner: O, m: { sid: number; address: string; port: number; data: Uint8Array }): [O, UdpToWorker] | null {
+    const from = this.#sockets.get(m.sid);
+    if (from?.owner !== owner || !loopback(m.address)) return null;
+    const all = [...this.#sockets.values()].filter((s) => s.port === m.port && this.#takes(s, m.address));
+    const to = all.filter((s) => !wildcard(s.address)).at(-1) ?? all.at(-1);
+    if (!to) return null;
+    let src = wildcard(from.address) ? (isV4(m.address) ? "127.0.0.1" : v4Part(m.address) ? "::ffff:127.0.0.1" : "::1") : from.address;
+    if (to.family === 6 && isV4(src)) src = `::ffff:${src}`;
+    return [to.owner, { type: "udp-message", sid: to.sid, data: m.data, from: { address: src, family: to.family, port: from.port } }];
+  }
+
+  #taken(family: 4 | 6, address: string, port: number, v6only: boolean, reuse: boolean): boolean {
+    for (const s of this.#sockets.values()) {
+      if (s.port !== port || (reuse && s.reuse)) continue;
+      if (s.family === family ? s.address === address || wildcard(s.address) || wildcard(address) : s.family === 6 ? s.address === "::" && !s.v6only : address === "::" && !v6only) return true;
+    }
+    return false;
+  }
+
+  #takes(s: { family: 4 | 6; address: string; v6only: boolean }, dest: string): boolean {
+    const d4 = v4Part(dest);
+    if (s.family === 4) return d4 !== null && (s.address === d4 || s.address === "0.0.0.0");
+    if (d4 !== null && isV4(dest)) return s.address === "::" && !s.v6only;
+    return s.address === dest || s.address === "::";
+  }
+}
+
+const isV4 = (a: string) => !a.includes(":");
+/** The pod's loopback, where host processes' UDP goes (host-exec's udp-socket.js loopback). */
+const loopback = (a: string) => /^127\.\d+\.\d+\.\d+$/.test(a) || a === "::1" || /^::ffff:127\.\d+\.\d+\.\d+$/i.test(a);
+const wildcard = (a: string) => a === "0.0.0.0" || a === "::";
+/** An address's IPv4 part (127.0.0.1 of ::ffff:127.0.0.1), or null for IPv6. */
+const v4Part = (a: string): string | null => (isV4(a) ? a : (/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(a)?.[1] ?? null));

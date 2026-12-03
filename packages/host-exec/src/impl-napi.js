@@ -8,13 +8,12 @@
 import { impls } from "./impls.js";
 import { NAPI, NAPI_THREADS_AHEAD, NAPI_THREADS_NODE, PASSWORD_HASH, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
-import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
-import { nodeSqlite3Binding } from "./impl-node-sqlite3.js";
-import { extractZipBinding } from "./impl-extract-zip.js";
-import { argon2Binding, bcryptBinding } from "./impl-password-hash.js";
-import { lmdbBinding } from "./impl-lmdb.js";
-import { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding } from "./impl-parcel.js";
-import { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding } from "./impl-sharp.js";
+import { guestLoads } from "./guest-elf.js";
+// The bindings written here (impl-better-sqlite3.js, impl-lmdb.js, ...) are chunks, loaded when first used (lazy.js).
+import { lazy } from "./lazy.js";
+
+// @img/sharp-wasm32's version, which sharp 0.32's binding is on (impl-sharp.js), and the emnapi runtime it needs.
+const SHARP_WASM_VERSION = "0.33.5", SHARP_WASM_RUNTIME = "1.2.0";
 
 // lmdb's addon (substitutes.js NAPI), and a copy of one by its name (impl-lmdb.js): the versions its binding is.
 const LMDB_COPY = /\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/;
@@ -114,9 +113,36 @@ impls.process_methods = (ctx, b, ref) => {
   // (electron's postinstall loads @electron-internal/extract-zip, a napi-rs binding with no wasm build: "Cannot find
   // native binding", npm install exit 1). A program's own require of such an addon keeps the error (ws, piscina and
   // others load optional addons that way and carry on without them).
+  const installScript = () => /^(?:pre|post)?install$/.test(ctx.host.env?.npm_lifecycle_event ?? "");
   const unavailable = (filename, why) => {
-    if (/^(?:pre|post)?install$/.test(ctx.host.env?.npm_lifecycle_event ?? "")) ctx.host.forceFallback?.("native addon " + filename + " (" + why + ") in an install script");
+    if (installScript()) ctx.host.forceFallback?.("native addon " + filename + " (" + why + ") in an install script");
     return fail(filename, why);
+  };
+  // node-gyp-build's install test: node-gyp-build-test and node-gyp-build-optional-packages-test (bufferutil,
+  // utf-8-validate, msgpackr-extract, ...) require the prebuild their package's loader picks for this platform, to see
+  // that it loads, and nothing else. When regular node in the guest loads the one it picks there (guest-elf.js says so
+  // from the file), the test passes here as it does there, on an empty stand-in for the addon's exports, instead of
+  // running again in the guest (a guest node: about 700 engine JIT modules and 10 s of an npm ci). A package's own test
+  // (package.json prebuild.test, which may use the addon) goes on to the guest.
+  const loadTest = (filename) => {
+    if (!installScript()) return false;
+    const main = ctx.process.argv[1], cwd = ctx.process.cwd().replace(/\/$/, "");
+    let real = null;
+    try { real = main && vfs.realpath(main.startsWith("/") ? main : cwd + "/" + main); } catch {}
+    if (!/\/node_modules\/node-gyp-build(?:-optional-packages)?\/build-test\.js$/.test(real ?? "")) return false;
+    if (readJson(cwd + "/package.json")?.prebuild?.test) return false;
+    // The prebuild the guest's node picks: node-gyp-build's choice, from a copy of its module that takes the guest's
+    // libc, musl, as node-gyp-build-optional-packages' detect-libc does here (node-gyp-build 4.x asks
+    // /etc/alpine-release, which host processes have not: a glibc or untagged prebuild where the guest's is musl's).
+    // None (no build for it) fails the test there too: the guest says.
+    const env = ctx.process.env, libc = Object.prototype.hasOwnProperty.call(env, "LIBC");
+    let pick = null;
+    if (!libc) env.LIBC = "musl";
+    try {
+      const gyp = dirOf(real) + "/node-gyp-build.js";
+      pick = nodeLoader(() => compilePatched(ctx, Module(), gyp, readText(gyp))).path(cwd);
+    } catch {} finally { if (!libc) delete env.LIBC; }
+    try { return !!pick && guestLoads(ctx.requireBuiltin("fs").readFileSync(pick)); } catch { return false; }
   };
   // How a napi-rs substitute runs its wasm threads (NAPI_THREADS): WEBPOD_NAPI_THREADS=web|node for all of them.
   const threadsOf = (pkg) => ctx.host.env.WEBPOD_NAPI_THREADS || (NAPI_THREADS_NODE.includes(pkg) ? "node" : "web");
@@ -135,14 +161,19 @@ impls.process_methods = (ctx, b, ref) => {
   };
   out.dlopen = (module, filename) => {
     const sub = substituteOf(filename);
+    if (sub.reason && loadTest(filename)) {
+      ctx.host.trace?.("napi", filename + " -> a stand-in: node-gyp-build's install test (the guest's node loads it)");
+      module.exports = {};
+      return;
+    }
     if (sub.reason) throw unavailable(filename, sub.reason);
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
-    if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
+    if (sub.loader === "better-sqlite3") { module.exports = lazy("better-sqlite3").betterSqlite3Binding(ctx, sub.version); return; }
     if (sub.loader === "sqlite3") {
       // 6.x is 5.1.7 with newer dependencies (the same lib/ and src/).
       if (!/^[56]\./.test(sub.version ?? "")) throw fail(filename, "sqlite3 " + sub.version + "'s binding (5.x and 6.x only)");
-      module.exports = nodeSqlite3Binding(ctx);
+      module.exports = lazy("node-sqlite3").nodeSqlite3Binding(ctx);
       return;
     }
     // nx's own wasm32-wasi build.
@@ -154,7 +185,7 @@ impls.process_methods = (ctx, b, ref) => {
       catch (e) { if (e?.webpodSubstitute) throw fail(filename, e.message); throw e; }
       return;
     }
-    if (sub.loader === "extract-zip") { module.exports = extractZipBinding(ctx); return; }
+    if (sub.loader === "extract-zip") { module.exports = lazy("extract-zip").extractZipBinding(ctx); return; }
     if (sub.loader === "bcrypt" || sub.loader === "argon2") {
       const [major, minor] = String(sub.version).split(".").map(Number);
       if (sub.loader === "argon2" && !(major > 0 || minor >= 40)) throw fail(filename, "argon2 " + sub.version + "'s binding (0.40 and up only)");
@@ -168,6 +199,7 @@ impls.process_methods = (ctx, b, ref) => {
       const entry = dir + "/" + (use.entry ?? readJson(dir + "/package.json")?.main);
       ctx.host.trace?.("napi", filename + " -> " + entry);
       try {
+        const { bcryptBinding, argon2Binding } = lazy("password-hash");
         module.exports = sub.loader === "bcrypt" ? bcryptBinding(ctx, Module()._load(entry, null, false), readText(entry)) : argon2Binding(ctx, loadNapiRs(ctx, Module(), entry, readText, readJson, false));
       } catch (e) {
         if (e?.webpodSubstitute) throw fail(filename, e.message);
@@ -188,14 +220,14 @@ impls.process_methods = (ctx, b, ref) => {
       if (!src.includes(require) || !src.includes(compile)) throw fail(filename, "@img/sharp-wasm32 " + SHARP_WASM_VERSION + "'s loader is not the one host mode knows");
       ctx.host.trace?.("napi", filename + " -> " + path);
       globalThis[Symbol.for("webpod.napi.module")] = (read) => wasmModuleOf(ctx, wasmPkg.dir + "/lib/sharp-wasm32.node.wasm", read);
-      module.exports = sharp032Binding(ctx, pj.config?.libvips, nodeLoader(() => compilePatched(ctx, Module(), path, src.replace(require, "require(" + JSON.stringify(runtime.dir) + ")").replace(compile, 'module=globalThis[Symbol.for("webpod.napi.module")](()=>getBinarySync(file));'))));
+      module.exports = lazy("sharp").sharp032Binding(ctx, pj.config?.libvips, nodeLoader(() => compilePatched(ctx, Module(), path, src.replace(require, "require(" + JSON.stringify(runtime.dir) + ")").replace(compile, 'module=globalThis[Symbol.for("webpod.napi.module")](()=>getBinarySync(file));'))));
       return;
     }
-    if (sub.loader === "parcel-fs-search") { module.exports = parcelFsSearchBinding(ctx); return; }
-    if (sub.loader === "parcel-hash") { module.exports = parcelHashBinding(ctx); return; }
+    if (sub.loader === "parcel-fs-search") { module.exports = lazy("parcel").parcelFsSearchBinding(ctx); return; }
+    if (sub.loader === "parcel-hash") { module.exports = lazy("parcel").parcelHashBinding(ctx); return; }
     if (sub.loader === "parcel-source-map") {
       const js = filename.replace(/\/parcel_sourcemap_node\/artifacts\/[^/]+$/, "/parcel_sourcemap_wasm/dist-node/parcel_sourcemap_wasm.js");
-      module.exports = parcelSourceMapBinding(ctx, loadWasmBindgen(ctx, Module(), js, readText, "parcel_sourcemap_wasm_bg.wasm"));
+      module.exports = lazy("parcel").parcelSourceMapBinding(ctx, loadWasmBindgen(ctx, Module(), js, readText, "parcel_sourcemap_wasm_bg.wasm"));
       return;
     }
     // lmdb: the binding of 2.5.x, 2.8.x and 3.0 to 3.5 (the versions whose JS it knows); another one goes to the guest.
@@ -204,7 +236,7 @@ impls.process_methods = (ctx, b, ref) => {
         ctx.host.forceFallback?.("lmdb " + sub.version + "'s native addon");
         throw fail(filename, "lmdb " + (sub.version ?? "of an unknown version") + ": host mode has the binding of lmdb 2.5.0-2.5.5, 2.8.x and 3.0-3.5");
       }
-      module.exports = lmdbBinding(ctx, sub.version);
+      module.exports = lazy("lmdb").lmdbBinding(ctx, sub.version);
       return;
     }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the

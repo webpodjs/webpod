@@ -21,7 +21,9 @@ try {
     const r = await host.run({ argv: ["/usr/local/bin/node", ...c.args.map((a) => a.replaceAll("$NPM", "/usr/local/lib/node_modules/npm").replaceAll("$COREPACK", "/usr/local/lib/node_modules/corepack"))], env, cwd: "/workspace/app", timeoutMs: c.timeoutMs ?? 10 * 60 * 1000 });
     // WEBPOD_HOST_STATS=1 in a command's env: its processes' stats traces (src/worker.js reportStats).
     const stats = c.env?.WEBPOD_HOST_STATS ? host.traces.splice(0).filter((t) => / stats /.test(t)) : (host.traces.length = 0, undefined);
-    results.push({ name: c.name, code: r.code, signal: r.signal, ms: r.ms, stdout: r.stdout, stderr: r.stderr.length > 12000 && !c.verbose ? r.stderr.slice(0, 6000) + "\n[...]\n" + r.stderr.slice(-6000) : r.stderr, fallback: r.fallback, stats });
+    // live: the Workers it left running (a child ends with its parent).
+    const live = host.live();
+    results.push({ name: c.name, code: r.code, signal: r.signal, ms: r.ms, stdout: r.stdout, stderr: r.stderr.length > 12000 && !c.verbose ? r.stderr.slice(0, 6000) + "\n[...]\n" + r.stderr.slice(-6000) : r.stderr, fallback: r.fallback, stats, live });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
     console.log("[project] " + c.name + ": exit " + r.code + ", " + r.ms + " ms");
   }

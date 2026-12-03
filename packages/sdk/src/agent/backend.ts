@@ -2,7 +2,8 @@ import { WebPodError } from "../errors.js";
 import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import type { AgentRestart, BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
-import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import { hiddenNote, progressTimeout, visibleDeadline, visibleTimeout } from "../timers.js";
+import { ProcessOutput } from "../output.js";
 import { AgentFs, errnoError } from "./fs.js";
 import {
   DEFAULT_WINDOW,
@@ -49,6 +50,11 @@ export interface AgentBackendOptions {
   resume?: boolean;
   /** Milliseconds to wait for the agent's hello (visible time: a hidden page pauses it). Default 30000. */
   helloTimeoutMs?: number;
+  /**
+   * Downloads the hello waits for (a cold boot's image reads, the FS Worker's): past helloTimeoutMs it waits on
+   * until they make no progress for stallMs.
+   */
+  helloDownloads?: { stallMs: number; worker: { readonly downloaded: number; onDownload(listener: () => void): () => void } };
   /**
    * Called before each spawn; when it returns a promise, the spawn (and what the process is sent
    * meanwhile, such as stdin) waits for it, failed or not. The engine backend passes the shared
@@ -165,57 +171,14 @@ class Deferred<T> {
   }
 }
 
-/** Output of one stream: chunks are acked to the agent only when the consumer reads them. */
-class OutputQueue {
-  readonly stream: ReadableStream<Uint8Array>;
-  #chunks: Uint8Array[] = [];
-  #ended = false;
-  #error: unknown;
-  #wake: (() => void) | undefined;
-
-  constructor(ack: (bytes: number) => void) {
-    this.stream = new ReadableStream<Uint8Array>(
-      {
-        pull: async (controller) => {
-          while (this.#chunks.length === 0 && !this.#ended) await new Promise<void>((r) => (this.#wake = r));
-          const chunk = this.#chunks.shift();
-          if (chunk) {
-            controller.enqueue(chunk);
-            ack(chunk.length);
-          } else if (this.#error !== undefined) controller.error(this.#error);
-          else controller.close();
-        },
-        cancel: () => {
-          // Keep the guest flowing when nobody reads: ack everything from now on.
-          for (const c of this.#chunks) ack(c.length);
-          this.#chunks = [];
-          this.#ended = true;
-          this.push = (c) => ack(c.length);
-        },
-      },
-      { highWaterMark: 0 },
-    );
-  }
-
-  push(chunk: Uint8Array): void {
-    this.#chunks.push(chunk);
-    this.#wake?.();
-  }
-
-  end(error?: unknown): void {
-    this.#ended = true;
-    this.#error = error;
-    this.#wake?.();
-  }
-}
-
 class AgentProcess implements BackendProcess {
   readonly pid: Promise<number>;
   readonly stdin: WritableStream<Uint8Array>;
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr: ReadableStream<Uint8Array>;
   readonly exit: Promise<ExitStatus>;
-  readonly out: [OutputQueue, OutputQueue];
+  /** Its output: each chunk acknowledged to the agent once it is read. */
+  readonly out: [ProcessOutput, ProcessOutput] = [new ProcessOutput(), new ProcessOutput()];
   readonly #pid = new Deferred<number>();
   readonly #exit = new Deferred<ExitStatus>();
   #unacked = 0;
@@ -229,10 +192,6 @@ class AgentProcess implements BackendProcess {
   ) {
     this.pid = this.#pid.promise;
     this.exit = this.#exit.promise;
-    const ack = (stream: OutputStreamId) => (bytes: number) => {
-      if (!this.#done) void this.send({ type: "outputAck", id, stream, bytes }).catch(() => {});
-    };
-    this.out = [new OutputQueue(ack(1)), new OutputQueue(ack(2))];
     this.stdout = this.out[0].stream;
     this.stderr = this.out[1].stream;
     if (pty) this.out[1].end();
@@ -261,6 +220,10 @@ class AgentProcess implements BackendProcess {
     for (const w of this.#creditWaiters.splice(0)) w();
   }
 
+  #ack(stream: OutputStreamId, bytes: number): void {
+    if (!this.#done) void this.send({ type: "outputAck", id: this.id, stream, bytes }).catch(() => {});
+  }
+
   handle(msg: GuestMsg): void {
     switch (msg.type) {
       case "spawned":
@@ -271,9 +234,11 @@ class AgentProcess implements BackendProcess {
         this.fail(err);
         break;
       }
-      case "output":
-        this.out[msg.stream - 1].push(msg.data);
+      case "output": {
+        const { stream, data } = msg;
+        this.out[stream - 1].push(data, () => this.#ack(stream, data.length));
         break;
+      }
       case "stdinAck":
         this.#unacked -= msg.bytes;
         this.#wakeWriters();
@@ -307,6 +272,32 @@ class AgentProcess implements BackendProcess {
 }
 
 /** Connects to a guest agent over `transport` and waits for its hello. */
+/**
+ * The hello's deadline: helloTimeoutMs of visible time; with downloads it waits for, on past it until they make no
+ * progress for their stallMs (a cold boot on a slow network reads the image as it goes).
+ */
+function helloWait(ms: number, downloads: AgentBackendOptions["helloDownloads"]): { promise: Promise<never>; cancel: () => void } {
+  if (!downloads) return visibleDeadline(ms, (note) => new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}`));
+  const { worker, stallMs } = downloads;
+  const from = worker.downloaded;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<never>((_, r) => (reject = r));
+  const watch = progressTimeout(ms, stallMs, (hidden) => {
+    unsubscribe();
+    const got = worker.downloaded - from;
+    const note = got > 0 ? ` (the FS Worker downloaded ${(got / 1e6).toFixed(1)} MB meanwhile, nothing for the last ${Math.round(stallMs / 1000)} s)` : "";
+    reject(new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}${hiddenNote(hidden)}`));
+  });
+  const unsubscribe = worker.onDownload(watch.progress);
+  return {
+    promise,
+    cancel: () => {
+      watch.cancel();
+      unsubscribe();
+    },
+  };
+}
+
 export async function createAgentBackend(options: AgentBackendOptions): Promise<AgentBackend> {
   const writer = options.transport.writable.getWriter();
   const reader = options.transport.readable.getReader();
@@ -652,7 +643,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   // make the agent drop processes the new session already started. (An agent that restarts its
   // session on its own says hello anyway.)
   if (options.resume) void send({ type: "resume" }).catch(() => {});
-  const helloDeadline = visibleDeadline(options.helloTimeoutMs ?? 30000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}`));
+  const helloDeadline = helloWait(options.helloTimeoutMs ?? 30000, options.helloDownloads);
   const agent = await Promise.race([hello.promise, helloDeadline.promise]).finally(helloDeadline.cancel);
   await answer(agent);
 

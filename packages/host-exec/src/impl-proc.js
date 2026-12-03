@@ -15,7 +15,7 @@ Object.assign(impls, {
     if (!ctx.TCPStreamBase) ctx.internalBinding("tcp_wrap");
     const StreamBase = ctx.TCPStreamBase;
     const later = (f) => ctx.loop.later(f);
-    const UV_EOF = -4095, UV_ENOTSUP = -95, UV_EINVAL = -22;
+    const UV_EOF = -4095, UV_ENOTSUP = -95, UV_EINVAL = -22, UV_EPIPE = -32;
     let ownerSymbol;
     // Why a connection was refused, in its error's message (net's afterConnect made it; it is emitted later).
     const noteError = (handle, note) => {
@@ -44,6 +44,17 @@ Object.assign(impls, {
       }
       // Wired by Process.spawn: this pipe is the parent's end of the child's fd.
       attach(child, fd) { this.child = child; this.fdNo = fd; }
+      // A child's bytes, and what tells it they were taken: when they reach the program, as a pipe's reader takes
+      // them; a closed pipe's go nowhere, at once.
+      deliver(item, took) {
+        if (took) { if (this.closed) return took(item.length); (this.takers ??= new Map()).set(item, took); }
+        super.deliver(item);
+      }
+      emitRead(item) {
+        super.emitRead(item);
+        const took = this.takers?.get(item);
+        if (took) { this.takers.delete(item); took(item.length); }
+      }
       ref() { this.refd = true; this.live(); }
       unref() { this.refd = false; this.live(); }
       hasRef() { return this.refd; }
@@ -63,7 +74,18 @@ Object.assign(impls, {
       }
       sink(bytes, req) {
         if (this.sock) return this.sockWrite(bytes, req);
-        if (this.ipc) this.ipc.write(bytes); else if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(this.fdNo, bytes);
+        if (this.ipc) this.ipc.write(bytes); else if (this.stdio) ctx.host.write(this.fdNo, bytes);
+        else {
+          // The child's stdin or fd 3 and up: done once it is in the pipe (the program's stream waits, as for a pipe
+          // the reader does not empty), at once when the child's end takes it at once (a guest child's).
+          const done = this.child.write(this.fdNo, bytes);
+          if (!done) return false;
+          this.pending++; this.live();
+          this.writeQueueSize += bytes.length;
+          const end = (status) => { this.pending--; this.writeQueueSize -= bytes.length; this.live(); ctx.loop.callback(() => req?.oncomplete?.(status)); };
+          done.then(() => end(0), () => end(UV_EPIPE));
+          return true;
+        }
       }
       // A unix socket's write: done at once, or held for the window (an async write, in writeQueueSize meanwhile).
       sockWrite(bytes, req) {
@@ -105,6 +127,8 @@ Object.assign(impls, {
       close(cb) {
         if (this.closed) return;
         this.closed = true; this.live();
+        // What the child sent that the program never read goes nowhere: taken.
+        if (this.takers) { for (const [item, took] of this.takers) took(item.length); this.takers.clear(); }
         this.ipc?.end();
         // A pipe at fd 3 and up closed ends it for the other side too, as a socketpair end's close: the child's reads, or (in
         // the child) the parent's (fd-end).
@@ -199,7 +223,8 @@ Object.assign(impls, {
         const ipc = (options.stdio ?? []).find((s) => s.ipc)?.handle ?? null;
         if (stdio.includes(null)) throw ctx.unsupported?.("child process stdio of this kind (a stream or fd that is not this process's stdio)") ?? new Error("unsupported child stdio");
         const child = host().spawn({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env: env(options.envPairs), stdio, detached: !!options.detached }, {
-          ondata: (fd, bytes) => ctx.loop.callback(() => pipes[fd]?.deliver(bytes)),
+          // (took: what the child is told this process took, once the program has it)
+          ondata: (fd, bytes, took) => ctx.loop.callback(() => (pipes[fd] ? pipes[fd].deliver(bytes, took) : took?.(bytes.length))),
           onend: (fd) => ctx.loop.callback(() => pipes[fd]?.deliver(-4095)),
           // The child closed its end of a pipe at fd 3 and up: this side's writes fail with EPIPE.
           onclosed: (fd) => ctx.loop.callback(() => { if (pipes[fd]) pipes[fd].peerClosed = true; }),

@@ -2,10 +2,12 @@
 // Environment-agnostic: the file system and stdio are injected, so the same code runs in a page
 // Worker (backend: 9P session on the FS Worker / agent slow path) and natively in node (backend:
 // node:fs, used to benchmark the shim itself). Paths seen by the program are guest paths.
+// Its fds are open file descriptions: a dup shares one, the last close of it
+// closes it; wasix-lite.js's imports (fd_dup, fd_pipe, ...) use them through core.
 
 const E = { SUCCESS: 0, ACCES: 2, AGAIN: 6, BADF: 8, BUSY: 10, EXIST: 20, FBIG: 22, INVAL: 28, IO: 29,
-  ISDIR: 31, LOOP: 32, MFILE: 33, MLINK: 34, NAMETOOLONG: 37, NOENT: 44, NOMEM: 48, NOSPC: 51, NOSYS: 52,
-  NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTTY: 59, NXIO: 60, PERM: 63, PIPE: 64, RANGE: 68, ROFS: 69, SPIPE: 70, XDEV: 75 };
+  INTR: 27, ISDIR: 31, LOOP: 32, MFILE: 33, MLINK: 34, NAMETOOLONG: 37, NOENT: 44, NOMEM: 48, NOSPC: 51, NOSYS: 52,
+  NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTTY: 59, NXIO: 60, PERM: 63, PIPE: 64, RANGE: 68, ROFS: 69, SPIPE: 70, SRCH: 71, XDEV: 75 };
 const CODES = { EACCES: E.ACCES, EAGAIN: E.AGAIN, EBADF: E.BADF, EBUSY: E.BUSY, EEXIST: E.EXIST, EFBIG: E.FBIG,
   EINVAL: E.INVAL, EIO: E.IO, EISDIR: E.ISDIR, ELOOP: E.LOOP, EMFILE: E.MFILE, EMLINK: E.MLINK,
   ENAMETOOLONG: E.NAMETOOLONG, ENOENT: E.NOENT, ENOMEM: E.NOMEM, ENOSPC: E.NOSPC, ENOSYS: E.NOSYS,
@@ -13,11 +15,15 @@ const CODES = { EACCES: E.ACCES, EAGAIN: E.AGAIN, EBADF: E.BADF, EBUSY: E.BUSY, 
   EPERM: E.PERM, EPIPE: E.PIPE, ERANGE: E.RANGE, EROFS: E.ROFS, ESPIPE: E.SPIPE, EXDEV: E.XDEV };
 const FT = { unknown: 0, block: 1, char: 2, dir: 3, file: 4, socket: 6, symlink: 7, fifo: 0 };
 const ALL_RIGHTS = 0x1fffffffn;
+// poll_oneoff on several pipes: the slice each gets by turns.
+const POLL_SLICE_MS = 5;
 // A terminal's or a pipe's: without FD_SEEK and FD_TELL (wasi-libc's isatty: a character device that does not seek).
 const STREAM_RIGHTS = ALL_RIGHTS & ~0x24n;
+// FD_READ, FD_WRITE, FD_READDIR: what wasi-libc's fcntl(F_GETFL) reads O_RDONLY, O_WRONLY and O_RDWR from.
+const RIGHT_READ = 0x2n, RIGHT_WRITE = 0x40n, RIGHT_READDIR = 0x4000n;
 
 export class WasiExit extends Error {
-  constructor(code) { super("exit " + code); this.code = code; }
+  constructor(code, signal = null) { super(signal ? "signal " + signal : "exit " + code); this.code = code; this.signal = signal; }
 }
 
 function errno(e) {
@@ -54,29 +60,44 @@ function join(dir, p) {
  * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" alone, and
  * o.cwd as $PWD: p1 has no current directory, wasi-libc starts at "/"; with "." preopened too it takes an absolute path
  * for one below "." (both are "" to it))
+ * @param {object} [o.hooks] wasix-lite.js's, read at each call: afterCall() after every import (its signals), onPipe() at
+ *   a write to a pipe whose reader is gone (SIGPIPE; the write fails with EPIPE if the program goes on)
  */
 export function createWasi(o) {
-  let mem;
+  let mem, instance = null;
+  let cwd = o.cwd ?? "/";
   const u8 = () => new Uint8Array(mem.buffer);
   const dv = () => new DataView(mem.buffer);
   // A copy: TextDecoder rejects views of shared memory (wasi-threads).
   const str = (p, n) => dec.decode(u8().slice(p, p + n));
+  // fd -> { d, cloexec, pre }: d its open file description, shared by the fds a dup made of one (d.refs) and closed
+  // with the last of them: stdio { n } (the process's fd n), dir { path }, file { h, pos, append, ... }, pipe { r, w }
+  // (wasix-lite.js's fd_pipe: a PipeReader or a PipeWriter). Flags of the description: append, nonblock.
   const fds = new Map();
-  fds.set(0, { kind: "stdio", n: 0 });
-  fds.set(1, { kind: "stdio", n: 1 });
-  fds.set(2, { kind: "stdio", n: 2 });
+  const install = (fd, d, extra) => { d.refs = (d.refs ?? 0) + 1; fds.set(fd, { d, cloexec: false, ...extra }); return fd; };
+  const release = (d) => {
+    if (--d.refs > 0) return;
+    if (d.kind === "file") o.fs.close(d.h);
+    else if (d.kind === "pipe") { d.r?.close(); d.w?.close(); }
+  };
+  /** The fd's entry out of the table, its description released. */
+  const drop = (fd) => { const e = fds.get(fd); if (!e) return false; fds.delete(fd); release(e.d); return true; };
+  /** The lowest fd not in use from min on (dup, pipe), as POSIX allocates them. */
+  const lowest = (min = 0) => { let fd = min; while (fds.has(fd)) fd++; return fd; };
+  for (let n = 0; n < 3; n++) install(n, { kind: "stdio", n });
   // fd 3 = "/", and the cwd as $PWD (a program linked with webpod's crt-cwd.o, or Go's runtime, starts there). o.preopens
   // instead: node:wasi's, [name, dir] pairs, and its environment as given.
   let nextFd = 3;
-  for (const [pre, path] of o.preopens ?? [["/", "/"]]) fds.set(nextFd++, { kind: "dir", path, pre });
+  const alloc = () => { while (fds.has(nextFd)) nextFd++; return nextFd++; };
+  for (const [pre, path] of o.preopens ?? [["/", "/"]]) install(alloc(), { kind: "dir", path }, { pre });
   if (!o.preopens && o.cwd && o.env.PWD === undefined) o.env = { ...o.env, PWD: o.cwd };
   // fds 0-2 as a program tells them apart: a terminal is a character device that does not seek, anything else is
   // o.stdio.pipe's, which seeks if a file or a device (/dev/null); so is a file opened at /dev/tty a terminal.
   const stdioType = (n) => (o.stdio.tty?.[n] ? "char" : (Array.isArray(o.stdio.pipe) ? o.stdio.pipe[n] : o.stdio.pipe) ?? "unknown");
-  const streams = (f) => (f.kind === "stdio" ? !!o.stdio.tty?.[f.n] || !["file", "char"].includes(stdioType(f.n)) : !!f.tty);
+  const streams = (f) => (f.kind === "stdio" ? !!o.stdio.tty?.[f.n] || !["file", "char"].includes(stdioType(f.n)) : f.kind === "pipe" || !!f.tty);
   const sleep = o.sleep ?? ((ns) => { const end = performance.now() + Number(ns) / 1e6; while (performance.now() < end); });
 
-  const get = (fd) => fds.get(fd);
+  const get = (fd) => fds.get(fd)?.d;
   const dirPath = (fd) => { const f = get(fd); if (!f) throw { wasi: E.BADF }; if (f.kind !== "dir") throw { wasi: E.NOTDIR }; return f.path; };
   const iovs = (ptr, n) => { const d = dv(); const out = []; for (let i = 0; i < n; i++) out.push([d.getUint32(ptr + i * 8, true), d.getUint32(ptr + i * 8 + 4, true)]); return out; };
 
@@ -100,13 +121,28 @@ export function createWasi(o) {
     let total = 0;
     if (f.kind === "stdio") {
       for (const [b, l] of iovs(iovPtr, iovCnt)) {
-        if (write) { o.stdio.write(f.n, u8().slice(b, b + l)); total += l; }
+        // (a wait for the owner a signal ended: what went before it, a short write)
+        if (write) { try { o.stdio.write(f.n, u8().slice(b, b + l)); } catch (e) { if (total > 0 && e?.wasi === E.INTR) break; throw e; } total += l; }
         else {
           const n = o.stdio.read(u8().subarray(b, b + l), f.nonblock && total === 0);
           if (n < 0) return E.AGAIN;
           total += n; if (n < l) break;
           if (o.stdio.wait && !o.stdio.wait(0)) break; // a short read, like a pipe
         }
+      }
+    } else if (f.kind === "pipe") {
+      if (pos !== undefined) return E.SPIPE;
+      const end = write ? f.w : f.r;
+      if (!end) return E.BADF;
+      for (const [b, l] of iovs(iovPtr, iovCnt)) {
+        if (l === 0) continue;
+        // Blocks for the first bytes (unless nonblock), then takes what there is: a pipe's short read and write.
+        const nb = f.nonblock || total > 0;
+        const n = write ? end.writeSync(u8().slice(b, b + l), nb) : end.read(u8().subarray(b, b + l), nb);
+        if (n === -2) { if (total > 0) break; o.hooks?.onPipe?.(); return E.PIPE; }
+        if (n < 0) { if (total > 0) break; return E.AGAIN; }
+        total += n;
+        if (n < l) break;
       }
     } else if (f.kind === "file") {
       let p = pos ?? (write && f.append ? o.fs.fstat(f.h).size : f.pos);
@@ -138,15 +174,18 @@ export function createWasi(o) {
       dv().setBigUint64(p, ns, true);
     },
     fd_advise: () => {}, fd_allocate: () => E.NOTSUP,
-    fd_close: wrap((fd) => { const f = get(fd); if (!f) return E.BADF; if (f.kind === "file") o.fs.close(f.h); if (fd > 2 && !f.pre) fds.delete(fd); }),
+    // A preopen stays (wasi-libc resolves paths through it); fds 0 to 2 close as any other.
+    fd_close: wrap((fd) => { const e = fds.get(fd); if (!e) return E.BADF; if (!e.pre) drop(fd); }),
     fd_datasync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
     fd_sync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
     fd_fdstat_get: wrap((fd, p) => {
       const f = get(fd); if (!f) return E.BADF;
       const d = dv();
-      d.setUint8(p, FT[f.kind === "dir" ? "dir" : f.kind === "stdio" ? stdioType(f.n) : f.char ? "char" : "file"]);
+      d.setUint8(p, FT[f.kind === "dir" ? "dir" : f.kind === "stdio" ? stdioType(f.n) : f.kind === "pipe" ? "socket" : f.char ? "char" : "file"]);
       d.setUint16(p + 2, (f.append ? 1 : 0) | (f.nonblock ? 4 : 0), true);
-      const rights = streams(f) ? STREAM_RIGHTS : ALL_RIGHTS;
+      // A file's as it was opened, a pipe end's its way's.
+      const most = streams(f) ? STREAM_RIGHTS : ALL_RIGHTS;
+      const rights = f.kind === "pipe" ? most & (f.r ? ~RIGHT_WRITE : ~(RIGHT_READ | RIGHT_READDIR)) : f.rights !== undefined ? f.rights & most : most;
       d.setBigUint64(p + 8, rights, true); d.setBigUint64(p + 16, rights, true);
     }),
     fd_fdstat_set_flags: wrap((fd, fl) => { const f = get(fd); if (!f) return E.BADF; f.append = !!(fl & 1); f.nonblock = !!(fl & 4); }),
@@ -155,6 +194,7 @@ export function createWasi(o) {
       const f = get(fd); if (!f) return E.BADF;
       if (f.kind === "file") putStat(p, o.fs.fstat(f.h));
       else if (f.kind === "dir") putStat(p, o.fs.stat(f.path, true));
+      else if (f.kind === "pipe") putStat(p, { type: "socket" });
       else putStat(p, o.stdio.fstat?.(f.n) ?? { type: stdioType(f.n) });
     }),
     fd_filestat_set_size: wrap((fd, size) => { const f = get(fd); if (f?.kind !== "file") return E.BADF; o.fs.ftruncate(f.h, Number(size)); }),
@@ -163,8 +203,8 @@ export function createWasi(o) {
     fd_pwrite: wrap((fd, iov, n, off, np) => rw(fd, iov, n, np, Number(off), true)),
     fd_read: wrap((fd, iov, n, np) => rw(fd, iov, n, np, undefined, false)),
     fd_write: wrap((fd, iov, n, np) => rw(fd, iov, n, np, undefined, true)),
-    fd_prestat_get: (fd, p) => { const f = get(fd); if (!f?.pre) return E.BADF; dv().setUint8(p, 0); dv().setUint32(p + 4, enc.encode(f.pre).length, true); },
-    fd_prestat_dir_name: (fd, p, n) => { const f = get(fd); if (!f?.pre) return E.BADF; u8().set(enc.encode(f.pre).subarray(0, n), p); },
+    fd_prestat_get: (fd, p) => { const e = fds.get(fd); if (!e?.pre) return E.BADF; dv().setUint8(p, 0); dv().setUint32(p + 4, enc.encode(e.pre).length, true); },
+    fd_prestat_dir_name: (fd, p, n) => { const e = fds.get(fd); if (!e?.pre) return E.BADF; u8().set(enc.encode(e.pre).subarray(0, n), p); },
     fd_readdir: wrap((fd, buf, len, cookie, usedPtr) => {
       const f = get(fd); if (f?.kind !== "dir") return E.NOTDIR;
       if (cookie === 0n || !f.entries) f.entries = [{ name: ".", type: "dir", ino: 0 }, { name: "..", type: "dir", ino: 0 }, ...o.fs.readdir(f.path)];
@@ -179,7 +219,8 @@ export function createWasi(o) {
       }
       d.setUint32(usedPtr, used, true);
     }),
-    fd_renumber: wrap((from, to) => { const f = get(from); if (!f) return E.BADF; const t = get(to); if (t?.kind === "file") o.fs.close(t.h); fds.set(to, f); fds.delete(from); }),
+    // Preview 1's: from goes to to (closed first), from is no more (Wasmer's WASIX keeps from: dup2).
+    fd_renumber: wrap((from, to) => { const e = fds.get(from); if (!e) return E.BADF; if (from === to) return; drop(to); fds.set(to, e); fds.delete(from); }),
     fd_seek: wrap((fd, off, whence, p) => {
       const f = get(fd); if (!f) return E.BADF; if (f.kind !== "file") return E.SPIPE;
       const base = whence === 0 ? 0 : whence === 1 ? f.pos : o.fs.fstat(f.h).size;
@@ -200,13 +241,12 @@ export function createWasi(o) {
       if (st && (oflags & 4) && (oflags & 1)) return E.EXIST;
       if (st?.type === "dir" || (wantDir && st)) {
         if (st.type !== "dir") return E.NOTDIR;
-        const nfd = nextFd++; fds.set(nfd, { kind: "dir", path }); dv().setUint32(out, nfd, true); return;
+        dv().setUint32(out, install(alloc(), { kind: "dir", path }), true); return;
       }
       if (wantDir) return E.NOENT;
       const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0; // fd_write right, creat/trunc
       const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow });
-      const nfd = nextFd++;
-      fds.set(nfd, { kind: "file", h, pos: 0, append: !!(fdflags & 1), path, char: st?.type === "char", tty: st?.type === "char" && path === "/dev/tty" });
+      const nfd = install(alloc(), { kind: "file", h, pos: 0, append: !!(fdflags & 1), nonblock: !!(fdflags & 4), rights: BigInt.asUintN(64, rights), path, char: st?.type === "char", tty: st?.type === "char" && path === "/dev/tty" });
       dv().setUint32(out, nfd, true);
     }),
     path_readlink: wrap((fd, p, n, buf, len, usedPtr) => { const t = enc.encode(o.fs.readlink(join(dirPath(fd), str(p, n)))); const k = Math.min(t.length, len); u8().set(t.subarray(0, k), buf); dv().setUint32(usedPtr, k, true); }),
@@ -228,28 +268,45 @@ export function createWasi(o) {
           if (minTimeout === null || t < minTimeout) minTimeout = t;
         } else subs.push({ ud, tag, fd: d.getUint32(s + 16, true) });
       }
-      // Only stdin can be "not ready": files and output are always ready.
-      const ready = (x) => x.tag !== 0 && !(x.tag === 1 && x.fd === 0 && get(0)?.kind === "stdio" && o.stdio.wait && !o.stdio.wait(0));
-      let fired = subs.filter(ready);
+      // What a subscription waits for, or null once it is ready: stdin (any fd of its description) and a pipe's ends
+      // can be "not ready"; files, directories and output always are.
+      const waiter = (x) => {
+        if (x.tag === 0) return null;
+        const f = get(x.fd);
+        if (f?.kind === "stdio" && f.n === 0 && x.tag === 1) return o.stdio.wait && !o.stdio.wait(0) ? (ms) => o.stdio.wait(ms) : null;
+        if (f?.kind === "pipe" && x.tag === 1 && f.r && !(f.r.available() > 0 || f.r.closed())) return (ms) => f.r.wait(ms);
+        if (f?.kind === "pipe" && x.tag === 2 && f.w && !(f.w.free() > 0 || f.w.readerClosed())) return (ms) => f.w.waitRoom(ms);
+        return null;
+      };
+      const readyNow = () => subs.filter((x) => x.tag !== 0 && !waiter(x));
+      let fired = readyNow();
       if (fired.length === 0) {
-        const waitsStdin = subs.some((x) => x.tag === 1 && x.fd === 0);
-        const ms = minTimeout === null ? Infinity : Number(minTimeout) / 1e6;
-        if (waitsStdin && o.stdio.wait) o.stdio.wait(ms);
+        const waits = subs.map(waiter).filter(Boolean);
+        const end = minTimeout === null ? Infinity : performance.now() + Number(minTimeout) / 1e6;
+        // Several: a slice on each by turns (a thread waits on one address at a time). One may come back before it is
+        // ready or the time is up (a WASIX thread's waits are slices too, for its signals: pipe.js setWaitHook).
+        if (waits.length) for (let i = 0; fired.length === 0 && performance.now() < end; i++) { waits[i % waits.length](waits.length > 1 ? Math.min(POLL_SLICE_MS, end - performance.now()) : end - performance.now()); fired = readyNow(); }
         else if (minTimeout !== null) sleep(minTimeout);
-        fired = subs.filter(ready);
+        fired = readyNow();
         if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
       }
       let events = 0;
       for (const x of fired) {
-        const e = outp + events++ * 32;
-        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, 0, true); d.setUint8(e + 10, x.tag);
-        d.setBigUint64(e + 16, x.tag === 0 ? 0n : BigInt(x.fd === 0 && o.stdio.available ? o.stdio.available() : 1), true);
-        d.setUint16(e + 24, x.tag === 1 && x.fd === 0 && o.stdio.closed?.() ? 1 : 0, true);
+        const e = outp + events++ * 32, f = x.tag === 0 ? null : get(x.fd);
+        const stdin = f?.kind === "stdio" && f.n === 0 && x.tag === 1, pipe = f?.kind === "pipe";
+        const n = stdin && o.stdio.available ? o.stdio.available() : pipe && x.tag === 1 && f.r ? f.r.available() : pipe && x.tag === 2 && f.w ? f.w.free() : 1;
+        const hangup = stdin ? !!o.stdio.closed?.() : pipe ? (x.tag === 1 ? !!f.r?.closed() : !!f.w?.readerClosed()) : false;
+        // A pipe's end the other one left, with nothing to read: EPIPE (Linux's POLLHUP; for a write end its POLLOUT and
+        // POLLERR, which libwebpod-wasix's poll makes of it, wasi-libc's a POLLHUP). With bytes left: those, and hang-up.
+        const broken = pipe && hangup && (x.tag === 2 || f.r.available() === 0);
+        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, !f && x.tag !== 0 ? E.BADF : broken ? E.PIPE : 0, true); d.setUint8(e + 10, x.tag);
+        d.setBigUint64(e + 16, x.tag === 0 ? 0n : BigInt(n), true);
+        d.setUint16(e + 24, hangup ? 1 : 0, true);
       }
       d.setUint32(neventsPtr, events, true);
     }),
     proc_exit: (code) => { throw new WasiExit(code); },
-    proc_raise: () => E.NOSYS,
+    proc_raise: (sig) => (o.hooks?.raise ? o.hooks.raise(sig) : E.NOSYS),
     // Through a private buffer: getRandomValues rejects views of shared memory (wasi-threads).
     random_get: (p, n) => { for (let i = 0; i < n; i += 65536) { const b = new Uint8Array(Math.min(n - i, 65536)); webCrypto.getRandomValues(b); u8().set(b, p + i); } },
     sched_yield: () => {},
@@ -261,15 +318,32 @@ export function createWasi(o) {
       imp[k] = (...a) => { const t = performance.now(); try { return fn(...a); } finally { const p = (o.profile[k] ??= { calls: 0, ms: 0 }); p.calls++; p.ms += performance.now() - t; } };
     }
   }
+  // wasix-lite: what it does after each call (signals) after every preview 1 call too.
+  if (o.hooks) for (const [k, fn] of Object.entries(imp)) imp[k] = (...a) => { const r = fn(...a); o.hooks.afterCall?.(); return r; };
+  const closeAll = () => {
+    for (const d of new Set([...fds.values()].map((e) => e.d))) {
+      try { if (d.kind === "file") o.fs.close(d.h); else if (d.kind === "pipe") { d.r?.close(); d.w?.close(); } } catch {}
+    }
+  };
   return {
     imports: { wasi_snapshot_preview1: imp },
     /** Runs _start; returns the exit code. */
     // For a module that imports its memory (wasi-threads, emnapi): node:wasi's initialize() sets it.
     setMemory(memory) { mem = memory; },
-    start(instance) {
-      mem = instance.exports.memory;
-      try { instance.exports._start(); return 0; } catch (e) { if (e instanceof WasiExit) return e.code; throw e; }
-      finally { for (const f of fds.values()) if (f.kind === "file") try { o.fs.close(f.h); } catch {} }
+    start(inst) {
+      instance = inst;
+      mem ??= inst.exports.memory;
+      // The end by a signal is thrown on (e.signal: its number).
+      try { inst.exports._start(); return 0; } catch (e) { if (e instanceof WasiExit && !e.signal) return e.code; throw e; }
+      finally { closeAll(); }
+    },
+    /** What wasix-lite.js builds on: the memory, the fd table, the cwd. */
+    core: {
+      E, WasiExit, errno, wrap, u8, dv, str, join, fs: o.fs, sleep, stdio: o.stdio,
+      fds, get, install, drop, lowest,
+      instance: () => instance,
+      cwd: () => cwd,
+      setCwd: (p) => { cwd = p; },
     },
   };
 }

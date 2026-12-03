@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 
 use webpod_agent_proto::{
     ExitStatus, GuestMsg, HostMsg, HostRunner, HostSpawnRequest, MAX_CHUNK, MAX_FRAME, Message,
-    OutputStream, PtySize,
+    OutputStream, PtySize, STDIO_RUNNER,
 };
 
 use crate::session::Out;
@@ -641,6 +641,12 @@ fn serve(conn: UnixStream) {
         let mut st = STATE.lock().unwrap();
         st.next_id = st.next_id.wrapping_add(1).max(1);
         let id = st.next_id;
+        // What fds 0 to 2 are, to a host that takes it (an older one fails a HostSpawn with more).
+        let stdio = st
+            .info
+            .as_ref()
+            .is_some_and(|i| i.runners.iter().any(|r| r == STDIO_RUNNER))
+            .then(|| [0, 1, 2].map(|i| sys::stdio_kind(fds[i].as_raw_fd())));
         let req = GuestMsg::HostSpawn(HostSpawnRequest {
             id,
             runner: HostRunner::Node,
@@ -655,6 +661,7 @@ fn serve(conn: UnixStream) {
             ppid,
             tty,
             size,
+            stdio,
         });
         if req.to_frame().len() - 4 > MAX_FRAME {
             drop(st);

@@ -95,7 +95,7 @@ for a frame cut short only when such a run follows it; anything else is a broken
 | 0x8b | CaSettled | req u32, warnings [str] |
 | 0x8c | Result | req u32, errno i32 (0 = ok), message str — answers Freeze / Thaw / Reseed / Mount / FsReplay |
 | 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
-| 0x8d | HostSpawn | id u32, runner u8 (1 node), argv [str], env [(str, str)], cwd str, umask u32, uid u32, gid u32, groups [u32], pid u32, ppid u32, tty 3×bool (fd 0/1/2), cols u16, rows u16 |
+| 0x8d | HostSpawn | id u32, runner u8 (1 node), argv [str], env [(str, str)], cwd str, umask u32, uid u32, gid u32, groups [u32], pid u32, ppid u32, tty 3×bool (fd 0/1/2), cols u16, rows u16, then to a host with the runner `stdio` stdio 3×u8 (fd 0/1/2, below) |
 | 0x8e | HostStdin | id, data bytes |
 | 0x8f | HostCloseStdin | id |
 | 0x90 | HostSignal | id, signal u8 |
@@ -152,7 +152,8 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
 
 - **Negotiation.** The agent names `host-exec` in Hello. A host that can run node in the page sends
   HostExecInfo: its `runners` (`node`; `node --test` and `node --watch` when it runs node:test's
-  runner and watch mode), and the path prefixes its processes see (`mounts`, minus `excludes`,
+  runner and watch mode; `stdio` when it takes HostSpawn's `stdio`, which an older host
+  fails as trailing bytes), and the path prefixes its processes see (`mounts`, minus `excludes`,
   e.g. a workspace's local paths kept on the data disk). It may send it again when that changes. Until
   the agent has one with `node` (and again after a Resume, or when the host goes), every shim runs the
   guest's node.
@@ -176,7 +177,11 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
   watch mode's (`--watch*`) and the runners have no `node --test` or `node --watch` (a host from
   before ran them as plain node), the cwd or the entry is not under `mounts` (or is under
   `excludes`), or HostSpawn would be larger than a frame. Otherwise it sends HostSpawn with an id of
-  its own (pid, ppid, uid, gid, groups and umask of the shim, which fds are terminals and their size).
+  its own (pid, ppid, uid, gid, groups and umask of the shim, which fds are terminals and their size,
+  and to a host with the runner `stdio` what fds 0 to 2 are: 1 a terminal, 2 `/dev/null`, 3 another
+  character device, 4 a pipe, 5 a socket, 6 a regular file, 7 a directory, 0 something else). An fd 0
+  that is `/dev/null` is no stdin to the host (a read ends at once, a WASI program finds `/dev/null`:
+  `rg x < /dev/null` searches the cwd); the others come through HostStdin as it is read.
 - **Start or fall back.** The host answers HostStarted, or HostFallback (only before HostStarted): the
   shim then runs the guest's node, which finds stdin as it was.
 - **Stdin on demand.** The stdin credit starts at 0: the host grants it with HostStdinAck while the
@@ -215,8 +220,10 @@ hold the same port in the guest, so both sides see one port space, and forward t
   binds as root). An address that is not an IP literal is EINVAL.
 - **Forwarding.** Each connection the agent accepts on it is connected to the default gateway
   (`/proc/net/route`; `WEBPOD_GATEWAY` in tests) on the same port, and bytes are copied both ways (a
-  thread per direction; EOF is passed on as a half-close, an error resets both). The net Worker hands a
-  guest connection to the gateway on a port a host process listens on to that process
+  thread per direction; EOF is passed on as a half-close, an error resets both). Without a default route
+  yet (the guest's DHCP lease, which boot does not wait for and a resumed snapshot gets within a second or
+  so) it waits for one up to 10 s, then resets the connection; agents before reset it at once. The net
+  Worker hands a guest connection to the gateway on a port a host process listens on to that process
   (packages/net-worker/README.md "Host sockets"). So `curl localhost:5173` in the guest reaches vite on the
   host. The page's connections (pod.fetch, previews, pod.net.connect) do not pass through the guest: the
   net Worker hands them to the host process directly.
@@ -233,7 +240,8 @@ hold the same port in the guest, so both sides see one port space, and forward t
   process listens there (the net Worker joins those itself), so it is the guest's. The agent connects to
   `127.0.0.1:port` in the guest (a server bound to the guest's loopback is reached as from the guest), then
   offers that connection on a one-time listener (`0.0.0.0`, a port the kernel picks) and answers
-  **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111). The
+  **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111); before
+  the guest's lease it waits for its default route up to 10 s first (ENETUNREACH 101 without one). The
   net Worker dials it from the gateway; the first connection whose source is the default gateway is joined to
   the guest's (another pod of the page LAN may reach the address too), then the listener closes. Nobody
   within 10 s: the offer and the connection end. A Resume or the host's going ends them as the listeners.
@@ -287,10 +295,12 @@ rmdir + mkdir with its mode and owner (IN_CREATE|IN_ISDIR), of one with entries 
 delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE; not once another process opened
 that file to write or wrote to it). Batches are replayed in order, one at a time
 (docs/design/workspace-fs.md §3). The host should suppress the echo of these on its side.
-FsReplay is the same, answered with Result once its batch is done; a batch is skipped
-(answered at once) while no process in the guest has an inotify mark on that file system
-(`/proc/*/fdinfo`, read again after 50 ms when there was none, 200 ms when there was one): a
-watcher that starts later reads the tree as it then is.
+FsReplay is the same, answered with Result once its batch is done; a batch is skipped while no
+process in the guest has an inotify mark on that file system (the webpod kernel's
+`/proc/fs/fsnotify_watched`, read for each batch; with another kernel `/proc/*/fdinfo`, read again
+after 50 ms when there was none, 200 ms when there was one): a watcher that starts later reads the
+tree as it then is. A skipped batch is answered 50 ms after the previous skipped one at the
+soonest, so that a host writing many files sends a few batches a second.
 
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
 until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a

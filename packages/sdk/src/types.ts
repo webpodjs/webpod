@@ -30,12 +30,37 @@ export interface SpawnOptions {
   user?: string;
   /** Data piped to the process; stdin is closed when it ends. Without it, `process.stdin` is writable. */
   stdin?: ReadableStream<Uint8Array> | Uint8Array | string;
+  /**
+   * Bytes of each output stream (stdout, stderr) held for the app. A stream nothing reads (no `getReader`, `for await`,
+   * `pipeTo` or `Response` on it, or its reader released) does not hold the process up: past that much, the oldest of
+   * what it wrote is dropped (counted in `dropped`). Once something reads it, the process waits while that much is not
+   * read, as a pipe's writer. Default `BootOptions.outputBuffer` (1 MiB); `Infinity` drops nothing.
+   */
+  outputBuffer?: number;
+}
+
+export interface ExecOptions extends SpawnOptions {
+  /**
+   * Bytes of stdout, and of stderr, collected at most. Past it the process is killed (SIGKILL) and `exec` rejects with
+   * ENOBUFS, unless `truncate`. Default 16 MiB; `Infinity`: no limit.
+   */
+  maxBuffer?: number;
+  /** `"tail"`: past `maxBuffer`, keep the last `maxBuffer` bytes and let the process run on (the result's `dropped`). */
+  truncate?: "tail";
+}
+
+/** Bytes of a process's output that did not reach the app. */
+export interface DroppedOutput {
+  stdout: number;
+  stderr: number;
 }
 
 export interface ExitStatus {
   /** Exit code, or null when killed by a signal. */
   code: number | null;
   signal: Signal | null;
+  /** Only when some output did not reach the app: `PodProcess.dropped` at the exit (for `pod.exec`, what `truncate` cut). */
+  dropped?: DroppedOutput;
 }
 
 export interface PodProcess {
@@ -46,6 +71,8 @@ export interface PodProcess {
   readonly stderr: ReadableStream<Uint8Array>;
   /** Resolves when the process exits; rejects when it could not be started. */
   readonly exit: Promise<ExitStatus>;
+  /** Bytes of its output dropped so far: past `outputBuffer` while nothing read the stream, or after its reader cancelled it. */
+  readonly dropped: DroppedOutput;
   kill(signal?: Signal): Promise<void>;
   resize(size: PtySize): Promise<void>;
   /** Where it runs: "host" for a host node process (`Pod.boot({ hostExec })`), else "guest". */
@@ -125,8 +152,11 @@ export interface BackendSpawnRequest {
   user?: string;
 }
 
-/** Process handle returned by a backend; stdin is always writable. */
-export interface BackendProcess extends Omit<PodProcess, "stdin"> {
+/**
+ * Process handle returned by a backend; stdin is always writable. Its output may hold the process until it is read, as a
+ * pipe's: pod.spawn takes it as `SpawnOptions.outputBuffer` says.
+ */
+export interface BackendProcess extends Omit<PodProcess, "stdin" | "dropped"> {
   readonly stdin: WritableStream<Uint8Array>;
 }
 
@@ -220,8 +250,16 @@ export interface BootOptions {
    * With `node`, the pod runs in an execution origin unless `executionOrigin` says otherwise.
    */
   hostExec?: import("./host-exec/controller.js").HostExecOptions;
+  /**
+   * Tool packages the pod gets launchers for (`pod.tools.register`), downloaded on their first use: an
+   * image's build.json `tools` (the Vite plugin's bootPod passes them). Needs an image with wpm (node,
+   * node-fast).
+   */
+  tools?: import("./tools.js").ToolLock[];
   /** Custom backend; skips the engine. */
   backend?: PodBackend | ((config: PodConfig) => PodBackend | Promise<PodBackend>);
+  /** `SpawnOptions.outputBuffer` of this pod's processes unless their spawn says otherwise. Default 1 MiB. */
+  outputBuffer?: number;
 }
 
 export interface PodConfig {

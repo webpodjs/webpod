@@ -110,7 +110,14 @@ export interface HostSpawnMsg {
   tty: [boolean, boolean, boolean];
   /** The terminal's size; zeros when no fd is a terminal. */
   size: PtySizeMsg;
+  /** What fd 0, 1 and 2 are (STDIO_KIND), from agents that send it to a host with the runner STDIO_RUNNER. */
+  stdio?: [number, number, number];
 }
+
+/** HostSpawnMsg's stdio: what one of the shim's fds 0 to 2 is. */
+export const STDIO_KIND = { other: 0, terminal: 1, null: 2, char: 3, pipe: 4, socket: 5, file: 6, dir: 7 } as const;
+/** The runner of HostExecInfo that has the agent send HostSpawn's stdio (an older host fails one with it). */
+export const STDIO_RUNNER = "stdio";
 
 /** Host mode: guest -> host. */
 export type GuestHostModeMsg =
@@ -446,6 +453,10 @@ class Reader {
     if (s !== 1 && s !== 2) throw new ProtocolError("invalid output stream");
     return s;
   }
+  /** Whether the body has more (a field newer agents add at the end). */
+  more(): boolean {
+    return this.#pos < this.body.length;
+  }
   finish<T>(v: T): T {
     if (this.#pos !== this.body.length) throw new ProtocolError("trailing bytes after message");
     return v;
@@ -543,7 +554,10 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       const pid = r.u32();
       const ppid = r.u32();
       const tty: [boolean, boolean, boolean] = [r.bool(), r.bool(), r.bool()];
-      return r.finish({ type: "hostSpawn", id, runner, argv, env, cwd, umask, uid, gid, groups, pid, ppid, tty, size: r.pty() });
+      const size = r.pty();
+      const msg: HostSpawnMsg = { type: "hostSpawn", id, runner, argv, env, cwd, umask, uid, gid, groups, pid, ppid, tty, size };
+      if (r.more()) msg.stdio = [r.u8(), r.u8(), r.u8()];
+      return r.finish(msg);
     }
     case 0x8e:
       return r.finish({ type: "hostStdin", id: r.u32(), data: r.bytes() });

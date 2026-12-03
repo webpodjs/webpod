@@ -19,6 +19,8 @@
   const noblk = q.get("noblk") === "1";
   // ?ws=1: with the /workspace share (mounted by the SDK), used across the snapshot.
   const withWs = q.get("ws") === "1";
+  // ?memory=1GiB: a pod of that size (default 512MiB).
+  const memory = q.get("memory") ?? "512MiB";
   const fs = async () => {
     log("fs: creating FS Worker");
     const a = await makeFs();
@@ -49,7 +51,7 @@
       log("boot: start");
       const p = await diag.step("boot", () => Pod.boot({
         executionOrigin: exec,
-        memory: "512MiB",
+        memory,
         engine: {
           manifestUrl: "/engine/engine-manifest.json",
           fs: exec ? { url: "/fs-worker/worker.js", init: fsInit, options: fsOptions } : fs,
@@ -95,6 +97,7 @@
         result.date = (await step("exec date", () => p.exec("date", ["+%s"]))).stdout.trim();
         result.hostNow = Math.round(Date.now() / 1000);
         result.ps = (await step("exec ps", () => p.exec("ps", ["-o", "args"]))).stdout;
+        result.memTotal = (await step("exec meminfo", () => p.exec("sh", ["-c", "grep MemTotal /proc/meminfo"]))).stdout;
         if (withWs) {
           result.wsMounts = (await step("exec mounts", () => p.exec("sh", ["-c", "grep ' /workspace ' /proc/mounts"]))).stdout;
           const held = await step("exec read held fd", () => p.exec("sh", ["-c", "cat /proc/$(cat /tmp/holder.pid)/fd/3"]));

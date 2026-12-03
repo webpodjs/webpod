@@ -1,0 +1,73 @@
+{
+  "name": "postgres",
+  "version": "19.0.0",
+  "revision": 1,
+  "title": "PostgreSQL",
+  "summary": "the relational database (postgres, initdb, psql, pg_isready and pg_dump) as PGlite, its WebAssembly build",
+  "license": "(Apache-2.0 OR PostgreSQL) AND PostgreSQL AND Unicode-3.0 AND Zlib AND MIT AND BSD-2-Clause AND Apache-2.0",
+  "homepage": "https://pglite.dev",
+  "upstream": "PGlite 0.6.1 (PostgreSQL 19.0), pglite-tools 0.5.1 (its pg_dump)",
+  "source": {
+    "url": "https://registry.npmjs.org/@electric-sql/pglite/-/pglite-0.6.1.tgz",
+    "sha256": "6eaf3e270abaa8619721afce0d75bc4530fc7ee4120c541cc84584be61923777",
+    "integrity": "sha512-vdKk6mgzw8uqouCyPa20eNhPafF1OI5LXTvdWBj2plJhDHT2j5ohDdVdZUClJrWwU5MZZB018z68qZec/JmjRw=="
+  },
+  "bundles": [
+    {
+      "name": "PGlite's libraries",
+      "version": "ICU, zlib 1.3.2, libxml2, libxslt, lz4; OpenSSL 3.0.17 (pgcrypto), OSSP uuid 1.6.2 (uuid-ossp)",
+      "license": "Unicode-3.0, Zlib, MIT, MIT, BSD-2-Clause, Apache-2.0, MIT",
+      "source": "linked into PGlite's wasm by its build (libxml2's, libxslt's and lz4's versions are not in the binaries); their texts are in licenses/"
+    },
+    {
+      "name": "pglite-tools",
+      "version": "0.5.1 (PostgreSQL 19.0's pg_dump)",
+      "license": "Apache-2.0 AND PostgreSQL",
+      "source": "https://registry.npmjs.org/@electric-sql/pglite-tools/-/pglite-tools-0.5.1.tgz: its pg_dump.wasm, ElectricSQL's emscripten build of PostgreSQL's pg_dump with a libpq on two callbacks instead of a socket, and its emscripten module, whose factory the build exports",
+      "sha256": "d3d4438c8558f1adbe4d769a4d39e0e15c15506c6b7ce1ccadfb5405b4c78663"
+    }
+  ],
+  "notes": [
+    "The server is PGlite 0.6.1 (PostgreSQL 19.0, built for wasm by ElectricSQL; their npm release as it is) run as a node program (abi \"node\"), its data directory a real directory, served on a TCP port (pgserve.mjs): psql, pg, Prisma, Drizzle or Django in the pod connect to it as to a postgres.",
+    "**PGlite is one backend for all connections.** A connection's messages run in batches (to a Sync, a Flush, a simple Query), one connection's at a time; a connection in a transaction, or with an extended query flushed and not yet synced, is served alone until it ends, the others waiting: transactions do not interleave, but a long one stalls every other connection, and a client that waits for another connection inside a transaction waits forever (the server logs a warning when connections have waited 5 s). Each connection's prepared statements and portals have names of its own, closed when it goes; a connection gone in a transaction is rolled back. What stays every connection's: the session's settings (a connection's SET is everyone's), temporary tables, LISTEN / NOTIFY, SQL's PREPARE / DEALLOCATE (ALL) and DISCARD; psql and pg_dump put the session's settings and SQL PREPAREs back as they were when they started, when they end (as a session's end does in postgres: a restore's `set_config('search_path', '', false)` does not stay): a setting of the same name that another client changed meanwhile is put back too (one backend: whose change it was is not known). COPY ... FROM STDIN goes to PGlite whole at its end, its data with it (in a simple query; in an extended one it is an error). One database: CREATE DATABASE's databases cannot be connected to. The extensions are PGlite's (pgcrypto, hstore, pg_trgm, uuid-ossp, ...: CREATE EXTENSION). The server says so in its log when it starts.",
+    "What clients see of the one backend in the protocol: after another connection's startup, a connection's next answer has six more ParameterStatus messages before its ReadyForQuery (the protocol allows them anywhere); a startup's parameters (client_encoding, TimeZone, options, application_name: JDBC sends TimeZone) are not taken, the session stays UTF8 and UTC; COPY ... FROM STDIN's data is held in memory until its CopyDone, and its CopyInResponse comes before the table is looked at (into a table there is not, the error comes after the data); SQL's EXECUTE and DEALLOCATE do not find a statement by the name a client gave it in the protocol (on the backend it has its connection's prefix, which errors show: \"_webpod3_s1\").",
+    "postgres initializes a missing or empty data directory itself (initdb's work), and -D memory:// is a database in memory. -c settings are SET on the session at the start (those that need a restart are not taken: a warning). No unix sockets, replication, TLS or pg_hba.conf: any user and password are accepted, so it is for the pod's own clients (with -h '*', on 0.0.0.0, the clients of the pods on the page's network.lan too).",
+    "psql is a JavaScript one over the protocol (a WASI program cannot open a connection): -c, -f, scripts on stdin and a prompt, its output formats (aligned, -A, -t, -x, --csv, -F, -R, -P null=), errors and exit codes, and the meta-commands \\\\q \\\\d \\\\dt \\\\di \\\\dv \\\\ds \\\\dn \\\\du \\\\l \\\\x \\\\echo \\\\i \\\\conninfo \\\\set \\\\unset \\\\copy \\\\restrict \\\\unrestrict, variables (-v, \\\\set; :name, :'name', :\"name\" and :{?name} in a script's statements and in meta-commands' arguments, not in -c's SQL, as psql's; ON_ERROR_STOP, QUIET, ERROR, SQLSTATE, ROW_COUNT, LAST_ERROR_MESSAGE, ...), COPY FROM STDIN (its data from the script up to a line \\\\., or psql's stdin for -c) and TO STDOUT, \\\\copy's files, stdin, pstdin and program; not \\\\if, \\\\gset, \\\\o or \\\\c.",
+    "pg_dump is PostgreSQL 19's (pglite-tools' wasm build, its libpq on two callbacks instead of a socket) in a worker thread, the program's main thread its socket to the server (a read of pg_dump's waits for the server's bytes: Atomics.wait). Plain text only (-Fp: there is no pg_restore here), to -f's file or stdout; its options are pg_dump's (-s, -a, -t, -n, --inserts, --clean, --restrict-key, ...). The dump is psql's to restore (psql -f), this package's or PostgreSQL's (16.10 and later read its \\\\restrict). PostgreSQL 16's own pg_dump does not dump this server (19: \"server version mismatch\")."
+  ],
+  "webpod": {
+    "abi": "node",
+    "commands": {
+      "postgres": {
+        "main": "lib/server.mjs",
+        "args": [
+          "postgres"
+        ],
+        "memoryMB": 800
+      },
+      "initdb": {
+        "main": "lib/server.mjs",
+        "args": [
+          "initdb"
+        ],
+        "memoryMB": 800
+      },
+      "psql": {
+        "main": "lib/psql.mjs",
+        "memoryMB": 48
+      },
+      "pg_isready": {
+        "main": "lib/pg_isready.mjs",
+        "memoryMB": 48
+      },
+      "pg_dump": {
+        "main": "lib/pg_dump.mjs",
+        "memoryMB": 208
+      }
+    },
+    "needs": {
+      "stdin": true,
+      "net": true
+    }
+  }
+}

@@ -131,6 +131,15 @@
   const previewClients = new Map<string, string>();
   /** Client ids found not to be preview documents (looked up once per worker run, see `byClient`). */
   const otherClients = new Set<string>();
+  /**
+   * A preview's start (ExposeOptions.startRetry): by "<podId>:<port>", the seconds its page gave (20 when it gave
+   * none: an older page, a restarted worker), and since when its port answers a navigation here and how many of them
+   * were retried.
+   */
+  const startRetry = new Map<string, number>();
+  const starts = new Map<string, { since: number; tries: number }>();
+  const START_RETRY_S = 20;
+  const STARTING = new Set([502, 503, 504]);
 
   sw.addEventListener("install", () => void sw.skipWaiting());
   // Claim in the background, not in waitUntil: Firefox does not finish claim() while a Worker
@@ -149,6 +158,8 @@
     if (!d || typeof d.podId !== "string" || !source) return;
     if (d.type === "webpod-register") {
       owners.set(d.podId, source.id);
+      const r = d as { port?: unknown; startRetry?: unknown };
+      if (typeof r.port === "number" && typeof r.startRetry === "number") startRetry.set(`${d.podId}:${r.port}`, r.startRetry);
       // The page waits for it before handing out preview URLs.
       event.ports?.[0]?.postMessage({ registered: d.podId });
     }
@@ -225,7 +236,7 @@
     (event as FetchEvent & { webpodHandled?: boolean }).webpodHandled = true;
     // Only navigations have a resulting client: remember which preview it belongs to.
     if (event.resultingClientId && base) previewClients.set(event.resultingClientId, base);
-    event.respondWith(serve(request, base, target));
+    event.respondWith(request.mode === "navigate" && request.method === "GET" ? navigate(request, base, target) : serve(request, base, target));
   });
 
   /** A request of client `id`, which no table names: served from its preview if it is one, else fetched. */
@@ -289,6 +300,36 @@
     // Like guest responses: without it an isolated page blocks the error page instead of showing it.
     if (coep !== "none") headers["cross-origin-embedder-policy"] = coep;
     return new Response(html, { status, headers });
+  }
+
+  /**
+   * A preview's navigation (GET), served: a 502, 503 or 504 of a server that is starting, within the seconds of
+   * startRetry since its port first answered a navigation here, is a page that says so and loads it again (after 0.5,
+   * 1, 2, then every 4 s); after them, or another status, the server's own response. Not the worker's `Pod not
+   * running` (its page is gone).
+   */
+  async function navigate(request: Request, base: string, target: string): Promise<Response> {
+    const response = await serve(request, base, target);
+    const [podId, port] = base ? base.slice(prefix().length).split("/") : [root!.podId, root!.port];
+    const key = `${podId}:${port}`;
+    let start = starts.get(key);
+    if (!start) starts.set(key, (start = { since: Date.now(), tries: 0 }));
+    if (!STARTING.has(response.status) || response.headers.get("x-webpod-error") === "pod-not-running") return response;
+    const left = start.since + (startRetry.get(key) ?? START_RETRY_S) * 1000 - Date.now();
+    if (left <= 0) return response;
+    void response.body?.cancel().catch(() => {});
+    const ms = Math.min(left, 500 * 2 ** Math.min(start.tries++, 3));
+    return startingPage(port, ms, start.tries);
+  }
+
+  /** The page of a preview whose server is starting (navigate): it says so, and loads the preview again in ms. */
+  function startingPage(port: string, ms: number, tries: number): Response {
+    const html =
+      `<!doctype html><meta charset="utf-8"><title>Starting…</title><meta http-equiv="refresh" content="${Math.ceil(ms / 1000)}">` +
+      `<body style="font:15px system-ui;margin:2em;color:#555"><p>The server on port ${port} is starting…</p><script>setTimeout(() => location.reload(), ${ms})</script>`;
+    const headers: Record<string, string> = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-webpod-starting": String(tries), "cross-origin-resource-policy": corp };
+    if (coep !== "none") headers["cross-origin-embedder-policy"] = coep;
+    return new Response(html, { status: 503, headers });
   }
 
   function rewriteLocation(value: string, base: string, port: string): string {

@@ -25,7 +25,9 @@ try {
   const debug = q.get("debug");
   // cpus: as the SDK's controller sends its own (the case os-cpus checks that it arrives). tmp: a /tmp of its own, as
   // node-fast's webpod-tmp share (fs-cp-mounts).
-  const create = (network) => createHost({ files, dirs, network, options: debug ? { debug } : null, cpus: 3, tmp: true });
+  // tree: wpm (dist/wpm/) where the npm tree has it, /usr/local/lib/node_modules/@webpodjs/wpm (the tools-* cases).
+  const tree = await wpmTree();
+  const create = (network, missingAssets) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true, missingAssets });
   const host0 = await create(net ? NETWORK : null);
   // A case's `network`: a pod of its own, with the relay run.mjs started (&relay, &token: one whose
   // allow list has no room for the upstream, &token2) and its mock DNS server as the upstream resolver (&dns).
@@ -39,15 +41,18 @@ try {
   const hosts = new Map([[undefined, host0]]);
   const results = [];
   for (const c of list) {
-    if (!hosts.has(c.network)) hosts.set(c.network, await create(networks[c.network]));
-    const host = hosts.get(c.network);
+    // A case's missingAssets (chunk-missing): a pod of its own whose page has not got those files.
+    const key = c.missingAssets ? "missing " + c.missingAssets.join(",") : c.network;
+    if (!hosts.has(key)) hosts.set(key, await create(networks[c.network], c.missingAssets));
+    const host = hosts.get(key);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
     const page = c.page ? pageSteps(host, c.page) : null;
     const t0 = host.traces.length;
     const r = await running;
-    results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
+    // live: the Workers its processes left running (a child ends with its parent, a detached one does not).
+    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   for (const h of hosts.values()) h.close();
@@ -55,6 +60,20 @@ try {
 } catch (e) {
   window.results = { error: String(e?.stack ?? e) };
   out.textContent = window.results.error;
+}
+
+// dist/wpm-files.json as a read-only tree (src/ro-tree.js's format) at the npm tree's path.
+async function wpmTree() {
+  const files = await (await fetch("../dist/wpm-files.json")).json(), enc = new TextEncoder(), parts = [];
+  const u32 = (n) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b; };
+  for (const [f, text] of Object.entries(files)) {
+    const p = enc.encode("/usr/local/lib/node_modules/@webpodjs/wpm/" + f), data = enc.encode(text);
+    parts.push(u32(p.length), p, u32(f.startsWith("bin/") ? 0o100755 : 0o100644), u32(data.length), data);
+  }
+  const out = new Uint8Array(parts.reduce((n, b) => n + b.length, 0));
+  let o = 0;
+  for (const b of parts) { out.set(b, o); o += b.length; }
+  return out.buffer;
 }
 
 // The page's side of a server case: each step retried (nothing listening yet: no answer, or a reset) for 15 s.

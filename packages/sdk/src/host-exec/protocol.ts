@@ -6,6 +6,9 @@
  * pool), then started once. A top-level process reports on the Worker itself; a child of another
  * host process on the MessagePort it was started with (its owner: the parent Worker, or the
  * controller for spawnSync and guest children).
+ *
+ * A wasm child (ChildSpec runner "wasi") is a Worker of host-exec's dist/wasi-worker.js instead: the same boot and
+ * start (start's wasm: the module), no node in it.
  */
 
 /** One 9P session of the FS Worker's workspace. */
@@ -75,6 +78,8 @@ export interface BootMessage {
   options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; asyncBatches?: boolean; debug?: boolean };
   /** A worker_threads thread of a process (ThreadSpec), booted as one. */
   thread?: { tid: number; name: string };
+  /** The controller starts wasm children on dist/wasi-worker.js (ChildSpec runner "wasi"): the route may pick them. */
+  wasi?: boolean;
 }
 
 /**
@@ -101,6 +106,11 @@ export interface StartMessage {
   stdin: SharedArrayBuffer | null;
   /** Owner of a child process; absent for a top-level one. */
   port?: MessagePort;
+  /** A wasi Worker's program: its module's path (argv is the program's, argv[0] included). */
+  wasm?: string;
+  /** A wasi Worker's program: the MB its tool's manifest declares (memoryMB), reserved before it starts, and for whom. */
+  memoryMB?: number;
+  what?: string;
   /** Fallback tables' patterns: node children whose script they name run in the guest (spawn-route.js listedIn). */
   guest?: string[];
   /** A child with an IPC channel (fork): its fd (NODE_CHANNEL_FD), carried on `port` as ipc / ipc-end messages. */
@@ -114,10 +124,17 @@ export interface StartMessage {
   stdinDemand?: boolean;
   /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
   detached?: boolean;
+  /**
+   * The bytes of its out messages (stdout, stderr, fds 3 and up) its owner took (OutCredit): its writes wait while it is
+   * OUT_WINDOW ahead, as on a pipe that is full. Without it nothing waits.
+   */
+  outCredit?: SharedArrayBuffer;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
   /** The controller relays its ports' messages to its process's other threads (relay). */
   relay?: boolean;
+  /** A WASIX program's wasm thread (a wasi Worker, wasix-thread): its program comes on `port` from the process. */
+  wasixThread?: boolean;
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -128,7 +145,9 @@ export type ControlMessage =
   /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
   | { type: "child-exit"; pid: number; signal: string }
   /** A port's message another thread of its process relayed (relay); one of its own back, that thread gone. */
-  | { type: "relay" | "relay-bounced"; msg: unknown };
+  | { type: "relay" | "relay-bounced"; msg: unknown }
+  /** What the Worker's memory is: answered with a mem message of the same id, at any time (before its start too). */
+  | { type: "mem"; id: number };
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
@@ -136,7 +155,7 @@ export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 export interface ChildSpec {
   pid: number;
   ppid: number;
-  runner: "node" | "guest";
+  runner: "node" | "wasi" | "guest";
   file: string;
   argv: string[];
   env: Record<string, string>;
@@ -148,10 +167,19 @@ export interface ChildSpec {
   ipc?: number;
   /** node children: fds 3 and up (spawn's stdio), each with the pipe of what comes in on it (see FdPipe). */
   fds?: FdPipe[];
+  /** wasi children: the module's path. */
+  wasm?: string;
+  /** wasi children: the memory their tool's manifest declares, and what they are (its reserve's words). */
+  memoryMB?: number;
+  what?: string;
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */
   detached?: boolean;
+  /** node children: StartMessage.outCredit, which the owner (this spec's process) advances. */
+  outCredit?: SharedArrayBuffer;
+  /** guest children: the owner acknowledges their out messages (out-ack), and the controller sends OUT_WINDOW ahead. */
+  outAcks?: boolean;
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */
@@ -211,6 +239,12 @@ export type WorkerToPage =
    * the guest has one it can run of, blocking on ctl for a WhichResult. None: the spawn is ENOENT, as node's.
    */
   | { type: "guest-which"; candidates: string[] }
+  /**
+   * The process will hold mb MB more than a node process (a tool's manifest memoryMB: Pyodide's 220), blocking
+   * on ctl for a ReserveResult: granted within hostExec.memoryBudgetMB, or an error after hostExec.memoryWaitMs.
+   * `what` names it in that error. Only when the boot said `memory`.
+   */
+  | { type: "reserve"; mb: number; what?: string }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -220,6 +254,8 @@ export type WorkerToPage =
   | { type: "tty"; fd: number; raw: boolean }
   /** With stdinDemand: a read of fd 0 waits for up to bytes. */
   | { type: "stdin-want"; bytes: number }
+  /** The answer to a mem message (host-exec's src/mem-report.js). */
+  | { type: "mem"; id: number; report: HostMemWorkerReport }
   | { type: "trace"; pid: number; text: string }
   /**
    * The process listens (tcp_wrap's listen, blocking on ctl until the controller wrote a ListenResult):
@@ -237,11 +273,24 @@ export type WorkerToPage =
   | { type: "unix-unlisten"; req: number }
   | { type: "unix-connect"; id: number; key: string }
   | { type: "unix-close"; cid: number }
+  /**
+   * UDP between host processes (host-exec's src/udp-socket.js): a socket bound where host processes reach it (the
+   * wildcard or the loopback; port 0: an ephemeral one), blocking on ctl for a UdpBindResult; its close; a datagram to
+   * the socket bound at address:port (the pod's loopback), handed over as a UdpToWorker.
+   */
+  | { type: "udp-bind"; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }
+  | { type: "udp-close"; sid: number }
+  | { type: "udp-send"; sid: number; family: 4 | 6; address: string; port: number; data: Uint8Array }
   /** worker_threads: start a thread; it ended (its exit, terminate()). */
   | ({ type: "thread" } & ThreadSpec)
   | { type: "thread-end"; tid: number }
   /** A port's message (and what it transfers: realm ports) for thread tid (0: the main one) of its process. */
   | { type: "relay"; tid: number; msg: unknown; transfer: Transferable[] }
+  /**
+   * A WASIX program's process (a wasi Worker, host-exec's wasi-worker.js): start its wasm thread, a wasi Worker
+   * with the process's pid and sessions of its own, which ends with it (or at thread-end); `port` goes to its start.
+   */
+  | { type: "wasix-thread"; tid: number; port: MessagePort }
   /**
    * WebCrypto calls the page runs while the process blocks on ctl for their CryptoResult (host-exec's impl-crypto.js:
    * what node does synchronously, createSign, crypto.sign, generateKeyPairSync, publicEncrypt, ...).
@@ -254,8 +303,14 @@ export type WorkerToPage =
    */
   | { type: "asset"; name: string };
 
-/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd). */
-export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm"];
+/**
+ * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
+ * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
+ */
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-prisma-engine.js", "host-node-coverage.js"];
+
+/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
+export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
 
 /** An asset message's answer in ctl, in the layout of a SyncResult: its bytes as the one segment, or why there are none. */
 export type AssetResult = { size: number } | { error: string };
@@ -272,6 +327,12 @@ export interface WebCryptoCall {
 /** A crypto message's answer in ctl: each call's result (ArrayBuffers as { b64 }, JWKs, booleans; CryptoKeys null), or the first error. */
 export type CryptoResult = { results: unknown[] } | { error: { name: string; message: string } };
 
+/** A udp-bind's answer in ctl: the socket and its port, or an errno (EADDRINUSE, EADDRNOTAVAIL). */
+export type UdpBindResult = { sid: number; port: number } | { error: number };
+
+/** To a host process: a datagram for its socket sid, from a host process's socket. */
+export type UdpToWorker = { type: "udp-message"; sid: number; data: Uint8Array; from: { address: string; family: 4 | 6; port: number } };
+
 /** A unix-listen's answer in ctl. */
 export type UnixListenResult = { req: number } | { error: number };
 
@@ -286,7 +347,32 @@ export type UnixToWorker =
   | { type: "unix-gone"; cid: number };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */
-export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "stdin-end" } | { type: "kill"; signal: string };
+export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array; ack?: boolean } | { type: "stdin-end" } | { type: "kill"; signal: string } | { type: "out-ack"; bytes: number };
+/** On a guest child's port, to an owner that acknowledges its output (ChildSpec.outAcks): stdin writes marked ack are. */
+export type GuestChildAcks = { type: "acks" } | { type: "stdin-ack" };
+
+/**
+ * StartMessage.outCredit: Int32 [0] the bytes of out messages the owner took (wrapping), [1] 1 once nobody takes
+ * them any more (a detached child's owner gone): the process's writes wait while OUT_WINDOW bytes are not taken.
+ */
+export const OUT_WINDOW = 1 << 20;
+export function outCredit(): SharedArrayBuffer {
+  return new SharedArrayBuffer(8);
+}
+/** The owner took bytes of a process's out messages (StartMessage.outCredit). */
+export function outTaken(credit: SharedArrayBuffer | undefined, bytes: number): void {
+  if (!credit || !bytes) return;
+  const i = new Int32Array(credit);
+  Atomics.add(i, 0, bytes);
+  Atomics.notify(i, 0);
+}
+/** Nobody takes a process's out messages any more: its writes do not wait. */
+export function outUntaken(credit: SharedArrayBuffer | undefined): void {
+  if (!credit) return;
+  const i = new Int32Array(credit);
+  Atomics.store(i, 1, 1);
+  Atomics.notify(i, 0);
+}
 
 /**
  * spawnSync result in BootMessage.ctl: Int32 [0] set to 1 when done, [1] bytes used; from byte 8
@@ -303,6 +389,9 @@ export type KillResult = { errno: number };
 /** guest-which's answer: whether the guest has one of the candidates (a file with an x bit). */
 export type WhichResult = { found: boolean };
 
+/** A reserve's answer: granted (over: alone above the budget), or why not. */
+export type ReserveResult = { granted: true; over?: boolean } | { error: string };
+
 export interface SyncResult {
   pid: number;
   status: number | null;
@@ -311,4 +400,34 @@ export interface SyncResult {
   error?: number;
   /** [kind, length]: kind 1 / 2 the pipes, -1 / -2 output the parent writes to its own fd. */
   segs: [number, number][];
+}
+
+/** A WebAssembly.Memory alive in a host Worker (bytes; initial and maximum as its limits say, null where unknown). */
+export interface HostMemWasm {
+  /** The package (or script) that made it, else that of the module using it; null when the stack does not tell (WebKit). */
+  label: string | null;
+  /** Made by new WebAssembly.Memory, a module's own (an instance's export), or imported (another Worker made it). */
+  origin: "new" | "instance" | "import";
+  shared: boolean;
+  initial: number | null;
+  maximum: number | null;
+  /** Its buffer's byteLength now. */
+  bytes: number;
+}
+
+/** A host Worker's memory: whose it is, its JS heap where the engine tells it (Chromium), its wasm Memories. */
+export interface HostMemWorkerReport {
+  /** A pre-warmed Worker that started nothing yet. */
+  warm?: boolean;
+  pid?: number;
+  ppid?: number;
+  argv?: string[];
+  /** A worker_threads thread: its threadId and name. */
+  tid?: number;
+  name?: string;
+  uptimeMs: number;
+  heap: { used: number; total: number; limit: number } | null;
+  memories: HostMemWasm[];
+  /** Its Web Workers (napi-rs substitutes' threads, light threads), not terminated. */
+  webWorkers: number;
 }
