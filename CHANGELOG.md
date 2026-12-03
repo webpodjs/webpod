@@ -367,6 +367,12 @@ every commit.
 
 ### Fixed
 
+- **Host processes: npm ci removes an existing node_modules in seconds again**: stats of a directory's
+  entries all at once, as rimraf's `fs.promises.rm(recursive)` makes them (npm ci removes node_modules so, each
+  top-level entry at once), each fetched the next entries' stats again: about 40 9P requests a file, a
+  million and 128 s in Chromium for an Angular app's 16k files. A stat of an entry a prefetch asked for already fetches
+  nothing more: 100k requests, 3.6 s.
+
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory

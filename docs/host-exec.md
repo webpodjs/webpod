@@ -853,4 +853,11 @@ lstats after a readdir: 0.2–1 ms each, as before):
 What is left of git's and rg's 9P traffic is mostly a round trip per file opened and git add's writes of its objects (a
 temporary file written, linked to its name, unlinked: three waits each). `npm ci` and vite dev's cold start are as before.
 
+Stats of a directory's entries that come all at once, as rimraf's `fs.promises.rm(path, { recursive: true })` makes them
+(npm ci removes an existing node_modules so, each top-level entry's at once), fetch each stat once: a stat of an
+entry a prefetch asked for already, its answer still on its way, prefetches nothing more. Each of them fetched the next
+entries again: about 40 9P requests a file, a million for the 16k files of an Angular app's node_modules, 128 s in
+Chromium (WebKit and Firefox make as many: the case below); 100k and 3.6 s now. The case rm-concurrent-prefetch (960 files)
+made 81,422 requests, 6,755 now.
+
  has the conditions and the raw results.
