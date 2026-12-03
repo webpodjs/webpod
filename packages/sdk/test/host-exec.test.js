@@ -552,6 +552,8 @@ test("the pod's CA: its files from the guest go to every start as rootFiles (one
   await fs.writeFile("/etc/profile.d/webpod-ca.sh", "# Written by webpod-agent: trust the Pod CA.\nexport SSL_CERT_FILE=/etc/webpod/pod-ca.pem\nexport CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt\nexport SSL_CERT_DIR=/etc/webpod/certs\nexport NODE_EXTRA_CA_CERTS=/etc/webpod/pod-ca.pem\n");
   await fs.writeFile("/etc/webpod/pod-ca.pem", "POD CA\n");
   await fs.writeFile("/etc/ssl/certs/ca-certificates.crt", "SYSTEM\nPOD CA\n");
+  // OpenSSL's default file, Alpine's link to the bundle
+  await fs.symlink("certs/ca-certificates.crt", "/etc/ssl/cert.pem");
   await fs.writeFile("/etc/webpod/certs/0123abcd.0", "ONE\n");
   await fs.writeFile("/etc/webpod/certs/.source", "fingerprint\n");
   const workers = hostWorkers();
@@ -563,17 +565,17 @@ test("the pod's CA: its files from the guest go to every start as rootFiles (one
     got = JSON.parse((await pod.exec("node", js(["rootFiles"]))).stdout);
   }
   const files = got.files.sort((a, b) => a[0].localeCompare(b[0]));
-  assert.deepEqual(files, [["/etc/ssl/certs/ca-certificates.crt", "100644", "SYSTEM\nPOD CA\n", true], ["/etc/webpod/certs/0123abcd.0", "100644", "ONE\n", true], ["/etc/webpod/pod-ca.pem", "100644", "POD CA\n", true]]);
+  assert.deepEqual(files, [["/etc/ssl/cert.pem", "120777", "certs/ca-certificates.crt", true], ["/etc/ssl/certs/ca-certificates.crt", "100644", "SYSTEM\nPOD CA\n", true], ["/etc/webpod/certs/0123abcd.0", "100644", "ONE\n", true], ["/etc/webpod/pod-ca.pem", "100644", "POD CA\n", true]]);
   assert.deepEqual([got.SSL_CERT_FILE, got.SSL_CERT_DIR, got.CURL_CA_BUNDLE], ["/etc/webpod/pod-ca.pem", "/etc/webpod/certs", "/etc/ssl/certs/ca-certificates.crt"]);
   // the spawn's own wins; a child, a wasi child and a WASIX program's thread get the files too
   const own = JSON.parse((await pod.exec("node", js(["rootFiles"]), { env: { SSL_CERT_FILE: "/mine.pem" } })).stdout);
   assert.equal(own.SSL_CERT_FILE, "/mine.pem");
   const kids = await pod.exec("node", js(["spawn", { runner: "node", argv: ["node", ...js(["rootFiles"])] }], ["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["wasiInfo"])] }]));
   const [child, wasi] = kids.stdout.trim().split("\n").map((l) => JSON.parse(JSON.parse(l).stdout));
-  assert.equal(child.files.length, 3);
-  assert.equal(wasi.rootFiles.length, 3);
+  assert.equal(child.files.length, 4);
+  assert.equal(wasi.rootFiles.length, 4);
   const t = JSON.parse((await pod.exec("node", js(["wasixThread"]))).stdout).thread;
-  assert.equal(t.rootFiles.length, 3);
+  assert.equal(t.rootFiles.length, 4);
   await pod.dispose();
 });
 

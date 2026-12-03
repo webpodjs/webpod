@@ -143,7 +143,7 @@ export interface StartMessage {
   rootFiles?: RootFile[];
 }
 
-/** A file of the guest's root (StartMessage.rootFiles): its absolute path, mode (S_IFREG and the bits) and bytes. */
+/** A file of the guest's root (StartMessage.rootFiles): its absolute path, mode (S_IFREG and the bits) and bytes; or a link (S_IFLNK), its target's. */
 export interface RootFile {
   path: string;
   mode: number;

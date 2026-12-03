@@ -292,6 +292,9 @@ const HOST_PID_BASE = 32768;
 const CA_PROFILE = "/etc/profile.d/webpod-ca.sh";
 const POD_CA_FILE = "/etc/webpod/pod-ca.pem";
 const CA_HASH_DIR = "/etc/webpod/certs";
+// OpenSSL's default CA file in webpod's WASIX builds (their openssldir /etc/ssl, as Alpine's: CPython's ssl without
+// SSL_CERT_FILE), which the agent's install leaves as the guest had it: Alpine's a link to the bundle.
+const OPENSSL_CA_FILE = "/etc/ssl/cert.pem";
 
 /** Where host pids start: HOST_PID_BASE, or above the guest's pid_max when its agent names a larger one. */
 function hostPidBase(backend: PodBackend, log: (level: string, text: string) => void): number {
@@ -572,8 +575,9 @@ export class HostExecController implements HostExecSide {
 
   /**
    * The pod's CA files from the guest: its file, the system bundle and the hash
-   * directory the agent's profile names, for host processes' read-only tree at the same paths (start's rootFiles: a
-   * WASIX program's TLS, curl's, trusts what the guest's does), on one SharedArrayBuffer. Its variables too, for host
+   * directory the agent's profile names, and OpenSSL's default file (/etc/ssl/cert.pem: Alpine's link to the bundle),
+   * for host processes' read-only tree at the same paths (start's rootFiles: a WASIX program's TLS, curl's, CPython's,
+   * trusts what the guest's does), on one SharedArrayBuffer. Its variables too, for host
    * processes without them (a pod.spawn's; the shim's have the guest's). Nothing while there is no CA in the guest.
    */
   async #loadCa(): Promise<void> {
@@ -599,8 +603,20 @@ export class HostExecController implements HostExecSide {
     if (indexed) {
       for (const e of await fs.readdir(CA_HASH_DIR).catch(() => [])) if (e.type === "file" && !e.name.startsWith(".")) paths.add(`${CA_HASH_DIR}/${e.name}`);
     }
-    const read = await Promise.all([...paths].map((path) => fs.readFile(path).then((data) => ({ path, data }), () => null)));
-    const got = read.filter((f) => f !== null);
+    // OpenSSL's default file as the guest has it: a link (and the file it leads to), or a file
+    const links: { path: string; mode: number; data: Uint8Array }[] = [];
+    const st = await fs.lstat(OPENSSL_CA_FILE).catch(() => null);
+    if (st?.type === "symlink") {
+      const target = await fs.readlink(OPENSSL_CA_FILE).catch(() => "");
+      if (target) {
+        links.push({ path: OPENSSL_CA_FILE, mode: 0o120777, data: new TextEncoder().encode(target) });
+        const out: string[] = [];
+        for (const c of (target.startsWith("/") ? target : `/etc/ssl/${target}`).split("/")) if (c === "..") out.pop(); else if (c && c !== ".") out.push(c);
+        paths.add(`/${out.join("/")}`);
+      }
+    } else if (st?.type === "file") paths.add(OPENSSL_CA_FILE);
+    const read = await Promise.all([...paths].map((path) => fs.readFile(path).then((data) => ({ path, mode: 0o100644, data }), () => null)));
+    const got = [...read.filter((f) => f !== null), ...links];
     if (!got.some((f) => f.path === POD_CA_FILE)) return;
     const sab = new SharedArrayBuffer(got.reduce((n, f) => n + f.data.length, 0));
     let at = 0;
@@ -608,7 +624,7 @@ export class HostExecController implements HostExecSide {
       const data = new Uint8Array(sab, at, f.data.length);
       data.set(f.data);
       at += f.data.length;
-      return { path: f.path, mode: 0o100644, data };
+      return { path: f.path, mode: f.mode, data };
     });
     this.#ca = { files, env, key };
   }
