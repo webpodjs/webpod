@@ -150,6 +150,7 @@ const pod = await Pod.boot({
 | `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
+| `poolBurst` | Workers booted ahead while processes start one right after another: when a process started within 5 s of the last finds none booted (it waits about 200 ms for one), the pool keeps this many until 5 s go by without such a miss, then ends the ones past `pool`; each idle one counts as 32 MB of what `memoryBudgetMB` leaves (default 3, 2 on phones and small devices; 0 with `pool: 0`; 0: `pool` only) |
 | `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
 | `memoryBudgetMB` | the memory of the processes that declare theirs (a tool's `memoryMB`): one that would take more than is left waits, first come first served, and one alone gets what it asks (default 2048, 768 on phones and small devices) |
@@ -709,6 +710,21 @@ node's lib as the SDK passes it; ms):
 | `npm --version` | 207–240 | 287–321 | 267–296 | 65 |
 | pnpm 11 `--version` (a 16 MB ES module; changes in order: before, one-pass blob URLs, no AsyncLocalStorage for pnpm, acorn's scopes) | 3864, 2878, 2620, 2112 | 5710, 3787, 3273, 3109 | 4945, 3629, 3597, 2423 | 421 |
 |... the rewrite from its cache (the next runs) | 1047 | 1373 | 1128 | |
+
+Through the SDK (`pod.exec` with the SDK's controller on a real FS Worker, npm's tree from
+the local node's npm, a 4-core Linux machine; medians of 20, ms; before → after the pool's burst, `hostExec.poolBurst`,
+and host-node.js's chunks). A Worker of the pool's starts a process in 15–35 ms; what costs is a start that finds none
+booted, back to back:
+
+| | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| `node -e 0`, 400 ms apart (the pool's Worker) | 15 → 16 | 18 → 19 | 34 → 30 |
+| `node -e 0` back to back | 146 → 38 (227 → 190) | 214 → 95 (252 → 178) | 132 → 55 (160 → 139) |
+| `npm run` of a script `node -e 0`, back to back | 365 → 230 | 451 → 361 | 424 → 291 |
+| `npx` of a local bin, back to back | 556 → 458 | 1086 → 1001 | 747 → 652 |
+| a new Worker (`pool: 0`): `node -e 0`, of it `importScripts` | 175 → 146, 86 → 61 | 200 → 169, 81 → 58 | 164 → 150, 49 → 36 |
+
+400 ms apart, `npm run` (215, 283, 297) and `npx` (408, 907, 676) are npm's own JS: its processes find booted Workers.
 
 An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
 rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of

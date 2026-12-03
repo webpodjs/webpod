@@ -27,8 +27,9 @@ function indexSources(bytes) {
 // maxThreads: at most so many worker_threads threads at once (Workers of their own), others refused as the SDK's
 // controller does (hostExec.maxThreads: 16 by default); unlimited by default.
 // memoryBudgetMB, memoryWaitMs: the reserves of tools that declare their memory, as the SDK's controller has
-// them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases.
-export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500 } = {}) {
+// them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases. missingAssets: asset files
+// it answers as a deployment without them would (HTTP 404: the chunk-missing cases).
+export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500, missingAssets = [] } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -288,11 +289,15 @@ let chain = Promise.resolve(), nextClient = 0;
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
   };
-  // An asset file next to the Worker a process asks for (worker.js host.codecWasm), as the SDK's controller fetches it.
+  // An asset file next to the Worker a process asks for (worker.js host.codecWasm, host-node.js's chunks: src/lazy.js),
+  // as the SDK's controller fetches it.
   const assets = new Map();
   const asset = (name) => {
-    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name)) return Promise.reject(new Error("not an asset of host-exec's"));
-    if (!assets.has(name)) assets.set(name, fetch(new URL(name, new URL(workerUrl, import.meta.url))).then(async (r) => { if (!r.ok) throw new Error("HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
+    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name) && !/^host-node-[a-z0-9-]+\.js$/.test(name)) return Promise.reject(new Error("not an asset of host-exec's"));
+    const url = new URL(name, new URL(workerUrl, import.meta.url)).href;
+    // missingAssets: files a deployment left out (the chunk-missing cases)
+    if (missingAssets.includes(name)) return Promise.reject(new Error(url + ": HTTP 404"));
+    if (!assets.has(name)) assets.set(name, fetch(url).then(async (r) => { if (!r.ok) throw new Error(url + ": HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
     return assets.get(name);
   };
   // A host process's synchronous WebCrypto calls (impl-crypto.js webcryptoRun's, as the SDK's controller runs them).

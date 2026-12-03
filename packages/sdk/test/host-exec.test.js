@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
 import { routeTopLevel } from "../dist/host-exec/route.js";
+import { HOST_ASSETS, HOST_CHUNKS } from "../dist/host-exec/protocol.js";
 import { PipeReader, PipeWriter, createPipe } from "../dist/host-exec/pipe.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
 
@@ -436,9 +438,9 @@ test("assets: host-exec's wasm files next to the Worker, fetched by the page onc
   const logs = [];
   const { pod } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, onLog: (level, text) => logs.push([level, text]) });
   const run = async (...names) => (await pod.exec("node", js(...names.map((n) => ["asset", n])))).stdout.trim().split("\n");
-  // A failed request: an error (the binding falls back), asked again next time.
-  assert.deepEqual(await run("sqlite3.wasm"), [JSON.stringify({ error: "HTTP 503" })]);
-  assert.ok(logs.some(([level, text]) => level === "warn" && text === "host-exec: sqlite3.wasm: HTTP 503"), JSON.stringify(logs));
+  // A failed request: an error with its URL (the binding falls back), asked again next time.
+  assert.deepEqual(await run("sqlite3.wasm"), [JSON.stringify({ error: "https://x.example/hx/sqlite3.wasm: HTTP 503" })]);
+  assert.ok(logs.some(([level, text]) => level === "warn" && text === "host-exec: sqlite3.wasm: https://x.example/hx/sqlite3.wasm: HTTP 503"), JSON.stringify(logs));
   fail = false;
   assert.deepEqual(await run("sqlite3.wasm", "sqlite3.wasm", "../sdk/index.js", "https://evil.example/x"), [
     JSON.stringify({ size: 4 }) + " 0061736d",
@@ -453,6 +455,37 @@ test("assets: host-exec's wasm files next to the Worker, fetched by the page onc
   const small = await boot({ workerUrl: "https://x.example/big/worker.js", sources: false, pool: 0, syncBufferBytes: 96 });
   assert.deepEqual((await small.pod.exec("node", js(["asset", "sqlite3.wasm"]))).stdout, JSON.stringify({ error: "sqlite3.wasm is larger than hostExec.syncBufferBytes" }) + "\n");
   await small.pod.dispose();
+});
+
+test("host-node.js's chunks: assets, fetched ahead once a Worker booted (not before, nor after dispose), then from the page", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => (asked.push(String(url)), new Response("(function () {})"));
+  t.after(() => (globalThis.fetch = real));
+  const chunk = (n) => "https://x.example/hx/" + n;
+  const { pod } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, chunksAheadMs: 50 });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(asked.filter((u) => u.endsWith(".js")), []);
+  await pod.exec("node", js(["exit", 0]));
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(asked.filter((u) => u.endsWith(".js")).sort(), HOST_CHUNKS.map(chunk).sort());
+  // a process's ask is answered from the page
+  assert.deepEqual((await pod.exec("node", js(["asset", "host-node-lmdb.js"]))).stdout.split(" ")[0], JSON.stringify({ size: 16 }));
+  assert.equal(asked.filter((u) => u === chunk("host-node-lmdb.js")).length, 1);
+  await pod.dispose();
+  // disposed before the timer: nothing fetched
+  asked.length = 0;
+  const other = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, chunksAheadMs: 50 });
+  await other.pod.exec("node", js(["exit", 0]));
+  await other.pod.dispose();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(asked.filter((u) => u.endsWith(".js")), []);
+});
+
+test("HOST_CHUNKS: host-exec's chunks, as its build lists them", { skip: !existsSync(new URL("../../host-exec/dist/host-node-chunks.json", import.meta.url)) && "host-exec's dist is not built" }, () => {
+  const built = JSON.parse(readFileSync(new URL("../../host-exec/dist/host-node-chunks.json", import.meta.url), "utf8")).map((c) => c.file);
+  assert.deepEqual([...HOST_CHUNKS].sort(), built.sort());
+  for (const f of built) assert.ok(HOST_ASSETS.includes(f), f);
 });
 
 test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {
@@ -1171,4 +1204,40 @@ test("pipe: the bytes written right before the close are read before EOF", async
   assert.equal(buf[0], 98);
   assert.equal(r.read(buf, false), 0);
   assert.ok(raced);
+});
+
+test("pool: a take that finds no booted Worker keeps poolBurst for a while, then the pool shrinks back and the others end", async () => {
+  const workers = hostWorkers({ bootMs: 150 });
+  const { pod } = await boot({ createWorker: workers.create, pool: 1, poolBurst: 3, poolBurstMs: 800 });
+  const live = () => workers.made.filter((w) => !w.terminated).length;
+  await new Promise((r) => setTimeout(r, 400));
+  const idle0 = live();
+  // back to back: the second finds the refill still booting (a miss): the pool grows to 3
+  await pod.exec("node", js(["exit", 0]));
+  const t0 = Date.now();
+  await pod.exec("node", js(["exit", 0]));
+  const missMs = Date.now() - t0;
+  await new Promise((r) => setTimeout(r, 400));
+  const burst = live();
+  // within the burst, three back to back find booted Workers
+  const t1 = Date.now();
+  for (let i = 0; i < 3; i++) await pod.exec("node", js(["exit", 0]));
+  const hitsMs = Date.now() - t1;
+  await new Promise((r) => setTimeout(r, 1200));
+  const after = live();
+  await pod.dispose();
+  assert.deepEqual([idle0, burst, after, live()], [1, 3, 1, 0]);
+  assert.ok(missMs >= 100 && hitsMs < missMs * 2, JSON.stringify({ missMs, hitsMs }));
+});
+
+test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
+  for (const o of [{ pool: 1, poolBurst: 0 }, { pool: 0 }]) {
+    const workers = hostWorkers({ bootMs: 150 });
+    const { pod } = await boot({ createWorker: workers.create, ...o, poolBurstMs: 600 });
+    for (let i = 0; i < 3; i++) await pod.exec("node", js(["exit", 0]));
+    await new Promise((r) => setTimeout(r, 300));
+    const idle = workers.made.filter((w) => !w.terminated).length;
+    await pod.dispose();
+    assert.equal(idle, o.pool, JSON.stringify(o));
+  }
 });

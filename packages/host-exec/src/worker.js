@@ -1021,6 +1021,20 @@ async function boot(m) {
     e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
     return e;
   };
+  // host-node.js's chunks (src/lazy.js), from the page as assets: host-node-<name>.js next to this Worker, as
+  // host-node.js. Without one (a deployment that left it out, a failed request) the process falls back (before any
+  // effect) or the call that needed it throws, naming the file and its URL.
+  HostNode.setChunkHost((name) => {
+    const file = "host-node-" + name + ".js", url = new URL("./" + file, self.location.href).href;
+    const r = ctlCall({ type: "asset", name: file }, true);
+    if (r.bytes) return { text: td.decode(r.bytes), url };
+    const why = r.error ?? "no answer";
+    const what = "host mode's " + file + " (" + (why.includes(url) ? why : url + ": " + why) + ")";
+    host.forceFallback(what);
+    const e = new Error("webpod: " + what + " could not be loaded; WEBPOD_NODE=guest runs this on regular node");
+    e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+    throw e;
+  });
   const sources = await libSources;
   mark("bootNode");
   const booted = HostNode.bootNode({

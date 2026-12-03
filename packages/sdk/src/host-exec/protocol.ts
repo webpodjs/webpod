@@ -275,8 +275,14 @@ export type WorkerToPage =
    */
   | { type: "asset"; name: string };
 
-/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd). */
-export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm"];
+/**
+ * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
+ * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
+ */
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-prisma-engine.js", "host-node-coverage.js"];
+
+/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
+export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
 
 /** An asset message's answer in ctl, in the layout of a SyncResult: its bytes as the one segment, or why there are none. */
 export type AssetResult = { size: number } | { error: string };

@@ -6,7 +6,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -90,6 +90,17 @@ export interface HostExecOptions {
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
+  /**
+   * Booted Workers kept ready while processes start in a burst: when one started soon after another finds no
+   * booted Worker (it waits for one's start, about 200 ms), up to this many are kept for the next few seconds, and the
+   * pool goes back to `pool` (the others ended) once none was missed for that long. Each idle Worker counts as 32 MB of memoryBudgetMB. Default
+   * 3, 2 on constrained devices (with `pool: 0`, 0); 0: `pool` only.
+   */
+  poolBurst?: number;
+  /** @internal How long a burst lasts after its last miss (ms; POOL_BURST_MS). */
+  poolBurstMs?: number;
+  /** @internal How long after the first Worker's boot the chunks are fetched ahead (ms; CHUNKS_AHEAD_MS). */
+  chunksAheadMs?: number;
   /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
    * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
@@ -208,6 +219,12 @@ export interface HostExecSide extends PodHostExec {
 }
 
 const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
+/** How long the pool keeps its burst size after the last take that found no booted Worker. */
+const POOL_BURST_MS = 5000;
+/** What an idle booted Worker counts as of memoryBudgetMB while the pool bursts (WebKit: 17-27 MB, Chromium: 10). */
+const IDLE_WORKER_MB = 32;
+/** How long after the first Worker's boot host-node.js's chunks are fetched ahead (once the page is idle too). */
+const CHUNKS_AHEAD_MS = 2000;
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
 // PATH: the node images' (images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
@@ -316,6 +333,14 @@ export class HostExecController implements HostExecSide {
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
   readonly #warm: Promise<HostWorker>[] = [];
+  /** The pooled Workers that have booted (a take of one that has not is a miss). */
+  readonly #ready = new WeakSet<Promise<HostWorker>>();
+  /** The pool's size now: pool, or the burst's after a miss (until #burstTimer). */
+  #poolTarget = 1;
+  #burstTimer: ReturnType<typeof setTimeout> | null = null;
+  #lastTake = -Infinity;
+  #chunksAhead = false;
+  #chunksTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
   readonly #maxThreads: number;
@@ -370,6 +395,7 @@ export class HostExecController implements HostExecSide {
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     this.#maxThreads = options.maxThreads ?? 2 * this.#max;
     this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
+    this.#poolTarget = options.pool ?? 1;
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
@@ -520,6 +546,9 @@ export class HostExecController implements HostExecSide {
     await this.#announce();
     this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = null;
+    if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
     const warm = this.#warm.splice(0);
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
@@ -639,6 +668,11 @@ export class HostExecController implements HostExecSide {
     if (identity && !same(identity)) return this.#boot(identity);
     // A few from the pool, then a new one whose failure is the caller's: when every boot fails (the FS Worker cannot
     // open a session), taking the next pooled one and refilling would go on for ever and freeze the page.
+    // A miss right after another take (not the first process, whose Worker may still boot with the pod) is a burst.
+    const now = Date.now();
+    const soon = now - this.#lastTake < (this.#o.poolBurstMs ?? POOL_BURST_MS);
+    this.#lastTake = now;
+    if (soon && (!this.#warm.length || !this.#ready.has(this.#warm[0]))) this.#burst();
     for (let tries = 0; tries < 3 && this.#warm.length > 0; tries++) {
       const p = this.#warm.shift()!;
       this.#fill();
@@ -812,12 +846,31 @@ export class HostExecController implements HostExecSide {
   }
 
   #fill(): void {
-    const pool = this.#o.pool ?? 1;
-    while (this.#enabled && !this.#disposed && this.#warm.length < pool) {
+    while (this.#enabled && !this.#disposed && this.#warm.length < this.#poolTarget) {
       const p = this.#boot();
-      p.catch(() => {});
+      p.then(() => this.#ready.add(p), () => {});
       this.#warm.push(p);
     }
+  }
+
+  /**
+   * A take found no booted Worker: processes start faster than one boots (npm scripts, test workers). The pool keeps
+   * poolBurst for POOL_BURST_MS after the last miss, as far as the memory budget leaves room for idle Workers.
+   */
+  #burst(): void {
+    const pool = this.#o.pool ?? 1;
+    const burst = this.#o.poolBurst ?? (pool === 0 ? 0 : constrainedDevice() ? 2 : 3);
+    const room = Math.floor((this.#memBudget - this.#memUsed) / IDLE_WORKER_MB);
+    const target = Math.max(pool, Math.min(burst, room, this.#max - 1));
+    if (target <= pool || this.#disposed) return;
+    this.#poolTarget = target;
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = setTimeout(() => {
+      this.#burstTimer = null;
+      this.#poolTarget = pool;
+      // The idle Workers past the pool end now (booting ones once booted).
+      for (const p of this.#warm.splice(pool)) void p.then((w) => this.#retire(w), () => {});
+    }, this.#o.poolBurstMs ?? POOL_BURST_MS);
   }
 
   async #boot(identity = this._identity(), thread?: { tid: number; name: string }): Promise<HostWorker> {
@@ -909,7 +962,27 @@ export class HostExecController implements HostExecSide {
       throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec Worker ${url}: ${(e as Error).message}`);
     }
     if (this.#shim) this.#setHostOk(true);
+    this.#fetchChunksAhead();
     return rec;
+  }
+
+  /**
+   * host-node.js's chunks (HOST_CHUNKS), fetched once the first Worker has booted and the page is idle, so a process
+   * that first needs one later (offline too) has it from the page: what host-node.js carried before. Not on
+   * constrained devices: there each is fetched when a process first asks for it.
+   */
+  #fetchChunksAhead(): void {
+    if (this.#chunksAhead || constrainedDevice()) return;
+    this.#chunksAhead = true;
+    this.#chunksTimer = setTimeout(() => {
+      this.#chunksTimer = null;
+      const fetchAll = () => {
+        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name).catch(() => {});
+      };
+      const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
+      if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
+      else fetchAll();
+    }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
   }
 
   /** An asset file next to the Worker: only HOST_ASSETS' names, never a URL of the process's. */
@@ -918,8 +991,15 @@ export class HostExecController implements HostExecSide {
     let p = this.#assets.get(name);
     if (!p) {
       p = (async () => {
-        const res = await fetch(new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)));
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        // Its URL in the error: a deployment that left the file out says which (the log's warning, the process's).
+        const url = new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+        let res: Response;
+        try {
+          res = await fetch(url);
+        } catch (e) {
+          throw new Error(`${url}: ${(e as Error).message}`);
+        }
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
         return new Uint8Array(await res.arrayBuffer());
       })();
       // A failed request is tried again by the next process that asks.

@@ -294,6 +294,25 @@ every commit.
 
 ### Changed
 
+- **Host processes: the pool grows while processes start one after another**: a process that starts
+  within 5 s of the last and finds no booted Worker in the pool (npm's scripts, a test runner's workers, `spawnSync` in
+  a loop) waits about 200 ms for one's boot; the pool then keeps `hostExec.poolBurst` Workers (3, 2 on phones, as far
+  as `memoryBudgetMB` has room for them at 32 MB each) and goes back to `pool` (1) 5 s after the last such miss,
+  ending the others. `node -e 0` back to back: medians 123, 153 and 122 ms to 67, 68 and 66 (Chromium, Firefox,
+  WebKit), means 104, 118, 86 to 82, 89, 69; `spawnSync` children 92, 108, 90 to 27, 78, 50 (means 103, 106, 94 to
+  87, 87, 64).
+
+- **Host processes: a third of host-node.js loads when a process first needs it**: pako (zlib's
+  deflate), V8 coverage, prisma's engine script and the bindings `process.dlopen` loads (lmdb, better-sqlite3,
+  node-sqlite3, parcel, sharp, bcrypt and argon2, extract-zip) are files of their own, `host-node-<name>.js`
+  (0.44 MB; host-node.js is 0.86 MB), which every Worker parsed at its start: a new Worker's `importScripts` 86, 81
+  and 49 ms to 61, 58 and 36 (Chromium, Firefox, WebKit), `node -e 0` in a new Worker 175, 200, 164 to 146, 169,
+  150. The page gives them as assets (the SDK's `HOST_CHUNKS`), fetched ahead once the first Worker booted and the
+  page is idle (on constrained devices when first asked for). **Deployments**: they are in host-exec's `dist/`,
+  listed in `host-node-chunks.json`, and must be served next to `worker.js` (an execution origin that copies the
+  package's `dist/` whole has them); without one a warning names it and its URL, and the process that needed it
+  falls back to the guest (`packages/host-exec/README.md`, "Chunks").
+
 - **Output nothing reads no longer holds a process up; `pod.exec` has a `maxBuffer`**: a guest process
   whose stdout or stderr the app did not read stopped once 256 KB of it waited (the agent's window), one whose stdout
   alone the app read stopped on its stderr, and a host process's output piled up in the page without end. Now a stream

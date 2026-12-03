@@ -427,7 +427,10 @@ A static host on **another site** than the app (another registrable domain: not 
 shares the app's cookies and counts as same-site; the SDK refuses an execution origin on the app's
 site, and warns when it cannot tell, such as two names under `co.uk`). It serves the SDK's
 `dist/` (as `sdk/`, with `exec-frame.html`), the engine, the FS and net Workers and the images,
-and `sdk/webpod-exec.json` listing the app origins that may attach
+host-exec's `dist/` as a whole (as `host-exec/`: besides `worker.js` and `host-node.js`, the files the frame
+fetches for its Workers, `node-lib.json`, the wasm builds and host-node.js's chunks `host-node-*.js`, which
+`host-node-chunks.json` lists; a missing chunk is a warning naming it and its URL, and the process that needed it
+falls back to the guest), and `sdk/webpod-exec.json` listing the app origins that may attach
 (`{ "hosts": ["https://app.example.com"] }`; the frame refuses others). Headers:
 
 | Path | Headers |
