@@ -133,6 +133,8 @@ export interface StartMessage {
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
   /** A WASIX program's wasm thread (a wasi Worker, wasix-thread): its program comes on `port` from the process. */
   wasixThread?: boolean;
+  /** The signal dispositions its WASIX parent gave it (ChildSpec.signals): a WASIX program's proc_signals_get. */
+  signals?: { sig: number; disp: number }[];
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -168,6 +170,8 @@ export interface ChildSpec {
   /** wasi children: the memory their tool's manifest declares, and what they are (its reserve's words). */
   memoryMB?: number;
   what?: string;
+  /** A WASIX parent's dispositions for it, as its start passes them on. */
+  signals?: { sig: number; disp: number }[];
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */

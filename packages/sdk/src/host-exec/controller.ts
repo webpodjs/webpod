@@ -1352,6 +1352,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.detached ? { detached: true } : {}),
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
+        ...(spec.signals ? { signals: spec.signals } : {}),
       },
       [port],
     );
