@@ -13,6 +13,8 @@ cp "$src/jq" "$PKG/bin/jq.wasm"
 mkdir -p "$PKG/licenses"
 cp "$src/COPYING" "$PKG/licenses/COPYING"
 cp "$src/vendor/oniguruma/COPYING" "$PKG/licenses/Oniguruma-COPYING"
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   nsrc=$WORK/jq-native
   unpack https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz 71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af jq-1.8.2.tar.gz "$nsrc"

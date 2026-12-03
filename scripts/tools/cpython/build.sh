@@ -74,6 +74,8 @@ cp "$WORK/deps-wasm/src/bzip2/LICENSE" "$PKG/licenses/bzip2-LICENSE"
 cp "$WORK/deps-wasm/src/xz/COPYING" "$PKG/licenses/xz-COPYING"
 cp "$WORK/deps-wasm/src/xz/COPYING.0BSD" "$PKG/licenses/xz-COPYING.0BSD"
 sed -n '/^\*\* The author disclaims copyright/,/^\*\*\*\*\*\*/{p;/^\*\*\*\*\*\*/q}' "$WORK/deps-wasm/src/sqlite/sqlite3.c" > "$PKG/licenses/SQLITE-BLESSING"
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   # The build Python, by its path in its build directory (where it finds the checkout's Lib: an argv[0] of "python3"
   # would have it search PATH for itself).

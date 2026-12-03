@@ -46,6 +46,8 @@ lic https://raw.githubusercontent.com/GNOME/libxslt/v1.1.42/Copyright 7e48e290b6
 lic https://raw.githubusercontent.com/lz4/lz4/v1.9.4/lib/LICENSE 8b58c446121a109ccf32edc094bba3010a3d85e4ee3702950db55e4d3e87736c lz4-LICENSE
 lic https://raw.githubusercontent.com/openssl/openssl/openssl-3.0.17/LICENSE.txt 7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a OpenSSL-LICENSE.txt
 lic https://raw.githubusercontent.com/pygame-web/ossp-uuid/779159b45f24b61d7773be5c1f86c85fa620db93/README 518d1c5a6de9a5e4efdab227036dce97cc7b8306e448d1654431c23e3b70818d OSSP-uuid-README
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   for c in psql pg_isready; do p=$(command -v "$c") || die "postgres: --native needs PostgreSQL's $c on PATH"; ln -sf "$p" "$NATIVE/$c"; done
   for c in postgres initdb; do printf '#!/bin/sh\nexec node %s %s "$@"\n' "$PKG/lib/server.mjs" "$c" > "$NATIVE/$c" && chmod +x "$NATIVE/$c"; done

@@ -54,10 +54,9 @@ sed -n '/^           Copyright/,/^\*\//p' "$php_src/ext/pcre/pcre2lib/pcre2.h" |
 # Dockerfiles built the archives (dist/, committed) that php/Dockerfile links, and imagick, which php/Dockerfile
 # clones. Each at the version it was built from (SOURCES.md: how each was pinned), for the source offer and the
 # license texts (licenses/<library>-<file>).
-libs=
 lib() { # lib <name> <url> <sha256> <file> <license file>...
   unpack "$2" "$3" "$4" "$WORK/libs/$1"
-  n=$1 libs="$libs $4" && shift 4
+  n=$1 && shift 4
   for l; do cp "$WORK/libs/$n/$l" "$PKG/licenses/$n-$(basename "$l")"; done
 }
 lib zlib https://www.zlib.net/fossils/zlib-1.2.13.tar.gz b3a24de97a8fdbc835b9833169501030b8977031bcb54b3b3ac13740f846ab30 zlib-1.2.13.tar.gz LICENSE
@@ -82,7 +81,6 @@ sed -n '2,9p' "$WORK/libs/SQLite/sqlite3.h" | cut -c4- > "$PKG/licenses/SQLite-b
 # compiler-rt), whose source comes with that compiler.
 while read -r f h n; do
   cp "$(fetch "https://raw.githubusercontent.com/emscripten-core/emscripten/4.0.19/$f" "$h" "emscripten-4.0.19-$n")" "$PKG/licenses/emscripten-$n"
-  libs="$libs emscripten-4.0.19-$n"
 done <<EOF
 LICENSE 620a78084fc7ca97c0b5dea9abf891f3ffcadfdbf305276f099c9c4e12fc1d86 LICENSE
 system/lib/libc/musl/COPYRIGHT f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af musl-COPYRIGHT
@@ -90,13 +88,11 @@ system/lib/libcxx/LICENSE.TXT 539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce
 system/lib/libcxxabi/LICENSE.TXT e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c libcxxabi-LICENSE.TXT
 system/lib/compiler-rt/LICENSE.TXT 1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d compiler-rt-LICENSE.TXT
 EOF
-# GPL-2.0-or-later (php-wasm): the complete source next to the package (scripts/tools/README.md, "GPL software")
+# The package's complete source (GPL-2.0-or-later, php-wasm: scripts/tools/README.md, "GPL software"): what this
+# fetched (common/toolchain.sh): the npm tarballs as fetched, Composer's phar and license, PHP's release, the libraries'
+# tarballs, emscripten's license texts, and WordPress Playground's tag with php-wasm's build.
 fetch https://codeload.github.com/WordPress/wordpress-playground/tar.gz/refs/tags/v3.1.67 297d0c1a0b500404d08092f5bed417f1e7610ee948f14ec1d5eacefe23e37724 wordpress-playground-3.1.67.tar.gz > /dev/null
-# (the npm tarballs as fetched, Composer's phar, WordPress Playground's tag with php-wasm's build, PHP's release, the
-# libraries' tarballs, emscripten's license texts)
-source_offer @php-wasm-node-3.1.67.tgz @php-wasm-universal-3.1.67.tgz @php-wasm-util-3.1.67.tgz @php-wasm-logger-3.1.67.tgz \
-  @php-wasm-stream-compression-3.1.67.tgz @php-wasm-node-8-4-3.1.67.tgz ws-8.21.0.tgz ini-4.1.2.tgz wasm-feature-detect-1.8.0.tgz \
-  composer-2.11.3.phar composer-2.11.3-LICENSE wordpress-playground-3.1.67.tar.gz php-8.4.28.tar.gz $libs
+source_offer
 if [ -n "$NATIVE" ]; then
   case $(uname -m) in x86_64) a=x86_64 s=1aeed5bc7967977ca5b1da7163acd91bf9ba3ac56037045d4e91ee2ff2712bb7 ;; aarch64 | arm64) a=aarch64 s=0978d89157292bcc9268a34a73a4d5d2793f8dff1403b5138a94d2af6b7a09b0 ;; *) die "php: no static-php-cli build for $(uname -m)" ;; esac
   unpack_file() { t=$(fetch "$1" "$2" "$3"); mkdir -p "$4" && tar -xzf "$t" -C "$4"; }
