@@ -4,7 +4,20 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.2.5 (2026-12-03)
+
+A fix release for slow networks and for bytes from 0x80 in HTTP and in worker messages. A first
+boot on a slow network failed while the engine downloaded (the host waited 60 s for its channels)
+and booted cold while the boot snapshot did (one request with 30 s to answer), and a snapshot
+download cut short started over; a boot now waits as long as its downloads make progress, and a
+snapshot import goes on from what it stored. Host processes' HTTP parser read header values and
+status lines with bytes from 0x80 to 0x9F as windows-1252 and passed a request target with a raw
+byte from 0x80 to its handler, `v8.deserialize` changed such strings, a typed array over a
+SharedArrayBuffer in a worker_threads message came as a copy (it still does on Firefox), and the
+net Worker dropped header values with such bytes in `pod.fetch` and previews. The engine's
+`engine-worker.js` (not its wasm), the FS Worker, the net Worker, the SDK and host-exec change. Every
+image's boot snapshot is bound to this engine; as every release, memory snapshots are bound to the
+engine build, so v0.2.4's do not resume.
 
 ### Fixed
 
@@ -57,6 +70,17 @@ every commit.
   guest as its chars' UTF-8, and so did the guest's HTTP clients' through `fetch()`. Values and reason phrases cross
   as ByteStrings now, one char per byte, as a browser's `fetch()` has them; a Chromium preview gets what Chromium's
   service worker makes of them.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.4: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+- **A data disk of 2 GiB in memory fails**: with `dataBackend: "memory"`, or in a second tab
+  with `onConflict: "ephemeral"`, a 2 GiB data disk (the Vite plugin's default size) is one
+  allocation past wasm32's limit, and the FS Worker fails at its start. The default
+  `onConflict: "fail"` is not affected; a smaller `dataSize` avoids it; 0.3.0 has the fix.
 
 ## v0.2.4 (2026-12-03)
 
