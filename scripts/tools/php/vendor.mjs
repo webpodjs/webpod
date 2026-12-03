@@ -49,3 +49,10 @@ patch("@php-wasm/node/index.js", '    wsTarget.binaryType = "arraybuffer";\n', '
 // is 0.0.0.0 then; PHP reads the connection's end.
 patch(glue, "\t\t\t\t\t\taddr = ws._socket.remoteAddress;\n\t\t\t\t\t\tport = ws._socket.remotePort;\n",
   "\t\t\t\t\t\taddr = ws._socket.remoteAddress ?? '0.0.0.0';\n\t\t\t\t\t\tport = ws._socket.remotePort ?? 0;\n");
+// A command that cannot start (no such program: Symfony's Terminal runs stty to measure the terminal) is proc_open's
+// false and PHP's warning, as natively: not also the spawn's error and stack on stderr.
+patch(glue, "\t\t\t\t// needs to know about the pid and clean up the resources.\n\t\t\t\tconsole.error(e);\n\t\t\t\tcloseChildPipes();",
+  "\t\t\t\t// needs to know about the pid and clean up the resources.\n\t\t\t\tif (!e?.code) console.error(e);\n\t\t\t\tcloseChildPipes();");
+// proc_open's array form tells the spawn handler that it is one (php-wasm.mjs runs it without a shell): an array of the
+// program alone came as a command line does, (command, no arguments), and ran through the shell.
+patch(glue, "\t\t\t\tconst options = {};\n\t\t\t\tif (cwdstr !== null) {", "\t\t\t\tconst options = { argvForm: argsPtr !== 0 };\n\t\t\t\tif (cwdstr !== null) {");
