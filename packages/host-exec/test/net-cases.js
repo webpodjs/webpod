@@ -1,10 +1,41 @@
 // Host sockets through the net Worker. ORIGIN is the test HTTP server (run.mjs): a name the browser
 // resolves to loopback (Chromium's resolver rules, WebKit's proxy) but host mode does not, as a real host would be.
 // INTERNET cases reach registry.npmjs.org (skipped with --no-internet).
+import { sockprobe } from "./fixtures/sockprobe/sockprobe.js";
+
 export const NETWORK = { routes: [{ host: "denied.test", via: "deny" }] };
 const lines = (...l) => l.join("\n") + "\n";
+// A WASIX program's sockets (wasix-lite's step 3): test/fixtures/sockprobe's subcommands, each one's output and end;
+// the native build's output (cc sockprobe.c) but where a case says otherwise.
+const sockprobeRun = "const { spawnSync } = require('child_process'), fs = require('fs');\nfs.chmodSync('sockprobe.wasm', 0o755);\nconst run = (...a) => { const r = spawnSync('./sockprobe.wasm', a, { encoding: 'utf8' }); process.stdout.write('=== ' + a.join(' ') + '\\n' + r.stdout + (r.stderr ? 'stderr: ' + r.stderr : '') + '[exit ' + (r.status ?? r.signal) + ']\\n'); };\n";
+const sock = (name, calls, stdout, extra = {}) => ({ name, hostOnly: true, files: { "sockprobe.wasm": sockprobe, "main.js": sockprobeRun + calls.map((a) => "run(" + a.map((x) => JSON.stringify(x)).join(", ") + ");\n").join("") }, args: ["main.js"], stdout, ...extra });
 
 export const netCases = (origin) => [
+  // Names (resolve: the net Worker's lookup, as dns.lookup's: the guest's fake IPs), a client's connection to the test
+  // server (blocking, and non-blocking with poll and SO_ERROR), one refused (both ways)
+  sock("wasix-sock-client", [["resolve", "localhost"], ["resolve", "example.com"], ["client", new URL(origin).hostname, new URL(origin).port, "/hello?x=1"], ["client", new URL(origin).hostname, new URL(origin).port, "/hello", "nb"], ["refused", "9"], ["refused", "9", "nb"], ["big", new URL(origin).hostname, new URL(origin).port, "/big"], ["upload", new URL(origin).hostname, new URL(origin).port, "1500000"]], lines(
+    "=== resolve localhost", "resolve 1 loopback", "[exit 0]",
+    "=== resolve example.com", "resolve 1 fake", "[exit 0]",
+    "=== client hx.test " + new URL(origin).port + " /hello?x=1", "connect 0", "peer port 1", "sent 1", "status HTTP/1.1 200 OK", "body hello GET /hello?x=1", "[exit 0]",
+    "=== client hx.test " + new URL(origin).port + " /hello nb", "connect EINPROGRESS", "poll writable 1, error 0", "SO_ERROR 0", "peer port 1", "sent 1", "status HTTP/1.1 200 OK", "body hello GET /hello", "[exit 0]",
+    "=== refused 9", "connect ECONNREFUSED", "[exit 0]",
+    "=== refused 9 nb", "connect EINPROGRESS", "poll ready 1, error 1", "SO_ERROR ECONNREFUSED", "SO_ERROR again 0", "[exit 0]",
+    // (5 MB through a 256 KB ring, 1.5 MB through a 64 KB one while nothing is read back)
+    "=== big hx.test " + new URL(origin).port + " /big", "got 5000000 " + bigSum(), "[exit 0]",
+    "=== upload hx.test " + new URL(origin).port + " 1500000", "sent 1500000 " + uploadSum(1500000), "echoed 1500000 " + uploadSum(1500000) + " same 1", "[exit 0]")),
+  // A listener and a connection to it in one process (the pod's localhost: the net Worker's): accept, poll, the bytes both
+  // ways, MSG_PEEK, MSG_WAITALL, half-close, a recv timeout, the peer's close
+  sock("wasix-sock-self", [["self"]], lines("=== self", "bind 0", "bound 127.0.0.1 port>0 1", "listen 0", "poll listener empty 0", "accept nonblock empty EAGAIN", "connect in progress or done", "poll listener 1", "accepted 1 from 127.0.0.1", "poll client writable 1", "SO_ERROR 0", "client local 127.0.0.1 port>0 1", "client peer 127.0.0.1 1", "recv nonblock empty EAGAIN", "send 12", "poll server readable 1", "peek 5 hello", "recv 12 hello server", "send back 9", "client got 9 hi client", "shutdown wr 0", "send after shutdown EPIPE sigpipes 0", "write after shutdown EPIPE sigpipes 1", "server sees EOF: readable 1", "server recv 0", "server sends after it 3", "client got 3 bye then EOF", "recv timeout EAGAIN after about 300 ms 1", "recv after the peer's close 0", "[exit 0]")),
+  // A server the page's connections reach (as pod.fetch and previews): its port held for the process, each request served
+  sock("wasix-sock-serve", [["serve", "3021", "2"]], lines("=== serve 3021 2", "listening 3021", "SO_ACCEPTCONN 1", "served GET /a from loopback", "served GET /b?x from loopback", "closed", "[exit 0]"), { page: [{ http: { port: 3021, target: "/a" } }, { http: { port: 3021, target: "/b?x" } }], pageOut: "200 hello from wasm GET /a|200 hello from wasm GET /b?x" }),
+  // UDP on the pod's loopback (udp-socket.js: between host processes), unix sockets (unix-socket.js), and what is not a
+  // socket or not that kind of one
+  sock("wasix-sock-udp-unix", [["udp"], ["unix", "/tmp/sockprobe.sock"], ["errors"], ["eintr"]], lines(
+    "=== udp", "bind A 0, B 0", "ports 1 1 different 1", "peer of A ENOTCONN", "B sendto A 4", "A got 4 ping from 127.0.0.1 port is B's 1", "A sendto B 4", "B got 4 pong from A 1", "short read 4 0123 truncated 1", "then EAGAIN", "connect B to A 0", "send 11", "A got 11 via connect", "poll A empty 0, writable 1", "peek 4 peek, then 4 peek", "listen EOPNOTSUPP", "[exit 0]",
+    "=== unix /tmp/sockprobe.sock", "bind 0", "bind again EADDRINUSE", "listen 0", "connect 0", "accepted 1", "send 9", "got 9 over unix", "send back 8", "got 8 and back", "then EOF 0", "connect to nothing ENOENT", "[exit 0]",
+    "=== errors", "recv on a pipe ENOTSOCK", "send on a pipe ENOTSOCK", "listen on a pipe ENOTSOCK", "type 1", "accept unlistened EINVAL", "peer unconnected ENOTCONN", "recv unconnected ENOTCONN", "send unconnected EPIPE", "shutdown unconnected ENOTCONN", "local unbound 0.0.0.0 0", "nodelay 0 -> 0 -> 1", "keepalive 0 -> 0 -> 1", "reuseaddr 0 -> 0 -> 1", "udp type 2", "udp send without an address EDESTADDRREQ", "[exit 0]",
+    // a signal its handler takes (without SA_RESTART) in a blocking accept, a blocking recv
+    "=== eintr", "accept EINTR alarms 1", "recv EINTR alarms 2", "then 2", "[exit 0]")),
   { name: "net-lookup", args: ["-e", "const dns = require('dns'); dns.lookup('example.com', (e, a, f) => { dns.lookup('localhost', (e2, b) => console.log(/^198\\.18\\./.test(a), f, b)) })"], stdout: "true 4 127.0.0.1\n" },
   // The guest's network interfaces: loopback and its NIC, as the guest's node reports them (yarn 1 took loopback alone
   // for no internet connection)
@@ -328,3 +359,6 @@ export function bigSum(n = 5e6) {
   for (let i = 0; i < n; i++) sum = (sum + ((i * 31) & 255)) % 65521;
   return sum;
 }
+
+// sockprobe upload's bytes (i * 7 % 251) summed as bigSum's.
+function uploadSum(size) { let s = 0; for (let i = 0; i < size; i++) s = (s + ((i * 7) % 251)) % 65521; return s; }
