@@ -8,58 +8,102 @@
 import { impls } from "./impls.js";
 import { lazy } from "./lazy.js";
 
-// One inflate z_stream in the wasm module's memory (wasm32: z_stream is 56 bytes, uLong 4).
+// A codec instance's input and output windows in its memory, WINDOW bytes each, which all its streams use (one runs at
+// a time): what a stream has there does not grow with what it takes and gives (npm reads a cached tarball whole, one
+// chunk of megabytes). in: which bytes of whose input it has (that stream, their ArrayBuffer, the offset there,
+// how many).
+const WINDOW = 65536;
+const windows = new WeakMap();
+function windowsOf(x) {
+  let w = windows.get(x);
+  if (!w) windows.set(x, (w = { inPtr: x.malloc(WINDOW), outPtr: x.malloc(WINDOW), owner: null, buffer: null, offset: 0, len: 0 }));
+  return w;
+}
+// The window's pointer to input's bytes from `used` on, and how many (WINDOW at most): copied there unless they are
+// already (node hands the rest of the same input back while the output fills chunk by chunk).
+function windowIn(w, owner, mem, input, used, again) {
+  const at = input.byteOffset + used;
+  if (again && w.owner === owner && w.buffer === input.buffer && at >= w.offset && at < w.offset + w.len) return [w.inPtr + (at - w.offset), Math.min(w.offset + w.len - at, input.length - used)];
+  const n = Math.min(WINDOW, input.length - used);
+  mem().set(input.subarray(used, used + n), w.inPtr);
+  Object.assign(w, { owner, buffer: input.buffer, offset: at, len: n });
+  return [w.inPtr, n];
+}
+
+// One inflate z_stream in the wasm module's memory (wasm32: z_stream is 56 bytes, uLong 4). At its end (Z_STREAM_END)
+// its state and window (40 KiB) go, as nobody may close it (minizlib): it answers as zlib's at its end does (Z_STREAM_END,
+// taking nothing), and is made again where it goes on (another gzip member in a later write, reset()), as inflateReset
+// would make it.
 class WasmInflate {
-  constructor(x, windowBits) {
-    this.x = x;
+  // pool: its instance's (instances), told when it ends
+  constructor(x, windowBits, pool) {
+    this.x = x; this.pool = pool; this.windowBits = windowBits;
+    this.win = windowsOf(x);
+    this.availIn = 0; this.availOut = 0;
+    this.initErr = this.init();
+  }
+  init() {
+    const x = this.x;
     this.s = x.malloc(56);
     this.mem().fill(0, this.s, this.s + 56);
-    this.inPtr = 0; this.inCap = 0; this.outPtr = 0; this.outCap = 0;
     const v = x.malloc(8);
     this.mem().set([0x31, 0x2e, 0x33, 0x2e, 0x31, 0], v); // "1.3.1"
-    this.initErr = x.inflateInit2_(this.s, windowBits, v, 56);
+    const e = x.inflateInit2_(this.s, this.windowBits, v, 56);
     x.free(v);
+    return e;
   }
+  // (its end: the state goes)
+  release() { if (this.s) { this.x.inflateEnd(this.s); this.x.free(this.s); this.s = 0; } }
   mem() { return new Uint8Array(this.x.memory.buffer); }
   dv() { return new DataView(this.x.memory.buffer); }
-  get availIn() { return this.dv().getUint32(this.s + 4, true); }
-  get availOut() { return this.dv().getUint32(this.s + 16, true); }
-  get msg() { const p = this.dv().getUint32(this.s + 24, true); if (!p) return ""; const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
-  room(len, which) {
-    if (which === "in" && len > this.inCap) this.last = null;
-    const cap = which === "in" ? this.inCap : this.outCap;
-    if (len <= cap) return;
-    const n = Math.max(len, 16384);
-    if (which === "in") { if (this.inPtr) this.x.free(this.inPtr); this.inPtr = this.x.malloc(n); this.inCap = n; }
-    else { if (this.outPtr) this.x.free(this.outPtr); this.outPtr = this.x.malloc(n); this.outCap = n; }
-  }
-  // Inflates input into out (both Uint8Array views); returns zlib's code. Node hands the rest of the same input
-  // back while the output fills chunk by chunk: that rest is still in wasm memory, so it is not copied again.
+  get msg() { const p = this.s ? this.dv().getUint32(this.s + 24, true) : 0; if (!p) return ""; const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
+  // Inflates input into out (both Uint8Array views), through the windows, as one call of zlib's on all of them would:
+  // zlib's code, availIn and availOut after. The calls go on while one stopped at a window's end only (its input
+  // taken, more to come; its output window full, more room).
   inflate(flush, input, out, members) {
-    const d0 = this.dv(), left = this.last && this.last.buffer === input.buffer && input.byteOffset === this.last.end - input.length && input.length <= this.last.left;
-    let at;
-    if (left) at = this.inPtr + (this.last.len - input.length);
-    else { this.room(input.length, "in"); this.mem().set(input, this.inPtr); at = this.inPtr; }
-    this.room(out.length, "out");
-    const d = this.dv();
-    d.setUint32(this.s, at, true); d.setUint32(this.s + 4, input.length, true);
-    d.setUint32(this.s + 12, this.outPtr, true); d.setUint32(this.s + 16, out.length, true);
-    let err = this.x.inflate(this.s, flush);
-    // Concatenated gzip members (node keeps going while the next byte is not padding).
-    while (members && err === 1 && this.availIn > 0 && input[input.length - this.availIn] !== 0) {
-      this.x.inflateReset(this.s);
-      err = this.x.inflate(this.s, flush);
+    if (!this.s) {
+      if (!(members && input.length && input[0] !== 0)) { this.availIn = input.length; this.availOut = out.length; return 1; }
+      this.init();
     }
-    const produced = out.length - this.availOut;
-    out.set(this.mem().subarray(this.outPtr, this.outPtr + produced));
-    // What a next call may pass again: the unconsumed tail of this input (as copied at inPtr).
-    const base = left ? this.last : { buffer: input.buffer, end: input.byteOffset + input.length, len: input.length };
-    this.last = { ...base, left: this.availIn };
+    const x = this.x, w = this.win, s = this.s, t = this.tail;
+    // (what the window has is this input's only where it is the rest of the last one, or later in this call)
+    const tail = !!t && t.buffer === input.buffer && t.end === input.byteOffset + input.length && input.length <= t.left;
+    let used = 0, made = 0, err;
+    for (;;) {
+      const [p, n] = windowIn(w, this, () => this.mem(), input, used, tail || used > 0), room = Math.min(WINDOW, out.length - made);
+      let d = this.dv();
+      d.setUint32(s, p, true); d.setUint32(s + 4, n, true);
+      d.setUint32(s + 12, w.outPtr, true); d.setUint32(s + 16, room, true);
+      err = x.inflate(s, flush);
+      d = this.dv();
+      const leftIn = d.getUint32(s + 4, true), leftOut = d.getUint32(s + 16, true), took = n - leftIn, gave = room - leftOut;
+      if (gave) out.set(this.mem().subarray(w.outPtr, w.outPtr + gave), made);
+      used += took; made += gave;
+      // Concatenated gzip members (node keeps going while the next byte is not padding).
+      if (members && err === 1 && used < input.length && input[used] !== 0) { x.inflateReset(s); continue; }
+      // (Z_BLOCK, Z_TREES: at a block's end, data_type's 128, it stops there)
+      if ((flush === 5 || flush === 6) && d.getUint32(s + 44, true) & 128) break;
+      if ((err === 0 || err === -5) && (took || gave) && ((!leftIn && used < input.length) || (!leftOut && made < out.length))) continue;
+      break;
+    }
+    // (zlib's for the whole: Z_BUF_ERROR where none of it went anywhere, or Z_FINISH did not end it)
+    if (err === 0 || err === -5) err = (!used && !made) || flush === 4 ? -5 : 0;
+    this.availIn = input.length - used; this.availOut = out.length - made;
+    this.tail = { buffer: input.buffer, end: input.byteOffset + input.length, left: this.availIn };
+    if (err === 1) this.release();
     return err;
   }
-  setDictionary(dict) { const p = this.x.malloc(dict.length); this.mem().set(dict, p); const e = this.x.inflateSetDictionary(this.s, p, dict.length); this.x.free(p); return e; }
-  reset() { return this.x.inflateReset(this.s); }
-  end() { this.x.inflateEnd(this.s); for (const p of [this.inPtr, this.outPtr, this.s]) if (p) this.x.free(p); this.s = 0; }
+  setDictionary(dict) {
+    if (!this.s) this.init();
+    const big = dict.length > WINDOW, p = big ? this.x.malloc(dict.length) : this.win.inPtr;
+    this.win.owner = null;
+    this.mem().set(dict, p);
+    const e = this.x.inflateSetDictionary(this.s, p, dict.length);
+    if (big) this.x.free(p);
+    return e;
+  }
+  reset() { if (!this.s) return this.init(); return this.x.inflateReset(this.s); }
+  end() { this.release(); this.closed = true; if (this.win.owner === this) this.win.owner = null; this.pool?.close(); }
 }
 
 // The names node_zlib.cc's ZstdStrerror gives zstd's error codes (zstd_errors.h).
@@ -68,18 +112,15 @@ const ZSTD_ERRORS = { 1: "GENERIC", 10: "prefix_unknown", 12: "version_unsupport
 /**
  * One brotli or zstd stream in its codec's wasm instance: node_zlib.cc's BrotliEncoderContext / BrotliDecoderContext /
  * ZstdCompressContext / ZstdDecompressContext. run(flush, input, output) -> [availIn, availOut] after, err() -> null or
- * [message, errno, code] (CompressionError). The input and output pass through buffers of the stream's own in wasm
- * memory, grown as needed (the allocator reuses freed blocks of one size only).
+ * [message, errno, code] (CompressionError). The output passes through the instance's output window, a decoder's input
+ * through its input window (windowsOf); an encoder takes its input whole, as node gives it (what it makes depends on
+ * how its input comes: zstd's frame header has the size where all of it came at once), in a block of its own of a power
+ * of two (the allocator reuses those).
  */
 class CodecStream {
-  constructor(x, kind) { this.x = x; this.kind = kind; this.bufs = { in: [0, 0], out: [0, 0] }; this.scratch = x.malloc(32); this.error = null; this.last = 1; }
+  constructor(x, kind) { this.x = x; this.kind = kind; this.enc = kind === "brotli-enc" || kind === "zstd-c"; this.win = windowsOf(x); this.scratch = x.malloc(32); this.error = null; this.last = 1; this.inPtr = 0; this.inCap = 0; this.lastIn = null; }
   mem() { return new Uint8Array(this.x.memory.buffer); }
   dv() { return new DataView(this.x.memory.buffer); }
-  buf(which, n) {
-    const b = this.bufs[which];
-    if (n > b[1]) { if (b[0]) this.x.free(b[0]); b[1] = Math.max(n, 16384); b[0] = this.x.malloc(b[1]); }
-    return b[0];
-  }
   cstr(p) { const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
   init(params, pledged, dict) {
     const x = this.x, k = this.kind;
@@ -88,9 +129,12 @@ class CodecStream {
     else {
       this.s = k === "zstd-c" ? x.ZSTD_createCCtx() : x.ZSTD_createDCtx();
       if (this.s && dict?.length) {
-        const p = x.malloc(dict.length); this.mem().set(dict, p);
+        // (loaded: copied into the context)
+        const big = dict.length > WINDOW, p = big ? x.malloc(dict.length) : this.win.inPtr;
+        this.win.owner = null;
+        this.mem().set(dict, p);
         const r = k === "zstd-c" ? x.ZSTD_CCtx_loadDictionary(this.s, p, dict.length) : x.ZSTD_DCtx_loadDictionary(this.s, p, dict.length);
-        x.free(p);
+        if (big) x.free(p);
         if (x.ZSTD_isError(r)) return ["Failed to load zstd dictionary", -1, "ERR_ZLIB_DICTIONARY_LOAD_FAILED"];
       }
       if (this.s && k === "zstd-c" && x.ZSTD_isError(x.ZSTD_CCtx_setPledgedSrcSize(this.s, pledged ?? 0xffffffffffffffffn))) return ["Could not set pledged src size", -1, "ERR_ZLIB_INITIALIZATION_FAILED"];
@@ -104,32 +148,59 @@ class CodecStream {
     }
     return null;
   }
-  run(flush, input, output) {
-    const x = this.x, k = this.kind, inP = this.buf("in", input.length), outP = this.buf("out", output.length), sc = this.scratch;
-    this.mem().set(input, inP);
-    this.flush = flush;
-    let availIn, availOut;
-    if (k.startsWith("brotli")) {
-      const d = this.dv();
-      d.setUint32(sc, input.length, true); d.setUint32(sc + 4, inP, true); d.setUint32(sc + 8, output.length, true); d.setUint32(sc + 12, outP, true);
-      if (k === "brotli-enc") this.last = x.BrotliEncoderCompressStream(this.s, flush, sc, sc + 4, sc + 8, sc + 12, 0);
-      else {
-        this.last = x.BrotliDecoderDecompressStream(this.s, sc, sc + 4, sc + 8, sc + 12, 0);
-        if (this.last === 0) { const code = x.BrotliDecoderGetErrorCode(this.s); this.error = ["Decompression failed", code, "ERR_" + this.cstr(x.BrotliDecoderErrorString(code))]; }
-      }
-      const d2 = this.dv();
-      availIn = d2.getUint32(sc, true); availOut = d2.getUint32(sc + 8, true);
-    } else {
-      const d = this.dv(), inB = sc, outB = sc + 12;
-      d.setUint32(inB, inP, true); d.setUint32(inB + 4, input.length, true); d.setUint32(inB + 8, 0, true);
-      d.setUint32(outB, outP, true); d.setUint32(outB + 4, output.length, true); d.setUint32(outB + 8, 0, true);
-      const r = k === "zstd-c" ? x.ZSTD_compressStream2(this.s, outB, inB, flush) : x.ZSTD_decompressStream(this.s, outB, inB);
-      if (x.ZSTD_isError(r)) { const code = x.ZSTD_getErrorCode(r); this.error = [this.cstr(x.ZSTD_getErrorName(r)), code, "ZSTD_error_" + (ZSTD_ERRORS[code] ?? "GENERIC")]; }
-      const d2 = this.dv();
-      availIn = input.length - d2.getUint32(inB + 8, true); availOut = output.length - d2.getUint32(outB + 8, true);
+  // An encoder's input in its block: node hands the rest of the same input back while the output fills chunk by chunk,
+  // which is there already.
+  inputAt(input) {
+    const l = this.lastIn;
+    if (l && l.buffer === input.buffer && input.byteOffset + input.length === l.end && input.length <= l.left) return this.inPtr + (l.len - input.length);
+    if (input.length > this.inCap) {
+      if (this.inPtr) this.x.free(this.inPtr);
+      this.inCap = Math.max(16384, 2 ** Math.ceil(Math.log2(input.length)));
+      this.inPtr = this.x.malloc(this.inCap);
     }
-    output.set(this.mem().subarray(outP, outP + output.length - availOut));
-    return [availIn, availOut];
+    this.mem().set(input, this.inPtr);
+    this.lastIn = { buffer: input.buffer, end: input.byteOffset + input.length, len: input.length, left: input.length };
+    return this.inPtr;
+  }
+  // As one call of the codec's on all of input and output would (WasmInflate.inflate's windows): on while a call
+  // stopped at a window's end only, not past the end of a stream (brotli's success, zstd's frame) or an error.
+  run(flush, input, output) {
+    const x = this.x, k = this.kind, w = this.win, sc = this.scratch, at = this.enc ? this.inputAt(input) : 0, t = this.tail;
+    const tail = !this.enc && !!t && t.buffer === input.buffer && t.end === input.byteOffset + input.length && input.length <= t.left;
+    this.flush = flush;
+    let used = 0, made = 0;
+    for (;;) {
+      const [p, n] = this.enc ? [at + used, input.length - used] : windowIn(w, this, () => this.mem(), input, used, tail || used > 0), room = Math.min(WINDOW, output.length - made);
+      let leftIn, leftOut, end = false;
+      if (k.startsWith("brotli")) {
+        const d = this.dv();
+        d.setUint32(sc, n, true); d.setUint32(sc + 4, p, true); d.setUint32(sc + 8, room, true); d.setUint32(sc + 12, w.outPtr, true);
+        if (k === "brotli-enc") { this.last = x.BrotliEncoderCompressStream(this.s, flush, sc, sc + 4, sc + 8, sc + 12, 0); end = !this.last; }
+        else {
+          this.last = x.BrotliDecoderDecompressStream(this.s, sc, sc + 4, sc + 8, sc + 12, 0);
+          if (this.last === 0) { const code = x.BrotliDecoderGetErrorCode(this.s); this.error = ["Decompression failed", code, "ERR_" + this.cstr(x.BrotliDecoderErrorString(code))]; }
+          end = this.last <= 1;
+        }
+        const d2 = this.dv();
+        leftIn = d2.getUint32(sc, true); leftOut = d2.getUint32(sc + 8, true);
+      } else {
+        const d = this.dv(), inB = sc, outB = sc + 12;
+        d.setUint32(inB, p, true); d.setUint32(inB + 4, n, true); d.setUint32(inB + 8, 0, true);
+        d.setUint32(outB, w.outPtr, true); d.setUint32(outB + 4, room, true); d.setUint32(outB + 8, 0, true);
+        const r = k === "zstd-c" ? x.ZSTD_compressStream2(this.s, outB, inB, flush) : x.ZSTD_decompressStream(this.s, outB, inB);
+        if (x.ZSTD_isError(r)) { const code = x.ZSTD_getErrorCode(r); this.error = [this.cstr(x.ZSTD_getErrorName(r)), code, "ZSTD_error_" + (ZSTD_ERRORS[code] ?? "GENERIC")]; }
+        end = !!this.error || (r === 0 && (k === "zstd-d" || flush !== 0));
+        const d2 = this.dv();
+        leftIn = n - d2.getUint32(inB + 8, true); leftOut = room - d2.getUint32(outB + 8, true);
+      }
+      const took = n - leftIn, gave = room - leftOut;
+      if (gave) output.set(this.mem().subarray(w.outPtr, w.outPtr + gave), made);
+      used += took; made += gave;
+      if (!end && (took || gave) && ((!leftIn && used < input.length) || (!leftOut && made < output.length))) continue;
+      if (this.enc) this.lastIn.left = input.length - used;
+      else this.tail = { buffer: input.buffer, end: input.byteOffset + input.length, left: input.length - used };
+      return [input.length - used, output.length - made];
+    }
   }
   err() {
     if (this.error) return this.error;
@@ -141,9 +212,31 @@ class CodecStream {
   close() {
     const x = this.x, k = this.kind;
     if (this.s) { if (k === "brotli-enc") x.BrotliEncoderDestroyInstance(this.s); else if (k === "brotli-dec") x.BrotliDecoderDestroyInstance(this.s); else if (k === "zstd-c") x.ZSTD_freeCCtx(this.s); else x.ZSTD_freeDCtx(this.s); this.s = 0; }
-    for (const b of Object.values(this.bufs)) if (b[0]) { x.free(b[0]); b[0] = 0; b[1] = 0; }
     if (this.scratch) { x.free(this.scratch); this.scratch = 0; }
+    if (this.inPtr) { x.free(this.inPtr); this.inPtr = 0; this.inCap = 0; this.lastIn = null; }
+    if (this.win.owner === this) this.win.owner = null;
   }
+}
+
+// A codec's wasm instance for a process's streams: made for the first, let go IDLE_MS after the last one closed where its
+// memory grew past DROP_BYTES, as a wasm Memory never shrinks (npm's install has a thousand inflate streams open at
+// once, 40 KiB each); a stream after makes it again (the module is compiled once).
+const IDLE_MS = 1000, DROP_BYTES = 4 << 20;
+function instances(host, make) {
+  let x, live = 0, timer = null;
+  return {
+    // (null: no such codec here)
+    open() {
+      if (timer) { host.clearTimeout(timer); timer = null; }
+      if (x === undefined) x = make();
+      if (x) live++;
+      return x;
+    },
+    close() {
+      if (--live || !x || x.memory.buffer.byteLength <= DROP_BYTES) return;
+      timer = host.setTimeout(() => { timer = null; if (!live) x = undefined; }, IDLE_MS);
+    },
+  };
 }
 
 // zlib's configuration_table (deflate.c) by level: good_length, max_lazy, nice_length, max_chain.
@@ -165,14 +258,15 @@ Object.assign(impls, {
     const Z_OK = 0, Z_STREAM_END = 1, Z_NEED_DICT = 2, Z_BUF_ERROR = -5, Z_FINISH = 4;
     const codes = { 1: "Z_STREAM_END", 2: "Z_NEED_DICT", "-1": "Z_ERRNO", "-2": "Z_STREAM_ERROR", "-3": "Z_DATA_ERROR", "-4": "Z_MEM_ERROR", "-5": "Z_BUF_ERROR", "-6": "Z_VERSION_ERROR" };
     let ids = 7000;
-    let wasm;
-    const inflateWasm = () => {
-      if (wasm !== undefined) return wasm;
-      if (typeof zlibInflateWasm !== "string" || ctx.host.wasmCodecs === false) return (wasm = null);
+    const inflates = instances(ctx.host, () => {
+      if (typeof zlibInflateWasm !== "string" || ctx.host.wasmCodecs === false) return null;
       const compile = () => new WebAssembly.Module(Uint8Array.from(atob(zlibInflateWasm), (c) => c.charCodeAt(0)));
-      return (wasm = new WebAssembly.Instance(ctx.host.wasmModule?.("zlib-inflate", compile) ?? compile(), {}).exports);
-    };
+      return new WebAssembly.Instance(ctx.host.wasmModule?.("zlib-inflate", compile) ?? compile(), {}).exports;
+    });
     const u8 = (v) => (v instanceof Uint8Array ? v : new Uint8Array(v.buffer ?? v, v.byteOffset ?? 0, v.byteLength));
+    // A stream's wasm state where nobody closes its handle (minizlib's end() does not: npm's tarballs) goes with
+    // the handle, as node's native one is freed once it is collected: its blocks in the instance, its count there.
+    const unclosed = new FinalizationRegistry((h) => h.end());
     class Zlib {
       constructor(mode) { this.mode = mode; this.strm = null; this.pending = false; this.closed = false; }
       init(windowBits, level, memLevel, strategy, writeState, callback, dictionary) {
@@ -188,9 +282,10 @@ Object.assign(impls, {
         if (m === UNZIP) wb += 32;
         if (m === DEFLATERAW || m === INFLATERAW) wb = -wb;
         let err;
-        const x = !this.isDeflate() && inflateWasm();
+        const x = !this.isDeflate() && inflates.open();
         if (x) {
-          this.w = new WasmInflate(x, wb);
+          this.w = new WasmInflate(x, wb, inflates);
+          unclosed.register(this, this.w, this.w);
           err = this.w.initErr;
           if (err !== Z_OK) return this.fail(err, "Init error");
           if (this.dictionary && m === INFLATERAW) this.w.setDictionary(this.dictionary);
@@ -296,27 +391,29 @@ Object.assign(impls, {
         if (this.pending) { this.closeAfter = true; return; }
         if (this.closed) return;
         this.closed = true;
-        if (this.w) this.w.end();
+        if (this.w) { unclosed.unregister(this.w); this.w.end(); }
         else if (this.strm) { if (this.isDeflate()) D.deflateEnd(this.strm); else I.inflateEnd(this.strm); }
       }
       getAsyncId() { return (this._id ??= ids++); }
       asyncReset() {}
       getProviderType() { return 0; }
     }
-    // The codec's instance, one per process (env.log2: brotli's encoder's fast_log.h).
+    // The codecs' instances (env.log2: brotli's encoder's fast_log.h).
     const codecs = {};
-    const codec = (name) => {
-      if (codecs[name] !== undefined) return codecs[name];
+    const codec = (name) => (codecs[name] ??= instances(ctx.host, () => {
       const mod = ctx.host.wasmCodecs === false ? null : ctx.host.codecWasm?.(name);
-      return (codecs[name] = mod ? new WebAssembly.Instance(mod, { env: { log2: Math.log2, log: Math.log } }).exports : null);
-    };
+      return mod ? new WebAssembly.Instance(mod, { env: { log2: Math.log2, log: Math.log } }).exports : null;
+    }));
     // BrotliEncoder / BrotliDecoder / ZstdCompress / ZstdDecompress (node_zlib.cc's CompressionStream): init, then
     // write / writeSync as Zlib's, errors through onerror; reset makes a new instance (ResetStream), as node's.
     const codecClass = (name, kind, zstd) => class {
       constructor() {
-        const x = codec(name);
+        const x = codec(name).open();
         if (!x) throw ctx.unsupported?.(name) ?? new Error(name + " is not supported in host mode");
         this.c = new CodecStream(x, kind); this.pending = false; this.closed = false;
+        // (its stream, the current one after a reset, and the instance's count: let go with it, unclosed; nothing of this)
+        const held = { c: this.c, end() { held.c.close(); codec(name).close(); } };
+        unclosed.register(this, (this.held = held), held);
       }
       init(params, ...rest) {
         // brotli: (params, writeState, callback); zstd: (params, pledgedSrcSize, writeState, callback, dictionary)
@@ -347,8 +444,8 @@ Object.assign(impls, {
         });
       }
       params() {}
-      reset() { const x = this.c.x; this.c.close(); this.c = new CodecStream(x, kind); const e = this.c.init(undefined, this.pledged, undefined); if (e) this.onerror?.(...e); }
-      close() { if (this.pending) { this.closeAfter = true; return; } if (this.closed) return; this.closed = true; this.c.close(); }
+      reset() { const x = this.c.x; this.c.close(); this.c = this.held.c = new CodecStream(x, kind); const e = this.c.init(undefined, this.pledged, undefined); if (e) this.onerror?.(...e); }
+      close() { if (this.pending) { this.closeAfter = true; return; } if (this.closed) return; this.closed = true; unclosed.unregister(this.held); this.held.end(); }
       getAsyncId() { return (this._id ??= ids++); }
       asyncReset() {}
       getProviderType() { return 0; }
