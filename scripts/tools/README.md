@@ -46,6 +46,9 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   processes with the wasm: their locks), run by `--project`'s harness only. A tool of abi `wasix-lite` (git) runs on
   host mode's runner only (node's WASI has no `wasix_32v1`): `test.mjs` runs its cases on the native build alone, and
   `--project` compares the wasm with it, with each mode's own build running the verify commands (`case.mjs --verify`).
+  `hostTlsServer`: a case whose wasm does TLS with the case's own server (an https `serve` of node): host mode's
+  harness leaves it out, a host node's https server taking plaintext alone there (TLS ends at the page or the relay),
+  so the wasm's own handshake with it fails (curl's, CPython's ssl); their TLS is the pod's e2e (`curl-pod`).
 - For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
   source next to it (Releasing, below).
 
