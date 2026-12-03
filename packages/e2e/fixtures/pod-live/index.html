@@ -11,6 +11,8 @@
   // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1). &shares=1: with the FS
   // Worker's host shares (their $HOME and /tmp). &relay=<ws url>&dns=<host:port>, the relay's token in the
   // fragment (#token=): a net Worker (/net-worker/) with that relay, the DNS resolver upstream through it.
+  // &engine=<manifest url>: another engine (e.g. /slow/300000/engine/engine-manifest.json, a slow network);
+  // &stallMs=<ms>: engine.engineDownloadStallMs; &prepare=0: engine.prepare false (the boot downloads the engine).
   import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
@@ -42,7 +44,14 @@
         executionOrigin: exec ?? false,
         memory: "512MiB",
         network,
-        engine: { manifestUrl: "/engine/engine-manifest.json", fs, net, onLog: (l, t) => log(`[engine ${l}] ${t}`) },
+        engine: {
+          manifestUrl: q.get("engine") ?? "/engine/engine-manifest.json",
+          ...(q.has("stallMs") ? { engineDownloadStallMs: Number(q.get("stallMs")) } : {}),
+          ...(q.get("prepare") === "0" ? { prepare: false } : {}),
+          fs,
+          net,
+          onLog: (l, t) => log(`[engine ${l}] ${t}`),
+        },
         hostExec,
       });
       window.__pod = pod;
