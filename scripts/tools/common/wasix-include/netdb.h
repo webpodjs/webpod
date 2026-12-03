@@ -1,7 +1,8 @@
 /* <netdb.h> for wasip1, which wasi-libc leaves out: its wasip2 target's (musl's; musl's license, MIT: wasi-sdk 34's
- * share/wasi-sysroot/include/wasm32-wasip2/netdb.h, with __h_errno_location's attribute where it is declared).
- * libwebpod-wasix has getaddrinfo, freeaddrinfo, gai_strerror and getnameinfo (webpod-wasix-netdb.c, on wasix-lite's
- * resolve); of the legacy functions declared here, none. */
+ * share/wasi-sysroot/include/wasm32-wasip2/netdb.h, with __h_errno_location's attribute where it is declared, and
+ * h_errno a plain int on wasip1). libwebpod-wasix has getaddrinfo, freeaddrinfo, gai_strerror and getnameinfo
+ * (webpod-wasix-netdb.c, on wasix-lite's resolve); of the legacy functions declared here, gethostbyname (IPv4),
+ * gethostbyaddr, getservbyname, getservbyport, getprotobyname, getprotobynumber, h_errno, herror and hstrerror. */
 #ifndef	_NETDB_H
 #define	_NETDB_H
 
@@ -131,6 +132,10 @@ int *__h_errno_location(void);
 #define h_errno (*__h_errno_location())
 #elif !(defined __wasip1__)
 extern _Thread_local int h_errno;
+#define h_errno h_errno
+#else
+/* (libwebpod-wasix's: one thread) */
+extern int h_errno;
 #define h_errno h_errno
 #endif
 #define HOST_NOT_FOUND 1

@@ -108,7 +108,7 @@ int posix_spawnattr_destroy(posix_spawnattr_t *attr) {
 }
 int posix_spawnattr_setflags(posix_spawnattr_t *attr, short flags) {
   const unsigned all = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
-                       POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_USEVFORK | POSIX_SPAWN_SETSID;
+                       POSIX_SPAWN_USEVFORK | POSIX_SPAWN_SETSID;
   if ((unsigned short)flags & ~all) return EINVAL;
   attr->__flags = flags;
   return 0;
