@@ -10,7 +10,7 @@ import { ports } from './env';
 // against the fixture's echo servers (http and https), a chain of another CA refused. subprocess's children: node,
 // the wasm itself, the guest's programs; os.system and os.popen (the guest's sh). Online (unless
 // WEBPOD_E2E_OFFLINE=1): PyPI's JSON by urllib, pip's wheel downloaded and checked by urllib and hashlib, and pip
-// download run from that wheel (pip_run.py). The base image (no node in the guest). Staged by
+// download run from that wheel (python pip.whl/pip). The base image (no node in the guest). Staged by
 // scripts/stage-pod.sh, and in the same roots by scripts/stage-tool.sh cpython: cpython/tool.tgz.
 const hostBuilt = existsSync(new URL('../../host-exec/dist/worker.js', import.meta.url));
 const staged = (process.env.WEBPOD_E2E_ROOTS ?? '').split(':').some((r) => r && existsSync(r + '/cpython/tool.tgz'));
@@ -66,27 +66,6 @@ const PIP_PY = [
   '',
 ].join('\n');
 
-// pip from its wheel (python pip.whl/pip), what this build has not yet stood in for, each named on stderr: os.getuid
-// and the rest (pip's platformdirs), the mmap module (imported by pip's cachecontrol and rich; pip download maps
-// nothing).
-const PIP_RUN_PY = [
-  'import os, runpy, sys, types',
-  'for n in ("getuid", "geteuid", "getgid", "getegid"):',
-  '    if not hasattr(os, n):',
-  '        setattr(os, n, lambda: 0)',
-  '        print("stand-in: os." + n, file=sys.stderr)',
-  'try:',
-  '    import mmap',
-  'except ImportError:',
-  '    m = sys.modules["mmap"] = types.ModuleType("mmap")',
-  '    m.mmap, m.ACCESS_READ, m.ACCESS_WRITE, m.ACCESS_COPY, m.PAGESIZE = type("mmap", (), {}), 1, 2, 3, 65536',
-  '    print("stand-in: mmap", file=sys.stderr)',
-  'sys.path.insert(0, "pip.whl")',
-  'sys.argv = ["pip", *sys.argv[1:]]',
-  'runpy.run_module("pip", run_name="__main__", alter_sys=True)',
-  '',
-].join('\n');
-
 test('CPython on the host: subprocess, sockets, ssl trusting the pod CA, pip download', async ({ page }) => {
   test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
@@ -125,12 +104,12 @@ test('CPython on the host: subprocess, sockets, ssl trusting the pod CA, pip dow
     out.procs = await run(['procs.py']);
     if (online) {
       out.pypi = await run(['pip.py']);
-      out.pip = await run(['pip_run.py', 'download', '--no-deps', '--progress-bar', 'off', '--disable-pip-version-check', '--no-cache-dir', '-d', 'dl', 'six==1.17.0']);
+      out.pip = await run(['pip.whl/pip', 'download', '--no-deps', '--progress-bar', 'off', '--disable-pip-version-check', '--no-cache-dir', '-d', 'dl', 'six==1.17.0']);
       out.wheel = await run(['-c', 'import os, zipfile; f = "dl/six-1.17.0-py2.py3-none-any.whl"; print(os.path.getsize(f) > 1000, "six.py" in zipfile.ZipFile(f).namelist())']);
     }
     return out;
-  }, { http: `http://echo.webpod.test:${ports.echo}`, tls: `https://echo.webpod.test:${ports.tls}`, online: process.env.WEBPOD_E2E_OFFLINE !== '1', otherCa, pkg: PKG, scripts: { 'tls.py': TLS_PY, 'procs.py': PROCS_PY, 'pip.py': PIP_PY, 'pip_run.py': PIP_RUN_PY } });
-  console.log('cpython-pod', JSON.stringify(Object.fromEntries(Object.entries(r).map(([k, v]) => [k, { runner: v.runner, code: v.code, out: v.out.slice(0, 600), ...(v.code ? { err: v.err.slice(-1500) } : k === 'pip' ? { standIns: v.err.match(/^stand-in: .*$/gm) } : {}) }]))));
+  }, { http: `http://echo.webpod.test:${ports.echo}`, tls: `https://echo.webpod.test:${ports.tls}`, online: process.env.WEBPOD_E2E_OFFLINE !== '1', otherCa, pkg: PKG, scripts: { 'tls.py': TLS_PY, 'procs.py': PROCS_PY, 'pip.py': PIP_PY } });
+  console.log('cpython-pod', JSON.stringify(Object.fromEntries(Object.entries(r).map(([k, v]) => [k, { runner: v.runner, code: v.code, out: v.out.slice(0, 600), ...(v.code ? { err: v.err.slice(-1500) } : {}) }]))));
   for (const [k, x] of Object.entries(r)) {
     expect(x.runner, k).toBe('host');
     expect(x.code, k + ': ' + x.err).toBe(0);
