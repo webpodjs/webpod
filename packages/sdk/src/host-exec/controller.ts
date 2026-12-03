@@ -334,7 +334,7 @@ export class HostExecController implements HostExecSide {
   /** What host processes report as their CPUs (boot's cpus). */
   readonly #cpus: number;
   /** The pod's CA files and variables as the guest has them (#loadCa), for host processes' starts; null: none yet. */
-  #ca: { files: RootFile[]; env: Record<string, string> } | null = null;
+  #ca: { files: RootFile[]; env: Record<string, string>; key: string } | null = null;
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
@@ -590,7 +590,13 @@ export class HostExecController implements HostExecSide {
       if (m) env[m[1]] = m[2];
     }
     const paths = new Set([POD_CA_FILE, ...[env.SSL_CERT_FILE, env.CURL_CA_BUNDLE].filter((p): p is string => !!p && p.startsWith("/"))]);
-    if (env.SSL_CERT_DIR === CA_HASH_DIR) {
+    // The same profile and the same bundle (the hash directory's fingerprint of it, ca.rs's .source) as last time: the
+    // same files (no 140 reads of the hash directory again).
+    const indexed = env.SSL_CERT_DIR === CA_HASH_DIR;
+    const source = indexed ? await fs.readFile(`${CA_HASH_DIR}/.source`, "utf8").catch(() => "") : "";
+    const key = profile + "\0" + source;
+    if (this.#ca?.key === key && source) return;
+    if (indexed) {
       for (const e of await fs.readdir(CA_HASH_DIR).catch(() => [])) if (e.type === "file" && !e.name.startsWith(".")) paths.add(`${CA_HASH_DIR}/${e.name}`);
     }
     const read = await Promise.all([...paths].map((path) => fs.readFile(path).then((data) => ({ path, data }), () => null)));
@@ -604,7 +610,7 @@ export class HostExecController implements HostExecSide {
       at += f.data.length;
       return { path: f.path, mode: 0o100644, data };
     });
-    this.#ca = { files, env };
+    this.#ca = { files, env, key };
   }
 
   /** @internal A start's rootFiles (the pod's CA), when there are some. */
