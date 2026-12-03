@@ -526,7 +526,8 @@ async function boot(m) {
   const outsideShares = (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,");
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares }) }], stdio);
+  const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
   // (the read-only tree's onWrite comes before its EROFS). /dev's devices change nothing (a write of /dev/tty is output,
   // host.write's).
@@ -1026,6 +1027,8 @@ async function boot(m) {
   return (s) => {
     mark("start");
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
+    // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
+    if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     memWho = { ...memWho, pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv };
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());

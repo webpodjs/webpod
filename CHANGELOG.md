@@ -375,6 +375,15 @@ every commit.
 
 ### Fixed
 
+- **Host processes: the image's platform files**: host processes see the image's
+  `/etc/alpine-release` and `/etc/os-release` (a link to `/usr/lib/os-release`, as in the image) and the names of its
+  OpenSSL libraries in `/usr/lib` now, so that what tells its platform by them takes the guest's: node-gyp-build 4.x
+  took a glibc prebuild where the guest's node takes the musl one (utf-8-validate), and prisma's platform detection
+  took the pod for Debian (`debian-openssl-1.1.x`, with a warning that it found no OpenSSL) where the guest says
+  `linux-musl-openssl-3.0.x`. They are generated from the image (`packages/host-exec/scripts/guest-files.mjs`, checked
+  against `images/node-fast/source` by the build); the libraries' names are links to `/.webpod/guest-only/...`, which
+  is not there (the libraries are the guest's).
+
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory
