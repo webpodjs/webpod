@@ -8,11 +8,11 @@
   // A preview through a relay (?relay=<url of preview-relay.html>, {id} allowed) of a pod whose guest is simulated
   // (the memory backend's net: the InboundBridge port protocol, as in packages/sdk/test/net.test.js): a single-page
   // app on port 8000 that serves its page for every path and tells this page what it sees: its path, and the
-  // service worker that serves it. No engine needed.
-  import { Pod } from "/sdk/index.js";
-  import { createMemoryBackend } from "/sdk/testing/index.js";
-
+  // service worker that serves it. No engine needed. ?sdk=<directory>: that SDK's dist instead of /sdk (a released
+  // version's, with its own relay).
   const q = new URLSearchParams(location.search);
+  const sdk = q.get("sdk") ?? "/sdk";
+
   const logEl = document.getElementById("log");
   const log = (s) => (logEl.textContent += s + "\n");
   const seen = [];
@@ -73,6 +73,7 @@
   window.__previewRoot = (async () => {
     const r = { seen };
     try {
+      const [{ Pod }, { createMemoryBackend }] = await Promise.all([import(sdk + "/index.js"), import(sdk + "/testing/index.js")]);
       const pod = await Pod.boot({ backend: createMemoryBackend({ net: sink }) });
       r.url = await within(pod.net.expose(8000, { relay: q.get("relay") }), 30000, "expose");
       log("preview " + r.url);
