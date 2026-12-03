@@ -63,7 +63,8 @@ CommonJS apps start faster (a module read in one round trip, lookups from direct
 load faster, directory walks and WASI programs make fewer round trips, napi-rs threads start sooner, a chain of
 `setTimeout(f, 0)` steps at node's 1 ms instead of the browsers' 4. The engine's guest RAM is resident only where
 the guest touches it (0.2.4); the guest agent no longer scans every process each 50 ms to learn
-whether anything watches the workspace; the FS Worker reuses its buffers.
+whether anything watches the workspace; the FS Worker reuses its buffers. A pod no longer runs out of memory in
+Chromium after about 900 host processes: the FS Worker kept 4 MiB for each process that had ended.
 
 ## Tool packages
 
