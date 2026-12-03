@@ -210,9 +210,11 @@ export function lightThread(path, fs) {
 // receiveMessageOnPort, which here has only the messages that carry no port or SharedArrayBuffer (those are realm
 // messages, which a thread gets in an event): a task with ports sent while it waits never arrived (angular's parallel
 // TypeScript: its initialize at each rebuild of ng serve). PISCINA_DISABLE_ATOMICS=1: its tasks come in events,
-// as angular has them in WebContainers (where receiveMessageOnPort takes no transfers either).
+// as angular has them in WebContainers (where receiveMessageOnPort takes no transfers either). tinypool, piscina's fork,
+// waits so too (useAtomics, its default) and reads the same variable (0.8's worker, 1's and 2's).
 export const THREAD_ENV = [
   { name: "piscina", scripts: ["dist/worker.js", "dist/src/worker.js"], env: { PISCINA_DISABLE_ATOMICS: "1" } },
+  { name: "tinypool", scripts: ["dist/entry/worker.js", "dist/esm/entry/worker.js"], env: { PISCINA_DISABLE_ATOMICS: "1" } },
 ];
 
 /** The THREAD_ENV variables for a thread script (its path; fs as scriptSubstitute's), or null. */
