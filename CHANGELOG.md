@@ -500,6 +500,12 @@ every commit.
 
 ### Changed
 
+- **Host processes: each Worker holds 7 MiB of shared buffers, not 28**: its ctl (the synchronous answers:
+  spawnSync, WebCrypto, assets) starts at 1 MiB and grows to what an answer needs, up to `hostExec.syncBufferBytes`
+  (16 MiB, as before), and its 9P sessions' rings are 1 MiB each way, not 2 (msize 512 KiB - 64). JavaScriptCore lets a
+  Worker, the page and the FS Worker make garbage in proportion to the buffers they hold; npm ci and file writes are as
+  fast. Where the browser has no growable SharedArrayBuffer, ctl is all of syncBufferBytes as before.
+
 - **Host processes: the pool grows while processes start one after another**: a process that starts
   within 5 s of the last and finds no booted Worker in the pool (npm's scripts, a test runner's workers, `spawnSync` in
   a loop) waits about 200 ms for one's boot; the pool then keeps `hostExec.poolBurst` Workers (3, 2 on phones, as far
