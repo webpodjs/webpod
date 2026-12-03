@@ -344,8 +344,10 @@ the pre-warmed Workers are main threads). `isMainThread`, `threadId` (one counte
 a SharedArrayBuffer store), and the thread's fs, sockets and child processes as the main thread's.
 `internalBinding('messaging')`: a port whose peer is in another thread wraps a MessagePort of the realm and two
 mailboxes (SharedArrayBuffers, one each way, growing up to 16 MiB). What `v8.serialize` can write (no transfer list,
-no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell on the realm port, the rest as the
-realm's structured clone (SharedArrayBuffers shared, `Atomics.wait` / `notify` across threads; transferred
+no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell: the reading thread's counter, which it
+waits on with one `Atomics.waitAsync` for all its mailboxes (a realm message between Workers takes about 0.2 ms each
+way on WebKit and Firefox; JavaScriptCore can lose a waitAsync's wake-up, so there a realm message follows too, one at
+a time per mailbox); the rest goes as the realm's structured clone (SharedArrayBuffers shared, `Atomics.wait` / `notify` across threads; transferred
 ArrayBuffers move; ports go along); sequence numbers keep both in order. So `receiveMessageOnPort` returns what is in
 the mailbox even while the realm can deliver nothing: a thread blocked in `Atomics.wait` that then reads the answer
 synchronously (esbuild-wasm's `transformSync`, node's `module.register()` hooks thread, piscina / tinypool with
