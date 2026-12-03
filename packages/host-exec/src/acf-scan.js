@@ -699,6 +699,13 @@ const esmPass = () => {
       // Not a declaration's name (function Function, class Function); a call's, an optional one's, a new's.
       const b = t - 1, x = t + 1;
       if (b >= 0 && (is(b, "function") || is(b, "class") || (isP(b, STAR) && is(b - 1, "function")))) continue;
+      // In parentheses, (Function)(...) and new (Function)(...): acorn's callee is the name in them, not told here.
+      if (isP(b, LPAREN) && mt[b] === x) {
+        let lb = b, rx = x;
+        while (isP(lb - 1, LPAREN) && mt[lb - 1] === rx + 1) { lb--; rx++; }
+        if (isP(rx + 1, LPAREN) || (isP(rx + 1, QDOT) && isP(rx + 2, LPAREN)) || (is(lb - 1, "new") && !dotted(lb - 1))) return 41;
+        continue;
+      }
       if (isP(x, LPAREN)) {
         if (isP(mt[x] + 1, LBRACE)) { if (method(t)) continue; return 40; }
         callees.push([st[t], en[t]]);
