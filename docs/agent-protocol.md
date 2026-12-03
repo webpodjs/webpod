@@ -292,7 +292,8 @@ that file to write or wrote to it). Batches are replayed in order, one at a time
 (docs/design/workspace-fs.md §3). The host should suppress the echo of these on its side.
 FsReplay is the same, answered with Result once its batch is done; a batch is skipped
 (answered at once) while no process in the guest has an inotify mark on that file system
-(`/proc/*/fdinfo`, read again after 50 ms when there was none, 200 ms when there was one): a
+(the webpod kernel's `/proc/fs/fsnotify_watched`, read for each batch; with another kernel
+`/proc/*/fdinfo`, read again after 50 ms when there was none, 200 ms when there was one): a
 watcher that starts later reads the tree as it then is.
 
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched

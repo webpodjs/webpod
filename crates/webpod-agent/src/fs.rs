@@ -405,17 +405,34 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
     let _ = queue.lock().map(|tx| tx.send((changes, ack)));
 }
 
-/// The file systems with inotify marks in the guest (any process), read from `/proc/*/fdinfo`:
-/// again after [`MARKS_WATCHED_TTL`] when the device had a mark, after [`MARKS_UNWATCHED_TTL`]
-/// when it had none (a watcher starting meanwhile misses at most that much).
-#[derive(Default)]
+/// The file systems with an inotify mark in the guest (any process). The webpod guest kernel lists
+/// them in [`WATCHED_LIST`] (guest/patches/0002-fsnotify-watched.patch), read for every batch;
+/// with another kernel they are read from `/proc/*/fdinfo`: again after [`MARKS_WATCHED_TTL`] when
+/// the device had a mark, after [`MARKS_UNWATCHED_TTL`] when it had none (a watcher starting
+/// meanwhile misses at most that much).
 struct InotifyMarks {
+    /// [`WATCHED_LIST`], or none once the kernel did not have it.
+    list: Option<PathBuf>,
     devices: HashSet<u64>,
     read: Option<Instant>,
     /// The device of the last batch's directory (a stat on 9P costs ~10 ms under TCG).
     dir: Option<(PathBuf, u64, Instant)>,
 }
 
+impl Default for InotifyMarks {
+    fn default() -> Self {
+        Self {
+            list: Some(PathBuf::from(WATCHED_LIST)),
+            devices: HashSet::new(),
+            read: None,
+            dir: None,
+        }
+    }
+}
+
+/// The s_dev (hex) of each file system with an fsnotify mark now, one per line: one small read,
+/// where the fdinfo scan made the engine compile about a thousand TBs during an npm install.
+const WATCHED_LIST: &str = "/proc/fs/fsnotify_watched";
 /// How long a read of the inotify marks answers for a device that had one.
 const MARKS_WATCHED_TTL: Duration = Duration::from_millis(200);
 /// How long it answers for a device that had none: short, as a batch it answers for is skipped.
@@ -427,15 +444,19 @@ impl InotifyMarks {
         let Some(dir) = changes.first().and_then(|c| Path::new(&c.path).parent()) else {
             return true;
         };
-        let dev = match &self.dir {
-            Some((d, dev, at)) if d == dir && at.elapsed() < Duration::from_secs(2) => *dev,
-            _ => {
-                let Some(dev) = device_of(dir) else {
-                    return true;
-                };
-                self.dir = Some((dir.to_path_buf(), dev, Instant::now()));
-                dev
+        if let Some(list) = &self.list {
+            match watched_list(list) {
+                // Nothing watched at all: not even the stat of the directory.
+                Ok(devices) if devices.is_empty() => return false,
+                Ok(devices) => {
+                    return self.device(dir).is_none_or(|dev| devices.contains(&dev));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => self.list = None,
+                Err(_) => return true,
             }
+        }
+        let Some(dev) = self.device(dir) else {
+            return true;
         };
         let ttl = if self.devices.contains(&dev) {
             MARKS_WATCHED_TTL
@@ -451,6 +472,26 @@ impl InotifyMarks {
         }
         self.devices.contains(&dev)
     }
+
+    /// The device of `dir`, the last one's again for 2 s.
+    fn device(&mut self, dir: &Path) -> Option<u64> {
+        match &self.dir {
+            Some((d, dev, at)) if d == dir && at.elapsed() < Duration::from_secs(2) => Some(*dev),
+            _ => {
+                let dev = device_of(dir)?;
+                self.dir = Some((dir.to_path_buf(), dev, Instant::now()));
+                Some(dev)
+            }
+        }
+    }
+}
+
+/// The devices of [`WATCHED_LIST`].
+fn watched_list(path: &Path) -> io::Result<HashSet<u64>> {
+    Ok(fs::read_to_string(path)?
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+        .collect())
 }
 
 /// The kernel device number (as `/proc/*/fdinfo` shows it) of the file system holding `path`, or
@@ -801,7 +842,10 @@ mod tests {
         let fd = sys::inotify_init().unwrap();
         sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
         assert!(inotify_devices().unwrap().contains(&dev), "our own mark");
-        let mut marks = InotifyMarks::default();
+        let mut marks = InotifyMarks {
+            list: None,
+            ..Default::default()
+        };
         let change = FsEvent {
             kind: FsEventKind::Create,
             path: d.join("f").to_string_lossy().into_owned(),
@@ -820,13 +864,55 @@ mod tests {
             kind: FsEventKind::Create,
             path: d.join("f").to_string_lossy().into_owned(),
         };
-        let mut marks = InotifyMarks::default();
+        let mut marks = InotifyMarks {
+            list: None,
+            ..Default::default()
+        };
         // Unwatched unless something on this machine watches the same file system.
         let _ = marks.watched(std::slice::from_ref(&change));
         let fd = sys::inotify_init().unwrap();
         sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
         thread::sleep(MARKS_UNWATCHED_TTL + Duration::from_millis(10));
         assert!(marks.watched(&[change]), "a new mark is read again soon");
+        drop(fd);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_kernel_list_of_watched_file_systems_is_read_for_every_batch() {
+        let d = scratch("marks-list");
+        let list = d.join("fsnotify_watched");
+        let change = FsEvent {
+            kind: FsEventKind::Create,
+            path: d.join("sub/f").to_string_lossy().into_owned(),
+        };
+        let dev = device_of(&d).unwrap();
+        let mut marks = InotifyMarks {
+            list: Some(list.clone()),
+            ..Default::default()
+        };
+        fs::write(&list, "").unwrap();
+        assert!(
+            !marks.watched(std::slice::from_ref(&change)),
+            "nothing watched"
+        );
+        assert!(marks.dir.is_none(), "no stat while nothing is watched");
+        fs::write(&list, format!("{:x}\n", dev + 1)).unwrap();
+        assert!(
+            !marks.watched(std::slice::from_ref(&change)),
+            "another file system"
+        );
+        fs::write(&list, format!("{:x}\n{dev:x}\n", dev + 1)).unwrap();
+        assert!(
+            marks.watched(std::slice::from_ref(&change)),
+            "at once, no TTL"
+        );
+        // A kernel without the list: the fdinfo scan from then on.
+        fs::remove_file(&list).unwrap();
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        assert!(marks.watched(&[change]));
+        assert!(marks.list.is_none());
         drop(fd);
         fs::remove_dir_all(&d).unwrap();
     }
