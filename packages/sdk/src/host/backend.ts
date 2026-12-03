@@ -77,9 +77,16 @@ export interface EngineOptions {
   /**
    * Milliseconds until the engine reports its channels. Default 60000. This and the other boot and
    * command timeouts count visible time only: a hidden page pauses them (browsers throttle hidden
-   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile.
+   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile. They count
+   * from the end of the engine's download (its wasm and guest package), which has a watch of its own:
+   * engineDownloadStallMs.
    */
   engineTimeoutMs?: number;
+  /**
+   * Milliseconds the engine's download may go without progress before the boot fails (saying how far
+   * it got): on a slow network the download takes as long as it takes. Default 30000.
+   */
+  engineDownloadStallMs?: number;
   /**
    * TCG translation buffer in MiB. QEMU-Wasm commits it whole (engine memory = RAM + tbSize +
    * 256 MiB); a boot uses about 80 MB of it. Default 256, 128 on phones, tablets and devices with
@@ -403,6 +410,7 @@ async function bootEngine(
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
+    downloadStallMs: options.engineDownloadStallMs,
     tbSize,
     constrained: constrainedDevice(),
     pumps: options.pumps,
