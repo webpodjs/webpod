@@ -57,8 +57,9 @@ cp "$src/sha1dc/LICENSE.txt" "$PKG/licenses/sha1dc-LICENSE"
 # (xdiff's histogram diff is JGit's, under the Eclipse Distribution License: BSD-3-Clause, its notice the file's head)
 sed -n '1,/^ \*\//p' "$src/xdiff/xhistogram.c" > "$PKG/licenses/xhistogram-LICENSE"
 cp "$zlib/LICENSE" "$PKG/licenses/zlib-LICENSE"
-# GPL-2.0: the complete source next to the package (scripts/tools/README.md, "GPL software")
-source_offer git-2.56.1.tar.gz zlib-1.3.2.tar.gz
+# The package's complete source (GPL-2.0: scripts/tools/README.md, "GPL software"): what this fetched, git's and
+# zlib's release tarballs (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   nzlib=$WORK/zlib-native
   unpack https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 zlib-1.3.2.tar.gz "$nzlib"

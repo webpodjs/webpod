@@ -28,6 +28,8 @@ for f in hdr_histogram/LICENSE.txt hdr_histogram/COPYING.txt fpconv/LICENSE.txt;
 done
 # The notices COPYING does not have: other authors' and other licenses' in the sources linked in, fast_float's (ffc.h).
 node "$TOOLS/valkey/notices.cjs" "$src" "$PKG/licenses/NOTICES" || die "valkey: licenses/NOTICES"
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   nsrc=$WORK/valkey-native
   rm -rf "$nsrc" && cp -r "$src/src" "$nsrc"

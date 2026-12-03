@@ -17,7 +17,8 @@
     "Left out of the commands, though in the program: `arch`, `hostid`, `nproc`, `tty` and `uname`, which would describe the WASI runtime instead of the pod's system (`coreutils uname` still runs it), and `[`.",
     "Its commands come after the image's own in PATH (`shadow: false`): the guest's ls, cat or sort stay the image's, and these run where the image has none (`wpm install --shadow` puts them first).",
     "WASI preview 1 has no file modes or owners: `ls -l` shows what the runtime reports, `cp -p` and `install`-like modes are not kept. Local time is UTC (wasi-libc has no time zones).",
-    "Paths are the host process's view of the pod's files, as for webpod's host node processes."
+    "Paths are the host process's view of the pod's files, as for webpod's host node processes.",
+    "In the guest (no host mode) a command is the image's own of its name only (guestRun \"path\": else exit 127): its wasm on the guest's node 22 WASI crashes (SIGSEGV) on larger inputs: V8 12.4's bug walking wasm frames after tier-up, fixed in node 24 (sort of a 16 MB file)."
   ],
   "webpod": {
     "abi": "wasip1",
@@ -395,6 +396,8 @@
     },
     "needs": {
       "stdin": true
-    }
+    },
+    "guestRun": "path",
+    "memoryMB": 112
   }
 }

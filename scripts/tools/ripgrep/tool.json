@@ -4,7 +4,7 @@
   "revision": 1,
   "title": "ripgrep",
   "summary": "a line-oriented search tool that recursively searches directories for a regex pattern",
-  "license": "Unlicense OR MIT",
+  "license": "(Unlicense OR MIT) AND BSD-3-Clause WITH PCRE2-exception",
   "homepage": "https://github.com/BurntSushi/ripgrep",
   "rust": true,
   "source": {
@@ -36,6 +36,7 @@
     },
     "needs": {
       "stdin": true
-    }
+    },
+    "memoryMB": 112
   }
 }

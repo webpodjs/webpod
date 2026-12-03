@@ -6,7 +6,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 
 | Tool | Package | Commands | Upstream | License |
 |---|---|---|---|---|
-| ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT |
+| ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT, BSD-3-Clause WITH PCRE2-exception |
 | jq | `@webpodjs/tool-jq` | `jq` | 1.8.2 (release tarball) | MIT, ICU, BSD-2-Clause |
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |
@@ -44,8 +44,8 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   `verify`: commands of the native build run afterwards in both work directories, which must succeed and print the
   same (git fsck of the repository the wasm wrote). `hostOnly`: a case only host mode can give as natively (its host
   processes with the wasm: their locks), run by `--project`'s harness only.
-- For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
-  source next to it (Releasing, below).
+- `build.sh` calls `source_offer` where its wasm's part ends (before `--native`'s): what it fetched until then is the
+  package's complete source (Releasing, below).
 
 `common/pack.mjs` writes the package.json, README.md and SOURCES.md (the sources, the recipe at webpod's commit, the
 toolchain, each wasm's sha256) and runs npm pack. Our packages have no npm dependencies.
@@ -95,13 +95,18 @@ update a new version (`-wp.1`). `.github/workflows/tools.yml` builds and tests e
 `scripts/tools/`) and keeps the tarballs as the run's artifact; publishing is by hand,
 `npm publish <tarball> --access public --tag latest` for each (`-wp.<n>` is a prerelease to npm, so the tag is needed).
 
-GPL software (git, pandoc, ...) is only ever a package of its own, downloaded at run time, with its complete source
-(SOURCES.md, `webpod.source`), never part of webpod's Apache-2.0 packages. Its build.sh calls `source_offer`
-(common/toolchain.sh) with the upstream tarballs it unpacked: `<out>/sources/webpodjs-tool-<name>-<version>-source.tar`
-has them (as fetched, sha256-checked) and the recipe (scripts/tools' build.sh, common/ and the tool's directory, with
-its patches); `TOOLS_CACHE=<its upstream/> scripts/tools/build.sh <name> <out>` rebuilds the same wasm from it. The
-workflow keeps it in the run's artifact with the package, and publishing the package publishes it too: the tar is
-attached to a release of webpod's GitHub repository (`tools/<name>-<version>`), kept as long as that version is on npm.
+Every package's complete source is in the tool sources repository, https://github.com/mirrorange/webpod-tool-sources,
+at `<name>/<version>/` (where `webpod.source` and SOURCES.md link): in `upstream/` what the recipe fetched before its
+`source_offer` (`fetch`, `unpack`: as fetched, sha256-checked; a `fetch_git` tag as its git archive; not the
+toolchains), the recipe (scripts/tools' build.sh and README.md, common/ and the tool's directory, with its patches)
+and the package's SOURCES.md. The build makes it, `<out>/sources/webpodjs-tool-<name>-<version>-source.tar`
+(common/toolchain.sh's `source_tar`: an upstream file over 100 MiB, GitHub's limit for a repository's file, is in
+parts of 95 MiB, `<file>.part-00`, `-01`, ..., with `<file>.sha256`: `cat <file>.part-* > <file>`; any other file
+over it fails the build), and `TOOLS_CACHE=<its upstream/> scripts/tools/build.sh <name> <out>` builds the same wasm from it again (a git
+tag is cloned again: its archive is that tree). The workflow keeps it in the run's artifact with the package; it is
+committed to the repository before the package is published, and stays there as long as that version is on npm. GPL
+software (git, php, pandoc, ...) is only ever a package of its own, downloaded at run time, never part of webpod's
+Apache-2.0 packages; its SOURCES.md says where its complete corresponding source is.
 
 ## Later
 

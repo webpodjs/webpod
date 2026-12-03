@@ -26,7 +26,8 @@
     "No mode bits in WASI preview 1: the index's modes are kept, as with core.filemode=false (a new executable is added as 100644; `git update-index --chmod=+x` sets it); `git init` writes core.filemode=true, as git on the pod's file system does. chmod has nothing to change. A file a checkout (switch, reset, merge, rebase, cherry-pick, restore) writes over keeps its mode, but a file git creates has none: a 100755 one that a checkout, `git apply` or `git am` creates is not executable, which the guest's git shows as a mode change (`chmod +x` it).",
     "The index's stat data of a file differs between this git and the guest's (WASI's stat has no uid, gid or mode, and its device and inode are the host's view): after the other git wrote the index, porcelain commands (status, diff, commit) refresh it and see no change, but plumbing that does not refresh (`git diff-files`, `git diff-index --quiet HEAD`) reports the files as changed until `git update-index --refresh` or a `git status`.",
     "The templates (`share/git-core/templates`) and exec path are found from argv[0] (RUNTIME_PREFIX; the manifest gives `${pkg}/bin/git`); the system config (/etc/gitconfig) is not read (GIT_CONFIG_NOSYSTEM). Local time is UTC (wasi-libc has no time zones).",
-    "GPL-2.0: the complete source (the release tarball, zlib's and the recipe) is `webpodjs-tool-git-<version>-source.tar`, made by the same build and published with the package."
+    "GPL-2.0: the complete source (the release tarball, zlib's and the recipe) is `webpodjs-tool-git-<version>-source.tar`, made by the same build and published with the package.",
+    "In the guest (no host mode) git is the image's own (guestRun \"path\"): besides what this git cannot run there, its wasm on the guest's node 22 WASI crashes (SIGSEGV) on larger inputs: V8 12.4's bug walking wasm frames after tier-up, fixed in node 24 (git log -p of a hundred commits, fsck)."
   ],
   "webpod": {
     "abi": "wasip1",
@@ -105,6 +106,7 @@
         ]
       }
     },
-    "guestRun": "path"
+    "guestRun": "path",
+    "memoryMB": 96
   }
 }
