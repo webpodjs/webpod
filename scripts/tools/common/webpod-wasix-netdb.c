@@ -12,7 +12,8 @@
  * - the legacy functions, for what still calls them (OpenSSL's BIO_lookup's fallback, CPython's socket module):
  *   gethostbyname is getaddrinfo's IPv4 addresses, gethostbyaddr getnameinfo's name (NI_NAMEREQD), their error h_errno
  *   as musl's (HOST_NOT_FOUND, TRY_AGAIN, NO_RECOVERY); getservbyname and getservbyport /etc/services' (a numeric
- *   name is none, as musl's), getprotobyname and getprotobynumber musl's table. */
+ *   name is none, as musl's), getprotobyname and getprotobynumber musl's table. Their answer is in one buffer of the
+ *   process's, as musl's (with threads too: the functions need not be thread-safe); h_errno is a thread's. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -504,7 +505,12 @@ int getnameinfo(const struct sockaddr *__restrict sa, socklen_t sl, char *__rest
   return 0;
 }
 
+/* (with threads, a thread's, as errno) */
+#ifdef _REENTRANT
+_Thread_local int h_errno;
+#else
 int h_errno;
+#endif
 
 struct hostent *gethostbyname(const char *name) {
   static struct hostent he;

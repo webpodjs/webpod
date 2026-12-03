@@ -5,7 +5,13 @@
  * signal).
  * The dispositions and the mask are the process's (one thread); what a parent ignored (proc_signals_get) starts
  * ignored. raise delivers to the program at once, as the kernel does to a process that raises a signal not blocked.
- * Replaces wasi-libc's emulation (libwasi-emulated-signal's signal.c: signal, raise, SIG_IGN, SIG_ERR). */
+ * Replaces wasi-libc's emulation (libwasi-emulated-signal's signal.c: signal, raise, SIG_IGN, SIG_ERR).
+ * With threads (the threads build, -pthread: _REENTRANT): the dispositions are the process's, under a lock; the mask
+ * and the signals held are a thread's (a new thread starts with its creator's mask: webpod-wasix-thread.c), and so is
+ * pthread_sigmask, sigprocmask's. The runner calls __wasm_signal on the main thread (the one of _start) for a signal
+ * of the process's (a kill, SIGALRM, SIGCHLD), on a thread for its own (the SIGPIPE of its write): the handler runs
+ * there (docs/design/wasix-lite.md §2.4); a signal the main thread blocks is held for it, even if another thread
+ * does not block it. raise, and kill of the process itself, are the calling thread's, at once. */
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -14,12 +20,25 @@
 #include <time.h>
 #include <unistd.h>
 #include "webpod-wasix.h"
+#ifdef _REENTRANT
+#include <pthread.h>
+#endif
 
 void __SIG_IGN(int sig) { (void)sig; }
 void __SIG_ERR(int sig) { (void)sig; }
 
 static struct sigaction actions[_NSIG];
+#ifdef _REENTRANT
+/* (no runner's call while it is held: no handler runs in it) */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+#define ACTIONS_LOCK() pthread_mutex_lock(&lock)
+#define ACTIONS_UNLOCK() pthread_mutex_unlock(&lock)
+static _Thread_local sigset_t blocked, pending;
+#else
+#define ACTIONS_LOCK() (void)0
+#define ACTIONS_UNLOCK() (void)0
 static sigset_t blocked, pending;
+#endif
 
 static int valid(int sig) { return sig > 0 && sig < _NSIG; }
 static int bad(void) {
@@ -65,16 +84,36 @@ static int default_ignores(int sig) {
 
 static void deliver_pending(void);
 
+#ifdef _REENTRANT
+/* sig's disposition; a handler's of SA_RESETHAND reset in the same hold (one thread runs it) */
+static struct sigaction disposition(int sig) {
+  pthread_mutex_lock(&lock);
+  struct sigaction a = actions[sig];
+  if (a.sa_handler != SIG_IGN && a.sa_handler != SIG_DFL && (a.sa_flags & SA_RESETHAND)) {
+    actions[sig].sa_handler = SIG_DFL;
+    actions[sig].sa_flags &= ~SA_SIGINFO;
+  }
+  pthread_mutex_unlock(&lock);
+  return a;
+}
+#endif
+
 /* A signal not blocked, to the program: ignored, the default action (the runner's), or its handler with the mask
  * sa_mask and the signal itself (but SA_NODEFER), SA_RESETHAND's disposition reset first. */
 static int deliver(int sig) {
+#ifdef _REENTRANT
+  struct sigaction a = disposition(sig);
+#else
   struct sigaction a = actions[sig];
+#endif
   if (a.sa_handler == SIG_IGN) return WASIX_SIGNAL_RESTART;
   if (a.sa_handler == SIG_DFL) return default_ignores(sig) ? WASIX_SIGNAL_RESTART : WASIX_SIGNAL_DEFAULT;
+#ifndef _REENTRANT
   if (a.sa_flags & SA_RESETHAND) {
     actions[sig].sa_handler = SIG_DFL;
     actions[sig].sa_flags &= ~SA_SIGINFO;
   }
+#endif
   sigset_t saved = blocked;
   for (size_t i = 0; i < sizeof blocked.__bits / sizeof *blocked.__bits; i++) blocked.__bits[i] |= a.sa_mask.__bits[i];
   if (!(a.sa_flags & SA_NODEFER)) sigaddset(&blocked, sig);
@@ -140,12 +179,14 @@ __attribute__((constructor)) static void webpod_wasix_signals(void) {
 
 int sigaction(int sig, const struct sigaction *restrict act, struct sigaction *restrict old) {
   if (!valid(sig) || (act && (sig == SIGKILL || sig == SIGSTOP))) return bad();
+  ACTIONS_LOCK();
   if (old) *old = actions[sig];
   if (act) {
     actions[sig] = *act;
-    /* (a pending signal now ignored is discarded) */
+    /* (a pending signal now ignored is discarded: with threads, the thread's; another's goes when it comes, ignored) */
     if (act->sa_handler == SIG_IGN || (act->sa_handler == SIG_DFL && default_ignores(sig))) sigdelset(&pending, sig);
   }
+  ACTIONS_UNLOCK();
   return 0;
 }
 
@@ -191,6 +232,14 @@ int sigpending(sigset_t *set) {
   return 0;
 }
 
+#ifdef _REENTRANT
+int pthread_sigmask(int how, const sigset_t *restrict set, sigset_t *restrict old) {
+  int e = errno, r = sigprocmask(how, set, old) ? errno : 0;
+  errno = e;
+  return r;
+}
+#endif
+
 int raise(int sig) {
   if (sig == 0) return 0;
   if (!valid(sig)) return bad();
@@ -218,6 +267,30 @@ int kill(pid_t pid, int sig) {
  * it repeats). Its one time is the first expiry's and the period's: a timer whose it_interval is neither 0 nor its
  * it_value gets it_value's period (wasix_32v1 has one). getitimer and alarm's answer are kept here. */
 static int64_t timer_value, timer_period, timer_set;
+#ifdef _REENTRANT
+/* (with threads, under a lock of its own, held across the runner's calls; the thread's signals are held meanwhile, so
+ * that a handler that runs at a call's return runs after, and can set the timer) */
+static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int timer_depth;
+static _Thread_local sigset_t timer_was;
+static void timer_hold(void) {
+  if (timer_depth++) return;
+  timer_was = blocked;
+  sigfillset(&blocked);
+  pthread_mutex_lock(&timer_lock);
+}
+static void timer_release(void) {
+  if (--timer_depth) return;
+  pthread_mutex_unlock(&timer_lock);
+  blocked = timer_was;
+  deliver_pending();
+}
+#define TIMER_HOLD() timer_hold()
+#define TIMER_RELEASE() timer_release()
+#else
+#define TIMER_HOLD() (void)0
+#define TIMER_RELEASE() (void)0
+#endif
 
 static int64_t now_ns(void) {
   struct timespec t;
@@ -234,6 +307,7 @@ static void ns_tv(int64_t ns, struct timeval *tv) {
 
 int getitimer(int which, struct itimerval *v) {
   if (which != ITIMER_REAL) return bad();
+  TIMER_HOLD();
   int64_t left = 0;
   if (timer_value) {
     int64_t gone = now_ns() - timer_set;
@@ -243,6 +317,7 @@ int getitimer(int which, struct itimerval *v) {
   }
   ns_tv(left, &v->it_value);
   ns_tv(timer_value ? timer_period : 0, &v->it_interval);
+  TIMER_RELEASE();
   return 0;
 }
 
@@ -251,16 +326,19 @@ int setitimer(int which, const struct itimerval *restrict v, struct itimerval *r
   if (v->it_value.tv_sec < 0 || v->it_value.tv_usec < 0 || v->it_value.tv_usec >= 1000000 ||
       v->it_interval.tv_sec < 0 || v->it_interval.tv_usec < 0 || v->it_interval.tv_usec >= 1000000)
     return bad();
+  TIMER_HOLD();
   if (old) getitimer(which, old);
   int64_t value = tv_ns(&v->it_value), interval = tv_ns(&v->it_interval);
   int32_t error = __wasix_proc_raise_interval(SIGALRM, value, value && interval);
   if (error) {
+    TIMER_RELEASE();
     errno = error;
     return -1;
   }
   timer_value = value;
   timer_period = value && interval ? value : 0;
   timer_set = now_ns();
+  TIMER_RELEASE();
   return 0;
 }
 
