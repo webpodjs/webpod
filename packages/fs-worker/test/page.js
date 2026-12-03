@@ -567,6 +567,24 @@ async function run() {
   check("a session attached again under the same name starts empty", ecode(rep[0]) === 9, rep.map((m) => [m[4], ecode(m)]));
   await wk.request({ type: "detach", client: "h1" }, (m) => m.client === "h1");
   await wk.request({ type: "detach", client: "h2" }, (m) => m.client === "h2");
+  // Host sessions one after another (a host process's each): what their pumps waited on goes with them. A wait
+  // left pending kept each session's rings while the Worker lived, and Chromium had no room for an ArrayBuffer after
+  // about 2700 of the SDK's 4 MiB ones.
+  {
+    const RING = 2 << 20;
+    let made = 0, failed = null;
+    for (let i = 0; i < 3000; i++) {
+      let memory;
+      try { memory = new SharedArrayBuffer(2 * (256 + RING) + 64); } catch (e) { failed = i + ": " + e; break; }
+      initRing(memory, 0, RING);
+      initRing(memory, 256 + RING, RING);
+      const a = await wk.request({ type: "attach", id: "webpod-ws", client: "hs", memory, fromEngine: 0, toEngine: 256 + RING }, (m) => m.client === "hs");
+      const d = await wk.request({ type: "detach", client: "hs" }, (m) => m.client === "hs");
+      if (a.type !== "ready" || d.type !== "detached") { failed = i + ": " + JSON.stringify([a, d]); break; }
+      made++;
+    }
+    check("host sessions attached and detached 3000 times: their rings are not kept", made === 3000 && !failed, { made, failed });
+  }
   await fs.settle();
   await replayQ;
   for (const n of ["moved.txt", "frompage.txt", "rootonly.txt", ...[...Array(10).keys()].flatMap((i) => [`gc${i}`, `hc${i}`])]) await fs.rm(`/workspace/${n}`);

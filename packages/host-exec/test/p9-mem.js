@@ -13,7 +13,7 @@
 // "host:<client>", paths under the mount point /workspace, a rename is a delete and a create, repeats coalesced.
 // eventSeq: byte offset in memory of an Int32 incremented before each events message to that port, its seq.
 // quiet: byte offset in memory of an Int32 the client sets while it watches nothing: no events messages to it then.
-import { RingConsumer, RingProducer, waitReadable } from "../dist/abi/index.js";
+import { RingConsumer, RingProducer, releaseWaits, waitReadable, waitWritable } from "../dist/abi/index.js";
 
 const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, MKNOD: 18, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
 const MUTATES = new Set([T.LCREATE, T.SYMLINK, T.MKNOD, T.SETATTR, T.LINK, T.MKDIR, T.RENAMEAT, T.UNLINKAT, T.WRITE]);
@@ -260,10 +260,13 @@ async function pump(m) {
   if (port) ports.push(port);
   const client = m.client ?? "s" + ++sessions, origin = "host:" + client;
   let ended = false;
+  // Its sleeps end with the session (a reply waits for room no more).
+  const abort = new AbortController(), signal = abort.signal;
   // Without it every process the page ever ran had its word bumped and its port sent every change (a page's later
   // processes slower and slower, a killed watcher's port never quiet).
   live.set(client, () => {
     ended = true;
+    abort.abort();
     if (gen) gens.splice(gens.indexOf(gen), 1);
     if (port) { ports.splice(ports.indexOf(port), 1); port[0].close(); }
   });
@@ -278,9 +281,13 @@ async function pump(m) {
   const rx = new RingConsumer(m.memory, m.req), tx = new RingProducer(m.memory, m.rep);
   while (!ended) {
     const batch = rx.drain(256);
-    if (!batch.length) { await waitReadable(rx); continue; }
-    for (const msg of batch) { served++; const reply = serve(msg); flushEvents(); await tx.pushAsync(reply); }
+    if (!batch.length) { await waitReadable(rx, { signal }); continue; }
+    for (const msg of batch) { served++; const reply = serve(msg); flushEvents(); while (!ended && !tx.tryPush(reply)) await waitWritable(tx, reply.length, { signal }); }
   }
+  // Nothing writes its rings again: a wait left on them kept them, and Chromium had no room for an ArrayBuffer after
+  // about 700 processes.
+  releaseWaits(rx);
+  releaseWaits(tx);
 }
 
 self.onmessage = ({ data: m }) => {

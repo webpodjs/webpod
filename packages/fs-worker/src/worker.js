@@ -47,7 +47,7 @@
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
-import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
+import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
 import { STORAGE_ADVICE, stalledStorageCalls, watchStorage } from "./storage-watch.js";
@@ -321,6 +321,10 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
     }
   } catch (e) {
     if (!stopping) post({ type: "error", message: `${name}: ${e?.message ?? e}`, ...(signal ? { client: name } : {}) });
+  } finally {
+    // Nothing writes a detached session's rings again: a wait left on them would keep them.
+    releaseWaits(rx);
+    releaseWaits(tx);
   }
 }
 

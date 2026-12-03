@@ -915,6 +915,16 @@ every commit.
   for npm's install event in such a package exits 0 at once now, as npm without a lockfile (`WEBPOD_COMPAT=0`: not;
   `docs/host-exec.md`, "Package adjustments").
 
+- **Chromium: "Array buffer allocation failed" after about 900 host processes in a page**: each of a
+  host process's sessions with the FS Worker (one a share: three in node-fast, the workspace, `$HOME` and `/tmp`) has
+  two rings in 4 MiB, and the FS Worker's pump slept on them in an `Atomics.waitAsync` that nothing woke once the
+  process ended: the pending wait kept the rings for as long as the FS Worker lived. Chromium has a fixed room for
+  ArrayBuffers (its V8 sandbox, about 11 GB), and past about 2700 sessions every new one failed: a host process did not
+  start (wpm's git then ran in the guest: "this runs in the guest, which has no git of its own"), and later ones
+  waited. The FS Worker now settles a session's waits when it ends (`releaseWaits`, `@webpodjs/abi`): 1000
+  `git rev-parse` in a guest shell's loop under host mode pass in Chromium (they failed at the 900th), and the FS
+  Worker's test attaches and detaches 3000 sessions (it failed at 2726).
+
 ## v0.2.5 (2026-12-03)
 
 A fix release for slow networks and for bytes from 0x80 in HTTP and in worker messages. A first
