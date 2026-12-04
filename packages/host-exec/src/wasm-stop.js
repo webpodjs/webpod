@@ -3,16 +3,16 @@
 // wasm only once it throws or returns to its event loop. A killed tool that computes (jq, rg, sqlite, CPython) went on
 // using a core until the page closed. stopLoops(bytes) rewrites such a module so that each call of a function with
 // loops counts its loops' iterations down in a local of its own, and calls a function it adds, stop (() -> ()), every
-// POLL_EVERY of them: stop calls an import, webpod.poll (() -> i32), the runner's, which says whether the program's stop
-// word is set (wasi-worker.js), and traps then (unreachable, which no catch of the program's takes), which ends
-// the program. A computation spread over calls each of whose loops turn fewer times (recursion, nested loops in
+// POLL_EVERY of them: stop calls an import, webpod.poll (() -> i32), the runner's, which says whether the program's
+// stop word is set (wasi-worker.js), and traps then (unreachable, which no catch of the program's takes), which
+// ends the program. A computation spread over calls each of whose loops turn fewer times (recursion, nested loops in
 // functions of their own, each under POLL_EVERY a call) polls later or not at all, as one without loops: a counter of
-// the instance's (a global) polls after so many iterations whatever loops, but cost sqlite 8 to 11 % instead of 5 to 6
-// in WebKit (a global's stores in its loops), and the trap in the loop rather than in stop 4 % more. The new import
-// shifts the defined functions' indices by one: calls, ref.func, the element and export sections, global initializers,
-// the start function and the name section's function and local names follow (its label names, which the checks' blocks
-// would shift, are left out). Returns the module's bytes so rewritten (its custom section STOP_MARK says so), or null
-// (no loop, an instruction or section this reader does not know, a dynamic library: the module as it is).
+// the instance's (a global) polls after so many iterations whatever loops, but cost sqlite more in WebKit (8 to 15 %
+// against 5 to 10: a global's stores in its loops), and the trap in the loop rather than in stop 4 % more. The new
+// import shifts the defined functions' indices by one: calls, ref.func, the element and export sections, global
+// initializers, the start function and the name section's function and local names follow (its label names, which the
+// checks' blocks would shift, are left out). Returns the module's bytes so rewritten (its custom section STOP_MARK says
+// so), or null (no loop, an instruction or section this reader does not know, a dynamic library: the module as it is).
 import { leb, skip, skipLeb, uleb } from "./wasm-gc.js";
 
 export const STOP_MARK = "webpod.stop-poll";

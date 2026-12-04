@@ -1,8 +1,8 @@
 // node test/wasm-stop-native.mjs: src/wasm-stop.js on hand-made modules, natively: what the rewritten functions
 // give with a poll that says no (the same as before: calls, call_indirect through an element segment's and a ref.func's
 // table slots, return_call, the start function, an exported table and global), how often they poll (every POLL
-// iterations of a call's loops, each call a counter of its own), the trap once it says yes (not a catch_all's), the name
-// section's function names; modules it leaves as they are. The main module, as WAT:
+// iterations of a call's loops, each call a counter of its own), the trap once it says yes (not a catch_all's), the
+// name section's function names; modules it leaves as they are. The main module, as WAT:
 //   (import "env" "log" (func $log (param i32)))  (table (export "tbl") 2 funcref)  (elem (i32.const 0) $one)
 //   (elem declare func $two)  (global $started (export "started") (mut i32) (i32.const 0))
 //   (global $ref funcref (ref.func $two))  (start $init)
