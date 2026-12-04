@@ -1388,7 +1388,8 @@ export class HostExecController implements HostExecSide {
       throw e;
     }
     w.onRetire = () => this.#threads--;
-    if (parent.dead || parent.endedThreads?.delete(m.tid)) {
+    // (its parent gone, ending: drained, its own threads retired already; or its end came first)
+    if (parent.dead || parent.ending || parent.endedThreads?.delete(m.tid)) {
       m.envPort.close();
       return this.#retire(w);
     }
@@ -1426,7 +1427,7 @@ export class HostExecController implements HostExecSide {
       m.port.postMessage({ type: "error", message: (e as Error).message });
       throw e;
     }
-    if (parent.dead) return this.#retire(w);
+    if (parent.dead || parent.ending || parent.endedThreads?.delete(m.tid)) return this.#retire(w);
     w.wasix = true;
     (parent.threads ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;

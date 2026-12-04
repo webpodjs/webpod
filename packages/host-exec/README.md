@@ -378,10 +378,10 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   (`{ type: "exit", code }`) go to `port`, the parent's.
 - `{ type: "thread-end", tid, terminated? }`: the thread ended: retire its Worker, also one that still boots (its end
   came first: it is not started); at once where `terminated` (`terminate()`, its process's end: as node's stops it)
-  and for a WASIX program's wasm thread, else (its exit) once what was posted to it before is done: send it `{ type: "drain" }`, which it answers
-  `{ type: "drained" }` (or a second on), relaying no more to it meanwhile; its own threads end at once. The process's
-  own end ends its threads. After `terminate()` the parent's 'exit' waits until the thread's Worker no longer runs (its
-  Web Lock, Threads below).
+  and for a WASIX program's wasm thread, else (its exit) once what was posted to it before is done: send it
+  `{ type: "drain" }`, which it answers `{ type: "drained" }` (or a second on), relaying no more to it meanwhile; its
+  own threads end at once. The process's own end ends its threads. After `terminate()` the parent's 'exit' waits until
+  the thread's Worker no longer runs (its Web Lock, Threads below).
 - `{ type: "relay", tid, msg, transfer }` (`transfer` transferred), from a Worker started with `relay: true`: a port's
   message for thread `tid` of the same process (0: its main thread), which gets `{ type: "relay", msg }` with
   `transfer`. Where that thread is gone or ending (or `tid` is -1), it goes to the thread that has the port's end now:
