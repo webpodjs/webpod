@@ -383,9 +383,9 @@ async fn create_writable(
 }
 
 /// [`create_writable`]'s writes, each copying the object's bytes a piece at a time (pooled buffers
-/// outside wasm memory, not a copy of the whole object): true once a write held the bytes as
-/// they are, or the object was removed meanwhile (the caller removes the file); false when they
-/// kept changing for [`WRITABLE_ROUNDS`] writes.
+/// outside wasm memory) into one Blob, written at once: true once a write held the
+/// bytes as they are, or the object was removed meanwhile (the caller removes the file); false when
+/// they kept changing for [`WRITABLE_ROUNDS`] writes.
 async fn writable_rounds(
     fh: &web_sys::FileSystemFileHandle,
     ino: Ino,
@@ -400,8 +400,8 @@ async fn writable_rounds(
         if round > 0 {
             bg.borrow_mut().writable_again += 1;
         }
-        // Each piece from the bytes as they are then: a change meanwhile bumps the version, and the
-        // object is written again.
+        // The bytes as they are then: a change meanwhile bumps the version, and the object is
+        // written again.
         let written = write_whole_from(fh, len, |off, buf| {
             let bg = bg.borrow();
             let Some(c) = bg.creating.get(&ino).filter(|c| !c.removed) else {
