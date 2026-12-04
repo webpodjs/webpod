@@ -4,8 +4,10 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.3.0 (2026-12-04)
 
+The summary, the highlights and the known issues are `docs/release-notes-0.3.0.md`; upgrading from 0.2.x:
+`docs/upgrade-0.3.md`.
 ### Added
 
 - **Host processes: directory walks and WASI programs make fewer 9P round trips**: a stat in a
