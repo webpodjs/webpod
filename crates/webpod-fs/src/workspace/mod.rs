@@ -13,6 +13,9 @@ mod errno;
 mod fs;
 pub mod log;
 mod node;
+mod pack;
+#[cfg(test)]
+mod pack_tests;
 mod path;
 #[cfg(test)]
 mod tests;
@@ -20,7 +23,9 @@ mod tests;
 pub use attr::{Attr, Kind, SetAttr, TimeSet, Timespec};
 pub use content::{ContentStore, MemoryContent};
 pub use errno::Errno;
-pub use fs::{DirEntry, Event, EventKind, StatFs, Workspace, WorkspaceOptions, XattrFlags};
+pub use fs::{
+    DirEntry, Event, EventKind, PackMode, StatFs, Workspace, WorkspaceOptions, XattrFlags,
+};
 pub use log::{LogFile, MemoryLogFile};
 pub use node::{Ino, ROOT_INO};
 pub use path::WriteOptions;

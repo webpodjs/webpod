@@ -52,7 +52,7 @@ const SNAPSHOT_CHUNK: u32 = 256 * 1024;
 fn err_js(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
-use crate::workspace::{Attr, Errno, EventKind, Kind, WorkspaceOptions, WriteOptions};
+use crate::workspace::{Attr, Errno, EventKind, Kind, PackMode, WorkspaceOptions, WriteOptions};
 
 type Ws = WebWorkspace;
 type R<T> = Result<T, Errno>;
@@ -91,6 +91,16 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Dir => "dir",
         Kind::Symlink => "symlink",
         _ => "other",
+    }
+}
+
+/// A workspace's `packs` option from JS: `"on"`, `"off"` (or none) or `"unpack"`.
+fn pack_mode(s: Option<&str>) -> Result<PackMode, JsValue> {
+    match s {
+        None | Some("off") => Ok(PackMode::Off),
+        Some("on") => Ok(PackMode::On),
+        Some("unpack") => Ok(PackMode::Unpack),
+        Some(other) => Err(JsValue::from_str(&format!("workspace packs: {other:?}"))),
     }
 }
 
@@ -269,18 +279,21 @@ fn text(v: Vec<u8>) -> JsValue {
 impl WorkspaceFs {
     /// Opens the workspace of `podId` (OPFS, else in memory; see `ephemeral`). Files the page
     /// creates are owned by `uid`/`gid`; `msize` bounds 9P messages (ring payload limit).
+    /// `packs`: `"on"`, `"off"` (the default) or `"unpack"` ([`PackMode`]).
     pub async fn open(
         pod_id: String,
         mount_point: String,
         uid: u32,
         gid: u32,
         msize: u32,
+        packs: Option<String>,
     ) -> Result<WorkspaceFs, JsValue> {
         let opts = WorkspaceOptions {
             mount_point: mount_point.into_bytes(),
             default_uid: uid,
             default_gid: gid,
             clock: Box::new(now),
+            packs: pack_mode(packs.as_deref())?,
             ..Default::default()
         };
         let (ws, lock, ephemeral) = open_workspace(&pod_id, opts)
@@ -302,6 +315,7 @@ impl WorkspaceFs {
     /// `"memory"`), holding at most `maxBytes` of file contents (0: no limit; ENOSPC past it, and
     /// `statfs`'s size). A fresh root directory gets `rootUid`, `rootGid` and `rootPerm` (e.g.
     /// `0o1777` for `/tmp`); files created through path operations are owned by them too.
+    /// `packs`: as [`WorkspaceFs::open`]'s.
     #[wasm_bindgen(js_name = openShare)]
     #[allow(clippy::too_many_arguments)]
     pub async fn open_share(
@@ -313,6 +327,7 @@ impl WorkspaceFs {
         root_perm: u32,
         msize: u32,
         max_bytes: f64,
+        packs: Option<String>,
     ) -> Result<WorkspaceFs, JsValue> {
         let named = store.strip_prefix("webpod-").is_some_and(|n| {
             !n.is_empty()
@@ -333,6 +348,7 @@ impl WorkspaceFs {
             default_uid: root_uid,
             default_gid: root_gid,
             clock: Box::new(now),
+            packs: pack_mode(packs.as_deref())?,
             ..Default::default()
         };
         if let Some(l) = limit {
@@ -362,6 +378,7 @@ impl WorkspaceFs {
     /// `session()` returns then (a `Uint8Array`, the last one of this tab's guest the other sent,
     /// `p9Session`; or nothing), dropping the fids of what the other had not synced. Resolves to
     /// the opened workspace.
+    /// `packs`: as [`WorkspaceFs::open`]'s.
     #[wasm_bindgen(js_name = takeOver)]
     pub async fn take_over(
         pod_id: String,
@@ -370,7 +387,9 @@ impl WorkspaceFs {
         gid: u32,
         msize: u32,
         session: Function,
+        packs: Option<String>,
     ) -> Result<WorkspaceFs, JsValue> {
+        let mode = pack_mode(packs.as_deref())?;
         let lock = VolumeLock::acquire(&lock_name(&pod_id))
             .await
             .map_err(err_js)?;
@@ -384,6 +403,7 @@ impl WorkspaceFs {
             default_uid: uid,
             default_gid: gid,
             clock: Box::new(now),
+            packs: mode,
             ..Default::default()
         };
         let mut p9 = match session.as_deref().map(|b| P9Server::load_session(b, msize)) {
@@ -554,6 +574,18 @@ impl WorkspaceFs {
         if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
             ws.content_mut().set_creating_max(n as usize);
         }
+    }
+
+    /// The store's format: 1, or 2 with packs (docs/design/workspace-packs.md); 0 while a request
+    /// holds the workspace, or for another tab's.
+    #[wasm_bindgen(getter, js_name = storeVersion)]
+    pub fn store_version(&self) -> u32 {
+        self.inner
+            .ws
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.as_ref().map(|ws| ws.store_version()))
+            .unwrap_or(0)
     }
 
     /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
@@ -886,12 +918,12 @@ impl WorkspaceFs {
                 p9.reset(&mut ws).await;
             }
             let pins = resumed.as_ref().map(P9Server::pinned).unwrap_or_default();
-            let (content, logs, opts) = ws.into_parts();
+            let (content, logs, v2, opts) = ws.into_parts_v2();
             let r = async {
                 let m = Manifest::decode(&manifest).map_err(err_js)?;
                 let mut store = AnyBlobStore::open_snapshots(&pod).await.map_err(err_js)?;
                 let mut src = ChunkSource::new(&mut store, m);
-                Workspace::restore(content, logs, opts, &mut src, &pins)
+                Workspace::restore_v2(content, logs, v2, opts, &mut src, &pins)
                     .await
                     .map_err(|e| js_error(e, "restore"))
             }

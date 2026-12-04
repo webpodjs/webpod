@@ -29,8 +29,11 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                     // memory (and onConflict's ephemeral): sparse, memory for what is written
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
-  shareTabs?: true }, // another tab holds the workspace: served by it (src/tabs.js), else
+  shareTabs?: true, // another tab holds the workspace: served by it (src/tabs.js), else
                                     // in memory here (false; ephemeral.workspace "locked")
+  packs?: true | false }, // true: on WebKit, small files closed through 9P go into packs (the
+                                    // workspace and webpod-home; docs/design/workspace-packs.md; releases
+                                    // before packs then refuse the pod, EIO); false: back to the format they read
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)

@@ -27,6 +27,47 @@ pub trait ContentStore {
     async fn flush(&mut self, ino: Ino) -> Result<()>;
     /// Every inode with an object, for garbage collection of orphans after a crash.
     async fn list(&mut self) -> Result<Vec<Ino>>;
+
+    /// Whether the store keeps packs: files of many small files' contents, appended to
+    /// (docs/design/workspace-packs.md; [`Workspace`](super::Workspace) decides what goes where).
+    fn has_packs(&self) -> bool {
+        false
+    }
+    /// New objects of at most `up_to` bytes are made only once their file is closed
+    /// ([`ContentStore::released`]), flushed or removed: one that goes into a pack at its close
+    /// is then never made (`None`: as the store does by itself).
+    fn defer_creates(&mut self, _up_to: Option<usize>) {}
+    /// Drops `ino`'s object if none of it reached storage yet (a creation not begun): true then;
+    /// false when there is a file to remove later ([`ContentStore::remove`]).
+    async fn drop_unwritten(&mut self, _ino: Ino) -> Result<bool> {
+        Ok(false)
+    }
+    /// Makes pack `n`, empty; it holds at most `size` bytes.
+    async fn pack_create(&mut self, _n: u32, _size: u64) -> Result<()> {
+        Err(no_packs())
+    }
+    async fn pack_write(&mut self, _n: u32, _offset: u64, _data: &[u8]) -> Result<()> {
+        Err(no_packs())
+    }
+    /// As [`ContentStore::read`], from pack `n`.
+    async fn pack_read(&mut self, _n: u32, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+        Err(no_packs())
+    }
+    /// Makes completed writes to pack `n` durable.
+    async fn pack_flush(&mut self, _n: u32) -> Result<()> {
+        Ok(())
+    }
+    async fn pack_remove(&mut self, _n: u32) -> Result<()> {
+        Ok(())
+    }
+    /// Every pack there is.
+    async fn pack_list(&mut self) -> Result<Vec<u32>> {
+        Ok(Vec::new())
+    }
+}
+
+fn no_packs() -> Error {
+    Error::Io("this content store keeps no packs".into())
 }
 
 /// In-memory content store, optionally with a byte limit ([`MemoryContent::with_limit`]).
@@ -38,6 +79,9 @@ pub struct MemoryContent {
     limit: Option<usize>,
     /// Bytes its objects hold.
     used: usize,
+    /// Packs ([`MemoryContent::with_packs`]), by number.
+    pub packs: HashMap<u32, Vec<u8>>,
+    keeps_packs: bool,
 }
 
 impl MemoryContent {
@@ -46,6 +90,14 @@ impl MemoryContent {
     pub fn with_limit(bytes: usize) -> Self {
         Self {
             limit: Some(bytes),
+            ..Default::default()
+        }
+    }
+
+    /// A store that keeps packs too (tests of [`Workspace`](super::Workspace)'s packs).
+    pub fn with_packs() -> Self {
+        Self {
+            keeps_packs: true,
             ..Default::default()
         }
     }
@@ -117,5 +169,45 @@ impl ContentStore for MemoryContent {
 
     async fn list(&mut self) -> Result<Vec<Ino>> {
         Ok(self.objects.keys().copied().collect())
+    }
+
+    fn has_packs(&self) -> bool {
+        self.keeps_packs
+    }
+
+    async fn pack_create(&mut self, n: u32, _size: u64) -> Result<()> {
+        self.packs.insert(n, Vec::new());
+        Ok(())
+    }
+
+    async fn pack_write(&mut self, n: u32, offset: u64, data: &[u8]) -> Result<()> {
+        let p = self.packs.entry(n).or_default();
+        let end = offset as usize + data.len();
+        if p.len() < end {
+            p.resize(end, 0);
+        }
+        p[offset as usize..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    async fn pack_read(&mut self, n: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let Some(p) = self.packs.get(&n) else {
+            return Ok(0);
+        };
+        let start = (offset as usize).min(p.len());
+        let k = (p.len() - start).min(buf.len());
+        buf[..k].copy_from_slice(&p[start..start + k]);
+        Ok(k)
+    }
+
+    async fn pack_remove(&mut self, n: u32) -> Result<()> {
+        self.packs.remove(&n);
+        Ok(())
+    }
+
+    async fn pack_list(&mut self) -> Result<Vec<u32>> {
+        let mut v: Vec<u32> = self.packs.keys().copied().collect();
+        v.sort_unstable();
+        Ok(v)
     }
 }

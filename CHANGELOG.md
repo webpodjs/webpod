@@ -6,6 +6,19 @@ every commit.
 
 ## Unreleased
 
+### Added
+
+- **Workspace packs, opt-in: `workspace: { packs: true }`**: on WebKit, a file closed through 9P (by the
+  guest or a host process) that is past the inline limit and at most 256 KiB goes into a pack, a file of many such
+  files' contents, instead of an OPFS file of its own: WebKit charges every file a sync access handle wrote at least
+  1 MiB of the origin's quota, which without `createWritable` (iOS 18) is every object (40 files of 40000 bytes: 42 MiB
+  as objects, at most 6 MiB in a pack, 8 once each was written again). For the workspace and `webpod-home`; Chromium and
+  Firefox charge bytes and get no packs. A pod with a packed file can no longer be opened by a release without packs
+  (0.3.0 and before: `EIO: init: EIO: <pod>`, nothing in it changed, the new release opens it again; a tab of such a
+  release that takes the pod over from one of this release gets no answer): `workspace: { packs: false }` takes its
+  files out of the packs and the store back to the format those releases read (the FS Worker warns when it could
+  not). Exports and snapshots are the same either way. `docs/design/workspace-packs.md`, `docs/upgrade-0.3.md`.
+
 ### Changed
 
 - **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for

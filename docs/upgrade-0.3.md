@@ -137,6 +137,23 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   with `O_CREAT` but not `O_EXCL` could fail with `EEXIST`. Two npm installs at once in one pod failed so (`EEXIST`
   and `ENOENT` renaming in `~/.npm/_cacache`). Those of 0.2.7 and 0.3.0 do them right.
 
+## Workspace packs (opt-in, after 0.3.0)
+
+`workspace: { packs: true }` (`CHANGELOG.md`, `docs/design/workspace-packs.md`): on WebKit, a small file a guest
+or host process closes goes into a pack, which costs the origin's quota its bytes, not the 1 MiB each object costs
+without `createWritable` (iOS 18). Off by default; Chromium and Firefox make no pack with it.
+
+- **A pod with a packed file has a new format** that 0.3.0 and earlier refuse: `Pod.boot` rejects with
+  `EIO: init: EIO: <pod>`, and nothing in the pod's OPFS changes; a release with packs opens it again as it was.
+- **To go back to 0.3.0, ship `workspace: { packs: false }` first**: at a pod's next open it writes the packed files
+  back into files of their own and the store back to the format 0.3.0 reads (on iOS 18 each costs its 1 MiB again).
+  When it cannot (a full origin), the FS Worker warns and the pod still needs a release with packs. Leaving
+  `packs` unset is not the same: it makes no new pack but keeps the files packed. `exportTar` and snapshots are the
+  same in both formats.
+- **Tabs of two releases**: a 0.3.0 tab left open on a pod that a tab with packs holds is served by it; when the
+  holder closes, the old tab cannot take the pod over and its requests get no answer (nothing is lost). Reload old
+  tabs after the deployment.
+
 ## Going back to 0.2.6 or 0.2.7
 
 What 0.3.0 wrote opens on 0.2.6 and 0.2.7 (their FS Worker is the same): the workspace, the data disk and `$HOME`
@@ -155,3 +172,4 @@ What 0.3.0 wrote opens on 0.2.6 and 0.2.7 (their FS Worker is the same): the wor
 4. Read a process's output while it runs, or use `pod.exec` / `outputBuffer`.
 5. Add `@next/swc-wasm-nodejs` to a next project that runs in fast mode.
 6. Keep `/workspace/.webpod/cache/` out of exports and repositories; commit a project's `.webpod/tools.json`.
+7. With `workspace.packs`, ship `packs: false` before any return to 0.3.0.

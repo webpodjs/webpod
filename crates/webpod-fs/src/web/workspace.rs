@@ -7,7 +7,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
-use super::chunk_cache::{file, made, make_subdir};
+use super::chunk_cache::{file, made, make_subdir, subdir};
 use super::js::{
     await_promise, js_err, no_space_if_full, sleep_ms, storage, storage_stalled, writable_create,
     write_whole_from,
@@ -88,6 +88,50 @@ pub struct OpfsContent {
     dir: FileSystemDirectoryHandle,
     open: VecDeque<(Ino, FileSystemSyncAccessHandle)>,
     bg: Rc<RefCell<Background>>,
+    /// Packs ([`OpfsContent::with_packs`]).
+    packs: Option<Packs>,
+}
+
+/// A store's packs (docs/design/workspace-packs.md): `<store>/<pod>/packs/<n>`, made when the
+/// first one is, each held open with a sync access handle (a pack is written at its end and
+/// read anywhere; there are few).
+struct Packs {
+    pod: FileSystemDirectoryHandle,
+    dir: Option<FileSystemDirectoryHandle>,
+    handles: HashMap<u32, FileSystemSyncAccessHandle>,
+}
+
+impl Packs {
+    async fn dir(&mut self, create: bool) -> Result<Option<FileSystemDirectoryHandle>> {
+        if self.dir.is_none() {
+            self.dir = subdir(&self.pod, "packs", create).await?;
+        }
+        Ok(self.dir.clone())
+    }
+
+    async fn handle(&mut self, n: u32) -> Result<FileSystemSyncAccessHandle> {
+        if let Some(h) = self.handles.get(&n) {
+            return Ok(h.clone());
+        }
+        let dir = self
+            .dir(false)
+            .await?
+            .ok_or_else(|| Error::Io(format!("no pack {n}")))?;
+        let h = open_sync(&dir, &n.to_string(), false)
+            .await?
+            .ok_or_else(|| Error::Io(format!("no pack {n}")))?;
+        self.handles.insert(n, h.clone());
+        Ok(h)
+    }
+}
+
+impl Drop for Packs {
+    fn drop(&mut self) {
+        for (_, h) in self.handles.drain() {
+            let _ = h.flush();
+            h.close();
+        }
+    }
 }
 
 /// Objects created in the background in parallel at most (the FS Worker lowers it in WebKit,
@@ -130,6 +174,9 @@ struct Background {
     buffered: usize,
     buffered_max: usize,
     buffered_peak: usize,
+    /// New objects wait for their close while at most this many bytes even without
+    /// `writable_create` ([`ContentStore::defer_creates`]: packs).
+    defer_up_to: Option<usize>,
     creating_max: usize,
     /// Handles in the store's LRU (kept here for the creations' bound on open handles).
     open_len: usize,
@@ -199,6 +246,7 @@ impl Default for Background {
             buffered: 0,
             buffered_max: BUFFERED_MAX,
             buffered_peak: 0,
+            defer_up_to: None,
             creating_max: CREATING_MAX,
             open_len: 0,
             created: Vec::new(),
@@ -639,7 +687,25 @@ impl OpfsContent {
             dir,
             open: VecDeque::new(),
             bg: Rc::default(),
+            packs: None,
         }
+    }
+
+    /// A store whose objects are in `dir` that keeps packs in `pod`'s `packs/` too.
+    pub fn with_packs(dir: FileSystemDirectoryHandle, pod: FileSystemDirectoryHandle) -> Self {
+        let mut c = Self::new(dir);
+        c.packs = Some(Packs {
+            pod,
+            dir: None,
+            handles: HashMap::new(),
+        });
+        c
+    }
+
+    fn packs(&mut self) -> Result<&mut Packs> {
+        self.packs
+            .as_mut()
+            .ok_or_else(|| Error::Io("this content store keeps no packs".into()))
     }
 
     /// Sync access handles this store has open on `ino` (LRU, created, closing).
@@ -852,8 +918,9 @@ impl ContentStore for OpfsContent {
         }
         {
             let mut b = self.bg.borrow_mut();
-            // createWritable writes an object whole: it waits for its file to be closed.
-            let deferred = writable_create();
+            // createWritable writes an object whole: it waits for its file to be closed; so does
+            // one that may go into a pack (defer_creates).
+            let deferred = writable_create() || b.defer_up_to.is_some();
             b.creating.insert(
                 ino,
                 Creating {
@@ -888,7 +955,7 @@ impl ContentStore for OpfsContent {
     }
 
     async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<()> {
-        let buffered = {
+        let (buffered, past) = {
             let mut b = self.bg.borrow_mut();
             let full = b.full;
             match b.creating.get_mut(&ino) {
@@ -906,13 +973,19 @@ impl ContentStore for OpfsContent {
                     }
                     c.data[offset as usize..end].copy_from_slice(data);
                     c.version += 1;
+                    let past =
+                        c.deferred && !writable_create() && b.defer_up_to.is_some_and(|m| end > m);
                     b.buffered += growth;
                     b.buffered_peak = b.buffered_peak.max(b.buffered);
-                    true
+                    (true, past)
                 }
-                None => false,
+                None => (false, false),
             }
         };
+        // Too large for a pack: made now, as it would be without packs.
+        if past {
+            self.undefer(Some(ino));
+        }
         if buffered {
             return self.backpressure().await;
         }
@@ -1062,6 +1135,125 @@ impl ContentStore for OpfsContent {
             }
         }
     }
+
+    fn has_packs(&self) -> bool {
+        self.packs.is_some()
+    }
+
+    fn defer_creates(&mut self, up_to: Option<usize>) {
+        self.bg.borrow_mut().defer_up_to = up_to;
+    }
+
+    async fn drop_unwritten(&mut self, ino: Ino) -> Result<bool> {
+        let mut b = self.bg.borrow_mut();
+        let unwritten = b
+            .creating
+            .get(&ino)
+            .is_some_and(|c| !c.started && c.error.is_none());
+        if unwritten {
+            let c = b.creating.remove(&ino).expect("present");
+            b.buffered -= c.data.len();
+            b.queue.retain(|i| *i != ino);
+            drop(b);
+            for w in c.waiters {
+                let _ = w.call0(&JsValue::NULL);
+            }
+        }
+        Ok(unwritten)
+    }
+
+    /// Not presized: WebKit charges a sync access handle's file the next power of two above its
+    /// last byte, so a pack costs at most twice what it holds, and its size when full (appends
+    /// stop before `size`: its last byte is below it).
+    async fn pack_create(&mut self, n: u32, _size: u64) -> Result<()> {
+        let p = self.packs()?;
+        let dir = p.dir(true).await?.expect("made");
+        let name = n.to_string();
+        let h = made(open_sync(&dir, &name, true).await?, &name)?;
+        // An orphan's bytes (a removal that failed): a new pack starts empty.
+        let cut = h.get_size().and_then(|s| {
+            if s > 0.0 {
+                h.truncate_with_f64(0.0)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = cut {
+            h.close();
+            return Err(no_space_if_full(js_err(e)).await);
+        }
+        if let Some(old) = p.handles.insert(n, h) {
+            old.close();
+        }
+        Ok(())
+    }
+
+    async fn pack_write(&mut self, n: u32, offset: u64, data: &[u8]) -> Result<()> {
+        let h = self.packs()?.handle(n).await?;
+        match write_at(&h, offset, data) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(no_space_if_full(e).await),
+        }
+    }
+
+    async fn pack_read(&mut self, n: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let h = self.packs()?.handle(n).await?;
+        read_at(&h, offset, buf)
+    }
+
+    async fn pack_flush(&mut self, n: u32) -> Result<()> {
+        let Some(h) = self.packs()?.handles.get(&n).cloned() else {
+            return Ok(());
+        };
+        match h.flush().map_err(js_err) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(no_space_if_full(e).await),
+        }
+    }
+
+    async fn pack_remove(&mut self, n: u32) -> Result<()> {
+        let p = self.packs()?;
+        if let Some(h) = p.handles.remove(&n) {
+            h.close();
+        }
+        let Some(dir) = p.dir(false).await? else {
+            return Ok(());
+        };
+        match await_promise(dir.remove_entry(&n.to_string())).await {
+            Ok(_) => Ok(()),
+            Err(Error::Io(m)) if m.starts_with("NotFoundError") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn pack_list(&mut self) -> Result<Vec<u32>> {
+        let Some(packs) = self.packs.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let Some(dir) = packs.dir(false).await? else {
+            return Ok(Vec::new());
+        };
+        let keys: AsyncIterator = dir.keys().unchecked_into();
+        let mut out = Vec::new();
+        loop {
+            let next: Promise = keys.next().map_err(js_err)?.unchecked_into();
+            let r = await_promise(next).await?;
+            if Reflect::get(&r, &"done".into())
+                .map_err(js_err)?
+                .is_truthy()
+            {
+                out.sort_unstable();
+                return Ok(out);
+            }
+            let name = Reflect::get(&r, &"value".into())
+                .map_err(js_err)?
+                .as_string()
+                .unwrap_or_default();
+            if let Ok(n) = name.parse() {
+                out.push(n);
+            }
+        }
+    }
 }
 
 /// One half of the metadata log, an OPFS file held open with a sync access handle.
@@ -1118,6 +1310,65 @@ pub enum AnyContent {
 pub enum AnyLogFile {
     Opfs(OpfsLogFile),
     Memory(MemoryLogFile),
+    /// Version 2's files (`meta2.a`, `meta2.b`): made when first written, read as empty while
+    /// there are none.
+    Lazy(LazyOpfsLogFile),
+}
+
+/// An [`OpfsLogFile`] opened, and made, only when something is written to it: a workspace at
+/// version 1 gets no version 2 files (docs/design/workspace-packs.md).
+pub struct LazyOpfsLogFile {
+    dir: FileSystemDirectoryHandle,
+    name: &'static str,
+    file: Option<OpfsLogFile>,
+}
+
+impl LazyOpfsLogFile {
+    pub fn new(dir: FileSystemDirectoryHandle, name: &'static str) -> Self {
+        Self {
+            dir,
+            name,
+            file: None,
+        }
+    }
+
+    /// The file, opened (`create`: made) if it is not yet; `None` when there is none.
+    async fn file(&mut self, create: bool) -> Result<Option<&mut OpfsLogFile>> {
+        if self.file.is_none() {
+            if let Some(h) = open_sync(&self.dir, self.name, create).await? {
+                self.file = Some(OpfsLogFile { h });
+            }
+        }
+        Ok(self.file.as_mut())
+    }
+}
+
+impl LogFile for LazyOpfsLogFile {
+    async fn read_all(&mut self) -> Result<Vec<u8>> {
+        match self.file(false).await? {
+            Some(f) => f.read_all().await,
+            None => Ok(Vec::new()),
+        }
+    }
+    async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.file(true)
+            .await?
+            .expect("made")
+            .write_at(offset, data)
+            .await
+    }
+    async fn truncate(&mut self, len: u64) -> Result<()> {
+        match self.file(len > 0).await? {
+            Some(f) => f.truncate(len).await,
+            None => Ok(()),
+        }
+    }
+    async fn flush(&mut self) -> Result<()> {
+        match self.file.as_mut() {
+            Some(f) => f.flush().await,
+            None => Ok(()),
+        }
+    }
 }
 
 macro_rules! either {
@@ -1154,20 +1405,57 @@ impl ContentStore for AnyContent {
     async fn list(&mut self) -> Result<Vec<Ino>> {
         either!(self, c => c.list().await, Opfs, Memory, AnyContent)
     }
+    fn has_packs(&self) -> bool {
+        either!(self, c => c.has_packs(), Opfs, Memory, AnyContent)
+    }
+    fn defer_creates(&mut self, up_to: Option<usize>) {
+        either!(self, c => c.defer_creates(up_to), Opfs, Memory, AnyContent)
+    }
+    async fn drop_unwritten(&mut self, ino: Ino) -> Result<bool> {
+        either!(self, c => c.drop_unwritten(ino).await, Opfs, Memory, AnyContent)
+    }
+    async fn pack_create(&mut self, n: u32, size: u64) -> Result<()> {
+        either!(self, c => c.pack_create(n, size).await, Opfs, Memory, AnyContent)
+    }
+    async fn pack_write(&mut self, n: u32, offset: u64, data: &[u8]) -> Result<()> {
+        either!(self, c => c.pack_write(n, offset, data).await, Opfs, Memory, AnyContent)
+    }
+    async fn pack_read(&mut self, n: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        either!(self, c => c.pack_read(n, offset, buf).await, Opfs, Memory, AnyContent)
+    }
+    async fn pack_flush(&mut self, n: u32) -> Result<()> {
+        either!(self, c => c.pack_flush(n).await, Opfs, Memory, AnyContent)
+    }
+    async fn pack_remove(&mut self, n: u32) -> Result<()> {
+        either!(self, c => c.pack_remove(n).await, Opfs, Memory, AnyContent)
+    }
+    async fn pack_list(&mut self) -> Result<Vec<u32>> {
+        either!(self, c => c.pack_list().await, Opfs, Memory, AnyContent)
+    }
+}
+
+macro_rules! log_file {
+    ($s:expr, $x:ident => $e:expr) => {
+        match $s {
+            AnyLogFile::Opfs($x) => $e,
+            AnyLogFile::Memory($x) => $e,
+            AnyLogFile::Lazy($x) => $e,
+        }
+    };
 }
 
 impl LogFile for AnyLogFile {
     async fn read_all(&mut self) -> Result<Vec<u8>> {
-        either!(self, l => l.read_all().await, Opfs, Memory, AnyLogFile)
+        log_file!(self, l => l.read_all().await)
     }
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        either!(self, l => l.write_at(offset, data).await, Opfs, Memory, AnyLogFile)
+        log_file!(self, l => l.write_at(offset, data).await)
     }
     async fn truncate(&mut self, len: u64) -> Result<()> {
-        either!(self, l => l.truncate(len).await, Opfs, Memory, AnyLogFile)
+        log_file!(self, l => l.truncate(len).await)
     }
     async fn flush(&mut self) -> Result<()> {
-        either!(self, l => l.flush().await, Opfs, Memory, AnyLogFile)
+        log_file!(self, l => l.flush().await)
     }
 }
 
@@ -1254,8 +1542,8 @@ pub async fn open_store(
         Ok(None) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Locked)),
         Err(()) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Stalled)),
     };
-    let (content, logs) = opfs_stores(store, pod_id).await?;
-    let ws = Workspace::open(content, logs, opts).await?;
+    let (content, logs, v2) = opfs_stores(store, pod_id).await?;
+    let ws = Workspace::open_v2(content, logs, v2, opts).await?;
     Ok((ws, Some(lock), Ephemeral::No))
 }
 
@@ -1292,7 +1580,13 @@ pub fn store_lock_name(store: &str, pod_id: &str) -> String {
 }
 
 /// The OPFS stores of `pod_id`'s workspace in `store` (`<store>/<pod_id>/{meta.a,meta.b,blobs/}`).
-async fn opfs_stores(store: &str, pod_id: &str) -> Result<(AnyContent, [AnyLogFile; 2])> {
+/// A store's content (with its packs) and log files: version 1's, `meta.a` and `meta.b`, and
+/// version 2's, `meta2.a` and `meta2.b`, made only when written (docs/design/workspace-packs.md).
+#[allow(clippy::type_complexity)]
+async fn opfs_stores(
+    store: &str,
+    pod_id: &str,
+) -> Result<(AnyContent, [AnyLogFile; 2], [AnyLogFile; 2])> {
     let root: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
         .await?
         .unchecked_into();
@@ -1303,7 +1597,15 @@ async fn opfs_stores(store: &str, pod_id: &str) -> Result<(AnyContent, [AnyLogFi
         AnyLogFile::Opfs(OpfsLogFile::open(&dir, "meta.a").await?),
         AnyLogFile::Opfs(OpfsLogFile::open(&dir, "meta.b").await?),
     ];
-    Ok((AnyContent::Opfs(OpfsContent::new(blobs)), logs))
+    let v2 = [
+        AnyLogFile::Lazy(LazyOpfsLogFile::new(dir.clone(), "meta2.a")),
+        AnyLogFile::Lazy(LazyOpfsLogFile::new(dir.clone(), "meta2.b")),
+    ];
+    Ok((
+        AnyContent::Opfs(OpfsContent::with_packs(blobs, dir)),
+        logs,
+        v2,
+    ))
 }
 
 /// Opens the workspace of `pod_id` from OPFS for a tab that has just taken its lock
@@ -1314,6 +1616,6 @@ pub async fn open_taken_over(
     opts: WorkspaceOptions,
     pins: &[Ino],
 ) -> std::result::Result<WebWorkspace, Errno> {
-    let (content, logs) = opfs_stores(WORKSPACE_STORE, pod_id).await?;
-    Workspace::open_taking_over(content, logs, opts, pins).await
+    let (content, logs, v2) = opfs_stores(WORKSPACE_STORE, pod_id).await?;
+    Workspace::open_v2_taking_over(content, logs, v2, opts, pins).await
 }
