@@ -662,8 +662,9 @@ Object.assign(impls, {
         let data = nativeClone(marked, { transfer: rest });
         if (marks.size) data = replaceIn(data, (x) => (x && typeof x === "object" && typeof x.__webpodLocal === "number" && Object.keys(x).length === 1 ? ports[x.__webpodLocal] : undefined));
         if (s.closed || !s.peer || S.get(s.peer).closed) return nowhere();
-        S.get(s.peer).queue.push({ data, ports });
-        flush(s.peer);
+        const peer = S.get(s.peer);
+        if (peer.tap) peer.tap(data, ports);
+        else { peer.queue.push({ data, ports }); flush(s.peer); }
         return true;
       },
       start() { const s = S.get(this); s.started = true; live(this); if (s.remote) pump(this); flush(this); },
@@ -690,6 +691,10 @@ Object.assign(impls, {
     }
     // For impl-worker.js: a thread's environment channel (the parent's end, what goes to the thread), the thread's end.
     ctx.newRemoteChannel = newRemote;
+    // A light thread's ports (impl-worker.js): what its local peer sends goes to f at once, in the sender's call (f(data,
+    // ports), what it had received first), not through this thread's event loop, which a parent blocked right after it
+    // posted does not run.
+    ctx.tapPort = (p, f) => { const s = S.get(p); s.tap = f; for (const m of s.queue.splice(0)) f(m.data, m.ports); };
     ctx.remotePort = remotePort;
     ctx.takeHeld = takeHeld;
     ctx.sendHeld = sendHeld;

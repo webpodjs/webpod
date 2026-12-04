@@ -123,6 +123,8 @@ Object.assign(impls, {
         st.n++; st.bytes += content.length;
         // A package's file host mode compiles with an edit (compat.js MODULE_COMPAT).
         content = moduleCompat(filename, content, ctx.host?.env);
+        // emscripten's pthreads glue: a light Web Worker started ahead for its first pthread (impl-worker.js host.emGlue).
+        if (content.includes('"em-pthread"')) { ctx.internalBinding("worker"); ctx.host?.emGlue?.(content); }
         try {
           const esm = ctx.internalBinding("webpod_esm");
           const { code, map } = covered(content, "function", filename, esm.rewriteCJS);

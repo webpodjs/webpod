@@ -484,6 +484,23 @@ holding a Web Lock of its own (`<bcPrefix>thread:<tid>`), which the browser rele
 `terminate()` takes it before the thread's 'exit' (at most 5 s). A thread that did not hold it yet never will: its
 parent takes it first and keeps it, and the thread does not run (exit code 0). A light thread does the same.
 
+emscripten's pthreads are light threads too (`src/impl-worker.js` EM_PTHREAD): a node build of emscripten's with
+them starts its own script again as each thread, named `em-pthread` with `workerData` "em-pthread" (`@img/sharp-wasm32`,
+whose libvips makes 4 to 7 of them a sharp process). Such a thread is a module Web Worker of the process (a few MB; a
+host Worker is about 55 MB and 170 ms to start) that runs the glue as a CommonJS module with what of node's
+emscripten's thread code takes there: `worker_threads`' `parentPort`, `workerData` and `threadId`, `fs.writeSync` (to the
+process's stdout and stderr) and `fs.constants`, `path.posix`, `os.cpus()`, `process` (`platform`, `argv`, `versions`,
+`env`, `binding('constants')`), crypto's random fill, and node's globals rather than a Worker's (no `postMessage`, an
+`onmessage` of its own); its file system, environment and exit calls are its main thread's, as emscripten proxies them.
+The glue is known by its test of being a thread and its hook of `parentPort` (sharp 0.33's emscripten 3.1 to 0.35's
+4.0) and requires no other module; another script is a thread of its own. Chromium and WebKit start a Worker's own
+Worker only while that Worker runs its event loop, and emscripten's main thread may wait in wasm for a new thread at
+once (libuv's pool, at emnapi's first async work): a process starts four light Workers ahead when it compiles such a
+glue, one more once they are taken, and a pthread made while none of them is ready is a thread of its own. What a
+parent posts to a light thread goes in its `postMessage` call, not through its event loop. Something of node's that
+the glue calls there and a light thread has not is the thread's ERR_WEBPOD_HOST_UNSUPPORTED error (also in the
+browser's console). `WEBPOD_LIGHT_THREADS=0`: none.
+
 - What goes on the realm port (a transfer list, a SharedArrayBuffer or a view of one, a message over 16 MiB) is not
   there for `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
 - Firefox (not a first-phase browser) delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes

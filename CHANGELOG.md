@@ -21,6 +21,19 @@ every commit.
 
 ### Changed
 
+- **Host processes: emscripten's pthreads are light threads**: a node build of emscripten's with pthreads
+  starts its own script again as each thread (`workerData` "em-pthread": `@img/sharp-wasm32`, sharp 0.33's and later
+  ones' own and sharp 0.32's binding in host mode, whose libvips makes 4 to 7 a process), and each was a host Worker of
+  its own (node's lib, its own 9P sessions: about 55 MB and 170 ms to start). Such a thread is now a module Web Worker
+  of the process that runs the glue with what of node's emscripten's thread code takes there (`worker_threads`'
+  `parentPort` and `workerData`, `fs.writeSync`, `path.posix`, `os.cpus()`, `process.binding('constants')`, crypto's
+  random fill); its file system, environment and exit calls go to its main thread, as emscripten proxies them. Chromium
+  and WebKit start a Worker's own Worker only while that Worker runs its event loop, and emscripten's main thread may
+  wait for a new thread at once: a process starts four light Workers ahead when it loads such a build, and a thread
+  made while none is ready, or a build that requires other modules, is a host Worker as before. A sharp process at
+  concurrency 1 (four threads) peaked 140 MB lower in WebKit and 270 MB in Chromium, and its first operations took
+  0.9 s less (host-exec's harness, sharp 0.32's binding). `WEBPOD_LIGHT_THREADS=0`: none.
+
 - **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
   the lockfile's licenses and the libc of optional dependencies) and keeps every one in its cache, `$HOME/.npm`, the
   pod's, which counts in the origin's storage quota: nuxt's install wrote 576 MB of them beside 54 MB of tarballs and

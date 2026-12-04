@@ -12,7 +12,7 @@
 //                    exit { code: 1, error: "ERR_WORKER_INIT_FAILED", reason } when the thread could not start
 // SHARE_ENV: the threads and the parent share one environment (host.shareEnv, a SharedArrayBuffer store).
 // A script of substitutes.js LIGHT_THREADS is a light thread instead (LightThread below): a module Web Worker of this
-// process, no node lib in it.
+// process, no node lib in it. So is an emscripten pthread (EM_PTHREAD).
 import { impls } from "./impls.js";
 import { linkModule } from "./esm-link.js";
 import { lightThread, threadEnv } from "./substitutes.js";
@@ -21,6 +21,20 @@ const EXIT_TERMINATED = 1;
 // The realm's (node's bootstrap replaces navigator).
 const FIREFOX = /\bFirefox\//.test(globalThis.navigator?.userAgent ?? "");
 const FENCE_MS = 2000;
+// emscripten's pthreads on worker_threads: its node build's own script started again, named em-pthread, with workerData
+// "em-pthread" (@img/sharp-wasm32's libvips and emnapi threads, 4 to 7 a sharp process, each a host Worker of its own
+// was about 55 MB). The glue there takes little of node's: worker_threads' parentPort and workerData, fs.writeSync (its
+// errors to stderr), path.posix (its in-memory file system's setup), os.cpus().length, process' platform, argv and
+// versions, fs' constants and crypto's random fill; what it calls there that reaches node's file system, environment or
+// exit is proxied to its main thread. So such a thread is a light thread (LIGHT_BOOT's emRun): the script by the glue's
+// own test of being one (sharp 0.33's to 0.35's).
+const EM_PTHREAD = /\bENVIRONMENT_IS_PTHREAD=ENVIRONMENT_IS_WORKER&&worker_threads(?:\["workerData"\]|\.workerData)=="em-pthread"/;
+// Its thread's hook of parentPort, one emscripten's (3.1's data=>onmessage({data:data}), later msg=>global.onmessage?.(...),
+// msg=>globalThis.onmessage?.(...)), and the modules it may require (LIGHT_BOOT's emRun has those, but @emnapi/runtime:
+// its main thread's). Another script is a thread of its own.
+const EM_PORT = /\bparentPort\.on\("message",\(?(\w+)\)?=>(?:global(?:This)?\.)?onmessage\??\.?\(\{data:\1\}\)\)/;
+const EM_REQUIRES = new Set(["worker_threads", "fs", "path", "os", "crypto", "perf_hooks", "util", "tty", "@emnapi/runtime"]);
+const emLight = (source) => EM_PTHREAD.test(source) && EM_PORT.test(source) && [...source.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)].every((m) => EM_REQUIRES.has(m[1].replace(/^node:/, "")));
 
 // A light thread's node:worker_threads (what LIGHT_BOOT set up for it). (No line of this file starts with export:
 // the build strips those.)
@@ -28,8 +42,9 @@ const LIGHT_SHIM = 'const t = globalThis[Symbol.for("webpod.light")];\n' +
   "export const isMainThread = false, parentPort = t.parentPort, workerData = t.workerData, threadId = t.threadId, resourceLimits = {};\n" +
   "export default { isMainThread, parentPort, workerData, threadId, resourceLimits };\n";
 // A light thread's module Web Worker: parentPort as node's (its messages queued until a listener or start(), each
-// listener given the value), the script imported once load came, console to the parent's stdout and stderr.
-const LIGHT_BOOT = `const post = (m, t) => self.postMessage(m, t ?? []);
+// listener given the value), the script imported once load came (an emscripten pthread's run: emRun), console to the
+// parent's stdout and stderr.
+const LIGHT_BOOT = `const realPost = self.postMessage.bind(self), post = (m, t) => realPost(m, t ?? []);
 const listeners = new Map(), queue = [];
 let started = false;
 const flush = () => { while (queue.length) emit("message", queue.shift()); };
@@ -48,20 +63,96 @@ const parentPort = {
   postMessage(v, transfer) { post({ __webpodLight: "message", v }, Array.isArray(transfer) ? transfer : transfer?.transfer); },
   start, ref() {}, unref() {}, hasRef: () => true, close() {},
 };
-const fail = (e) => post({ __webpodLight: "error", error: { name: e?.name, message: e?.message ?? String(e), stack: e?.stack } });
+// (an emscripten pthread's also to the browser's console: its main thread may be blocked, waiting for it)
+let emFile = null;
+const realError = console.error.bind(console);
+const fail = (e) => {
+  if (emFile) realError("webpod: an emscripten pthread of " + emFile + " failed: " + (e?.stack ?? e));
+  post({ __webpodLight: "error", error: { name: e?.name, message: e?.message ?? String(e), stack: e?.stack } });
+};
 self.addEventListener("error", (e) => { e.preventDefault(); fail(e.error ?? e.message); });
 self.addEventListener("unhandledrejection", (e) => { e.preventDefault(); fail(e.reason); });
 const text = (a) => a.map((x) => (typeof x === "string" ? x : x instanceof Error ? x.stack ?? String(x) : (() => { try { return JSON.stringify(x); } catch { return String(x); } })())).join(" ") + "\\n";
 for (const [k, fd] of [["log", 1], ["info", 1], ["debug", 1], ["warn", 2], ["error", 2], ["trace", 2]]) console[k] = (...a) => post({ __webpodLight: "out", fd, text: text(a) });
-self.onmessage = ({ data: m }) => {
+// An emscripten pthread: its glue as node runs it (a CommonJS module, with node's modules it takes there), and node's
+// globals: global, process, no postMessage nor importScripts, and an onmessage of its own (the glue hooks parentPort
+// only without a postMessage, and sets self.onmessage).
+const emRun = (m) => {
+  const em = m.em;
+  const unsupported = (what) => Object.assign(new Error(what + " in a light thread (" + em.filename + ", an emscripten pthread)"), { code: "ERR_WEBPOD_HOST_UNSUPPORTED" });
+  const only = (name, o) => new Proxy(o, { get: (t, k) => (k in t || typeof k === "symbol" ? t[k] : () => { throw unsupported(name + "." + k + "()"); }) });
+  const td = new TextDecoder();
+  // (a view of shared memory through a private buffer, as node fills any view)
+  const fill = (v) => { const u8 = new Uint8Array(v.buffer, v.byteOffset, v.byteLength); for (let i = 0; i < u8.length; i += 65536) { const b = new Uint8Array(Math.min(65536, u8.length - i)); crypto.getRandomValues(b); u8.set(b, i); } return v; };
+  const writeSync = (fd, b) => { post({ __webpodLight: "out", fd, text: typeof b === "string" ? b : td.decode(b) }); return typeof b === "string" ? b.length : b.byteLength; };
+  const cpus = () => Array.from({ length: em.cpus }, () => ({ model: "WebPod vCPU", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }));
+  // node's path.posix, for the glue's own in-memory file system (its PATH and PATH_FS; emscripten 3.1 sets it up in
+  // each thread, then calls node's fs through it, on the main thread)
+  const segs = (p, abs) => { const out = []; for (const s of p.split("/")) { if (!s || s === ".") continue; if (s !== "..") out.push(s); else if (out.length && out[out.length - 1] !== "..") out.pop(); else if (!abs) out.push(".."); } return out.join("/"); };
+  const trim = (p) => { let e = p.length; while (e > 1 && p[e - 1] === "/") e--; return p.slice(0, e); };
+  const posix = {
+    sep: "/", delimiter: ":",
+    isAbsolute: (p) => String(p).startsWith("/"),
+    normalize: (p) => { p = String(p); if (!p) return "."; const abs = p.startsWith("/"); const s = segs(p, abs); return abs ? "/" + s + (s && p.endsWith("/") ? "/" : "") : (s || ".") + (s && p.endsWith("/") ? "/" : ""); },
+    join: (...a) => { const j = a.map(String).filter((x) => x).join("/"); return j ? posix.normalize(j) : "."; },
+    resolve: (...a) => { let r = ""; for (let i = a.length - 1; i >= -1 && !r.startsWith("/"); i--) { const p = i >= 0 ? String(a[i]) : em.cwd; if (p) r = r ? p + "/" + r : p; } return "/" + segs(r, true); },
+    relative: (from, to) => { const f = posix.resolve(from).split("/").filter((x) => x), t = posix.resolve(to).split("/").filter((x) => x); let i = 0; while (i < f.length && i < t.length && f[i] === t[i]) i++; return [...f.slice(i).map(() => ".."), ...t.slice(i)].join("/"); },
+    dirname: (p) => { p = trim(String(p)); const i = p.lastIndexOf("/"); return i < 0 ? "." : i === 0 ? "/" : trim(p.slice(0, i)); },
+    basename: (p, ext) => { p = trim(String(p)); const b = p === "/" ? "" : p.slice(p.lastIndexOf("/") + 1); return ext && b !== ext && b.endsWith(ext) ? b.slice(0, -ext.length) : b; },
+    extname: (p) => { const b = posix.basename(p), i = b.lastIndexOf("."); return i > 0 ? b.slice(i) : ""; },
+  };
+  posix.posix = posix;
+  const mods = {
+    worker_threads: only("worker_threads", { isMainThread: false, parentPort, workerData: m.workerData, threadId: m.threadId, resourceLimits: {} }),
+    fs: only("fs", { constants: em.constants, writeSync }),
+    path: only("path", posix),
+    os: only("os", { cpus, availableParallelism: () => em.cpus }),
+    crypto: only("crypto", { randomFillSync: fill, getRandomValues: fill, webcrypto: crypto }),
+    perf_hooks: only("perf_hooks", { performance }),
+    util: only("util", { inspect: (x) => { try { return JSON.stringify(x); } catch { return String(x); } } }),
+    tty: only("tty", {}),
+  };
+  const require = (id) => { const x = mods[String(id).replace(/^node:/, "")]; if (!x) throw unsupported("require(" + JSON.stringify(id) + ")"); return x; };
+  let onmessage = null;
+  Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
+  for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of ["postMessage", "importScripts"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
+  // (the getter-only globals, self among them, ordinary ones: as worker.js makes them, the glue assigns self)
+  const G = globalThis;
+  for (let p = Object.getPrototypeOf(G); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+    for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(p))) {
+      if (!d.get || d.set || Object.prototype.hasOwnProperty.call(G, k)) continue;
+      let v;
+      try { v = Reflect.get(p, k, G); } catch { continue; }
+      if (Reflect.deleteProperty(p, k)) Object.defineProperty(G, k, { value: v, writable: true, enumerable: d.enumerable, configurable: true });
+    }
+  }
+  globalThis.global = globalThis;
+  const proc = globalThis.process = Object.assign(Object.create(null), em.process, {
+    argv: [em.process.execPath, em.filename], exitCode: undefined, cwd: () => em.cwd,
+    binding: (n) => { if (n === "constants") return { fs: em.constants, os: {} }; throw unsupported("process.binding(" + JSON.stringify(n) + ")"); },
+    on: () => proc, once: () => proc, off: () => proc, emit: () => false, nextTick: (f, ...a) => queueMicrotask(() => f(...a)),
+  });
+  const module = { exports: {}, id: em.filename, filename: em.filename, loaded: false, children: [], paths: [] };
+  const fn = (0, eval)("(function (exports, require, module, __filename, __dirname) {" + em.source + "\\n})\\n//# sourceURL=" + em.url);
+  fn.call(module.exports, module.exports, require, module, em.filename, em.filename.slice(0, em.filename.lastIndexOf("/")) || "/");
+};
+self.addEventListener("message", ({ data: m }) => {
   if (m?.__webpodLight !== "load") return deliver(m);
   globalThis[Symbol.for("webpod.light")] = { parentPort, workerData: m.workerData, threadId: m.threadId };
   // With its lock, as a full thread's (worker.js holdThreadLock); not at all if its parent took it first.
   let ran = false;
-  const go = () => { if (ran) return; ran = true; post({ __webpodLight: "online" }); import(m.entry).catch(fail); };
+  const go = () => {
+    if (ran) return;
+    ran = true;
+    post({ __webpodLight: "online" });
+    if (!m.em) return void import(m.entry).catch(fail);
+    emFile = m.em.filename;
+    try { emRun(m); } catch (e) { fail(e); }
+  };
   if (m.lock && self.navigator?.locks) self.navigator.locks.request(m.lock, () => { go(); return new Promise(() => {}); }).catch(go);
   else go();
-};
+});
+post({ __webpodLight: "ready" });
 `;
 
 Object.assign(impls, {
@@ -74,7 +165,7 @@ Object.assign(impls, {
       constructor(url, env, execArgv, limits, trackFds, isInternal, name) {
         // (url: a URL, a script's; null for eval)
         const href = url == null || isInternal ? "" : String(url.href ?? url);
-        const light = href.startsWith("file:") ? lightEntry(href) : null;
+        const light = href.startsWith("file:") ? lightEntry(href, name) : null;
         if (light) return new LightThread(light, name);
         this.#tid = host.newThreadId();
         this.#name = name || "WorkerThread";
@@ -166,11 +257,52 @@ Object.assign(impls, {
       if (env) host.trace("thread-env", path + ": " + Object.keys(env).join(" "));
       return env;
     }
-    // The script's graph linked (its node:worker_threads this shim), or null: a thread of its own, as any other.
-    function lightEntry(url) {
+    // Light threads' Web Workers started ahead (LIGHT_BOOT, waiting for their load; ready once they said so): Chromium
+    // and WebKit start a Worker's own Worker only when that Worker's event loop runs, and emscripten's main thread may
+    // wait for a pthread right after it made it, in wasm (libuv's pool at emnapi's first async work), which then never
+    // started. An emscripten pthread is a light thread on one that is ready, else a thread of its own (the owner starts
+    // those). EM_AHEAD are started when this thread compiles an emscripten pthreads glue (impl-misc.js, host.emGlue: by
+    // EM_PTHREAD and EM_PORT, host mode may have edited its requires, sharp 0.32's binding), sharp's four at concurrency
+    // 1, for its first operations, which often come later than its load; one more once they are taken.
+    const EM_AHEAD = 4;
+    const spares = [];
+    let emGlue = false;
+    const spare = () => {
+      const s = { w: host.threadWorker(LIGHT_BOOT), ready: false };
+      s.w.onmessage = ({ data }) => { if (data?.__webpodLight === "ready") s.ready = true; };
+      spares.push(s);
+    };
+    const takeSpare = () => {
+      const i = spares.findIndex((s) => s.ready);
+      if (i < 0) return null;
+      const [s] = spares.splice(i, 1);
+      if (!spares.length) spare();
+      return s.w;
+    };
+    host.emGlue = (source) => {
+      if (emGlue || host.env.WEBPOD_LIGHT_THREADS === "0" || String(self?.name ?? "").startsWith("em-pthread") || !EM_PTHREAD.test(source) || !EM_PORT.test(source)) return;
+      emGlue = true;
+      for (let i = 0; i < EM_AHEAD; i++) spare();
+    };
+    // An emscripten pthread's script (EM_PTHREAD): its source, once a process; null for another one.
+    const emSources = new Map();
+    const emSource = (path) => {
+      if (!emSources.has(path)) { let s = null; try { s = readText(path); } catch {} emSources.set(path, s !== null && emLight(s) ? s : null); }
+      return emSources.get(path);
+    };
+    // The script's graph linked (its node:worker_threads this shim), or an emscripten pthread's script (its Worker's name
+    // em-pthread), or null: a thread of its own, as any other.
+    function lightEntry(url, name) {
       if (host.env.WEBPOD_LIGHT_THREADS === "0") return null;
       let path;
       try { path = ctx.requireBuiltin("url").fileURLToPath(url); } catch { return null; }
+      if (String(name ?? "").startsWith("em-pthread")) {
+        const source = emSource(path);
+        if (source === null) return null;
+        const worker = takeSpare();
+        host.trace("light-thread", path + (worker ? " (an emscripten pthread)" : " (an emscripten pthread, no light Worker started yet: a thread of its own)"));
+        return worker ? { path, worker, em: { source, filename: path, url: String(url) } } : null;
+      }
       const t = lightThread(path, { text: (p) => { try { return readText(p); } catch { return null; } } });
       if (!t) return null;
       try {
@@ -191,6 +323,11 @@ Object.assign(impls, {
     // stderr) go back as node's messages. No process, require or node builtin in the thread but node:worker_threads'
     // parentPort, workerData, threadId and isMainThread; it ends by terminate() or the process's end.
     const io = () => ctx.requireBuiltin("internal/worker/io");
+    // What an emscripten pthread takes of this process's node (LIGHT_BOOT's emRun).
+    const emLoad = (em) => {
+      const p = ctx.process;
+      return { ...em, cpus: ctx.requireBuiltin("os").cpus().length, constants: { ...ctx.requireBuiltin("fs").constants }, cwd: p.cwd(), process: { version: p.version, versions: { ...p.versions }, platform: p.platform, arch: p.arch, execPath: p.execPath, pid: p.pid, ppid: p.ppid, env: { ...p.env } } };
+    };
     class LightThread {
       #w = null; #env; #pub = null; #load = null; #refd = true; #running = false; #done = false; #terminated = false; #light;
       constructor(light, name) {
@@ -201,21 +338,17 @@ Object.assign(impls, {
         const ch = new MessageChannel();
         this.messagePort = ch.port1;
         this.#env = ch.port2;
-        this.#env.on("message", (m) => this.#fromParent(m));
-        this.#env.start();
-        this.#env.unref();
+        ctx.tapPort(this.#env, (m) => this.#fromParent(m));
       }
       #fromParent(m) {
         if (m?.type !== io().messageTypes.LOAD_SCRIPT || this.#pub) return;
         this.#pub = m.publicPort;
         m.mainThreadPort?.close?.();
-        this.#pub.on("message", (v) => {
+        ctx.tapPort(this.#pub, (v) => {
           try { this.#w?.postMessage(v); }
-          catch (e) { this.#failed(Object.assign(ctx.unsupported?.("this message to a light thread (" + this.#light.path + ")") ?? new Error(String(e?.message ?? e)), { cause: e })); }
+          catch (e) { ctx.loop.callback(() => this.#failed(Object.assign(ctx.unsupported?.("this message to a light thread (" + this.#light.path + ")") ?? new Error(String(e?.message ?? e)), { cause: e }))); }
         });
-        this.#pub.start();
-        this.#pub.unref();
-        this.#load = { __webpodLight: "load", entry: this.#light.entry, workerData: m.workerData, threadId: this.threadId, lock: host.threadLock?.(this.threadId) ?? null };
+        this.#load = { __webpodLight: "load", entry: this.#light.entry, em: this.#light.em ? emLoad(this.#light.em) : undefined, workerData: m.workerData, threadId: this.threadId, lock: host.threadLock?.(this.threadId) ?? null };
         if (this.#w) this.#w.postMessage(this.#load);
       }
       startThread() {
@@ -223,7 +356,7 @@ Object.assign(impls, {
         this.#running = true;
         host.effects = true;
         if (this.#refd) ctx.loop.ref();
-        this.#w = host.threadWorker(LIGHT_BOOT);
+        this.#w = this.#light.worker ?? host.threadWorker(LIGHT_BOOT);
         this.#w.onmessage = ({ data: m }) => ctx.loop.callback(() => this.#fromThread(m));
         this.#w.onerror = (e) => { e.preventDefault?.(); ctx.loop.callback(() => this.#failed(e.error ?? new Error(e.message ?? "light thread error"))); };
         if (this.#load) this.#w.postMessage(this.#load);

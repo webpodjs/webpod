@@ -83,7 +83,9 @@ sharp 0.32.6 (gatsby-plugin-sharp's; its binding is @img/sharp-wasm32 0.33.5's, 
 mode is musl, so overlay/ has the linuxmusl-x64 addon's place (a placeholder) and its vendor/versions.json; the wasm
 packages come from the registry, or from a cache made with FETCH (node -e "$FETCH" @img/sharp-wasm32 0.33.5 <cache>
 <registry>, the same for @emnapi/runtime 1.2.0; FETCH is src/substitutes.js's) given as --wasm-cache <cache>. run.cjs
-prints what does not depend on libvips' version (host mode's is 8.15): sizes, formats, channels.
+prints what does not depend on libvips' version (host mode's is 8.15): sizes, formats, channels. parallel.cjs: eight
+operations at once at concurrency 4 (seven emscripten pthreads, light threads in host mode), then process.exit with
+the threads still there.
 
 ```sh
 (cd $F/sharp032 && npm ci)
