@@ -566,6 +566,13 @@ every commit.
   `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does. npm's tree for host processes carries the change
   (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`); the guest's npm is as it was.
 
+- **WebKit: a new file of 16 MiB or more is written through a sync access handle**: 0.3.0 writes a new
+  file to `createWritable` in one write of a Blob, a copy of the whole file that WebKit keeps in the page's process
+  and then its network process until it is collected. A file of 16 MiB or more now gets a sync access handle, which
+  WebKit charges the next power of two of the origin's quota while the page lives (at most twice its bytes) and writes
+  4 to 5 times faster. Four files of 24 MiB, two of 48 and one of 100 written by host processes on Linux WebKit: the
+  network process at most 60 MB instead of 230–290, the page's usage meanwhile 446 MiB instead of 504.
+
 - **Host processes: each Worker holds 7 MiB of shared buffers, not 28**: its ctl (the synchronous answers:
   spawnSync, WebCrypto, assets) starts at 1 MiB and grows to what an answer needs, up to `hostExec.syncBufferBytes`
   (16 MiB, as before), and its 9P sessions' rings are 1 MiB each way, not 2 (msize 512 KiB - 64). JavaScriptCore lets a
