@@ -8,7 +8,7 @@ every commit.
 
 ### Added
 
-- **Tool packages: pandoc**: `@webpodjs/tool-pandoc` 3.14 (`-wp.1`), pandoc built from its tag for
+- **Tool packages: pandoc**: `@webpodjs/tool-pandoc` 3.14.0 (`-wp.1`), pandoc 3.14 built from its tag for
   wasm32-wasi by GHC's WebAssembly backend as pandoc's own wasm build is (its data files in the wasm), with Lua filters
   and custom Lua writers (Lua's setjmp and longjmp on WebAssembly's legacy exception handling). Its output is pandoc
   3.14's Linux release's in the recipe's 27 cases (Markdown, HTML, LaTeX, Typst, DocBook and the others; docx, ODT and

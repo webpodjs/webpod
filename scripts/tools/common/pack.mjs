@@ -12,6 +12,8 @@ const tool = JSON.parse(readFileSync(join(toolDir, "tool.json"), "utf8"));
 const name = "@webpodjs/tool-" + tool.name;
 const version = tool.version + "-wp." + tool.revision;
 const fail = (m) => { console.error("pack " + tool.name + ": " + m); process.exit(1); };
+// (npm takes semver alone: MAJOR.MINOR.PATCH, a tool.json version of two parts, pandoc's 3.14, is 3.14.0)
+if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/.test(version)) fail("version " + version + " is not semver (MAJOR.MINOR.PATCH): npm would not take it");
 
 for (const [cmd, c] of Object.entries(tool.webpod.commands)) for (const f of [c.wasm, c.main]) if (f && !existsSync(join(pkg, f))) fail("command " + cmd + ": no " + f);
 // A package of upstream's build as it is (toolchain "none": Pyodide's npm release), with webpod's runtime: no wasi-sdk.

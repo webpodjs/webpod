@@ -255,7 +255,7 @@ use"). The built-in images name none.
 | `@webpodjs/tool-valkey` | 9.1.1-wp.1 | `valkey-server` and `redis-server` (144 each), `valkey-cli` and `redis-cli` (48 each) | node | per command | stdin, net | the guest's node | 1.0 MB (2.9) |
 | `@webpodjs/tool-php` | 8.4.28-wp.1 | `php` (160), `composer` (320) | node | per command | stdin, net | the guest's node | 10.7 MB (30.9) |
 | `@webpodjs/tool-duckdb` | 1.4.3-wp.1 | `duckdb` | node | 544 | stdin, net | the guest's node | 11.3 MB (47.2) |
-| `@webpodjs/tool-pandoc` | 3.14-wp.1 | `pandoc` | wasm | 192 | stdin | the image's `pandoc` only (exit 127) | 17.5 MB (63.1) |
+| `@webpodjs/tool-pandoc` | 3.14.0-wp.1 | `pandoc` | wasm | 192 | stdin | the image's `pandoc` only (exit 127) | 17.5 MB (63.1) |
 
 - **Kind**: *wasm* is a `wasm32-wasip1` program, run on the host's WASI: of abi `wasip1`, or *(wasix-lite)* of abi
   `wasix-lite` (WASI with WASIX's process, socket and signal calls, which only host mode's runner has:
