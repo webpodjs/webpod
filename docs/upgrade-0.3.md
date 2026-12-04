@@ -130,9 +130,15 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   on 0.2.5 or earlier does not: when an app that sets `onConflict: "ephemeral"` is deployed as 0.3.0 and a 0.3.0 tab
   holds a pod, such a tab opened on it next (one left open from before) fails so. Reloading the old tabs after
   the deployment avoids it.
-- 0.2.x's host processes have a race on their stdin: a child that reads its stdin synchronously (`fs.readSync(0)`,
-  `node:wasi`, a WASI program) and whose stdin ends right after its last write (`child.stdin.end(data)`) can, rarely,
-  wait for good. 0.3.0's pipes see that end within 100 ms.
+- The host processes of 0.2.6 and earlier have a race on their stdin: a child that reads its stdin synchronously
+  (`fs.readSync(0)`, `node:wasi`, a WASI program) and whose stdin ends right after its last write
+  (`child.stdin.end(data)`) can, rarely, wait for good; the pipes of 0.2.7 and 0.3.0 see that end
+  within 100 ms. And a host process reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF before
+  the writer's last bytes when they came in just as it looked; 0.2.7 and 0.3.0 read them first.
+- The host processes of 0.2.6 and earlier could get a file operation wrong while another process changed the same tree: a `rename()` from one directory to another then failed with `ENOENT` or `EBADF`, or, where the target
+  directory had a file of the source's name, reported success having renamed that file, not the source; an `open()`
+  with `O_CREAT` but not `O_EXCL` could fail with `EEXIST`. Two npm installs at once in one pod failed so (`EEXIST`
+  and `ENOENT` renaming in `~/.npm/_cacache`). Those of 0.2.7 and 0.3.0 do them right.
 
 ## Going back to 0.2.4
 

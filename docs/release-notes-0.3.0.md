@@ -151,7 +151,3 @@ How to install and pin them, where each runs, their commands, memory and limits:
   read or write, its output, a sleep). Chromium lets a terminated Worker run 2 s more, in which a killed program can
   still read its stdin and write files; Firefox stops it at once. The parent sees the end at once. 0.3.1 stops a
   killed program at its next call or wait.
-- **Firefox: npm right after a killed npm**: an `npm` that runs on the host right after another one was killed
-  in the same pod (Ctrl-C, a timeout) now and then fails on npm's cache (`EEXIST` renaming in `~/.npm/_cacache/tmp`,
-  `Invalid response body... ENOENT`) or runs several times as slowly; running it again works. Not in Chromium or
-  WebKit; being looked into *(pending)*.
