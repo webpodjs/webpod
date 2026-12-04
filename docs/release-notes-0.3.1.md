@@ -15,7 +15,7 @@
   found" in webpod.top's terminal, whose shell had no `HOME` either.
 - **CPython's threads**: `@webpodjs/tool-cpython` 3.15.2-wp.3 has `threading`, `concurrent.futures`' thread
   pools and `ThreadingHTTPServer` (`python -m http.server`), and Ctrl-C reaches a script that waits in a join.
-- **pandoc as a tool package**: `@webpodjs/tool-pandoc` 3.14-wp.1, pandoc with its Lua filters and custom Lua
+- **pandoc as a tool package**: `@webpodjs/tool-pandoc` 3.14.0-wp.1, pandoc with its Lua filters and custom Lua
   writers, on the host (`wpm install pandoc`).
 - **Less of WebKit's storage quota**: the data disk takes half of it, and npm's cache in `$HOME` keeps its packuments
   gzipped (nuxt's install: 618 MB of cache, 143 now); small files can go into packs (experimental, below).
@@ -84,7 +84,7 @@
 | Package | Version | |
 |---|---|---|
 | `@webpodjs/tool-cpython` | 3.15.2-wp.3 | the threads build |
-| `@webpodjs/tool-pandoc` | 3.14-wp.1 | new: pandoc, with Lua filters |
+| `@webpodjs/tool-pandoc` | 3.14.0-wp.1 | new: pandoc, with Lua filters |
 
 CPython's `threading`, `queue`, `concurrent.futures`' thread pools and `http.server`'s `ThreadingHTTPServer`; a thread
 is a Worker of the process (50 to 80 ms to start, about 5 MB in Chromium), and WebKit starts the program in about
