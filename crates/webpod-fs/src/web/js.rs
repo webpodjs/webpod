@@ -192,7 +192,7 @@ pub(crate) fn set_writable_create(on: bool) {
     WRITABLE_CREATE.with(|w| w.set(on));
 }
 
-/// The largest piece [`write_whole_from`] writes at a time, and the smallest one it pools.
+/// The largest piece [`write_whole_from`] copies at a time, and the smallest one it pools.
 const WRITE_CHUNK: usize = 1 << 20;
 const POOLED_MIN: usize = 4 << 10;
 /// Buffers of each size kept for later writes at most (as many as writes go on at once in
@@ -206,8 +206,8 @@ thread_local! {
     static WRITE_BUFS: RefCell<Vec<Vec<Uint8Array>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The pieces `(offset, size)` a write of `len` bytes goes in: [`WRITE_CHUNK`]s, then each
-/// power of two of the rest down to [`POOLED_MIN`] it has, then the rest below that.
+/// The pieces `(offset, size)` [`write_whole_from`] copies `len` bytes in: [`WRITE_CHUNK`]s, then
+/// each power of two of the rest down to [`POOLED_MIN`] it has, then the rest below that.
 fn pieces(len: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut off = 0;
@@ -274,8 +274,11 @@ pub(crate) async fn write_whole(fh: &FileSystemFileHandle, data: &[u8]) -> Resul
 /// memory, a piece at a time ([`pieces`]): that memory may be a SharedArrayBuffer, which write()
 /// refuses, and may grow while a write waits. Each piece is a whole buffer: WebKit writes a
 /// view's whole ArrayBuffer, whatever its offset and length, so the buffers are pooled by
-/// size, a power of two (the rest below [`POOLED_MIN`] gets one of its own). `copy` returning
-/// false gives up: the stream is aborted, the file left as it was, and the result is false. A
+/// size, a power of two (the rest below [`POOLED_MIN`] gets one of its own). They go to the stream
+/// in one write, more than one as a `Blob` of them ([`blob_from`]): WebKit charges a stream the
+/// file's size after each `write()` against the origin's quota, not its size at `close` (
+/// 100 KiB in three pieces cost 260 KiB, 1 MiB + 300 KiB in five 6.1 MiB; one write, its size).
+/// `copy` returning false gives up: the file is left as it was, and the result is false. A
 /// failure is ENOSPC when the origin is full ([`no_space_if_full`]).
 pub(crate) async fn write_whole_from(
     fh: &FileSystemFileHandle,
@@ -293,6 +296,35 @@ async fn write_from_inner(
     len: usize,
     copy: &mut impl FnMut(usize, &Uint8Array) -> bool,
 ) -> Result<bool, Error> {
+    // What goes to the stream, in one write: one piece's buffer as it is, more pieces as one
+    // Blob of them.
+    let pieces = pieces(len);
+    let (data, held) = match pieces[..] {
+        [] => (None, None),
+        [(off, size)] => {
+            let buf = take_write_buf(size);
+            if !copy(off, &buf) {
+                give_write_buf(buf);
+                return Ok(false);
+            }
+            (Some(JsValue::from(buf.clone())), Some(buf))
+        }
+        _ => match blob_from(&pieces, copy)? {
+            Some(blob) => (Some(blob.into()), None),
+            None => return Ok(false),
+        },
+    };
+    let written = write_once(fh, data.as_ref()).await;
+    // Consumed by the time the write's promise settles: the buffer goes back to the pool then.
+    if let Some(buf) = held {
+        give_write_buf(buf);
+    }
+    written.map(|_| true)
+}
+
+/// A `FileSystemWritableFileStream` of `fh` that writes `data` (if any) and closes; aborted if the
+/// write fails.
+async fn write_once(fh: &FileSystemFileHandle, data: Option<&JsValue>) -> Result<(), Error> {
     let create: Function = get(fh, "createWritable")?
         .dyn_into()
         .map_err(|_| Error::Io("createWritable unavailable".into()))?;
@@ -308,30 +340,58 @@ async fn write_from_inner(
         };
         Ok(r.map_err(js_err)?.unchecked_into())
     };
-    let abort = || async {
-        if let Ok(p) = call("abort", None) {
-            let _ = await_promise(p).await;
-        }
-    };
-    for (off, size) in pieces(len) {
-        let buf = take_write_buf(size);
-        if !copy(off, &buf) {
-            give_write_buf(buf);
-            abort().await;
-            return Ok(false);
-        }
-        // Consumed by the time its promise settles: `buf` goes back to the pool then.
-        let written = match call("write", Some(&buf)) {
+    if let Some(d) = data {
+        let written = match call("write", Some(d)) {
             Ok(p) => await_promise(p).await.map(|_| ()),
             Err(e) => Err(e),
         };
-        give_write_buf(buf);
         if let Err(e) = written {
-            abort().await;
+            if let Ok(p) = call("abort", None) {
+                let _ = await_promise(p).await;
+            }
             return Err(e);
         }
     }
-    await_promise(call("close", None)?).await.map(|_| true)
+    await_promise(call("close", None)?).await.map(|_| ())
+}
+
+/// The `pieces` of [`write_whole_from`]'s bytes from `copy` as one `Blob`, each copied into a
+/// pooled buffer, all at once (nothing waits in between: the bytes as they are now), or `None`
+/// when `copy` gives up. A Blob copies what it is made of: at each [`WRITE_CHUNK`] the pieces so
+/// far become one Blob, with the one before them, and their buffers go back to the pool, so that
+/// a size is taken once at a time.
+fn blob_from(
+    pieces: &[(usize, usize)],
+    copy: &mut impl FnMut(usize, &Uint8Array) -> bool,
+) -> Result<Option<web_sys::Blob>, Error> {
+    let parts = js_sys::Array::new();
+    let mut held = Vec::new();
+    for &(off, size) in pieces {
+        let buf = take_write_buf(size);
+        if !copy(off, &buf) {
+            give_write_buf(buf);
+            held.into_iter().for_each(give_write_buf);
+            return Ok(None);
+        }
+        parts.push(&buf);
+        held.push(buf);
+        if size == WRITE_CHUNK {
+            fold(&parts, &mut held)?;
+        }
+    }
+    if !held.is_empty() {
+        fold(&parts, &mut held)?;
+    }
+    Ok(Some(parts.get(0).unchecked_into()))
+}
+
+/// [`blob_from`]'s `parts` made one Blob, their buffers (`held`) given back to the pool.
+fn fold(parts: &js_sys::Array, held: &mut Vec<Uint8Array>) -> Result<(), Error> {
+    let blob = web_sys::Blob::new_with_buffer_source_sequence(parts).map_err(js_err)?;
+    parts.set_length(0);
+    parts.push(&blob);
+    held.drain(..).for_each(give_write_buf);
+    Ok(())
 }
 
 pub(crate) fn get(target: &JsValue, key: &str) -> Result<JsValue, Error> {

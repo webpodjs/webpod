@@ -792,10 +792,13 @@ every commit.
 - **WebKit: less memory while host processes work on files**: the FS Worker copied every 9P request
   and reply into an ArrayBuffer of its own (an Angular app's `npm install`: 182k requests, 0.5 GB), and on WebKit every
   new file's bytes once more for `createWritable`, garbage that JavaScriptCore collects late. Requests and replies now go
-  through memory each of its rings reuses batch after batch, and new files are written a piece at a time from buffers
+  through memory each of its rings reuses batch after batch, and new files are copied a piece at a time from buffers
   pooled by size: WebKit's `write()` writes a view's whole ArrayBuffer whatever its offset and length, so a piece is a
-  whole buffer. WebKit's page process at that install's peak: 3.5–4.6 GB → 3.4–3.8 GB (6 and 7 runs; Chromium and
-  Firefox about the same); reading its `node_modules` once: +0.6 → +0.5 GB. On phones, tablets and devices with at most 4 GB, the
+  whole buffer. The pieces go to the file in one `write()`, as one Blob when there are several: WebKit
+  charges a stream the file's size after each of its writes against the origin's quota while the page lives, and
+  written a piece at a time a 100 KiB file cost 260 KiB, one of 1.3 MiB 6.1 MiB (0.3.0-rc.1's `npm install` took 3
+  times 0.2.6's quota in the page on Safari 27 and iOS 26). WebKit's page process at that install's peak: 3.5–4.6 GB →
+  3.4–3.8 GB (6 and 7 runs; Chromium and Firefox about the same); reading its `node_modules` once: +0.6 → +0.5 GB. On phones, tablets and devices with at most 4 GB, the
   FS Worker keeps at most 32 MiB of small files inline in its memory (64 MiB elsewhere): there more of them get an OPFS
   file of their own.
 
