@@ -247,6 +247,7 @@ use"). The built-in images name none.
 | `@webpodjs/tool-valkey` | 9.1.1-wp.1 | `valkey-server` and `redis-server` (144 each), `valkey-cli` and `redis-cli` (48 each) | node | per command | stdin, net | the guest's node | 1.0 MB (2.9) |
 | `@webpodjs/tool-php` | 8.4.28-wp.1 | `php` (160), `composer` (320) | node | per command | stdin, net | the guest's node | 10.7 MB (30.9) |
 | `@webpodjs/tool-duckdb` | 1.4.3-wp.1 | `duckdb` | node | 544 | stdin, net | the guest's node | 11.3 MB (47.2) |
+| `@webpodjs/tool-pandoc` | 3.14-wp.1 | `pandoc` | wasm | 192 | stdin | the image's `pandoc` only (exit 127) | 17.5 MB (63.1) |
 
 - **Kind**: *wasm* is a `wasm32-wasip1` program, run on the host's WASI: of abi `wasip1`, or *(wasix-lite)* of abi
   `wasix-lite` (WASI with WASIX's process, socket and signal calls, which only host mode's runner has:
@@ -257,7 +258,7 @@ use"). The built-in images name none.
   abi `wasix-lite`. A node program has node's own stdin and network, so its `needs` are not checked on the host.
 - **Without host mode**: what runs the command in the guest (the manifest's `guestRun`). In every case the image's own
   program of the same name further on `PATH` comes first; the guest's node is the image's node 22, on the emulated
-  CPU, so much slower than the host. "Why jq, coreutils and git need the image's program in the guest" says why
+  CPU, so much slower than the host. "Why jq, coreutils, git and pandoc need the image's program in the guest" says why
   some do not run their wasm there.
 
 ### ripgrep (`rg`)
@@ -455,6 +456,19 @@ dot commands, `~/.duckdbrc`, output modes): its output is the native CLI's.
   host they need the server's CORS headers, or the pod's relay.
 - No line editing or history; no `.excel`, `.once -e`, `.backup` / `.restore` / `.save`.
 
+### pandoc
+
+pandoc 3.14 built from its tag for wasm32-wasi by GHC's WebAssembly backend, as pandoc's own wasm build is: its
+readers and writers, templates, defaults files, citeproc, Lua filters and custom Lua writers, its data files in the
+wasm. Its output is the native release's (the recipe's tests: 26 cases, docx, ODT and EPUB read back).
+
+- No other programs: PDF output (its engines are programs), `--filter` with an executable and Lua's `pandoc.pipe`
+  fail (`runInteractiveProcess: unsupported operation`). No network: remote resources are not fetched (a warning).
+  No `pandoc server` or `pandoc lua` (`Features: -server -lua`).
+- A small document takes 0.2–0.4 s a run (natively 0.05 s); the first run in a page compiles its 63 MB module, 0.7 s
+  more in Chromium, 1.1 s in Firefox, 1.3 s in WebKit. Its memory: 45–115 MB for documents of some pages.
+- In the guest only the image's own pandoc runs (`apk add pandoc-cli`), else `pandoc` exits 127.
+
 ## Where a command runs
 
 On the host (host mode), in order:
@@ -531,15 +545,15 @@ after about 900 host processes on `node-fast` (three sessions each: the workspac
 and 0.3.0 release a process's sessions as it ends, and a shell loop of 1,000 `git rev-parse` in a `node-fast`
 pod runs to its end in Chromium, Firefox and WebKit.
 
-## Why jq, coreutils and git need the image's program in the guest
+## Why jq, coreutils, git and pandoc need the image's program in the guest
 
 The guest's node is the image's node 22, whose V8 (12.4) crashes (SIGSEGV) running some wasm programs once their
 code is optimized: a bug in walking wasm frames, fixed in node 24. It hits jq on JSON of 3 MB and more, coreutils'
-`sort` of a 16 MB file, git's `log -p` of a hundred commits and `fsck`, and CPython on scripts that hold some MB of
-data. So in the guest these packages run only the image's own program (`guestRun: "path"`; CPython `"none"`), not
-their wasm: `apk add jq git coreutils` there gives the guest its own. On the host the browser's engine runs them and
-does not crash. ripgrep and sqlite3 still run their wasm in the guest. git, curl and CPython, of abi `wasix-lite`, could
-not anyway: the guest's node has no `wasix_32v1`.
+`sort` of a 16 MB file, git's `log -p` of a hundred commits and `fsck`, CPython on scripts that hold some MB of data,
+and pandoc's DocBook writer on a document of a page. So in the guest these packages run only the image's own program
+(`guestRun: "path"`; CPython `"none"`), not their wasm: `apk add jq git coreutils pandoc-cli` there gives the guest
+its own. On the host the browser's engine runs them and does not crash. ripgrep and sqlite3 still run their wasm in the
+guest. git, curl and CPython, of abi `wasix-lite`, could not anyway: the guest's node has no `wasix_32v1`.
 
 ## Security
 
