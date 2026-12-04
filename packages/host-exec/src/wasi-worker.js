@@ -163,18 +163,18 @@ async function boot(m) {
   const modules = new Map(Object.entries(m.wasmModules ?? {}));
   // (the bytes of the ones compiled here: a module that imports its memory says its limits only there)
   const bytesOf = new WeakMap();
-  const bytesAt = (path, mod) => {
-    const b = bytesOf.get(mod) ?? vfs.readFile(path);
+  const readBytes = (path) => {
+    const b = vfs.readFile(path);
     if (b) return b;
     const fd = vfs.open(path, 0, 0);
     try { return vfs.readAll(fd); } finally { vfs.close(fd); }
   };
-  const moduleOf = (path) => {
+  const bytesAt = (path, mod) => bytesOf.get(mod) ?? readBytes(path);
+  const moduleOf = (path, bytes) => {
     const st = vfs.stat(path, true), key = path + ":" + st.size + ":" + st.mtimeMs;
     let mod = modules.get(key);
     if (mod) return mod;
-    let bytes = vfs.readFile(path);
-    if (!bytes) { const fd = vfs.open(path, 0, 0); try { bytes = vfs.readAll(fd); } finally { vfs.close(fd); } }
+    bytes ??= readBytes(path);
     mod = new WebAssembly.Module(bytes);
     bytesOf.set(mod, bytes);
     modules.set(key, mod);
@@ -185,15 +185,19 @@ async function boot(m) {
   // webpod.poll, its stop word, every POLL_EVERY iterations of a call's loops. WEBPOD_WASM_STOP in its env: 0 not, 1 on
   // any browser (Chromium's 2 s after terminate() spared too).
   const pollsOn = (env) => !!stopWord && (env?.WEBPOD_WASM_STOP === "1" || (isWebKit && env?.WEBPOD_WASM_STOP !== "0"));
-  // The module so rewritten, as moduleOf shares it (a rewritten Module's key ends in its rewrites), or as it was.
-  const polledOf = (path, mod) => {
+  // The module of path so rewritten, as moduleOf shares it (a rewritten Module's key ends in its rewrites), compiled
+  // from its bytes (not as it was too); as it was when it cannot be, shared under the same key, so that no later
+  // process tries again. null for one with threads, which imports its memory: threaded's rewrite polls its loops.
+  const polledOf = (path) => {
     const st = vfs.stat(path, true), key = path + ":" + st.size + ":" + st.mtimeMs + ":stop-poll";
     let pm = modules.get(key);
     if (pm) return pm;
+    const bytes = readBytes(path);
+    try { if (memoryImport(bytes)) return null; } catch { return null; }
     let rb = null;
-    try { rb = stopLoops(bytesAt(path, mod)); } catch {}
-    if (!rb) return mod;
-    try { pm = new WebAssembly.Module(rb); } catch { return mod; }
+    try { rb = stopLoops(bytes); } catch {}
+    if (rb) try { pm = new WebAssembly.Module(rb); } catch {}
+    pm ??= moduleOf(path, bytes);
     modules.set(key, pm);
     hostPost({ type: "wasm-module", key, module: pm });
     return pm;
@@ -531,13 +535,16 @@ async function boot(m) {
         const st = vfs.stat(s.wasm, true), key = s.wasm + ":" + st.size + ":" + st.mtimeMs + (isWebKit ? ":gc-wait" : "") + (poll ? ":stop-poll" : "");
         let gm = modules.get(key);
         if (!gm) {
-          let gb = bytesAt(s.wasm, mod);
-          const g = isWebKit ? gcWaits(gb) : null;
-          if (g) gb = g;
-          let p = null;
-          if (poll) try { p = stopLoops(gb); } catch {}
-          if (p) gb = p;
-          if (g || p) { gm = new WebAssembly.Module(gb); modules.set(key, gm); hostPost({ type: "wasm-module", key, module: gm }); }
+          const bytes = bytesAt(s.wasm, mod);
+          let g = null, p = null;
+          if (isWebKit) try { g = gcWaits(bytes); } catch {}
+          if (poll) try { p = stopLoops(g ?? bytes); } catch {}
+          // (one that does not compile: the one rewritten less, else the module as it was)
+          for (const b of [p, g]) {
+            if (!b || gm) continue;
+            try { gm = new WebAssembly.Module(b); } catch {}
+          }
+          if (gm) { modules.set(key, gm); hostPost({ type: "wasm-module", key, module: gm }); }
         }
         if (gm) mod = gm;
       }
@@ -846,9 +853,7 @@ async function boot(m) {
     };
     let instance;
     try {
-      let mod = moduleOf(s.wasm);
-      // (one with threads imports its memory: threaded's rewrite polls its loops)
-      if (pollsOn(s.env) && !WebAssembly.Module.imports(mod).some((i) => i.kind === "memory")) mod = polledOf(s.wasm, mod);
+      const mod = (pollsOn(s.env) && polledOf(s.wasm)) || moduleOf(s.wasm);
       const imports = { wasi_snapshot_preview1: w.imports.wasi_snapshot_preview1, wasi_unstable: w.imports.wasi_snapshot_preview1, webpod };
       if (WebAssembly.Module.imports(mod).some((i) => i.module === "wasix_32v1")) return wasix(mod, { ...imports, wasix_32v1: Object.fromEntries(WASIX_IMPORTS.map((n) => [n, true])) });
       const missing = WebAssembly.Module.imports(mod).filter((i) => !(i.module in imports) || (i.kind === "function" && !(i.name in imports[i.module])));

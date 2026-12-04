@@ -86,10 +86,11 @@ every commit.
   each call of a function with loops counts their iterations, and every 4096 of them asks the runner whether the program
   was stopped, which then ends it with a trap. A killed program spinning in a loop ends within 10 ms, and the page's CPU
   use goes from a core to 0.03–0.05 (without the rewrite each killed one kept its core); hot loops are 2 to 10 % slower
-  (jq 3–5 %, CPython 2–9 %, ripgrep 5–7 %, sqlite 8–10 %), and a tool's first run on a page 0.1 to 0.4 s longer (the
-  rewrite: 20 to 250 ms for 1.5 to 13 MB of wasm). Not on Chromium and Firefox, which end such a Worker (Chromium after
-  2 s): `WEBPOD_WASM_STOP=0` in a program's environment leaves it as it is, `=1` rewrites it there too (a kill then
-  stops it at once on Chromium as well).
+  (jq 3–5 %, CPython 2–9 %, ripgrep 5–7 %, sqlite 8–10 %), and a tool's first run on a page longer by the rewrite (in
+  WebKit 20 ms for jq's 1.5 MB, 85 ms for CPython's 13 MB, 0.3 s for 58 MB of wasm), which is compiled in place of the
+  module as it was. Not on Chromium and Firefox, which end such a Worker (Chromium after 2 s): `WEBPOD_WASM_STOP=0` in a
+  program's environment leaves it as it is, `=1` rewrites it there too (a kill then stops it at once on Chromium as
+  well).
 
 - **WebKit: the FS Worker no longer makes gigabytes of garbage before it collects**: each message
   that carried the engine's memory (a `SharedArrayBuffer`, 1.7 GB with a 512 MB pod) made another object of it in the

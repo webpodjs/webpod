@@ -17,6 +17,7 @@ import { stopLoops, STOP_MARK } from "../src/wasm-stop.js";
 import assert from "node:assert/strict";
 
 const uleb = (n) => { const o = []; do { let x = n & 0x7f; n >>>= 7; if (n) x |= 0x80; o.push(x); } while (n); return o; };
+const sleb = (n) => { const o = []; for (;;) { const x = n & 0x7f; n >>= 7; if ((n === 0 && !(x & 0x40)) || (n === -1 && x & 0x40)) { o.push(x); return o; } o.push(x | 0x80); } };
 const str = (s) => [...uleb(s.length), ...Buffer.from(s)];
 const vec = (items) => [...uleb(items.length), ...items.flat()];
 const section = (id, body) => [id, ...uleb(body.length), ...body];
@@ -98,6 +99,39 @@ assert.throws(() => st.x.spin(), (e) => e instanceof WebAssembly.RuntimeError);
 assert.equal(st.polls.n, 1);
 const thrown = new WebAssembly.Instance(new WebAssembly.Module(sr), { webpod: { poll: () => { throw new Error("stop"); } } }).exports;
 assert.equal(thrown.spin(), 99, "(a poll that throws: caught by the program's catch_all)");
+
+// Typed function references' instructions in a loop (wasm 3.0's numbers: 0xd4 ref.as_non_null, no immediate; 0xd5
+// br_on_null, a label), ref.as_non_null right before an i32.const 16 (a 0x10, call's opcode, which a reader that takes
+// a byte after ref.as_non_null reads as a call: skip did, aspen's case):
+//   (func (export "nn") (param funcref) (result i32) (block (loop local.get 0 br_on_null 1 ref.as_non_null
+//     i32.const 16 i32.const 0 i32.add drop drop br 1)) i32.const 7)
+const refs = wasm(section(1, vec([[0x60, 1, FUNCREF, 1, I32]])), section(3, vec([[0]])), exportsOf([["nn", 0, 0]]),
+  section(10, vec([body([], [0x02, 0x40, 0x03, 0x40, ...get(0), 0xd5, 0x01, 0xd4, 0x41, 0x10, 0x41, 0x00, 0x6a, 0x1a, 0x1a, 0x0c, 0x01, 0x0b, 0x0b, 0x41, 0x07])])));
+assert.ok(WebAssembly.validate(refs), "ref.as_non_null and br_on_null: a valid module");
+const rr = stopLoops(refs, POLL);
+assert.ok(rr && WebAssembly.validate(rr), "rewritten past ref.as_non_null and br_on_null, valid");
+const nn = run(new WebAssembly.Module(rr)).x;
+assert.deepEqual([nn.nn(null), nn.nn(nn.nn)], [7, 7]);
+
+// Calls' indices in the bytes they had: one padded to 5 bytes (moved up in them), and one of 127 (128 takes two bytes).
+// (import "env" "log") (func $f1 (export "f") (result i32) (loop) call $f3 (padded) call $f127 i32.add) $f2.. $f129:
+//   each (result i32) i32.const <its index>
+const many = [[0x60, 0, 1, I32], [0x60, 1, I32, 0]];
+const fBodies = [body([], [0x03, 0x40, 0x0b, 0x10, 0x83, 0x80, 0x80, 0x80, 0x00, 0x10, 0x7f, 0x6a])];
+for (let i = 2; i <= 129; i++) fBodies.push(body([], [0x41, ...sleb(i)]));
+const calls = wasm(section(1, vec(many)), section(2, vec([[...str("env"), ...str("log"), 0x00, 0x01]])), section(3, vec(fBodies.map(() => [0]))), exportsOf([["f", 0, 1]]), section(10, vec(fBodies)));
+assert.ok(WebAssembly.validate(calls));
+const cr = stopLoops(calls, POLL);
+assert.ok(cr && WebAssembly.validate(cr), "calls rewritten, valid");
+const cx = new WebAssembly.Instance(new WebAssembly.Module(cr), { env: { log () {} }, webpod: { poll: () => 0 } }).exports;
+assert.equal(cx.f(), 3 + 127, "f3 + f127, both calls moved up one");
+assert.equal(cr.length - calls.length, stopLoops(calls, POLL).length - calls.length, "(the same twice)");
+
+// A table with an initializer (0x40 0x00: function references): left as it is (its ref.func not followed).
+//   (table 1 funcref (ref.func $g)) (func $g) (func (loop))
+const tinit = wasm(section(1, vec([[0x60, 0, 0]])), section(3, vec([[0], [0]])), section(4, vec([[0x40, 0x00, FUNCREF, 0x00, 0x01, 0xd2, 0x00, 0x0b]])),
+  section(9, vec([[0x03, 0x00, ...vec([[0]])]])), section(10, vec([body([], []), body([], [0x03, 0x40, 0x0b])])));
+if (WebAssembly.validate(tinit)) assert.equal(stopLoops(tinit), null, "a table with an initializer: kept");
 
 // Left as they are: no loop, not wasm, a dynamic library (dylink.0).
 const noLoop = wasm(section(1, vec([[0x60, 0, 1, I32]])), section(3, vec([[0]])), section(10, vec([body([], [0x41, 0x01])])));

@@ -24,33 +24,50 @@ export const skipLeb = (b, p) => { while (b[p++] & 0x80); return p; };
 export const uleb = (n) => { const o = []; do { let x = n & 0x7f; n >>>= 7; if (n) x |= 0x80; o.push(x); } while (n); return o; };
 const sleb64 = (n) => { const o = []; for (;;) { const x = Number(n & 0x7fn); n >>= 7n; if ((n === 0n && !(x & 0x40)) || (n === -1n && x & 0x40)) { o.push(x); return o; } o.push(x | 0x80); } };
 
+// (a u32 LEB at p: its value, its end in RP; no array, as leb's, for skip's every instruction)
+let RP = 0;
+const readU = (b, p) => { let r = 0, s = 0, x; do { x = b[p++]; if (s < 35) r |= (x & 0x7f) << s; s += 7; } while (x & 0x80); RP = p; return r >>> 0; };
+const memarg = (b, q) => { const a = readU(b, q); q = skipLeb(b, RP); return a & 0x40 ? skipLeb(b, q) : q; };
+const blocktype = (b, q) => (b[q] === 0x40 || (b[q] >= 0x6f && b[q] <= 0x7f && b[q] !== 0x72 && b[q] !== 0x73) ? q + 1 : b[q] === 0x63 || b[q] === 0x64 ? skipLeb(b, q + 1) : skipLeb(b, q));
+
+// Instructions by their immediates: 0 none, 1 a LEB, 2 a memarg, 3 a block type, 4 two LEBs, 5 the others (skipOther).
+// (wasm 3.0's numbers: 0xd4 ref.as_non_null, 0xd5 br_on_null.)
+export const KIND = new Uint8Array(256).fill(5);
+for (const op of [0x00, 0x01, 0x05, 0x0a, 0x0b, 0x0f, 0x19, 0x1a, 0x1b, 0xd1, 0xd3, 0xd4]) KIND[op] = 0;
+for (let op = 0x45; op <= 0xc4; op++) KIND[op] = 0;
+for (const op of [0x07, 0x08, 0x09, 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x18, 0x3f, 0x40, 0x41, 0x42, 0xd2, 0xd5, 0xd6]) KIND[op] = 1;
+for (let op = 0x20; op <= 0x26; op++) KIND[op] = 1;
+for (let op = 0x28; op <= 0x3e; op++) KIND[op] = 2;
+for (const op of [0x02, 0x03, 0x04, 0x06]) KIND[op] = 3;
+KIND[0x11] = KIND[0x13] = 4;
+
 // The end of the instruction at p, or -1 for one this reader does not know.
 export function skip(b, p) {
+  const k = KIND[b[p]];
+  if (k === 0) return p + 1;
+  if (k === 1) return skipLeb(b, p + 1);
+  if (k === 2) return memarg(b, p + 1);
+  if (k === 3) return blocktype(b, p + 1);
+  if (k === 4) return skipLeb(b, skipLeb(b, p + 1));
+  return skipOther(b, p);
+}
+
+function skipOther(b, p) {
   const op = b[p++];
-  const memarg = (q) => { const [a, q2] = leb(b, q); q = skipLeb(b, q2); return a & 0x40 ? skipLeb(b, q) : q; };
-  const blocktype = (q) => (b[q] === 0x40 || (b[q] >= 0x6f && b[q] <= 0x7f && b[q] !== 0x72 && b[q] !== 0x73) ? q + 1 : b[q] === 0x63 || b[q] === 0x64 ? skipLeb(b, q + 1) : skipLeb(b, q));
-  if (op <= 0x01 || op === 0x05 || op === 0x0a || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || op === 0xd3 || op === 0xd5) return p;
-  if (op >= 0x02 && op <= 0x04 || op === 0x06) return blocktype(p);
-  if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x14 || op === 0x15 || op === 0x18 || op === 0xd2 || op === 0xd4 || op === 0xd6) return skipLeb(b, p);
-  if (op >= 0x20 && op <= 0x26) return skipLeb(b, p);
-  if (op === 0x0e) { let [n, q] = leb(b, p); for (let i = 0; i <= n; i++) q = skipLeb(b, q); return q; }
-  if (op === 0x11 || op === 0x13) return skipLeb(b, skipLeb(b, p));
-  if (op === 0x1c) { let [n, q] = leb(b, p); return n === 1 && b[q] < 0x80 && b[q] !== 0x63 && b[q] !== 0x64 ? q + 1 : -1; }
+  if (op === 0x0e) { const n = readU(b, p); let q = RP; for (let i = 0; i <= n; i++) q = skipLeb(b, q); return q; }
+  if (op === 0x1c) { const n = readU(b, p), q = RP; return n === 1 && b[q] < 0x80 && b[q] !== 0x63 && b[q] !== 0x64 ? q + 1 : -1; }
   if (op === 0x1f) {
-    let q = blocktype(p), n;
-    [n, q] = leb(b, q);
+    let q = blocktype(b, p);
+    const n = readU(b, q);
+    q = RP;
     for (let i = 0; i < n; i++) { const k = b[q++]; if (k <= 1) q = skipLeb(b, q); q = skipLeb(b, q); }
     return q;
   }
-  if (op >= 0x28 && op <= 0x3e) return memarg(p);
-  if (op === 0x3f || op === 0x40) return skipLeb(b, p);
-  if (op === 0x41 || op === 0x42) return skipLeb(b, p);
   if (op === 0x43) return p + 4;
   if (op === 0x44) return p + 8;
-  if (op >= 0x45 && op <= 0xc4) return p;
   if (op === 0xd0) return b[p] >= 0x69 && b[p] <= 0x74 ? p + 1 : skipLeb(b, p);
   if (op === 0xfc) {
-    const [s, q] = leb(b, p);
+    const s = readU(b, p), q = RP;
     if (s <= 7) return q;
     if (s === 8) return skipLeb(b, skipLeb(b, q));
     if (s === 9 || s === 11 || s === 13 || (s >= 15 && s <= 17)) return skipLeb(b, q);
@@ -58,17 +75,17 @@ export function skip(b, p) {
     return -1;
   }
   if (op === 0xfd) {
-    const [s, q] = leb(b, p);
-    if (s <= 11 || s === 92 || s === 93) return memarg(q);
+    const s = readU(b, p), q = RP;
+    if (s <= 11 || s === 92 || s === 93) return memarg(b, q);
     if (s === 12 || s === 13) return q + 16;
     if (s >= 21 && s <= 34) return q + 1;
-    if (s >= 84 && s <= 91) return memarg(q) + 1;
+    if (s >= 84 && s <= 91) return memarg(b, q) + 1;
     return s <= 0x113 ? q : -1;
   }
   if (op === 0xfe) {
-    const [s, q] = leb(b, p);
+    const s = readU(b, p), q = RP;
     if (s === 3) return q + 1;
-    if (s <= 2 || (s >= 0x10 && s <= 0x4e)) return memarg(q);
+    if (s <= 2 || (s >= 0x10 && s <= 0x4e)) return memarg(b, q);
     return -1;
   }
   return -1;

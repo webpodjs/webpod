@@ -239,10 +239,10 @@ without a call, nor one whose calls return: there the program's module is rewrit
 Module shared; `src/wasm-stop.js`), each call of a function with loops counting their iterations and calling the
 runner's poll every 4096 of them, which ends the program with a trap once its stop is set: a killed tool that computes
 stops within milliseconds instead of using a core until the page closes (hot loops 2 to 10 % slower: jq 3–5 %, CPython
-2–9 %, ripgrep 5–7 %, sqlite 8–10 %). Not a module it cannot read (a dynamic library, instructions it does not know);
-nor, in time, a computation in calls that each turn their loops fewer than 4096 times (recursion), which polls
-later. `WEBPOD_WASM_STOP=0` in the program's environment: not rewritten; `=1`: on any browser too (a killed program
-stops at once on Chromium as well).
+2–9 %, ripgrep 5–7 %, sqlite 8–10 %; the rewrite, once a page, 20 ms for jq's 1.5 MB to 0.3 s for 58 MB). Not a module
+it cannot read (a dynamic library, instructions it does not know); nor, in time, a computation in calls that each turn
+their loops fewer than 4096 times (recursion), which polls later. `WEBPOD_WASM_STOP=0` in the program's environment: not
+rewritten; `=1`: on any browser too (a killed program stops at once on Chromium as well).
 
 A WASIX program (one that imports `wasix_32v1`) runs on a thread of its process: the process's Worker reports
 `{ type: "wasix-thread", tid, port }`, and the controller boots another `wasi-worker.js` Worker (its own sessions, as a
