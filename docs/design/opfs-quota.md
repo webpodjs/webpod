@@ -195,7 +195,8 @@ verify` all work.
 
 The guest's own npm (without host processes) keeps its cache on the data disk, which 1 and 3 would not reach.
 
-Measured with 1 (a first version of `packages/host-exec/scripts/npm-patches.mjs`, appended to dev.6's npm tree), Chromium, a node-fast pod, `opfs-usage.mjs --steps` (`steps-npm.json`; "offline": the browser's requests to
+Measured with 1 (a first version of `packages/host-exec/scripts/npm-patches.mjs`, appended to dev.6's npm tree),
+Chromium, a node-fast pod, `opfs-usage.mjs --steps` (`steps-npm.json`; "offline": the browser's requests to
 registry.npmjs.org aborted), MiB of the origin's usage after each step:
 
 | Step | Today | Packuments not kept |
@@ -207,10 +208,11 @@ registry.npmjs.org aborted), MiB of the origin's usage after each step:
 | another project, `npm install nuxt` offline | E502 (npm revalidates) | E502 |
 | the same with `--offline` | **works** (469 packages from the cache) | **ENOTCACHED** (no packument) |
 
-What 1 changes, and 4 does not: an install that must resolve packages (a new project, a new dependency) needs the network, even with
-`--offline`; a project's own lockfile installs (`npm ci`, `npm install` with nothing new) work offline as before, from
-the cached tarballs. Each such resolving install downloads the full packuments again (nuxt: 576 MB), where npm
-revalidated its cached ones. (The `rm -rf` steps' time is the guest's `rm` of 11,700 files over 9P: about 110 s.)
+What 1 changes, and 4 does not: an install that must resolve packages (a new project, a new dependency) needs the
+network, even with `--offline`; a project's own lockfile installs (`npm ci`, `npm install` with nothing new) work
+offline as before, from the cached tarballs. Each such resolving install downloads the full packuments again (nuxt:
+576 MB), where npm revalidated its cached ones. (The `rm -rf` steps' time is the guest's `rm` of 11,700 files over 9P:
+about 110 s.)
 
 ### 5.2 The data disk's chunks presized (WebKit)
 
