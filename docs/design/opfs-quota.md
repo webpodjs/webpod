@@ -163,9 +163,11 @@ The model's workspace objects for nuxt are the pod's (1047), and its cache files
 
 ## 5. Proposals
 
-### 5.1 npm's packuments not kept in `$HOME` (all browsers)
+### 5.1 npm's packuments not kept in `$HOME` as they are (all browsers)
 
-What host processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`webpod-home`). Options, best first:
+**Chosen (0.3.1, `feat/t359-npm-packuments`): option 4 below, packuments kept gzipped.** What host
+processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`webpod-home`). The options, as first listed and
+as measured:
 
 1. **Packuments not stored**: host processes' npm with make-fetch-happen's `cache: "no-store"` for registry metadata
    requests (tarballs still cached): a patch of npm's files when its read-only tree is made (build-assets.sh's
@@ -177,11 +179,23 @@ What host processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`
    behaviour, with more to check (what of the full documents an install uses) than 1.
 3. **Pruned after an install**: drop the packument entries when npm exits. Helps the next page load on WebKit only
    (nothing is given back in the page), Chromium and Firefox at once.
+4. **Kept gzipped**: make-fetch-happen stores a packument's body gzipped and gunzips it when it answers from the cache,
+   under the packument's key with ` webpod-gzip` after it (the guest's npm, unchanged, does not read those; the changed
+   one still reads the entries an unchanged npm kept). nuxt's 618 packuments, 576 MB, take 78 MB gzipped (-6; 5 s to
+   compress natively).
+
+Why npm fetches full packuments: arborist's `#fetchManifest` asks for them unconditionally (npm 10.9.9), not
+for a configuration or a command. With the abbreviated ones (2, natively, nuxt in a new project) the cache is 298 MB
+instead of 618 and the install 34 s instead of 52, but the lockfile loses its 576 `license` fields and `node_modules`
+gets musl's native packages on glibc too (`@rolldown/binding-linux-x64-musl`: the abbreviated documents have no
+`libc`, which npm filters optional dependencies by). 4 natively, nuxt: the cache 618 → 143 MB, the install 50 s, the
+lockfile and `node_modules` those of npm unchanged, and `npm ci --offline`, a new project's `npm install --offline`
+(from this npm's cache and from one an unchanged npm kept), `--prefer-online` (304s) then `--offline`, and `npm cache
+verify` all work.
 
 The guest's own npm (without host processes) keeps its cache on the data disk, which 1 and 3 would not reach.
 
-Measured with 1 (`feat/t359-npm-packuments`: `packages/host-exec/scripts/npm-patches.mjs`, appended to dev.6's npm
-tree), Chromium, a node-fast pod, `opfs-usage.mjs --steps` (`steps-npm.json`; "offline": the browser's requests to
+Measured with 1 (a first version of `packages/host-exec/scripts/npm-patches.mjs`, appended to dev.6's npm tree), Chromium, a node-fast pod, `opfs-usage.mjs --steps` (`steps-npm.json`; "offline": the browser's requests to
 registry.npmjs.org aborted), MiB of the origin's usage after each step:
 
 | Step | Today | Packuments not kept |
@@ -193,7 +207,7 @@ registry.npmjs.org aborted), MiB of the origin's usage after each step:
 | another project, `npm install nuxt` offline | E502 (npm revalidates) | E502 |
 | the same with `--offline` | **works** (469 packages from the cache) | **ENOTCACHED** (no packument) |
 
-What changes: an install that must resolve packages (a new project, a new dependency) needs the network, even with
+What 1 changes, and 4 does not: an install that must resolve packages (a new project, a new dependency) needs the network, even with
 `--offline`; a project's own lockfile installs (`npm ci`, `npm install` with nothing new) work offline as before, from
 the cached tarballs. Each such resolving install downloads the full packuments again (nuxt: 576 MB), where npm
 revalidated its cached ones. (The `rm -rf` steps' time is the guest's `rm` of 11,700 files over 9P: about 110 s.)
@@ -263,7 +277,8 @@ whether "truncate(4 MiB - 1)" costs 4 MiB, and whether "given back" stays 0.
 
 ## 7. Order
 
-1. 5.1 (npm's packuments, 0.3.1): `feat/t359-npm-packuments`, measured on Chromium (above).
+1. 5.1 (npm's packuments kept gzipped, 0.3.1): `feat/t359-npm-packuments`, measured natively (above); in a pod after
+   the 0.3.0 gate.
 2. 5.2 (presized data disk chunks, 0.3.1): `fix/t359-data-chunk-capacity`; Safari and iOS have the rule (§2).
 3. 5.3 (packs), with its format version and the upgrade check's rollback phase, after 1 and 2 show what is left on
    iOS 18.
