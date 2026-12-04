@@ -15,6 +15,8 @@
   found" in webpod.top's terminal, whose shell had no `HOME` either.
 - **CPython's threads**: `@webpodjs/tool-cpython` 3.15.2-wp.3 has `threading`, `concurrent.futures`' thread
   pools and `ThreadingHTTPServer` (`python -m http.server`), and Ctrl-C reaches a script that waits in a join.
+- **pandoc as a tool package**: `@webpodjs/tool-pandoc` 3.14-wp.1, pandoc with its Lua filters and custom Lua
+  writers, on the host (`wpm install pandoc`).
 - **Less of WebKit's storage quota**: the data disk takes half of it, and npm's cache in `$HOME` keeps its packuments
   gzipped (nuxt's install: 618 MB of cache, 143 now); small files can go into packs (experimental, below).
 - **Less memory on WebKit**: the FS Worker no longer makes gigabytes of garbage before it collects (it got another copy
@@ -82,10 +84,21 @@
 | Package | Version | |
 |---|---|---|
 | `@webpodjs/tool-cpython` | 3.15.2-wp.3 | the threads build |
+| `@webpodjs/tool-pandoc` | 3.14-wp.1 | new: pandoc, with Lua filters |
 
 CPython's `threading`, `queue`, `concurrent.futures`' thread pools and `http.server`'s `ThreadingHTTPServer`; a thread
 is a Worker of the process (50 to 80 ms to start, about 5 MB in Chromium), and WebKit starts the program in about
-0.8 s (0.65 s single-threaded). The other packages are 0.3.0's. `docs/tools.md`.
+0.8 s (0.65 s single-threaded).
+
+pandoc 3.14 is built from its tag by GHC's WebAssembly backend, its data files in the wasm: its readers and writers,
+templates, defaults files, citeproc, Lua filters and custom Lua writers, its output the native release's in the
+recipe's 27 cases. No PDF output, executable filters, network or server mode; it runs on the host only (in the guest
+the image's own `pandoc`, if it has one). 63 MB of wasm, 17.5 MB to download: a small document takes 0.2 to 0.4 s a
+run, and the first run in a page compiles the module, 0.7 to 1.3 s more. On WebKit (Safari, iOS) the page holds
+about 0.5 to 0.6 GB more once the module is compiled (Safari 27.2, iOS 26 and 18.6; Chromium about 130 MB): on a
+phone with little memory, which a pod already takes 1.4 to 2 GB of, the system may end the page.
+
+The other packages are 0.3.0's. `docs/tools.md`.
 
 ## Known issues
 
