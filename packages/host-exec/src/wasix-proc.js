@@ -35,7 +35,8 @@ const changed = async (i, index) => {
  * @param o.vfs the process side's VFS (MountVfs), o.post its messages to the controller, o.ctlCall its synchronous ones,
  *   o.sink the owner's (its output), o.raise(sig) a signal to the thread, o.answer(id, reply) a call's answer,
  *   o.newPid(), o.pid, o.env, o.stdin (the process's stdin pipe), o.guest (the fallback tables' patterns), o.execPath,
- * o.onEvent() after what a child did here (its output into a pipe, its end: waits look again)
+ * o.onEvent() after what a child did here (its output into a pipe, its end: waits look again),
+ * o.stopped(pid) -> a promise of a killed wasm child's Workers no longer running it (proc-lock.js)
  */
 export function wasixProcess(o) {
   const routeFs = vfsRouteFs(o.vfs);
@@ -256,8 +257,10 @@ export function wasixProcess(o) {
     if (!c.port) return;
     c.killed ??= name;
     if (c.guest) c.port.postMessage({ type: "kill", signal: name });
-    else { o.post({ type: "kill", pid: c.pid, signal: name }); realmSetTimeout(() => finish(c, null, name), 0); }
+    else { o.post({ type: "kill", pid: c.pid, signal: name }); stoppedThen(c, () => finish(c, null, name)); }
   };
+  // A killed host child's end: a wasm one's once nothing of it runs any more (worker.js's), else on a turn of its own.
+  const stoppedThen = (c, end) => (c.route.kind === "wasi" && o.stopped ? o.stopped(c.pid).then(end) : realmSetTimeout(end, 0));
   const signal = (pid, sig) => {
     const c = children.get(pid);
     if (c) { if (sig) kill(c, sig); return {}; }
@@ -281,7 +284,7 @@ export function wasixProcess(o) {
       else if (lastJoin?.id === id) { ended.set(lastJoin.pid, lastJoin.end); lastJoin = null; }
     },
     /** The controller's: a child another process killed (kill-pid). */
-    childExit(pid, signal) { const c = children.get(pid); if (c) finish(c, null, signal); },
+    childExit(pid, signal) { const c = children.get(pid); if (c && c.route.kind === "wasi" && o.stopped) o.stopped(pid).then(() => finish(c, null, signal)); else if (c) finish(c, null, signal); },
     /** Its process's end: the children go with it, as the controller ends a process's tree. */
     children: () => [...children.keys()],
   };
