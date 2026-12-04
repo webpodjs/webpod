@@ -6,6 +6,39 @@ every commit.
 
 ## Unreleased
 
+### Changed
+
+- **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
+  the lockfile's licenses and the libc of optional dependencies) and keeps every one in its cache, `$HOME/.npm`, the
+  pod's, which counts in the origin's storage quota: nuxt's install wrote 576 MB of them beside 54 MB of tarballs and
+  its 211 MB `node_modules`, and filled WebKit's 1 GB (`docs/design/opfs-quota.md`). They are kept gzipped now (nuxt's:
+  78 MB, its cache 618 MB → 143), under cache keys of their own, which an npm without the change (the guest's) does not
+  read; installs, lockfiles, `--offline`, revalidation and `npm cache verify` are as they were.
+  `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does. npm's tree for host processes carries the change
+  (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`); the guest's npm is as it was.
+
+### Fixed
+
+- **WebKit: the data disk takes half the quota it took**: WebKit (Safari 27.2, its Linux build) charges an
+  OPFS file a sync access handle writes by its capacity, which grows to the power of two above what a write needs, so
+  each 4 MiB chunk of the data disk written to its end cost 8 MiB of the origin's quota. Such a chunk file is grown to
+  one byte short of its end first, which gives it 4 MiB (`docs/design/opfs-quota.md`). Other browsers charge bytes,
+  as before.
+
+- **Host processes: a killed wasm program stops at once**: Chromium lets a Worker that does not return to
+  its event loop run 2 s after `terminate()`, also one waiting in `Atomics.wait`, and a killed WASI or WASIX program
+  went on meanwhile: one that read its parent's stdin took what the next reader of it was to get (24 of 4000 bytes in
+  the test), a busy one kept a core. The controller now sets a stop word before it terminates a wasm Worker, which the
+  program sees at its next call or in its wait (within 100 ms), and the end of a killed wasm child comes once nothing of
+  it runs any more (a Web Lock its Workers hold while they run it, 1 s at most): a node parent's `kill()` and `'exit'`,
+  another process's kill, a WASIX parent's `proc_signal` and join, the SDK's spawnSync `timeout`. One that computes
+  without a call runs on until the browser ends it (Chromium after 2 s; WebKit, Safari's and iOS's too, does not stop a
+  wasm loop without a call at all), doing nothing more once it calls; its end is reported after that second.
+
+## v0.3.0 (2026-12-04)
+
+The summary, the highlights and the known issues are `docs/release-notes-0.3.0.md`; upgrading from 0.2.x:
+`docs/upgrade-0.3.md`.
 ### Added
 
 - **Host processes: directory walks and WASI programs make fewer 9P round trips**: a stat in a
@@ -557,15 +590,6 @@ every commit.
 
 ### Changed
 
-- **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
-  the lockfile's licenses and the libc of optional dependencies) and keeps every one in its cache, `$HOME/.npm`, the
-  pod's, which counts in the origin's storage quota: nuxt's install wrote 576 MB of them beside 54 MB of tarballs and
-  its 211 MB `node_modules`, and filled WebKit's 1 GB (`docs/design/opfs-quota.md`). They are kept gzipped now (nuxt's:
-  78 MB, its cache 618 MB → 143), under cache keys of their own, which an npm without the change (the guest's) does not
-  read; installs, lockfiles, `--offline`, revalidation and `npm cache verify` are as they were.
-  `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does. npm's tree for host processes carries the change
-  (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`); the guest's npm is as it was.
-
 - **Host processes: each Worker holds 7 MiB of shared buffers, not 28**: its ctl (the synchronous answers:
   spawnSync, WebCrypto, assets) starts at 1 MiB and grows to what an answer needs, up to `hostExec.syncBufferBytes`
   (16 MiB, as before), and its 9P sessions' rings are 1 MiB each way, not 2 (msize 512 KiB - 64). JavaScriptCore lets a
@@ -701,12 +725,6 @@ every commit.
 
 ### Fixed
 
-- **WebKit: the data disk takes half the quota it took**: WebKit (Safari 27.2, its Linux build) charges an
-  OPFS file a sync access handle writes by its capacity, which grows to the power of two above what a write needs, so
-  each 4 MiB chunk of the data disk written to its end cost 8 MiB of the origin's quota. Such a chunk file is grown to
-  one byte short of its end first, which gives it 4 MiB (`docs/design/opfs-quota.md`). Other browsers charge bytes,
-  as before.
-
 - **Host processes: a wasm substitute's fetch leaves its packages' type declarations out**: FETCH
   installed every dependency of the substitute, `@types/*` too, which nothing runs: `@rollup/wasm-node`'s
   `@types/estree` was two more requests of the registry, about 0.45 s of a cold pod's `vite dev` start in Safari (its
@@ -719,16 +737,6 @@ every commit.
   piscina) saw it. A thread now runs holding a Web Lock of its own, which its parent takes before the 'exit'. A thread
   terminated before it ran exits with 0, as node's, and no longer starts later: the SDK started one whose end came while
   its Worker still booted, which then held a `maxThreads` slot until its process ended.
-
-- **Host processes: a killed wasm program stops at once**: Chromium lets a Worker that does not return to
-  its event loop run 2 s after `terminate()`, also one waiting in `Atomics.wait`, and a killed WASI or WASIX program
-  went on meanwhile: one that read its parent's stdin took what the next reader of it was to get (24 of 4000 bytes in
-  the test), a busy one kept a core. The controller now sets a stop word before it terminates a wasm Worker, which the
-  program sees at its next call or in its wait (within 100 ms), and the end of a killed wasm child comes once nothing of
-  it runs any more (a Web Lock its Workers hold while they run it, 1 s at most): a node parent's `kill()` and `'exit'`,
-  another process's kill, a WASIX parent's `proc_signal` and join, the SDK's spawnSync `timeout`. One that computes
-  without a call runs on until the browser ends it (Chromium after 2 s; WebKit, Safari's and iOS's too, does not stop a
-  wasm loop without a call at all), doing nothing more once it calls; its end is reported after that second.
 
 - **Host processes: a WASI program's waits on a pipe see the other end's close**: a WASI program on the
   light runner that read a pipe (its stdin: `fd_read`, `poll_oneoff`) or waited for room to write one looked at the
