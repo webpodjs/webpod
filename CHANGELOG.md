@@ -699,6 +699,28 @@ every commit.
   without a call runs on until the browser ends it (Chromium after 2 s; WebKit, Safari's and iOS's too, does not stop a
   wasm loop without a call at all), doing nothing more once it calls; its end is reported after that second.
 
+- **Host processes: a read of stdin no longer waits for good after the end of its pipe**: a process
+  that had read all of its stdin and looked for more just as its writer ended it slept on (the end does not change
+  the word the wait looks at, and its wake-up came before the wait), now at most 100 ms: a child that reads its stdin
+  synchronously (`fs.readSync(0)`, node:wasi, a WASI program), ended right after its last write
+  (`child.stdin.end(data)`), sometimes never exited (Chromium's wasi-stdin-children; 26 such ends in 20000 in node). A
+  write that waits for room and the reader's close, the same.
+
+- **Host processes, Safari: vite dev's first start in a pod no longer takes a second more**: on
+  JavaScriptCore the project's own modules are loaded as blob: scripts (their frames then name their file), and so
+  were the packages host-exec fetches into the workspace's cache (`.webpod/cache`: the wasm substitutes, rollup's
+  `@rollup/wasm-node`); Safari's synchronous `importScripts` of a blob: URL in a Worker now and then takes about a
+  second, mostly the first one after a fetch: 933 bytes of rollup's `dist/native.js` took 1 s in 4 of 4 cold starts
+  (vite ready 3.2–3.7 s, 0.2.6's 1.9–2.2 s). Those are evaluated as `node_modules`' are now (2.2–2.9 s), and so are
+  wpm's packages' node scripts (`$HOME/.webpod/pkgs`: tool-git's `git-remote-https` right after `wpm install git`).
+
+- **Host processes: a child of the guest shell's command reads the stdin it inherited**: the guest
+  shim hands a host process its stdin as it reads it (stdinDemand), and a host child that inherited that stdin never
+  asked for it: `echo abc | python3.15 -c 'import sys; print(sys.stdin.read())'` with tool-cpython 3.15.2-wp.2 waited
+  for good (a wasix-lite tool's launcher runs it as a `spawnSync` child), and so did a node program's child that reads
+  its inherited stdin (`spawnSync(..., { stdio: 'inherit' })` or `spawn`, a node or wasm child). Such a child now asks
+  for it too, through its parent (spawn) or the controller (spawnSync), a WASIX program's children as well.
+
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
   `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel

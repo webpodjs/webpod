@@ -194,6 +194,11 @@ export interface ChildSpec {
   /** wasi children: the memory their tool's manifest declares, and what they are (its reserve's words). */
   memoryMB?: number;
   what?: string;
+  /**
+   * Its stdin is its parent's, which comes on demand: it asks for it
+   * too (stdin-want), on its port (its owner passes it on) or, a spawnSync child, to the controller.
+   */
+  stdinDemand?: boolean;
   /** A WASIX parent's dispositions for it, as its start passes them on. */
   signals?: { sig: number; disp: number }[];
   /** Why a guest child is not a host one (the Worker's route). */

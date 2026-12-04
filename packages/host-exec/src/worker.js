@@ -789,7 +789,9 @@ async function boot(m) {
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
   // A wasi child's: its module's path, its environment (the command's own added: a tool launcher's), and the memory its
   // manifest declares (memoryMB, what: the runner reserves it before the program starts).
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
+  // A host child that inherits this process's stdin while it comes on demand (stdinDemand: the guest shim's) asks for it
+  // too, its stdin-want through this process (an asynchronous child's) or the controller (spawnSync's).
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
   // What arrives before node binds it waits; once either side ended it, writes are dropped.
   const ipcChannel = (post) => {
@@ -892,6 +894,8 @@ async function boot(m) {
         // A guest child's controller says it acknowledges stdin (acks), then each write marked so (stdin-ack).
         else if (x.type === "acks") stdinAcks = true;
         else if (x.type === "stdin-ack") stdinWaits.shift()?.();
+        // (the stdin it inherited, read on demand: asked for of this process's owner)
+        else if (x.type === "stdin-want") wantStdin(x.bytes);
       };
     };
     // A host child that falls back: its Worker goes; with nothing visible done yet it runs again

@@ -627,6 +627,7 @@ async function boot(m) {
       const kids = wasixProcess({
         vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer: router, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
         stopped: (pid) => procStopped(procLock(session, pid)),
+        stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
         raise: (sig) => raiseMain(sig), onEvent: soon,
       });
@@ -776,6 +777,7 @@ async function boot(m) {
       const kids = wasixProcess({
         vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
         stopped: (pid) => procStopped(procLock(session, pid)),
+        stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
         raise: (sig) => take({ type: "signal", signal: sig }),
       });

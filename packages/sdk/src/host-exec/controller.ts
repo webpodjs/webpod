@@ -292,6 +292,11 @@ export interface HostWorker {
   threads?: Map<number, HostWorker>;
   /** A wasi Worker's stop (BootMessage.stop), set when it is retired. */
   stop?: Int32Array;
+  /**
+   * Who hands its process's stdin over on demand: a child that
+   * inherits that stdin asks there too, a spawnSync one through this.
+   */
+  stdinWant?: (bytes: number) => void;
   /** A thread's: its threadId and its process's main thread (the root of its threads). */
   tid?: number;
   root?: HostWorker;
@@ -1640,6 +1645,8 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
+    // (its stdin its parent's, on demand)
+    if (spec.stdinDemand) w.stdinWant = parent?.stdinWant;
     const signal = (signum: number): boolean => {
       if (!w.handled?.has(signum) || w.dead) return false;
       w.w.postMessage({ type: "signal", signal: signum });
@@ -1681,6 +1688,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.detached ? { detached: true } : {}),
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
+        ...(spec.stdinDemand ? { stdinDemand: true } : {}),
         ...this._rootStart(),
       },
       [port],
@@ -1903,8 +1911,10 @@ export class HostExecController implements HostExecSide {
       this.#guestChild({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv, reason: x.reason }, ch.port2);
     };
     const onReport = ({ data }: MessageEvent) => {
-      const x = data as ProcessReport | { type: "fallback"; reason: string; rerun: boolean };
+      const x = data as ProcessReport | { type: "fallback"; reason: string; rerun: boolean } | { type: "stdin-want"; bytes: number };
       if (x.type === "fallback") return fellBack(x);
+      // (the stdin it inherited, on demand: asked for there, its parent blocked meanwhile)
+      if (x.type === "stdin-want") return parent.stdinWant?.(x.bytes);
       if (x.type === "out") {
         const kind = m.stdio[x.fd];
         if (kind === "inherit") segs.push([-x.fd, x.data]);
