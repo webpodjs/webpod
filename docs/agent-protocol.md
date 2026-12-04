@@ -258,6 +258,9 @@ With the file present the agent clears its own environment and applies, in order
 runtime does — `uid[:gid]` or `name[:group]` against the guest's `/etc/passwd` and `/etc/group`,
 supplementary groups from `/etc/group`, `HOME`/`USER`/`LOGNAME` from the passwd entry — and
 applied with setgroups/setgid/setuid before exec. An unknown user fails the spawn with EINVAL.
+With no user the process is the agent's (root), and its passwd entry gives the `HOME`, `USER` and
+`LOGNAME` that the image env does not set (as a container runtime: before such a spawn, a
+terminal's shell, had no `HOME`).
 
 ## File system
 

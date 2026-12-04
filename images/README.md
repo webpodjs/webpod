@@ -10,10 +10,12 @@
 Each `<name>/source` pins an OCI image by digest; an optional `<name>/add/` tree is layered on
 top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node`. Optional files beside it:
 `<name>/env` (`KEY=VALUE` lines over the image's environment, `webpod-build build --env`: `node` and
-`node-fast` put wpm's `/root/.webpod/bin` and `bin-low` in `PATH`), `<name>/wpm` (the image carries wpm:
-`packages/host-exec/dist/wpm` at `/usr/local/lib/node_modules/@webpodjs/wpm`, built first with `npm run
-build -w @webpodjs/host-exec`) and `<name>/tools` (tool packages its pods get launchers for, build.json
-`tools`; `docs/host-exec.md`, "Tools (wpm)"). Build with:
+`node-fast` put wpm's `/root/.webpod/bin` and `bin-low` in `PATH`, and their
+`add/etc/profile.d/webpod.sh` in a login shell's, which `/etc/profile` sets anew), `<name>/wpm`
+(the image carries wpm: `packages/host-exec/dist/wpm` at
+`/usr/local/lib/node_modules/@webpodjs/wpm`, built first with `npm run build -w @webpodjs/host-exec`)
+and `<name>/tools` (tool packages its pods get launchers for, build.json `tools`; `docs/host-exec.md`,
+"Tools (wpm)"). Build with:
 
 ```sh
 images/build.sh # all, into dist/images/<name>/

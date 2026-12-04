@@ -106,7 +106,9 @@ exit code 1.
   command's name) all of them; a command goes back to another installed version when there is one.
 - `wpm list` shows each package with its commands (`(after the image's)` for coreutils'), `(not downloaded yet)` for
   one registered for its first use, `(not the default)`, its license and its source. `wpm which git` says what
-  `git` runs in this directory: the package, the version, the abi and file, and the `.webpod/tools.json` that pins it.
+  `git` runs in this directory: its launcher (`/root/.webpod/bin/git`, what to run), the package, the version, the abi
+  and the file the launcher runs (a `.wasm` or a node program: not one to run itself; the guest's shell takes a `.wasm`
+  for a script), and the `.webpod/tools.json` that pins it.
 - `node`, `npm`, `npx`, `corepack`, `pnpm`, `pnpx`, `yarn`, `wpm`, `sh`, `bash`, `dash`, `ash` and `env` are never a
   tool's command.
 - wpm downloads from `npm_config_registry` (npm's registry by default) through the pod's network, as `npm install`
@@ -183,6 +185,11 @@ const pod = await bootPod({
   `/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low`. An
   installed `git` or `sqlite3` is the one that runs, not the image's; coreutils' `ls` or `sort` is not, the image's
   (busybox's) is, unless coreutils was installed with `--shadow`.
+- A login shell (`sh -l`: webpod.top's terminal, `<PodTerminal command="sh" args={["-l"]} />`) reads `/etc/profile`,
+  which sets `PATH` anew; the images' `/etc/profile.d/webpod.sh` puts the two directories back, as above. On 0.3.0
+  such a shell had neither, and no `HOME` either:
+  `export HOME=/root PATH="/root/.webpod/bin:$PATH:/root/.webpod/bin-low"` in it, or, for an app's terminal,
+  `<PodTerminal command="sh" env={{ HOME: "/root" }} />` (no login shell: the image's `PATH`).
 - `WPM_HOME` replaces `$HOME/.webpod`.
 - With `node-fast` and `hostExec`, `$HOME` is a host share kept in OPFS for each pod: the guest and host
   processes see the same tools, they stay with the pod across reloads, and each pod downloads its own. The same pod
@@ -203,7 +210,7 @@ pod.tools.which(command: string, options?: { cwd?: string }): Promise<ToolComman
 await pod.tools.install(["git", "rg"]); // their latest versions
 await pod.tools.install(["jq"], { cwd: "/workspace/app", save: true }); // and pinned in /workspace/app/.webpod/tools.json
 await pod.tools.install([], { cwd: "/workspace/app" }); // what /workspace/app/.webpod/tools.json pins
-await pod.tools.which("git", { cwd: "/workspace/app" }); // { command, package, version, abi, file, installed, pinnedBy? }
+await pod.tools.which("git", { cwd: "/workspace/app" }); // { command, launcher, package, version, abi, file, installed, pinnedBy? }
 await pod.tools.remove("rg");
 ```
 
@@ -216,8 +223,9 @@ await pod.tools.remove("rg");
 - `ToolLock`: `name`, `version`, `integrity`, `commands`, and `low`, the commands that come after the image's programs.
   `ToolPackage`: `name`, `version`, `integrity`, `abi` (`wasip1`, `wasix-lite` or `node`; null until downloaded),
   `commands`, `low`, `default` (one of its commands runs this version), `size` (bytes unpacked; 0 until downloaded),
-  `license`, `source`, `lazy` (registered, not downloaded yet). `ToolCommand`: `command`, `package`, `version`, `abi`,
-  `file`, `installed`, `pinnedBy`; `which` is null for a command that is no tool's.
+  `license`, `source`, `lazy` (registered, not downloaded yet). `ToolCommand`: `command`, `launcher` (what runs it),
+  `package`, `version`, `abi`, `file` (what the launcher runs), `installed`, `pinnedBy`; `which` is null for a command
+  that is no tool's.
 - Errors are `WebPodError`s: `UNSUPPORTED` when the pod's image has no wpm, else `EINVAL` with wpm's message
   (`wpm install: @webpodjs/tool-nope@latest: not in the registry (https://registry.npmjs.org)`).
 - With the `node` image and host mode, wpm finds `$HOME` read-only on the host and runs itself again in the guest

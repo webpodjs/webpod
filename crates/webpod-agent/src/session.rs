@@ -522,15 +522,17 @@ fn start(req: &SpawnRequest) -> io::Result<Started> {
     // SAFETY: the hook only makes async-signal-safe syscalls.
     unsafe { cmd.pre_exec(sys::default_signals) };
     let image = image::config().as_ref();
+    let mut base = Vec::new();
     if let Some(image) = image {
-        cmd.env_clear().envs(image::base_env(image));
+        base = image::base_env(image);
+        cmd.env_clear().envs(base.iter().map(|(k, v)| (k, v)));
     }
     let user = req
         .user
         .as_deref()
         .or(image.and_then(|i| i.user.as_deref()));
+    let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
     if let Some(spec) = user {
-        let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
         let id = image::resolve_user(Path::new(&root), spec)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if let Some(home) = &id.home {
@@ -542,6 +544,23 @@ fn start(req: &SpawnRequest) -> io::Result<Started> {
         let (uid, gid, groups) = (id.uid, id.gid, id.groups);
         // SAFETY: the hook only makes async-signal-safe syscalls.
         unsafe { cmd.pre_exec(move || sys::drop_privileges(uid, gid, &groups)) };
+    } else if image.is_some() {
+        // The agent's own user (root): its HOME, USER and LOGNAME too, as a container runtime sets them, where the
+        // image's env has none (the environment above is the image's alone:, a terminal's shell had no HOME).
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if let Ok(id) = image::resolve_user(Path::new(&root), &uid.to_string()) {
+            let unset = |k: &str| !base.iter().any(|(n, _)| n == k);
+            for (k, v) in [
+                ("HOME", id.home.as_deref()),
+                ("USER", id.name.as_deref()),
+                ("LOGNAME", id.name.as_deref()),
+            ] {
+                if let Some(v) = v.filter(|_| unset(k)) {
+                    cmd.env(k, v);
+                }
+            }
+        }
     }
     cmd.envs(ca::base_env())
         .envs(req.env.iter().map(|(k, v)| (k, v)));

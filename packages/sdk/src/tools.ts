@@ -41,6 +41,8 @@ export interface ToolLock {
 /** What a command runs (`wpm which`), for a directory. */
 export interface ToolCommand {
   command: string;
+  /** Its launcher (`$HOME/.webpod/bin/<command>`): what runs it. `file` is the program the launcher runs, not one to run. */
+  launcher: string;
   package: string | null;
   version: string | null;
   abi: string | null;

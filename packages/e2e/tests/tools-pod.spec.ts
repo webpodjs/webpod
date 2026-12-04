@@ -219,6 +219,53 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
   expect(runs.submodule.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand submodule runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
+//: a login shell (sh -l, as webpod.top's terminal starts one: a PodTerminal with no user or env) reads /etc/profile,
+// which sets PATH anew: the image's /etc/profile.d/webpod.sh puts wpm's launchers back, and the agent gives a spawn
+// without a user its own HOME (root's). Before, git was not found there, and HOME was empty.
+const LOGIN_PATH = '/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low';
+async function loginShell(page: Page, image: string) {
+  const { install } = await bootPod(page, { image });
+  await install('git');
+  const script = 'echo HOME=$HOME; echo PATH=$PATH; command -v git; git --version; echo exit=$?; command -v node; which node';
+  const runs = await page.evaluate(async (script) => {
+    const pod = (window as any).__pod;
+    // (in /workspace, as the terminal's project directory: host mode runs git there, not in /)
+    const exec = await pod.exec('sh', ['-l', '-c', script], { cwd: '/workspace' });
+    // the terminal's way: a pty, the commands typed
+    const p = pod.spawn('sh', ['-l'], { cwd: '/workspace', pty: { cols: 200, rows: 40 } });
+    const w = p.stdin.getWriter();
+    await w.write(new TextEncoder().encode(script + '; exit\n'));
+    const [out] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+    return { exec: exec.stdout + exec.stderr, tty: out.replace(/\r\n/g, '\n') };
+  }, script);
+  console.log(JSON.stringify(runs));
+  for (const line of ['HOME=/root', 'PATH=' + LOGIN_PATH, '/root/.webpod/bin/git', '/usr/local/sbin/node']) {
+    expect(runs.exec.split('\n')).toContain(line);
+    expect(runs.tty.split('\n')).toContain(line);
+  }
+  return runs;
+}
+
+test('a login shell, as a terminal starts one: HOME, wpm\'s launchers on PATH, git', async ({ page }) => {
+  skipUnless('git');
+  test.setTimeout(300_000);
+  const runs = await loginShell(page, 'node-fast');
+  for (const out of [runs.exec, runs.tty]) expect(out).toMatch(/\ngit version 2\.56\.1\S*\nexit=0\n/);
+});
+
+// The node image (regular mode): the same PATH and HOME; git, which runs in the guest there, has none of its own.
+test('node image: a login shell has HOME and wpm\'s launchers on PATH', async ({ page }) => {
+  skipUnless('git');
+  test.skip(!nodeImage, 'no images/node in WEBPOD_E2E_ROOTS (scripts/stage-tools.sh, its fifth argument)');
+  test.setTimeout(300_000);
+  const runs = await loginShell(page, 'node');
+  // (exec: its stderr after its stdout)
+  for (const out of [runs.exec, runs.tty]) {
+    expect(out).toMatch(/\nexit=127\n/);
+    expect(out).toMatch(/\ngit: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\n/);
+  }
+});
+
 //: a tool's stdin piped from the guest's shell. The wasix-lite tools' launchers (git wp.2, curl, cpython wp.2) run
 // the wasm in a child process with the stdin they inherit; the guest's pipe comes when a reader asks for it (the shim's
 // stdin-want), which such a child did not: it waited for good. (wp.1's preview1 tools ran in the launcher's own process.)
@@ -528,7 +575,7 @@ test('npm: a project\'s pins and their integrity', async ({ page }) => {
   const refused = `the registry's integrity is ${esc(jq.dist.integrity)}, not the expected ${esc(git.dist.integrity)}\nexit=1\n`;
   expect(runs.bad.out).toMatch(new RegExp(refused + 'no tools in '));
   expect(runs.badName.out).toMatch(new RegExp(refused + '$'));
-  expect(runs.good.out).toMatch(new RegExp(`^installed @webpodjs/tool-jq@${esc(jq.version)}: jq\njq: @webpodjs/tool-jq@${esc(jq.version)} .*\\(pinned by [^)]*good/\\.webpod/tools\\.json\\)\n\\[1\\]\n$`));
+  expect(runs.good.out).toMatch(new RegExp(`^installed @webpodjs/tool-jq@${esc(jq.version)}: jq\njq: /root/\\.webpod/bin/jq runs @webpodjs/tool-jq@${esc(jq.version)} .*\\(pinned by [^)]*good/\\.webpod/tools\\.json\\)\n\\[1\\]\n$`));
   expect(runs.name).toEqual({ code: 0, out: `installed @webpodjs/tool-jq@${jq.version}: jq\n` });
 });
 

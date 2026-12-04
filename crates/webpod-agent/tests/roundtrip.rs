@@ -1094,6 +1094,46 @@ fn image_config_sets_env_cwd_and_user() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// No user (the request's or the image's): the agent's own, whose HOME, USER and LOGNAME come from its passwd entry
+/// where the image's env sets none, as a container runtime's.
+#[test]
+fn without_a_user_home_user_and_logname_are_the_agents_own() {
+    let dir = scratch("image-nouser");
+    std::fs::create_dir_all(&dir).unwrap();
+    let uid = unsafe { libc::getuid() }.to_string();
+    let entry: Vec<String> = std::fs::read_to_string("/etc/passwd")
+        .unwrap()
+        .lines()
+        .map(|l| l.split(':').map(String::from).collect::<Vec<_>>())
+        .find(|f| f.len() >= 7 && f[2] == uid)
+        .expect("the test's uid in /etc/passwd");
+    let script = "echo $HOME; echo $USER; echo $LOGNAME";
+    for (env, want) in [
+        (
+            r#"["PATH=/usr/bin:/bin"]"#,
+            format!("{}\n{}\n{}\n", entry[5], entry[0], entry[0]),
+        ),
+        (
+            r#"["PATH=/usr/bin:/bin", "HOME=/image", "USER=img"]"#,
+            format!("/image\nimg\n{}\n", entry[0]),
+        ),
+    ] {
+        let config = format!("{dir}/image.json");
+        std::fs::write(&config, format!(r#"{{ "env": {env} }}"#)).unwrap();
+        let mut host =
+            Host::start_with(&[("WEBPOD_AGENT_IMAGE_CONFIG", &config), ("HOME", "/agent")]);
+        let r = host.run("sh", &["-c", script], |_| {});
+        assert_eq!(r.status, Some(ExitStatus::Code(0)), "{}", text(&r.stderr));
+        assert_eq!(text(&r.stdout), want, "{env}");
+        // The request's env still comes last.
+        let r = host.run("sh", &["-c", script], |req| {
+            req.env = vec![("HOME".into(), "/req".into())]
+        });
+        assert!(text(&r.stdout).starts_with("/req\n"), "{}", text(&r.stdout));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 impl Host {
     fn result(&mut self, msg: HostMsg, req: u32) -> (i32, String) {
         self.send(msg);
