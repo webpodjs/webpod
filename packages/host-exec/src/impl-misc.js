@@ -121,6 +121,8 @@ Object.assign(impls, {
         // WEBPOD_HOST_STATS: CommonJS modules compiled, their length, ms.
         const st = (ctx.cjsStats ??= { n: 0, bytes: 0, ms: 0 }), t0 = ctx.now();
         st.n++; st.bytes += content.length;
+        // A package's file host mode compiles with an edit (compat.js MODULE_COMPAT).
+        content = moduleCompat(filename, content, ctx.host?.env);
         try {
           const esm = ctx.internalBinding("webpod_esm");
           const { code, map } = covered(content, "function", filename, esm.rewriteCJS);

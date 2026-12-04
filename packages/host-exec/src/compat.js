@@ -410,6 +410,25 @@ export function selfSignedLocalhost(crypto, days = 825) {
   return { key: privateKey.export({ type: "pkcs8", format: "pem" }), cert: "-----BEGIN CERTIFICATE-----\n" + lines + "-----END CERTIFICATE-----\n" };
 }
 
+// CommonJS modules compiled with an edit (impl-misc.js compileFunctionForCJSLoader): a package's file whose default
+// makes a host process hold much more than it needs, which the browser counts and the native build does not. test: the
+// module's real path; from: its text, replaced by to (a file without it compiles as it is). Not with WEBPOD_COMPAT=0.
+//   yoga-layout-prebuilt 1.x (Yoga in asm.js: ink 2's and 3's layout, so gatsby-cli's reporter, which every process
+//     of gatsby's loads): its heap is one ArrayBuffer of a fixed 128 MiB (TOTAL_MEMORY, no growth), which node
+//     commits only where it is touched; JavaScriptCore counts a Worker's buffers in the garbage it lets the Worker keep
+// (about twice its heap and buffers), and gatsby build's processes (six with six CPUs) held 0.8 GB of them
+//. 32 MiB holds its 5 MiB stack and some 26000 layout nodes; a terminal's layout has a few hundred.
+export const MODULE_COMPAT = [
+  { test: /\/yoga-layout-prebuilt\/yoga-layout\/build\/Release\/nbind\.js$/, from: 'var TOTAL_MEMORY = Module["TOTAL_MEMORY"] || 134217728;', to: 'var TOTAL_MEMORY = Module["TOTAL_MEMORY"] || 33554432;' },
+];
+
+/** A CommonJS module's source with MODULE_COMPAT's edit of it (filename: its real path; env: the process's). */
+export function moduleCompat(filename, content, env) {
+  if (typeof filename !== "string" || env?.WEBPOD_COMPAT === "0") return content;
+  for (const m of MODULE_COMPAT) if (m.test.test(filename) && content.includes(m.from)) return content.replace(m.from, m.to);
+  return content;
+}
+
 /** argv ([node, script, ...args]) after the adjustments of PACKAGE_COMPAT; env is changed in place. */
 export function packageCompat(argv, { cwd, env, vfs, builtin, warn }) {
   if (argv.length < 2 || env.WEBPOD_COMPAT === "0") return argv;

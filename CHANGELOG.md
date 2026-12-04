@@ -41,6 +41,15 @@ every commit.
 
 ### Fixed
 
+- **Host processes, WebKit: gatsby's processes no longer hold a buffer of 128 MiB each**:
+  yoga-layout-prebuilt 1.x (Yoga in asm.js: ink 2's and 3's layout, so gatsby-cli's reporter, which every process of
+  gatsby's loads) has its heap in an ArrayBuffer of a fixed 128 MiB, which node commits only where it is touched.
+  JavaScriptCore counts a Worker's buffers in the garbage it lets the Worker keep (about twice its heap and buffers),
+  and a gatsby build's processes (six with six CPUs) held 0.8 GB of such buffers. Host mode compiles that file with a
+  heap of 32 MiB, room for some 26000 layout nodes (a terminal's has a few hundred): in a gatsby build the main process
+  referenced 88 MB of buffers instead of 188 MB, a worker 50 MB instead of 151 MB (Chromium, host-exec's harness).
+  `WEBPOD_COMPAT=0` leaves the file as it is.
+
 - **WebKit: the data disk takes half the quota it took**: WebKit (Safari 27.2, its Linux build) charges an
   OPFS file a sync access handle writes by its capacity, which grows to the power of two above what a write needs, so
   each 4 MiB chunk of the data disk written to its end cost 8 MiB of the origin's quota. Such a chunk file is grown to
