@@ -689,6 +689,16 @@ every commit.
   terminated before it ran exits with 0, as node's, and no longer starts later: the SDK started one whose end came while
   its Worker still booted, which then held a `maxThreads` slot until its process ended.
 
+- **Host processes: a killed wasm program stops at once**: Chromium lets a Worker that does not return to
+  its event loop run 2 s after `terminate()`, also one waiting in `Atomics.wait`, and a killed WASI or WASIX program
+  went on meanwhile: one that read its parent's stdin took what the next reader of it was to get (24 of 4000 bytes in
+  the test), a busy one kept a core. The controller now sets a stop word before it terminates a wasm Worker, which the
+  program sees at its next call or in its wait (within 100 ms), and the end of a killed wasm child comes once nothing of
+  it runs any more (a Web Lock its Workers hold while they run it, 1 s at most): a node parent's `kill()` and `'exit'`,
+  another process's kill, a WASIX parent's `proc_signal` and join, the SDK's spawnSync `timeout`. One that computes
+  without a call runs on until the browser ends it (Chromium after 2 s; Playwright's WebKit does not stop a wasm loop
+  without a call at all), doing nothing more once it calls; its end is reported after that second.
+
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
   `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel

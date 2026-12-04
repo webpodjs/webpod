@@ -218,6 +218,19 @@ tool's manifest declares; it reports `out`, `exit` (a trap: signal `SIGABRT`; a 
 starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: a WASI preview 1 program has no
 children, sockets or signal handlers. Its ctl needs a few hundred bytes (a reserve's answer, a listen's).
 
+A wasi Worker's `boot` also has `stop`, an Int32 the controller sets to 1 (and notifies) before it terminates the
+Worker: the program ends at its next call or in its wait (within 100 ms: its waits are in slices then), nothing more of
+it reported. Chromium lets a Worker that does not return to its event loop run 2 s after `terminate()` (in
+`Atomics.wait` as well as in a loop), Firefox and WebKit some ms: a killed program went on reading its stdin (what the
+next reader of the pipe was to get) and writing. The program also runs holding its process's Web Lock
+(`webpod-proc:<session>:<pid>`, shared; `src/proc-lock.js`): a WASI program's Worker, a WASIX program's process Worker
+and its thread, not the threads of a program with threads (what they do goes through the process Worker, which answers
+nothing once it ended or was killed). Whoever reports the end of a killed wasm child takes that lock first (exclusive,
+then kept, so that a Worker of it that did not start never runs it; 1 s at most): its owner's kill (`src/worker.js`,
+`src/wasix-proc.js`), another process's (`child-exit`), the SDK's spawnSync `timeout` and `maxBuffer`. A program that
+computes without a call runs on, doing nothing more once it calls, until the browser ends it (Chromium after 2 s;
+Playwright's WebKit never stops a wasm loop without a call), and its end is reported after that second.
+
 A WASIX program (one that imports `wasix_32v1`) runs on a thread of its process: the process's Worker reports
 `{ type: "wasix-thread", tid, port }`, and the controller boots another `wasi-worker.js` Worker (its own sessions, as a
 node thread's) and starts it with `{ type: "start", wasixThread: true, pid, ppid, uid, gid, port }`; it ends with the
@@ -238,7 +251,7 @@ its `udp-message` and `unix-*` answers; the thread's calls for them (`sock-bind`
 
 Controller -> Worker:
 
-- `{ type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, wasi?, options? }`, answered by `{ type: "booted" }` or
+- `{ type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, wasi?, options?, stop? }`, answered by `{ type: "booted" }` or
   `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
   - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen?, eventSeq? }, events? }]`, one 9P session
     each: the request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
@@ -268,6 +281,7 @@ Controller -> Worker:
   - `wasi`: true when the controller starts children of runner `"wasi"` (below): the process's wasm children may
     route there.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
+  - `stop`: a wasi Worker's (above), an Int32 set to 1 before the controller terminates it.
 - `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, detached?, rootFiles? }`: `argv[0]` is
   node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
   port, otherwise to the controller. The guest shim's processes (the SDK's HostSpawn bridge) also pass `tty`, which of
