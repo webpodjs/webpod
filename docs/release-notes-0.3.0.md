@@ -1,9 +1,8 @@
-# WebPod 0.3.0: release notes (draft)
+# WebPod 0.3.0: release notes
 
-> Draft for the GitHub release, against 0.2.7 (what is new since the latest 0.2.x release). The release's
-> notes are `CHANGELOG.md`'s "v0.3.0" section (`scripts/release/changelog.mjs`); this is the summary at its top and
-> the known issues, to be checked against the CHANGELOG once develop is pushed. *(pending)*: not in develop yet;
-> *(check)*: to confirm before the release. Upgrading from 0.2.x: `docs/upgrade-0.3.md`.
+> The GitHub release's summary and its known issues, against 0.2.7 (what is new since the latest 0.2.x release):
+> everything is in `CHANGELOG.md`'s "v0.3.0" section (`scripts/release/changelog.mjs`). Upgrading from 0.2.x:
+> `docs/upgrade-0.3.md`.
 
 ## Highlights
 
@@ -12,9 +11,9 @@
   (jest and vitest with jsdom, V8 coverage, `node --test` and `--watch`) and package managers (yarn 4 with PnP,
   corepack, pnpm, nx) run on the host, where 0.2.x sent them to the guest; native addons load as WebAssembly
   (better-sqlite3, sqlite3, bcrypt, argon2, lmdb 2.5 to 3.x, oxlint and oxfmt, sharp, prisma's schema engine).
-- **Tool packages** (`@webpodjs/tool-<name>`, `wpm`, `pod.tools`): git, ripgrep, jq, SQLite, coreutils, CPython,
-  Pyodide's Python with pip, PostgreSQL (psql, pg_dump), Valkey, PHP with Composer and DuckDB, built for WebAssembly,
-  installed per project or at boot and run on the host.
+- **Tool packages** (`@webpodjs/tool-<name>`, `wpm`, `pod.tools`): git (with its hooks and remotes), curl, ripgrep,
+  jq, SQLite, coreutils, CPython, Pyodide's Python with pip, PostgreSQL (psql, pg_dump), Valkey, PHP with Composer and
+  DuckDB, built for WebAssembly, installed per project or at boot and run on the host.
 - **Previews**: each preview is the root of an origin of its own, so client-side routers see the guest's paths; a
   preview waits for a server that is starting instead of showing its first 503.
 - **Pods go on after their guest agent restarts**, the commands that were running ending with `AGENT_RESTARTED`.
@@ -57,6 +56,15 @@ above fd 2, TypeScript type stripping (node 22's), `/dev` (`null`, `zero`, `rand
 records other than A and AAAA through the relay, JSPI (`WebAssembly.Suspending`) where the browser has it,
 `module.syncBuiltinESMExports()`.
 
+### WASI and WASIX programs
+
+A wasm child of a host process (an executable WASI module, a tool package's command) runs on a light WASI runner, a
+Worker without node's lib: about 4 MB a process instead of 48, `git --version` in 25 to 48 ms instead of 255 to 320.
+Programs that import WASIX's `wasix_32v1` (abi `wasix-lite`, `docs/design/wasix-lite.md`) get processes there
+(`posix_spawn`, `waitpid`, pipes, signals and their handlers), sockets on the pod's network (TCP, UDP, unix sockets,
+the resolver), threads (wasi-threads, `futex`) and the files' x bits; `webpod.host.caps` says `wasixLite`, `spawn`,
+`net` and `threads`.
+
 ### Speed and memory
 
 CommonJS apps start faster (a module read in one round trip, lookups from directory listings), big ES modules
@@ -85,8 +93,9 @@ client, starts in `hostExec.memoryReserveMB` meanwhile).
 | `@webpodjs/tool-jq` | 1.8.2 | jq |
 | `@webpodjs/tool-sqlite` | 3.54.1 | sqlite3 |
 | `@webpodjs/tool-coreutils` | 0.13.0 (uutils) | coreutils and its commands |
-| `@webpodjs/tool-git` | 2.56.1 | git (local operations on the host) |
-| `@webpodjs/tool-cpython` | 3.15.2 | python3.15, cpython |
+| `@webpodjs/tool-git` | 2.56.1 | git (its local commands, hooks, aliases and remotes on the host) |
+| `@webpodjs/tool-curl` | 8.23.0 | curl (HTTP, HTTPS, FTP, WebSocket) |
+| `@webpodjs/tool-cpython` | 3.15.2 | python3.15, cpython (subprocess, sockets, ssl) |
 | `@webpodjs/tool-pyodide` | 314.0.8 (CPython 3.14.2) | python, python3, pip (needs JSPI) |
 | `@webpodjs/tool-postgres` | 19.0 (PGlite 0.6.1) | postgres, initdb, psql, pg_isready, pg_dump |
 | `@webpodjs/tool-valkey` | 9.1.1 | valkey-server, valkey-cli (and their redis- names) |
@@ -94,8 +103,7 @@ client, starts in `hostExec.memoryReserveMB` meanwhile).
 | `@webpodjs/tool-duckdb` | 1.4.3 (duckdb-wasm 1.32.0) | duckdb |
 
 The GPL packages' sources (git, PHP and their libraries) are in `mirrorange/webpod-tool-sources`, one directory per
-package version. *(pending)* With 0.3.0's wasix-lite runner come `@webpodjs/tool-git` 2.56.1-wp.2 (hooks,
-`!` aliases, stash and gc on the host) and `@webpodjs/tool-curl` 8.23.0.
+package version. git, curl and CPython are WASIX programs ("WASI and WASIX programs" above).
 
 How to install and pin them, where each runs, their commands, memory and limits: `docs/tools.md`.
 
@@ -127,7 +135,7 @@ How to install and pin them, where each runs, their commands, memory and limits:
 - **WebKit: a big project's build in host mode can pass the page's memory limit**: on WebKit (Playwright's, on Linux) a
   gatsby build on the host can take the page process past WebKit's 8 GB limit for an active page, which then is killed
   or stops. The memory is mostly the JavaScript heaps of the build's node processes' Workers (gatsby-worker, webpack,
-  sharp); being looked into *(pending)*.
+  sharp); being looked into for 0.3.x.
 - **Storage quotas**: WebKit (Safari, iOS, Playwright's on Linux) charges a file written through a sync access handle
   by its capacity, at least 1 MiB, then the next power of two above the furthest byte written, and gives nothing of a
   deleted file back until the page is closed. The FS Worker writes the workspace's and `$HOME`'s new files with
