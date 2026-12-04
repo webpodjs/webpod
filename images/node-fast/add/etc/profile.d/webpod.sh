@@ -1,5 +1,6 @@
 # wpm's launchers on a login shell's PATH as on the image's (images/<name>/env): /etc/profile sets
-# PATH anew, without them. $HOME/.webpod/bin goes before /usr/local/bin (after the node shim), bin-low last; each once.
+# PATH anew, without them. /root/.webpod/bin (root's $HOME, as the env's) goes before /usr/local/bin (after the node
+# shim), bin-low last; each once.
 _p=":$PATH:"
 case $_p in
 *:/root/.webpod/bin:*);;
