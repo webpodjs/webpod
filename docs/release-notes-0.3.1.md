@@ -17,11 +17,21 @@
   pools and `ThreadingHTTPServer` (`python -m http.server`), and Ctrl-C reaches a script that waits in a join.
 - **Less of WebKit's storage quota**: the data disk takes half of it, and npm's cache in `$HOME` keeps its packuments
   gzipped (nuxt's install: 618 MB of cache, 143 now); small files can go into packs (experimental, below).
+- **Less memory on WebKit**: the FS Worker no longer makes gigabytes of garbage before it collects (it got another copy
+  of the engine's memory with each of its devices): a gatsby build's page process peaked at 4.0 GB instead of 6.7 in
+  Linux WebKit, and Safari's and iOS's pods have the same fix.
 - **Host processes on WebKit**: sharp's threads are light threads (a gatsby build's live host Workers: 4 processes and
-  2 threads instead of 7 or 8 and 3), and an idle emscripten thread no longer stops the page's garbage collections.
+  2 threads instead of 7 or 8 and 3), its wasm build is compiled once a page, and an idle emscripten thread no longer
+  stops the page's garbage collections.
 
 ## Fixed
 
+- **WebKit: the FS Worker no longer makes gigabytes of garbage before it collects**: the SDK sent the engine's
+  memory (a `SharedArrayBuffer`, 1.7 GB with a 512 MB pod) with each of the FS Worker's attaches (the disks, the
+  workspace, the host shares) and `restore-memory`, and WebKit counts each copy a Worker gets in its heap, which it
+  then lets grow by about as much before it collects: up to 5 GB of garbage. Each Worker gets it once now (the pump
+  Worker of the console, agent and QMP channels too): a gatsby build's page process peaked at 4.0 GB (median of 4
+  runs, at most 4.6) instead of 6.7 (4.75 to 8.44 in 6 runs).
 - **Login shells**: the `node` and `node-fast` images' `/etc/profile.d/webpod.sh` puts `/root/.webpod/bin`
   and `bin-low` back on the `PATH` that Alpine's `/etc/profile` sets anew. A process started without a `user`
   (`pod.spawn`, `pod.exec`, `PodTerminal`) has root's `HOME`, `USER` and `LOGNAME` unless the image or the call
@@ -42,6 +52,10 @@
 
 ## Changed
 
+- **sharp's own wasm build is compiled once a page**: `@img/sharp-wasm32` (sharp 0.33 and later) gets the
+  page's shared Module of its file, as sharp 0.32's binding and the napi-rs substitutes do, and so do the Workers the
+  SDK boots ahead of processes (`hostExec.pool`), which got only the Modules compiled before them: a second process's
+  `require('sharp')` takes 220 ms instead of 440 in WebKit, 150 to 170 instead of 256 in Chromium.
 - **pnpm 12 on the host**: `@pnpm/wasm` of the same version, fetched on first use, for pnpm 12's executable,
   its wrapper's entry and corepack's pnpm; `WEBPOD_HOST_PNPM_WASM=0` runs the native executable in the guest, as
   0.3.0 did. It gets no `NODE_EXTRA_CA_CERTS` that is the pod's CA (with it, `@pnpm/wasm` refused to install).
@@ -81,10 +95,10 @@ is a Worker of the process (50 to 80 ms to start, about 5 MB in Chromium), and W
   the page stops answering. Seen with `gatsby build` in host mode, at about 8 GB. `sudo sysctl -w
   vm.max_map_count=1048576` avoids it. Safari (macOS, iOS) is not affected. Details:
 .
-- **WebKit: a big project's build in host mode can pass the page's memory limit**: in host mode `gatsby build` peaks
-  at 4.4 to 8.8 GB in Linux WebKit (Chromium: 2.6 GB); WebKit ends a page past 7 GB + 1 GB a page on machines with up
-  to 16 GB (15 GB + 1 GB above), which about one round in six reached. The memory is mostly the JavaScript heaps of
-  the build's node processes' Workers.
+- **WebKit: a big project's build in host mode takes about 4 GB**: `gatsby build` peaks at 3.4 to 4.6 GB of the
+  page's process in Linux WebKit (Chromium: 2.6 GB), mostly the JavaScript heaps of the build's node processes'
+  Workers. WebKit ends a page past 7 GB + 1 GB on machines with up to 16 GB (15 GB + 1 GB above), which 0.3.0's peaks
+  (4.4 to 8.8 GB) reached in about one round in six.
 - **A killed wasm program that computes without a call runs on**: WebKit's (Safari's, iOS's) `Worker.terminate()`
   does not stop a wasm loop that calls no import, so it keeps a CPU core until the page is closed; Chromium stops it
   after 2 s. Its parent sees the end at once.
