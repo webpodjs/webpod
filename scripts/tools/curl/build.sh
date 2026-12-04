@@ -40,6 +40,8 @@ mkdir -p "$PKG/licenses"
 cp "$src/COPYING" "$PKG/licenses/COPYING"
 cp "$ossl/LICENSE.txt" "$PKG/licenses/openssl-LICENSE.txt"
 cp "$zlib/LICENSE" "$PKG/licenses/zlib-LICENSE"
+# The package's complete source: what this fetched, curl's, OpenSSL's and zlib's release tarballs (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   nzlib=$WORK/zlib-native
   unpack https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 zlib-1.3.2.tar.gz "$nzlib"
