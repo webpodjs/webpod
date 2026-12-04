@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 // OPFS usage of a pod's npm install: a pod of a staged release (upgrade-check's stage.sh) in each browser's
-// persistent profile, host processes on, runs a command (default: npm install nuxt in /workspace/app), and says what
-// estimate() charges before, after, once the pod is disposed, after a reload and in the browser started again; the FS
-// Worker's workspace stats (objects written with createWritable or a sync access handle) and what OPFS holds, by
-// directory and by file size.
-//   node scripts/opfs-usage.mjs --stage <staged release> [--image node-fast] [--browsers webkit] [--cmd <sh>] [--out <json>]
+// persistent profile, host processes on, runs a command (default: npm install nuxt in /workspace/app) or steps, and says
+// what estimate() charges before, after each, once the pod is disposed, after a reload and in the browser started
+// again; the FS Worker's workspace stats (objects written with createWritable or a sync access handle) and what OPFS
+// holds, by directory and by file size.
+//   node scripts/opfs-usage.mjs --stage <staged release> [--image node-fast] [--browsers webkit] [--cmd <sh>]
+//        [--steps <json file>] [--out <json>]
+// --steps: [{ "label", "cmd", "offline"? }], one after the other in /workspace; "offline": registry.npmjs.org refused
+// meanwhile (the browser's requests to it aborted).
 import { chromium, firefox, webkit } from "@playwright/test";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +22,7 @@ const stage = resolve(opt("stage", ""));
 const image = opt("image", "node-fast");
 const browsers = opt("browsers", "webkit").split(",");
 const cmd = opt("cmd", "mkdir -p /workspace/app && cd /workspace/app && npm init -y > /dev/null && npm install --no-audit --no-fund nuxt 2>&1 | tail -3");
+const steps = opt("steps") ? JSON.parse(readFileSync(opt("steps"), "utf8")) : [{ label: "command", cmd }];
 const PORT = Number(process.env.PORT ?? 4183);
 const fixtures = fileURLToPath(new URL("../fixtures", import.meta.url));
 const handler = createStaticHandler({ roots: [fixtures, stage], sdkDist: join(stage, "sdk"), prefixes: { "/host-exec/dist": join(stage, "host-exec") } });
@@ -61,9 +65,18 @@ for (const name of browsers) {
     const ready = await page.evaluate(() => window.__ready);
     if (ready.error) throw new Error(ready.error + "\n" + ready.log);
     r.booted = await usage(page);
-    const t0 = Date.now();
-    r.out = await page.evaluate((c) => window.__sh(c), cmd);
-    r.ms = Date.now() - t0;
+    r.steps = [];
+    for (const st of steps) {
+      if (st.offline) await ctx.route(/^https:\/\/registry\.npmjs\.org\//, (route) => route.abort("internetdisconnected"));
+      const t0 = Date.now();
+      const out = await page.evaluate((c) => window.__sh(c + "; echo exit=$?"), st.cmd);
+      const s = { label: st.label, offline: !!st.offline, ms: Date.now() - t0, out: out.split("\n").slice(-6).join("\n"), usage: await usage(page) };
+      if (st.offline) await ctx.unroute(/^https:\/\/registry\.npmjs\.org\//);
+      r.steps.push(s);
+      console.log(`  ${name} ${st.label}${st.offline ? " (offline)" : ""}: ${Math.round(s.ms / 1000)} s, usage ${mb(s.usage)} MiB: ${JSON.stringify(s.out.slice(-300))}`);
+    }
+    r.out = r.steps.at(-1).out;
+    r.ms = r.steps.reduce((a, s) => a + s.ms, 0);
     r.after = await usage(page);
     r.stats = await page.evaluate(() => window.__fsStats?.().then((m) => m.workspace));
     await page.evaluate(() => window.__pod.dispose());

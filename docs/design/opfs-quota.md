@@ -20,8 +20,8 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
 2. **WebKit charges a file a sync access handle (SAH) wrote by its capacity, not its size**: at least 1 MiB, then the
    next power of two *above* the furthest byte written (1 MiB written in one call: 2 MiB; 4 MiB: 8 MiB), for as long as
    the page lives; truncating or removing it gives nothing back until the page is gone. `createWritable` files are
-   charged at their size. Chromium and Firefox charge bytes either way. (WebKit 27.2 on Linux and Safari 27.2 on macOS
-   alike; iOS still to be measured with the same page, below.)
+   charged at their size. Chromium and Firefox charge bytes either way. (WebKit 27.2 on Linux, Safari 27.2 on macOS,
+   iOS 26.0 and 18.6 alike.)
 3. **iOS 18 has no `createWritable`**, so every object goes through a SAH there. Modelled with WebKit's rule, nuxt's
    `node_modules` costs 1276 MB on iOS 18 against 211 MB of bytes, its npm cache 1475 MB against 631: **2.75 GB for
    an 841 MB install**; gatsby's `node_modules` (10954 objects past the inline budget) **11.9 GB for 442 MB**.
@@ -102,8 +102,10 @@ file, top-level (Linux, Playwright 1.65.1's Chromium and Firefox, WebKit 27.2):
 - **Safari 27.2 (macOS; otter)**: every row as WebKit's on Linux, `truncate(n - 1)` included; nothing given
   back while the page lives (614 MiB at its end), 0 once it is closed. Its quota is 78643 MiB top-level, 7864 MiB in a
   frame of another site.
-- **iOS 18.6, iOS 26.0**: to measure (§6). found the 1 MiB minimum on iOS; the numbers (iOS 18.6 4.4 times iOS
-  26.0's) fit iOS 18 having no `createWritable` and the same SAH rule.
+- **iOS 26.0, iOS 18.6 (the Simulators; otter)**: every SAH row as above, `truncate(n - 1)` included; iOS
+  26.0's `createWritable` costs bytes, iOS 18.6 has none (its "writable" rows: "no createWritable"); nothing given back
+  while the page lives, 0 once it is closed. Quota 39322 MiB top-level, 3932 MiB in a frame (a tenth, as Safari's).
+  The numbers (iOS 18.6 4.4 times iOS 26.0's) are iOS 18 having no `createWritable`.
 
 ## 3. Where an install's quota goes
 
@@ -178,6 +180,24 @@ What host processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`
 
 The guest's own npm (without host processes) keeps its cache on the data disk, which 1 and 3 would not reach.
 
+Measured with 1 (`feat/t359-npm-packuments`: `packages/host-exec/scripts/npm-patches.mjs`, appended to dev.6's npm
+tree), Chromium, a node-fast pod, `opfs-usage.mjs --steps` (`steps-npm.json`; "offline": the browser's requests to
+registry.npmjs.org aborted), MiB of the origin's usage after each step:
+
+| Step | Today | Packuments not kept |
+|---|---|---|
+| `npm install nuxt` in a new project | 1032, 90 s | **513**, 105 s |
+| `rm -rf node_modules && npm ci` | 1177 | 650 |
+| the same offline | 1223: works | 670: works |
+| `rm -rf node_modules && npm install` offline (the lockfile's packages) | 1226: works | 672: works |
+| another project, `npm install nuxt` offline | E502 (npm revalidates) | E502 |
+| the same with `--offline` | **works** (469 packages from the cache) | **ENOTCACHED** (no packument) |
+
+What changes: an install that must resolve packages (a new project, a new dependency) needs the network, even with
+`--offline`; a project's own lockfile installs (`npm ci`, `npm install` with nothing new) work offline as before, from
+the cached tarballs. Each such resolving install downloads the full packuments again (nuxt: 576 MB), where npm
+revalidated its cached ones. (The `rm -rf` steps' time is the guest's `rm` of 11,700 files over 9P: about 110 s.)
+
 ### 5.2 The data disk's chunks presized (WebKit)
 
 `OpfsChunkedDevice` makes a chunk file at its first write; the write that reaches the chunk's end (4 MiB) makes WebKit
@@ -224,13 +244,14 @@ The image chunk cache and the snapshot chunks are content-addressed 256 KiB file
 WebKit where it exists; on iOS 18 they cost 1 MiB each too, but a root image's chunks are read far less than a
 project's files are written. The chunk cache taking the quota a pod's files need is the 0.3.0 Known issue.
 
-## 6. To measure on Safari and iOS
+## 6. The probe on Safari and iOS
 
-The rules above are WebKit 27.2's on Linux and Safari 27.2's. The same page on the iOS Simulators, each with its website data removed first:
+Measured (§2): Safari 27.2, iOS 26.0 and 18.6. To measure
+again, each with its website data removed first:
 
 ```sh
 cd packages/e2e/fixtures && python3 -m http.server 4190
-# Safari on the iOS 18.6 and iOS 26.0 Simulators (and Safari 27.2: done):
+# Safari 27.2, and Safari on the iOS 18.6 and iOS 26.0 Simulators:
 # http://127.0.0.1:4190/opfs-quota/index.html (top-level)
 # http://127.0.0.1:4190/opfs-quota/index.html?frame (a frame on localhost:4190: another site)
 # then, the page closed, http://127.0.0.1:4190/opfs-quota/index.html?usage (and ?usage-frame): what is left
@@ -242,7 +263,7 @@ whether "truncate(4 MiB - 1)" costs 4 MiB, and whether "given back" stays 0.
 
 ## 7. Order
 
-1. 5.1 (npm's packuments): host-exec's npm tree, measured with `opfs-usage.mjs` on the three browsers.
-2. 5.2 (presized data disk chunks): Safari 27.2 has the rule (§2); iOS's to confirm (§6).
+1. 5.1 (npm's packuments, 0.3.1): `feat/t359-npm-packuments`, measured on Chromium (above).
+2. 5.2 (presized data disk chunks, 0.3.1): `fix/t359-data-chunk-capacity`; Safari and iOS have the rule (§2).
 3. 5.3 (packs), with its format version and the upgrade check's rollback phase, after 1 and 2 show what is left on
    iOS 18.
