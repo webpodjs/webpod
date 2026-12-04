@@ -644,13 +644,14 @@ export class HostExecController implements HostExecSide {
    */
   async _reloadTables(): Promise<void> {
     const home = this.#o.env?.HOME ?? DEFAULT_ENV.HOME;
-    const files = ["/etc/webpod/host-exec.json", `${home}/.cache/webpod/host-exec-fallback.json`];
+    const learned = `${home}/.cache/webpod/host-exec-fallback.json`;
+    const files = ["/etc/webpod/host-exec.json", learned];
     const all = new Set<string>();
-    for (const [i, f] of files.entries()) {
+    for (const f of files) {
       try {
         const t = JSON.parse(await this.#backend.fs.readFile(f, "utf8")) as { guest?: unknown };
         // (the learned table's corepack does not count: a pod may have learned it before)
-        if (Array.isArray(t.guest)) for (const g of t.guest) if (typeof g === "string" && !(i === 1 && NOT_LEARNED.has(g))) all.add(g);
+        if (Array.isArray(t.guest)) for (const g of t.guest) if (typeof g === "string" && !(f === learned && NOT_LEARNED.has(g))) all.add(g);
       } catch {
         // no table there
       }
