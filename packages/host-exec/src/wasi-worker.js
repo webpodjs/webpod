@@ -15,8 +15,8 @@
 // Its stop (boot's: an Int32 the controller sets before it terminates this Worker) ends the program at its next
 // call or in its wait, nothing more of it seen: Chromium lets a Worker that does not return to its event loop run 2 s
 // after terminate(). On WebKit, which does not end a terminated Worker's wasm loop at all, in its loops too: its module
-// is rewritten so (wasm-stop.js: pollsOn). The program runs holding its process's Web Lock (proc-lock.js): the end of a killed process is
-// seen once the lock is free (its owner's kill, wasix-proc.js's).
+// is rewritten so (wasm-stop.js: pollsOn). The program runs holding its process's Web Lock (proc-lock.js): the
+// end of a killed process is seen once the lock is free (its owner's kill, wasix-proc.js's).
 // What it writes to a pipe nobody reads any more ends it with SIGPIPE, as the kernel's default action. A trap
 // (unreachable: wasi-libc's abort(), a Rust panic) is SIGABRT. A module that cannot be instantiated here (imports
 // other than WASI preview1's and wasix-lite's: threads, the rest of WASIX) falls back: the guest runs the command
