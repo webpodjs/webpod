@@ -219,6 +219,26 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
   expect(runs.submodule.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand submodule runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
+//: a tool's stdin piped from the guest's shell. The wasix-lite tools' launchers (git wp.2, curl, cpython wp.2) run
+// the wasm in a child process with the stdin they inherit; the guest's pipe comes when a reader asks for it (the shim's
+// stdin-want), which such a child did not: it waited for good. (wp.1's preview1 tools ran in the launcher's own process.)
+const onNpm = async (name: string) => !npm || (await fetch(NPM_REGISTRY + '@webpodjs%2ftool-' + name + '/latest')).ok;
+for (const [tool, cmd, want] of [
+  ['git', 'echo hello | git hash-object --stdin', 'ce013625030ba8dba906f756967f9e9ca394464a\n'],
+  ['curl', "printf 'from stdin' | curl -sS -T - file:///tmp/t361.txt && cat /tmp/t361.txt", 'from stdin'],
+] as const) {
+  test(`${tool}: its stdin piped from the guest's shell`, async ({ page }) => {
+    skipUnless(tool);
+    test.skip(!(await onNpm(tool)), `@webpodjs/tool-${tool} is not on npm yet`);
+    test.setTimeout(300_000);
+    const { sh, install } = await bootPod(page);
+    await install(tool);
+    const r = await sh(cmd);
+    console.log(tool, JSON.stringify(r));
+    expect(r).toEqual({ code: 0, out: want });
+  });
+}
+
 //: a script's loop of git commands, a host process each. Each one's session with the FS Worker took its rings with
 // it, but a wait on them left pending kept them, and Chromium had no room for an ArrayBuffer at about the 900th: that
 // git ran in the guest, which has none.
