@@ -299,26 +299,31 @@ fn glob(pattern: &str, path: &str) -> bool {
     m(pattern.as_bytes(), path.as_bytes())
 }
 
+/// Patterns of the learned table that do not count (the SDK learns them no more): corepack's
+/// \`enable\` falls back, writing the image's /usr/local/bin, while its package managers run on the host.
+const NOT_LEARNED: &[&str] = &["corepack"];
+
 /// The fallback tables ({ "guest": [pattern] }): the image's, the project's, the learned one. A
 /// pattern with a \`/\` is a glob on the entry's real path, one without names its package or file;
 /// \`@scope/name\` is a package too (the SDK learns scoped packages so).
 fn listed(script: &str, root: &Path, home: Option<&str>) -> Option<String> {
     let mut tables = vec![
-        root.join("etc/webpod/host-exec.json"),
-        root.join("workspace/.webpod/host-exec.json"),
+        (root.join("etc/webpod/host-exec.json"), false),
+        (root.join("workspace/.webpod/host-exec.json"), false),
     ];
     if let Some(home) = home {
-        tables.push(
+        tables.push((
             root.join(home.trim_start_matches('/'))
                 .join(".cache/webpod/host-exec-fallback.json"),
-        );
+            true,
+        ));
     }
     let pkg = package_of(script);
     let file = Path::new(script)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    for t in tables {
+    for (t, learned) in tables {
         let Ok(text) = std::fs::read_to_string(&t) else {
             continue;
         };
@@ -330,6 +335,7 @@ fn listed(script: &str, root: &Path, home: Option<&str>) -> Option<String> {
             .into_iter()
             .flatten()
             .filter_map(|p| p.as_str())
+            .filter(|p| !(learned && NOT_LEARNED.contains(p)))
         {
             let scoped = p.starts_with('@') && p.matches('/').count() == 1;
             let hit = if p.contains('/') && !scoped {
@@ -746,6 +752,36 @@ mod tests {
         assert!(listed("/workspace/node_modules/next/dist/bin/next", &root, None).is_some());
         assert!(listed("/workspace/tools/gen.js", &root, None).is_some());
         assert!(listed("/workspace/app.js", &root, None).is_none());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// The learned table's corepack does not count; the project's table naming it does.
+    #[test]
+    fn learned_corepack_does_not_count() {
+        let root = std::env::temp_dir().join(format!("webpod-shim-learned-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("root/.cache/webpod")).unwrap();
+        std::fs::write(
+            root.join("root/.cache/webpod/host-exec-fallback.json"),
+            r#"{ "guest": ["corepack", "vitest"] }"#,
+        )
+        .unwrap();
+        let corepack = "/usr/local/lib/node_modules/corepack/dist/pnpm.js";
+        assert!(listed(corepack, &root, Some("/root")).is_none());
+        assert!(
+            listed(
+                "/workspace/node_modules/vitest/vitest.mjs",
+                &root,
+                Some("/root")
+            )
+            .is_some()
+        );
+        std::fs::create_dir_all(root.join("workspace/.webpod")).unwrap();
+        std::fs::write(
+            root.join("workspace/.webpod/host-exec.json"),
+            r#"{ "guest": ["corepack"] }"#,
+        )
+        .unwrap();
+        assert!(listed(corepack, &root, Some("/root")).is_some());
         std::fs::remove_dir_all(root).ok();
     }
 

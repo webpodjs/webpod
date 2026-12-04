@@ -174,7 +174,7 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
@@ -1278,6 +1278,8 @@ async function boot(m) {
       const got = host.wasmPackage(sub.pkg, sub.version);
       host.trace("script", host.argv[sub.index] + " -> " + (got.dir ? sub.pkg + "@" + sub.version + " " + (sub.bin ?? "(nothing)") : got.reason));
       if (got.dir) host.argv = sub.bin ? [...host.argv.slice(0, sub.index), got.dir + "/" + sub.bin, ...host.argv.slice(sub.index + 1)] : [host.argv[0], "-e", ""];
+      // (process.env is host.env: what the substitute is not to see goes)
+      if (got.dir) dropEnv(sub.dropEnv, host.env, true);
     }
     mark("node");
     // A thread: with its lock (host.terminateThread), not at all if its parent took it first (terminated before this).

@@ -9,8 +9,7 @@
   "env": {
    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
    "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
-   "npm_config_update_notifier": "false",
-   "WEBPOD_HOST_PNPM_WASM": "1"
+   "npm_config_update_notifier": "false"
   }
  },
  {
@@ -23,8 +22,7 @@
   "env": {
    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
    "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
-   "npm_config_update_notifier": "false",
-   "WEBPOD_HOST_PNPM_WASM": "1"
+   "npm_config_update_notifier": "false"
   },
   "compare": "code"
  },
@@ -37,8 +35,7 @@
   "env": {
    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
    "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
-   "npm_config_update_notifier": "false",
-   "WEBPOD_HOST_PNPM_WASM": "1"
+   "npm_config_update_notifier": "false"
   }
  },
  {
@@ -52,9 +49,24 @@
   "env": {
    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
    "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
-   "npm_config_update_notifier": "false",
-   "WEBPOD_HOST_PNPM_WASM": "1"
+   "npm_config_update_notifier": "false"
   },
   "compare": "code"
+ },
+ {
+  "name": "pnpm12-bin-link",
+  "args": [
+   "/usr/local/bin/pnpm",
+   "--version"
+  ],
+  "nativeArgs": [
+   "$COREPACK/dist/pnpm.js",
+   "--version"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
  }
 ]

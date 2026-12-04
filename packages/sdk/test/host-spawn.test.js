@@ -224,6 +224,33 @@ test("learned: a script started through a symlink (node_modules/.bin) by its pac
   }
 });
 
+test("learned: not corepack, whose enable writes the image's bin while its package managers run on the host", { skip }, async () => {
+  const t = await setup();
+  try {
+    const table = join(t.env.HOME, ".cache/webpod/host-exec-fallback.json");
+    mkdirSync(join(t.ws, "node_modules/corepack/dist"), { recursive: true });
+    writeFileSync(join(t.ws, "node_modules/corepack/dist/corepack.js"), "");
+    const fallback = { ...t.env, MOCK_ACTIONS: JSON.stringify([["fallback", "writing /usr/local/bin/pnpm, outside the host's shares, is not supported in host mode", true]]) };
+    let r = await t.sh("node node_modules/corepack/dist/corepack.js enable", { env: fallback });
+    assert.deepEqual([r.stdout, r.code], ["guest node: node_modules/corepack/dist/corepack.js enable\n", 3]);
+    // Not learned: the next one asks the host again.
+    const before = t.workers.made.length;
+    r = await t.sh("node node_modules/corepack/dist/corepack.js pnpm --version", { env: { ...t.env, MOCK_ACTIONS: JSON.stringify([["out", 1, "on the host"]]) } });
+    assert.deepEqual([r.stdout, r.code], ["on the host", 0]);
+    assert.ok(t.workers.made.length > before);
+    assert.equal(existsSync(table), false);
+    // One a pod learned before is not read (the shim's preflight, the SDK's table): on the host still.
+    mkdirSync(join(t.env.HOME, ".cache/webpod"), { recursive: true });
+    writeFileSync(table, JSON.stringify({ guest: ["corepack"] }));
+    const again = t.workers.made.length;
+    r = await t.sh("node node_modules/corepack/dist/corepack.js pnpm --version", { env: { ...t.env, MOCK_ACTIONS: JSON.stringify([["out", 1, "on the host"]]) } });
+    assert.deepEqual([r.stdout, r.code], ["on the host", 0]);
+    assert.ok(t.workers.made.length > again);
+  } finally {
+    await t.close();
+  }
+});
+
 test("signals: a handler gets them, else the default action kills the process", { skip }, async () => {
   const t = await setup();
   try {

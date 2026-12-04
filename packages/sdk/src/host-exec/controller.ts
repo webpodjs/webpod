@@ -8,7 +8,7 @@ import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
-import { ShimBridge, treeRoots } from "./shim.js";
+import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
 // ended this long for its drain (#endThread).
@@ -646,10 +646,11 @@ export class HostExecController implements HostExecSide {
     const home = this.#o.env?.HOME ?? DEFAULT_ENV.HOME;
     const files = ["/etc/webpod/host-exec.json", `${home}/.cache/webpod/host-exec-fallback.json`];
     const all = new Set<string>();
-    for (const f of files) {
+    for (const [i, f] of files.entries()) {
       try {
         const t = JSON.parse(await this.#backend.fs.readFile(f, "utf8")) as { guest?: unknown };
-        if (Array.isArray(t.guest)) for (const g of t.guest) if (typeof g === "string") all.add(g);
+        // (the learned table's corepack does not count: a pod may have learned it before)
+        if (Array.isArray(t.guest)) for (const g of t.guest) if (typeof g === "string" && !(i === 1 && NOT_LEARNED.has(g))) all.add(g);
       } catch {
         // no table there
       }

@@ -483,6 +483,13 @@ export function treeRoots(tree: SharedArrayBuffer | ArrayBuffer | undefined, exe
 }
 
 /**
+ * Packages a fallback of one of their commands does not send to the guest for good: corepack's `enable` writes its shims
+ * to the image's /usr/local/bin, outside the host's shares, while the package managers it runs, its pnpm and yarn
+ * shims too, run on the host.
+ */
+export const NOT_LEARNED: ReadonlySet<string> = new Set(["corepack"]);
+
+/**
  * Adds the entry's pattern to the shim user's learned fallback table (written by that user in the guest, not the agent's
  * root).
  */
@@ -492,6 +499,7 @@ async function learn(c: HostExecController, m: HostSpawnMsg, entry: string): Pro
   const file = `${home}/.cache/webpod/host-exec-fallback.json`;
   const backend = c._backend();
   const pattern = fallbackPattern(await realEntry(backend.fs, entry));
+  if (NOT_LEARNED.has(pattern)) return;
   let table: { guest?: unknown } = {};
   try {
     table = JSON.parse(await backend.fs.readFile(file, "utf8"));

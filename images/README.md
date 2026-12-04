@@ -8,7 +8,7 @@
 | `python` | `python:3.12-alpine` | Python 3.12, pip, venv |
 
 Each `<name>/source` pins an OCI image by digest; an optional `<name>/add/` tree is layered on
-top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node`. Optional files beside it:
+top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node` and `node-fast`. Optional files beside it:
 `<name>/env` (`KEY=VALUE` lines over the image's environment, `webpod-build build --env`: `node` and
 `node-fast` put wpm's `/root/.webpod/bin` and `bin-low` in `PATH`), `<name>/wpm` (the image carries wpm:
 `packages/host-exec/dist/wpm` at `/usr/local/lib/node_modules/@webpodjs/wpm`, built first with `npm run

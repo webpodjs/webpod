@@ -73,7 +73,9 @@ if has images; then
     pack "$dir" "$out/webpod-image-$name-$version.tar.zst"
   done
   # npm's tree for host processes: the node image's npm and corepack, the guest's versions, with
-  # their links in /usr/local/bin (corepack enable finds its install directory by them), and its wpm.
+  # their links in /usr/local/bin (corepack enable finds its install directory by them; its pnpm and pnpx shims, which
+  # node and node-fast have, so that the host runs them and `corepack enable pnpm` has nothing to write), and its
+  # wpm.
   if [ -f "$work/node/root.erofs" ]; then
     fsck.erofs --extract="$work/node-root" --preserve-perms --no-preserve-owner "$work/node/root.erofs" > /dev/null
     r="$work/node-root/usr/local"
@@ -81,6 +83,7 @@ if has images; then
       "$r/lib/node_modules/corepack" /usr/local/lib/node_modules/corepack \
       "$r/lib/node_modules/@webpodjs/wpm" /usr/local/lib/node_modules/@webpodjs/wpm \
       "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack "$r/bin/wpm" /usr/local/bin/wpm \
+      "$r/bin/pnpm" /usr/local/bin/pnpm "$r/bin/pnpx" /usr/local/bin/pnpx \
       "$out/webpod-npm-tree-$version.bin"
     # npm's changes for host processes (packages/host-exec/scripts/npm-patches.mjs: packuments kept gzipped in its
     # cache), after npm's own files, which they replace
