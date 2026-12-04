@@ -19,13 +19,13 @@ const SLICE_NS = 100_000_000n; // 100 ms, as waitGC's slices
 const YIELD_MS = 50;
 export const MARK = "webpod.gc-wait";
 
-const leb = (b, p) => { let r = 0, s = 0, x; do { x = b[p++]; if (s < 35) r |= (x & 0x7f) << s; s += 7; } while (x & 0x80); return [r >>> 0, p]; };
-const skipLeb = (b, p) => { while (b[p++] & 0x80); return p; };
-const uleb = (n) => { const o = []; do { let x = n & 0x7f; n >>>= 7; if (n) x |= 0x80; o.push(x); } while (n); return o; };
+export const leb = (b, p) => { let r = 0, s = 0, x; do { x = b[p++]; if (s < 35) r |= (x & 0x7f) << s; s += 7; } while (x & 0x80); return [r >>> 0, p]; };
+export const skipLeb = (b, p) => { while (b[p++] & 0x80); return p; };
+export const uleb = (n) => { const o = []; do { let x = n & 0x7f; n >>>= 7; if (n) x |= 0x80; o.push(x); } while (n); return o; };
 const sleb64 = (n) => { const o = []; for (;;) { const x = Number(n & 0x7fn); n >>= 7n; if ((n === 0n && !(x & 0x40)) || (n === -1n && x & 0x40)) { o.push(x); return o; } o.push(x | 0x80); } };
 
 // The end of the instruction at p, or -1 for one this reader does not know.
-function skip(b, p) {
+export function skip(b, p) {
   const op = b[p++];
   const memarg = (q) => { const [a, q2] = leb(b, q); q = skipLeb(b, q2); return a & 0x40 ? skipLeb(b, q) : q; };
   const blocktype = (q) => (b[q] === 0x40 || (b[q] >= 0x6f && b[q] <= 0x7f && b[q] !== 0x72 && b[q] !== 0x73) ? q + 1 : b[q] === 0x63 || b[q] === 0x64 ? skipLeb(b, q + 1) : skipLeb(b, q));
