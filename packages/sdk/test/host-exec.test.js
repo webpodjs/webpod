@@ -17,7 +17,8 @@ function hostWorkers(workerData) {
   const create = () => {
     const w = new Worker(new URL(`./fixtures/${WORKER}`, import.meta.url), { workerData });
     // sent: the types of the messages the controller posted to it
-    const adapter = { onmessage: null, onerror: null, sent: [], postMessage: (m, t) => (adapter.sent.push(m?.type), w.postMessage(m, t)), terminate: () => ((adapter.terminated = true), void w.terminate()) };
+    // (boot: its boot message)
+    const adapter = { onmessage: null, onerror: null, sent: [], postMessage: (m, t) => (adapter.sent.push(m?.type), m?.type === "boot" && (adapter.boot = m), w.postMessage(m, t)), terminate: () => ((adapter.terminated = true), void w.terminate()) };
     w.on("message", (data) => adapter.onmessage?.({ data }));
     w.on("error", (e) => adapter.onerror?.({ message: e.message }));
     made.push(adapter);
@@ -607,6 +608,11 @@ test("wasm children: runner wasi is a Worker of wasi-worker.js next to workerUrl
   assert.equal(child.code, 3);
   assert.deepEqual(JSON.parse(child.stdout), { wasm: "/workspace/t.wasm", wasi: null, sources: false, net: false });
   assert.deepEqual(urls, ["https://hx.test/host-exec/worker.js", "https://hx.test/host-exec/wasi-worker.js"]);
+  // Its stop, set before it is terminated; a node Worker has none.
+  assert.equal(workers.made[0].boot.stop, undefined);
+  assert.ok(workers.made[1].boot.stop instanceof SharedArrayBuffer);
+  await until(() => workers.made[1].terminated);
+  assert.equal(new Int32Array(workers.made[1].boot.stop)[0], 1);
   await pod.dispose();
 });
 
