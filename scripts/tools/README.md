@@ -126,8 +126,7 @@ ports are the pod's).
   futex waits are in slices of 100 ms, between two a `sched_yield` where the runner gives the thread its signals, and a
   wait in which a handler ran answers EINTR (`sem_wait`'s), as on Linux; wasix-include's `<unistd.h>` says
   `_POSIX_SEMAPHORES`, which wasi-libc's leaves out, so that what looks for it (CPython's locks) waits on semaphores
-  (docs/design/wasix-lite.md §2.4).
-  CPython's threads build, for its evaluation: `CPYTHON_THREADS=1 scripts/tools/build.sh cpython <out>`.
+  (docs/design/wasix-lite.md §2.4). CPython is the threads build.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.
 

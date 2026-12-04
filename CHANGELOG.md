@@ -6,6 +6,16 @@ every commit.
 
 ## Unreleased
 
+### Added
+
+- **Tool packages: CPython's threads**: `@webpodjs/tool-cpython` 3.15.2-wp.3 is CPython's
+  wasm32-wasip1-threads build: `threading`, `queue`, `concurrent.futures`' thread pools, `socketserver`'s
+  `ThreadingMixIn` and `http.server`'s `ThreadingHTTPServer` (`python -m http.server`), a thread's sockets,
+  subprocesses and files the process's. A thread is a Worker of the process on its shared memory (50–80 ms to start,
+  about 5 MB of the page in Chromium); Ctrl-C and `kill` reach a script that waits in a join, a lock or a queue
+  (below). It needs host mode's `threads` (0.3.0's); with threads every file call goes through the process's Worker,
+  and WebKit starts it in about 0.8 s, 0.165 s more than wp.2 (Chromium and Firefox as before).
+
 ### Changed
 
 - **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
