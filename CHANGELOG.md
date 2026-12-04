@@ -711,6 +711,17 @@ every commit.
   its inherited stdin (`spawnSync(..., { stdio: 'inherit' })` or `spawn`, a node or wasm child). Such a child now asks
   for it too, through its parent (spawn) or the controller (spawnSync), a WASIX program's children as well.
 
+- **Host processes: a rename while other processes change the tree moves the file it names**: the 9P
+  client looked the destination's directory up while it held the source's from its directory cache, and when another
+  process had changed the tree meanwhile (any change: another npm install on the same cache) that lookup dropped the
+  cache, the source directory's fid with it, which the walk to the destination's directory then took: the rename looked
+  its source up in the destination's directory. It failed with ENOENT (npm's `EEXIST` for `rename
+  …/_cacache/tmp/…`: cacache reports any failed rename so; two npm installs at once on one cache), or, the destination
+  there already, "succeeded" without moving anything. A fid the cache lets go while a call holds it is now clunked once
+  the call is done with it. An `open()` with `O_CREAT` and without `O_EXCL` (`appendFile`) that found the file another
+  process made between its lookup and its create failed with EEXIST; it opens that file now, as open(2) does. 0.2.6
+  had both.
+
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
   `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel
