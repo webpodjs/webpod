@@ -133,6 +133,11 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
 - 0.2.x's host processes have a race on their stdin: a child that reads its stdin synchronously (`fs.readSync(0)`,
   `node:wasi`, a WASI program) and whose stdin ends right after its last write (`child.stdin.end(data)`) can, rarely,
   wait for good. 0.3.0's pipes see that end within 100 ms.
+- 0.2.x's host processes could get a file operation wrong while another process changed the same tree: a
+  `rename()` from one directory to another then failed with `ENOENT` or `EBADF`, or, where the target directory had a
+  file of the source's name, reported success having renamed that file, not the source; an `open()` with `O_CREAT` but
+  not `O_EXCL` could fail with `EEXIST`. Two npm installs at once in one pod failed so (`EEXIST` and `ENOENT` renaming
+  in `~/.npm/_cacache`). 0.3.0's do them right.
 
 ## Going back to 0.2.4
 
