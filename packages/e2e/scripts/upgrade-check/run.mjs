@@ -148,7 +148,8 @@ async function phase(label, ctx, b, rec, ephemeral) {
     // nf: node-fast, host mode (its host shares), as webpodexec.top's fast mode
     await check("nf: boot", () => boot(page, { rel, pod: "nf", image: "node-fast", boot: true, host: true, net: true }), booted(label === "A" ? "snapshot" : "cold"));
     if (label === "A") await check("nf: writes", () => sh(page, "mkdir -p /var/lib/upg /root/.cache/webpod && echo nf-A > /workspace/nf.txt && echo nfd-A > /var/lib/upg/nf.txt && echo nfh-A > /root/nf.txt && printf '{\"guest\":[\"upgrade-check/bin/x.js\"]}\\n' > /root/.cache/webpod/host-exec-fallback.json && sync && echo ok"), is("ok\n"));
-    await check("nf: files", () => sh(page, "cat /workspace/nf.txt /var/lib/upg/nf.txt /root/nf.txt /root/.cache/webpod/host-exec-fallback.json; cat /var/lib/upg/nf2.txt 2>/dev/null || echo no-nf2"), is(`nf-A\nnfd-A\nnfh-A\n{"guest":["upgrade-check/bin/x.js"]}\n${label === "C" ? "nfd-B" : "no-nf2"}\n`));
+    // (B's nfd-B is gone in C when B's restore of nfs1 restored: the same node-fast image in both)
+    await check("nf: files", () => sh(page, "cat /workspace/nf.txt /var/lib/upg/nf.txt /root/nf.txt /root/.cache/webpod/host-exec-fallback.json; cat /var/lib/upg/nf2.txt 2>/dev/null || echo no-nf2"), is(`nf-A\nnfd-A\nnfh-A\n{"guest":["upgrade-check/bin/x.js"]}\n${label === "C" && !SAME_IMAGE["node-fast"] ? "nfd-B" : "no-nf2"}\n`));
     await check("nf: node from the guest shell (recorded)", () => sh(page, "node -p 'process.versions.node' 2>&1; echo PATH=$PATH; command -v wpm || echo no-wpm"));
     if (label === "A") await check("nf: snapshots.take nfs1", () => page.evaluate(() => window.__pod.snapshots.take("nfs1").then((i) => i.name)), is("nfs1"));
     if (label === "B") await check("nf: B writes", () => sh(page, "echo nfd-B > /var/lib/upg/nf2.txt && sync && echo ok"), is("ok\n"));
