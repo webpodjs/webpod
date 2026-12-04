@@ -340,7 +340,7 @@ if (args[0] === "--serve") {
   const STUCK_MS = 60_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const resultsOf = async (page) => {
     for (let quiet = 0, t0 = Date.now(); Date.now() - t0 < 30 * 60 * 1000; ) {
-      const r = await Promise.race([page.evaluate(() => window.results), sleep(10_000).then(() => undefined)]);
+      const r = await Promise.race([page.evaluate(() => window.results ?? null), sleep(10_000).then(() => undefined)]);
       if (r === undefined) { if ((quiet += 10_000) >= STUCK_MS) return undefined; continue; }
       if (r !== null) return r;
       quiet = 0;
