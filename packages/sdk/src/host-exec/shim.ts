@@ -144,6 +144,10 @@ class ShimProcess {
         return this.#end();
       }
       this.#worker = w;
+      // (its children that inherit its stdin ask for it here too)
+      w.stdinWant = (bytes) => {
+        if (this.#state === "running" && !this.#exit) this.#want(bytes);
+      };
     } catch (e) {
       if (this.#state === "starting" && !this.#exit) this.#fallback(`host start failed: ${(e as Error).message}`);
       else this.#end();

@@ -704,6 +704,13 @@ every commit.
   (vite ready 3.2–3.7 s, 0.2.6's 1.9–2.2 s). Those are evaluated as `node_modules`' are now (2.2–2.9 s), and so are
   wpm's packages' node scripts (`$HOME/.webpod/pkgs`: tool-git's `git-remote-https` right after `wpm install git`).
 
+- **Host processes: a child of the guest shell's command reads the stdin it inherited**: the guest
+  shim hands a host process its stdin as it reads it (stdinDemand), and a host child that inherited that stdin never
+  asked for it: `echo abc | python3.15 -c 'import sys; print(sys.stdin.read())'` with tool-cpython 3.15.2-wp.2 waited
+  for good (a wasix-lite tool's launcher runs it as a `spawnSync` child), and so did a node program's child that reads
+  its inherited stdin (`spawnSync(..., { stdio: 'inherit' })` or `spawn`, a node or wasm child). Such a child now asks
+  for it too, through its parent (spawn) or the controller (spawnSync), a WASIX program's children as well.
+
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
   `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel
