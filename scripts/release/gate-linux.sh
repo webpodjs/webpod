@@ -21,7 +21,8 @@
 #                spec but nodefast's and those of their own items (tools-pod, preview-sandbox), and but the published
 #                boot snapshot case (bsnap)
 #   nodefast     the specs that need node in the guest, node-fast as images/base: guest-arith, pod-tabs, header-bytes,
-#                host-exec, pod-dns, host-listen, curl-pod, cpython-pod (those the tree has)
+#                host-exec (and -loops), pod-dns, host-listen, curl-pod and cpython-pod (those the tree has; their
+#                packages as tools-local's, staged by scripts/stage-tool.sh)
 #   tools-local  tools-pod.spec on tool tarballs: toolbuild's, else GATE_TOOLS', else npm's latest (the loop apart)
 #   tools-npm    tools-pod.spec from registry.npmjs.org (WEBPOD_E2E_TOOLS_NPM=1): the published packages
 # loop tools-pod.spec's 1000 git rev-parse in a guest shell's loop
@@ -120,7 +121,8 @@ tool_pkgs() {
       [ -n "$d" ] && f=$(ls "$d"/webpodjs-tool-"$tool"-[0-9]*.tgz 2>/dev/null | tail -1) && [ -n "$f" ] && from=$d && break
     done
     if [ -z "$f" ]; then
-      (cd "$out/npm-tools" && npm pack -s "@webpodjs/tool-$tool" > /dev/null) || return 1
+      # (a tool npm has not got at all, toolbuild's not built: its cases skip, "no <tool> package")
+      (cd "$out/npm-tools" && npm pack -s "@webpodjs/tool-$tool" > /dev/null) || { echo "$tool none" >> "$p/from.txt"; continue; }
       f=$(ls "$out/npm-tools"/webpodjs-tool-"$tool"-[0-9]*.tgz | tail -1) from=$out/npm-tools
     fi
     cp "$f" "$p/" && echo "$(basename "$f") $from" >> "$p/from.txt"
@@ -254,7 +256,7 @@ e2e_run() {
 }
 
 # The specs whose pods need node in the guest (node-fast as images/base): nodefast's; e2e runs the others on base.
-NODEFAST_SPECS="guest-arith pod-tabs header-bytes host-exec pod-dns host-listen curl-pod cpython-pod"
+NODEFAST_SPECS="guest-arith pod-tabs header-bytes host-exec host-exec-loops pod-dns host-listen curl-pod cpython-pod"
 
 # (the published boot snapshot case needs base's snapshot made with --data 256: bsnap)
 item_e2e() {
@@ -275,6 +277,15 @@ item_e2e() {
 }
 
 item_nodefast() {
+  stage_assets && use_assets_host_exec || { record nodefast fail "staging failed" "$out/stage.log"; return; }
+  # curl-pod's and cpython-pod's package, <root>/<tool>/tool.tgz (scripts/stage-tool.sh): tool_pkgs' (toolbuild's)
+  for t in curl cpython; do
+    [ -f "$e2e/tests/$t-pod.spec.ts" ] && [ -f "$e2e/scripts/stage-tool.sh" ] || continue
+    tool_pkgs || { record nodefast fail "staging the tool packages failed" "$out/stage-tools.log"; return; }
+    f=$(ls "$out"/tool-pkgs/webpodjs-tool-"$t"-[0-9]*.tgz 2>/dev/null | tail -1)
+    if [ -n "$f" ]; then sh "$e2e/scripts/stage-tool.sh" "$t" "$f" "$out/roots/nf" > /dev/null; note="${note:+$note, }$t-pod on $(basename "$f")"
+    else note="${note:+$note, }no $t package for $t-pod"; fi
+  done
   specs=
   for n in $NODEFAST_SPECS; do [ -f "$e2e/tests/$n.spec.ts" ] && specs="$specs tests/$n.spec.ts"; done
   # shellcheck disable=SC2086
@@ -325,7 +336,7 @@ item_toolbuild() {
 }
 
 # where tool_pkgs took the packages from: "3 built here, 8 npm" (tool-pkgs/from.txt)
-tools_from() { awk -v b="$out/toolbuild/out" -v g="${GATE_TOOLS:-}" '{ k = $2 == b ? "built here" : $2 == g ? "GATE_TOOLS" : "npm"; n[k]++ } END { s = ""; for (k in n) s = s (s ? ", " : "") n[k] " " k; print s }' "$out/tool-pkgs/from.txt"; }
+tools_from() { awk -v b="$out/toolbuild/out" -v g="${GATE_TOOLS:-}" '{ k = $2 == b ? "built here" : $2 == g ? "GATE_TOOLS" : $2 == "none" ? "missing" : "npm"; n[k]++ } END { s = ""; for (k in n) s = s (s ? ", " : "") n[k] " " k; print s }' "$out/tool-pkgs/from.txt"; }
 
 item_tools_local() {
   stage_assets && use_assets_host_exec && tool_pkgs || { record tools-local fail "staging failed" "$out/stage-tools.log"; return; }
