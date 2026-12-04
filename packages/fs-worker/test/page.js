@@ -90,7 +90,9 @@ async function boot(image, extra = {}, workerUrl) {
   const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
   const r = rings();
   for (const [n, d] of [[0, { serial: "webpod-root" }], [1, { serial: "webpod-data" }], [2, { id: "webpod-ws" }]]) {
-    await wk.request({ type: "attach", ...d, ...r.dev(n) }, (m) => m.type === "ready" || m.type === "error");
+    // (the engine's memory with the first attach only, as the SDK sends it: the Worker keeps it)
+    const { memory, ...at } = r.dev(n);
+    await wk.request({ type: "attach", ...d, ...at, ...(n === 0 ? { memory } : {}) }, (m) => m.type === "ready" || m.type === "error");
   }
   return { wk, vol, r };
 }
@@ -925,7 +927,8 @@ async function run() {
   const pf = await wk.request({ type: "prefetch-memory", name: "m1" }, (m) => m.type === "memory-prefetched" || m.type === "error");
   const prefetchMs = performance.now() - t;
   t = performance.now();
-  const mr2 = await wk.request({ type: "restore-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, meta }, (m) => m.type === "memory-restored" || m.type === "error");
+  // (without the memory: the last one the Worker got, restore-memory's above)
+  const mr2 = await wk.request({ type: "restore-memory", name: "m1", ramOffset, ramSize, meta }, (m) => m.type === "memory-restored" || m.type === "error");
   const copyMs = performance.now() - t;
   let same2 = mr2.type === "memory-restored" && pf.type === "memory-prefetched" && pf.bytes === mr.bytes;
   for (let i = 0; same2 && i < ramSize; i++) if (ram[i] !== expected[i]) same2 = false;

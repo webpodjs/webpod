@@ -4,6 +4,10 @@
 //
 // host -> worker: init, attach (blk by serial, 9p by id; webpod-ws with a client: a host
 //                session), detach (a host session), fs-port, stop
+// The engine's memory (attach's of a disk or a share, snapshot-memory's, restore-memory's) comes with the first of
+// them: the next ones leave it out and use the last one this Worker got. Each would be another
+// SharedArrayBuffer object here, which JavaScriptCore counts at its whole size in this Worker's heap (1.7 GB with a
+// 512 MB pod) and lets it make that much more garbage before it collects: about 5 GB, with one per attach.
 // worker -> host: volumes, ready, detached, stopped, log, error, download
 // download { bytes }: all this Worker downloaded so far (the image's chunks, a boot snapshot's import, their
 // manifests), at most every 250 ms while it grows: the host times what waits on a download by its progress.
@@ -775,7 +779,7 @@ async function restoreSnapshot(name, force) {
  */
 async function takeMemorySnapshot(m) {
   needSnapshots();
-  const ram = new Uint8Array(m.memory, m.ramOffset, m.ramSize);
+  const ram = new Uint8Array(engineMemoryOf(m), m.ramOffset, m.ramSize);
   const vols = {
     ram: await snapshots.snapshotRam(ram),
     devstate: await snapshots.snapshotBytes(m.deviceState),
@@ -799,7 +803,7 @@ async function memoryMismatches(name, meta) {
 async function restoreMemory(m) {
   const mismatches = await memoryMismatches(m.name, m.meta ?? {});
   if (mismatches.length && !m.force) throw new Error(`snapshot ${m.name} does not match this machine: ${mismatches.join("; ")}`);
-  const ram = new Uint8Array(m.memory, m.ramOffset, m.ramSize);
+  const ram = new Uint8Array(engineMemoryOf(m), m.ramOffset, m.ramSize);
   // A prefetch-memory of the same snapshot made this a copy (restoreRam uses what it loaded).
   const bytes = await snapshots.restoreRam(await snapshots.manifest(m.name, "ram"), ram, m.fresh !== false);
   const ahead = prefetchedState?.name === m.name ? prefetchedState.deviceState : null;
@@ -985,6 +989,16 @@ async function detachHost(client, id) {
   post({ type: "detached", ...(sh ? { id: sh.id } : {}), client });
 }
 
+/** The engine's memory: the last one this Worker got (see the top), kept as each message comes. */
+let engineMemory = null;
+const ENGINE_MEMORY = new Set(["attach", "snapshot-memory", "restore-memory"]);
+/** m's memory, else the engine's (a host session's attach has its own). */
+function engineMemoryOf(m) {
+  const memory = m.memory ?? engineMemory;
+  if (!memory) throw new Error("no engine memory");
+  return memory;
+}
+
 function onAttach(m) {
   const id = m.serial ?? m.id;
   const sh = shares.get(id);
@@ -992,9 +1006,10 @@ function onAttach(m) {
     attachHost(m, sh).catch((e) => post({ type: "error", client: m.client, message: `attach ${m.client}: ${e?.message ?? e}` }));
     return;
   }
+  const memory = engineMemoryOf(m);
   if (sh) {
     // Opened at the guest's first request: nothing is created for a pod that never mounts it.
-    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
+    pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       const fs = sh.fs ?? (await shareFs(sh));
       const replies = await Promise.all(batch.map((msg) => p9Of(fs, msg, mem)));
       if (sh.hosts.size) flushShare(sh);
@@ -1006,7 +1021,7 @@ function onAttach(m) {
   }
   if (id === "webpod-ws") {
     if (!workspace) throw new Error("attach webpod-ws: workspace disabled in init");
-    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
+    pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       guestMounted = true;
       const making = hosts.size > 0 && batch.some(createsExclusive);
       if (making) guestInFlight++;
@@ -1025,10 +1040,10 @@ function onAttach(m) {
       }
     }));
   } else if (id === "webpod-root" || id === "webpod-data") {
-    const tx = new RingProducer(m.memory, m.toEngine);
+    const tx = new RingProducer(memory, m.toEngine);
     volumes.setMaxRead(id, tx.maxMessageLen - COMPLETION_HEADER);
-    volumes.setEngineMemory(m.memory);
-    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => volumes.handle(id, batch)));
+    volumes.setEngineMemory(memory);
+    pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch) => volumes.handle(id, batch)));
   } else {
     throw new Error(`attach: unknown device ${id}`);
   }
@@ -1063,6 +1078,8 @@ async function onStop() {
 }
 
 self.onmessage = async ({ data: m }) => {
+  // (in the order they came, whatever waits after)
+  if (m?.memory !== undefined && m.client === undefined && ENGINE_MEMORY.has(m.type)) engineMemory = m.memory;
   try {
     await ready;
     switch (m?.type) {

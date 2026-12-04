@@ -77,6 +77,17 @@ every commit.
 
 ### Fixed
 
+- **WebKit: the FS Worker no longer makes gigabytes of garbage before it collects**: each message
+  that carried the engine's memory (a `SharedArrayBuffer`, 1.7 GB with a 512 MB pod) made another object of it in the
+  Worker that got it, which WebKit counts at its whole size in that Worker's heap, and lets the heap grow by about as
+  much before its next collection. The FS Worker got one with each of its attaches (the disks, the workspace, the host
+  shares) and with `restore-memory`: up to 5 GB of garbage before it collected (in a gatsby project's install and
+  build, no collection from 5 s to 217 s). The SDK now sends the engine's memory to each Worker once (the FS Worker,
+  the pump Worker of the console, agent and QMP channels); the FS Worker's later attaches, `snapshot-memory` and
+  `restore-memory` leave it out and it uses the one it has (`docs/host-engine.md` §4). The page process of a pod
+  running a gatsby build peaked at 4.0 GB (median of 4 runs, at most 4.6) where it reached 6.7 (4.75–8.44 in 6 runs,
+  one ended at WebKit's 8 GB).
+
 - **Host processes, WebKit: an emscripten build's idle threads no longer stop the page's garbage collections**: sharp's libvips threads (`@img/sharp-wasm32`) idle in their futexes' `memory.atomic.wait32`, which has no
   timeout, and on WebKit a thread blocked there keeps its heap's collection from ending: the page's GC helper threads
   wait in it, and another heap's synchronous collection (a WebAssembly memory past JavaScriptCore's fast ones, a

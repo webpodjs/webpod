@@ -1,12 +1,13 @@
 // Ring pumps for the host's byte channels (console, agent, qmp), off the page's main thread: a
 // hidden page has its timers throttled to ~1 Hz, which would slow the guest down with it.
 // Protocol (main <-> this module Worker):
-//   main -> { type: "open", id, memory, toEngine, fromEngine } | { type: "demand", id }
+//   main -> { type: "open", id, memory?, toEngine, fromEngine } | { type: "demand", id }
 //           | { type: "write", id, seq, data: ArrayBuffer } | { type: "close", id } | { type: "stop" }
 //   worker -> { type: "data", id, chunks: ArrayBuffer[] } (answers one demand)
 //           | { type: "written", id, seq } | { type: "error", id, message } | { type: "stopped" }
 // Reads are demand-driven, so a page that stops reading leaves the ring full and the guest
-// backpressured, never an unbounded queue here.
+// backpressured, never an unbounded queue here. An open's memory (the engine's) comes with the first one: the next
+// ones use that.
 import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./ring.js";
 
 interface Channel {
@@ -22,6 +23,7 @@ interface Channel {
 const scope = self as unknown as { postMessage(m: unknown, t?: Transferable[]): void; onmessage: ((e: { data: any }) => void) | null };
 const channels = new Map<string, Channel>();
 const WAIT = { watchdogMs: 20 };
+let engineMemory: SharedArrayBuffer | undefined;
 
 async function serveReads(id: string, ch: Channel): Promise<void> {
   if (ch.reading) return;
@@ -70,9 +72,14 @@ scope.onmessage = ({ data: m }) => {
   const ch = channels.get(m.id);
   switch (m.type) {
     case "open":
+      if (m.memory) engineMemory = m.memory;
+      if (!engineMemory) {
+        scope.postMessage({ type: "error", id: m.id, message: "open: no engine memory" });
+        break;
+      }
       channels.set(m.id, {
-        rx: new RingConsumer(m.memory, m.fromEngine),
-        tx: new RingProducer(m.memory, m.toEngine),
+        rx: new RingConsumer(engineMemory, m.fromEngine),
+        tx: new RingProducer(engineMemory, m.toEngine),
         demand: false,
         reading: false,
         writes: [],
