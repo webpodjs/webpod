@@ -2,7 +2,8 @@
 // by a kill takes it first (exclusive), so that the end is seen once nothing of the program runs any more.
 // Worker.terminate() does not stop a Worker that does not return to its event loop at once: Chromium lets one run 2 s
 // more (its forcible termination delay; a wait in Atomics.wait as well as a loop), Firefox some ms; WebKit stops a wait
-// or a JS loop at once, a wasm loop without a call not at all (Playwright's WebKit: 10 s on, still running). The
+// or a JS loop at once, a wasm loop without a call not at all (Safari, iOS and Playwright's WebKit: 10 s on, still
+// running). The
 // browser lets the lock go once the Worker no longer runs. A program stops at its next call or wait (wasi-worker.js's
 // stop): one that computes without a call does nothing meanwhile, and its end is reported after PROC_STOP_MS. The
 // SDK's controller names the lock the same (#procStopped).

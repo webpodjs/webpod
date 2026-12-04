@@ -696,8 +696,8 @@ every commit.
   program sees at its next call or in its wait (within 100 ms), and the end of a killed wasm child comes once nothing of
   it runs any more (a Web Lock its Workers hold while they run it, 1 s at most): a node parent's `kill()` and `'exit'`,
   another process's kill, a WASIX parent's `proc_signal` and join, the SDK's spawnSync `timeout`. One that computes
-  without a call runs on until the browser ends it (Chromium after 2 s; Playwright's WebKit does not stop a wasm loop
-  without a call at all), doing nothing more once it calls; its end is reported after that second.
+  without a call runs on until the browser ends it (Chromium after 2 s; WebKit, Safari's and iOS's too, does not stop a
+  wasm loop without a call at all), doing nothing more once it calls; its end is reported after that second.
 
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else

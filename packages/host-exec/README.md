@@ -233,7 +233,7 @@ nothing once it ended or was killed). Whoever reports the end of a killed wasm c
 then kept 10 s, so that a Worker of it that did not take it yet is gone before it could; 1 s at most): its owner's kill (`src/worker.js`,
 `src/wasix-proc.js`), another process's (`child-exit`), the SDK's spawnSync `timeout` and `maxBuffer`. A program that
 computes without a call runs on, doing nothing more once it calls, until the browser ends it (Chromium after 2 s;
-Playwright's WebKit never stops a wasm loop without a call), and its end is reported after that second.
+WebKit, Safari's and iOS's too, never stops a wasm loop without a call), and its end is reported after that second.
 
 A WASIX program (one that imports `wasix_32v1`) runs on a thread of its process: the process's Worker reports
 `{ type: "wasix-thread", tid, port }`, and the controller boots another `wasi-worker.js` Worker (its own sessions, as a
