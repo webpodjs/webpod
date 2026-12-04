@@ -393,15 +393,25 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   `thread: { envPort, threadIds, bcPrefix, shareEnv? }`. Node's own JS then talks over `envPort` (LOAD_SCRIPT, the
   public port, stdio, errors); the thread's direct writes to fds 1 and 2 (`{ type: "out" }`) and its end
   (`{ type: "exit", code }`) go to `port`, the parent's.
-- `{ type: "thread-end", tid, terminated? }`: the thread ended (its exit, `terminate()`: `terminated`): retire its
-  Worker, also one that still boots (its end came first: it is not started). The process's own end ends its threads.
-  After `terminate()` the parent's 'exit' waits until the thread's Worker no longer runs (its Web Lock, Threads
-  below).
+- `{ type: "thread-end", tid, terminated? }`: the thread ended: retire its Worker, also one that still boots (its end
+  came first: it is not started); at once where `terminated` (`terminate()`, its process's end: as node's stops it)
+  and for a WASIX program's wasm thread, else (its exit) once what was posted to it before is done: send it
+  `{ type: "drain" }`, which it answers `{ type: "drained" }` (or a second on), relaying no more to it meanwhile; its
+  own threads end at once. The process's own end ends its threads. After `terminate()` the parent's 'exit' waits until
+  the thread's Worker no longer runs (its Web Lock, Threads below).
 - `{ type: "relay", tid, msg, transfer }` (`transfer` transferred), from a Worker started with `relay: true`: a port's
   message for thread `tid` of the same process (0: its main thread), which gets `{ type: "relay", msg }` with
-  `transfer`; when that thread is gone the sender gets it back as `{ type: "relay-bounced", msg }`. On Firefox a
-  worker_threads message with a SharedArrayBuffer (a port's mailboxes) goes this way rather than over the realm's
-  MessagePort, which delivers one between Workers only sometimes.
+  `transfer`. Where that thread is gone or ending (or `tid` is -1), it goes to the thread that has the port's end now:
+  `msg.box` is that end's inbox, whose header's `Int32` at 3 is `msg.tag * msg.count + thread + 1` (0 while the end is
+  on its way to a thread: wait for it to change, `Atomics.waitAsync`, up to 5 s; -1 once it closed, -2 in a thread
+  without a doorbell); a thread that gets one for an end it no longer has sends it back that way (`tid` -1, `msg.hops`
+  counted: at most 16). When no thread has it in time, the thread with the sending end (`msg.back`, that end's inbox,
+  read the same way; else the one that sent it here) gets it back as `{ type: "relay-bounced", msg }`: on that end's
+  realm port where the other end is still on its way (or has no doorbell), else nowhere (its ports closed). On Firefox
+  and WebKit a worker_threads message that is not in a mailbox (one with a SharedArrayBuffer, a port's mailboxes,
+  or bigger than one) goes this way rather than over the realm's MessagePort, which loses messages on their way to
+  it when it is sent on to another thread (and Firefox's delivers a SharedArrayBuffer between Workers only
+  sometimes).
 
 Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
 
@@ -461,8 +471,13 @@ parent takes it first and keeps it, and the thread does not run (exit code 0). A
   there for `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
 - Firefox (not a first-phase browser) delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes
   (else `messageerror`, and the ports in that message are gone): there a message with one (or with a port, whose
-  mailboxes are) goes through the controller (`relay` above), when the controller relays and the port's other end
-  is not on its way to another thread.
+  mailboxes are) goes through the controller (`relay` above), when the controller relays: to the thread the port's
+  other end is in, or the one it is on its way to (once that one has it), on from a thread it has left or that ended.
+- Firefox and WebKit lose a MessagePort's messages on their way to it when it is sent on to another thread (Firefox
+  each time the thread that had it was blocked meanwhile, WebKit some of the time): there every message that is not
+  in a mailbox goes through the controller as well, and a port that closes puts its close's sequence in its other
+  end's inbox too, which that end takes wherever it comes to. Those messages go by the page's main thread: they are
+  slower while it is busy.
 - `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
   `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
 - Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds

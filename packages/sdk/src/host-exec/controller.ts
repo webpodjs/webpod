@@ -10,6 +10,12 @@ import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
+// A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
+// ended this long for its drain (#endThread).
+const RELAY_CLAIM_MS = 5000, RELAY_DRAIN_MS = 1000;
+// (ES2024's: not in this build's lib)
+const waitAsync = (Atomics as unknown as { waitAsync?: (a: Int32Array, i: number, v: number, t: number) => { async: boolean; value: Promise<unknown> | string } }).waitAsync;
+
 /** `Worker` subset the controller uses (node worker_threads in tests). */
 export interface HostWorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -292,9 +298,26 @@ export interface HostWorker {
   onRetire?: () => void;
   /** MB it holds of hostExec.memoryBudgetMB (a reserve granted), or of memoryReserveMB. */
   memoryMB?: number;
+  /** A thread that ended, until it is retired (drain): no relay goes to it any more; retires it. */
+  ending?: () => void;
+  /** A WASIX program's wasm thread (#wasixThread): it relays nothing, so it has nothing to drain. */
+  wasix?: boolean;
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
   mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
+}
+
+/**
+ * A relayed port message's (impl-messaging.js post): the receiving end's inbox (box) and the sending end's (back), whose
+ * headers say the thread each end is in (whose: the doorbell's tag * count + its thread + 1, 0 while it is on its way to
+ * one), and the times it was sent on.
+ */
+interface RelayMessage {
+  box?: SharedArrayBuffer;
+  back?: SharedArrayBuffer;
+  tag?: number;
+  count?: number;
+  hops?: number;
 }
 
 /** A process of the table: a node Worker or a guest child of a host process. */
@@ -1262,21 +1285,18 @@ export class HostExecController implements HostExecSide {
         return rec.report?.(m);
       case "thread-end": {
         const t = rec.threads?.get(m.tid);
-        rec.threads?.delete(m.tid);
-        if (t) this.#retire(t);
         // (terminate() right after new Worker(): its Worker still boots; it would start and hold a maxThreads slot)
-        else (rec.endedThreads ??= new Set()).add(m.tid);
-        return;
+        if (!t) { (rec.endedThreads ??= new Set()).add(m.tid); return; }
+        // terminate() (or its process's end): at once, as node's; its own end: once what was sent to it is done (a WASIX
+        // program's wasm thread at once: it relays nothing).
+        if (!m.terminated && !t.wasix) return this.#endThread(rec, m.tid, t);
+        rec.threads?.delete(m.tid);
+        return this.#retire(t);
       }
-      case "relay": {
-        // A port's message to another thread of the process (impl-messaging.js: Firefox delivers a SharedArrayBuffer
-        // over a MessagePort between Workers only sometimes); back to its sender when that thread is gone.
-        const root = rec.root ?? rec;
-        const to = m.tid === 0 ? root : root.tids?.get(m.tid);
-        if (to && !to.dead) to.w.postMessage({ type: "relay", msg: m.msg }, m.transfer);
-        else rec.w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
-        return;
-      }
+      case "drained":
+        return rec.ending?.();
+      case "relay":
+        return this.#relay(rec, m.tid, m.msg as RelayMessage, m.transfer);
       case "crypto":
         // A result that does not fit in ctl (an AES-GCM of megabytes) is NotSupportedError: the process falls back.
         return void this.#webcrypto(m.calls)
@@ -1461,7 +1481,8 @@ export class HostExecController implements HostExecSide {
       throw e;
     }
     w.onRetire = () => this.#threads--;
-    if (parent.dead || parent.endedThreads?.delete(m.tid)) {
+    // (its parent gone, ending: drained, its own threads retired already; or its end came first)
+    if (parent.dead || parent.ending || parent.endedThreads?.delete(m.tid)) {
       m.envPort.close();
       return this.#retire(w);
     }
@@ -1499,7 +1520,8 @@ export class HostExecController implements HostExecSide {
       m.port.postMessage({ type: "error", message: (e as Error).message });
       throw e;
     }
-    if (parent.dead) return this.#retire(w);
+    if (parent.dead || parent.ending || parent.endedThreads?.delete(m.tid)) return this.#retire(w);
+    w.wasix = true;
     (parent.threads ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;
     w.ppid = parent.ppid;
@@ -1512,6 +1534,72 @@ export class HostExecController implements HostExecSide {
     };
     const o = this.#o;
     w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...this._rootStart() }, [m.port]);
+  }
+
+  /**
+   * A port's message to another thread of rec's process (impl-messaging.js post: Firefox delivers a SharedArrayBuffer
+   * over a MessagePort between Workers only sometimes): to thread tid while it is there (not ending); else to the thread
+   * the receiving end's inbox says has it now, once one has it (while the end is on its way to one, the claim there
+   * notifies the header). Where none has it in RELAY_CLAIM_MS (or it closed, or its thread ended): back (relay-bounced,
+   * bounced) to the thread the sending end is in, once one has it, else to rec (or the process's main thread, rec
+   * ending), which sends it on the realm port, or on to the end where it is now, or closes its ports.
+   */
+  #relay(rec: HostWorker, tid: number, msg: RelayMessage, transfer: Transferable[], waited = 0, bounced = false): void {
+    const root = rec.root ?? rec;
+    const { box, back, tag = 0, count = 0 } = msg;
+    const at = (t: number): HostWorker | null => {
+      const w = t === 0 ? root : root.tids?.get(t);
+      return w && !w.dead && !w.ending ? w : null;
+    };
+    // The thread whose a mailbox is (its header's): null for none, 0 while the end is on its way to one.
+    const owner = (sab: SharedArrayBuffer): HostWorker | 0 | null => {
+      const whose = Atomics.load(new Int32Array(sab, 0, 6), 3), t = whose - 1 - tag * count;
+      return whose === 0 ? 0 : t >= 0 && t < count ? at(t) : null;
+    };
+    // Again once the end whose inbox sab is has a thread (its claim notifies the header), RELAY_CLAIM_MS at most.
+    const later = (sab: SharedArrayBuffer): void => {
+      const t0 = Date.now(), again = () => this.#relay(rec, -1, msg, transfer, waited + Math.max(1, Date.now() - t0), bounced);
+      const w = waitAsync ? waitAsync(new Int32Array(sab, 0, 6), 3, 0, RELAY_CLAIM_MS - waited) : null;
+      if (w?.async) void (w.value as Promise<unknown>).then(again);
+      else if (w) again();
+      else setTimeout(again, 5);
+    };
+    if (bounced) {
+      const from = back instanceof SharedArrayBuffer ? owner(back) : null;
+      if (from) return from.w.postMessage({ type: "relay-bounced", msg }, transfer);
+      if (from === 0 && waited < RELAY_CLAIM_MS) return later(back!);
+      const to = rec.dead || rec.ending ? (root.dead ? null : root) : rec;
+      return to?.w.postMessage({ type: "relay-bounced", msg }, transfer);
+    }
+    const to = tid >= 0 ? at(tid) : null;
+    if (to) return to.w.postMessage({ type: "relay", msg }, transfer);
+    if (box instanceof SharedArrayBuffer && (msg.hops ?? 0) <= 16) {
+      const there = owner(box);
+      if (there) return there.w.postMessage({ type: "relay", msg }, transfer);
+      if (there === 0 && waited < RELAY_CLAIM_MS) return later(box);
+    }
+    this.#relay(rec, -1, msg, transfer, 0, true);
+  }
+
+  /**
+   * Thread tid of `parent`, which ended: retired once what was sent to it before is done (drain, drained), or after
+   * RELAY_DRAIN_MS; one of parent's threads until then (retired with it). Its own threads end with it, at once.
+   */
+  #endThread(parent: HostWorker, tid: number, t: HostWorker): void {
+    if (t.dead || t.ending) return;
+    const retire = (): void => {
+      if (parent.threads?.get(tid) === t) parent.threads.delete(tid);
+      this.#retire(t);
+    };
+    t.ending = retire;
+    for (const c of t.threads?.values() ?? []) this.#retire(c);
+    t.threads?.clear();
+    try {
+      t.w.postMessage({ type: "drain" });
+    } catch {
+      return retire();
+    }
+    setTimeout(retire, RELAY_DRAIN_MS);
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */

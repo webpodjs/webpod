@@ -159,10 +159,12 @@ export type ControlMessage =
   | { type: "out-closed"; fd: 1 | 2 }
   /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
   | { type: "child-exit"; pid: number; signal: string }
-  /** A port's message another thread of its process relayed (relay); one of its own back, that thread gone. */
+  /** A port's message another thread of its process relayed (relay); one of its own back, no thread has its end. */
   | { type: "relay" | "relay-bounced"; msg: unknown }
   /** What the Worker's memory is: answered with a mem message of the same id, at any time (before its start too). */
-  | { type: "mem"; id: number };
+  | { type: "mem"; id: number }
+  /** A thread that ended, before it is terminated: answered (drained) once what came before is done. */
+  | { type: "drain" };
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
@@ -300,9 +302,15 @@ export type WorkerToPage =
   | { type: "udp-send"; sid: number; family: 4 | 6; address: string; port: number; data: Uint8Array }
   /** worker_threads: start a thread; it ended (its exit, terminate(): terminated, its parent waits until it stopped). */
   | ({ type: "thread" } & ThreadSpec)
+  /** (terminated: by terminate() or its process's end, not by itself) */
   | { type: "thread-end"; tid: number; terminated?: boolean }
-  /** A port's message (and what it transfers: realm ports) for thread tid (0: the main one) of its process. */
+  /**
+   * A port's message (and what it transfers: realm ports) for thread tid (0: the main one) of its process; -1, or where
+   * that one is gone or ending: the one its msg.box's header says has the port's end (controller.ts #relay).
+   */
   | { type: "relay"; tid: number; msg: unknown; transfer: Transferable[] }
+  /** A thread's answer to drain. */
+  | { type: "drained" }
   /**
    * A WASIX program's process (a wasi Worker, host-exec's wasi-worker.js): start its wasm thread, a wasi Worker
    * with the process's pid and sessions of its own, which ends with it (or at thread-end); `port` goes to its start.

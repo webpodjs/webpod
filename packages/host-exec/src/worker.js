@@ -16,7 +16,10 @@
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
 //      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
 //   <- relay { tid, msg, transfer } -> relay { msg } | relay-bounced { msg }   (start's relay: true: a port's message to
-//      thread tid of this process, through the controller, on Firefox; back here when that thread is gone; impl-messaging.js)
+//      thread tid of this process, through the controller, on Firefox; where that thread is gone (or ending), the one
+//      msg.box's header says has the port's end now, once one has it (-1: that one); back to the one with the sending
+//      end (msg.back's header), else here, when none has it in time; impl-messaging.js)
+//   -> drain <- drained   (a thread that ended by itself, before the controller terminates it: what came before is done)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -72,6 +75,10 @@ self.addEventListener("message", ({ data: m }) => {
     booting?.then(() => relayIn?.(m), () => {});
   } else if (m?.type === "udp-message") {
     booting?.then(() => udpMessage?.(m), () => {});
+  } else if (m?.type === "drain") {
+    // (after the relays before it: the same promise's reactions, in order)
+    const drained = () => hostPost({ type: "drained" });
+    if (booting) booting.then(drained, drained); else drained();
   }
 });
 // Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
