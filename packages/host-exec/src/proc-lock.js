@@ -11,6 +11,8 @@ const locks = globalThis.navigator?.locks ?? null;
 const realmSetTimeout = globalThis.setTimeout, realmClearTimeout = globalThis.clearTimeout;
 /** How long the end of a killed process waits for its Workers at most. */
 export const PROC_STOP_MS = 1000;
+// How long it keeps the lock then: a Worker of the process that had not taken it yet was terminated with it meanwhile.
+const PROC_HOLD_MS = 10_000;
 /** Process pid's lock in the controller's session (host-lock.js's: BootMessage.pids[1] in hex), or null. */
 export const procLock = (session, pid) => (locks && session && pid > 0 ? "webpod-proc:" + session + ":" + pid : null);
 /** Resolves once this Worker holds name (shared), with the function that lets it go; at once without a name. */
@@ -19,12 +21,12 @@ export const holdProcLock = (name) => new Promise((held) => {
   locks.request(name, { mode: "shared" }, () => new Promise((release) => held(release))).catch(() => held(() => {}));
 });
 /**
- * Resolves once no Worker holds name, PROC_STOP_MS at most; keeps it then, so that a Worker of the process that did not
- * take it yet never runs the program.
+ * Resolves once no Worker holds name, PROC_STOP_MS at most; keeps it PROC_HOLD_MS then, so that a Worker of the process
+ * that did not take it yet does not run the program before it is gone.
  */
 export const procStopped = (name) => new Promise((resolve) => {
   if (!name) return resolve();
   const cap = realmSetTimeout(resolve, PROC_STOP_MS);
   const done = () => { realmClearTimeout(cap); resolve(); };
-  locks.request(name, () => { done(); return new Promise(() => {}); }).catch(done);
+  locks.request(name, () => { done(); return new Promise((r) => realmSetTimeout(r, PROC_HOLD_MS)); }).catch(done);
 });

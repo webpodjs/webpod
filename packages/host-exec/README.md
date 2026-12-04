@@ -226,7 +226,7 @@ next reader of the pipe was to get) and writing. The program also runs holding i
 (`webpod-proc:<session>:<pid>`, shared; `src/proc-lock.js`): a WASI program's Worker, a WASIX program's process Worker
 and its thread, not the threads of a program with threads (what they do goes through the process Worker, which answers
 nothing once it ended or was killed). Whoever reports the end of a killed wasm child takes that lock first (exclusive,
-then kept, so that a Worker of it that did not start never runs it; 1 s at most): its owner's kill (`src/worker.js`,
+then kept 10 s, so that a Worker of it that did not take it yet is gone before it could; 1 s at most): its owner's kill (`src/worker.js`,
 `src/wasix-proc.js`), another process's (`child-exit`), the SDK's spawnSync `timeout` and `maxBuffer`. A program that
 computes without a call runs on, doing nothing more once it calls, until the browser ends it (Chromium after 2 s;
 Playwright's WebKit never stops a wasm loop without a call), and its end is reported after that second.

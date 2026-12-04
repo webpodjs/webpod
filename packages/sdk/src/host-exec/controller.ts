@@ -248,8 +248,9 @@ const ESRCH = 3;
 const EINVAL = 22;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
-/** How long a killed wasm child's end waits for its Workers to stop at most (host-exec's src/proc-lock.js PROC_STOP_MS). */
+/** How long a killed wasm child's end waits for its Workers to stop at most, and keeps their lock then (host-exec's src/proc-lock.js). */
 const PROC_STOP_MS = 1000;
+const PROC_HOLD_MS = 10_000;
 /** The most a process may declare and still start in hostExec.memoryReserveMB. */
 const SPARE_MB = 64;
 /** HostExecStatus.reason in a tab of a pod whose workspace another tab holds. */
@@ -1746,9 +1747,9 @@ export class HostExecController implements HostExecSide {
 
   /**
    * The end of a killed wasm child, once none of its Workers runs it: they run it holding its process's Web Lock
-   * (shared), which this takes and keeps (one that did not start never will); PROC_STOP_MS at most (one that computes
-   * without a call: Chromium lets a Worker that does not return to its event loop run 2 s after terminate()).
-   * host-exec's src/proc-lock.js names it so.
+   * (shared), which this takes and keeps PROC_HOLD_MS (one that did not take it yet is gone by then); PROC_STOP_MS at
+   * most (one that computes without a call: Chromium lets a Worker that does not return to its event loop run 2 s after
+   * terminate()). host-exec's src/proc-lock.js names it so.
    */
   #procStopped(pid: number): Promise<void> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)?.locks;
@@ -1760,7 +1761,7 @@ export class HostExecController implements HostExecSide {
         clearTimeout(cap);
         resolve();
       };
-      locks.request(`webpod-proc:${session}:${pid}`, () => (done(), new Promise<void>(() => {}))).catch(done);
+      locks.request(`webpod-proc:${session}:${pid}`, () => (done(), new Promise<void>((r) => setTimeout(r, PROC_HOLD_MS)))).catch(done);
     });
   }
 
