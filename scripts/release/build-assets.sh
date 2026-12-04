@@ -82,6 +82,10 @@ if has images; then
       "$r/lib/node_modules/@webpodjs/wpm" /usr/local/lib/node_modules/@webpodjs/wpm \
       "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack "$r/bin/wpm" /usr/local/bin/wpm \
       "$out/webpod-npm-tree-$version.bin"
+    # npm's changes for host processes (packages/host-exec/scripts/npm-patches.mjs: packuments kept gzipped in its
+    # cache), after npm's own files, which they replace
+    node packages/host-exec/scripts/npm-patches.mjs "$r/lib/node_modules/npm" "$work/npm-patches.bin"
+    cat "$work/npm-patches.bin" >> "$out/webpod-npm-tree-$version.bin"
   fi
   rm -rf "$work"
 fi

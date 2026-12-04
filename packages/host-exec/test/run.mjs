@@ -39,6 +39,12 @@ import { netCases } from "./net-cases.js";
 
 const root = new URL("..", import.meta.url).pathname;
 const args = process.argv.slice(2);
+/** npm's changes for host processes after its files in the tree at `bin`, as build-assets.sh's (scripts/npm-patches.mjs). */
+async function appendNpmPatches(npmDir, bin) {
+  const { appendFileSync } = await import("node:fs");
+  const { patchNpm, treeBytes } = await import("../scripts/npm-patches.mjs");
+  appendFileSync(bin, treeBytes(patchNpm(npmDir)));
+}
 
 function check(c, r) {
   const errs = [];
@@ -149,6 +155,7 @@ if (npmMode) {
   fixtureDir = mkdtempSync(join(tmpdir(), "host-exec-npm-"));
   const npmDir = join(dirname(process.execPath), "../lib/node_modules/npm");
   execFileSync(process.execPath, [join(root, "test/npm-tree.mjs"), npmDir, "/usr/local/lib/node_modules/npm", join(fixtureDir, "npm-tree.bin")], { stdio: "inherit" });
+  await appendNpmPatches(npmDir, join(fixtureDir, "npm-tree.bin"));
   // The whole project (its sources too, for --build), binary files as { b64 }.
   const fixture = {};
   const pack = (dir, rel = "") => {
@@ -246,6 +253,7 @@ if (projectMode) {
     for (const p of ["npm", "corepack"]) pairs.push(join(prefix, "lib/node_modules", p), "/usr/local/lib/node_modules/" + p);
     for (const b of ["npm", "npx", "corepack"]) if (existsSync(join(prefix, "bin", b))) pairs.push(join(prefix, "bin", b), "/usr/local/bin/" + b);
     execFileSync(process.execPath, [join(root, "test/npm-tree.mjs"), ...pairs, join(fixtureDir, "npm-tree.bin")], { stdio: "inherit" });
+    await appendNpmPatches(join(prefix, "lib/node_modules/npm"), join(fixtureDir, "npm-tree.bin"));
   }
   // What native npm needs to reach the registry here (a TLS-inspecting egress: its CA; proxies).
   const passEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|https?_proxy|no_proxy|npm_config_.*)$/i.test(k)));

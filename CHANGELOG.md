@@ -546,6 +546,15 @@ every commit.
 
 ### Changed
 
+- **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
+  the lockfile's licenses and the libc of optional dependencies) and keeps every one in its cache, `$HOME/.npm`, the
+  pod's, which counts in the origin's storage quota: nuxt's install wrote 576 MB of them beside 54 MB of tarballs and
+  its 211 MB `node_modules`, and filled WebKit's 1 GB (`docs/design/opfs-quota.md`). They are kept gzipped now (nuxt's:
+  78 MB, its cache 618 MB → 143), under cache keys of their own, which an npm without the change (the guest's) does not
+  read; installs, lockfiles, `--offline`, revalidation and `npm cache verify` are as they were.
+  `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does. npm's tree for host processes carries the change
+  (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`); the guest's npm is as it was.
+
 - **Host processes: each Worker holds 7 MiB of shared buffers, not 28**: its ctl (the synchronous answers:
   spawnSync, WebCrypto, assets) starts at 1 MiB and grows to what an answer needs, up to `hostExec.syncBufferBytes`
   (16 MiB, as before), and its 9P sessions' rings are 1 MiB each way, not 2 (msize 512 KiB - 64). JavaScriptCore lets a
