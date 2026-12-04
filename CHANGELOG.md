@@ -696,6 +696,14 @@ every commit.
   (`child.stdin.end(data)`), sometimes never exited (Chromium's wasi-stdin-children; 26 such ends in 20000 in node). A
   write that waits for room and the reader's close, the same.
 
+- **Host processes, Safari: vite dev's first start in a pod no longer takes a second more**: on
+  JavaScriptCore the project's own modules are loaded as blob: scripts (their frames then name their file), and so
+  were the packages host-exec fetches into the workspace's cache (`.webpod/cache`: the wasm substitutes, rollup's
+  `@rollup/wasm-node`); Safari's synchronous `importScripts` of a blob: URL in a Worker now and then takes about a
+  second, mostly the first one after a fetch: 933 bytes of rollup's `dist/native.js` took 1 s in 4 of 4 cold starts
+  (vite ready 3.2–3.7 s, 0.2.6's 1.9–2.2 s). Those are evaluated as `node_modules`' are now (2.2–2.9 s), and so are
+  wpm's packages' node scripts (`$HOME/.webpod/pkgs`: tool-git's `git-remote-https` right after `wpm install git`).
+
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
   `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel
