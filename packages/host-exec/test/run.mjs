@@ -334,7 +334,24 @@ if (args[0] === "--serve") {
 } else {
   const pw = await import("@playwright/test");
   let failed = 0;
-  for (const name of (process.env.BROWSERS ?? "chromium,webkit").split(",")) {
+  // WPE's lock-up: Linux's Playwright WebKit sometimes stops for good while Workers start and end in numbers (the
+  // page's main thread and a Worker's waiting on WebKit's own lock; Apple's WebKit does not). A page that does not answer
+  // for STUCK_MS is that: its cases run again in a new browser, once.
+  const STUCK_MS = 60_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const resultsOf = async (page) => {
+    for (let quiet = 0, t0 = Date.now(); Date.now() - t0 < 30 * 60 * 1000; ) {
+      const r = await Promise.race([page.evaluate(() => window.results), sleep(10_000).then(() => undefined)]);
+      if (r === undefined) { if ((quiet += 10_000) >= STUCK_MS) return undefined; continue; }
+      if (r !== null) return r;
+      quiet = 0;
+      await sleep(1000);
+    }
+    throw new Error("no results in 30 minutes");
+  };
+  const browsers = (process.env.BROWSERS ?? "chromium,webkit").split(",");
+  let rerun = false;
+  for (let k = 0; k < browsers.length; k++) {
+    const name = browsers[k];
     const browser = await pw[name].launch(launchOptions(name));
     try {
       // PW_IGNORE_HTTPS_ERRORS=1 behind a TLS-inspecting egress gateway (the internet cases).
@@ -342,8 +359,13 @@ if (args[0] === "--serve") {
       page.on("console", (m) => { if (process.env.DEBUG) console.log("[" + name + "] " + m.text()); });
       page.on("pageerror", (e) => console.log("[" + name + "] page error: " + e.message));
       await page.goto(url);
-      await page.waitForFunction(() => window.results !== null, null, { timeout: 30 * 60 * 1000 });
-      const results = await page.evaluate(() => window.results);
+      const results = await resultsOf(page);
+      if (results === undefined) {
+        if (name === "webkit" && !rerun) { rerun = true; browsers.splice(k + 1, 0, name); console.log(name + ": the page does not answer (WPE's lock-up): its cases again in a new browser"); continue; }
+        console.log("FAIL " + name + ": the page does not answer");
+        failed++;
+        continue;
+      }
       if (results.error) { console.log("FAIL " + name + ": " + results.error); failed++; continue; }
       if (projectMode) {
         for (const r of results) {
@@ -392,7 +414,7 @@ if (args[0] === "--serve") {
         console.log(name + ": " + Object.keys(stubs).length + " stubs traced -> " + file);
       }
     } finally {
-      await browser.close();
+      await Promise.race([browser.close(), sleep(10_000)]);
     }
   }
   server.close();
