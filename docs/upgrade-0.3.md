@@ -130,6 +130,9 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   on 0.2.5 or earlier does not: when an app that sets `onConflict: "ephemeral"` is deployed as 0.3.0 and a 0.3.0 tab
   holds a pod, such a tab opened on it next (one left open from before) fails so. Reloading the old tabs after
   the deployment avoids it.
+- 0.2.x's host processes have a race on their stdin: a child that reads its stdin synchronously (`fs.readSync(0)`,
+  `node:wasi`, a WASI program) and whose stdin ends right after its last write (`child.stdin.end(data)`) can, rarely,
+  wait for good. 0.3.0's pipes see that end within 100 ms.
 
 ## Going back to 0.2.4
 
