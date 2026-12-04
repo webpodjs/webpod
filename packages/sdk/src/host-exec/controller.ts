@@ -6,9 +6,15 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
+
+// A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
+// ended this long for its drain (#endThread).
+const RELAY_CLAIM_MS = 5000, RELAY_DRAIN_MS = 1000;
+// (ES2024's: not in this build's lib)
+const waitAsync = (Atomics as unknown as { waitAsync?: (a: Int32Array, i: number, v: number, t: number) => { async: boolean; value: Promise<unknown> | string } }).waitAsync;
 
 /** `Worker` subset the controller uses (node worker_threads in tests). */
 export interface HostWorkerLike {
@@ -139,7 +145,10 @@ export interface HostExecOptions {
   gid?: number;
   /** Bytes of a process's stdin pipe (a power of two). Default 64 KiB. */
   stdinBytes?: number;
-  /** Bytes for a spawnSync child's output. Default 16 MiB. */
+  /**
+   * Bytes of a synchronous answer at most (a spawnSync child's output, a WebCrypto result, an asset). Default 16 MiB. A
+   * Worker's ctl starts at 1 MiB and grows to what an answer needs, up to this.
+   */
   syncBufferBytes?: number;
   /** stdin kept to replay when a process falls back to the guest before reading it. Default 1 MiB. */
   replayBytes?: number;
@@ -268,6 +277,8 @@ export interface HostWorker {
   listens?: Map<number, { port: number; guest: number | null }>;
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
   report?: (m: WorkerToPage) => void;
+  /** The signals its program has handlers for (its "signals", a child's too: another process's kill reaches them). */
+  handled?: Set<number>;
   /** Fails its boot (while booting). */
   abort?: () => void;
   pid?: number;
@@ -287,9 +298,26 @@ export interface HostWorker {
   onRetire?: () => void;
   /** MB it holds of hostExec.memoryBudgetMB (a reserve granted), or of memoryReserveMB. */
   memoryMB?: number;
+  /** A thread that ended, until it is retired (drain): no relay goes to it any more; retires it. */
+  ending?: () => void;
+  /** A WASIX program's wasm thread (#wasixThread): it relays nothing, so it has nothing to drain. */
+  wasix?: boolean;
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
   mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
+}
+
+/**
+ * A relayed port message's (impl-messaging.js post): the receiving end's inbox (box) and the sending end's (back), whose
+ * headers say the thread each end is in (whose: the doorbell's tag * count + its thread + 1, 0 while it is on its way to
+ * one), and the times it was sent on.
+ */
+interface RelayMessage {
+  box?: SharedArrayBuffer;
+  back?: SharedArrayBuffer;
+  tag?: number;
+  count?: number;
+  hops?: number;
 }
 
 /** A process of the table: a node Worker or a guest child of a host process. */
@@ -305,6 +333,8 @@ interface Entry {
   owner?: HostWorker | null;
   /** A node child's StartMessage.outCredit: released when its owner is gone (an adopted detached child). */
   outCredit?: SharedArrayBuffer;
+  /** A host child's: the signal to its handler, if it has one for it (true), as its owner's kill would. */
+  signal?(signum: number): boolean;
   /** A guest child's: its output goes on without its owner's acks (its owner is gone). */
   untaken?: () => void;
   kill(signal: Signal): void;
@@ -318,6 +348,15 @@ interface Entry {
  * (PID_MAX_LIMIT), and wraps around to 300. The agent's Hello names its pid_max (`pid-max=N`).
  */
 const HOST_PID_BASE = 32768;
+
+// The pod's CA as the agent installs it (crates/webpod-agent/src/ca.rs): its file, the profile that names the files and
+// variables (SSL_CERT_FILE, SSL_CERT_DIR, CURL_CA_BUNDLE, ...), and the hash directory it makes of the system bundle.
+const CA_PROFILE = "/etc/profile.d/webpod-ca.sh";
+const POD_CA_FILE = "/etc/webpod/pod-ca.pem";
+const CA_HASH_DIR = "/etc/webpod/certs";
+// OpenSSL's default CA file in webpod's WASIX builds (their openssldir /etc/ssl, as Alpine's: CPython's ssl without
+// SSL_CERT_FILE), which the agent's install leaves as the guest had it: Alpine's a link to the bundle.
+const OPENSSL_CA_FILE = "/etc/ssl/cert.pem";
 
 /** Where host pids start: HOST_PID_BASE, or above the guest's pid_max when its agent names a larger one. */
 function hostPidBase(backend: PodBackend, log: (level: string, text: string) => void): number {
@@ -371,6 +410,8 @@ export class HostExecController implements HostExecSide {
   readonly #memQueue: { rec: HostWorker; fits: () => boolean; fitsSpare: () => boolean; grant: (spare: boolean) => void; timer: ReturnType<typeof setTimeout> }[] = [];
   /** What host processes report as their CPUs (boot's cpus). */
   readonly #cpus: number;
+  /** The pod's CA files and variables as the guest has them (#loadCa), for host processes' starts; null: none yet. */
+  #ca: { files: RootFile[]; env: Record<string, string>; key: string } | null = null;
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
@@ -470,6 +511,11 @@ export class HostExecController implements HostExecSide {
     }
     if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
     await this._reloadTables();
+    // The pod's CA for host processes: read now (a pod booted with it), and again once the agent installed it and
+    // once it settled (its hash directory then).
+    const ca = this.#backend as { caInstalled?: Promise<unknown> | null; caSettled?: Promise<unknown> | null };
+    void this.#loadCa();
+    for (const p of [ca.caInstalled, ca.caSettled]) void p?.then(() => this.#loadCa(), () => {});
     this.#fill();
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
@@ -604,6 +650,72 @@ export class HostExecController implements HostExecSide {
   /** @internal */
   _guestTable(): string[] {
     return this.#guestTable;
+  }
+
+  /**
+   * The pod's CA files from the guest: its file, the system bundle and the hash
+   * directory the agent's profile names, and OpenSSL's default file (/etc/ssl/cert.pem: Alpine's link to the bundle),
+   * for host processes' read-only tree at the same paths (start's rootFiles: a WASIX program's TLS, curl's, CPython's,
+   * trusts what the guest's does), on one SharedArrayBuffer. Its variables too, for host
+   * processes without them (a pod.spawn's; the shim's have the guest's). Nothing while there is no CA in the guest.
+   */
+  async #loadCa(): Promise<void> {
+    const fs = this.#backend.fs;
+    let profile: string;
+    try {
+      profile = await fs.readFile(CA_PROFILE, "utf8");
+    } catch {
+      return;
+    }
+    const env: Record<string, string> = {};
+    for (const line of profile.split("\n")) {
+      const m = /^export ([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trim());
+      if (m) env[m[1]] = m[2];
+    }
+    const paths = new Set([POD_CA_FILE, ...[env.SSL_CERT_FILE, env.CURL_CA_BUNDLE].filter((p): p is string => !!p && p.startsWith("/"))]);
+    // The same profile and the same bundle (the hash directory's fingerprint of it, ca.rs's .source) as last time: the
+    // same files (no 140 reads of the hash directory again).
+    const indexed = env.SSL_CERT_DIR === CA_HASH_DIR;
+    const source = indexed ? await fs.readFile(`${CA_HASH_DIR}/.source`, "utf8").catch(() => "") : "";
+    const key = profile + "\0" + source;
+    if (this.#ca?.key === key && source) return;
+    if (indexed) {
+      for (const e of await fs.readdir(CA_HASH_DIR).catch(() => [])) if (e.type === "file" && !e.name.startsWith(".")) paths.add(`${CA_HASH_DIR}/${e.name}`);
+    }
+    // OpenSSL's default file as the guest has it: a link (and the file it leads to), or a file
+    const links: { path: string; mode: number; data: Uint8Array }[] = [];
+    const st = await fs.lstat(OPENSSL_CA_FILE).catch(() => null);
+    if (st?.type === "symlink") {
+      const target = await fs.readlink(OPENSSL_CA_FILE).catch(() => "");
+      if (target) {
+        links.push({ path: OPENSSL_CA_FILE, mode: 0o120777, data: new TextEncoder().encode(target) });
+        const out: string[] = [];
+        for (const c of (target.startsWith("/") ? target : `/etc/ssl/${target}`).split("/")) if (c === "..") out.pop(); else if (c && c !== ".") out.push(c);
+        paths.add(`/${out.join("/")}`);
+      }
+    } else if (st?.type === "file") paths.add(OPENSSL_CA_FILE);
+    const read = await Promise.all([...paths].map((path) => fs.readFile(path).then((data) => ({ path, mode: 0o100644, data }), () => null)));
+    const got = [...read.filter((f) => f !== null), ...links];
+    if (!got.some((f) => f.path === POD_CA_FILE)) return;
+    const sab = new SharedArrayBuffer(got.reduce((n, f) => n + f.data.length, 0));
+    let at = 0;
+    const files = got.map((f) => {
+      const data = new Uint8Array(sab, at, f.data.length);
+      data.set(f.data);
+      at += f.data.length;
+      return { path: f.path, mode: f.mode, data };
+    });
+    this.#ca = { files, env, key };
+  }
+
+  /** @internal A start's rootFiles (the pod's CA), when there are some. */
+  _rootStart(): { rootFiles?: RootFile[] } {
+    return this.#ca ? { rootFiles: this.#ca.files } : {};
+  }
+
+  /** @internal The pod's CA variables, for a host process's environment (its own win). */
+  _caEnv(): Record<string, string> {
+    return this.#ca?.env ?? {};
   }
 
   /** @internal */
@@ -912,7 +1024,7 @@ export class HostExecController implements HostExecSide {
    * A booted Worker: a host node one, else (wasi) one of host-exec's wasi-worker.js next to it, for a wasm child:
    * the same sessions and tree, no node lib, net or pool.
    */
-  async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false): Promise<HostWorker> {
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false, net = !wasi): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -933,7 +1045,7 @@ export class HostExecController implements HostExecSide {
     const url = wasi ? wasiWorkerUrl(this.#o.workerUrl!) : this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
-    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -968,12 +1080,12 @@ export class HostExecController implements HostExecSide {
       const { memory, req, rep, gen, eventSeq, quiet, append } = s;
       return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
     };
-    let net: MessagePort | undefined;
-    if (this.#backend.hostNet && !wasi) {
+    let netPort: MessagePort | undefined;
+    if (this.#backend.hostNet && net) {
       const ch = new MessageChannel();
       this.#backend.hostNet.open(client, ch.port1);
       rec.netId = client;
-      net = ch.port2;
+      netPort = ch.port2;
     }
     w.postMessage(
       {
@@ -989,12 +1101,13 @@ export class HostExecController implements HostExecSide {
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
-        ...(net ? { net } : {}),
-        ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+        ...(netPort ? { net: netPort } : {}),
+        // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
+        options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
         ...(thread ? { thread } : {}),
         ...(wasi ? {} : { wasi: true }),
       },
-      [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
+      [...(netPort ? [netPort] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
     try {
       await booted;
@@ -1167,23 +1280,23 @@ export class HostExecController implements HostExecSide {
         return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
       case "wasix-thread":
         return void this.#wasixThread(rec, m).catch((e) => this.#log("warn", `host-exec: the wasm thread of ${rec.pid}: ${(e as Error).message}`));
+      case "signals":
+        rec.handled = new Set(m.signals);
+        return rec.report?.(m);
       case "thread-end": {
         const t = rec.threads?.get(m.tid);
-        rec.threads?.delete(m.tid);
-        if (t) this.#retire(t);
         // (terminate() right after new Worker(): its Worker still boots; it would start and hold a maxThreads slot)
-        else (rec.endedThreads ??= new Set()).add(m.tid);
-        return;
+        if (!t) { (rec.endedThreads ??= new Set()).add(m.tid); return; }
+        // terminate() (or its process's end): at once, as node's; its own end: once what was sent to it is done (a WASIX
+        // program's wasm thread at once: it relays nothing).
+        if (!m.terminated && !t.wasix) return this.#endThread(rec, m.tid, t);
+        rec.threads?.delete(m.tid);
+        return this.#retire(t);
       }
-      case "relay": {
-        // A port's message to another thread of the process (impl-messaging.js: Firefox delivers a SharedArrayBuffer
-        // over a MessagePort between Workers only sometimes); back to its sender when that thread is gone.
-        const root = rec.root ?? rec;
-        const to = m.tid === 0 ? root : root.tids?.get(m.tid);
-        if (to && !to.dead) to.w.postMessage({ type: "relay", msg: m.msg }, m.transfer);
-        else rec.w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
-        return;
-      }
+      case "drained":
+        return rec.ending?.();
+      case "relay":
+        return this.#relay(rec, m.tid, m.msg as RelayMessage, m.transfer);
       case "crypto":
         // A result that does not fit in ctl (an AES-GCM of megabytes) is NotSupportedError: the process falls back.
         return void this.#webcrypto(m.calls)
@@ -1368,7 +1481,8 @@ export class HostExecController implements HostExecSide {
       throw e;
     }
     w.onRetire = () => this.#threads--;
-    if (parent.dead || parent.endedThreads?.delete(m.tid)) {
+    // (its parent gone, ending: drained, its own threads retired already; or its end came first)
+    if (parent.dead || parent.ending || parent.endedThreads?.delete(m.tid)) {
       m.envPort.close();
       return this.#retire(w);
     }
@@ -1388,7 +1502,7 @@ export class HostExecController implements HostExecSide {
     const o = this.#o;
     const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}), ...(m.nodeOptions !== undefined ? { nodeOptions: m.nodeOptions } : {}) };
     w.w.postMessage(
-      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true },
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...this._rootStart() },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
@@ -1406,7 +1520,8 @@ export class HostExecController implements HostExecSide {
       m.port.postMessage({ type: "error", message: (e as Error).message });
       throw e;
     }
-    if (parent.dead) return this.#retire(w);
+    if (parent.dead || parent.ending || parent.endedThreads?.delete(m.tid)) return this.#retire(w);
+    w.wasix = true;
     (parent.threads ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;
     w.ppid = parent.ppid;
@@ -1418,7 +1533,73 @@ export class HostExecController implements HostExecSide {
       }
     };
     const o = this.#o;
-    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true }, [m.port]);
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...this._rootStart() }, [m.port]);
+  }
+
+  /**
+   * A port's message to another thread of rec's process (impl-messaging.js post: Firefox delivers a SharedArrayBuffer
+   * over a MessagePort between Workers only sometimes): to thread tid while it is there (not ending); else to the thread
+   * the receiving end's inbox says has it now, once one has it (while the end is on its way to one, the claim there
+   * notifies the header). Where none has it in RELAY_CLAIM_MS (or it closed, or its thread ended): back (relay-bounced,
+   * bounced) to the thread the sending end is in, once one has it, else to rec (or the process's main thread, rec
+   * ending), which sends it on the realm port, or on to the end where it is now, or closes its ports.
+   */
+  #relay(rec: HostWorker, tid: number, msg: RelayMessage, transfer: Transferable[], waited = 0, bounced = false): void {
+    const root = rec.root ?? rec;
+    const { box, back, tag = 0, count = 0 } = msg;
+    const at = (t: number): HostWorker | null => {
+      const w = t === 0 ? root : root.tids?.get(t);
+      return w && !w.dead && !w.ending ? w : null;
+    };
+    // The thread whose a mailbox is (its header's): null for none, 0 while the end is on its way to one.
+    const owner = (sab: SharedArrayBuffer): HostWorker | 0 | null => {
+      const whose = Atomics.load(new Int32Array(sab, 0, 6), 3), t = whose - 1 - tag * count;
+      return whose === 0 ? 0 : t >= 0 && t < count ? at(t) : null;
+    };
+    // Again once the end whose inbox sab is has a thread (its claim notifies the header), RELAY_CLAIM_MS at most.
+    const later = (sab: SharedArrayBuffer): void => {
+      const t0 = Date.now(), again = () => this.#relay(rec, -1, msg, transfer, waited + Math.max(1, Date.now() - t0), bounced);
+      const w = waitAsync ? waitAsync(new Int32Array(sab, 0, 6), 3, 0, RELAY_CLAIM_MS - waited) : null;
+      if (w?.async) void (w.value as Promise<unknown>).then(again);
+      else if (w) again();
+      else setTimeout(again, 5);
+    };
+    if (bounced) {
+      const from = back instanceof SharedArrayBuffer ? owner(back) : null;
+      if (from) return from.w.postMessage({ type: "relay-bounced", msg }, transfer);
+      if (from === 0 && waited < RELAY_CLAIM_MS) return later(back!);
+      const to = rec.dead || rec.ending ? (root.dead ? null : root) : rec;
+      return to?.w.postMessage({ type: "relay-bounced", msg }, transfer);
+    }
+    const to = tid >= 0 ? at(tid) : null;
+    if (to) return to.w.postMessage({ type: "relay", msg }, transfer);
+    if (box instanceof SharedArrayBuffer && (msg.hops ?? 0) <= 16) {
+      const there = owner(box);
+      if (there) return there.w.postMessage({ type: "relay", msg }, transfer);
+      if (there === 0 && waited < RELAY_CLAIM_MS) return later(box);
+    }
+    this.#relay(rec, -1, msg, transfer, 0, true);
+  }
+
+  /**
+   * Thread tid of `parent`, which ended: retired once what was sent to it before is done (drain, drained), or after
+   * RELAY_DRAIN_MS; one of parent's threads until then (retired with it). Its own threads end with it, at once.
+   */
+  #endThread(parent: HostWorker, tid: number, t: HostWorker): void {
+    if (t.dead || t.ending) return;
+    const retire = (): void => {
+      if (parent.threads?.get(tid) === t) parent.threads.delete(tid);
+      this.#retire(t);
+    };
+    t.ending = retire;
+    for (const c of t.threads?.values() ?? []) this.#retire(c);
+    t.threads?.clear();
+    try {
+      t.w.postMessage({ type: "drain" });
+    } catch {
+      return retire();
+    }
+    setTimeout(retire, RELAY_DRAIN_MS);
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
@@ -1427,7 +1608,8 @@ export class HostExecController implements HostExecSide {
     await this._acquire(force);
     let w: HostWorker;
     try {
-      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true) : await this._worker();
+      // (a wasi one's process side has the sockets of a WASIX program)
+      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true, true) : await this._worker();
     } catch (e) {
       this._release();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });
@@ -1447,7 +1629,12 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
+    const signal = (signum: number): boolean => {
+      if (!w.handled?.has(signum) || w.dead) return false;
+      w.w.postMessage({ type: "signal", signal: signum });
+      return true;
+    };
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
     // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
@@ -1483,6 +1670,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.detached ? { detached: true } : {}),
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
+        ...this._rootStart(),
       },
       [port],
     );
@@ -1586,6 +1774,8 @@ export class HostExecController implements HostExecSide {
     const e = this.#table.get(pid);
     if (e) {
       if (m.signal) {
+        // (a host child with a handler for it takes it there; else its default action, its end)
+        if (e.signal?.(m.signum)) return 0;
         e.kill(signalName(m.signal));
         if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid, signal: m.signal });
       }
@@ -1789,10 +1979,54 @@ function base64(u: Uint8Array): string {
   return btoa(s);
 }
 
+/** host-exec's msize, where the rings take it. */
+const DEFAULT_MSIZE = 512 << 10;
+/** The largest message of the ring at `offset` of `memory` (abi's ring: half its capacity, less 4), by 64 bytes. */
+function ringMessageMax(memory: SharedArrayBuffer, offset: number): number {
+  const cap = memory.byteLength >= offset + 16 ? Atomics.load(new Int32Array(memory, offset, 4), 2) >>> 0 : 0;
+  return cap >= 256 && (cap & (cap - 1)) === 0 ? (cap / 2 - 4) & ~63 : Infinity;
+}
+
+/** What a Worker's ctl holds to start with, after its header. */
+const CTL_BYTES = 1 << 20;
+/** (ES2024's growable SharedArrayBuffer: not in this build's lib) */
+type GrowableSab = SharedArrayBuffer & { readonly growable?: boolean; readonly maxByteLength?: number; grow?(n: number): void };
+
+/**
+ * A Worker's ctl: CTL_BYTES, growable up to `max` for an answer that needs more (ctlRoom), where the browser has
+ * growable SharedArrayBuffers; else all of `max`. JavaScriptCore lets a Worker make garbage in proportion to its heap and
+ * the buffers it holds (a SharedArrayBuffer's whole length, touched or not: ctl was 16 MiB in every host Worker);
+ * a growable one counts as long as it is.
+ */
+function newCtl(max: number): SharedArrayBuffer {
+  const start = SYNC_HEADER + CTL_BYTES;
+  if (max <= start) return new SharedArrayBuffer(max);
+  try {
+    const sab = new (SharedArrayBuffer as unknown as new (n: number, o: { maxByteLength: number }) => GrowableSab)(start, { maxByteLength: max });
+    if (sab.growable && sab.maxByteLength === max) return sab;
+  } catch {
+    // (no growable SharedArrayBuffer here)
+  }
+  return new SharedArrayBuffer(max);
+}
+
+/** Whether ctl has room for an answer of `bytes` after its header: a growable ctl grows (by MiBs, to its maximum at most). */
+function ctlRoom(ctl: SharedArrayBuffer, bytes: number): boolean {
+  const need = SYNC_HEADER + bytes, g = ctl as GrowableSab;
+  if (need <= ctl.byteLength) return true;
+  if (!g.growable || !g.grow || need > (g.maxByteLength ?? 0)) return false;
+  try {
+    g.grow(Math.min(g.maxByteLength!, Math.ceil(need / CTL_BYTES) * CTL_BYTES));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
 function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult): boolean {
   const json = te.encode(JSON.stringify(res));
-  if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
+  if (!ctlRoom(ctl, 4 + json.length)) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   new Uint8Array(ctl, SYNC_HEADER + 4).set(json);
   const i = new Int32Array(ctl, 0, 2);
@@ -1806,7 +2040,7 @@ function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult |
 function writeAsset(ctl: SharedArrayBuffer, res: AssetResult, bytes?: Uint8Array): boolean {
   const json = te.encode(JSON.stringify(res));
   const total = 4 + json.length + (bytes?.length ?? 0);
-  if (SYNC_HEADER + total > ctl.byteLength) return false;
+  if (!ctlRoom(ctl, total)) return false;
   const u8 = new Uint8Array(ctl, SYNC_HEADER);
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   u8.set(json, 4);
@@ -1823,7 +2057,7 @@ function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8
   res.segs = out.map(([k, b]) => [k, b.length]);
   let json = te.encode(JSON.stringify(res));
   const total = 4 + json.length + out.reduce((t, [, b]) => t + b.length, 0);
-  if (total > ctl.byteLength - SYNC_HEADER) {
+  if (!ctlRoom(ctl, total)) {
     res.error = ENOBUFS;
     res.segs = [];
     out = [];
@@ -1908,7 +2142,10 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit });
+      // (the pod's CA variables it has not got, as the guest's processes have them from the agent; its files)
+      const ca = c._caEnv(), own = { ...o.env, ...this.#req.env };
+      for (const k of Object.keys(ca)) if (!(k in own)) env[k] = ca[k];
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._rootStart() });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);

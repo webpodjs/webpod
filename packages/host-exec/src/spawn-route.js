@@ -171,11 +171,11 @@ const isWasm = (h) => h && h[0] === 0 && h[1] === 0x61 && h[2] === 0x73 && h[3] 
 // run on the light WASI runner as wpm's runner (tools/run.cjs) would run it through node:wasi: resolveTool's plan (the
 // project's pin in .webpod/tools.json, the manifest's command, its argv with argv0, args, ${pkg} / ${cwd} / ${home},
 // cwd "argv"; its env, PWD the cwd but with cwd "none"; its memoryMB). Only a command of abi wasip1 whose needs are none
-// but stdin, or of abi wasix-lite whose needs are none but stdin and spawn, which the
-// runner gives; otherwise null, and the launcher runs as the node script it is: its runner then does what the plan says
+// but stdin, or of abi wasix-lite whose needs are none but stdin, spawn, net and threads (wasix-lite's processes;
+//: its sockets;: its threads), which the runner gives; otherwise null, and the launcher runs as the node script it is: its runner then does what the plan says
 // (installs a missing package, says the plan's error, runs a node abi's main, falls back to the guest for the arguments
 // the manifest sends there or the needs the host has not).
-const RUNNER_NEEDS = { wasip1: new Set(["stdin"]), "wasix-lite": new Set(["stdin", "spawn"]) };
+const RUNNER_NEEDS = { wasip1: new Set(["stdin"]), "wasix-lite": new Set(["stdin", "spawn", "net", "threads"]) };
 export function wasiLauncher(text, real, { args, env, cwd }, fs) {
   const marker = readMarker(text);
   if (!marker) return null;

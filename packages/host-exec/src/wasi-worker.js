@@ -3,8 +3,8 @@
 // memory where a host node Worker takes about 200 ms and 55 MB. The controller starts it for a child whose route is
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, options? }      <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit? }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options? }      <- { type: "booted" } | { type: "error" }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
 // <- { type: "reserve", mb, what } (blocks on ctl for { granted, over? } | { error }: then exit 75)
@@ -27,8 +27,12 @@
 //   port -> { type: "run", module, argv, env, cwd, pid, ppid, uid, gid, umask, tty, size?, stdin, stdinDemand, outCredit, word, chan, signals? }
 //   port <- { type: "out" | "exit" | "fallback" | "signals" | "tty" | "stdin-want", ... } | { type: "error", message }
 // port <- { type: "call", id, op: "spawn" | "join" | "signal",... } | { type: "call-cancel", id }
+//   port <- { type: "call", id, op: "sock-bind" | "sock-listen" | "sock-accept" | "sock-connect" | "resolve", ... }
+// | { type: "sock-bell" | "sock-close", sid } | { type: "sock-send-to", sid, address, port, family, data }
 // Its children are the process side's, as a node process's (spawn, reap, kill, kill-pid,
-// guest-which); start's signals, its parent's dispositions, go to the thread's proc_signals_get.
+// guest-which); start's signals, its parent's dispositions, go to the thread's proc_signals_get. So are its sockets (
+// wasix-net.js, on boot's net port, a host node process's listen, udp-* and unix-* with the controller; the thread's side
+// wasix-sock.js).
 "use strict";
 const hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 const PROTOCOL = 1;
@@ -39,6 +43,12 @@ const OUT_WINDOW = 1 << 20;
 // [W_SEQ] bumped at each, [W_SIG, +1] the signals that came, bits of 1-31 and 32-63, [W_OUT + fd - 1] fd 1's or 2's
 // reader gone).
 const WASIX_TID = 1, W_SEQ = 0, W_SIG = 1, W_OUT = 3, WORD_BYTES = 32;
+// A program with threads: each thread's chan, CHAN_SLOTS slots of [id, value, flags, 0]; preview 1's calls a
+// thread answers itself; wasix_32v1's the process side answers (with sock_*: the fd table's, the cwd's, the children's,
+// the timer's); at most MAX_THREADS threads at once (wasi-threads' tid of a thread past them: EAGAIN in pthread_create).
+const CHAN_SLOTS = 8, MAX_THREADS = 64, E_AGAIN = 6, E_INTR = 27;
+const THREAD_P1 = new Set(["args_get", "args_sizes_get", "environ_get", "environ_sizes_get", "clock_res_get", "clock_time_get", "proc_exit", "proc_raise", "random_get", "sched_yield"]);
+const PROCESS_WASIX = new Set(["fd_dup", "fd_dup2", "fd_fdflags_get", "fd_fdflags_set", "fd_pipe", "tty_get", "tty_set", "getcwd", "chdir", "proc_spawn", "proc_spawn2", "proc_spawn3", "proc_join", "proc_parent", "proc_raise_interval", "resolve"]);
 /** The signals a WASIX program with a callback takes (its owner sends them): all but SIGKILL and SIGSTOP. */
 const CATCHABLE = Array.from({ length: 31 }, (_, i) => i + 1).filter((n) => n !== 9 && n !== 19);
 // Linux errnos (the 9P server's Rlerror) -> their names, for the errors of the VFS (wasi-preview1.js maps the names).
@@ -52,13 +62,16 @@ self.addEventListener("message", ({ data: m }) => {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
   } else if (m?.type === "out-closed" || m?.type === "signal" || m?.type === "child-exit") booting?.then(() => control?.(m), () => {});
+  // (a WASIX program's sockets: the controller's for its unix and UDP sockets)
+  else if (m?.type === "udp-message" || (typeof m?.type === "string" && m.type.startsWith("unix-"))) booting?.then(() => netMessage?.(m), () => {});
 });
+let netMessage = null;
 
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES }, { wasixProcess }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -107,7 +120,7 @@ async function boot(m) {
     if (typeof s.quiet === "number") Atomics.store(new Int32Array(s.memory, s.quiet, 1), 0, 1);
     const vfs = new P9Vfs({
       call, post, drain, prefix, errname: (e) => ERRNO[e], creds: () => ({ uid: proc.uid, gid: proc.gid, umask: proc.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
-      msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
+      msize: Math.min(opt.msize ?? 512 << 10, tx.maxMessageLen & ~63), gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
     });
     return { prefix, vfs };
   };
@@ -117,7 +130,9 @@ async function boot(m) {
   const outsideShares = (p) => { if (!proc.effects) fallback("writing " + p + ", outside the host's shares,"); };
   // /dev's devices (dev-vfs.js), as a node process has them: its terminal is the process's.
   const dev = devVfs({ host: { tty: proc.tty, write: (fd, b) => proc.out(fd, b.slice()) }, readTty: (buf) => (proc.tty[0] && proc.stdin ? proc.stdin.read(buf, false) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); crypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares }) }]);
+  // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
+  const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
+  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }]);
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "fchmod", "fchown", "futimes", "ftruncate"]) {
@@ -130,6 +145,14 @@ async function boot(m) {
   // Compiled Modules shared by the page's processes (worker.js host.wasmModule; the key is impl-wasi.js's, so node:wasi
   // and this runner share them): the controller's at boot, the ones compiled here posted to it.
   const modules = new Map(Object.entries(m.wasmModules ?? {}));
+  // (the bytes of the ones compiled here: a module that imports its memory says its limits only there)
+  const bytesOf = new WeakMap();
+  const bytesAt = (path, mod) => {
+    const b = bytesOf.get(mod) ?? vfs.readFile(path);
+    if (b) return b;
+    const fd = vfs.open(path, 0, 0);
+    try { return vfs.readAll(fd); } finally { vfs.close(fd); }
+  };
   const moduleOf = (path) => {
     const st = vfs.stat(path, true), key = path + ":" + st.size + ":" + st.mtimeMs;
     let mod = modules.get(key);
@@ -137,6 +160,7 @@ async function boot(m) {
     let bytes = vfs.readFile(path);
     if (!bytes) { const fd = vfs.open(path, 0, 0); try { bytes = vfs.readAll(fd); } finally { vfs.close(fd); } }
     mod = new WebAssembly.Module(bytes);
+    bytesOf.set(mod, bytes);
     modules.set(key, mod);
     hostPost({ type: "wasm-module", key, module: mod });
     return mod;
@@ -147,7 +171,7 @@ async function boot(m) {
     if (proc.exited) return;
     proc.exited = true;
     try { drainAll(); } catch {}
-    sink({ type: "exit", code, signal });
+    sink({ type: "exit", code, signal, ...(proc.stats?.() ?? {}) });
   };
   const fallback = (reason) => {
     if (proc.exited) return;
@@ -158,6 +182,103 @@ async function boot(m) {
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
   class Ended extends Error {}
+
+  // ---- A thread of a WASIX program with threads: the module again, on
+  // the process's shared memory; the main thread runs _start, another wasi_thread_start(tid, its start). Its fd calls
+  // go to the process side, which has the fd table (fwd); what is a thread's own stays here: argv, the environment, the
+  // clocks, random, its signals (its word: the main thread's has the process's), futexes, thread_*. ----
+  const runThreaded = (r) => {
+    Object.assign(proc, { pid: r.pid, ppid: r.ppid ?? 0, uid: r.uid ?? proc.uid, gid: r.gid ?? proc.gid, umask: r.umask ?? proc.umask });
+    for (let i = 0; i < 3; i++) proc.tty[i] = !!r.tty?.[i];
+    const memory = r.memory, tid = r.tid, main = tid === WASIX_TID, word = new Int32Array(r.word), chan = new Int32Array(r.chan);
+    // (the process's monotonic clock: the process side's performance.now())
+    const offset = performance.timeOrigin - r.base, now = () => performance.now() + offset;
+    const none = [];
+    let seen = 0, wx = null;
+    const pending = () => {
+      const q = Atomics.load(word, W_SEQ);
+      if (q === seen) return none;
+      seen = q;
+      const sigs = [];
+      for (let k = 0; k < 2; k++) for (let bits = Atomics.exchange(word, W_SIG + k, 0) >>> 0, b = 0; bits; b++, bits >>>= 1) if (bits & 1) sigs.push(k * 32 + b);
+      return sigs;
+    };
+    const sleep = (ns) => {
+      for (let end = performance.now() + Number(ns) / 1e6, left; (left = end - performance.now()) > 0; ) {
+        waitGC(word, W_SEQ, Atomics.load(word, W_SEQ), Math.min(left, 50));
+        wx.hooks.interrupt();
+      }
+    };
+    // A call of the process side's: posted, its answer in this thread's slot of chan ([id, value, flags]: 1 SIGPIPE, this
+    // thread's), one slot a depth (a signal's handler that makes calls in a wait). A signal the program handled in its
+    // wait (EINTR) is cancel: the process side answers EINTR, or what the call did meanwhile.
+    let seq = 0, depth = 0;
+    const ask = (name, args) => {
+      if (depth >= CHAN_SLOTS) return E_AGAIN;
+      const at = depth++ * 4, id = ++seq;
+      try {
+        Atomics.store(chan, at, 0);
+        sink({ type: "fd", id, slot: at, name, args });
+        let cancelled = false;
+        for (;;) {
+          const v = Atomics.load(chan, at);
+          if (v === id) break;
+          waitGC(chan, at, v, 50);
+          if (cancelled || Atomics.load(chan, at) === id) continue;
+          try { wx.hooks.interrupt(); } catch (e) { if (e?.wasi !== E_INTR) throw e; cancelled = true; sink({ type: "fd-cancel", id }); }
+        }
+        if (Atomics.load(chan, at + 2) & 1) wx.hooks.onPipe();
+        return Atomics.load(chan, at + 1);
+      } finally { depth--; }
+    };
+    const fwd = (name) => (...args) => { const v = ask(name, args); wx.hooks.afterCall(); return v; };
+    const hooks = {};
+    const w = createWasi({ args: r.argv, env: r.env, cwd: r.cwd ?? "/", fs: {}, preopens: [], stdio: { read: () => 0, write: () => {}, tty: proc.tty, pipe: "socket" }, sleep, hooks, now });
+    w.setMemory(memory);
+    let announced = false;
+    wx = wasixLite(w.core, {
+      pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, pending, env: r.env, signals: r.signals ?? [], tid, callback: r.callback ?? null,
+      onCallback: (name) => { if (!announced) { announced = true; sink({ type: "signals", signals: CATCHABLE, name }); } },
+      threadSpawn: (arg) => ask("thread-spawn", [arg]),
+      threadJoin: (t) => ask("thread-join", [t]),
+      threadSignal: (t, sig) => ask("thread-signal", [t, sig]),
+    });
+    Object.assign(hooks, wx.hooks);
+    setWaitHook(wx.hooks.interrupt);
+    // preview 1's: a thread's own here, the rest the process side's (poll_oneoff of clocks alone: a sleep, here)
+    const p1 = {};
+    for (const [name, fn] of Object.entries(w.imports.wasi_snapshot_preview1)) p1[name] = THREAD_P1.has(name) ? fn : fwd(name);
+    const clocksOnly = (inp, n) => { const d = new DataView(memory.buffer); for (let i = 0; i < n; i++) if (d.getUint8(inp + i * 48 + 8) !== 0) return false; return n > 0; };
+    const pollHere = w.imports.wasi_snapshot_preview1.poll_oneoff, pollThere = fwd("poll_oneoff");
+    p1.poll_oneoff = (inp, outp, n, np) => (clocksOnly(inp, n) ? pollHere(inp, outp, n, np) : pollThere(inp, outp, n, np));
+    const x = { ...wx.imports };
+    for (const name of Object.keys(x)) if (PROCESS_WASIX.has(name) || name.startsWith("sock_")) x[name] = fwd(name);
+    // (a signal to itself: its own, at once)
+    const signalThere = fwd("proc_signal");
+    x.proc_signal = (pid, sig) => (pid === proc.pid ? wx.imports.proc_signal(pid, sig) : signalThere(pid, sig));
+    let instance, code;
+    // (on WebKit its waits in slices, the module rewritten by the process side: sched_yield lets a collection end, wasm-gc.js)
+    try { instance = new WebAssembly.Instance(r.module, gcYield(r.module, { env: { memory }, wasi: { "thread-spawn": wx.threadSpawn }, wasi_snapshot_preview1: p1, wasi_unstable: p1, wasix_32v1: x }, letGCRun)); }
+    catch (e) {
+      if (main) return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e));
+      return sink({ type: "error", message: "instantiating a thread: " + (e?.message ?? e) });
+    }
+    const ended = (e) => {
+      if (e instanceof ThreadExit) return sink({ type: "thread-done", tid });
+      if (e instanceof WasiExit) return e.signal ? exit(null, SIGNAL_NAMES[e.signal] ?? "SIGTERM") : exit(e.code >>> 0 & 0xff);
+      try { sink({ type: "out", fd: 2, data: te.encode((r.argv[0] ?? "wasm") + ": wasm trap: " + (e?.message ?? e) + "\n") }); } catch {}
+      exit(null, "SIGABRT");
+    };
+    if (!main) {
+      w.setInstance(instance);
+      // (its pthread_create returns now: the thread runs)
+      sink({ type: "thread-started", tid });
+      try { instance.exports.wasi_thread_start(tid, r.startArg); } catch (e) { return ended(e); }
+      return sink({ type: "thread-done", tid });
+    }
+    try { code = w.start(instance); } catch (e) { return ended(e); }
+    exit(code >>> 0 & 0xff);
+  };
 
   // ---- A WASIX program's thread (see the top): the program from the process side, run here with wasix-lite.js on this
   // Worker's mounts; its output, its end and what its owner should know go back on the port. ----
@@ -230,16 +351,21 @@ async function boot(m) {
     const hooks = {};
     w = createWasi({ args: r.argv, env: r.env, cwd: r.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep, hooks });
     let announced = false;
+    // Its sockets: their rings this thread's, the rest the process side's calls.
+    const sockets = wasixSockets(w.core, { call, post: (msg, transfer) => sink(msg, transfer), interrupt: () => wx.hooks.interrupt(), onPipe: () => wx.hooks.onPipe() });
     wx = wasixLite(w.core, {
       pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, pending, call, env: r.env, signals: r.signals ?? [],
       tty: () => ({ cols: r.size?.cols ?? 80, rows: r.size?.rows ?? 24 }),
       setRaw: (raw) => sink({ type: "tty", fd: 0, raw }),
       onCallback: () => { if (!announced) { announced = true; sink({ type: "signals", signals: CATCHABLE }); } },
+      imports: sockets.imports,
     });
-    Object.assign(hooks, wx.hooks);
+    Object.assign(hooks, wx.hooks, sockets.hooks);
     setWaitHook(wx.hooks.interrupt);
     const imp = w.imports.wasi_snapshot_preview1;
     let instance, code;
+    // (WEBPOD_HOST_STATS: its memory at its end, for the process side's stats trace)
+    if (r.env?.WEBPOD_HOST_STATS) proc.stats = () => ({ memoryBytes: instance?.exports.memory?.buffer.byteLength ?? 0 });
     try { instance = new WebAssembly.Instance(r.module, { wasi_snapshot_preview1: imp, wasi_unstable: imp, wasix_32v1: wx.imports }); }
     catch (e) { return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e)); }
     try { code = w.start(instance); }
@@ -254,9 +380,11 @@ async function boot(m) {
   };
 
   return (s) => {
+    // Files of the guest's root as the controller has them now (rootFiles: the pod's CA), over the tree's.
+    if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     if (s.wasixThread) {
       sink = (msg, transfer) => s.port.postMessage(msg, transfer);
-      s.port.onmessage = ({ data: r }) => { if (r?.type === "run") runThread(r); };
+      s.port.onmessage = ({ data: r }) => { if (r?.type === "run") (r.threaded ? runThreaded : runThread)(r); };
       return;
     }
     Object.assign(proc, { pid: s.pid, ppid: s.ppid ?? 0 });
@@ -316,11 +444,286 @@ async function boot(m) {
     // chdirs there), but for a command whose manifest says cwd "none".
     const wait = new Int32Array(new SharedArrayBuffer(4));
     const w = createWasi({ args: argv, env, cwd: s.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep: (ns) => waitGC(wait, 0, 0, Number(ns) / 1e6) });
-    // A WASIX program (see the top): its thread runs it, this Worker takes the process's events meanwhile.
+    // WEBPOD_HOST_STATS (as worker.js's): a WASIX program's end as a stats trace: its wasm memory, its threads.
+    const t0 = performance.now();
+    const statsTrace = (x, more) => {
+      if (!env.WEBPOD_HOST_STATS) return;
+      const mb = (b) => Math.round((b ?? 0) / 2 ** 20 * 10) / 10;
+      hostPost({ type: "trace", pid: proc.pid, text: "stats " + JSON.stringify({ pid: proc.pid, argv: argv.slice(0, 3).join(" ").slice(0, 80), code: x.code ?? null, signal: x.signal ?? null, wallMs: Math.round(performance.now() - t0), wasm: { memoryMB: mb(x.memoryBytes), ...more } }) });
+    };
+    // The signals its program has a handler for (its thread's callback): to its owner, and a child's to the controller
+    // too, so that another process's kill of it reaches the handler (kill-pid) rather than ending it.
+    const announce = (signals) => { sink({ type: "signals", signals }); if (s.port) hostPost({ type: "signals", signals }); };
+    // A WASIX program with threads: this Worker is its process side and has
+    // its fd table (createWasi's, o.async), its 9P sessions, sockets (wasix-sock.js and wasix-net.js both here) and
+    // children, which its threads' calls reach (fwd of runThreaded); a thread Worker each (wasix-thread, as the
+    // controller boots them: the main one's tid 1), the module on one shared memory made here. Nothing here waits: a call
+    // that would is a generator (core.gens) left in waiting until what it yielded is ready (kick: after every call, at
+    // the events here, else by a timer from 1 to 16 ms), or until a signal its thread's program handled ends it
+    // (fd-cancel: EINTR thrown in), or a call of the process side's answers (router). A signal of the process's goes to
+    // the main thread's word, one of a thread's (thread_signal) to its own; the end of any thread's program (exit, a
+    // signal's default action, a trap) is the process's: every thread ends with it.
+    const threaded = (mod, mi) => {
+      let limits = null;
+      try { limits = memoryImport(bytesAt(s.wasm, mod)); } catch {}
+      if (!limits || limits.module !== mi.module || limits.name !== mi.name) return fallback("cannot read the memory " + s.wasm + " imports");
+      if (!limits.shared) return fallback(s.wasm + " imports a memory that is not shared");
+      let memory;
+      try { memory = new WebAssembly.Memory({ initial: limits.initial, maximum: limits.maximum ?? limits.initial, shared: true }); }
+      catch (e) { return fallback("a shared memory of " + (limits.maximum ?? limits.initial) + " pages: " + (e?.message ?? e)); }
+      // On WebKit its memory.atomic.wait32 / wait64 (pthread's mutexes, conditions, joins) in slices with sched_yield
+      // between them, as a napi-rs substitute's (wasm-gc.js): a thread blocked there keeps its heap's collection
+      // from ending. The rewritten Module is shared as the others are (wasm-module).
+      if (isWebKit) {
+        const st = vfs.stat(s.wasm, true), key = s.wasm + ":" + st.size + ":" + st.mtimeMs + ":gc-wait";
+        let gm = modules.get(key);
+        if (!gm) { const gb = gcWaits(bytesAt(s.wasm, mod)); if (gb) { gm = new WebAssembly.Module(gb); modules.set(key, gm); hostPost({ type: "wasm-module", key, module: gm }); } }
+        if (gm) mod = gm;
+      }
+      // ---- its stdio (fds 0 to 2 the process's own) ----
+      const stdin = s.stdin ? new PipeReader(s.stdin) : null, outClosed = [false, false, false];
+      const credit = s.outCredit ? new Int32Array(s.outCredit) : null;
+      let outSent = 0, cur = null;
+      const full = (fd, n) => {
+        if (!credit || outClosed[fd]) return false;
+        const ahead = (outSent - Atomics.load(credit, 0)) | 0;
+        return ahead > 0 && ahead + n > OUT_WINDOW && !Atomics.load(credit, 1);
+      };
+      const out = (fd, buf) => {
+        if (outClosed[fd]) { if (cur) cur.sigpipe = true; throw { wasi: 64 }; }
+        proc.effects = true;
+        outSent = (outSent + buf.length) | 0;
+        sink({ type: "out", fd, data: buf }, [buf.buffer]);
+      };
+      const stdio = { ...wasiStdio({ stdin, want: stdinDemand ? (bytes) => sink({ type: "stdin-want", bytes }) : undefined, write: out, tty: proc.tty, pipe: [stdin ? "socket" : "char", "socket", "socket"] }), full };
+      // ---- its threads ----
+      const threads = new Map(); // tid -> { tid, port, chan, word, gone }
+      let nextTid = WASIX_TID + 1, callback = null, announced = false, threadsMax = 0;
+      const notify = (t) => { for (let k = 0; k < CHAN_SLOTS; k++) Atomics.notify(t.chan, k * 4); };
+      const raiseIn = (t, n) => {
+        if (!t || !(n > 0 && n < 64)) return;
+        Atomics.or(t.word, W_SIG + (n >> 5), 1 << (n & 31));
+        Atomics.add(t.word, W_SEQ, 1);
+        Atomics.notify(t.word, W_SEQ);
+        notify(t);
+      };
+      const raiseMain = (n) => raiseIn(threads.get(WASIX_TID), n);
+      const answerT = (t, at, id, value, flags) => {
+        if (t.gone) return;
+        Atomics.store(t.chan, at + 1, value | 0);
+        Atomics.store(t.chan, at + 2, flags | 0);
+        Atomics.store(t.chan, at, id);
+        Atomics.notify(t.chan, at);
+      };
+      // ---- the process side's calls (spawn, join, signal; sockets, resolve): answered here (router) ----
+      const calls = new Map();
+      let callSeq = 0;
+      const router = (id, reply) => { const k = calls.get(id); if (k) { calls.delete(id); k(reply); } };
+      // ---- calls that wait (jobs), and what they wait for ----
+      const jobs = new Map(), waiting = new Set();
+      let timer = null, delay = 1;
+      const errOf = (e) => { if (typeof e?.wasi === "number") return e.wasi; console.warn("host-exec: a WASIX call failed:", e); return 29; };
+      const finish = (job, value) => { jobs.delete(job.key); waiting.delete(job); answerT(job.t, job.at, job.id, value, job.sigpipe ? 1 : 0); };
+      const step = (job, input, error) => {
+        if (proc.exited || job.t.gone) return jobs.delete(job.key);
+        const was = cur;
+        cur = job;
+        let r;
+        try { r = error ? job.gen.throw(error) : job.gen.next(input); }
+        catch (e) { cur = was; return finish(job, errOf(e)); }
+        cur = was;
+        if (r.done) return finish(job, r.value ?? 0);
+        const req = r.value;
+        if (req.call) {
+          const cid = ++callSeq;
+          job.call = { cid, interruptible: !!req.interruptible };
+          calls.set(cid, (reply) => { job.call = null; step(job, reply); });
+          proc.effects = true;
+          // (what this process wrote is on the server before a child looks)
+          if (req.call.op === "spawn") drainAll();
+          if (sockets.handles(req.call.op)) sockets.call({ ...req.call, id: cid }); else kids.call({ ...req.call, id: cid });
+          return;
+        }
+        if (req.ready()) return step(job, true);
+        if ((req.end ?? Infinity) <= performance.now()) return step(job, false);
+        job.wait = req;
+        waiting.add(job);
+        schedule();
+      };
+      // Each waiting call whose wait is over, resumed (true: ready; false: its time is up), until none is.
+      const kick = () => {
+        let progressed = false;
+        for (let again = true; again && waiting.size; ) {
+          again = false;
+          for (const job of [...waiting]) {
+            if (!waiting.has(job)) continue;
+            const ready = job.wait.ready();
+            if (!ready && (job.wait.end ?? Infinity) > performance.now()) continue;
+            waiting.delete(job);
+            job.wait = null;
+            step(job, ready);
+            again = progressed = true;
+          }
+        }
+        if (progressed) delay = 1;
+        schedule();
+        return progressed;
+      };
+      const schedule = () => {
+        if (timer !== null || !waiting.size || proc.exited) return;
+        let ms = delay;
+        for (const j of waiting) if (Number.isFinite(j.wait.end)) ms = Math.min(ms, Math.max(0, j.wait.end - performance.now()));
+        timer = setTimeout(() => { timer = null; if (!kick()) delay = Math.min(delay * 2, 16); schedule(); }, ms);
+      };
+      const soon = () => queueMicrotask(kick);
+      // ---- the fd table, sockets, children: this Worker's (the program's calls come from its threads) ----
+      const hooks = { onPipe: () => { if (cur) cur.sigpipe = true; } };
+      const w = createWasi({ args: argv, env, cwd: s.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, hooks, async: true });
+      w.setMemory(memory);
+      const socks = wasixSockets(w.core, { post: (msg) => queueMicrotask(() => { sockets.message(msg); kick(); }), onPipe: hooks.onPipe });
+      Object.assign(hooks, socks.hooks);
+      // the interval timer (setitimer): its signal the process's
+      const timers = new Map();
+      const setTimer = (sig, ms, repeat) => {
+        const t = timers.get(sig);
+        if (t) (t.repeat ? clearInterval : clearTimeout)(t.h);
+        timers.delete(sig);
+        if (!ms) return;
+        timers.set(sig, { repeat, h: repeat ? setInterval(() => raiseMain(sig), ms) : setTimeout(() => { timers.delete(sig); raiseMain(sig); }, ms) });
+      };
+      const wx = wasixLite(w.core, { pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, env, signals: Array.isArray(s.signals) ? s.signals : [], tty: () => ({ cols: s.size?.cols ?? 80, rows: s.size?.rows ?? 24 }), setRaw: (raw) => sink({ type: "tty", fd: 0, raw }), timer: setTimer, imports: socks.imports });
+      const gens = { ...w.core.gens, ...wx.gens, ...socks.gens };
+      const plain = { ...w.imports.wasi_snapshot_preview1, ...wx.imports };
+      let nextChild = 0;
+      const kids = wasixProcess({
+        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer: router, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
+        newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
+        raise: (sig) => raiseMain(sig), onEvent: soon,
+      });
+      const warn = (why) => { try { sink({ type: "out", fd: 2, data: te.encode("webpod: " + why + "\n") }); } catch {} };
+      const net = m.net ? netClient(m.net, { warn, listen: (address, port) => { proc.effects = true; return ctlCall({ type: "listen", address, port, uid: proc.uid }); }, unlisten: (req) => hostPost({ type: "unlisten", req }) }) : null;
+      const sockets = wasixNet({
+        net, answer: router, iface: m.ifaces?.[0]?.address, onEvent: soon,
+        udp: udpClient({ post: hostPost, call: ctlCall, warn }),
+        unix: unixClient({ post: hostPost, call: ctlCall, vfs, abs: (p) => p, setTimeout: (fn, ms) => setTimeout(fn, ms) }),
+      });
+      netMessage = (x) => { sockets.onController(x); kick(); };
+      // ---- the end: the process's, every thread's ----
+      const endAll = () => {
+        for (const t of threads.values()) { t.gone = true; hostPost({ type: "thread-end", tid: t.tid }); }
+        threads.clear();
+        for (const t of timers.values()) (t.repeat ? clearInterval : clearTimeout)(t.h);
+        timers.clear();
+        if (timer !== null) clearTimeout(timer);
+        waiting.clear();
+        jobs.clear();
+        try { sockets.bye(); } catch {}
+        try { w.core.closeAll(); } catch {}
+      };
+      // ---- a thread's calls ----
+      const special = {
+        // (answered once the thread runs, as pthread_create returns with a thread that does: a Worker's start takes a
+        // while; one that does not start is EAGAIN)
+        "thread-spawn": (t, x) => {
+          if (threads.size >= MAX_THREADS) return answerT(t, x.slot, x.id, -E_AGAIN, 0);
+          const tid = nextTid++;
+          start(tid, x.args[0]).started = (ok) => answerT(t, x.slot, x.id, ok ? tid : -E_AGAIN, 0);
+        },
+        "thread-join": (t, x) => {
+          const tid = x.args[0];
+          if (!threads.has(tid)) return answerT(t, x.slot, x.id, tid > 0 && tid < nextTid ? 0 : 71, 0);
+          exec(t, x, (function* () { yield { ready: () => !threads.has(tid) }; return 0; })());
+        },
+        "thread-signal": (t, x) => {
+          const target = threads.get(x.args[0]);
+          if (!target) return answerT(t, x.slot, x.id, 71, 0);
+          if (x.args[1]) raiseIn(target, x.args[1]);
+          answerT(t, x.slot, x.id, 0, 0);
+        },
+      };
+      const exec = (t, x, gen) => {
+        const key = t.tid + ":" + x.id;
+        if (gen) {
+          const job = { key, t, id: x.id, at: x.slot, gen, sigpipe: false, wait: null, call: null };
+          jobs.set(key, job);
+          return step(job);
+        }
+        const fn = plain[x.name], job = { t, sigpipe: false };
+        const was = cur;
+        cur = job;
+        let v;
+        try { v = fn ? fn(...x.args) : 52; } catch (e) { v = errOf(e); } finally { cur = was; }
+        answerT(t, x.slot, x.id, v ?? 0, job.sigpipe ? 1 : 0);
+      };
+      const fromThread = (t, x) => {
+        if (proc.exited) return;
+        if (x.type === "fd") {
+          if (special[x.name]) special[x.name](t, x);
+          else exec(t, x, gens[x.name] ? gens[x.name](...x.args) : null);
+          kick();
+        } else if (x.type === "fd-cancel") {
+          const job = jobs.get(t.tid + ":" + x.id);
+          if (!job) return;
+          if (job.wait) { waiting.delete(job); job.wait = null; step(job, undefined, { wasi: E_INTR }); }
+          else if (job.call?.interruptible) { calls.delete(job.call.cid); kids.cancel(job.call.cid); job.call = null; step(job, undefined, { wasi: E_INTR }); }
+          kick();
+        } else if (x.type === "signals") {
+          callback = x.name ?? callback;
+          if (!announced) { announced = true; announce(x.signals); }
+        } else if (x.type === "thread-started") { t.started?.(true); t.started = null; }
+        else if (x.type === "thread-done") {
+          if (t.tid === WASIX_TID) return;
+          t.gone = true;
+          threads.delete(t.tid);
+          hostPost({ type: "thread-end", tid: t.tid });
+          kick();
+        } else if (x.type === "out") { proc.effects = true; sink(x, [x.data.buffer]); }
+        else if (x.type === "exit") { statsTrace({ ...x, memoryBytes: memory.buffer.byteLength }, { maxMemoryMB: (limits.maximum ?? limits.initial) / 16, threadsMax }); endAll(); exit(x.code, x.signal); }
+        else if (x.type === "fallback" || (x.type === "error" && t.tid === WASIX_TID)) {
+          endAll();
+          if (x.type === "fallback" && !x.rerun) proc.effects = true;
+          fallback(x.type === "error" ? "its wasm thread did not start (" + x.message + ")" : x.reason);
+        } else if (x.type === "error" && t.started) {
+          // (a thread that did not start: its pthread_create says EAGAIN)
+          t.started(false);
+          t.gone = true;
+          threads.delete(t.tid);
+          hostPost({ type: "thread-end", tid: t.tid });
+        } else if (x.type === "error") {
+          // (a thread that failed after it started)
+          endAll();
+          try { sink({ type: "out", fd: 2, data: te.encode("webpod: a thread of " + (argv[0] ?? s.wasm) + " did not start (" + x.message + ")\n") }); } catch {}
+          exit(null, "SIGABRT");
+        } else sink(x);
+      };
+      const start = (tid, startArg) => {
+        const ch = new MessageChannel(), chan = new SharedArrayBuffer(CHAN_SLOTS * 16), word = new SharedArrayBuffer(WORD_BYTES);
+        const t = { tid, port: ch.port1, chan: new Int32Array(chan), word: new Int32Array(word), gone: false, started: null };
+        threads.set(tid, t);
+        threadsMax = Math.max(threadsMax, threads.size);
+        ch.port1.onmessage = ({ data: x }) => fromThread(t, x);
+        hostPost({ type: "wasix-thread", tid, port: ch.port2 }, [ch.port2]);
+        ch.port1.postMessage({ type: "run", threaded: true, module: mod, memory, tid, startArg, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, chan, word, base: performance.timeOrigin, callback, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
+        return t;
+      };
+      // ---- the process's events: its owner's signals and pipes, its children's ends ----
+      const take = (x) => {
+        if (x?.type === "signal") raiseMain(typeof x.signal === "string" ? SIGNAL_NAMES.indexOf(x.signal) : x.signal);
+        else if ((x?.type === "fd-closed" || x?.type === "out-closed") && (x.fd === 1 || x.fd === 2)) { outClosed[x.fd] = true; kick(); }
+      };
+      control = (x) => { if (x?.type === "child-exit") kids.childExit(x.pid, x.signal); else take(x); kick(); };
+      if (s.port) s.port.onmessage = ({ data: x }) => take(x);
+      start(WASIX_TID, null);
+    };
+    // A WASIX program (see the top): its thread runs it, this Worker takes the process's events meanwhile. One that
+    // imports its memory has threads (wasm32-wasip1-threads: env.memory, shared, and wasi.thread-spawn).
     const wasix = (mod, known) => {
+      const mi = WebAssembly.Module.imports(mod).find((i) => i.kind === "memory");
+      if (mi) Object.assign(known, { [mi.module]: { ...known[mi.module], [mi.name]: true }, wasi: { "thread-spawn": true } });
       const missing = WebAssembly.Module.imports(mod).filter((i) => !(i.module in known) || (i.kind === "function" && !(i.name in known[i.module])));
       if (missing.length) return fallback("the wasm imports " + missing.slice(0, 3).map((i) => i.module + "." + i.name).join(", ") + (missing.length > 3 ? ", ..." : ""));
       if (!WebAssembly.Module.exports(mod).some((x) => x.kind === "function" && x.name === "_start")) return fallback(s.wasm + " is no WASI command (no _start)");
+      if (mi) return threaded(mod, mi);
       const word = new Int32Array(new SharedArrayBuffer(WORD_BYTES)), stdinWord = s.stdin ? new Int32Array(s.stdin, 0, 1) : null;
       // (a read of stdin wakes at once, the other waits at their next slice)
       const bump = () => { Atomics.add(word, W_SEQ, 1); Atomics.notify(word, W_SEQ); if (stdinWord) Atomics.notify(stdinWord, 0); };
@@ -347,17 +750,31 @@ async function boot(m) {
       });
       control = (x) => (x?.type === "child-exit" ? kids.childExit(x.pid, x.signal) : take(x));
       if (s.port) s.port.onmessage = ({ data: x }) => take(x);
+      // Its sockets, as a host node process's: boot's net port to the net Worker (its listens the
+      // controller's and the agent's), UDP and unix sockets with the controller. A listen is visible (its port is taken).
+      const warn = (why) => { try { sink({ type: "out", fd: 2, data: te.encode("webpod: " + why + "\n") }); } catch {} };
+      const net = m.net ? netClient(m.net, { warn, listen: (address, port) => { proc.effects = true; return ctlCall({ type: "listen", address, port, uid: proc.uid }); }, unlisten: (req) => hostPost({ type: "unlisten", req }) }) : null;
+      const sockets = wasixNet({
+        net, answer, iface: m.ifaces?.[0]?.address,
+        udp: udpClient({ post: hostPost, call: ctlCall, warn }),
+        unix: unixClient({ post: hostPost, call: ctlCall, vfs, abs: (p) => p, setTimeout: (f, ms) => setTimeout(f, ms) }),
+      });
+      netMessage = (x) => sockets.onController(x);
       const ch = new MessageChannel();
       ch.port1.onmessage = ({ data: x }) => {
-        if (x.type === "call") { proc.effects = true; kids.call(x); }
+        if (x.type === "call") { proc.effects = true; if (sockets.handles(x.op)) sockets.call(x); else kids.call(x); }
+        else if (x.type === "sock-bell" || x.type === "sock-close" || x.type === "sock-send-to") sockets.message(x);
         else if (x.type === "call-cancel") kids.cancel(x.id);
         else if (x.type === "out") { proc.effects = true; sink(x, [x.data.buffer]); }
         else if (x.type === "exit" || x.type === "fallback" || x.type === "error") {
+          // (what its sockets were sent goes out, their FIN after it)
+          try { sockets.bye(); } catch {}
           hostPost({ type: "thread-end", tid: WASIX_TID });
-          if (x.type === "exit") return exit(x.code, x.signal);
+          if (x.type === "exit") { statsTrace(x, { threadsMax: 1 }); return exit(x.code, x.signal); }
           if (x.type === "fallback" && !x.rerun) proc.effects = true;
           fallback(x.type === "error" ? "its wasm thread did not start (" + x.message + ")" : x.reason);
-        } else sink(x);
+        } else if (x.type === "signals") announce(x.signals);
+        else sink(x);
       };
       hostPost({ type: "wasix-thread", tid: WASIX_TID, port: ch.port2 }, [ch.port2]);
       ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer, chan, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });

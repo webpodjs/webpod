@@ -21,7 +21,8 @@ int dup(int fd) {
 }
 
 /* fd_dup2 is F_DUPFD's: the lowest free fd from min_result_fd (wasix_32v1's "min_result_fd"); after newfd is closed
- * (a single thread: nothing takes it meanwhile), that is newfd. Not fd_renumber, which preview 1 has move the fd. */
+ * (a single thread: nothing takes it meanwhile), that is newfd. Not fd_renumber, which preview 1 has move the fd. With
+ * threads, another thread's open may take newfd meanwhile: then EBUSY, as Linux's dup2 in that race. */
 static int dup_onto(int fd, int newfd, int cloexec) {
   if (newfd < 0) return fail(EBADF);
   int32_t flags;

@@ -89,8 +89,23 @@ export class PipeReader {
       if (this.onLongWait) { for (let s = 5; !this.wait(5000); s += 5) this.onLongWait(s); } else this.wait(Infinity);
     }
   }
+  /** Copies up to buf.length bytes from offset bytes on into buf, leaving them there (a socket's MSG_PEEK). */
+  peek(buf, offset = 0) {
+    const n = Math.max(0, Math.min(this.available() - offset, buf.length)), r = (Atomics.load(this.i, 1) + offset) >>> 0;
+    for (let j = 0; j < n; j++) buf[j] = this.d[(r + j) & this.mask];
+    return n;
+  }
+  /** Takes n bytes (at most what there is) without copying them: a datagram's record, read or dropped. */
+  skip(n) {
+    const k = Math.min(n, this.available());
+    Atomics.store(this.i, 1, (Atomics.load(this.i, 1) + k) | 0);
+    Atomics.notify(this.i, 1);
+    return k;
+  }
   /** The reader is gone: a writeSync after it fails (EPIPE), one that waits for room wakes. */
   close() { Atomics.store(this.i, 3, 1); Atomics.notify(this.i, 1); }
+  /** Whether close() was called (by this end's holder). */
+  gone() { return Atomics.load(this.i, 3) !== 0; }
 }
 
 export class PipeWriter {

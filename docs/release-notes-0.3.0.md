@@ -128,8 +128,20 @@ How to install and pin them, where each runs, their commands, memory and limits:
   gatsby build on the host can take the page process past WebKit's 8 GB limit for an active page, which then is killed
   or stops. The memory is mostly the JavaScript heaps of the build's node processes' Workers (gatsby-worker, webpack,
   sharp); being looked into *(pending)*.
-- **Storage quotas**: iOS 18 counts each file a page writes as at least 1 MiB; Playwright's WebKit on Linux gives a
-  top-level page about 1 GB and a cross-site frame about 100 MB, and counts each file written through a sync access
-  handle as at least 1 MiB until the page is gone, so a project of many small files can fill it: `ENOSPC`, which npm
-  logs as a warning (at `--loglevel=error` only an `exit 1` without a message is left). Safari on a Mac has tens of
-  GB (`docs/deploy.md`).
+- **Storage quotas**: WebKit (Safari, iOS, Playwright's on Linux) charges a file written through a sync access handle
+  by its capacity, at least 1 MiB, then the next power of two above the furthest byte written, and gives nothing of a
+  deleted file back until the page is closed. The FS Worker writes the workspace's and `$HOME`'s new files with
+  `createWritable` where WebKit has it (Safari, iOS 26); iOS 18 has none, so there every file is charged so and a
+  project fills its quota several times as fast (modelled for nuxt's install: 2.75 GB against 841 MB). Host mode's npm
+  keeps every package's full packument in its cache in the pod's `$HOME` (`~/.npm/_cacache`), which counts too: about
+  600 MiB of nuxt's install, whose tarballs are 54 MB; `npm cache clean --force` frees it (on WebKit once the page is
+  opened again). Playwright's WebKit on Linux gives a top-level page about 1 GB and a cross-site frame about 100 MB,
+  Safari on a Mac tens of GB (`docs/deploy.md`, `docs/design/opfs-quota.md`). A full quota is `ENOSPC`, which npm logs
+  as a warning (at `--loglevel=error` only an `exit 1` without a message is left). 0.3.1 is to keep npm's packuments
+  out of the persisted `$HOME` and presize the data disk's chunks.
+- **The image chunk cache keeps the room it takes**: the chunks of base images that pods read are cached in OPFS
+  (`webpod-chunks`, shared by all images and pods, `docs/storage.md`) and count in the origin's quota, and the cache
+  does not give way when the quota is full: room that the app frees by deleting files can go to the cache, and writes
+  fail with `ENOSPC`, also after an `rm`. This shows where the quota is about 100 MB (Playwright's WebKit on Linux in a
+  cross-site frame: about 105 MB): a `node-fast` pod uses about 50 MB once it has booted, and reading 150 MB of its
+  root image adds 22 MB of chunks. The cache is to give way to the pods' files, least recently used first, in 0.3.x.

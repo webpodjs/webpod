@@ -93,6 +93,15 @@ setup_wasi_sdk() {
   WASI_CFLAGS="-O2 -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID -ffile-prefix-map=$WORK=/build"
   WASI_LIBS="-lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-getpid"
   export WASI_SDK WASI_CC WASI_AR WASI_RANLIB WASI_CFLAGS WASI_LIBS
+  # The threads variant, for a program with threads (docs/design/wasix-lite.md §2.4): WASI_CC_THREADS, clang for
+  # wasm32-wasip1-threads with -pthread (atomics, bulk memory, _REENTRANT: wasi-libc's threads build, pthread on
+  # wasi-threads' import wasi.thread-spawn and export wasi_thread_start, errno a thread's), and WASI_THREADS_LDFLAGS: the
+  # memory shared, imported (each thread is an instance on it; one of the module's own would be each instance's) and
+  # exported, with the maximum a shared memory needs (1 GiB: a program that needs more gives its own -Wl,--max-memory
+  # after these). The same WASI_CFLAGS and WASI_LIBS; its objects are not the single-threaded ones (setup_common_threads).
+  WASI_CC_THREADS="$WASI_SDK/bin/clang --target=wasm32-wasip1-threads --sysroot=$WASI_SDK/share/wasi-sysroot -pthread"
+  WASI_THREADS_LDFLAGS="-Wl,--import-memory,--export-memory,--shared-memory,--max-memory=1073741824"
+  export WASI_CC_THREADS WASI_THREADS_LDFLAGS
 }
 
 # What every program links (common/): CRT_CWD, the object that changes to $PWD at start (WASI p1 has no working
@@ -111,18 +120,41 @@ setup_common() {
   # sys/wait.h), which wasi-libc's headers leave out.
   WEBPOD_POSIX_CFLAGS="-I$TOOLS/common/include -include $TOOLS/common/include/webpod-posix.h"
   # WEBPOD_WASIX: for a program of wasix-lite (docs/design/wasix-lite.md), what WASI preview 1 lacks and wasix_32v1's
-  # subset has (webpod-wasix-*.c: file descriptors, poll, the process, signals, processes, sleeping), in place of
-  # wasi-libc's failing answers and webpod-posix's (webpod-posix-sig.c). Its programs are compiled with
-  # WEBPOD_WASIX_CFLAGS (common/wasix-include, before the sysroot's headers and webpod-posix's) and linked with
-  # WEBPOD_WASIX_LIBS before WEBPOD_POSIX and WASI_LIBS (the first archive with a symbol is the one it comes from).
+  # subset has (webpod-wasix-*.c: file descriptors, poll, the process, signals, processes, sleeping, sockets, the
+  # resolver, mode bits, mmap), in place of wasi-libc's failing answers and webpod-posix's (webpod-posix-sig.c). Its programs are
+  # compiled with WEBPOD_WASIX_CFLAGS (common/wasix-include, before the sysroot's headers and webpod-posix's) and linked
+  # with WEBPOD_WASIX_LIBS before WEBPOD_POSIX and WASI_LIBS (the first archive with a symbol is the one it comes from).
   WEBPOD_WASIX_CFLAGS="-I$TOOLS/common/wasix-include"
-  for f in fd poll proc signal spawn time; do
+  for f in fd poll proc signal spawn time sock netdb stat mman; do
     $WASI_CC $WASI_CFLAGS $WEBPOD_WASIX_CFLAGS -c "$TOOLS/common/webpod-wasix-$f.c" -o "$WORK/common/webpod-wasix-$f.o"
   done
-  rm -f "$WORK/common/libwebpod-wasix.a" && $WASI_AR rcs "$WORK/common/libwebpod-wasix.a" "$WORK/common/webpod-wasix-fd.o" "$WORK/common/webpod-wasix-poll.o" "$WORK/common/webpod-wasix-proc.o" "$WORK/common/webpod-wasix-signal.o" "$WORK/common/webpod-wasix-spawn.o" "$WORK/common/webpod-wasix-time.o"
+  rm -f "$WORK/common/libwebpod-wasix.a" && $WASI_AR rcs "$WORK/common/libwebpod-wasix.a" "$WORK/common/webpod-wasix-fd.o" "$WORK/common/webpod-wasix-poll.o" "$WORK/common/webpod-wasix-proc.o" "$WORK/common/webpod-wasix-signal.o" "$WORK/common/webpod-wasix-spawn.o" "$WORK/common/webpod-wasix-time.o" "$WORK/common/webpod-wasix-sock.o" "$WORK/common/webpod-wasix-netdb.o" "$WORK/common/webpod-wasix-stat.o" "$WORK/common/webpod-wasix-mman.o"
   WEBPOD_WASIX=$WORK/common/libwebpod-wasix.a
   WEBPOD_WASIX_LIBS="-Wl,--wrap=chdir $WEBPOD_WASIX"
   export CRT_CWD WEBPOD_POSIX WEBPOD_POSIX_CFLAGS WEBPOD_WASIX WEBPOD_WASIX_CFLAGS WEBPOD_WASIX_LIBS
+}
+
+# After setup_common, for a program with threads (WASI_CC_THREADS, linked with WASI_THREADS_LDFLAGS): the same objects
+# built for it (a shared memory takes no object without atomics), CRT_CWD_THREADS, WEBPOD_POSIX_THREADS and
+# WEBPOD_WASIX_THREADS, whose state is the process's under locks and a thread's where POSIX has it so (the signal mask,
+# h_errno; _REENTRANT in webpod-wasix-*.c), with webpod-wasix-thread.c: a new thread starts with its creator's signal
+# mask, through WEBPOD_WASIX_THREADS_LIBS' -Wl,--wrap=pthread_create. The same flags (WEBPOD_POSIX_CFLAGS,
+# WEBPOD_WASIX_CFLAGS) and order.
+setup_common_threads() {
+  t=$WORK/common-threads
+  mkdir -p "$t"
+  $WASI_CC_THREADS $WASI_CFLAGS -c "$TOOLS/common/crt-cwd.c" -o "$t/crt-cwd.o"
+  for f in posix posix-ext posix-sig; do $WASI_CC_THREADS $WASI_CFLAGS -c "$TOOLS/common/webpod-$f.c" -o "$t/webpod-$f.o"; done
+  rm -f "$t/libwebpod-posix.a" && $WASI_AR rcs "$t/libwebpod-posix.a" "$t/webpod-posix.o" "$t/webpod-posix-ext.o" "$t/webpod-posix-sig.o"
+  for f in fd poll proc signal spawn time sock netdb stat mman thread; do
+    $WASI_CC_THREADS $WASI_CFLAGS $WEBPOD_WASIX_CFLAGS -c "$TOOLS/common/webpod-wasix-$f.c" -o "$t/webpod-wasix-$f.o"
+  done
+  rm -f "$t/libwebpod-wasix.a" && $WASI_AR rcs "$t/libwebpod-wasix.a" "$t/webpod-wasix-fd.o" "$t/webpod-wasix-poll.o" "$t/webpod-wasix-proc.o" "$t/webpod-wasix-signal.o" "$t/webpod-wasix-spawn.o" "$t/webpod-wasix-time.o" "$t/webpod-wasix-sock.o" "$t/webpod-wasix-netdb.o" "$t/webpod-wasix-stat.o" "$t/webpod-wasix-mman.o" "$t/webpod-wasix-thread.o"
+  CRT_CWD_THREADS=$t/crt-cwd.o
+  WEBPOD_POSIX_THREADS=$t/libwebpod-posix.a
+  WEBPOD_WASIX_THREADS=$t/libwebpod-wasix.a
+  WEBPOD_WASIX_THREADS_LIBS="-Wl,--wrap=chdir -Wl,--wrap=pthread_create $WEBPOD_WASIX_THREADS"
+  export CRT_CWD_THREADS WEBPOD_POSIX_THREADS WEBPOD_WASIX_THREADS WEBPOD_WASIX_THREADS_LIBS
 }
 
 # Rust: rustup's RUST_TOOLCHAIN with wasm32-wasip1 (CARGO: its cargo), the C compiler of crates' C parts (cc's

@@ -17,7 +17,7 @@ function hostWorkers(workerData) {
   const create = () => {
     const w = new Worker(new URL(`./fixtures/${WORKER}`, import.meta.url), { workerData });
     // sent: the types of the messages the controller posted to it
-    const adapter = { onmessage: null, onerror: null, sent: [], postMessage: (m, t) => (adapter.sent.push(m?.type), w.postMessage(m, t)), terminate: () => ((adapter.terminated = true), void w.terminate()) };
+    const adapter = { onmessage: null, onerror: null, sent: [], postMessage: (m, t) => (adapter.sent.push(m?.type), w.postMessage(m, t)), terminate: () => ((adapter.terminated = true), (adapter.terminatedAt ??= Date.now()), void w.terminate()) };
     w.on("message", (data) => adapter.onmessage?.({ data }));
     w.on("error", (e) => adapter.onerror?.({ message: e.message }));
     made.push(adapter);
@@ -238,6 +238,34 @@ test("relay: a port's message goes to another thread of the process, SharedArray
   // Thread 1 ended: the message comes back to its sender as it was.
   assert.deepEqual(back, { type: "relay-bounced", relayFlag: true, shared: true, port: "through" });
   await pod.dispose();
+});
+
+test("relay: one for a port's end on its way waits for its claim; one for a thread that ended goes where the end's inbox says, after that thread drained", async () => {
+  const { pod, workers } = await boot({ pool: 0 });
+  const r = await pod.exec("node", js(["relay-follow"]));
+  assert.equal(r.code, 0, r.stderr);
+  const [to, rest] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  // Nothing before the claim, then to the thread it names (which echoes it to thread 0).
+  assert.deepEqual(to, { early: 0, type: "relay", echo: "on its way", from: 1 });
+  // Thread 1 ended: what it sent before its drained comes; a relay to it goes to thread 0, as the header says now; one
+  // whose end closed comes back to its sender.
+  assert.deepEqual(rest, { drained: "drain", after: ["relay", "after"], closed: ["relay-bounced", "closed"], early2: 0, backed: ["relay-bounced", "back on its way"] });
+  await until(() => workers.made.length === 2 && workers.made[1].terminated);
+  await pod.dispose();
+});
+
+test("thread-end: a thread that ended by itself is retired once it drained (a second at most); one terminate() ended at once", async () => {
+  for (const terminated of [true, false]) {
+    const { pod, workers } = await boot({ pool: 0 });
+    const r = await pod.exec("node", js(["thread-end-busy", terminated]));
+    assert.equal(r.code, 0, r.stderr);
+    const { at } = JSON.parse(r.stdout.trim());
+    // (thread 1 never answers drain: busy)
+    const ms = workers.made[1].terminatedAt - at;
+    if (terminated) assert.ok(ms < 500, ms + " ms");
+    else assert.ok(ms >= 900 && ms < 1500, ms + " ms");
+    await pod.dispose();
+  }
 });
 
 test("maxThreads: a thread past it is refused as node reports one that could not start", async () => {
@@ -531,6 +559,28 @@ test("wasm Modules a process compiled go to the Workers booted later; a session'
   await pod.dispose();
 });
 
+test("ctl: 1 MiB to start with, grown for a spawnSync answer that needs more, up to syncBufferBytes", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const p = pod.spawn("node", js(["spawnSync", { runner: "node", argv: ["node", ...js(["big", 3 << 20])], maxBuffer: 8 << 20 }], ["hang"]));
+  const pid = await p.pid;
+  let out = "";
+  const reader = p.stdout.getReader();
+  while (!out.endsWith("\n")) out += new TextDecoder().decode((await reader.read()).value);
+  const r = JSON.parse(out);
+  assert.deepEqual([r.status, r.error, r.stdout.length, r.stdout === "x".repeat(3 << 20)], [0, null, 3 << 20, true]);
+  // (its ctl grew to the answer's MiBs, and stays so)
+  const mem = await pod.hostExec._memReport({ timeoutMs: 1000 });
+  assert.equal(mem.workers.find((w) => w.pid === pid).buffers.ctl, 4 << 20);
+  p.kill("SIGKILL");
+  await p.exit;
+  await pod.dispose();
+  // Past syncBufferBytes: ENOBUFS, as before.
+  const small = await boot({ pool: 0, syncBufferBytes: 2 << 20 });
+  const big = await small.pod.exec("node", js(["spawnSync", { runner: "node", argv: ["node", ...js(["big", 3 << 20])], maxBuffer: 8 << 20 }]));
+  assert.equal(JSON.parse(big.stdout).error, -105);
+  await small.pod.dispose();
+});
+
 test("_memReport: each Worker's memory, summed; one that does not answer in time is stuck, with its last answer", async () => {
   const { pod } = await boot({ pool: 1 });
   const p = pod.spawn("node", js(["out", 1, "up\n"], ["block", 800], ["out", 1, "done\n"], ["wait", 700], ["out", 1, "blocking\n"], ["block", 800], ["hang"]));
@@ -548,7 +598,7 @@ test("_memReport: each Worker's memory, summed; one that does not answer in time
   // blocked, never answered: only its pid
   let r = await pod.hostExec._memReport({ timeoutMs: 300 });
   const mine = () => r.workers.find((w) => w.pid === pid);
-  assert.deepEqual(mine(), { pid, uptimeMs: 0, heap: null, memories: [], webWorkers: 0, buffers: { ctl: 8 + (16 << 20), sessions: 64 }, stuck: true });
+  assert.deepEqual(mine(), { pid, uptimeMs: 0, heap: null, memories: [], webWorkers: 0, buffers: { ctl: 8 + (1 << 20), sessions: 64 }, stuck: true });
   await read("done\n");
   r = await pod.hostExec._memReport({ timeoutMs: 300 });
   assert.equal(mine().stuck, undefined);
@@ -559,7 +609,7 @@ test("_memReport: each Worker's memory, summed; one that does not answer in time
   assert.equal(r.workers.filter((w) => w.warm).length, 1);
   assert.deepEqual(r.totals.wasm, { count: 2, bytes: 262144, maximum: 2 << 20, shared: { count: 2, bytes: 262144, maximum: 2 << 20 }, byLabel: { mock: { count: 2, bytes: 262144, maximum: 2 << 20 } } });
   assert.equal(r.totals.stuck, 0);
-  assert.equal(r.totals.buffers, 2 * (8 + (16 << 20) + 64));
+  assert.equal(r.totals.buffers, 2 * (8 + (1 << 20) + 64));
   assert.equal(typeof r.at, "number");
   // blocked again: its last answer, stuck
   await read("blocking\n");
@@ -585,6 +635,65 @@ test("wasm children: runner wasi is a Worker of wasi-worker.js next to workerUrl
   assert.equal(child.code, 3);
   assert.deepEqual(JSON.parse(child.stdout), { wasm: "/workspace/t.wasm", wasi: null, sources: false, net: false });
   assert.deepEqual(urls, ["https://hx.test/host-exec/worker.js", "https://hx.test/host-exec/wasi-worker.js"]);
+  await pod.dispose();
+});
+
+test("a WASIX program's sockets: a wasi child's process side has a host socket of the net Worker, its wasm thread none", async () => {
+  const be = backend();
+  const net = { opened: [] };
+  be.hostNet = { open: (id, port) => (net.opened.push(id), port.close()), close: () => {} };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: () => workers.create(), preflight: ok, pool: 0 } });
+  const r = await pod.exec("node", js(["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["wasiInfo"])] }]));
+  assert.equal(JSON.parse(JSON.parse(r.stdout.trim()).stdout).net, true);
+  const t = await pod.exec("node", js(["wasixThread"]));
+  assert.equal(JSON.parse(t.stdout).thread.net, false);
+  // the top-level node process, the wasi child, the second node process (its thread: none)
+  assert.equal(net.opened.length, 3);
+  await pod.dispose();
+});
+
+test("the pod's CA: its files from the guest go to every start as rootFiles (one SharedArrayBuffer), its variables to a top-level process's environment", async () => {
+  const be = backend();
+  const fs = be.fs;
+  await fs.mkdir("/workspace", { recursive: true });
+  for (const d of ["/etc/profile.d", "/etc/webpod/certs", "/etc/ssl/certs"]) await fs.mkdir(d, { recursive: true });
+  // as the agent's ca.rs writes them once it indexed the bundle
+  await fs.writeFile("/etc/profile.d/webpod-ca.sh", "# Written by webpod-agent: trust the Pod CA.\nexport SSL_CERT_FILE=/etc/webpod/pod-ca.pem\nexport CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt\nexport SSL_CERT_DIR=/etc/webpod/certs\nexport NODE_EXTRA_CA_CERTS=/etc/webpod/pod-ca.pem\n");
+  await fs.writeFile("/etc/webpod/pod-ca.pem", "POD CA\n");
+  await fs.writeFile("/etc/ssl/certs/ca-certificates.crt", "SYSTEM\nPOD CA\n");
+  // OpenSSL's default file, Alpine's link to the bundle
+  await fs.symlink("certs/ca-certificates.crt", "/etc/ssl/cert.pem");
+  await fs.writeFile("/etc/webpod/certs/0123abcd.0", "ONE\n");
+  await fs.writeFile("/etc/webpod/certs/.source", "fingerprint\n");
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: () => workers.create(), preflight: ok, pool: 0 } });
+  // (read from the guest as host mode starts: the processes from then on have them)
+  let got;
+  for (let i = 0; i < 100 && !got?.files.length; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 20));
+    got = JSON.parse((await pod.exec("node", js(["rootFiles"]))).stdout);
+  }
+  const files = got.files.sort((a, b) => a[0].localeCompare(b[0]));
+  assert.deepEqual(files, [["/etc/ssl/cert.pem", "120777", "certs/ca-certificates.crt", true], ["/etc/ssl/certs/ca-certificates.crt", "100644", "SYSTEM\nPOD CA\n", true], ["/etc/webpod/certs/0123abcd.0", "100644", "ONE\n", true], ["/etc/webpod/pod-ca.pem", "100644", "POD CA\n", true]]);
+  assert.deepEqual([got.SSL_CERT_FILE, got.SSL_CERT_DIR, got.CURL_CA_BUNDLE], ["/etc/webpod/pod-ca.pem", "/etc/webpod/certs", "/etc/ssl/certs/ca-certificates.crt"]);
+  // the spawn's own wins; a child, a wasi child and a WASIX program's thread get the files too
+  const own = JSON.parse((await pod.exec("node", js(["rootFiles"]), { env: { SSL_CERT_FILE: "/mine.pem" } })).stdout);
+  assert.equal(own.SSL_CERT_FILE, "/mine.pem");
+  const kids = await pod.exec("node", js(["spawn", { runner: "node", argv: ["node", ...js(["rootFiles"])] }], ["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["wasiInfo"])] }]));
+  const [child, wasi] = kids.stdout.trim().split("\n").map((l) => JSON.parse(JSON.parse(l).stdout));
+  assert.equal(child.files.length, 4);
+  assert.equal(wasi.rootFiles.length, 4);
+  const t = JSON.parse((await pod.exec("node", js(["wasixThread"]))).stdout).thread;
+  assert.equal(t.rootFiles.length, 4);
+  await pod.dispose();
+});
+
+test("no CA in the guest: no rootFiles, no variables", async () => {
+  const { pod } = await boot();
+  const got = JSON.parse((await pod.exec("node", js(["rootFiles"]))).stdout);
+  assert.deepEqual(got, { files: [], SSL_CERT_FILE: null, SSL_CERT_DIR: null, CURL_CA_BUNDLE: null });
   await pod.dispose();
 });
 

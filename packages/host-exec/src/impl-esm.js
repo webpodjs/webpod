@@ -1151,7 +1151,9 @@ Object.assign(impls, {
     // module enters as it starts to evaluate (its body's __wp_esm_started, a CommonJS or a required module's facade's
     // __wp_esm_frame): node evaluates an import()'s graph in the import's context. Its first import's, once.
     const NO_FRAME = {};
-    let importFrame = NO_FRAME, framed = null;
+    // importing: the imports under way (importGraph), by the order their graphs were walked in (walks).
+    let importFrame = NO_FRAME, framed = null, walks = 0;
+    const importing = new Set();
     const esmFrames = new Map();
     const enterFrame = (url) => {
       if (!esmFrames.has(url)) return;
@@ -1191,7 +1193,19 @@ Object.assign(impls, {
       const started = nativeStarted.size, prior = [importFrame, framed], urls = [];
       importFrame = ctx.acf?.enabled ? ctx.acf.current() : NO_FRAME;
       framed = urls;
-      try { p = ctx.host.importModule(url, source); } catch (e) {
+      // A link error (a SyntaxError, an export not found) evaluated none of its modules, the engine links them again for
+      // the next import: where no import walked after it is under way (one that may run them), the blobs made for it are
+      // forgotten (worker.js), and so are its cycles' records, for the next to make them again, with its frame
+      //.
+      const walk = ++walks;
+      const unran = () => {
+        if (nativeStarted.size !== started || sccs.some((scc) => scc.started) || [...importing].some((w) => w > walk)) return false;
+        for (const scc of sccs) for (const u of scc.members) sync.delete(u);
+        return true;
+      };
+      importing.add(walk);
+      try { p = ctx.host.importModule(url, source, unran); } catch (e) {
+        importing.delete(walk);
         // No blobs for it (a cycle that has no stubs: importCycle runs the graph; a SyntaxError): the cycles made before
         // that one never load, their modules are linked again by what imports or requires them next; its modules'
         // frames are not entered.
@@ -1200,9 +1214,9 @@ Object.assign(impls, {
         throw e;
       } finally { [importFrame, framed] = prior; mine = unchecked.splice(0); sccs = sccsMade.splice(0); }
       // The cycles made for it that it did not get to, once its evaluation began (a module before them threw): their
-      // modules' error is that one. A link error (a SyntaxError, an export not found) evaluated none: the next import
-      // links them again, as the engine does. (The frames of its modules that did not start: none.)
-      p = p.catch((e) => {
+      // modules' error is that one. (The frames of its modules that did not start: none.)
+      p = p.then((ns) => { importing.delete(walk); return ns; }, (e) => {
+        importing.delete(walk);
         if (nativeStarted.size > started) for (const scc of sccs) if (!scc.started) sccFailed(scc, e);
         for (const u of urls) esmFrames.delete(u);
         throw e;

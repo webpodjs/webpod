@@ -16,7 +16,10 @@
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
 //      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
 //   <- relay { tid, msg, transfer } -> relay { msg } | relay-bounced { msg }   (start's relay: true: a port's message to
-//      thread tid of this process, through the controller, on Firefox; back here when that thread is gone; impl-messaging.js)
+//      thread tid of this process, through the controller, on Firefox; where that thread is gone (or ending), the one
+//      msg.box's header says has the port's end now, once one has it (-1: that one); back to the one with the sending
+//      end (msg.back's header), else here, when none has it in time; impl-messaging.js)
+//   -> drain <- drained   (a thread that ended by itself, before the controller terminates it: what came before is done)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -72,6 +75,10 @@ self.addEventListener("message", ({ data: m }) => {
     booting?.then(() => relayIn?.(m), () => {});
   } else if (m?.type === "udp-message") {
     booting?.then(() => udpMessage?.(m), () => {});
+  } else if (m?.type === "drain") {
+    // (after the relays before it: the same promise's reactions, in order)
+    const drained = () => hostPost({ type: "drained" });
+    if (booting) booting.then(drained, drained); else drained();
   }
 });
 // Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
@@ -382,7 +389,7 @@ async function boot(m) {
     const pipeline = opt.pipeline !== false;
     const vfs = new P9Vfs({
       call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
-      msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
+      msize: Math.min(opt.msize ?? 512 << 10, tx.maxMessageLen & ~63), gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
       ...(pipeline ? { post, drain, ...(asyncBatches ? { whenDrained } : {}) } : {}),
     });
     // eventSeq: an Int32 the server increments before it posts an events message, whose seq is the new value. A watch
@@ -581,7 +588,9 @@ async function boot(m) {
     return b;
   };
   const esmNode = (u) => u.startsWith("webpod-esm:") || u.startsWith("file:");
-  const blobOf = (root, source) => {
+  const forget = (us) => { for (const u of us) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); } };
+  // kept: the URLs of the blobs it makes.
+  const blobOf = (root, source, kept = []) => {
     if (blobs.has(root)) return blobs.get(root);
     // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
     // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
@@ -629,7 +638,6 @@ async function boot(m) {
     // of the modules after its first body, at its first module. One cycle without stubs (esmCycle), or an error: none of
     // the graph's blobs is kept (a later import's walk makes them again; a cycle's stubs, made before, are of records
     // src/impl-esm.js links again then).
-    const kept = [];
     const make = (u, text, ds) => { made(u, text, ds); kept.push(u); };
     try {
       for (const x of order) {
@@ -642,12 +650,19 @@ async function boot(m) {
         for (const n of [...c.members, ...c.after].sort((p, q) => p.done - q.done)) { const t = stubs.get(n.url); if (t) make(n.url, t.text, t.deps); }
       }
     } catch (e) {
-      for (const u of kept) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); }
+      forget(kept);
       throw e;
     }
     return blobs.get(root);
   };
-  host.importModule = (url, source) => hostImport(blobOf(url, source));
+  // url's graph imported. Where it fails and unran() says none of its modules ran (a link error: the engine links them
+  // again for the next import), the blobs made for it are forgotten too: the next import walks them again
+  // (src/impl-esm.js: their AsyncLocalStorage frames are that import's).
+  host.importModule = (url, source, unran) => {
+    const kept = [];
+    const p = hostImport(blobOf(url, source, kept));
+    return unran ? p.catch((e) => { if (unran()) forget(kept); throw e; }) : p;
+  };
 
   // ---- worker_threads (src/impl-worker.js): a thread is another host Worker the owner starts, with the process's
   // pid; the process's threads take their ids from one counter (threadIds) and share a BroadcastChannel prefix. ----
@@ -1038,7 +1053,7 @@ async function boot(m) {
     // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
     //, the browser's.
     value: Object.freeze({
-      caps: Object.freeze({ stdin: true, net: false, spawn: true, threads: false, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
+      caps: Object.freeze({ stdin: true, net: true, spawn: true, threads: true, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
       wasmModule: (key, compile) => host.wasmModule(key, compile),
       lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
@@ -1107,7 +1122,8 @@ async function boot(m) {
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
   // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
-  host.onSignals = (signals) => sink({ type: "signals", signals });
+  // (a child's go to its owner, and to the controller too: another process's kill of it then reaches its handler)
+  host.onSignals = (signals) => { sink({ type: "signals", signals }); if (sink !== hostPost) hostPost({ type: "signals", signals }); };
   // process.kill: a child's pid is its kill (0: the check, alive until reaped); another pid goes to the controller,
   // which answers as kill(2) does, 0 or the errno (its table has the host processes and the guest children, the guest
   // any other pid below the host ones: kill(2) there with this process's uid). The process's own (or its group's) is

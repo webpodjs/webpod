@@ -52,14 +52,19 @@ every commit.
   upstream's with `-wp.<revision>`. WASI preview 1 has no processes, sockets, file modes or time zones (local time is
   UTC).
 
-- **Tool packages: git**: `@webpodjs/tool-git` 2.56.1: git's local commands (init,
-  add, commit, status, diff, log, branch, switch, merge, rebase, cherry-pick, reset, tag, grep, blame, archive,...)
-  on the host, as a native git of the same source gives them. A WASI program starts no process, so remotes, hooks,
-  editors, credential helpers, signing, `stash`, `gc`, `worktree` and `submodule` are not there: the manifest sends
-  the subcommands and options that always need them to the guest's own git when it has one (`apk add git`; `guestRun:
-  "path"`, `subcommandArgs`), and git says what to do where it cannot start one. WASI has no mode bits: the index
-  keeps its modes and a file a checkout writes over keeps its own, but one git creates is not executable (a 100755
-  file a checkout or `git apply` makes). GPL-2.0: its complete source is published with it
+- **Tool packages: git**: `@webpodjs/tool-git` 2.56.1 (`-wp.2`, of
+  abi wasix-lite: below): git's local commands (init, add, commit, status, diff, log, branch, switch, merge, rebase,
+  cherry-pick, reset, tag, grep, blame, archive,...) and its remotes on the host, as a native git of the same source
+  gives them. It starts its children with `posix_spawn` and `waitpid`: hooks (a node script on the host, a shell
+  script such as husky's in the guest's sh), `!` aliases, `stash`, `gc`, `worktree`, textconv. http and https remotes
+  go through a remote helper in JavaScript over the pod's network (smart HTTP's protocol v0), credentials from `git
+  credential`'s helpers, `GIT_ASKPASS` or the URL, sent to their URL's origin alone, as curl does; local, `file://` and
+  `ssh://` remotes without a sideband (a server's messages come without "remote: "); `git://` fails. What needs more
+  (submodules, `git credential` itself, scheduled maintenance, signing, `rebase -i`'s editor, git's shell-script and
+  Perl commands) the manifest sends to the guest's own git when it has one (`apk add git`; `guestRun: "path"`,
+  `subcommandArgs`); so does a pod without host mode (node's WASI has no `wasix_32v1`). WASI has no mode bits: the
+  index keeps its modes and a file a checkout writes over keeps its own, but one git creates is not executable (a
+  100755 file a checkout or `git apply` makes). GPL-2.0: its complete source is published with it
   (`webpodjs-tool-git-<version>-source.tar`).
 
 - **Tool packages: CPython**: `@webpodjs/tool-cpython` 3.15.2, CPython's own WASI build
@@ -139,6 +144,35 @@ every commit.
   any child, `EINTR`), `proc_signal`, the dispositions a parent gives its child, SIGCHLD. Tool packages of
   `abi: "wasix-lite"` run on the light WASI runner (`needs` up to `stdin` and `spawn`), and `webpod.host.caps` says
   `wasixLite` and `spawn`.
+
+- **Host processes: a WASIX program's threads, wasix-lite's fourth step** (cinder; bramble's threads build of
+  the toolchain and libwebpod-wasix): a wasm32-wasip1-threads program (wasi-threads' `thread-spawn`, an
+  imported shared memory; WASIX's `thread_spawn_v2`, `futex_*`, `thread_join`, `thread_signal`) runs its threads as
+  Workers of the process on one shared memory: pthread's threads, mutexes, conditions, thread-local storage. Its fd
+  table, cwd, children, sockets and timer are the process's, on its process side, which every thread's calls reach
+  (a blocking one waits there without holding the process: `EINTR` or `SA_RESTART` when a signal comes); a signal of
+  the process's runs on the main thread, a thread's own `SIGPIPE` on it, and `exit` or a signal's end on any thread
+  ends the process. Tool packages of `abi: "wasix-lite"` may need `threads`; `webpod.host.caps.threads` is true.
+  Another process's kill of a host child with a handler for the signal now reaches the handler (it ended the child).
+
+- **Host processes: a WASIX program's sockets, wasix-lite's third step** (vale; umber's libwebpod-wasix sockets
+  and resolver): `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`,
+  `shutdown`, `getsockname`, `getpeername`, the options and `getaddrinfo` of a WASIX program are a host node process's
+  sockets: TCP on the net Worker's host connections (the pod's routes, egress mode, CORS proxy, relay and deny rules), a
+  listen held in the guest by the agent and reached by previews and `pod.fetch`, UDP and unix sockets between host
+  processes, names through the net Worker. Non-blocking connect with `poll` and `SO_ERROR`, `poll` and `select` on
+  sockets, `MSG_PEEK`, `MSG_WAITALL`, `MSG_DONTWAIT`, `SO_RCVTIMEO`, `EINTR` in a blocking call as for a pipe,
+  `SIGPIPE`; the bytes go through rings of the socket's own. The pod's CA files (`/etc/webpod/pod-ca.pem`, the system
+  bundle, `/etc/webpod/certs`) are in host processes' read-only tree, read from the guest once the agent installed the
+  CA (start's `rootFiles`), and a `pod.spawn`'s host process gets the CA's variables (`SSL_CERT_FILE`,
+  `CURL_CA_BUNDLE`,...) it has not got. Tool packages of `abi: "wasix-lite"` may need `net`; `webpod.host.caps.net`
+  is true. curl runs so as a host process: HTTP, its own TLS trusting the
+  pod's CA, unix sockets (`tests/curl-pod.spec.ts`, staged by `scripts/stage-tool.sh curl`); the tools'
+  `--project` cases spawn a `wasix-lite` command's wasm, which the light WASI runner takes.
+  OpenSSL's default CA file (`/etc/ssl/cert.pem`, Alpine's link to the bundle) is in host processes' read-only tree
+  too, as the guest has it: CPython's ssl without `SSL_CERT_FILE` ( `@webpodjs/tool-cpython`;
+  `tests/cpython-pod.spec.ts`, staged by `scripts/stage-tool.sh cpython`). A WASIX program's child of a shell's path
+  neither the host nor the guest has is ENOENT, `sh -c`'s too: CPython's subprocess tries PATH's directories in turn.
 
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
@@ -512,6 +546,29 @@ every commit.
 
 ### Changed
 
+- **Host processes: each Worker holds 7 MiB of shared buffers, not 28**: its ctl (the synchronous answers:
+  spawnSync, WebCrypto, assets) starts at 1 MiB and grows to what an answer needs, up to `hostExec.syncBufferBytes`
+  (16 MiB, as before), and its 9P sessions' rings are 1 MiB each way, not 2 (msize 512 KiB - 64). JavaScriptCore lets a
+  Worker, the page and the FS Worker make garbage in proportion to the buffers they hold; npm ci and file writes are as
+  fast. Where the browser has no growable SharedArrayBuffer, ctl is all of syncBufferBytes as before.
+
+- **Host processes: an import graph with a cycle runs on the realm's engine but for the cycle** (sparrow; aspen): a blob: URL cannot be part of a cycle, so such a graph (vite's config in SolidStart: 153 modules, a cycle of
+  two) ran whole on require()'s linker. Now only the cycle (a strongly connected component of the graph, Tarjan's on
+  the engine's walk) and the modules the engine evaluates between its first body and its last are linked there, each
+  run from a stub in its place, in the engine's order; the rest of the graph is the engine's. A cycle that star-exports
+  a module the engine evaluates before it (or has a top-level `for await`) still runs the whole graph there. And
+  require()'s linker takes the modules from the token scan instead of acorn's AST (about four times as fast; acorn's
+  where the scan is not sure, with coverage, or with `WEBPOD_ESM_SCAN=0`). SolidStart's
+  `loadConfigFromBundledFile`: the scan took it from 1394 to 1281 ms in Chromium, 1729 to 1276 in Firefox and 1387 to
+  1192 in WebKit, the cycle alone (another session) from 1060 to 914, 1049 to 891 and 1040 to 946; its first page
+  comes 0.4 to 0.7 s sooner. Known gaps: a module of such a cycle has two namespace objects (its stub's, which
+  `import()` and the graph's other modules get, and the cycle's own), and a module outside it that imports a non-root
+  member does not wait for a top-level await at the cycle's root.
+
+- **Host processes: a napi-rs thread's file system calls reuse one buffer**: each sync call of a
+  thread's WASI made a 10 KB SharedArrayBuffer (rolldown's resolver: about 1500 in vite dev's start); one per thread
+  now, a larger result in one of its size.
+
 - **Host processes: the pool grows while processes start one after another**: a process that starts
   within 5 s of the last and finds no booted Worker in the pool (npm's scripts, a test runner's workers, `spawnSync` in
   a loop) waits about 200 ms for one's boot; the pool then keeps `hostExec.poolBurst` Workers (3, 2 on phones, as far
@@ -631,6 +688,33 @@ every commit.
   piscina) saw it. A thread now runs holding a Web Lock of its own, which its parent takes before the 'exit'. A thread
   terminated before it ran exits with 0, as node's, and no longer starts later: the SDK started one whose end came while
   its Worker still booted, which then held a `maxThreads` slot until its process ended.
+
+- **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
+  aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
+  `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel
+  between threads could hang for good (vitest's and tinypool's tasks with ports, a SharedArrayBuffer sent on a port).
+  Such a message goes through the controller now, to the thread the port's other end is in, in sequence with the rest,
+  also while that end moves on to another thread. On every browser a message with ports to a thread that has ended, or
+  posted on a closed port, closes its ports (their peers get `'close'`), and detaches the ArrayBuffers it transfers,
+  as node's.
+
+- **Host processes: tinypool's workers get tasks with a port or a SharedArrayBuffer**: tinypool
+  (vitest's `--pool=threads`), piscina's fork, waits for its tasks in `Atomics.wait` and takes them with
+  `receiveMessageOnPort`, which has only the mailbox's messages while the thread is blocked: such a task never arrived
+  and the pool hung. Its worker scripts (0.7's `dist/esm/worker.js` to 2's) get `PISCINA_DISABLE_ATOMICS=1` now, as
+  piscina's, and take their tasks in events.
+
+- **Host processes: a required ES module's exports as its importers see them**: the
+  realm's modules that import a module `require()` loaded (or a cycle's) read its exports through a facade that each
+  assignment to one updates; a `for (x of...)` or `for (x in...)` of an exported `x`, an assignment in parentheses
+  (`(x) = 1`) or in a parameter's or a pattern's default did not, and they kept the old value. And `export default
+  (function {})` (an expression in parentheses) in such a module did not compile.
+
+- **Host processes: an `import()`'s modules run in its AsyncLocalStorage context**:
+  `als.run('M', => import('./p.mjs'))`: `p`'s top level, its static dependencies' and a CommonJS module's it imports
+  saw no store (node: `'M'`); they run in the context of the import that runs them now: the first that loads them, or
+  the next after one whose graph failed to link (an export not found). A module's top-level `als.enterWith()` is not
+  the store of the modules its graph runs after it (`docs/host-exec.md`, "Known gaps").
 
 - **Host processes: node-gyp-build's install tests stay on the host**: the install script of
   bufferutil, utf-8-validate, msgpackr-extract and the other node-gyp-build packages loads the package's prebuild to see

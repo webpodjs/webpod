@@ -7,8 +7,13 @@ import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } fro
 import type { HostIdentity, HostSession } from "../host-exec/protocol.js";
 import { RING_HEADER_SIZE, initRing } from "./ring.js";
 
-/** Ring capacity of a host session (each way): a 9P message up to the FS Worker's msize fits. */
-const HOST_RING = 2 << 20;
+/**
+ * Ring capacity of a host session (each way). A ring's largest message is half of it, less 4: a host process's msize is
+ * 512 KiB - 64 with these (the controller's boot options). 1 MiB, not 2: JavaScriptCore lets a Worker make garbage
+ * in proportion to the buffers it holds, and a host Worker holds its sessions' rings, the page and the FS Worker all of
+ * them.
+ */
+const HOST_RING = 1 << 20;
 
 /** `Worker` subset used for device Workers (node worker_threads in tests). */
 export interface DeviceWorkerLike {

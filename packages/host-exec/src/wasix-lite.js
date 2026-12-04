@@ -16,7 +16,7 @@
 // pipe's end (its SharedArrayBuffer and holders: the child holds that end until it ends), a file (opened again by path
 // in the child, at the description's offset) or nothing; the process side starts it through spawn-route, keeps its end
 // for proc_join and passes proc_signal on.
-import { PipeReader, PipeWriter } from "./pipe.js";
+import { PipeReader, PipeWriter, waitGC } from "./pipe.js";
 
 /** The module's imports from "wasix_32v1" (__wasixlibc_real.c's), for the ENOSYS stubs of what is not here. */
 export const WASIX_IMPORTS = ["clock_time_set", "fd_dup", "fd_dup2", "fd_event", "fd_pipe", "tty_get", "tty_set", "getcwd", "chdir", "callback_signal", "thread_spawn_v2", "thread_sleep", "thread_id", "thread_join", "thread_parallelism", "thread_signal", "futex_wait", "futex_wake", "futex_wake_all", "thread_exit", "stack_checkpoint", "stack_restore", "path_open2", "fd_fdflags_get", "fd_fdflags_set", "proc_raise_interval", "proc_fork", "proc_fork_env", "proc_exit2", "proc_exec", "proc_exec2", "proc_exec3", "proc_exec4", "proc_spawn", "proc_spawn2", "proc_spawn3", "proc_id", "proc_parent", "proc_join", "proc_signal", "proc_signals_get", "proc_signals_sizes_get", "proc_snapshot", "port_bridge", "port_unbridge", "port_dhcp_acquire", "port_addr_add", "port_addr_remove", "port_addr_clear", "port_mac", "port_addr_list", "port_gateway_set", "port_route_add", "port_route_remove", "port_route_clear", "port_route_list", "sock_status", "sock_addr_local", "sock_addr_peer", "sock_open", "sock_pair", "sock_set_opt_flag", "sock_get_opt_flag", "sock_set_opt_time", "sock_get_opt_time", "sock_set_opt_size", "sock_get_opt_size", "sock_join_multicast_v4", "sock_leave_multicast_v4", "sock_join_multicast_v6", "sock_leave_multicast_v6", "sock_bind", "sock_listen", "sock_accept_v2", "sock_connect", "sock_recv_from", "sock_send_to", "sock_send_file", "resolve", "epoll_create", "epoll_ctl", "epoll_wait", "dl_invalid_handle", "dlopen", "dlsym", "call_dynamic", "closure_prepare", "closure_allocate", "closure_free", "reflect_signature", "context_create", "context_switch", "context_destroy"];
@@ -27,6 +27,40 @@ export const PIPE_BYTES = 1 << 16;
 // TTIN, TTOU too: no job control here).
 const IGNORED = new Set([17, 18, 19, 20, 21, 22, 23, 28]);
 const SIGPIPE = 13;
+// A futex wait's slices: its signals are seen within one.
+const SLICE_MS = 50;
+/** A thread's end (thread_exit on a thread other than the main one): its Worker ends it as wasi_thread_start's return. */
+export class ThreadExit extends Error {
+  constructor(code) { super("thread exit " + code); this.code = code; }
+}
+
+/**
+ * The memory a module imports (wasm32-wasip1-threads: env.memory, shared), from its binary's import section:
+ * { module, name, initial, maximum, shared } in pages, or null.
+ */
+export function memoryImport(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let p = 8;
+  const leb = () => { let r = 0, shift = 0, x; do { x = b[p++]; r += (x & 0x7f) * 2 ** shift; shift += 7; } while (x & 0x80); return r; };
+  const name = () => { const n = leb(), s = new TextDecoder().decode(b.subarray(p, p + n)); p += n; return s; };
+  const limits = () => { const flags = b[p++], initial = leb(), maximum = flags & 1 ? leb() : undefined; return { initial, maximum, shared: !!(flags & 2) }; };
+  while (p < b.length) {
+    const id = b[p++], size = leb(), end = p + size;
+    if (id !== 2) { p = end; continue; }
+    for (let n = leb(); n > 0; n--) {
+      const module = name(), field = name(), kind = b[p++];
+      if (kind === 0) leb();
+      else if (kind === 1) { p++; limits(); }
+      else if (kind === 2) return { module, name: field, ...limits() };
+      else if (kind === 3) p += 2;
+      else if (kind === 4) { p++; leb(); }
+      else return null;
+    }
+    return null;
+  }
+  return null;
+}
+
 /** Linux's names by number (a process's end by a signal, a signal message's). */
 export const SIGNAL_NAMES = [null, "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"];
 
@@ -34,19 +68,28 @@ export const SIGNAL_NAMES = [null, "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIG
  * @param core createWasi(...).core
  * @param {object} [proc] the process: pid, ppid, cpus, signals ([{ sig, disp }]: 0 default, 1 ignore, from its parent),
  *   tty() -> { cols, rows } of its terminal, setRaw(raw) its terminal's raw mode, pending() -> signals that came meanwhile,
- *   onCallback() once the program has a signal callback, call(msg, interruptible) -> reply, the process side's answer
- *   (spawn, join, signal: stage 2), env (the process's, a child's when its proc_spawn gives none)
- * @returns {{ imports: object, hooks: { afterCall, interrupt, onPipe, raise } }} imports.wasix_32v1, and createWasi's
- *   hooks (give createWasi an o.hooks object and Object.assign these into it); interrupt() is for a wait's slices (it
- *   throws EINTR's { wasi } when the program handled a signal that came)
+ *   onCallback(name) once the program has a signal callback, call(msg, interruptible) -> reply, the process side's
+ *   answer (spawn, join, signal: stage 2), env (the process's, a child's when its proc_spawn gives none), imports: more
+ *   of wasix_32v1's (stage 3's sockets, wasix-sock.js), which replace the stubs, looked at for signals after each call
+ * too. Threads: tid (its id; the main thread's is 1), callback (the signal
+ *   callback the main thread registered), threadSpawn(arg) -> tid, or a negative number when there is none,
+ *   threadJoin(tid) -> errno, threadSignal(tid, sig) -> errno. The process side of a program with threads (core.async):
+ *   timer(sig, ms, repeat), its interval timer; calls yielded, as createWasi's
+ * @returns {{ imports: object, hooks: { afterCall, interrupt, onPipe, raise }, gens: object, threadSpawn }}
+ *   imports.wasix_32v1, createWasi's hooks (give createWasi an o.hooks object and Object.assign these into it); interrupt()
+ *   is for a wait's slices (it throws EINTR's { wasi } when the program handled a signal that came); the calls that can
+ *   wait as generators (core.async's); wasi-threads' wasi.thread-spawn
  */
 export function wasixLite(core, proc = {}) {
-  const { E, WasiExit, errno, u8, dv, str, fds, install, lowest } = core;
+  const { E, WasiExit, errno, u8, dv, str, fds, install, lowest, run, wrapGen } = core;
+  const async = !!core.async;
+  // A call of the process side's: yielded on it (async), else this thread's, waiting in place.
+  function* ask(msg, interruptible = false) { return async ? yield { call: msg, interruptible } : proc.call(msg, interruptible); }
   const ECHILD = 12;
   const wrap = (fn) => (...a) => { try { return fn(...a) ?? E.SUCCESS; } catch (e) { return errno(e); } };
   const u32 = (p, v) => dv().setUint32(p, v >>> 0, true);
   const dispositions = new Map((proc.signals ?? []).map((s) => [s.sig, s.disp]));
-  let callback = null;
+  let callback = proc.callback ?? null;
   const delivering = new Set();
   const timers = new Map(); // sig -> { next (ms), interval (ms, 0: once) }
   let checking = false;
@@ -140,8 +183,8 @@ export function wasixLite(core, proc = {}) {
     if (d.kind === "file") return d.char && d.path === "/dev/null" ? null : { kind: "file", path: d.path, pos: d.pos ?? 0, append: !!d.append };
     return null;
   };
-  const spawn = (name, args, env, ops, nops, sigs, nsigs, search, path, out) => {
-    if (!proc.call) return E.NOSYS;
+  function* spawn(name, args, env, ops, nops, sigs, nsigs, search, path, out) {
+    if (!proc.call && !async) return E.NOSYS;
     const { t, cwd } = childFds(ops, nops);
     const stdio = [0, 1, 2].map((fd) => specOf(t.get(fd)?.d));
     // fds 3 and up: a pipe's ends only (a node child's)
@@ -152,11 +195,11 @@ export function wasixLite(core, proc = {}) {
     const held = new Map();
     for (const x of [...stdio, ...extra]) if (x?.holders) held.set(x.sab, [x.holders, x.kind === "write" ? 0 : 1]);
     for (const [h, side] of held.values()) Atomics.add(new Int32Array(h), side, 1);
-    const r = proc.call({ op: "spawn", file: name, args, env: env ?? proc.env ?? {}, cwd, search: !!search, path, stdio, fds: extra, signals });
+    const r = yield* ask({ op: "spawn", file: name, args, env: env ?? proc.env ?? {}, cwd, search: !!search, path, stdio, fds: extra, signals });
     if (r.errno) { for (const [h, side] of held.values()) Atomics.sub(new Int32Array(h), side, 1); return r.errno; }
     kids.add(r.pid);
     u32(out, r.pid);
-  };
+  }
   // The terminal's state of tty_set (wasix's: echo, line_buffered, line_feeds), its raw mode the process's.
   const term = { echo: true, line_buffered: true, line_feeds: true };
   const isTty = () => !!core.stdio?.tty?.some(Boolean);
@@ -183,31 +226,6 @@ export function wasixLite(core, proc = {}) {
     }),
     proc_id: (out) => (u32(out, proc.pid ?? 1), E.SUCCESS),
     proc_parent: (pid, out) => (kids.has(pid) ? (u32(out, proc.pid ?? 1), E.SUCCESS) : pid !== (proc.pid ?? 1) ? E.SRCH : (u32(out, proc.ppid ?? 0), E.SUCCESS)),
-    // (its strings as pointer and length, as wasix_32v1's ABI lowers them; args and envs arrays of NUL-terminated
-    // strings, envs none or empty: the process's, as wasix-libc's system() passes an empty one)
-    proc_spawn3: wrap((name, nameLen, args, nargs, envs, nenvs, ops, nops, sigs, nsigs, search, path, pathLen, out) => spawn(str(name, nameLen), cstrs(args, nargs), envs && nenvs ? envOf(cstrs(envs, nenvs)) : null, ops, nops, sigs, nsigs, search, path ? str(path, pathLen) : "", out)),
-    // (args, envs: line-feed lists)
-    proc_spawn2: wrap((name, nameLen, args, argsLen, envs, envsLen, ops, nops, sigs, nsigs, search, path, pathLen, out) => { const e = envs && envsLen ? lines(str(envs, envsLen)) : null; return spawn(str(name, nameLen), lines(str(args, argsLen)), e?.length ? envOf(e) : null, ops, nops, sigs, nsigs, search, path ? str(path, pathLen) : "", out); }),
-    // pid: __wasi_option_pid_t (tag, pid at 4); status: __wasi_join_status_t (tag; exit_normal's code, or exit_signal's
-    // code and signal, at 2 and 4). A signal the program takes meanwhile ends a wait with EINTR (proc.call's).
-    proc_join: wrap((pp, flags, sp) => {
-      if (!proc.call) return ECHILD;
-      const some = dv().getUint8(pp) === 1, r = proc.call({ op: "join", pid: some ? dv().getUint32(pp + 4, true) : null, nonblock: !!(flags & 1) }, true);
-      if (r.errno) return r.errno;
-      const d = dv();
-      d.setUint8(pp, 1); d.setUint32(pp + 4, r.pid ?? 0, true);
-      d.setUint8(sp, r.nothing ? 0 : r.signal ? 2 : 1);
-      d.setUint16(sp + 2, r.nothing || r.signal ? 0 : r.code & 0xff, true);
-      d.setUint8(sp + 4, r.signal ?? 0);
-      if (!r.nothing) kids.delete(r.pid);
-    }),
-    // To itself (its pid): proc_raise's; anyone else's through the process side (its children's kill, else kill-pid).
-    proc_signal: wrap((pid, sig) => {
-      if (sig < 0 || sig > 64) return E.INVAL;
-      if (pid === (proc.pid ?? 1)) return sig ? raise(sig) : E.SUCCESS;
-      if (!proc.call) return E.NOSYS;
-      return proc.call({ op: "signal", pid, sig }).errno || E.SUCCESS;
-    }),
     fd_dup: (fd, out) => {
       const e = fds.get(fd);
       if (!e) return E.BADF;
@@ -267,25 +285,93 @@ export function wasixLite(core, proc = {}) {
       for (const [sig, disp] of dispositions) { dv().setUint8(p + i * 2, sig); dv().setUint8(p + i * 2 + 1, disp); i++; }
       return E.SUCCESS;
     },
-    callback_signal: (p, n) => { callback = str(p, n) || "_signal"; proc.onCallback?.(); },
-    // setitimer: sig once after interval (ns), or every interval; 0 cancels it.
+    callback_signal: (p, n) => { callback = str(p, n) || "_signal"; proc.onCallback?.(callback); },
+    // setitimer: sig once after interval (ns), or every interval; 0 cancels it. (With threads: the process side's timer,
+    // its signal the process's.)
     proc_raise_interval: (sig, interval, repeat) => {
       const ms = Number(interval) / 1e6;
-      if (!ms) timers.delete(sig);
+      if (proc.timer) proc.timer(sig, ms, !!repeat);
+      else if (!ms) timers.delete(sig);
       else timers.set(sig, { next: performance.now() + ms, interval: repeat ? ms : 0 });
       return E.SUCCESS;
     },
     proc_exit2: (code) => { throw new WasiExit(code); },
-    // The last thread (stage 1 has one): the process's exit.
-    thread_exit: (code) => { throw new WasiExit(code); },
+    // The main thread's: the process's exit (stage 1 has one thread); another's ends it alone.
+    thread_exit: (code) => { throw (proc.tid ?? 1) === 1 ? new WasiExit(code) : new ThreadExit(code); },
     // (a signal the program handled ends it: EINTR)
     thread_sleep: wrap((ns) => { core.sleep(BigInt(ns)); }),
-    thread_id: (out) => (u32(out, 0), E.SUCCESS),
+    // (a program without threads: 0, as before)
+    thread_id: (out) => (u32(out, proc.threadSpawn ? proc.tid ?? 1 : 0), E.SUCCESS),
     thread_parallelism: (out) => (u32(out, proc.cpus ?? globalThis.navigator?.hardwareConcurrency ?? 1), E.SUCCESS),
-  });
+    // ---- threads: another thread Worker on the module and its shared memory, wasi_thread_start(tid, start) ----
+    // __wasi_thread_start_t's address as wasi-threads' start_arg (Wasmer's thread_spawn_v2 calls wasi_thread_start too)
+    thread_spawn_v2: (start, out) => {
+      if (!proc.threadSpawn) return E.NOTSUP;
+      const tid = proc.threadSpawn(start);
+      if (tid < 0) return E.AGAIN;
+      u32(out, tid);
+      return E.SUCCESS;
+    },
+    thread_join: (tid) => (proc.threadJoin ? proc.threadJoin(tid) : E.SRCH),
+    // (to itself: at once, as raise)
+    thread_signal: (tid, sig) => {
+      if (sig < 0 || sig > 64) return E.INVAL;
+      if (tid === (proc.tid ?? 1)) return sig ? raise(sig) : E.SUCCESS;
+      return proc.threadSignal ? proc.threadSignal(tid, sig) : E.SRCH;
+    },
+    // futex_wait(*futex, expected, *timeout: __wasi_option_timestamp_t, *woken: bool): Atomics.wait on the shared memory
+    // (waitGC's slices on WebKit), its signals looked at between slices; a value that changed is a wake-up, as Linux's
+    // EAGAIN that callers loop on.
+    futex_wait: wrap((p, expected, tp, out) => {
+      const mem = core.memory?.();
+      if (!mem || !(mem.buffer instanceof SharedArrayBuffer)) return E.NOTSUP;
+      const i32 = new Int32Array(mem.buffer), d = dv(), ns = d.getUint8(tp) === 1 ? d.getBigUint64(tp + 8, true) : null;
+      const end = ns === null ? Infinity : performance.now() + Number(ns) / 1e6;
+      for (;;) {
+        const left = end - performance.now();
+        if (left <= 0) { dv().setUint8(out, 0); return; }
+        const r = waitGC(i32, p >>> 2, expected | 0, Math.min(left, SLICE_MS));
+        if (r !== "timed-out") { dv().setUint8(out, 1); return; }
+        interrupt();
+      }
+    }),
+    futex_wake: (p, out) => { const mem = core.memory?.(); if (!mem) return E.NOTSUP; dv().setUint8(out, Atomics.notify(new Int32Array(mem.buffer), p >>> 2, 1) > 0 ? 1 : 0); return E.SUCCESS; },
+    futex_wake_all: (p, out) => { const mem = core.memory?.(); if (!mem) return E.NOTSUP; dv().setUint8(out, Atomics.notify(new Int32Array(mem.buffer), p >>> 2) > 0 ? 1 : 0); return E.SUCCESS; },
+  }, proc.imports);
+  // The calls that can wait or ask the process side (generators: core.async's; run in place otherwise).
+  const gens = {
+    // (its strings as pointer and length, as wasix_32v1's ABI lowers them; args and envs arrays of NUL-terminated
+    // strings, envs none or empty: the process's, as wasix-libc's system() passes an empty one)
+    proc_spawn3: wrapGen((name, nameLen, args, nargs, envs, nenvs, ops, nops, sigs, nsigs, search, path, pathLen, out) => spawn(str(name, nameLen), cstrs(args, nargs), envs && nenvs ? envOf(cstrs(envs, nenvs)) : null, ops, nops, sigs, nsigs, search, path ? str(path, pathLen) : "", out)),
+    // (args, envs: line-feed lists)
+    proc_spawn2: wrapGen((name, nameLen, args, argsLen, envs, envsLen, ops, nops, sigs, nsigs, search, path, pathLen, out) => { const e = envs && envsLen ? lines(str(envs, envsLen)) : null; return spawn(str(name, nameLen), lines(str(args, argsLen)), e?.length ? envOf(e) : null, ops, nops, sigs, nsigs, search, path ? str(path, pathLen) : "", out); }),
+    // pid: __wasi_option_pid_t (tag, pid at 4); status: __wasi_join_status_t (tag; exit_normal's code, or exit_signal's
+    // code and signal, at 2 and 4). A signal the program takes meanwhile ends a wait with EINTR (proc.call's).
+    proc_join: wrapGen(function* (pp, flags, sp) {
+      if (!proc.call && !async) return ECHILD;
+      const some = dv().getUint8(pp) === 1, r = yield* ask({ op: "join", pid: some ? dv().getUint32(pp + 4, true) : null, nonblock: !!(flags & 1) }, true);
+      if (r.errno) return r.errno;
+      const d = dv();
+      d.setUint8(pp, 1); d.setUint32(pp + 4, r.pid ?? 0, true);
+      d.setUint8(sp, r.nothing ? 0 : r.signal ? 2 : 1);
+      d.setUint16(sp + 2, r.nothing || r.signal ? 0 : r.code & 0xff, true);
+      d.setUint8(sp + 4, r.signal ?? 0);
+      if (!r.nothing) kids.delete(r.pid);
+    }),
+    // To itself (its pid): proc_raise's; anyone else's through the process side (its children's kill, else kill-pid).
+    proc_signal: wrapGen(function* (pid, sig) {
+      if (sig < 0 || sig > 64) return E.INVAL;
+      if (pid === (proc.pid ?? 1)) return sig ? raise(sig) : E.SUCCESS;
+      if (!proc.call && !async) return E.NOSYS;
+      return (yield* ask({ op: "signal", pid, sig })).errno || E.SUCCESS;
+    }),
+  };
+  for (const name of Object.keys(gens)) imp[name] = (...a) => run(gens[name](...a));
   for (const [name, fn] of Object.entries(imp)) {
     if (TRAPS.has(name) || name === "proc_exit2" || name === "thread_exit") continue;
     imp[name] = (...a) => { const r = fn(...a); afterCall(); return r; };
   }
-  return { imports: imp, hooks: { afterCall, interrupt, onPipe, raise } };
+  // wasi-threads' wasi.thread-spawn(start_arg) -> tid, or a negative number (wasi-libc's pthread_create: EAGAIN).
+  const threadSpawn = (arg) => { const tid = proc.threadSpawn ? proc.threadSpawn(arg) : -1; afterCall(); return tid; };
+  return { imports: imp, hooks: { afterCall, interrupt, onPipe, raise }, gens, threadSpawn };
 }

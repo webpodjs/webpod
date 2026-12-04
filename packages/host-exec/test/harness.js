@@ -7,7 +7,18 @@ import { PipeWriter } from "../dist/pipe.js";
 import { udpPorts } from "../dist/udp-socket.js";
 
 // 2 MiB rings: a write of msize (512 KiB) bytes fits (as the SDK's host sessions).
-const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
+const CAP = 1 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 16 << 20;
+// A process's ctl as the SDK's controller has it: 1 MiB after its header to start with, growable up to CTL (its
+// syncBufferBytes).
+const CTL_START = 1 << 20;
+const newCtl = () => { try { const b = new SharedArrayBuffer(8 + CTL_START, { maxByteLength: 8 + CTL }); if (b.growable) return b; } catch {} return new SharedArrayBuffer(8 + CTL); };
+const ctlRoom = (ctl, bytes) => {
+  const need = 8 + bytes;
+  if (need <= ctl.byteLength) return true;
+  if (!ctl.growable || need > ctl.maxByteLength) return false;
+  ctl.grow(Math.min(ctl.maxByteLength, Math.ceil(need / CTL_START) * CTL_START));
+  return true;
+};
 const te = new TextEncoder();
 const EXEC = "/usr/local/bin/node";
 
@@ -31,6 +42,9 @@ function indexSources(bytes) {
 // them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases. missingAssets: asset files
 // it answers as a deployment without them would (HTTP 404: the chunk-missing cases).
 export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500, missingAssets = [] } = {}) {
+  // setRootFiles(files): files of the guest's root every start puts over the read-only tree from then on, as the SDK's
+  // controller gives the pod's CA files; null: none.
+  let rootFiles = null;
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -164,20 +178,24 @@ let chain = Promise.resolve(), nextClient = 0;
     };
     // Its host socket on the net Worker: one per Worker, a thread's its own (as the SDK's controller has them).
     const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
-    const ctl = new SharedArrayBuffer(8 + CTL);
+    const ctl = newCtl();
     if (!spec.thread) { kids.set(spec.pid, w); parents.set(spec.pid, spec.ppid); }
     w.onmessage = ({ data: m }) => {
+      // (the signals it has handlers for: another process's kill-pid reaches them, as the SDK's controller has it)
+      if (m.type === "signals") w.handled = new Set(m.signals);
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
       else if (m.type === "spawn") spawn(m, m.port);
       else if (m.type === "spawnSync") spawnSync(m, ctl);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
-      // No guest here: it has a shell (what the guest emulation below answers for), nothing else.
-      else if (m.type === "guest-which") answerCtl(ctl, { found: m.candidates.some((c) => /\/(?:sh|bash|dash)$/.test(c)) });
-      // As the SDK's: a process here (a signal ends it, and its parent hears: child-exit), else none (no guest here).
+      // No guest here: it has a shell in /bin and /usr/bin (what the guest emulation below answers for), nothing else.
+      else if (m.type === "guest-which") answerCtl(ctl, { found: m.candidates.some((c) => /^\/(?:usr\/)?bin\/(?:sh|bash|dash)$/.test(c)) });
+      // As the SDK's: a process here (its handler takes the signal, else it ends and its parent hears: child-exit), else
+      // none (no guest here).
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
-        if (k && m.signal) { const ppid = parents.get(pid); stop(k); kids.delete(pid); kids.get(ppid)?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
+        if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
+        else if (k && m.signal) { const ppid = parents.get(pid); stop(k); kids.delete(pid); kids.get(ppid)?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
         answerCtl(ctl, { errno: k ? 0 : 3 });
       }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
@@ -201,17 +219,52 @@ let chain = Promise.resolve(), nextClient = 0;
           proc.tids.set(m.tid, t);
         }
       }
-      else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); proc.tids.delete(m.tid); }
-      // A port's message to another thread of the process; back to this one when that thread is gone.
-      else if (m.type === "relay") {
-        const to = proc.tids.get(m.tid);
-        const bounce = () => w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
-        if (!to) bounce();
-        else Promise.resolve(to).then((t) => (proc.tids.get(m.tid) === to ? t.postMessage({ type: "relay", msg: m.msg }, m.transfer) : bounce()));
+      // A thread that ended: terminated at once by terminate() (or its process's end), else (its exit) once what was sent
+      // to it before is done (drain, drained), or after a second, or with its process (its thread until then), its own
+      // threads at once; no relay goes to it from now on (as the SDK's controller.ts #endThread). A WASIX program's wasm
+      // thread at once.
+      else if (m.type === "thread-end") {
+        const t = threads.get(m.tid);
+        if (t) liveThreads--;
+        proc.tids.delete(m.tid);
+        t?.then((x) => {
+          const end = () => { x.terminate(); if (threads.get(m.tid) === t) threads.delete(m.tid); };
+          // (terminate(), or its process's end: at once; a WASIX program's wasm thread too, which relays nothing)
+          if (m.terminated || x.spec?.thread?.wasix) return end();
+          for (const c of x.threads.values()) c.then((y) => y.terminate());
+          x.addEventListener("message", ({ data }) => { if (data?.type === "drained") end(); });
+          try { x.postMessage({ type: "drain" }); } catch { end(); }
+          setTimeout(end, 1000);
+        });
       }
       // A WASIX program's wasm thread (wasi-worker.js): a wasi Worker of the process's, its sessions its own,
       // ended with it as its worker_threads threads are (not counted against maxThreads).
       else if (m.type === "wasix-thread") { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [], env: {}, cwd: "/", pid: spec.pid, ppid: spec.ppid, runner: "wasi", thread: { tid: m.tid, name: "wasix", wasix: true } }, m.port, null)); }
+      // A port's message to another thread of the process: to that one while it is there, else to the one the receiving
+      // end's inbox header says has it now, once one has it; back to the sending end's thread, once one has it (else this
+      // one, or the main thread), when none has it in time (controller.ts #relay).
+      else if (m.type === "relay") relay(m.tid, m.msg, m.transfer, 0);
+    };
+    const relay = (tid, msg, transfer, waited, bounced = false) => {
+      // (the thread whose a mailbox is, by its header: -1 for none, -2 while the end is on its way to one)
+      const owner = (sab) => { const whose = Atomics.load(new Int32Array(sab, 0, 6), 3), t = whose - 1 - msg.tag * msg.count; return whose === 0 ? -2 : t >= 0 && t < msg.count && proc.tids.has(t) ? t : -1; };
+      const post = (t, m) => { const to = proc.tids.get(t); Promise.resolve(to).then((x) => (proc.tids.get(t) === to ? x.postMessage(m, transfer) : relay(-1, msg, transfer, waited, m.type !== "relay"))); };
+      // (again once the end whose inbox sab is has a thread, 5 s at most)
+      const later = (sab) => { const t0 = Date.now(), again = () => relay(-1, msg, transfer, waited + Math.max(1, Date.now() - t0), bounced), wa = Atomics.waitAsync(new Int32Array(sab, 0, 6), 3, 0, 5000 - waited); if (wa.async) wa.value.then(again); else again(); };
+      if (bounced) {
+        const t = msg?.back instanceof SharedArrayBuffer ? owner(msg.back) : -1;
+        if (t >= 0) return post(t, { type: "relay-bounced", msg });
+        if (t === -2 && waited < 5000) return later(msg.back);
+        // (this Worker, or the main thread where this one is a thread that ended)
+        return (spec.thread && !proc.tids.has(spec.thread.tid) ? proc.tids.get(0) : w).postMessage({ type: "relay-bounced", msg }, transfer);
+      }
+      if (tid >= 0 && proc.tids.has(tid)) return post(tid, { type: "relay", msg });
+      if (msg?.box instanceof SharedArrayBuffer && (msg.hops ?? 0) <= 16) {
+        const t = owner(msg.box);
+        if (t >= 0) return post(t, { type: "relay", msg });
+        if (t === -2 && waited < 5000) return later(msg.box);
+      }
+      relay(-1, msg, transfer, 0, true);
     };
     // worker_threads: this process's threads (Workers of their own) end with it: its exit, or its Worker stopped (stop).
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
@@ -239,13 +292,13 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
   const answerCtl = (ctl, res, bytes) => {
     const json = te.encode(JSON.stringify(res));
-    if (12 + json.length + (bytes?.length ?? 0) > ctl.byteLength) return false;
+    if (!ctlRoom(ctl, 4 + json.length + (bytes?.length ?? 0))) return false;
     new DataView(ctl).setUint32(8, json.length, true);
     new Uint8Array(ctl, 12).set(json);
     if (bytes) new Uint8Array(ctl, 12 + json.length).set(bytes);
@@ -396,7 +449,12 @@ let chain = Promise.resolve(), nextClient = 0;
         ch.port1.close();
         stop(kids.get(m.pid));
         kids.delete(m.pid);
-        const json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs }));
+        let json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs }));
+        // As the SDK's: what does not fit in ctl (its most) is ENOBUFS, without the output.
+        if (!ctlRoom(ctl, 4 + json.length + chunks.reduce((t, c) => t + c.length, 0))) {
+          json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs: [], error: -105 }));
+          chunks.length = 0;
+        }
         const u8 = new Uint8Array(ctl, 8), dv = new DataView(ctl);
         dv.setUint32(8, json.length, true);
         u8.set(json, 4);
@@ -462,5 +520,5 @@ let chain = Promise.resolve(), nextClient = 0;
   const requests = () => { const r = reply("requests"); fsw.postMessage({ type: "requests" }); return r.then((x) => x.n); };
   // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
   const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
-  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }) };
+  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; } };
 }

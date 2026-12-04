@@ -1,0 +1,50 @@
+{
+  "name": "curl",
+  "version": "8.23.0",
+  "revision": 1,
+  "title": "curl",
+  "summary": "the command-line tool for transferring data with URLs",
+  "license": "curl AND Apache-2.0 AND Zlib",
+  "homepage": "https://curl.se",
+  "source": {
+    "url": "https://curl.se/download/curl-8.23.0.tar.gz",
+    "sha256": "e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49"
+  },
+  "bundles": [
+    {
+      "name": "OpenSSL",
+      "version": "3.5.10",
+      "license": "Apache-2.0",
+      "source": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+      "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+    },
+    {
+      "name": "zlib",
+      "version": "1.3.2",
+      "license": "Zlib",
+      "source": "https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz",
+      "sha256": "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
+    }
+  ],
+  "notes": [
+    "Built from the release tarball with OpenSSL 3.5 (TLS) and zlib (`--compressed`) on libwebpod-wasix, wasix-lite's sockets, resolver and signals (docs/design/wasix-lite.md): a program of abi `wasix-lite`, which host mode runs once its runner has sockets (wasix-lite's third step). Protocols: HTTP, HTTPS, FTP, FTPS, WebSocket (ws, wss), file, IPFS (through a gateway); not HTTP/2 or HTTP/3, no IDN, public suffix list, brotli, zstd, SSH (scp, sftp), LDAP, SMTP, IMAP, POP3, SMB, Telnet, TFTP, DICT, Gopher, MQTT or RTSP.",
+    "TLS verifies with the CA bundle /etc/ssl/certs/ca-certificates.crt and the hash directory /etc/ssl/certs, as Alpine's curl (the guest's): host mode gives a host process the guest's files there with the pod's CA; `--cacert`, `--capath`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` as curl reads them. OpenSSL's directory is /etc/ssl (openssl.cnf), as Alpine's.",
+    "No threads: names are resolved synchronously (getaddrinfo: /etc/hosts, then host mode's resolver, as node's dns.lookup), so `--connect-timeout` and `--max-time` do not bound a lookup, and IPv4 and IPv6 are tried after one another as the resolver orders them (no RFC 3484 sort).",
+    "The user's files are found from HOME (.curlrc, .netrc): there is one user."
+  ],
+  "webpod": {
+    "abi": "wasix-lite",
+    "commands": {
+      "curl": {
+        "wasm": "bin/curl.wasm",
+        "cwd": "chdir"
+      }
+    },
+    "needs": {
+      "stdin": true,
+      "net": true
+    },
+    "guestRun": "path",
+    "memoryMB": 80
+  }
+}

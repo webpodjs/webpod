@@ -5,12 +5,15 @@
 //     node packages/host-exec/test/run.mjs --project <dir> <dir>/cmds.json  (PROJECT_SKIP='^/(native|work-)')
 // <out> is scripts/tools/build.sh's, with --native (<out>/pkg/<tool>, <out>/native/<tool>). Cases that read stdin are
 // left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them), and so are those that start a
-// shell ("shell": true) or the guest's programs (guest: true: sh, cat): the harness has no guest to run them.
+// shell ("shell": true) or the guest's programs (guest: true: sh, cat): the harness has no guest to run them; and those
+// whose wasm does TLS with the case's own server (hostTlsServer: true): in host mode a host node's https server takes
+// plaintext alone (TLS ends at the page or the relay), so the wasm's own handshake with it fails.
 // hostOnly ones (what only host mode does as natively: its host processes with the wasm) are only the project's.
 // A tool of abi wasix-lite (git: its processes, docs/design/wasix-lite.md) runs on host mode's runner only, node's WASI
 // has no wasix_32v1: here each case runs on the native build alone (its exit code as the case says), and --project
 // compares the wasm with it, the cases' verify commands too (case.mjs --verify: run by each mode's own build).
-// TOOLS_ONLY=<case>,<case>: those.
+// TOOLS_ONLY=<case>,<case>: those. A case of "threads": true is a threads build's (its wasm imports wasi-threads'
+// thread-spawn: docs/design/wasix-lite.md §2.4), left out for a build without.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,12 +40,20 @@ mkdirSync(join(dir, "pkg"));
 const untar = spawnSync("tar", ["-xzf", tgz, "-C", join(dir, "pkg"), "--strip-components=1"], { encoding: "utf8" });
 if (untar.status !== 0) { console.error("test " + tool + ": " + tgz + ": " + untar.stderr); process.exit(2); }
 cpSync(join(out, "native", tool), join(dir, "native"), { recursive: true, verbatimSymlinks: true });
+// (the import's entry: its module "wasi" and name "thread-spawn", a function)
+const spawnImport = Buffer.concat([Buffer.from([4]), Buffer.from("wasi"), Buffer.from([12]), Buffer.from("thread-spawn"), Buffer.from([0])]);
+const threads = Object.values(meta.webpod.commands).some((c) => c.wasm && readFileSync(join(dir, "pkg", c.wasm)).includes(spawnImport));
+if (!threads && spec.cases.some((c) => c.threads)) {
+  spec.cases = spec.cases.filter((c) => !c.threads);
+  writeFileSync(join(dir, "cases.json"), JSON.stringify(spec, null, 1));
+}
 
 if (project) {
-  // (shell, guest: the case starts a shell or the guest's programs, which the harness has not: it has no guest)
+  // (shell, guest: the case starts a shell or the guest's programs, which the harness has not: it has no guest;
+  // hostTlsServer: the wasm's TLS with the case's host node https server, which takes plaintext alone in host mode)
   // (a wasix-lite tool's: with --verify, its verify commands by each mode's build, which node mode cannot check)
   const v = wasix ? ["--verify"] : [];
-  const cmds = spec.cases.filter((c) => (!c.stdin || process.env.TOOLS_STDIN) && !c.shell && !c.guest).map((c) => ({ name: c.name, args: ["case.mjs", "wasm", c.name, ...v], nativeArgs: ["case.mjs", "native", c.name, ...v], ...(c.compare ? { compare: c.compare } : {}) }));
+  const cmds = spec.cases.filter((c) => (!c.stdin || process.env.TOOLS_STDIN) && !c.shell && !c.guest && !c.hostTlsServer).map((c) => ({ name: c.name, args: ["case.mjs", "wasm", c.name, ...v], nativeArgs: ["case.mjs", "native", c.name, ...v], ...(c.compare ? { compare: c.compare } : {}) }));
   writeFileSync(join(dir, "cmds.json"), JSON.stringify(cmds, null, 1));
   console.log(dir + ": " + cmds.length + " cases; node packages/host-exec/test/run.mjs --project " + dir + " " + join(dir, "cmds.json"));
   process.exit(0);

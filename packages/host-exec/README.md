@@ -133,7 +133,11 @@ clang's wasm32 target (and `wasm-ld`) or the tarball the build goes on with the 
 versions node 22 has; their release sources as they are, pinned and cached the same way) are compiled whole into
 `dist/brotli.wasm` and `dist/zstd.wasm`, files of their own that the controller fetches for a process when it first
 uses `zlib.brotli*` / `zlib.zstd*` (about 0.8 and 0.5 MB, `asset`s, below); without them those fall back. `WEBPOD_CLANG`, `ZLIB_SRC`, `BROTLI_SRC`,
-`ZSTD_SRC` override the compiler and the sources.
+`ZSTD_SRC` override the compiler and the sources. A process's streams of a codec share its instance, whose memory only
+grows: their input and output pass through 64 KiB windows there (an encoder's input whole), its allocator keeps freed
+blocks by size class (`wasm/libc.c`), a stream's state goes when its handle is closed or collected (minizlib closes
+none; an inflate stream's at its end already), and the instance goes a second after its last stream where it grew past
+4 MiB, made again for the next.
 
 `node:sqlite` and better-sqlite3's binding run on SQLite's official wasm build as it is published: `sqlite3.wasm` of the
 devDependency @sqlite.org/sqlite-wasm (SQLite 3.54.1, node 22.23.5's), its sha256 pinned in `scripts/build.mjs`
@@ -211,12 +215,12 @@ A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `
 `node-lib.json` from its own directory, which must be served with COOP/COEP (SharedArrayBuffer, Atomics.wait).
 
 A wasm child (runner `"wasi"`) is a classic Worker of `dist/wasi-worker.js` instead, next to it: no node lib, no
-`host-node.js`. The same `boot` (its `mounts`, `ctl`, `pids`, `memory`, `tree`, `wasmModules`; no `sources` or `net`) and
-`start`, whose `argv` is the program's (`argv[0]` included), `wasm` its module's path and `memoryMB`, `what` the memory its
+`host-node.js`. The same `boot` (its `mounts`, `ctl`, `pids`, `memory`, `tree`, `wasmModules`, `net` and `ifaces` for a WASIX
+program's sockets; no `sources`) and `start` (`rootFiles` too), whose `argv` is the program's (`argv[0]` included), `wasm` its module's path and `memoryMB`, `what` the memory its
 tool's manifest declares; it reports `out`, `exit` (a trap: signal `SIGABRT`; a write after `out-closed`:
 `SIGPIPE`), `fallback` (imports other than WASI preview1's), `stdin-want`, `wasm-module` and `reserve` (before the program
-starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: it has no children, sockets or
-signal handlers. Its ctl needs a few hundred bytes (a reserve's answer).
+starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: a WASI preview 1 program has no
+children, sockets or signal handlers. Its ctl needs a few hundred bytes (a reserve's answer, a listen's).
 
 A WASIX program (one that imports `wasix_32v1`) runs on a thread of its process: the process's Worker reports
 `{ type: "wasix-thread", tid, port }`, and the controller boots another `wasi-worker.js` Worker (its own sessions, as a
@@ -228,6 +232,13 @@ Its children are the process Worker's, as a node process's are:
 `spawn` with a port of its own, `reap`, `kill`, `kill-pid` and `guest-which` answered in `ctl`; a child's spawn and its
 start may carry `signals`, `[{ sig, disp }]` (the dispositions its parent gave it: `disp` 1 ignored), which a WASIX child
 reads with `proc_signals_get`.
+Its sockets are the process Worker's,
+as a node process's are: TCP on boot's `net` (the net Worker's host connections), `listen` / `unlisten` (with the
+process's `uid`), `udp-bind`, `udp-send`, `udp-close`, `unix-listen`, `unix-connect`, `unix-close` with the controller and
+its `udp-message` and `unix-*` answers; the thread's calls for them (`sock-bind`, `sock-listen`, `sock-accept`,
+`sock-connect`, `resolve`) are answered at once in its channel, the socket's bytes in rings of its own (its doorbells
+`sock-bell`, `sock-close` and its datagrams `sock-send-to` on the thread's port). A wasix-thread's `start` carries
+`rootFiles` as well.
 
 Controller -> Worker:
 
@@ -243,7 +254,9 @@ Controller -> Worker:
     ENOSYS. `eventSeq`: the byte offset of an Int32 the server increments before it posts an events message, that
     message's `seq`; a watch then skips the changes made before it started (without it, those still in flight reach
     it).
-  - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below).
+  - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below). The SDK's is a growable
+    one, 1 MiB after the header to start with, which the controller grows (up to `hostExec.syncBufferBytes`) for an
+    answer that needs more: the Worker reads it after the controller's notify, at the length it has then.
   - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`. Its Int32 [1],
     when there (8 bytes), is the controller's session, a random number not 0: a file lock's owner of another session
     (the page reloaded, its pids counted again) is gone (src/host-lock.js).
@@ -268,7 +281,9 @@ Controller -> Worker:
   child spawned with `detached: true`): its `exit` (or `fallback`) is followed by `{ type: "detached-exit" }` to the
   controller, which reaps it so once its parent is gone (a detached child does not end with its parent). `rootFiles`
   (`[{ path, mode, data }]`, `data` a Uint8Array or a string): files of the guest's root as the controller has them,
-  put over the read-only tree's for this process (the pod's CA files: wasix-lite).
+  put over the read-only tree's for this process: the pod's CA files the SDK's controller reads from the guest (its file,
+  the system bundle, the agent's hash directory, OpenSSL's default file), on one SharedArrayBuffer (`readAll`
+  copies them out).
   `relay: true`: the controller relays its ports' messages to the process's other threads (`relay` below).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
   `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);
@@ -290,7 +305,8 @@ Worker -> its owner (the port, or the controller):
   `cause` chain has one (napi-rs loaders rethrow "Cannot find native binding" over copies of their attempts' errors).
   `rerun` is true when the process had no side effect yet (no output, no file system change, no child, no socket): it
   may run again from the start on regular node. Otherwise the owner ends it (the SDK: exit code 70).
-- `{ type: "signals", signals: [number] }`: the signals the process has handlers for, whenever that changes.
+- `{ type: "signals", signals: [number] }`: the signals the process has handlers for, whenever that changes (a child
+  posts it on its port and to the controller too: another process's `kill-pid` of it then reaches its handler).
 - `{ type: "tty", fd, raw }`: `setRawMode` of a terminal fd (the owner sets the terminal).
 - `{ type: "stdin-want", bytes }` (with `stdinDemand`): a read of fd 0 found the pipe empty and waits for up to
   `bytes`; the owner hands stdin over only as it is read (the shim's terminal or pipe keeps the rest).
@@ -317,8 +333,9 @@ Worker -> controller (child processes, design §8):
   makes of the name, in order) is a file with an x bit in the guest; none: the spawn fails with ENOENT, as node's.
 - `{ type: "kill-pid", pid, signal, signum }` (process.kill of a pid that is not the process's child; `signal` a
   name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
-  into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a node child's
-  parent then gets `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
+  into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a host child with a
+  handler for it, its `signals`, as `{ type: "signal", signal }`; otherwise it ends, and a node child's parent then gets
+  `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
   ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller started the process with
   (docs/agent-protocol.md, Kill).
 
@@ -376,15 +393,25 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   `thread: { envPort, threadIds, bcPrefix, shareEnv? }`. Node's own JS then talks over `envPort` (LOAD_SCRIPT, the
   public port, stdio, errors); the thread's direct writes to fds 1 and 2 (`{ type: "out" }`) and its end
   (`{ type: "exit", code }`) go to `port`, the parent's.
-- `{ type: "thread-end", tid, terminated? }`: the thread ended (its exit, `terminate()`: `terminated`): retire its
-  Worker, also one that still boots (its end came first: it is not started). The process's own end ends its threads.
-  After `terminate()` the parent's 'exit' waits until the thread's Worker no longer runs (its Web Lock, Threads
-  below).
+- `{ type: "thread-end", tid, terminated? }`: the thread ended: retire its Worker, also one that still boots (its end
+  came first: it is not started); at once where `terminated` (`terminate()`, its process's end: as node's stops it)
+  and for a WASIX program's wasm thread, else (its exit) once what was posted to it before is done: send it
+  `{ type: "drain" }`, which it answers `{ type: "drained" }` (or a second on), relaying no more to it meanwhile; its
+  own threads end at once. The process's own end ends its threads. After `terminate()` the parent's 'exit' waits until
+  the thread's Worker no longer runs (its Web Lock, Threads below).
 - `{ type: "relay", tid, msg, transfer }` (`transfer` transferred), from a Worker started with `relay: true`: a port's
   message for thread `tid` of the same process (0: its main thread), which gets `{ type: "relay", msg }` with
-  `transfer`; when that thread is gone the sender gets it back as `{ type: "relay-bounced", msg }`. On Firefox a
-  worker_threads message with a SharedArrayBuffer (a port's mailboxes) goes this way rather than over the realm's
-  MessagePort, which delivers one between Workers only sometimes.
+  `transfer`. Where that thread is gone or ending (or `tid` is -1), it goes to the thread that has the port's end now:
+  `msg.box` is that end's inbox, whose header's `Int32` at 3 is `msg.tag * msg.count + thread + 1` (0 while the end is
+  on its way to a thread: wait for it to change, `Atomics.waitAsync`, up to 5 s; -1 once it closed, -2 in a thread
+  without a doorbell); a thread that gets one for an end it no longer has sends it back that way (`tid` -1, `msg.hops`
+  counted: at most 16). When no thread has it in time, the thread with the sending end (`msg.back`, that end's inbox,
+  read the same way; else the one that sent it here) gets it back as `{ type: "relay-bounced", msg }`: on that end's
+  realm port where the other end is still on its way (or has no doorbell), else nowhere (its ports closed). On Firefox
+  and WebKit a worker_threads message that is not in a mailbox (one with a SharedArrayBuffer, a port's mailboxes,
+  or bigger than one) goes this way rather than over the realm's MessagePort, which loses messages on their way to
+  it when it is sent on to another thread (and Firefox's delivers a SharedArrayBuffer between Workers only
+  sometimes).
 
 Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
 
@@ -444,8 +471,13 @@ parent takes it first and keeps it, and the thread does not run (exit code 0). A
   there for `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
 - Firefox (not a first-phase browser) delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes
   (else `messageerror`, and the ports in that message are gone): there a message with one (or with a port, whose
-  mailboxes are) goes through the controller (`relay` above), when the controller relays and the port's other end
-  is not on its way to another thread.
+  mailboxes are) goes through the controller (`relay` above), when the controller relays: to the thread the port's
+  other end is in, or the one it is on its way to (once that one has it), on from a thread it has left or that ended.
+- Firefox and WebKit lose a MessagePort's messages on their way to it when it is sent on to another thread (Firefox
+  each time the thread that had it was blocked meanwhile, WebKit some of the time): there every message that is not
+  in a mailbox goes through the controller as well, and a port that closes puts its close's sequence in its other
+  end's inbox too, which that end takes wherever it comes to. Those messages go by the page's main thread: they are
+  slower while it is busy.
 - `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
   `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
 - Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds
