@@ -148,6 +148,8 @@ export interface StartMessage {
    * SharedArrayBuffer for every process.
    */
   rootFiles?: RootFile[];
+  /** wasm Modules compiled since its boot (BootMessage.wasmModules'), by the same keys: a Worker of the pool booted ahead. */
+  wasmModules?: Record<string, WebAssembly.Module>;
 }
 
 /** A file of the guest's root (StartMessage.rootFiles): its absolute path, mode (S_IFREG and the bits) and bytes; or a link (S_IFLNK), its target's. */

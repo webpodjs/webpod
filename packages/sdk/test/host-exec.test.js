@@ -560,6 +560,25 @@ test("wasm Modules a process compiled go to the Workers booted later; a session'
   await pod.dispose();
 });
 
+test("wasm Modules compiled after a Worker of the pool booted go to it with its start", async () => {
+  const be = backend();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 1 } });
+  try {
+    // (the first takes the Worker booted ahead, and the pool boots the next one meanwhile, before rollup@4 is compiled)
+    const first = JSON.parse((await pod.exec("node", js(["info"], ["wait", 300], ["wasm", "rollup@4"]))).stdout);
+    assert.deepEqual(first.wasm, []);
+    const second = JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+    assert.deepEqual([second.wasm, second.startWasm], [["rollup@4"], ["rollup@4"]]);
+    // A Worker booted after it: from its boot, its start without it.
+    const third = JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+    assert.deepEqual([third.wasm, third.startWasm], [["rollup@4"], []]);
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("ctl: 1 MiB to start with, grown for a spawnSync answer that needs more, up to syncBufferBytes", async () => {
   const { pod } = await boot({ pool: 0 });
   const p = pod.spawn("node", js(["spawnSync", { runner: "node", argv: ["node", ...js(["big", 3 << 20])], maxBuffer: 8 << 20 }], ["hang"]));

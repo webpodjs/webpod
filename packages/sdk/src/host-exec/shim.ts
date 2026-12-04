@@ -177,7 +177,7 @@ class ShimProcess {
       stdinDemand: true,
       guest: c._guestTable(),
       outCredit: this.#credit,
-      ...c._rootStart(),
+      ...c._startFields(w),
     });
   }
 

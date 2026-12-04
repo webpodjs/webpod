@@ -4,7 +4,7 @@
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options?, stop? }      <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles?, wasmModules? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
 // <- { type: "reserve", mb, what } (blocks on ctl for { granted, over? } | { error }: then exit 75)
@@ -409,6 +409,8 @@ async function boot(m) {
   const start = (s) => {
     // Files of the guest's root as the controller has them now (rootFiles: the pod's CA), over the tree's.
     if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
+    // The Modules compiled since this Worker booted (a Worker of the pool booted ahead of them).
+    for (const [key, mod] of Object.entries(s.wasmModules ?? {})) if (!modules.has(key)) modules.set(key, mod);
     if (s.wasixThread) {
       sink = (msg, transfer) => s.port.postMessage(msg, transfer);
       s.port.onmessage = ({ data: r }) => { if (r?.type === "run") void (r.threaded ? runThreaded(r) : held(r.pid, () => runThread(r))); };

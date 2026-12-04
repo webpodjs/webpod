@@ -292,6 +292,8 @@ export interface HostWorker {
   threads?: Map<number, HostWorker>;
   /** A wasi Worker's stop (BootMessage.stop), set when it is retired. */
   stop?: Int32Array;
+  /** The keys of the wasm Modules it has (its boot's, its starts', its own): _startFields. */
+  modules?: Set<string>;
   /**
    * Who hands its process's stdin over on demand: a child that
    * inherits that stdin asks there too, a spawnSync one through this.
@@ -726,9 +728,14 @@ export class HostExecController implements HostExecSide {
     this.#ca = { files, env, key };
   }
 
-  /** @internal A start's rootFiles (the pod's CA), when there are some. */
-  _rootStart(): { rootFiles?: RootFile[] } {
-    return this.#ca ? { rootFiles: this.#ca.files } : {};
+  /**
+   * @internal What a start to `w` carries besides its process: rootFiles (the pod's CA), when there are some; the wasm
+   * Modules compiled since it booted (wasmModules), which a Worker of the pool booted ahead has not got.
+   */
+  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module> } {
+    const fresh = Object.keys(this.#wasmModules).filter((k) => !w.modules?.has(k));
+    for (const k of fresh) (w.modules ??= new Set()).add(k);
+    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}) };
   }
 
   /** @internal The pod's CA variables, for a host process's environment (its own win). */
@@ -1069,6 +1076,8 @@ export class HostExecController implements HostExecSide {
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
     const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
     if (wasi) rec.stop = new Int32Array(new SharedArrayBuffer(4));
+    // (the Modules its boot hands over: a start gives it the ones compiled after, _startFields)
+    rec.modules = new Set(Object.keys(this.#wasmModules));
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -1260,6 +1269,7 @@ export class HostExecController implements HostExecSide {
         return this.#reserve(rec, m.mb, m.what ?? "a host process");
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
+        (rec.modules ??= new Set()).add(m.key);
         return;
       case "mem": {
         const mem = (rec.mem ??= { last: null, waiting: new Map() });
@@ -1526,7 +1536,7 @@ export class HostExecController implements HostExecSide {
     const o = this.#o;
     const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}), ...(m.nodeOptions !== undefined ? { nodeOptions: m.nodeOptions } : {}) };
     w.w.postMessage(
-      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...this._rootStart() },
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...this._startFields(w) },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
@@ -1557,7 +1567,7 @@ export class HostExecController implements HostExecSide {
       }
     };
     const o = this.#o;
-    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...this._rootStart() }, [m.port]);
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...this._startFields(w) }, [m.port]);
   }
 
   /**
@@ -1697,7 +1707,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
         ...(spec.stdinDemand ? { stdinDemand: true } : {}),
-        ...this._rootStart(),
+        ...this._startFields(w),
       },
       [port],
     );
@@ -2206,7 +2216,7 @@ class HostProcess implements BackendProcess {
       // (the pod's CA variables it has not got, as the guest's processes have them from the agent; its files)
       const ca = c._caEnv(), own = { ...o.env, ...this.#req.env };
       for (const k of Object.keys(ca)) if (!(k in own)) env[k] = ca[k];
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._rootStart() });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._startFields(w) });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);

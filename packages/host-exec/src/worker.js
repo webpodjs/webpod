@@ -1185,6 +1185,8 @@ async function boot(m) {
   host.mark = mark;
   return (s) => {
     mark("start");
+    // The Modules compiled since this Worker booted (a Worker of the pool booted ahead of them).
+    for (const [key, mod] of Object.entries(s.wasmModules ?? {})) if (!modules.has(key)) { labelModule(mod, key); modules.set(key, mod); }
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
     // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
     if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);

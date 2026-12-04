@@ -216,7 +216,7 @@ A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `
 
 A wasm child (runner `"wasi"`) is a classic Worker of `dist/wasi-worker.js` instead, next to it: no node lib, no
 `host-node.js`. The same `boot` (its `mounts`, `ctl`, `pids`, `memory`, `tree`, `wasmModules`, `net` and `ifaces` for a WASIX
-program's sockets; no `sources`) and `start` (`rootFiles` too), whose `argv` is the program's (`argv[0]` included), `wasm` its module's path and `memoryMB`, `what` the memory its
+program's sockets; no `sources`) and `start` (`rootFiles` and `wasmModules` too), whose `argv` is the program's (`argv[0]` included), `wasm` its module's path and `memoryMB`, `what` the memory its
 tool's manifest declares; it reports `out`, `exit` (a trap: signal `SIGABRT`; a write after `out-closed`:
 `SIGPIPE`), `fallback` (imports other than WASI preview1's), `stdin-want`, `wasm-module` and `reserve` (before the program
 starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: a WASI preview 1 program has no
@@ -286,7 +286,7 @@ Controller -> Worker:
     route there.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
   - `stop`: a wasi Worker's (above), an Int32 set to 1 before the controller terminates it.
-- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, detached?, rootFiles? }`: `argv[0]` is
+- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, detached?, rootFiles?, wasmModules? }`: `argv[0]` is
   node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
   port, otherwise to the controller. The guest shim's processes (the SDK's HostSpawn bridge) also pass `tty`, which of
   fds 0-2 are terminals (`[bool, bool, bool]`: node makes those `tty.ReadStream` / `tty.WriteStream`, `src/impl-tty.js`),
@@ -297,7 +297,8 @@ Controller -> Worker:
   (`[{ path, mode, data }]`, `data` a Uint8Array or a string): files of the guest's root as the controller has them,
   put over the read-only tree's for this process: the pod's CA files the SDK's controller reads from the guest (its file,
   the system bundle, the agent's hash directory, OpenSSL's default file), on one SharedArrayBuffer (`readAll`
-  copies them out).
+  copies them out). `wasmModules`: the compiled Modules the page got since this Worker's `boot` (by `boot`'s keys),
+  which a Worker the SDK booted ahead (its pool) has not got: the process uses them as `boot`'s.
   `relay: true`: the controller relays its ports' messages to the process's other threads (`relay` below).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
   `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);

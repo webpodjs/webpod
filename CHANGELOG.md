@@ -33,7 +33,9 @@ every commit.
   `@img/sharp-wasm32`, whose glue read and compiled its 9–11 MB module in every process that loaded sharp (and on WebKit
   rewrote its waits there). Host mode gives it the page's shared Module of that file (by its path, size and mtime), as it
   does sharp 0.32's binding and the napi-rs substitutes: a second process's `require('sharp')` took 220 ms instead of
-  440 in WebKit, 150–170 instead of 256 in Chromium (sharp 0.35.6, host-exec's harness).
+  440 in WebKit, 150–170 instead of 256 in Chromium (sharp 0.35.6, host-exec's harness). Such Modules now also reach
+  the Workers the SDK boots ahead of processes (`hostExec.pool`), which got only the ones compiled before their boot:
+  the next process after a compile ran in one of them and compiled again.
 
 - **Host processes: emscripten's pthreads are light threads**: a node build of emscripten's with pthreads
   starts its own script again as each thread (`workerData` "em-pthread": `@img/sharp-wasm32`, sharp 0.33's and later
