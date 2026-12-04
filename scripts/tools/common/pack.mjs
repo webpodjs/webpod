@@ -23,7 +23,8 @@ const commit = process.env.WEBPOD_COMMIT ?? git("rev-parse", "HEAD") ?? "unknown
 const dirty = !process.env.WEBPOD_COMMIT && git("status", "--porcelain", "--", ".") ? "-dirty" : "";
 const repo = "https://github.com/mirrorange/webpod";
 const script = repo + "/tree/" + commit + "/scripts/tools/" + basename(toolDir);
-const toolchain = prebuilt ? {} : { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}), ...(tool.wasmtime ? { wasmtime: process.env.WASMTIME_VERSION } : {}) };
+// (a Haskell tool, tool.ghc: GHC's WebAssembly backend and cabal-install, common/toolchain.sh's setup_ghc_wasm)
+const toolchain = prebuilt ? {} : tool.ghc ? { ghc: process.env.GHC_WASM_VERSION, cabal: process.env.CABAL_VERSION } : { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}), ...(tool.wasmtime ? { wasmtime: process.env.WASMTIME_VERSION } : {}) };
 const src = tool.source.npm ? "npm's " + tool.source.npm + ", " + tool.source.url + " (sha256 " + tool.source.sha256 + ", the registry's integrity " + tool.source.integrity + "; its source " + tool.source.git + ", tag `" + tool.source.tag + "`)" : tool.source.git ? tool.source.git + ", tag `" + tool.source.tag + "` (commit " + tool.source.commit + ")" : tool.source.url + " (sha256 " + tool.source.sha256 + ")";
 
 // What of webpod's the recipe builds with: wasi-sdk (Rust's builds too), common/'s crt-cwd.c (Rust's link it),
@@ -90,7 +91,9 @@ writeFileSync(join(pkg, "SOURCES.md"), [
   "- The recipe: " + script + " (`build.sh`" + (patches.length ? ", the patches " + patches.map((f) => "`" + f + "`").join(", ") : "") + ")" + (common.length ? ", with webpod's" : "."),
   ...(common.length ? ["  `scripts/tools/common/` (" + common.join("; ") + ")."] : []),
   "  Rebuild: `scripts/tools/build.sh " + basename(toolDir) + " <out>` in webpod at commit " + commit + dirty + ".",
-  wasiSdk
+  tool.ghc
+    ? "- Toolchain: GHC " + toolchain.ghc + " for wasm32-wasi with the wasi-sdk, libffi, node and binaryen it is built with\n  (ghc-wasm-meta's bindists, github.com/haskell-wasm/ghc-wasm-bindists), cabal-install " + toolchain.cabal + " (sha256 in\n  `common/toolchain.sh`)."
+    : wasiSdk
     ? "- Toolchain: wasi-sdk " + toolchain["wasi-sdk"] + " (github.com/WebAssembly/wasi-sdk, the release's linux tarball, sha256 in `common/toolchain.sh`)" + (toolchain.rust ? ", Rust " + toolchain.rust + " (rustup) for wasm32-wasip1" : "") + (toolchain.wasmtime ? ", wasmtime " + toolchain.wasmtime + " (runs the build's wasm while it builds)" : "") + "."
     : "- Toolchain: none (nothing is compiled: the upstream's WebAssembly is its release's, as it is).",
   ...wasms.map((w) => "- `" + w + "`: " + statSync(join(pkg, w)).size + " bytes, sha256 " + sha(join(pkg, w)) + "."),

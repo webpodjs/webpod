@@ -36,12 +36,17 @@ unpack() {
 }
 
 # fetch_git <repository> <tag> <commit> <dir>: the tag's tree, which must be that commit (in the source: its git
-# archive, <repository's name>-<tag>.tar.gz).
+# archive, <repository's name>-<tag>.tar.gz, a / of the tag a -); a tag - for a commit no tag names (its archive
+# <repository's name>-<commit>.tar.gz).
 fetch_git() {
   rm -rf "$4"
-  git -c advice.detachedHead=false clone -q --depth 1 --branch "$2" "$1" "$4" || die "$1: no tag $2"
+  if [ "$2" = - ]; then
+    { git init -q "$4" && git -C "$4" fetch -q --depth 1 "$1" "$3" && git -C "$4" -c advice.detachedHead=false checkout -q FETCH_HEAD; } || die "$1: no commit $3"
+  else
+    git -c advice.detachedHead=false clone -q --depth 1 --branch "$2" "$1" "$4" || die "$1: no tag $2"
+  fi
   [ "$(git -C "$4" rev-parse HEAD)" = "$3" ] || die "$1: $2 is $(git -C "$4" rev-parse HEAD), not $3"
-  [ -z "${SOURCES_LOG:-}" ] || echo "git $4 $(basename "$1".git)-$2" >> "$SOURCES_LOG"
+  [ -z "${SOURCES_LOG:-}" ] || echo "git $4 $(basename "$1".git)-$(if [ "$2" = - ]; then echo "$3"; else echo "$2" | tr / -; fi)" >> "$SOURCES_LOG"
 }
 
 # source_offer [<file>...]: where a tool's build.sh says what its package's complete source has (before --native's
@@ -184,4 +189,67 @@ setup_wasmtime() {
   WASMTIME=$d/wasmtime
   PATH=$d:$PATH
   export WASMTIME PATH
+}
+
+# GHC's WebAssembly backend, for a Haskell tool (pandoc), as ghc-wasm-meta (gitlab.haskell.org/haskell-wasm/ghc-wasm-meta,
+# its autogen.json of 2026-12) sets it up, from its bindists, pinned here: GHC for wasm32-wasi (its 9.14 flavour), the
+# wasi-sdk GHC is built with (haskell-wasm's), its libffi, a static node (Template Haskell's splices run in it: GHC's
+# dyld.mjs), binaryen (wasm-opt) and cabal-install. x86_64 Linux only.
+GHC_WASM_VERSION=9.14.1.20260731
+GHC_WASM_GHC=20260731T193144/wasm32-wasi-ghc-9.14.tar.xz:b7dcc471472e56635c8624e4efa90b21b2491aa0277458a2dd113e04cef703a5
+GHC_WASM_SDK=20251219T213239/wasi-sdk.tar.gz:fa1b236d847fa6ab5abecb08b8c1807178818f68b33029845eb15157d5bdbe47
+GHC_WASM_LIBFFI=20250310T060803/libffi-wasm:526f4672ef732a5d29cc560bdd19809f2149a3338f295a2ad4d9d4da38a5234b
+GHC_WASM_NODE=v26.14.0:cd321193ee8b711cf64c8a1eca8ab76f8544d4a6c17bbbb39aca689029b6aa53
+GHC_WASM_BINARYEN=version_133:3d42b9cd26deaab4e892dd14ab74e95f2df57184e8f325d94792138690746cc3
+CABAL_VERSION=3.14.2.0
+CABAL_SHA256=7f7d7819e71dd198f47b108ce8d8a1450f38ea705f334c2e63e4d6301dc41319
+export GHC_WASM_VERSION CABAL_VERSION
+
+# setup_ghc_wasm: the toolchain above in $TOOLS_CACHE/ghc-wasm-<version> (GHC_WASM), its tools on PATH and the
+# variables of ghc-wasm-meta's env (the C toolchain, for packages' configure scripts and hsc2hs); wasm32-wasi-cabal
+# runs cabal with its GHC (CABAL_DIR: the caller's).
+setup_ghc_wasm() {
+  [ "$(uname -m)" = x86_64 ] || die "no GHC wasm bindists here for $(uname -m)"
+  GHC_WASM=$TOOLS_CACHE/ghc-wasm-$GHC_WASM_VERSION
+  b=https://github.com/haskell-wasm/ghc-wasm-bindists/releases/download
+  if [ ! -x "$GHC_WASM/wasm32-wasi-ghc/bin/wasm32-wasi-ghc" ]; then
+    # (a toolchain: not the source's)
+    l=${SOURCES_LOG:-} && SOURCES_LOG=
+    gp=$GHC_WASM.part gt=$WORK/ghc-wasm-setup
+    rm -rf "$gp" "$gt" && mkdir -p "$gp" "$gt"
+    unpack "$b/${GHC_WASM_SDK%:*}" "${GHC_WASM_SDK#*:}" "ghc-wasm-wasi-sdk-${GHC_WASM_SDK%%/*}.tar.gz" "$gp/wasi-sdk"
+    (cd "$gt" && unzip -q "$(fetch "$b/${GHC_WASM_LIBFFI%:*}" "${GHC_WASM_LIBFFI#*:}" "ghc-wasm-libffi-${GHC_WASM_LIBFFI%%/*}.zip")") || die "libffi-wasm: unzip failed"
+    cp -a "$gt/out/libffi-wasm/include/." "$gp/wasi-sdk/share/wasi-sysroot/include/wasm32-wasi"
+    cp -a "$gt/out/libffi-wasm/lib/." "$gp/wasi-sdk/share/wasi-sysroot/lib/wasm32-wasi"
+    unpack "https://github.com/haskell-wasm/node-static/releases/download/${GHC_WASM_NODE%:*}/node-${GHC_WASM_NODE%:*}-linux-x64-static.tar.xz" "${GHC_WASM_NODE#*:}" "node-${GHC_WASM_NODE%:*}-linux-x64-static.tar.xz" "$gp/nodejs"
+    unpack "https://github.com/haskell-wasm/binaryen/releases/download/${GHC_WASM_BINARYEN%:*}/binaryen-${GHC_WASM_BINARYEN%:*}-x86_64-linux-static.tar.gz" "${GHC_WASM_BINARYEN#*:}" "binaryen-${GHC_WASM_BINARYEN%:*}-x86_64-linux-static.tar.gz" "$gp/binaryen"
+    mkdir -p "$gp/cabal/bin"
+    tar -xJf "$(fetch "https://downloads.haskell.org/cabal/cabal-install-$CABAL_VERSION/cabal-install-$CABAL_VERSION-x86_64-linux-alpine3_18.tar.xz" "$CABAL_SHA256" "cabal-install-$CABAL_VERSION-x86_64-linux-alpine3_18.tar.xz")" -C "$gp/cabal/bin" cabal
+    unpack "$b/${GHC_WASM_GHC%:*}" "${GHC_WASM_GHC#*:}" "wasm32-wasi-ghc-$GHC_WASM_VERSION.tar.xz" "$gt/ghc"
+    # (its configure and make install as ghc-wasm-meta's setup.sh runs them, then its paths made relative)
+    (ghc_wasm_env "$gp" && cd "$gt/ghc" &&./configure --host=x86_64-linux --target=wasm32-wasi --with-intree-gmp --with-system-libffi --prefix="$gp/wasm32-wasi-ghc" && RelocatableBuild=YES make install) > "$gt/install.log" 2>&1 || { tail -30 "$gt/install.log"; die "wasm32-wasi-ghc: its install failed"; }
+    grep -lrIF "$gp" "$gp/wasm32-wasi-ghc" | xargs sed -i "s@$gp@\$topdir/../..@g"
+    "$gp/wasm32-wasi-ghc/bin/wasm32-wasi-ghc-pkg" recache
+    rm -rf "$gp/wasm32-wasi-ghc/doc" "$gp/wasm32-wasi-ghc/lib/doc" "$gp/wasm32-wasi-ghc/lib/html" "$gt"
+    SOURCES_LOG=$l
+    rm -rf "$GHC_WASM" && mv "$gp" "$GHC_WASM"
+  fi
+  ghc_wasm_env "$GHC_WASM"
+  PATH=$GHC_WASM/wasm32-wasi-ghc/bin:$GHC_WASM/cabal/bin:$GHC_WASM/nodejs/bin:$GHC_WASM/wasi-sdk/bin:$GHC_WASM/binaryen/bin:$PATH
+  export GHC_WASM PATH
+}
+wasm32_wasi_cabal() {
+  g=$GHC_WASM/wasm32-wasi-ghc/bin
+  "$GHC_WASM/cabal/bin/cabal" --with-compiler="$g/wasm32-wasi-ghc" --with-hc-pkg="$g/wasm32-wasi-ghc-pkg" --with-hsc2hs="$g/wasm32-wasi-hsc2hs" "$@"
+}
+# ghc_wasm_env <prefix>: ghc-wasm-meta's env of a toolchain at <prefix>
+ghc_wasm_env() {
+  s=$1/wasi-sdk/bin
+  export AR=$s/llvm-ar CC=$s/wasm32-wasi-clang CC_FOR_BUILD=cc CXX=$s/wasm32-wasi-clang++ LD=$s/wasm-ld NM=$s/llvm-nm \
+    OBJCOPY=$s/llvm-objcopy OBJDUMP=$s/llvm-objdump RANLIB=$s/llvm-ranlib SIZE=$s/llvm-size STRINGS=$s/llvm-strings \
+    STRIP=$s/llvm-strip LLC=/bin/false OPT=/bin/false
+  export CONF_CC_OPTS_STAGE2="-Wno-error=int-conversion -O3 -mcpu=lime1 -mreference-types -msimd128"
+  export CONF_CXX_OPTS_STAGE2="-fno-exceptions -Wno-error=int-conversion -O3 -mcpu=lime1 -mreference-types -msimd128"
+  export CONF_GCC_LINKER_OPTS_STAGE2="-Wl,--error-limit=0,--keep-section=ghc_wasm_jsffi,--keep-section=target_features,--stack-first,--strip-debug "
+  export CONF_CC_OPTS_STAGE1="$CONF_CC_OPTS_STAGE2" CONF_CXX_OPTS_STAGE1="$CONF_CXX_OPTS_STAGE2" CONF_GCC_LINKER_OPTS_STAGE1="$CONF_GCC_LINKER_OPTS_STAGE2"
 }
