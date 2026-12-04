@@ -209,14 +209,14 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
     version: 'git --version',
     commit: "mkdir repo && cd repo && git init -q -b main && git config user.email t@example.com && git config user.name T && echo hi > f && git add f && git commit -q -m first && echo more >> f && git commit -qam second && git log --format=%s && git status --short | wc -l",
     diff: 'cd repo && git diff HEAD~1 --stat',
-    // fetch: the guest's git, which the guest has not got (127, and how to get one)
-    fetch: 'cd repo && git fetch; echo exit=$?',
+    // submodule: the guest's git (wp.1's manifest and wp.2's), which the guest has not got (127, and how to get one)
+    submodule: 'cd repo && git submodule status; echo exit=$?',
   })) runs[k] = await sh(cmd);
   console.log(JSON.stringify(runs));
   expect(runs.version.out).toMatch(/^git version 2\.56\.1/);
   expect(runs.commit).toEqual({ code: 0, out: 'second\nfirst\n0\n' });
   expect(runs.diff).toEqual({ code: 0, out: ' f | 1 +\n 1 file changed, 1 insertion(+)\n' });
-  expect(runs.fetch.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand fetch runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
+  expect(runs.submodule.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand submodule runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
 //: a script's loop of git commands, a host process each. Each one's session with the FS Worker took its rings with
