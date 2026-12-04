@@ -309,7 +309,10 @@ Worker -> its owner (the port, or the controller):
   posts it on its port and to the controller too: another process's `kill-pid` of it then reaches its handler).
 - `{ type: "tty", fd, raw }`: `setRawMode` of a terminal fd (the owner sets the terminal).
 - `{ type: "stdin-want", bytes }` (with `stdinDemand`): a read of fd 0 found the pipe empty and waits for up to
-  `bytes`; the owner hands stdin over only as it is read (the shim's terminal or pipe keeps the rest).
+  `bytes`; the owner hands stdin over only as it is read (the shim's terminal or pipe keeps the rest). A host child that
+  inherits that stdin gets `stdinDemand` too (its spawn's `stdinDemand: true`): its `stdin-want` goes to its owner on
+  its port, which passes it on as its own, or (a spawnSync child) to the controller, which takes it to whoever hands the
+  parent's stdin over (the shim).
 
 Worker -> controller (child processes, design §8):
 

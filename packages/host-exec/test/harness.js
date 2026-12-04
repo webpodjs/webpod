@@ -156,6 +156,9 @@ let chain = Promise.resolve(), nextClient = 0;
     // controller): a thread's are its process's.
     const proc = spec.proc ?? { tids: new Map([[0, w]]) };
     w.spec = spec;
+    // Who hands its stdin over on demand (the shim's stdinDemand): the run's for a top-level process, its parent's
+    // for a child that inherits it (as the SDK's controller has it).
+    w.stdinWant = spec.stdinDemand ? spec.parentWant ?? null : sink ? (bytes) => sink({ type: "stdin-want", bytes }) : null;
     // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
     // ended process; and its children end with it unless detached, as the SDK's controller ends a process's tree
     // (its _killChildren): one left running kept what it had (esbuild's service, its wasm heap); its threads too,
@@ -185,8 +188,8 @@ let chain = Promise.resolve(), nextClient = 0;
       if (m.type === "signals") w.handled = new Set(m.signals);
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
-      else if (m.type === "spawn") spawn(m, m.port);
-      else if (m.type === "spawnSync") spawnSync(m, ctl);
+      else if (m.type === "spawn") spawn({ ...m, parentWant: w.stdinWant }, m.port);
+      else if (m.type === "spawnSync") spawnSync({ ...m, parentWant: w.stdinWant }, ctl);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
       // No guest here: it has a shell in /bin and /usr/bin (what the guest emulation below answers for), nothing else.
       else if (m.type === "guest-which") answerCtl(ctl, { found: m.candidates.some((c) => /^\/(?:usr\/)?bin\/(?:sh|bash|dash)$/.test(c)) });
@@ -292,7 +295,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
@@ -434,6 +437,7 @@ let chain = Promise.resolve(), nextClient = 0;
     }
     // A host child that falls back: again in the guest when it may (rerun), else exit 70 (as the SDK's controller).
     const onReport = ({ data: x }) => {
+      if (x.type === "stdin-want") return m.parentWant?.(x.bytes);
       if (x.type === "fallback") {
         stop(kids.get(m.pid));
         kids.delete(m.pid);

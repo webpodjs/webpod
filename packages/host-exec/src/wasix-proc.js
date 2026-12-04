@@ -35,7 +35,8 @@ const changed = async (i, index) => {
  * @param o.vfs the process side's VFS (MountVfs), o.post its messages to the controller, o.ctlCall its synchronous ones,
  *   o.sink the owner's (its output), o.raise(sig) a signal to the thread, o.answer(id, reply) a call's answer,
  *   o.newPid(), o.pid, o.env, o.stdin (the process's stdin pipe), o.guest (the fallback tables' patterns), o.execPath,
- * o.onEvent() after what a child did here (its output into a pipe, its end: waits look again)
+ * o.onEvent() after what a child did here (its output into a pipe, its end: waits look again), o.stdinDemand
+ * (the process's stdin comes on demand: a child that inherits it asks for it too, its stdin-want to the owner)
  */
 export function wasixProcess(o) {
   const routeFs = vfsRouteFs(o.vfs);
@@ -147,6 +148,7 @@ export function wasixProcess(o) {
       ...(c.credit ? { outCredit: c.credit } : { outAcks: true }), stdin, port: ch.port2,
       ...(!c.guest && c.extra.size ? { fds: [...c.extra].map(([fd, x]) => ({ fd, sab: x.kind === "read" ? x.sab : closedPipe() })) } : {}),
       ...(c.signals.length ? { signals: c.signals } : {}),
+      ...(o.stdinDemand && stdin && stdin === o.stdin ? { stdinDemand: true } : {}),
     }, [ch.port2]);
     if (c.guest) guestStdin(c, s0);
   };
@@ -191,6 +193,7 @@ export function wasixProcess(o) {
     else if (m.type === "signals") c.handled = m.signals;
     else if (m.type === "acks") c.acks = true;
     else if (m.type === "stdin-ack") c.stdinWaits.shift()?.();
+    else if (m.type === "stdin-want") o.sink(m);
   };
 
   const spawn = (x) => {
