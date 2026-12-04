@@ -696,6 +696,11 @@ every commit.
   one byte short of its end first, which gives it 4 MiB (`docs/design/opfs-quota.md`). Other browsers charge bytes,
   as before.
 
+- **Host processes: a wasm substitute's fetch leaves its packages' type declarations out**: FETCH
+  installed every dependency of the substitute, `@types/*` too, which nothing runs: `@rollup/wasm-node`'s
+  `@types/estree` was two more requests of the registry, about 0.45 s of a cold pod's `vite dev` start in Safari (its
+  fetch 1.0–1.5 s, 0.2.6's, which installed no dependencies, 0.66–0.96 s).
+
 - **Host processes: `worker.terminate()` stops the thread before it resolves**: a thread that does not
   return to its event loop (a tight loop) went on running after `await worker.terminate()`, 2 s in Chromium (which ends
   such a Worker by force only then), some ms in Firefox and WebKit, and changed what it shares with others meanwhile

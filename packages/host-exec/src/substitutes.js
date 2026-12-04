@@ -282,14 +282,17 @@ export function execSubstitute(path, real, fs, args = [], env = {}) {
 // written), else 1 with the reason on stderr. The package's dependencies (and required peers) not bundled in its
 // tarball are installed into its node_modules as npm would lay them out (napi-rs wasm builds need @napi-rs/wasm-runtime
 // and emnapi), from the same registry, each tarball's sha512 integrity checked; skip: dependencies left out
-// (comma-separated names: what the caller provides itself); pins (JSON, { name: [version, integrity] }): every package
-// of the install, the package too, is that version with that sha512 (PASSWORD_HASH's), else the fetch fails.
+// (comma-separated names: what the caller provides itself; a scope's: @scope/*), and always the type declarations
+// (@types/*: a substitute runs, it is not compiled; @rollup/wasm-node's @types/estree was two more requests of the
+// registry, about 0.45 s of a cold pod's vite start in Safari); pins (JSON, { name: [version, integrity] }): every
+// package of the install, the package too, is that version with that sha512 (PASSWORD_HASH's), else the fetch
+// fails.
 // Unpacked into a temporary directory first, renamed at the end: a process that finds the directory finds all of it.
 function fetchPackage(npmLib) {
   const [pkg, version, cache, registry, skip = "", pinned = ""] = process.argv.slice(1);
   const pins = pinned ? JSON.parse(pinned) : null;
   const fs = require("fs"), path = require("path");
-  const { NotFound, metadata, unpack, install } = npmLib(require, registry, skip, pins);
+  const { NotFound, metadata, unpack, install } = npmLib(require, registry, skip ? skip + ",@types/*" : "@types/*", pins);
   (async () => {
     const dir = path.join(cache, pkg + "@" + version);
     if (fs.existsSync(path.join(dir, "package.json"))) return;
@@ -450,6 +453,9 @@ export function npmLib(require, registry, skip = "", pins = null) {
       if (d === root || !d.startsWith(root)) return null;
     }
   };
+  // (skip's names, and its @scope/* entries)
+  const skips = skip.split(",").filter(Boolean);
+  const skipped = (name) => skips.some((s) => s === name || (s.endsWith("/*") && name.startsWith(s.slice(0, -1))));
   const install = async (root) => {
     const queue = [root];
     while (queue.length) {
@@ -457,7 +463,7 @@ export function npmLib(require, registry, skip = "", pins = null) {
       const optionalPeer = (n) => pj.peerDependenciesMeta?.[n]?.optional;
       const deps = { ...Object.fromEntries(Object.entries(pj.peerDependencies ?? {}).filter(([n]) => !optionalPeer(n))), ...pj.dependencies };
       for (const [name, range] of Object.entries(deps)) {
-        if (pj.optionalDependencies?.[name] || skip.split(",").includes(name)) continue;
+        if (pj.optionalDependencies?.[name] || skipped(name)) continue;
         const there = lookup(at, name, root);
         // A peer is whatever the tree has (npm warns and goes on); a dependency must satisfy its range.
         if (there && (!pj.dependencies?.[name] || satisfies(there.version, range))) continue;
