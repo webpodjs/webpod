@@ -19,6 +19,14 @@ every commit.
   files out of the packs and the store back to the format those releases read (the FS Worker warns when it could
   not). Exports and snapshots are the same either way. `docs/design/workspace-packs.md`, `docs/upgrade-0.3.md`.
 
+- **Tool packages: CPython's threads**: `@webpodjs/tool-cpython` 3.15.2-wp.3 is CPython's
+  wasm32-wasip1-threads build: `threading`, `queue`, `concurrent.futures`' thread pools, `socketserver`'s
+  `ThreadingMixIn` and `http.server`'s `ThreadingHTTPServer` (`python -m http.server`), a thread's sockets,
+  subprocesses and files the process's. A thread is a Worker of the process on its shared memory (50–80 ms to start,
+  about 5 MB of the page in Chromium); Ctrl-C and `kill` reach a script that waits in a join, a lock or a queue
+  (below). It needs host mode's `threads` (0.3.0's); with threads every file call goes through the process's Worker,
+  and WebKit starts it in about 0.8 s, 0.165 s more than wp.2 (Chromium and Firefox as before).
+
 ### Changed
 
 - **Host processes: emscripten's pthreads are light threads**: a node build of emscripten's with pthreads
@@ -94,6 +102,16 @@ every commit.
   another process's kill, a WASIX parent's `proc_signal` and join, the SDK's spawnSync `timeout`. One that computes
   without a call runs on until the browser ends it (Chromium after 2 s; WebKit, Safari's and iOS's too, does not stop a
   wasm loop without a call at all), doing nothing more once it calls; its end is reported after that second.
+
+- **libwebpod-wasix: a signal reaches a thread that waits**: the threads build's futex waits
+  (`pthread_join`, mutexes, conditions, semaphores: wasi-libc's `__wasilibc_futex_wait_maybe_busy`) wait in slices
+  of 100 ms with a `sched_yield` between two, where host mode's runner delivers the process's signals. A SIGTERM or
+  SIGINT to a program whose main thread waited in a join took effect when the join ended (Chromium and Firefox; WebKit
+  slices waits itself), never for a thread that runs on; it does within 100 ms now, and a wait in which a handler ran
+  answers EINTR as Linux's futex wait does, which `sem_wait` returns. Its `<unistd.h>` says `_POSIX_SEMAPHORES`
+  (wasi-libc's has musl's semaphores but does not say so), so that CPython's locks and joins wait on them rather than
+  on a pthread condition, which goes on waiting: Ctrl-C's `KeyboardInterrupt` in a join. Programs built with it
+  before need a rebuild (`docs/design/wasix-lite.md` §2.4).
 
 ## v0.3.0 (2026-12-04)
 

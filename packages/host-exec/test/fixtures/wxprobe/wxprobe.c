@@ -22,7 +22,10 @@
  *                          thread-exit (exit 5 from a thread), thread-return (main returns 3, a thread running),
  *                          thread-term (dies of SIGTERM raised in a thread: the runner's proc_raise). With wasix-lite's
  *                          pipes, processes and signals: thread-pipe, thread-spawn, thread-signal, thread-kill (a child
- *                          of wxprobe's, child-kill, signals it): print, exit 0.
+ *                          of wxprobe's, child-kill, signals it), thread-wait-signal (one while the main thread waits in
+ *                          sem_wait, in pthread_join), thread-wait-timed (sem_timedwait and pthread_cond_timedwait over
+ *                          several of libwebpod-wasix's slices): print, exit 0; thread-wait-term, thread-wait-kill (die of
+ *                          SIGTERM, SIGKILL from a child while the main thread waits in pthread_join).
  * Errors are printed by name (WASI's errno numbers are not Linux's). It runs in a directory of its own (it writes
  * files there: wx-*). */
 #define _GNU_SOURCE
@@ -2199,6 +2202,150 @@ static int t_thread_kill(void) {
   SAY("the thread went on, not interrupted: %d\n", w.eintr == 0 && w.rounds > 0);
   return 0;
 }
+
+/* ---- the main thread in a futex wait (wasi-libc's: memory.atomic.wait32, which the runner cannot interrupt; in
+ * slices in libwebpod-wasix, webpod-wasix-thread.c) when a signal comes from another process (a child of wxprobe's,
+ * child-kill, told to by a thread 200 ms on): sem_wait answers EINTR once its handler ran, pthread_join waits on to
+ * its thread's end; SIGTERM's and SIGKILL's default actions end the process in a join (thread-wait-term, -kill) ---- */
+#include <semaphore.h>
+struct later {
+  int fd, ms;
+};
+static void *t_tell_later(void *a) {
+  struct later *l = a;
+  msleep(l->ms);
+  write(l->fd, "k", 1);
+  close(l->fd);
+  return NULL;
+}
+/* a child-kill of sig, told (a byte on its stdin) ms from now by a thread of its own (*t): the child's pid */
+static pid_t kill_later(int sig, int ms, pthread_t *t, struct later *l) {
+  char s[8];
+  snprintf(s, sizeof s, "%d", sig);
+  int p[2];
+  pipe(p);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, p[0], 0);
+  posix_spawn_file_actions_addclose(&fa, p[0]);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  fflush(stdout);
+  pid_t pid = child(&fa, NULL, NULL, "kill", s, (char *)0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[0]);
+  *l = (struct later){p[1], ms};
+  pthread_create(t, NULL, t_tell_later, l);
+  return pid;
+}
+static void *t_sleep_ms(void *a) {
+  msleep((int)(intptr_t)a);
+  return NULL;
+}
+
+static int t_thread_wait_signal(void) {
+  pthread_t self_t = pthread_self(), teller, t;
+  struct sigaction a;
+  memset(&a, 0, sizeof a);
+  a.sa_handler = on_signalled;
+  sigaction(SIGUSR1, &a, NULL);
+  struct later l;
+  sem_t sem;
+  sem_init(&sem, 0, 0);
+  pid_t pid = kill_later(SIGUSR1, 200, &teller, &l);
+  errno = 0;
+  int r = sem_wait(&sem);
+  const char *how = r ? ename(errno) : "0";
+  pthread_join(teller, NULL);
+  int st = status_of(pid);
+  SAY("sem_wait, a SIGUSR1 from another process: %d %s, the handler ran %d, on the main thread %d; the child exit %d\n", r, how, atomic_load(&signalled), !!pthread_equal(signalled_on, self_t), st);
+  atomic_store(&signalled, 0);
+  long long t0 = now_ms();
+  pthread_create(&t, NULL, t_sleep_ms, (void *)(intptr_t)700);
+  pid = kill_later(SIGUSR1, 200, &teller, &l);
+  int j = pthread_join(t, NULL);
+  long long waited = now_ms() - t0;
+  pthread_join(teller, NULL);
+  st = status_of(pid);
+  SAY("pthread_join of a thread of 700 ms, a SIGUSR1 meanwhile: %d, the handler ran %d, to its end %d; the child exit %d\n", j, atomic_load(&signalled), waited >= 600, st);
+  return 0;
+}
+/* the process ended by sig, its default action, while its main thread waits in a join */
+static int wait_end(int sig) {
+  pthread_t t, teller;
+  struct later l;
+  pthread_create(&t, NULL, t_sleep_ms, (void *)(intptr_t)20000);
+  kill_later(sig, 200, &teller, &l);
+  SAY("joining a thread of 20 s, signal %d on its way\n", sig);
+  pthread_join(t, NULL);
+  SAY("joined: the signal did not end it\n");
+  return 0;
+}
+static int t_thread_wait_term(void) { return wait_end(SIGTERM); }
+static int t_thread_wait_kill(void) { return wait_end(SIGKILL); }
+/* timed waits over several slices: their time up (ETIMEDOUT, not before it nor a slice after), or woken by another
+ * thread in the middle of a slice (at once) */
+static struct timespec in_ms(int ms) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += ms / 1000;
+  ts.tv_nsec += (ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) ts.tv_sec++, ts.tv_nsec -= 1000000000L;
+  return ts;
+}
+static pthread_mutex_t timed_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t timed_cv = PTHREAD_COND_INITIALIZER;
+static int timed_flag;
+static void *t_post_later(void *a) {
+  msleep(150);
+  sem_post(a);
+  return NULL;
+}
+static void *t_signal_later(void *a) {
+  (void)a;
+  msleep(150);
+  pthread_mutex_lock(&timed_mu);
+  timed_flag = 1;
+  pthread_cond_signal(&timed_cv);
+  pthread_mutex_unlock(&timed_mu);
+  return NULL;
+}
+static int t_thread_wait_timed(void) {
+  sem_t s;
+  sem_init(&s, 0, 0);
+  struct timespec dl = in_ms(250);
+  long long t0 = now_ms();
+  errno = 0;
+  int r = sem_timedwait(&s, &dl);
+  const char *how = r ? ename(errno) : "0";
+  long long took = now_ms() - t0;
+  SAY("sem_timedwait of 250 ms, no post: %d %s, after 240 ms or more %d, before 400 ms %d\n", r, how, took >= 240, took < 400);
+  pthread_t t;
+  pthread_create(&t, NULL, t_post_later, &s);
+  dl = in_ms(1000);
+  t0 = now_ms();
+  r = sem_timedwait(&s, &dl);
+  took = now_ms() - t0;
+  pthread_join(t, NULL);
+  SAY("sem_timedwait of 1 s, a post at 150 ms: %d, before 250 ms %d\n", r, took < 250);
+  pthread_mutex_lock(&timed_mu);
+  dl = in_ms(250);
+  t0 = now_ms();
+  int e = pthread_cond_timedwait(&timed_cv, &timed_mu, &dl);
+  took = now_ms() - t0;
+  pthread_mutex_unlock(&timed_mu);
+  SAY("pthread_cond_timedwait of 250 ms, no signal: %s, after 240 ms or more %d, before 400 ms %d\n", ename(e), took >= 240, took < 400);
+  pthread_create(&t, NULL, t_signal_later, NULL);
+  pthread_mutex_lock(&timed_mu);
+  dl = in_ms(1000);
+  t0 = now_ms();
+  e = 0;
+  while (!timed_flag && !e) e = pthread_cond_timedwait(&timed_cv, &timed_mu, &dl);
+  took = now_ms() - t0;
+  pthread_mutex_unlock(&timed_mu);
+  pthread_join(t, NULL);
+  SAY("pthread_cond_timedwait of 1 s, a signal at 150 ms: %s, woken %d, before 250 ms %d\n", e ? ename(e) : "0", timed_flag, took < 250);
+  return 0;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -2220,7 +2367,8 @@ int main(int argc, char **argv) {
     {"thread-tls", t_thread_tls}, {"thread-sleep", t_thread_sleep}, {"thread-file", t_thread_file},
     {"thread-raise", t_thread_raise}, {"thread-exit", t_thread_exit}, {"thread-term", t_thread_term},
     {"thread-return", t_thread_return}, {"thread-pipe", t_thread_pipe}, {"thread-spawn", t_thread_spawn},
-    {"thread-signal", t_thread_signal}, {"thread-kill", t_thread_kill},
+    {"thread-signal", t_thread_signal}, {"thread-kill", t_thread_kill}, {"thread-wait-signal", t_thread_wait_signal},
+    {"thread-wait-term", t_thread_wait_term}, {"thread-wait-kill", t_thread_wait_kill}, {"thread-wait-timed", t_thread_wait_timed},
 #endif
   };
   setvbuf(stdout, NULL, _IOLBF, 0);

@@ -157,8 +157,15 @@ mask, and `pthread_sigmask` is `sigprocmask`.
   call's return); `raise` and `kill` of the process itself are the library's, in the calling thread at once;
   `thread_signal` is the target thread's (libwebpod-wasix has no `pthread_kill` yet).
 - `__wasm_signal`'s answer DEFAULT, on any thread, ends the process and all its threads, as by the signal.
-- A thread in `memory.atomic.wait32` (`pthread_join`, a mutex, a condition) takes a signal when its wait ends: the
-  runner cannot interrupt it, as it cannot a computation without calls; SIGKILL ends the process anyway.
+- A thread in `memory.atomic.wait32` (`pthread_join`, a mutex, a condition) cannot be interrupted by the runner, as a
+  computation without calls cannot: libwebpod-wasix's threads build waits in slices of 100 ms (wasi-libc's
+  weak `__wasilibc_futex_wait_maybe_busy`, webpod-wasix-thread.c), a `sched_yield` between two, at whose return the
+  thread takes its signals: their handler, or their default action (a SIGTERM ends a process whose main thread waits
+  in a join), within 100 ms; a wait in which a handler ran answers EINTR, as Linux's futex wait does, which
+  `sem_wait` and `sem_timedwait` return, while a mutex, a condition and a join wait again (musl's). The threads
+  build's `<unistd.h>` (wasix-include) says `_POSIX_SEMAPHORES`, which wasi-libc's leaves out though it has musl's
+  semaphores, so that what looks for it waits on them rather than on a condition: CPython's locks and joins, whose
+  EINTR is Ctrl-C's KeyboardInterrupt. SIGKILL ends the process anyway.
 
 As built: a module that imports its memory runs with threads from its start (wasi-worker.js `threaded`). The
 process side reads the import's limits from the binary, makes the shared memory, and starts each thread as a thread

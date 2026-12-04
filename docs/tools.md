@@ -359,8 +359,15 @@ CPython's own WASI build with zlib, bz2, lzma, sqlite3, decimal's C implementati
   over the pod's network, as a node process's: `urllib` and `http.client` with http and https URLs, `http.server`'s
   `HTTPServer`. `ssl` verifies with the guest's CA files at `/etc/ssl`, where host mode puts the pod's CA;
   `SSL_CERT_FILE` and `SSL_CERT_DIR` as OpenSSL reads them.
-- No threads yet: `threading.Thread.start` raises `RuntimeError`, so thread pools and `ThreadingHTTPServer`
-  (`python -m http.server`'s) fail. No `compression.zstd`; no `pwd`, `grp` or `fcntl`.
+- **Threads** (3.15.2-wp.3): `threading`, `queue`, `concurrent.futures`' thread pools, `socketserver`'s
+  `ThreadingMixIn` and `http.server`'s `ThreadingHTTPServer` (`python -m http.server`), a thread's sockets,
+  subprocesses and files as the process's. A thread is a Worker on the process's shared memory: it takes 50–80 ms to
+  start and about 5 MB of the page (Chromium; WebKit's is within its memory's noise), its 8 MiB stack within the
+  memory's 1 GiB (about 120 threads at once; `threading.stack_size()` for more). Ctrl-C and `kill` reach a script
+  that waits in a join, a lock or a queue within 100 ms (a `KeyboardInterrupt`, SIGTERM's end). With threads every
+  file call of the program goes through its process's Worker: WebKit starts it in about 0.8 s (0.65 s without),
+  Chromium as before. No `pthread_exit`, `threading.get_native_id`, `signal.pthread_kill` or `sigwait`; no
+  `ProcessPoolExecutor` or `multiprocessing` (no fork). No `compression.zstd`; no `pwd`, `grp` or `fcntl`.
 - The standard library is one zip, without the tests, IDLE, Tk and ensurepip. Your own packages go on `PYTHONPATH`
   (or `PYTHONUSERBASE`'s `lib/python3.15/site-packages`). `sys.platform` is `"wasi"`; local time is UTC.
 
