@@ -78,7 +78,8 @@ grep -v '^#' "$TOOLS/pandoc/boot.txt" | while read -r n v s; do
   cp "$(fetch "https://hackage.haskell.org/package/$n-$v/$n-$v.tar.gz" "$s" "hackage-$n-$v.tar.gz")" "$WORK/boot/"
 done
 SOURCES_LOG=$l
-node "$TOOLS/pandoc/licenses.mjs" "$builddir/cache/plan.json" "$repo" "$WORK/boot" "$PKG/licenses/libraries" > "$WORK/licenses.txt"
+# (licenses/PACKAGES.txt: each license and the packages of it)
+{ echo "The licenses of what pandoc.wasm links, a line each: a license (its.cabal's) and its packages; their texts are in libraries/."; node "$TOOLS/pandoc/licenses.mjs" "$builddir/cache/plan.json" "$repo" "$WORK/boot" "$PKG/licenses/libraries"; } > "$PKG/licenses/PACKAGES.txt"
 # The package's complete source: what this fetched (common/toolchain.sh).
 source_offer
 if [ -n "$NATIVE" ]; then
