@@ -81,8 +81,9 @@ fn write_at(h: &FileSystemSyncAccessHandle, offset: u64, data: &[u8]) -> Result<
 /// Where WebKit would count each object written through a sync access handle as 1 MiB
 /// ([`writable_create`]), a new object waits until its file is closed (its last 9P fid clunked,
 /// [`ContentStore::released`]), flushed, or its bytes are needed elsewhere (the buffered bound),
-/// and is then written whole with `createWritable`; later writes to it go through a sync access
-/// handle as before (reads alone cost nothing).
+/// and is then written whole with `createWritable` (one of [`WRITABLE_MAX`] bytes or more gets a
+/// sync access handle); later writes to it go through a sync access handle as before (reads alone
+/// cost nothing).
 pub struct OpfsContent {
     dir: FileSystemDirectoryHandle,
     open: VecDeque<(Ino, FileSystemSyncAccessHandle)>,
@@ -306,6 +307,13 @@ enum Made {
 /// `createWritable` writes of an object whose bytes keep changing meanwhile, before it gets a sync
 /// access handle instead.
 const WRITABLE_ROUNDS: usize = 3;
+/// New objects of this many bytes or more get a sync access handle even where they would be written
+/// with `createWritable`: its one write copies the whole object into a Blob, which WebKit
+/// holds in the page's process and then its network process until it is collected (two of 128 MiB
+/// written one after the other: the network process 320 MB more, the page's 400) and writes 4 to 5
+/// times slower; a sync access handle costs the next power of two of the origin's quota while the
+/// page lives instead, at most twice the bytes.
+pub const WRITABLE_MAX: usize = 16 << 20;
 
 /// Records a failed write to an object, as ENOSPC when the origin is full.
 async fn write_failed(bg: &Rc<RefCell<Background>>, e: Error) -> Error {
@@ -318,7 +326,10 @@ async fn write_failed(bg: &Rc<RefCell<Background>>, e: Error) -> Error {
 
 /// Creates `ino`'s object through a sync access handle and writes its bytes so far. A new object
 /// starts empty, even over an orphan left with this name (a removal that failed, see remove); a
-/// truncate costs about 0.25 ms in Chromium, so only when there is something to cut.
+/// truncate costs about 0.25 ms in Chromium, so only when there is something to cut, or
+/// when the bytes are a power of two of 1 MiB or more: WebKit charges a sync access handle's file
+/// the next power of two above the furthest byte written, twice such an object, unless it was
+/// truncated to one byte less first (opfs-quota.md §2: "truncate(4 MiB - 1), then write 4 MiB").
 async fn create_sync(
     dir: &FileSystemDirectoryHandle,
     ino: Ino,
@@ -333,7 +344,10 @@ async fn create_sync(
             .get_size()
             .map_err(js_err)
             .and_then(|n| {
-                if n > 0.0 {
+                let len = c.data.len();
+                if len >= 1 << 20 && len.is_power_of_two() {
+                    h.truncate_with_f64((len - 1) as f64).map_err(js_err)
+                } else if n > 0.0 {
                     h.truncate_with_f64(0.0).map_err(js_err)
                 } else {
                     Ok(())
@@ -466,7 +480,7 @@ impl Background {
     /// Starts queued creations up to [`CREATING_MAX`].
     fn pump(this: &Rc<RefCell<Self>>, dir: &FileSystemDirectoryHandle) {
         loop {
-            let ino = {
+            let (ino, len) = {
                 let mut b = this.borrow_mut();
                 if b.running >= b.creating_max {
                     return;
@@ -475,14 +489,16 @@ impl Background {
                     return;
                 };
                 b.running += 1;
+                let mut len = 0;
                 if let Some(c) = b.creating.get_mut(&ino) {
                     c.started = true;
+                    len = c.data.len();
                 }
-                ino
+                (ino, len)
             };
             let (bg, dir2) = (this.clone(), dir.clone());
             spawn_local(async move {
-                let res = if writable_create() {
+                let res = if writable_create() && len < WRITABLE_MAX {
                     create_writable(&dir2, ino, &bg).await
                 } else {
                     create_sync(&dir2, ino, &bg).await

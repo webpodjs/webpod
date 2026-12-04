@@ -711,6 +711,43 @@ async function run() {
   const wcChanged = Uint8Array.from([...pattern(wbytes, 53).subarray(0, wbytes - 4), ...enc.encode("changed!")]);
   check("a file created that way changes and reads back", rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/wc3.bin"), wcChanged) &&
     sameBytes(await wcFs.readFile("/workspace/wc/wc7.bin"), pattern(wbytes, 57)), rep.map((m) => [m[4], ecode(m)]));
+  // A new object of 16 MiB or more gets a sync access handle there too: written with createWritable, it would be
+  // copied whole into a Blob, which WebKit holds in two of its processes for a while.
+  const wcHuge = (16 << 20) + 4096, hugeData = pattern(wcHuge, 71), hugeBefore = await wcStats();
+  const hugeWrites = [p9(110, 2000, u32(0), u32(1501), u16(1), "wc"), p9(14, 2001, u32(1501), "huge.bin", u32(0o102), u32(0o644), u32(1000))];
+  for (let off = 0, t = 2002; off < wcHuge; off += 60000, t++) {
+    const n = Math.min(60000, wcHuge - off);
+    hugeWrites.push(p9(118, t, u32(1501), u64(off), u32(n), hugeData.subarray(off, off + n)));
+  }
+  hugeWrites.push(p9(120, 2999, u32(1501)));
+  rep = await p9x(hugeWrites);
+  let hugeAfter;
+  for (let t = 0; t < 200; t++) {
+    hugeAfter = await wcStats();
+    if (!(hugeAfter?.creating > 0)) break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  const hugeMade = { writable: hugeAfter?.writable - hugeBefore?.writable, syncCreated: hugeAfter?.syncCreated - hugeBefore?.syncCreated };
+  check(wsPersistent ? "a new file of 16 MiB or more gets a sync access handle, not createWritable" : "a large new file of a workspace in memory reads back",
+    rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/huge.bin"), hugeData) &&
+    (wsPersistent ? hugeMade.writable === 0 && hugeMade.syncCreated === 1 : !(hugeMade.writable > 0) && !(hugeMade.syncCreated > 0)), hugeMade);
+  // One of exactly 16 MiB: truncated to a byte less before its write, WebKit charges it 16 MiB, not 32 (the next power
+  // of two above its last byte).
+  const pow2 = 16 << 20, pow2Data = pattern(pow2, 72), pow2Usage0 = await wcUsage();
+  const pow2Writes = [p9(110, 3000, u32(0), u32(1502), u16(1), "wc"), p9(14, 3001, u32(1502), "pow2.bin", u32(0o102), u32(0o644), u32(1000))];
+  for (let off = 0, t = 3002; off < pow2; off += 60000, t++) {
+    const n = Math.min(60000, pow2 - off);
+    pow2Writes.push(p9(118, t, u32(1502), u64(off), u32(n), pow2Data.subarray(off, off + n)));
+  }
+  pow2Writes.push(p9(120, 3999, u32(1502)));
+  rep = await p9x(pow2Writes);
+  for (let t = 0; t < 200; t++) {
+    if (!((await wcStats())?.creating > 0)) break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  const pow2MiB = +(((await wcUsage()) - pow2Usage0) / (1 << 20)).toFixed(2);
+  check(wcWritable ? "WebKit: a new file of exactly 16 MiB costs 16 MiB of quota, not 32" : "a new file of exactly 16 MiB reads back",
+    rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/pow2.bin"), pow2Data) && (!wcWritable || pow2MiB < 24), { pow2MiB });
   wcFs.close();
 
   // Stop, restart: everything persists.
@@ -732,7 +769,8 @@ async function run() {
       names.length === 41 && !names.includes("gone.bin") && !names.includes("m0.bin"), names);
     check("files created with createWritable (or not) and changed after persist", sameBytes(await fs2.readFile("/workspace/wc/wc3.bin"), wcChanged) &&
       sameBytes(await fs2.readFile("/workspace/wc/wc19.bin"), pattern(wbytes, 69)) && sameBytes(await fs2.readFile("/workspace/wc/big.bin"), pattern(wcBig, 70)) &&
-      (await fs2.readdir("/workspace/wc")).length === NWC + 1);
+      sameBytes(await fs2.readFile("/workspace/wc/huge.bin"), hugeData) && sameBytes(await fs2.readFile("/workspace/wc/pow2.bin"), pow2Data) &&
+      (await fs2.readdir("/workspace/wc")).length === NWC + 3);
   }
   const stats2 = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   c = (await exchange(r.dev(0), [blk(8, 0, 8, 4096)])).map(completion);
