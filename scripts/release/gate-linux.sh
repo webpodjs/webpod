@@ -7,7 +7,8 @@
 #   sums         the assets against SHA256SUMS
 #   versions     deploy/*/versions: every SDK version npm has (a release, from the oldest listed on) is listed, as a
 #                deploy rebuilds each site from its list (and would stop serving one it lacks)
-#   tree         the checkout's own tests: cargo test, clippy (native, wasm32) and fmt of webpod-fs and webpod-net; abi,
+#   tree         the checkout's own tests: cargo test, clippy (native, wasm32) and fmt of webpod-fs, webpod-net and
+# webpod-agent (native only: the guest's agent); abi,
 #                SDK and host-exec unit tests (builds the checkout first unless GATE_SKIP_BUILD=1); and whether the
 #                assets' SDK, Workers and host-exec are this build's, file for file (said, not judged)
 #   toolbuild    scripts/tools/build.sh of the tool packages GATE_TOOLBUILD names ("all", or tools; default: each one
@@ -38,7 +39,9 @@
 # Needs what build-assets.sh needs for tree and toolbuild (Rust, wasm-bindgen, node 22), zstd, Playwright's browsers,
 # nothing listening on the e2e ports (4173-4178: Playwright would use a server left running); bsnap needs
 # qemu-system-x86_64; versions, toolbuild, tools-npm, upgrade, sandbox and smoke need the network.
-# <out>/status.tsv: item, result (pass, fail, skip), what it counted, its log; <out>/summary.md: the table.
+# <out>/status.tsv: item, result (pass, fail, skip), what it counted, its log; <out>/summary.md: the table. An e2e item's
+# WebKit run also says the most memory mappings a web process had, against vm.max_map_count (WebKit's page stops
+# for good at that limit, a large heap's GC retrying an madvise that fails).
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 assets=$(cd "${1:?usage: gate-linux.sh <assets dir> <out dir> [item...]}" && pwd)
@@ -103,6 +106,7 @@ use_checkout_host_exec() {
 cleanup() {
   use_checkout_host_exec
   [ -n "${wrangler:-}" ] && kill -- "-$wrangler" 2>/dev/null
+  [ -n "${watcher:-}" ] && kill "$watcher" 2>/dev/null
   return 0
 }
 trap cleanup EXIT INT TERM
@@ -165,10 +169,10 @@ item_tree() {
       && cargo build -q -p webpod-agent -p webpod-relay) > "$l/build.log" 2>&1 || { record tree fail "the build failed" "$l/build.log"; return; }
   fi
   ok=1
-  (cd "$here" && cargo test -q -p webpod-fs -p webpod-net) > "$l/cargo-test.log" 2>&1 || ok=
+  (cd "$here" && cargo test -q -p webpod-fs -p webpod-net -p webpod-agent) > "$l/cargo-test.log" 2>&1 || ok=
   detail="cargo test $(grep -o 'test result: [a-zA-Z]*\. [0-9]* passed; [0-9]* failed' "$l/cargo-test.log" | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}')"
-  (cd "$here" && cargo clippy -q -p webpod-fs -p webpod-net --all-targets -- -D warnings && cargo clippy -q -p webpod-fs-wasm -p webpod-net-wasm --target wasm32-unknown-unknown -- -D warnings \
-    && cargo fmt --check -p webpod-fs -p webpod-net) > "$l/clippy.log" 2>&1 && detail="$detail; clippy, fmt clean" || { ok=; detail="$detail; clippy or fmt not clean"; }
+  (cd "$here" && cargo clippy -q -p webpod-fs -p webpod-net -p webpod-agent --all-targets -- -D warnings && cargo clippy -q -p webpod-fs-wasm -p webpod-net-wasm --target wasm32-unknown-unknown -- -D warnings \
+    && cargo fmt --check -p webpod-fs -p webpod-net -p webpod-agent) > "$l/clippy.log" 2>&1 && detail="$detail; clippy, fmt clean" || { ok=; detail="$detail; clippy or fmt not clean"; }
   for p in abi sdk host-exec; do
     (cd "$here/packages/$p" && WEBPOD_AGENT_BIN="$target/debug/webpod-agent" npm test) > "$l/$p.log" 2>&1 || ok=
     detail="$detail; $p $(grep -E '^# (pass|fail) ' "$l/$p.log" | awk '{print $3 " " $2}' | tr '\n' ' ' | sed 's/ $//')"
@@ -232,6 +236,19 @@ item_fsw() {
   [ -n "$ok" ] && record fsw pass "$detail" "$l" || record fsw fail "$detail" "$l"
 }
 
+# maps_watch <file>: the most memory mappings a WebKit web process (WPEWebProcess) has had, into <file>, every 5 s
+max_maps=$(cat /proc/sys/vm/max_map_count 2>/dev/null || echo "?")
+maps_watch() {
+  m=0
+  while :; do
+    for p in $(pgrep -x WPEWebProcess); do
+      n=$(wc -l 2> /dev/null < "/proc/$p/maps") || continue
+      [ "$n" -gt "$m" ] && m=$n && echo "$m" > "$1"
+    done
+    sleep 5
+  done
+}
+
 # e2e_run <item> <roots> [env...] -- <playwright args>: each browser, --workers=1, its traces in <item>/results-<browser>
 e2e_run() {
   name=$1 roots=$2; shift 2
@@ -246,9 +263,15 @@ e2e_run() {
   ok=1; detail=
   : > "$l/failed.txt"
   for b in $browsers; do
+    [ "$b" = webkit ] && { rm -f "$l/webkit-maps.txt"; maps_watch "$l/webkit-maps.txt" & watcher=$!; }
     # shellcheck disable=SC2086
     env WEBPOD_E2E_POD=1 WEBPOD_E2E_ROOTS="$roots" WEBPOD_E2E_SDK="$stage/sdk" $envs sh -c 'cd "$1" && shift && npx playwright test "$@"' _ "$e2e" "$@" --project="$b" --workers=1 --output="$l/results-$b" > "$l/$b.log" 2>&1 || ok=
-    detail="$detail$b: $(counts "$l/$b.log"); "
+    detail="$detail$b: $(counts "$l/$b.log")"
+    if [ -n "${watcher:-}" ]; then
+      kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; watcher=
+      detail="$detail, a web process's most mappings $(cat "$l/webkit-maps.txt" 2>/dev/null || echo "?") (vm.max_map_count $max_maps)"
+    fi
+    detail="$detail; "
     failures "$l/$b.log" >> "$l/failed.txt"
   done
   [ -s "$l/failed.txt" ] && detail="$detail$(wc -l < "$l/failed.txt") listed in $name/failed.txt; "
@@ -421,7 +444,7 @@ item_smoke() {
     || record smoke fail "$(tail -1 "$l" | cut -c1-200)" "$l"
 }
 
-log "gate $version: $items (browsers: $browsers) on $(git -C "$here" rev-parse --short HEAD), into $out"
+log "gate $version: $items (browsers: $browsers) on $(git -C "$here" rev-parse --short HEAD), into $out; vm.max_map_count $max_maps"
 for i in $items; do
   export TMPDIR="$out/tmp/$i"
   rm -rf "$TMPDIR" && mkdir -p "$TMPDIR"
@@ -435,7 +458,7 @@ for i in $items; do
 done
 use_checkout_host_exec
 {
-  echo "# Linux gate of $version on $(git -C "$here" rev-parse --short HEAD) ($(date -u +%Y-%m-%d))"
+  echo "# Linux gate of $version on $(git -C "$here" rev-parse --short HEAD) ($(date -u +%Y-%m-%d); vm.max_map_count $max_maps)"
   echo
   echo "| Item | Result | | Log |"
   echo "|---|---|---|---|"
