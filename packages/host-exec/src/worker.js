@@ -167,8 +167,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -920,10 +920,13 @@ async function boot(m) {
       if (!guest && handled.includes(signum)) return void chan.port1.postMessage({ type: "signal", signal: signum });
       killed ??= sigName(sig);
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
-      else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
+      else { hostPost({ type: "kill", pid, signal: sigName(sig) }); stoppedThen(() => finish(null, sigName(sig))); }
     };
+    // A killed wasm child's end once nothing of it runs any more (its Workers hold its lock while they run it:
+    // proc-lock.js), else on a turn of its own; another process's kill of it (child-exit) as well.
+    const stoppedThen = (end) => (r.kind === "wasi" ? procStopped(procLock(host.session, pid)).then(end) : hostSetTimeout(end, 0));
     children.set(pid, kill);
-    childEnds.set(pid, finish);
+    childEnds.set(pid, (code, signal) => (r.kind === "wasi" ? stoppedThen(() => finish(code, signal)) : finish(code, signal)));
     return {
       pid,
       // A write to the child's stdin or a pipe at fd 3 and up: the promise of its end in the pipe (the program's stream

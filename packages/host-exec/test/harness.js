@@ -164,11 +164,14 @@ let chain = Promise.resolve(), nextClient = 0;
     let detach = () => {}, closeNet = () => {}, dead = false;
     const threads = new Map();
     w.threads = threads;
+    // A wasi Worker's stop (wasi-worker.js), set before it is terminated, as the SDK's controller retires one.
+    const stopWord = spec.runner === "wasi" ? new Int32Array(new SharedArrayBuffer(4)) : null;
     const terminate = w.terminate.bind(w);
     w.terminate = () => {
       if (dead) return;
       dead = true;
       workers.delete(w);
+      if (stopWord) { Atomics.store(stopWord, 0, 1); Atomics.notify(stopWord, 0); }
       detach(); closeNet(); udp.gone(w); unreserve(w); terminate(); w.onmessage = w.onerror = null;
       for (const t of threads.values()) t.then((x) => x.terminate());
       if (spec.thread) return;
@@ -254,7 +257,7 @@ let chain = Promise.resolve(), nextClient = 0;
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
-    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);

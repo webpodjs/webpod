@@ -80,6 +80,11 @@ export interface BootMessage {
   thread?: { tid: number; name: string };
   /** The controller starts wasm children on dist/wasi-worker.js (ChildSpec runner "wasi"): the route may pick them. */
   wasi?: boolean;
+  /**
+   * A wasi Worker's stop: Int32 [0] set to 1 (and notified) before the controller terminates it; its program
+   * ends at its next call or in its wait (Chromium lets a Worker that does not return to its event loop run 2 s more).
+   */
+  stop?: SharedArrayBuffer;
 }
 
 /**

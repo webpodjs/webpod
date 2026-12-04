@@ -248,6 +248,8 @@ const ESRCH = 3;
 const EINVAL = 22;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
+/** How long a killed wasm child's end waits for its Workers to stop at most (host-exec's src/proc-lock.js PROC_STOP_MS). */
+const PROC_STOP_MS = 1000;
 /** The most a process may declare and still start in hostExec.memoryReserveMB. */
 const SPARE_MB = 64;
 /** HostExecStatus.reason in a tab of a pod whose workspace another tab holds. */
@@ -281,6 +283,8 @@ export interface HostWorker {
   identity?: HostIdentity;
   /** Its process's worker_threads threads it started, by threadId (Workers of their own). */
   threads?: Map<number, HostWorker>;
+  /** A wasi Worker's stop (BootMessage.stop), set when it is retired. */
+  stop?: Int32Array;
   /** A thread's: its threadId and its process's main thread (the root of its threads). */
   tid?: number;
   root?: HostWorker;
@@ -888,6 +892,10 @@ export class HostExecController implements HostExecSide {
     w.dead = true;
     w.abort?.();
     this.#workers.delete(w);
+    if (w.stop) {
+      Atomics.store(w.stop, 0, 1);
+      Atomics.notify(w.stop, 0);
+    }
     w.w.terminate();
     w.session.close();
     for (const s of w.shares) s.close();
@@ -1023,6 +1031,7 @@ export class HostExecController implements HostExecSide {
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
     const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
+    if (wasi) rec.stop = new Int32Array(new SharedArrayBuffer(4));
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -1083,6 +1092,7 @@ export class HostExecController implements HostExecSide {
         options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
         ...(thread ? { thread } : {}),
         ...(wasi ? {} : { wasi: true }),
+        ...(rec.stop ? { stop: rec.stop.buffer as SharedArrayBuffer } : {}),
       },
       [...(netPort ? [netPort] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
@@ -1734,6 +1744,26 @@ export class HostExecController implements HostExecSide {
     await p.kill(signal).catch(() => {});
   }
 
+  /**
+   * The end of a killed wasm child, once none of its Workers runs it: they run it holding its process's Web Lock
+   * (shared), which this takes and keeps (one that did not start never will); PROC_STOP_MS at most (one that computes
+   * without a call: Chromium lets a Worker that does not return to its event loop run 2 s after terminate()).
+   * host-exec's src/proc-lock.js names it so.
+   */
+  #procStopped(pid: number): Promise<void> {
+    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)?.locks;
+    const session = this.#pids ? (Atomics.load(new Int32Array(this.#pids), 1) >>> 0).toString(16) : "";
+    if (!locks || !session) return Promise.resolve();
+    return new Promise((resolve) => {
+      const cap = setTimeout(resolve, PROC_STOP_MS);
+      const done = () => {
+        clearTimeout(cap);
+        resolve();
+      };
+      locks.request(`webpod-proc:${session}:${pid}`, () => (done(), new Promise<void>(() => {}))).catch(done);
+    });
+  }
+
   /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
   #spawnSync(m: Extract<WorkerToPage, { type: "spawnSync" }>, parent: HostWorker): void {
     let ch = new MessageChannel();
@@ -1759,7 +1789,9 @@ export class HostExecController implements HostExecSide {
       const e = this.#table.get(m.pid);
       if (e) e.kill(signalName(signal));
       else this.#gone.add(m.pid);
-      finish(null, signal);
+      // (a wasm child's end once nothing of it runs any more: #procStopped)
+      if (runner === "wasi") void this.#procStopped(m.pid).then(() => finish(null, signal));
+      else finish(null, signal);
     };
     // A host child that falls back: with nothing visible done yet it runs again in the guest
     // (its input written again; guestArgv: its own command line, before the route expanded it), else it ends with 70.
