@@ -653,13 +653,14 @@ async function run() {
 
   // WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB while the page lives
   //. Where it has createWritable (Safari 27, iOS 26; not iOS 18), a new object waits for its
-  // file's close and is written whole with it; a later change goes through a sync access handle.
+  // file's close and is written whole with it, in one write() (WebKit charges a stream
+  // the file's size after each write); a later change goes through a sync access handle.
   // Other browsers (and WebKit without createWritable) create objects with sync access handles.
   const wcUa = navigator.userAgent;
   const wcWritable = wsPersistent && /AppleWebKit/.test(wcUa) && !/Chrome\/|Chromium\//.test(wcUa) && typeof FileSystemFileHandle.prototype.createWritable === "function";
   const wcStats = () => workspaceStats(wk);
   const wcUsage = async () => (await navigator.storage.estimate()).usage;
-  const NWC = 20, wbytes = 40000;
+  const NWC = 20, wbytes = 40000, wcBig = (4 << 20) + 300 * 1024;
   const wcFs = createWorkspaceFs((() => { const ch = new MessageChannel(); wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]); return ch.port1; })(), { onPageChanges: () => {} });
   await wcFs.mkdir("/workspace/wc");
   const wcBefore = await wcStats(), wcUsage0 = await wcUsage();
@@ -675,6 +676,15 @@ async function run() {
       p9(120, 1080 + i, u32(fid)),
     );
   }
+  // and one of 4 MiB + 300 KiB (copied in 4 pieces of 1 MiB and 4 smaller ones: 0.3.0-rc.1 wrote each, which WebKit
+  // charged 27 MiB for), in writes of 60000 bytes
+  const bigData = pattern(wcBig, 70);
+  wcWrites.push(p9(110, 1900, u32(0), u32(1500), u16(1), "wc"), p9(14, 1901, u32(1500), "big.bin", u32(0o102), u32(0o644), u32(1000)));
+  for (let off = 0, t = 1902; off < wcBig; off += 60000, t++) {
+    const n = Math.min(60000, wcBig - off);
+    wcWrites.push(p9(118, t, u32(1500), u64(off), u32(n), bigData.subarray(off, off + n)));
+  }
+  wcWrites.push(p9(120, 1999, u32(1500)));
   rep = await p9x(wcWrites);
   let wcAfter;
   for (let t = 0; t < 100; t++) {
@@ -688,7 +698,7 @@ async function run() {
   const wcName = !wsPersistent ? "new files of a workspace in memory: written, no OPFS objects"
     : wcWritable ? "WebKit: new files are written with createWritable once closed, at their size in quota" : "new files get their objects through sync access handles";
   const wcOk = !wsPersistent ? !(wcMade.writable > 0) && !(wcMade.syncCreated > 0)
-    : wcWritable ? wcMade.writable === NWC && wcMade.syncCreated === 0 && wcGrownMiB < NWC / 2 : wcMade.writable === 0 && wcMade.syncCreated >= NWC;
+    : wcWritable ? wcMade.writable === NWC + 1 && wcMade.syncCreated === 0 && wcGrownMiB < 1.25 * (NWC * wbytes + wcBig) / (1 << 20) + 2 : wcMade.writable === 0 && wcMade.syncCreated >= NWC + 1;
   check(wcName, rep.every((m) => m[4] !== 7) && wcOk, wcMade);
   // A later change (another open) goes through a sync access handle; reads see it.
   rep = await p9x([
@@ -720,7 +730,8 @@ async function run() {
       sameBytes(await fs2.readFile("/workspace/big/m17.bin"), pattern(20017, 17)) && sameBytes(await fs2.readFile("/workspace/big/renamed.bin"), pattern(20000, 0)) &&
       names.length === 41 && !names.includes("gone.bin") && !names.includes("m0.bin"), names);
     check("files created with createWritable (or not) and changed after persist", sameBytes(await fs2.readFile("/workspace/wc/wc3.bin"), wcChanged) &&
-      sameBytes(await fs2.readFile("/workspace/wc/wc19.bin"), pattern(wbytes, 69)) && (await fs2.readdir("/workspace/wc")).length === NWC);
+      sameBytes(await fs2.readFile("/workspace/wc/wc19.bin"), pattern(wbytes, 69)) && sameBytes(await fs2.readFile("/workspace/wc/big.bin"), pattern(wcBig, 70)) &&
+      (await fs2.readdir("/workspace/wc")).length === NWC + 1);
   }
   const stats2 = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   c = (await exchange(r.dev(0), [blk(8, 0, 8, 4096)])).map(completion);
