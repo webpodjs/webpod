@@ -68,7 +68,7 @@ let emFile = null;
 const realError = console.error.bind(console);
 const fail = (e) => {
   if (emFile) realError("webpod: an emscripten pthread of " + emFile + " failed: " + (e?.stack ?? e));
-  post({ __webpodLight: "error", error: { name: e?.name, message: e?.message ?? String(e), stack: e?.stack } });
+  post({ __webpodLight: "error", error: { name: e?.name, message: e?.message ?? String(e), stack: e?.stack, code: e?.code } });
 };
 self.addEventListener("error", (e) => { e.preventDefault(); fail(e.error ?? e.message); });
 self.addEventListener("unhandledrejection", (e) => { e.preventDefault(); fail(e.reason); });
@@ -367,7 +367,7 @@ Object.assign(impls, {
         if (m?.__webpodLight === "message") this.#pub?.postMessage(m.v);
         else if (m?.__webpodLight === "online") this.#env.postMessage({ type: t.UP_AND_RUNNING });
         else if (m?.__webpodLight === "out") this.#env.postMessage({ type: t.STDIO_PAYLOAD, stream: m.fd === 2 ? "stderr" : "stdout", chunks: [{ chunk: m.text, encoding: "utf8" }] });
-        else if (m?.__webpodLight === "error") this.#failed(Object.assign(new (globalThis[m.error?.name] ?? Error)(m.error?.message ?? "light thread error"), { stack: m.error?.stack }));
+        else if (m?.__webpodLight === "error") this.#failed(Object.assign(new (globalThis[m.error?.name] ?? Error)(m.error?.message ?? "light thread error"), { stack: m.error?.stack }, m.error?.code !== undefined ? { code: m.error.code } : {}));
       }
       // An uncaught error: 'error' on the Worker, then its end with 1.
       #failed(error) {
