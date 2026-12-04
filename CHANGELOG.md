@@ -12,7 +12,8 @@ directory: it failed with ENOENT or EBADF, or, the destination's directory havin
 reported success having renamed that file. A child that read its stdin synchronously could wait for good when its
 stdin ended right after the last write, or get EOF before the last bytes. Only host-exec (`p9-vfs.js`, `pipe.js`) and
 the SDK's `pipe.ts` change, as in 0.3.0; the sources of the engine, the FS Worker, the net Worker and the images are
-0.2.6's.
+0.2.6's. As every release, memory snapshots are bound to the engine's build (its id names the commit), so v0.2.6's do
+not resume: such a pod boots cold and says why; disk snapshots restore as before.
 
 ### Fixed
 
