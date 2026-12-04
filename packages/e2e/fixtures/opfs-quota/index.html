@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OPFS quota probe</title>
+<pre id="out">running</pre>
+<script type="module">
+// OPFS quota probe: runs worker.js (a dedicated worker: sync access handles), shows its table and keeps the result
+// in window.__opfsQuota. Open it top-level, or in a frame of another site (?frame: the page frames itself on
+// 127.0.0.1 / localhost, whichever it is not on; &e2e: through packages/e2e's /cross-origin/).
+const out = document.getElementById("out");
+const q = new URLSearchParams(location.search);
+if (q.has("usage")) {
+  // ?usage: the origin's usage now, and what OPFS holds (after the probe, a reload or a restart of the browser)
+  window.__opfsQuota = navigator.storage.estimate().then(async ({ usage, quota }) => {
+    let entries = 0;
+    for await (const _ of (await navigator.storage.getDirectory()).keys()) entries++;
+    return { usage, quota, entries };
+  });
+  window.__opfsQuota.then((r) => {
+    out.textContent = JSON.stringify(r);
+    if (parent !== window) parent.postMessage({ opfsQuota: r }, "*");
+  });
+} else if (q.has("frame") || q.has("usage-frame")) {
+  const other = new URL(location.href);
+  other.hostname = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+  // (packages/e2e's static server: /cross-origin/ serves a page another site may frame, COEP and CORP cross-origin)
+  if (q.has("e2e")) other.pathname = "/cross-origin" + location.pathname;
+  other.search = q.has("usage-frame") ? "?usage" : "";
+  const f = document.createElement("iframe");
+  f.src = other.href;
+  f.width = 900; f.height = 600;
+  document.body.append(f);
+  window.__opfsQuota = new Promise((res) => addEventListener("message", (e) => e.data?.opfsQuota && res(e.data.opfsQuota)));
+  window.__opfsQuota.then((r) => (out.textContent = JSON.stringify(r, null, 1)));
+} else {
+  window.__opfsQuota = new Promise((res) => {
+    const w = new Worker(new URL("./worker.js", import.meta.url));
+    w.onmessage = (e) => res(e.data);
+    w.onerror = (e) => res({ error: e.message });
+  });
+  const r = await window.__opfsQuota;
+  if (parent !== window) parent.postMessage({ opfsQuota: r }, "*");
+  const mb = (n) => (n / 1048576).toFixed(2);
+  out.textContent = r.error ?? [navigator.userAgent, "quota " + mb(r.quota) + " MiB", "case | n | bytes MiB | charged MiB | per file KiB | given back MiB",
+    ...r.cases.map((c) => (c.error ? [c.name, c.n, mb(c.bytes), c.error] : [c.name, c.n, mb(c.bytes), mb(c.charged), (c.perFile / 1024).toFixed(1), mb(c.givenBack)]).join(" | "))].join("\n");
+}
+</script>
