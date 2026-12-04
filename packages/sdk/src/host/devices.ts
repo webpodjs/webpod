@@ -52,6 +52,8 @@ export class DeviceWorker {
   #step = "";
   #downloaded = 0;
   readonly #downloads = new Set<() => void>();
+  /** The engine's memory this Worker got last (engineMemory). */
+  #memory: SharedArrayBuffer | undefined;
 
   constructor(
     readonly url: string,
@@ -100,6 +102,18 @@ export class DeviceWorker {
 
   post(message: unknown, transfer: Transferable[] = []): void {
     this.#worker.postMessage(message, transfer);
+  }
+
+  /**
+   * The `memory` field of a message to this Worker that works on the engine's memory: `{ memory }` the first time,
+   * `{}` once the Worker has it (it keeps the last one it got: docs/host-engine.md §4). Each one a Worker gets is
+   * another `SharedArrayBuffer` object there, which JavaScriptCore counts at its whole size (1.7 GB with a 512 MB pod)
+   * in the Worker's heap: with one per attach the FS Worker made gigabytes of garbage before it collected.
+   */
+  engineMemory(memory: SharedArrayBuffer): { memory?: SharedArrayBuffer } {
+    if (memory === this.#memory) return {};
+    this.#memory = memory;
+    return { memory };
   }
 
   /** Bytes the Worker downloaded so far, as it reports them (`download` messages: the FS Worker's). */
@@ -554,9 +568,9 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         mountPoint: host ? v.mountPoint : (ws?.mountPoint ?? "/workspace"),
         ...(host ? { host: true } : {}),
         localPaths: v.localPaths ?? [],
-        async attach(rings: DeviceRings) {
+        async attach({ memory, toEngine, fromEngine }: DeviceRings) {
           live.add(`9p:${v.id}`);
-          await worker.request({ type: "attach", id: v.id, ...rings }, (m) => m.type === "ready" && m.id === v.id);
+          await worker.request({ type: "attach", id: v.id, ...worker.engineMemory(memory), toEngine, fromEngine }, (m) => m.type === "ready" && m.id === v.id);
         },
         detach: detachVolume(`9p:${v.id}`),
       });
@@ -568,9 +582,9 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         blockSize: v.blockSize,
         indirect: v.indirect,
         indirectMin: v.indirectMin,
-        async attach(rings: DeviceRings) {
+        async attach({ memory, toEngine, fromEngine }: DeviceRings) {
           live.add(`blk:${v.serial}`);
-          await worker.request({ type: "attach", serial: v.serial, ...rings }, (m) => m.type === "ready" && m.serial === v.serial);
+          await worker.request({ type: "attach", serial: v.serial, ...worker.engineMemory(memory), toEngine, fromEngine }, (m) => m.type === "ready" && m.serial === v.serial);
         },
         detach: detachVolume(`blk:${v.serial}`),
       });

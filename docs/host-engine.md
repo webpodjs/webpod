@@ -146,9 +146,13 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
 ```ts
 // host -> device Worker
 { type: "init",...spec } // fs only, before the engine boots
-{ type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number,
+{ type: "attach", memory?: SharedArrayBuffer, toEngine: number, fromEngine: number,
   mac? /* net */, serial? /* blk: one attach per disk */,...init fields,
   network? /* net: structured-clone part of NetworkOptions */, caKey? /* net: OPFS name of the pod CA */ }
+                                        // memory: the engine's; the SDK sends it to a Worker once
+                                        // (DeviceWorker.engineMemory): the FS Worker's later attaches,
+                                        // snapshot-memory and restore-memory leave it out, and the
+                                        // Worker uses the last one it got
 { type: "inbound", port: MessagePort } // net only, transferred: page-initiated connections
 { type: "ca" } // net only: asks for the pod CA certificate
 { type: "relay-token", id, token?, error? } // net only: answer to relay-token-request
@@ -167,6 +171,13 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
 { type: "download", bytes } // fs: all its fetches downloaded so far, at most every 250 ms while it grows
 { type: "log", level, text } | { type: "error", message }
 ```
+
+Every `SharedArrayBuffer` a Worker gets in a message is another object there, of the memory's whole
+length: WebKit counts each one in that Worker's heap (its extra memory, 1.7 GB with a 512 MB pod),
+and lets the heap grow by about that much before its next collection. The FS Worker got the engine's
+memory with each of its attaches (the disks, the workspace, the host shares) and restore-memory,
+and made up to 5 GB of garbage before it collected; the pump Worker (console, agent, QMP)
+with each of its opens. So the engine's memory goes to each Worker once.
 
 The device Worker consumes `fromEngine` (frames / block requests) and produces into `toEngine`
 (frames / completions). The FS Worker serves both disks (`webpod-root` read-only EROFS,

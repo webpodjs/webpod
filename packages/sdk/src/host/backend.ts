@@ -497,8 +497,9 @@ async function bootEngine(
       const blocks = await Promise.race([host.ramReady, ramDeadline.promise]).finally(ramDeadline.cancel);
       if (blocks.length !== 1) throw new WebPodError("UNSUPPORTED", `cannot restore ${blocks.length} RAM blocks`);
       const [ram] = blocks;
+      const meta = await binding(host);
       const restored = await fsAttachment.worker.request(
-        { type: "restore-memory", name: snapshot, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, meta: await binding(host), fresh: true },
+        { type: "restore-memory", name: snapshot, ...fsAttachment.worker.engineMemory(host.memory), ramOffset: ram.offset, ramSize: ram.size, meta, fresh: true },
         (m) => m.type === "memory-restored" && m.name === snapshot,
       );
       host.mark("ram restored");
@@ -729,7 +730,7 @@ async function bootEngine(
         const deviceState = await host.engineFs("read", STATE_FILE);
         if (!deviceState) throw new WebPodError("EIO", "engine returned no device state");
         const reply = await fs.worker.request(
-          { type: "snapshot-memory", name, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, deviceState, meta: bound },
+          { type: "snapshot-memory", name, ...fs.worker.engineMemory(host.memory), ramOffset: ram.offset, ramSize: ram.size, deviceState, meta: bound },
           (m) => m.type === "snapshot-memory",
           [deviceState.buffer],
         );

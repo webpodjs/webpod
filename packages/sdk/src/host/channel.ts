@@ -80,6 +80,8 @@ export interface PumpWorker {
  */
 export class PumpChannels {
   readonly #worker: PumpWorker;
+  /** The engine's memory the Worker has: an open's own the first time only (DeviceWorker.engineMemory). */
+  #memory: SharedArrayBuffer | undefined;
   readonly #handlers = new Map<string, (m: { type: string; chunks?: ArrayBuffer[]; seq?: number; message?: string }) => void>();
 
   constructor(worker: PumpWorker) {
@@ -92,7 +94,8 @@ export class PumpChannels {
 
   open(id: string, memory: SharedArrayBuffer, toEngine: number, fromEngine: number): RingByteChannel {
     const worker = this.#worker;
-    worker.postMessage({ type: "open", id, memory, toEngine, fromEngine });
+    worker.postMessage({ type: "open", id, ...(memory === this.#memory ? {} : { memory }), toEngine, fromEngine });
+    this.#memory = memory;
     let closed = false;
     let error: Error | undefined;
     let onData: ((chunks: ArrayBuffer[] | null) => void) | undefined;

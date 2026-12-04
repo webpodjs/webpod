@@ -40,7 +40,11 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
   sweepChunksMs?: 60000, // then the origin's snapshot chunks no pod refers to are swept, when quiet
   storageTimeoutMs?: 10000, // the site's storage not answering, below
   shares?: ["webpod-home", "webpod-tmp" | { id: "webpod-tmp", maxBytes }] } // host shares, below
-{ type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws"|<share>, memory, toEngine, fromEngine }
+{ type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws"|<share>, memory?, toEngine, fromEngine }
+                                         // memory: the engine's, with the first message that needs it
+                                         // (this, snapshot-memory, restore-memory): the next ones
+                                         // leave it out and the Worker uses the last one it got (// each is another SharedArrayBuffer object in this Worker,
+                                         // which WebKit counts at its whole size in its heap)
 { type: "attach", id: "webpod-ws"|<share>, client, memory, fromEngine, toEngine, gen?, eventSeq?, events?,
   uid?, gid?, groups?, spinUs? } // a host process's 9P session (src/worker.js) -> ready { id, client }
 { type: "detach", client, id? } // ends it -> detached { client, id? }
@@ -62,7 +66,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // snapshot refers to now (null without OPFS or Web Locks)
 { type: "export-snapshot", name } // -> { type: "exported", name, file: Blob } (one tar; a File with OPFS)
 { type: "import-snapshot", file, name? } // -> { type: "imported", info }
-{ type: "snapshot-memory", name, memory, ramOffset, ramSize, deviceState, meta }
+{ type: "snapshot-memory", name, memory?, ramOffset, ramSize, deviceState, meta }
                                          // -> { type: "snapshot-memory", info }: guest stopped; RAM read
                                          // from the engine memory + device state + data + workspace
                                          // with its 9P session (fids, open files, readdir positions)
@@ -71,7 +75,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // (decompressed) and device state ahead, so the next
                                          // restore-memory of name only copies; send it while the
                                          // engine starts, before it announces its RAM
-{ type: "restore-memory", name, memory, ramOffset, ramSize, meta, fresh?, force? }
+{ type: "restore-memory", name, memory?, ramOffset, ramSize, meta, fresh?, force? }
                                          // -> { type: "memory-restored", bytes, deviceState, workspaceSession }
                                          // (fills RAM; data/workspace come from init.restore = name;
                                          // workspaceSession: the guest's 9P session came back with

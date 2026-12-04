@@ -658,6 +658,62 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
 });
 
+test("the engine's memory goes to each device Worker once: its attaches, snapshot-memory, restore-memory, the pumps' opens", { skip }, async () => {
+  const snapDir = `/tmp/webpod-mock-snaps-once-${process.pid}`;
+  // The messages to the FS and pump Workers with the engine's memory, [Worker, type, memory]; a host session's own.
+  const got = [];
+  const sessions = [];
+  let made = 0;
+  const recorded = (label, adapter) => {
+    const post = adapter.postMessage;
+    adapter.postMessage = (m, t) => {
+      if (m?.memory instanceof SharedArrayBuffer) (m.client === undefined ? got : sessions).push([label, m.type, m.memory]);
+      return post(m, t);
+    };
+    return adapter;
+  };
+  const createWorker = () => recorded(`fs${++made}`, deviceWorker("mock-fs-worker.mjs", { snapDir })());
+  const createPumpWorker = () => {
+    const w = new Worker(new URL("./fixtures/pump-worker-node.mjs", import.meta.url));
+    const adapter = { onmessage: null, postMessage: (m, tr) => w.postMessage(m, tr), terminate: () => void w.terminate() };
+    w.on("message", (data) => adapter.onmessage?.({ data }));
+    return recorded(`pump${made}`, adapter);
+  };
+  const logs = [];
+  const onLog = (_l, t) => logs.push(t);
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "p-once", workspace: { mountPoint: "/workspace" }, shares: ["webpod-home", "webpod-tmp"] }, { createWorker, onLog });
+  const pod = await Pod.boot({ engine: engine({ fs, onLog, createPumpWorker }) });
+  const memory = pod.backend.host.memory;
+  try {
+    // root, data, the workspace and the two shares attached; the console, agent and QMP channels opened
+    assert.deepEqual(logs.filter((l) => l.startsWith("fs attach ")).sort(), ["fs attach webpod-data", "fs attach webpod-home", "fs attach webpod-root", "fs attach webpod-tmp", "fs attach webpod-ws"]);
+    assert.equal((await pod.backend.host.qmp.execute("query-status")).status, "running");
+    await pod.backend.snapshotMemory("once");
+    const session = await pod.backend.hostSessions.open("c1", { uid: 0, gid: 0 });
+    session.close();
+    assert.deepEqual(sessions.map(([w, type, m]) => [w, type, m === session.memory]), [["fs1", "attach", true]]);
+    assert.equal((await pod.exec("echo", ["after"])).stdout, "after\n");
+  } finally {
+    await pod.dispose();
+  }
+  const seen = (m0) => got.map(([w, type, m]) => [w, type, m === m0]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  assert.deepEqual(seen(memory), [["fs1", "attach", true], ["pump1", "open", true]]);
+  assert.deepEqual(logs.filter((l) => l.startsWith("fs engine memory")), ["fs engine memory 1 with attach"]);
+  // A new engine, resumed: its memory once to its new Workers, restore-memory without it (the RAM restored in it: the
+  // mock engine checks).
+  got.length = 0;
+  const resumed = await Pod.boot({ engine: engine({ fs, snapshot: "once", onLog, createPumpWorker }) });
+  try {
+    assert.equal(resumed.backend.bootedFrom, "snapshot");
+    assert.ok(logs.includes("fs restore-memory once prefetched=true"), JSON.stringify(logs));
+    assert.equal((await resumed.exec("echo", ["resumed"])).stdout, "resumed\n");
+    assert.deepEqual(seen(resumed.backend.host.memory), [["fs2", "attach", true], ["pump2", "open", true]]);
+  } finally {
+    await resumed.dispose();
+  }
+  (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
+});
+
 test("a published boot snapshot: first boot resumes from it, later boots keep its machine", { skip }, async () => {
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { createServer } = await import("node:http");

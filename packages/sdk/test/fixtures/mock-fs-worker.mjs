@@ -7,11 +7,19 @@ const post = (m) => parentPort.postMessage(m);
 let stopped = false;
 let prefetched = null;
 const snaps = new Map();
+// The engine's memory comes with the first message that needs it (docs/host-engine.md §4): kept, and said.
+let engineMemory = null;
+let memories = 0;
+const memoryOf = (msg) => msg.memory ?? engineMemory;
 // Memory snapshots outlive the Worker (like OPFS would): kept under a temp dir.
 const SNAP_DIR = workerData?.snapDir ?? "/tmp/webpod-mock-snaps";
 mkdirSync(SNAP_DIR, { recursive: true });
 
 parentPort.on("message", async (msg) => {
+  if (msg.memory !== undefined && msg.client === undefined && ["attach", "snapshot-memory", "restore-memory"].includes(msg.type)) {
+    engineMemory = msg.memory;
+    post({ type: "log", level: "info", text: `fs engine memory ${++memories} with ${msg.type}` });
+  }
   if (msg.type === "init") {
     const devices = [
       { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true, indirect: true },
@@ -28,8 +36,8 @@ parentPort.on("message", async (msg) => {
     post({ type: "ready", id: msg.id, client: msg.client });
   } else if (msg.type === "attach" && msg.id?.startsWith("webpod-")) {
     // 9P: answer Tversion (type 100) with Rversion (type 101), same tag and msize.
-    const rx = new RingConsumer(msg.memory, msg.fromEngine);
-    const tx = new RingProducer(msg.memory, msg.toEngine);
+    const rx = new RingConsumer(memoryOf(msg), msg.fromEngine);
+    const tx = new RingProducer(memoryOf(msg), msg.toEngine);
     post({ type: "log", level: "info", text: `fs attach ${msg.id}` });
     post({ type: "ready", id: msg.id });
     while (!stopped) {
@@ -49,8 +57,8 @@ parentPort.on("message", async (msg) => {
     });
     setTimeout(() => msg.port.postMessage({ type: "events", events: [{ origin: "page", type: "modify", path: workerData?.changedPath ?? "/x" }] }), 50);
   } else if (msg.type === "attach") {
-    const requests = new RingConsumer(msg.memory, msg.fromEngine);
-    const completions = new RingProducer(msg.memory, msg.toEngine);
+    const requests = new RingConsumer(memoryOf(msg), msg.fromEngine);
+    const completions = new RingProducer(memoryOf(msg), msg.toEngine);
     post({ type: "log", level: "info", text: `fs attach ${msg.serial}` });
     post({ type: "ready", serial: msg.serial });
     while (!stopped) {
@@ -73,7 +81,7 @@ parentPort.on("message", async (msg) => {
     snaps.set(msg.name, { name: msg.name, created: Date.now(), volumes: { data: "m1" }, meta: { ...msg.meta, image: "img" } });
     post({ type: "snapshot", info: snaps.get(msg.name) });
   } else if (msg.type === "snapshot-memory") {
-    const ram = new Uint8Array(msg.memory, msg.ramOffset, msg.ramSize).slice();
+    const ram = new Uint8Array(memoryOf(msg), msg.ramOffset, msg.ramSize).slice();
     snaps.set(msg.name, { name: msg.name, created: Date.now(), volumes: { ram: "r", devstate: "d" }, meta: { ...msg.meta, kind: "memory" }, ram, deviceState: new Uint8Array(msg.deviceState) });
     const saved = snaps.get(msg.name);
     writeFileSync(`${SNAP_DIR}/${msg.name}.json`, JSON.stringify({ meta: saved.meta, deviceState: [...saved.deviceState] }));
@@ -109,7 +117,7 @@ parentPort.on("message", async (msg) => {
     const s = { meta: j.meta, deviceState: new Uint8Array(j.deviceState), ram: new Uint8Array(readFileSync(`${SNAP_DIR}/${msg.name}.ram`)) };
     const mismatches = Object.keys(msg.meta).filter((k) => JSON.stringify(s.meta[k]) !== JSON.stringify(msg.meta[k]));
     if (mismatches.length) return post({ type: "error", message: `restore-memory: snapshot ${msg.name} does not match this machine: ${mismatches.join("; ")}` });
-    new Uint8Array(msg.memory, msg.ramOffset, msg.ramSize).set(s.ram);
+    new Uint8Array(memoryOf(msg), msg.ramOffset, msg.ramSize).set(s.ram);
     post({ type: "memory-restored", name: msg.name, bytes: s.ram.length, deviceState: s.deviceState.slice() });
   } else if (msg.type === "snapshots") {
     post({ type: "snapshots", list: [...snaps.values()] });
