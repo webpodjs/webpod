@@ -1,0 +1,100 @@
+# WebPod 0.3.1: release notes
+
+> The GitHub release's summary and its known issues, against 0.3.0: everything is in `CHANGELOG.md`'s "v0.3.1"
+> section (`scripts/release/changelog.mjs`). Pods of 0.3.0 open on 0.3.1 and back, but for one opt-in (workspace
+> packs, below: `docs/upgrade-0.3.md`, "Workspace packs (opt-in, after 0.3.0)"). Draft: to be checked
+> against the release's CHANGELOG before the tag.
+
+## Highlights
+
+- **pnpm 12 runs on the host**, as its wasm build `@pnpm/wasm` (0.3.0: in the guest unless
+  `WEBPOD_HOST_PNPM_WASM=1`): `pnpm --version` in 1 s instead of 16, a vite project's install in 8 s instead of 85;
+  corepack's pnpm and yarn stay on the host after `corepack enable`, and `pnpm` needs no `corepack enable` on
+  `node-fast`.
+- **A terminal's login shell has wpm's tools and `HOME`**: a tool `wpm install` put in `/root/.webpod/bin` was "not
+  found" in webpod.top's terminal, whose shell had no `HOME` either.
+- **CPython's threads**: `@webpodjs/tool-cpython` 3.15.2-wp.3 has `threading`, `concurrent.futures`' thread
+  pools and `ThreadingHTTPServer` (`python -m http.server`), and Ctrl-C reaches a script that waits in a join.
+- **Less of WebKit's storage quota**: the data disk takes half of it, and npm's cache in `$HOME` keeps its packuments
+  gzipped (nuxt's install: 618 MB of cache, 143 now); small files can go into packs (experimental, below).
+- **Host processes on WebKit**: sharp's threads are light threads (a gatsby build's live host Workers: 4 processes and
+  2 threads instead of 7 or 8 and 3), and an idle emscripten thread no longer stops the page's garbage collections.
+
+## Fixed
+
+- **Login shells**: the `node` and `node-fast` images' `/etc/profile.d/webpod.sh` puts `/root/.webpod/bin`
+  and `bin-low` back on the `PATH` that Alpine's `/etc/profile` sets anew. A process started without a `user`
+  (`pod.spawn`, `pod.exec`, `PodTerminal`) has root's `HOME`, `USER` and `LOGNAME` unless the image or the call
+  sets them (the guest agent: the engine changed). `wpm which` names a command's launcher first.
+- **corepack**: `corepack enable` (which writes the image's `/usr/local/bin`, so runs in the guest) no longer
+  sends corepack's later commands to the guest for good; the `node-fast` image has corepack's `pnpm` and `pnpx`
+  shims, as `node` has, and so does the host's tree.
+- **A spawnSync whose child another process kills returns**, with the signal, as node's.
+- **A killed wasm program stops at once**: at its next call or wait, within 100 ms; its end is reported once
+  nothing of it runs any more. One that computes without a call still runs until the browser ends it (below).
+- **A signal reaches a WASIX program's thread that waits**: libwebpod-wasix's threads build waits in 100 ms
+  slices; `sem_wait` answers EINTR as Linux's. Programs built with it before need a rebuild.
+- **WebKit: the data disk takes half the quota it took**, its 4 MiB chunks 4 MiB each, not 8.
+- **WebKit: an emscripten build's idle threads no longer stop the page's garbage collections**: their waits are
+  100 ms slices too, as napi-rs threads' since 0.3.0.
+- **WebKit: gatsby's processes no longer hold a buffer of 128 MiB each**: yoga-layout-prebuilt's asm.js heap
+  is 32 MiB in host mode.
+
+## Changed
+
+- **pnpm 12 on the host**: `@pnpm/wasm` of the same version, fetched on first use, for pnpm 12's executable,
+  its wrapper's entry and corepack's pnpm; `WEBPOD_HOST_PNPM_WASM=0` runs the native executable in the guest, as
+  0.3.0 did. It gets no `NODE_EXTRA_CA_CERTS` that is the pod's CA (with it, `@pnpm/wasm` refused to install).
+- **emscripten's pthreads are light threads**: a module Web Worker of the process each (sharp's libvips
+  threads), not a host Worker of its own (about 55 MB, 170 ms to start); `WEBPOD_LIGHT_THREADS=0`: none.
+- **npm's packuments gzipped** in host processes' npm cache; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm
+  does. The guest's npm does not read those entries.
+- **WebKit: a new file of 16 MiB or more is written through a sync access handle**, not in one `Blob` that
+  WebKit kept copies of in the page's and its network process (that one at most 60 MB instead of 230 to 290 for
+  seven such files); it writes 4 to 5 times as fast, and a file of a power of two of 1 MiB or more is charged its size.
+- **Processes without a `user` have `HOME`, `USER` and `LOGNAME`**: see Fixed; an app that relied on an
+  empty `HOME` sees `/root`.
+
+## Added
+
+- **Workspace packs, experimental and opt-in** (`workspace: { packs: true }`): on WebKit, small files a guest
+  or host process closes go into packs instead of an OPFS file each, which iOS 18 charges at least 1 MiB (40 files of
+  40000 bytes: 42 MiB as files, at most 6 MiB in a pack). **A pod with a packed file opens on 0.3.1 and later only**:
+  0.3.0 refuses it (`EIO: init: EIO: <pod>`, nothing changed); to go back, ship `workspace: { packs: false }` first
+  (`docs/upgrade-0.3.md`, "Workspace packs").
+
+## Tool packages
+
+| Package | Version | |
+|---|---|---|
+| `@webpodjs/tool-cpython` | 3.15.2-wp.3 | the threads build |
+
+CPython's `threading`, `queue`, `concurrent.futures`' thread pools and `http.server`'s `ThreadingHTTPServer`; a thread
+is a Worker of the process (50 to 80 ms to start, about 5 MB in Chromium), and WebKit starts the program in about
+0.8 s (0.65 s single-threaded). The other packages are 0.3.0's. `docs/tools.md`.
+
+## Known issues
+
+- **WebKit on Linux can hang under a very large JavaScript heap**: in WPE and WebKitGTK browsers (GNOME Web,
+  Playwright's WebKit) the page's process gets a memory mapping of its own for each page WebKit's allocator gives
+  back; at the kernel's `vm.max_map_count` (65530 by default) the allocator retries a failing `madvise()` forever and
+  the page stops answering. Seen with `gatsby build` in host mode, at about 8 GB. `sudo sysctl -w
+  vm.max_map_count=1048576` avoids it. Safari (macOS, iOS) is not affected. Details:
+.
+- **WebKit: a big project's build in host mode can pass the page's memory limit**: in host mode `gatsby build` peaks
+  at 4.4 to 8.8 GB in Linux WebKit (Chromium: 2.6 GB); WebKit ends a page past 7 GB + 1 GB a page on machines with up
+  to 16 GB (15 GB + 1 GB above), which about one round in six reached. The memory is mostly the JavaScript heaps of
+  the build's node processes' Workers.
+- **A killed wasm program that computes without a call runs on**: WebKit's (Safari's, iOS's) `Worker.terminate()`
+  does not stop a wasm loop that calls no import, so it keeps a CPU core until the page is closed; Chromium stops it
+  after 2 s. Its parent sees the end at once.
+- **`corepack enable` runs in the guest** (about 20 s), as it writes the image's `/usr/local/bin`: `pnpm` and
+  `pnpx` need no `corepack enable` on `node-fast`, and `corepack enable pnpm` runs on the host.
+- **Storage quotas**: WebKit charges a file written through a sync access handle by its capacity (at least 1 MiB)
+  and gives nothing of a deleted file back until the page is closed; iOS 18, without `createWritable`, charges every
+  file so. Workspace packs (above) are the opt-in for it. The image chunk cache keeps the room it takes, also when
+  the quota is full (`ENOSPC` after an `rm`).
+- **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
+  nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
+  its WebAssembly mode; **tool packages**: DuckDB runs one thread, PostgreSQL is PGlite (one backend), PHP has no
+  Fibers. As in 0.3.0 (`docs/release-notes-0.3.0.md`).
