@@ -52,26 +52,37 @@ every commit.
   upstream's with `-wp.<revision>`. WASI preview 1 has no processes, sockets, file modes or time zones (local time is
   UTC).
 
-- **Tool packages: git**: `@webpodjs/tool-git` 2.56.1 (`-wp.2`, of
-  abi wasix-lite: below): git's local commands (init, add, commit, status, diff, log, branch, switch, merge, rebase,
+- **Tool packages: git**: `@webpodjs/tool-git` 2.56.1 (`-wp.2`, of abi
+  wasix-lite: below): git's local commands (init, add, commit, status, diff, log, branch, switch, merge, rebase,
   cherry-pick, reset, tag, grep, blame, archive,...) and its remotes on the host, as a native git of the same source
   gives them. It starts its children with `posix_spawn` and `waitpid`: hooks (a node script on the host, a shell
   script such as husky's in the guest's sh), `!` aliases, `stash`, `gc`, `worktree`, textconv. http and https remotes
   go through a remote helper in JavaScript over the pod's network (smart HTTP's protocol v0), credentials from `git
-  credential`'s helpers, `GIT_ASKPASS` or the URL, sent to their URL's origin alone, as curl does; local, `file://` and
-  `ssh://` remotes without a sideband (a server's messages come without "remote: "); `git://` fails. What needs more
-  (submodules, `git credential` itself, scheduled maintenance, signing, `rebase -i`'s editor, git's shell-script and
-  Perl commands) the manifest sends to the guest's own git when it has one (`apk add git`; `guestRun: "path"`,
-  `subcommandArgs`); so does a pod without host mode (node's WASI has no `wasix_32v1`). WASI has no mode bits: the
-  index keeps its modes and a file a checkout writes over keeps its own, but one git creates is not executable (a
-  100755 file a checkout or `git apply` makes). GPL-2.0: its complete source is published with it
-  (`webpodjs-tool-git-<version>-source.tar`).
+  credential`'s helpers, `GIT_ASKPASS` or the URL, sent to their URL's origin alone, as curl does; local, `file://`
+  and `ssh://` remotes without a sideband (a server's messages come without "remote: "); `git://` on the pod's
+  sockets. What needs more (submodules, `git credential` itself, scheduled maintenance, signing, `rebase -i`'s editor,
+  git's shell-script and Perl commands) the manifest sends to the guest's own git when it has one (`apk add git`;
+  `guestRun: "path"`, `subcommandArgs`); so does a pod without host mode (node's WASI has no `wasix_32v1`). WASI
+  cannot change mode bits: the index keeps its modes and a file a checkout writes over keeps its own, but one git
+  creates is not executable (a 100755 file a checkout or `git apply` makes); a hook without its x bit is left out, as
+  natively. GPL-2.0: its complete source is published with it (`webpodjs-tool-git-<version>-source.tar`).
 
-- **Tool packages: CPython**: `@webpodjs/tool-cpython` 3.15.2, CPython's own WASI build
-  with zlib, bz2, lzma, sqlite3 and decimal's C implementation: `python3.15` and `cpython`, an offline script
-  interpreter that starts in 0.2 s (`python`, `python3` and `pip` are Pyodide's, below). No processes, threads,
-  sockets or `ssl`. It runs on the host only (`guestRun: "none"`): in the guest, another `python3.15` on `PATH`, else
-  exit 126.
+- **Tool packages: curl**: `@webpodjs/tool-curl` 8.23.0 (`-wp.1`, of abi wasix-lite) with OpenSSL 3.5
+  and zlib, on host mode's sockets: HTTP and HTTPS (not HTTP/2 or HTTP/3), FTP and FTPS, WebSocket, `file` and IPFS
+  through a gateway. TLS verifies with the guest's CA bundle and directory (`/etc/ssl/certs`), where host mode puts
+  the pod's CA, as Alpine's curl does; `--cacert`, `--capath`, `CURL_CA_BUNDLE` and `SSL_CERT_FILE` as curl reads
+  them. Names resolve synchronously (no threads): `--connect-timeout` and `--max-time` do not bound a lookup. Without
+  host mode it is the image's curl (`guestRun: "path"`).
+
+- **Tool packages: CPython**: `@webpodjs/tool-cpython` 3.15.2 (`-wp.2`, of abi
+  wasix-lite), CPython's own WASI build with zlib, bz2, lzma, sqlite3, decimal's C implementation and OpenSSL 3.5:
+  `python3.15` and `cpython`, a script interpreter that starts in 0.2 s (`python`, `python3` and `pip` are Pyodide's,
+  below). `subprocess` starts the pod's programs as a node process's children (`posix_spawn`; no fork), `os.system`
+  and `os.popen` the guest's `sh`; TCP, UDP and unix sockets, `select.poll`, `getaddrinfo` and `ssl` go over host
+  mode's network as a node process's (urllib and http.client with https, `http.server`'s HTTPServer), `ssl` verifying
+  with the guest's CA files at `/etc/ssl`, where host mode puts the pod's CA. No threads yet (`threading.Thread.start`
+  raises), no `compression.zstd`. It runs on the host only (`guestRun: "none"`): in the guest, another `python3.15` on
+  `PATH`, else exit 126.
 
 - **Tool packages: Python with pip and its servers (Pyodide)**:
   `@webpodjs/tool-pyodide` 314.0.8, Pyodide's CPython 3.14.2 for emscripten as a node program: `python`, `python3`,

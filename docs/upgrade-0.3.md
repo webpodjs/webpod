@@ -3,9 +3,6 @@
 What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The release's notes
 (`CHANGELOG.md`, "v0.3.0") have everything; this page is the part that asks something of the app.
 
-> Draft against develop 27dfa40, checked against 0.2.4 → 0.3.0-dev.3 → 0.2.4. Marked *(pending)*: a
-> change not in develop yet.
-
 ## Before you start
 
 - **One version for everything**, as before: `@webpodjs/sdk`, `fs-worker`, `net-worker`, `host-exec`,
@@ -79,10 +76,10 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
 - **New options**: `hostExec.memoryBudgetMB` (2048, 768 on phones) and `hostExec.memoryWaitMs` (120 s): a
   tool whose manifest declares `memoryMB` waits for room, and exits 75 past the wait; one that declares 64 MB
   or less (a database's client) starts in `hostExec.memoryReserveMB` (128, besides the budget) when the budget has
-  none. Node processes declare none: `maxProcesses` limits them as before. *(pending)* `hostExec.poolBurst` (3, 2 on phones): while
-  processes start one after another the pool keeps that many booted Workers, as far as the memory budget has room
-  (32 MB each), and goes back to `pool` 5 s after.
-- *(pending)* **host-exec's `dist/` has more files to serve**: a third of `host-node.js` is now in
+  none. Node processes declare none: `maxProcesses` limits them as before. `hostExec.poolBurst` (3, 2 on
+  phones): while processes start one after another the pool keeps that many booted Workers, as far as the memory
+  budget has room (32 MB each), and goes back to `pool` 5 s after.
+- **host-exec's `dist/` has more files to serve**: a third of `host-node.js` is now in
   `host-node-<name>.js` chunks (listed in `host-node-chunks.json`), loaded when a process first needs one. A
   deployment that serves host-exec's Worker (the vite plugin, an execution origin) must serve them next to
   `worker.js`: copying the package's `dist/` whole does. Without one a warning names its URL and the process
@@ -140,11 +137,12 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   with `O_CREAT` but not `O_EXCL` could fail with `EEXIST`. Two npm installs at once in one pod failed so (`EEXIST`
   and `ENOENT` renaming in `~/.npm/_cacache`). Those of 0.2.7 and 0.3.0 do them right.
 
-## Going back to 0.2.4
+## Going back to 0.2.6 or 0.2.7
 
-What 0.3.0 wrote opens on 0.2.4: the workspace, the data disk and `$HOME` (checked from 0.3.0-dev.3 back to 0.2.4
-in Chromium, Firefox and WebKit). The tools `wpm` installed stay in `$HOME/.webpod`, off 0.2.4's `PATH`;
-`/workspace/.webpod/cache` stays too, which 0.2.4 does not use. 0.3.0's memory snapshots, and its disk snapshots of
+What 0.3.0 wrote opens on 0.2.6 and 0.2.7 (their FS Worker is the same): the workspace, the data disk and `$HOME`
+(checked from 0.2.6 to 0.3.0's candidates and back in Chromium, Firefox and WebKit:,
+"upgrade"; from 0.2.4). The tools `wpm` installed stay in `$HOME/.webpod`, off 0.2.x's `PATH`;
+`/workspace/.webpod/cache` stays too, which 0.2.x does not use. 0.3.0's memory snapshots, and its disk snapshots of
 `node` and `node-fast` pods, are refused there as above.
 
 ## Checklist
