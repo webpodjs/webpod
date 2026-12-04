@@ -42,12 +42,18 @@ jobs:
       matrix:
         tool: ${{ fromJSON(needs.list.outputs.tools) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # (pandoc's: its GHC toolchain's download and install, then about 20 minutes of build on 4 cores)
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+      # pandoc's wasm crashes node 22's V8 (12.4, its bug walking wasm frames) on some documents: its job on node 24
+      - if: matrix.tool == 'pandoc'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
       # rustup is on the runner; the Rust tools' build.sh installs the pinned toolchain and its wasm32-wasip1 target.
       - env:
           TOOL: ${{ matrix.tool }}

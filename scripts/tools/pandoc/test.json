@@ -1,0 +1,306 @@
+{
+  "files": {
+    "doc.md": "---\ntitle: A test document\nauthor: webpod\ndate: 2026-12-04\n---\n\n# Introduction\n\nSome *emphasis*, **strong** text, `inline code`, a [link](https://pandoc.org \"pandoc\") and a footnote.[^1]\n\n## Lists\n\n1. first\n2. second\n   - nested *item*\n   - another\n\n- [ ] a task\n- [x] done\n\nTerm\n:   its definition\n\n## A table\n\n| Tool   | Language | Stars |\n|:-------|:--------:|------:|\n| pandoc | Haskell  |   36k |\n| jq     | C        |   31k |\n\n## Code\n\n```python\ndef greet(name):\n    \"\"\"Say hello.\"\"\"\n    return f\"Hello, {name}!\"\n```\n\n## Math\n\nInline $e^{i\\pi} + 1 = 0$ and display:\n\n$$\\int_0^1 x^2 \\, dx = \\frac{1}{3}$$\n\n> A block quote\n> over two lines.\n\n[^1]: The footnote's text.\n",
+    "page.html": "<!DOCTYPE html>\n<html><head><title>Page</title></head>\n<body>\n<h1>Heading</h1>\n<p>A paragraph with <em>emphasis</em>, <strong>strong</strong> and <a href=\"https://example.org\">a link</a>.</p>\n<ul><li>one</li><li>two <code>x = 1</code></li></ul>\n<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>\n<pre><code class=\"language-js\">console.log(\"hi\");</code></pre>\n</body></html>\n",
+    "upper.lua": "-- upper.lua: headers upper-cased, emphasis made strong, and a count of the words at the end\nlocal words = 0\nfunction Header(el)\n  el.content = pandoc.Inlines(pandoc.utils.stringify(el.content):upper())\n  return el\nend\nfunction Emph(el)\n  return pandoc.Strong(el.content)\nend\nfunction Str(el)\n  words = words + 1\nend\nfunction Pandoc(doc)\n  doc.blocks:insert(pandoc.Para({pandoc.Str(\"words:\"), pandoc.Space(), pandoc.Str(tostring(words))}))\n  return doc\nend\n",
+    "writer.lua": "-- writer.lua: a custom writer, a line per block: its type and its text\nfunction Writer(doc, opts)\n  local out = {}\n  for _, b in ipairs(doc.blocks) do\n    table.insert(out, b.t .. \": \" .. pandoc.utils.stringify(b))\n  end\n  return table.concat(out, \"\\n\") .. \"\\n\"\nend\n",
+    "tpl.html": "<!-- tpl.html -->\n<article>\n<h1>$title$</h1>\n$if(author)$<p class=\"by\">by $for(author)$$author$$sep$, $endfor$</p>$endif$\n$body$\n</article>\n",
+    "refs.bib": "@book{knuth1984,\n  author = {Donald E. Knuth},\n  title = {The {\\TeX}book},\n  publisher = {Addison-Wesley},\n  year = {1984}\n}\n@article{macfarlane2006,\n  author = {John MacFarlane},\n  title = {Pandoc: a universal document converter},\n  journal = {Journal of Examples},\n  year = {2006},\n  volume = {1},\n  pages = {1--10}\n}\n",
+    "cites.md": "---\ntitle: Citations\n---\n\nTypesetting is an art [@knuth1984, p. 3]. Pandoc converts documents\n[see @macfarlane2006].\n\n# References\n",
+    "defaults.yaml": "# defaults.yaml: a defaults file, its input, output format and filter\ninput-files:\n  - doc.md\nto: html\nfilters:\n  - upper.lua\n",
+    "sub/note.md": "A note in a subdirectory, with an image: ![logo](../logo.png)\n",
+    "lua-version.lua": "-- lua-version.lua: pandoc's Version objects read by index and walked (hslua's list extension), at the end of the document\nfunction Pandoc(doc)\n  local api = {}\n  for i, n in ipairs(PANDOC_API_VERSION) do api[#api + 1] = tostring(n) end\n  local v = pandoc.types.Version('1.2.3')\n  local line = \"pandoc \" .. tostring(PANDOC_VERSION[1]) .. \".\" .. tostring(PANDOC_VERSION[2]) .. \", api \" .. table.concat(api, \".\")\n    .. \", Version('1.2.3')[2] \" .. tostring(v[2]) .. \", [4] \" .. tostring(v[4]) .. \", \" .. #v .. \" parts, >= {3, 0} \" .. tostring(PANDOC_VERSION >= {3, 0})\n  doc.blocks:insert(pandoc.Para(pandoc.Str(line)))\n  return doc\nend\n"
+  },
+  "env": {
+    "SOURCE_DATE_EPOCH": "1764806400"
+  },
+  "cases": [
+    {
+      "name": "md-html",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "html"
+      ]
+    },
+    {
+      "name": "md-standalone",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-s",
+        "--toc",
+        "--number-sections",
+        "-t",
+        "html"
+      ]
+    },
+    {
+      "name": "md-latex",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-s",
+        "-t",
+        "latex"
+      ]
+    },
+    {
+      "name": "md-gfm",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "gfm"
+      ]
+    },
+    {
+      "name": "md-rst",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "rst"
+      ]
+    },
+    {
+      "name": "md-org",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "org"
+      ]
+    },
+    {
+      "name": "md-typst",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "typst"
+      ]
+    },
+    {
+      "name": "md-asciidoc",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "asciidoc"
+      ]
+    },
+    {
+      "name": "md-docbook",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-s",
+        "-t",
+        "docbook5"
+      ]
+    },
+    {
+      "name": "md-json",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "json"
+      ]
+    },
+    {
+      "name": "md-plain",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "plain"
+      ]
+    },
+    {
+      "name": "html-md",
+      "cmd": [
+        "pandoc",
+        "page.html",
+        "-f",
+        "html",
+        "-t",
+        "markdown"
+      ]
+    },
+    {
+      "name": "md-docx",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-o",
+        "out.docx"
+      ],
+      "verify": [
+        [
+          "pandoc",
+          "out.docx",
+          "-t",
+          "markdown"
+        ]
+      ]
+    },
+    {
+      "name": "md-odt",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-o",
+        "out.odt"
+      ],
+      "verify": [
+        [
+          "pandoc",
+          "out.odt",
+          "-t",
+          "markdown"
+        ]
+      ]
+    },
+    {
+      "name": "md-epub",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-o",
+        "book.epub"
+      ],
+      "verify": [
+        [
+          "pandoc",
+          "book.epub",
+          "-t",
+          "markdown"
+        ]
+      ]
+    },
+    {
+      "name": "template",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "--template=tpl.html"
+      ]
+    },
+    {
+      "name": "default-template",
+      "cmd": [
+        "pandoc",
+        "-D",
+        "html"
+      ]
+    },
+    {
+      "name": "lua-filter",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "--lua-filter=upper.lua",
+        "-t",
+        "html"
+      ]
+    },
+    {
+      "name": "lua-writer",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "writer.lua"
+      ]
+    },
+    {
+      "name": "lua-version",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "--lua-filter=lua-version.lua",
+        "-t",
+        "plain"
+      ]
+    },
+    {
+      "name": "citeproc",
+      "cmd": [
+        "pandoc",
+        "cites.md",
+        "--citeproc",
+        "--bibliography=refs.bib",
+        "-t",
+        "plain"
+      ]
+    },
+    {
+      "name": "defaults-file",
+      "cmd": [
+        "pandoc",
+        "-d",
+        "defaults.yaml"
+      ]
+    },
+    {
+      "name": "stdin",
+      "cmd": [
+        "pandoc",
+        "-f",
+        "markdown",
+        "-t",
+        "html"
+      ],
+      "stdin": "*from* stdin, a [link](https://example.org)\n"
+    },
+    {
+      "name": "relative-cwd",
+      "cwd": "sub",
+      "cmd": [
+        "pandoc",
+        "note.md",
+        "../doc.md",
+        "-o",
+        "../both.html"
+      ],
+      "verify": [
+        [
+          "pandoc",
+          "../both.html",
+          "-t",
+          "plain"
+        ]
+      ]
+    },
+    {
+      "name": "formats",
+      "cmd": [
+        "pandoc",
+        "--list-output-formats"
+      ]
+    },
+    {
+      "name": "unknown-format",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "-t",
+        "nosuch"
+      ],
+      "code": 22,
+      "stderr": true
+    },
+    {
+      "name": "missing-file",
+      "cmd": [
+        "pandoc",
+        "nosuch.md"
+      ],
+      "code": 1,
+      "stderr": true
+    }
+  ]
+}

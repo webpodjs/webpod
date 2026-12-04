@@ -78,6 +78,21 @@ ports are the pod's).
 - `test.json` compares it with python-build-standalone's CPython 3.14.2 (`--native`), its pip included; a case's
   `serve` runs a server, `prepare` its virtual environment.
 
+## Haskell (pandoc)
+
+- `common/toolchain.sh`'s `setup_ghc_wasm`: GHC's WebAssembly backend as ghc-wasm-meta sets it up, from its bindists
+  (GHC 9.14 for wasm32-wasi, the wasi-sdk and libffi it is built with, a static node for Template Haskell's splices,
+  binaryen) and cabal-install, each sha256-pinned, installed once into `$TOOLS_CACHE` (about 3.3 GB);
+  `wasm32_wasi_cabal` runs cabal with its GHC. x86_64 Linux only.
+- A Haskell tool's dependencies are its build plan's, fixed in its directory: `hackage.txt` (each Hackage package's
+  version, its sdist's sha256 and the revision of its.cabal the plan took, made by `hackage.py` from a plan and
+  Hackage's index) becomes a local no-index repository, cabal's only one: the build needs no index and no network for
+  cabal, and the source has every sdist. The build tools packages run (alex, happy) are the plan's, built for
+  wasm32-wasi first and run on node's WASI (`pandoc/wasm-run.mjs`); `-fobject-determinism` keeps GHC's objects the same
+  from build to build.
+- `tool.json`'s `ghc: true` gives package.json and SOURCES.md the GHC toolchain. pandoc's build takes about 20 minutes
+  on 4 cores and 3 GB of its work directory beside the toolchain.
+
 ## What every build shares
 
 - **wasi-sdk** (34.0, the release's linux tarball, sha256-pinned) for C, **Rust** (1.100.1 from rustup, target
