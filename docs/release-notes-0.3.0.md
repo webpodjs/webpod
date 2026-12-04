@@ -148,6 +148,6 @@ How to install and pin them, where each runs, their commands, memory and limits:
 - **A killed wasm tool can go on running** (WASI and WASIX programs on the host): WebKit's `Worker.terminate()` does
   not stop a wasm loop that calls no import (Safari 27.2, iOS 26.0 and 18.6, Playwright's WebKit on Linux): a tool
   killed while it computes keeps a CPU core until the page is closed, and stops at its first call into the system (a
-  file's read or write, its output, a sleep). Chromium lets a terminated Worker run 2 s more, in which a killed program can still read its stdin and
-  write files; Firefox stops it at once. The parent sees the end at once. 0.3.1 stops a killed program at its next
-  call or wait and reports its end once nothing of it runs any more, 1 s at most.
+  file's read or write, its output, a sleep). Chromium lets a terminated Worker run 2 s more, in which a killed
+  program can still read its stdin and write files; Firefox stops it at once. The parent sees the end at once. 0.3.1
+  stops a killed program at its next call or wait and reports its end once nothing of it runs any more, 1 s at most.
