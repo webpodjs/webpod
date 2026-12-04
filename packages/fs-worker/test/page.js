@@ -98,6 +98,10 @@ async function boot(image, extra = {}, workerUrl) {
 const timings = {};
 
 async function run() {
+  if (new URLSearchParams(location.search).get("only") === "packs") {
+    await packs(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   const image = new Uint8Array(await (await fetch("/fixture/root.img")).arrayBuffer());
   let { wk, vol, r } = await boot(image);
   // Without working OPFS (WebKit temporary profiles) the data disk uses IndexedDB (still
@@ -1257,45 +1261,63 @@ async function packs(opfs) {
     }
     return names;
   };
+  // One request at a time, 5 ms apart, as a guest's come (aspen's review: in one exchange the close came before a
+  // background creation began).
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const each = async (ws, msgs) => {
+    const codes = [];
+    for (const m of msgs) {
+      codes.push(...(await exchange(ws, [m])).map(ecode));
+      await sleep(5);
+    }
+    return codes;
+  };
   const writeAll = async (ws) => {
     const codes = [];
     for (let i = 0; i < N; i++) {
       const d = data(i);
-      const rep = await exchange(ws, [p9(110, 10, u32(0), u32(20), u16(0)), p9(14, 11, u32(20), `p${i}`, u32(0o102), u32(0o644), u32(0)),
-        p9(118, 12, u32(20), u64(0), u32(size / 2), d.subarray(0, size / 2)), p9(118, 13, u32(20), u64(size / 2), u32(size / 2), d.subarray(size / 2)), p9(120, 14, u32(20))]);
-      codes.push(...rep.map(ecode));
+      codes.push(...(await each(ws, [p9(110, 10, u32(0), u32(20), u16(0)), p9(14, 11, u32(20), `p${i}`, u32(0o102), u32(0o644), u32(0)),
+        p9(118, 12, u32(20), u64(0), u32(size / 2), d.subarray(0, size / 2)), p9(118, 13, u32(20), u64(size / 2), u32(size / 2), d.subarray(size / 2)), p9(120, 14, u32(20))])));
+    }
+    return codes;
+  };
+  const rewriteAll = async (ws) => {
+    const codes = [];
+    for (let i = 0; i < N; i++) {
+      codes.push(...(await each(ws, [p9(110, 20, u32(0), u32(21), u16(1), `p${i}`), p9(12, 21, u32(21), u32(1)), p9(118, 22, u32(21), u64(size - tail.length), u32(tail.length), tail), p9(120, 23, u32(21))])));
     }
     return codes;
   };
   const packed = opfs && webkit;
-  // As on iOS 18: 40 files of 40000 bytes as objects, then into a pack.
+  // As on iOS 18: 40 files of 40000 bytes as objects, then into a pack, then each written again in place.
   const ios18 = {};
   for (const p of [undefined, true]) {
     const s = await start(p, "/test/ios18-worker.js");
     const u = await usage();
     const codes = await writeAll(s.ws);
+    const written = await usage();
+    if (p) codes.push(...(await rewriteAll(s.ws)));
     await stop(s.wk);
-    ios18[p ? "packs" : "objects"] = { grownMiB: +(((await usage()) - u) / (1 << 20)).toFixed(2), ok: s.ok && codes.every((c) => c === 0) };
+    ios18[p ? "packs" : "objects"] = { writtenMiB: +((written - u) / (1 << 20)).toFixed(2), grownMiB: +(((await usage()) - u) / (1 << 20)).toFixed(2), ok: s.ok && codes.every((c) => c === 0) };
     pod += "-b";
   }
-  check(packed ? "packs: without createWritable (iOS 18), 40 small files in a pack cost far less quota than as objects (at least 1 MiB each)" : "packs: without createWritable, small files",
-    ios18.objects.ok && ios18.packs.ok && (!packed || (ios18.objects.grownMiB >= 30 && ios18.packs.grownMiB < 6)), ios18);
+  check(packed ? "packs: without createWritable (iOS 18), 40 small files in a pack, written again too, cost far less quota than as objects (at least 1 MiB each)" : "packs: without createWritable, small files",
+    ios18.objects.ok && ios18.packs.ok && (!packed || (ios18.objects.grownMiB >= 30 && ios18.packs.grownMiB < 10)), ios18);
   let { wk, ws, ok } = await start(true);
   check("packs: a pod with workspace.packs boots", ok);
   let codes = await writeAll(ws);
+  // (the object the switch to version 2 made of the first one goes after the next sync, at most 1 s on)
+  await sleep(1500);
   const dir1 = await podDir();
   check(packed ? "packs: WebKit puts closed small files into a pack, which takes the store to version 2" : "packs: packs: true makes no pack where the browser charges bytes (or without OPFS)",
     codes.every((c) => c === 0) && (packed ? dir1["packs/"] === 1 && dir1["blobs/"] === 0 && dir1["meta2.a"] > 0 : !dir1["packs/"]), { dir1, codes: codes.filter(Boolean) });
   // Each written again in place: out of its pack while open, back in at its close.
   const u0 = await usage();
-  codes = [];
-  for (let i = 0; i < N; i++) {
-    const rep = await exchange(ws, [p9(110, 20, u32(0), u32(21), u16(1), `p${i}`), p9(12, 21, u32(21), u32(1)), p9(118, 22, u32(21), u64(size - tail.length), u32(tail.length), tail), p9(120, 23, u32(21))]);
-    codes.push(...rep.map(ecode));
-  }
+  codes = await rewriteAll(ws);
   const grownMiB = +(((await usage()) - u0) / (1 << 20)).toFixed(2);
   check(packed ? "packs: 40 files written again move out of the pack and back in, at most twice their bytes of the quota" : "packs: files written again",
     codes.every((c) => c === 0) && (!packed || grownMiB < 4), { grownMiB, codes: codes.filter(Boolean) });
+  timings.packs = { ios18, rewriteMiB: grownMiB };
   let bad = await allBack(ws, want);
   check("packs: every file reads back", bad === -1, { bad });
   await stop(wk);

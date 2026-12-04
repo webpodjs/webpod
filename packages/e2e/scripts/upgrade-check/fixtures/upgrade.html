@@ -7,7 +7,7 @@
   // /<rel>/), &pod=<id>, &image=base|node-fast, &boot=1 (the image's boot snapshot), &net=1, &host=1 (hostExec in this
   // page), &restore=<snapshot> (the FS Worker's init.restore), &mem=<snapshot> (engine.snapshot: a memory snapshot's
   // resume, cold boot if it fails), &conflict=ephemeral (a second tab of the pod), &data=<bytes> (default 2 GiB, what
-  // the images' boot snapshots have). window.__ready: { bootedFrom, version, storage } or { error, log }; then
+  // the images' boot snapshots have), &packs=1|0 (init.workspace.packs: true, false). window.__ready: { bootedFrom, version, storage } or { error, log }; then
   // window.__pod, __sh(cmd) (root), __log().
   const q = new URLSearchParams(location.search);
   const rel = q.get("rel");
@@ -25,7 +25,7 @@
         imageUrl: `/${rel}/images/${image}/root.erofs`,
         manifestUrl: `/${rel}/images/${image}/root.erofs.wpim`,
         dataSize: q.has("data") ? Number(q.get("data")) : 2 ** 31,
-        workspace: { mountPoint: "/workspace", ...(host ? { localPaths: [] } : {}) },
+        workspace: { mountPoint: "/workspace", ...(host ? { localPaths: [] } : {}), ...(q.has("packs") ? { packs: q.get("packs") === "1" } : {}) },
         // The host shares: host processes' $HOME and /tmp (node-fast's boot snapshot has them).
         ...(host || image === "node-fast" ? { shares: ["webpod-home", "webpod-tmp"] } : {}),
         ...(q.get("restore") ? { restore: q.get("restore") } : {}),

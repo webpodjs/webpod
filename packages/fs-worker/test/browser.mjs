@@ -1,5 +1,5 @@
 // End-to-end test of the FS Worker in real browsers (Playwright), the page acting as the engine.
-//   node test/browser.mjs [chromium|firefox|webkit]
+//   node test/browser.mjs [chromium|firefox|webkit]      (ONLY=packs: the packs part alone)
 // Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -116,7 +116,8 @@ try {
   const page = await browser.newPage();
   page.on("console", (m) => console.error("[page]", m.text()));
   page.on("pageerror", (e) => console.error("[pageerror]", e.message));
-  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html`);
+  // ONLY=packs: that part alone (page.js)
+  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html${process.env.ONLY ? "?only=" + process.env.ONLY : ""}`);
   const result = await page.evaluate(() => window.result);
   for (const c of result.checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}${c.ok || c.detail === undefined ? "" : " " + JSON.stringify(c.detail)}`);
   if (result.error) console.log("ERROR", result.error);

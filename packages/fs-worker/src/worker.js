@@ -359,14 +359,20 @@ function flushShare(sh) {
  * The stores' packs (init's workspace.packs, docs/design/workspace-packs.md): true puts closed small files into packs on
  * WebKit, which charges every file a sync access handle wrote at least 1 MiB of the origin's quota ("on"; other
  * browsers charge bytes: "off"); false takes a store with packs back to the format earlier releases read ("unpack");
- * unset, packs already there are read and no new ones made.
+ * unset, no pack is made for new files; packs already there are read, and compacted at open (the design's §2.1).
  */
 let packsMode = "off";
+
+/** packs: false that could not take a store back (a full origin): releases before packs still refuse it. */
+function warnUnpacked(name, fs) {
+  if (packsMode === "unpack" && fs?.storeVersion === 2) log("warn", `${name}: packs: false could not take it back to the format releases before packs read (EIO there); it opens here as it is (docs/design/workspace-packs.md)`);
+}
 
 /** A share's WorkspaceFs, opened at first use. */
 function shareFs(sh) {
   sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
     if (sh.store) limitBuffered(fs);
+    warnUnpacked(sh.id, fs);
     if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
     sh.fs = fs;
     return fs;
@@ -599,6 +605,7 @@ async function onInit(m) {
     wsOwner = { uid: w.uid ?? 0, gid: w.gid ?? 0 };
     workspace = await openStep("workspace", () => WorkspaceFs.open(...args, packsMode), (ws) => ws.close());
     limitBuffered(workspace);
+    warnUnpacked("workspace", workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
     else if (workspace.ephemeral === "locked" && w.shareTabs !== false) {
       // Another tab of the pod holds it: shared with that one rather than in memory here.

@@ -173,6 +173,9 @@ struct Background {
     buffered: usize,
     buffered_max: usize,
     buffered_peak: usize,
+    /// New objects wait for their close while at most this many bytes even without
+    /// `writable_create` ([`ContentStore::defer_creates`]: packs).
+    defer_up_to: Option<usize>,
     creating_max: usize,
     /// Handles in the store's LRU (kept here for the creations' bound on open handles).
     open_len: usize,
@@ -242,6 +245,7 @@ impl Default for Background {
             buffered: 0,
             buffered_max: BUFFERED_MAX,
             buffered_peak: 0,
+            defer_up_to: None,
             creating_max: CREATING_MAX,
             open_len: 0,
             created: Vec::new(),
@@ -898,8 +902,9 @@ impl ContentStore for OpfsContent {
         }
         {
             let mut b = self.bg.borrow_mut();
-            // createWritable writes an object whole: it waits for its file to be closed.
-            let deferred = writable_create();
+            // createWritable writes an object whole: it waits for its file to be closed; so does
+            // one that may go into a pack (defer_creates).
+            let deferred = writable_create() || b.defer_up_to.is_some();
             b.creating.insert(
                 ino,
                 Creating {
@@ -934,7 +939,7 @@ impl ContentStore for OpfsContent {
     }
 
     async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<()> {
-        let buffered = {
+        let (buffered, past) = {
             let mut b = self.bg.borrow_mut();
             let full = b.full;
             match b.creating.get_mut(&ino) {
@@ -952,13 +957,19 @@ impl ContentStore for OpfsContent {
                     }
                     c.data[offset as usize..end].copy_from_slice(data);
                     c.version += 1;
+                    let past =
+                        c.deferred && !writable_create() && b.defer_up_to.is_some_and(|m| end > m);
                     b.buffered += growth;
                     b.buffered_peak = b.buffered_peak.max(b.buffered);
-                    true
+                    (true, past)
                 }
-                None => false,
+                None => (false, false),
             }
         };
+        // Too large for a pack: made now, as it would be without packs.
+        if past {
+            self.undefer(Some(ino));
+        }
         if buffered {
             return self.backpressure().await;
         }
@@ -1111,6 +1122,28 @@ impl ContentStore for OpfsContent {
 
     fn has_packs(&self) -> bool {
         self.packs.is_some()
+    }
+
+    fn defer_creates(&mut self, up_to: Option<usize>) {
+        self.bg.borrow_mut().defer_up_to = up_to;
+    }
+
+    async fn drop_unwritten(&mut self, ino: Ino) -> Result<bool> {
+        let mut b = self.bg.borrow_mut();
+        let unwritten = b
+            .creating
+            .get(&ino)
+            .is_some_and(|c| !c.started && c.error.is_none());
+        if unwritten {
+            let c = b.creating.remove(&ino).expect("present");
+            b.buffered -= c.data.len();
+            b.queue.retain(|i| *i != ino);
+            drop(b);
+            for w in c.waiters {
+                let _ = w.call0(&JsValue::NULL);
+            }
+        }
+        Ok(unwritten)
     }
 
     /// Not presized: WebKit charges a sync access handle's file the next power of two above its
@@ -1358,6 +1391,12 @@ impl ContentStore for AnyContent {
     }
     fn has_packs(&self) -> bool {
         either!(self, c => c.has_packs(), Opfs, Memory, AnyContent)
+    }
+    fn defer_creates(&mut self, up_to: Option<usize>) {
+        either!(self, c => c.defer_creates(up_to), Opfs, Memory, AnyContent)
+    }
+    async fn drop_unwritten(&mut self, ino: Ino) -> Result<bool> {
+        either!(self, c => c.drop_unwritten(ino).await, Opfs, Memory, AnyContent)
     }
     async fn pack_create(&mut self, n: u32, size: u64) -> Result<()> {
         either!(self, c => c.pack_create(n, size).await, Opfs, Memory, AnyContent)

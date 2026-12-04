@@ -144,6 +144,9 @@ pub struct Workspace<C, L> {
     pack_dirty: BTreeSet<u32>,
     /// [`PACK_SIZE`] (smaller in tests).
     pack_size: u64,
+    /// Objects of files gone into a pack, removed once a sync has logged that (until then the
+    /// log may have the file as its object).
+    stale: BTreeSet<Ino>,
     dirty: BTreeSet<Ino>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
@@ -360,7 +363,21 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             if txns2.is_empty() || log2.version() != V2 {
                 return Err(Errno::EIO); // the guard without its log: nothing to open
             }
-            alt = Some(log.into_files());
+            // Both of version 1's files the guard (a switch whose second guard failed left one
+            // the old log): best effort.
+            let mut v1 = log.into_files();
+            for f in v1.iter_mut() {
+                if !f.read_all().await.is_ok_and(|d| super::log::is_guard(&d)) {
+                    let g = guard();
+                    let _ = async {
+                        f.truncate(0).await?;
+                        f.write_at(0, &g).await?;
+                        f.flush().await
+                    }
+                    .await;
+                }
+            }
+            alt = Some(v1);
             (log, txns) = (log2, txns2);
         } else if let Some(v2) = alt.as_mut() {
             // A switch to version 2 that did not finish (the guard is written before anything
@@ -447,6 +464,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             pack_next,
             pack_dirty: BTreeSet::new(),
             pack_size: opts.pack_size,
+            stale: BTreeSet::new(),
             dirty: BTreeSet::new(),
             events: Vec::new(),
             opts,
@@ -461,6 +479,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             } else {
                 ws.collect_packs().await
             };
+        }
+        // A file that may go into a pack at its close gets no object before it.
+        if ws.packing() {
+            ws.content.defer_creates(Some(PACK_MAX as usize));
         }
         Ok(ws)
     }
@@ -1270,6 +1292,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         } else {
             self.log.flush().await?;
         }
+        // Logged: the objects of files packed since go (a failure: the next open's orphan pass).
+        for ino in std::mem::take(&mut self.stale) {
+            if self.nodes.get(&ino).is_none_or(|n| n.packed.is_some()) {
+                let _ = self.content.remove(ino).await;
+            }
+        }
         Ok(())
     }
 
@@ -1308,8 +1336,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let e = self.append_extent(ino, &data).await?;
         self.node_mut(ino)?.packed = Some(e);
         self.dirty.insert(ino);
-        // A failure leaves the object to the next open's orphan pass.
-        let _ = self.content.remove(ino).await;
+        // Its object goes once the record that packs it is durable (the next sync): the log may
+        // have the file as that object until then. One not made yet goes now.
+        if !self.content.drop_unwritten(ino).await.unwrap_or(false) {
+            self.stale.insert(ino);
+        }
         Ok(())
     }
 
@@ -1348,6 +1379,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let Some(e) = self.nodes[&ino].packed else {
             return Ok(());
         };
+        // Its object not removed yet: the same bytes.
+        if self.stale.remove(&ino) {
+            self.node_mut(ino)?.packed = None;
+            self.dirty.insert(ino);
+            return Ok(());
+        }
         let mut data = vec![0u8; e.len as usize];
         let got = self
             .content
@@ -1511,6 +1548,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
         }
         Ok(())
+    }
+
+    /// The store's format: 1, or 2 with packs (docs/design/workspace-packs.md).
+    pub fn store_version(&self) -> u32 {
+        self.log.version()
     }
 
     /// The content store, version 1's log files, version 2's (when opened with

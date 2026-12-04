@@ -33,6 +33,15 @@ pub trait ContentStore {
     fn has_packs(&self) -> bool {
         false
     }
+    /// New objects of at most `up_to` bytes are made only once their file is closed
+    /// ([`ContentStore::released`]), flushed or removed: one that goes into a pack at its close
+    /// is then never made (`None`: as the store does by itself).
+    fn defer_creates(&mut self, _up_to: Option<usize>) {}
+    /// Drops `ino`'s object if none of it reached storage yet (a creation not begun): true then;
+    /// false when there is a file to remove later ([`ContentStore::remove`]).
+    async fn drop_unwritten(&mut self, _ino: Ino) -> Result<bool> {
+        Ok(false)
+    }
     /// Makes pack `n`, empty; it holds at most `size` bytes.
     async fn pack_create(&mut self, _n: u32, _size: u64) -> Result<()> {
         Err(no_packs())

@@ -49,9 +49,15 @@ version 1, and nothing else:
   page's writes (`pod.fs`) close no 9P file: they keep objects.
 - **Garbage:** at open, a pack no file points into is removed, and one other than the last whose files hold less than
   half of `PACK_SIZE` has them appended to the last one (or a new one), logged, and is then removed (WebKit gives back
-  nothing removed while the page lives).
-- **Where:** WebKit at first (`packs: "auto"`), where the quota is per SAH file. Chromium and Firefox charge bytes;
-  fewer OPFS files would make creation faster there too, but that is a separate measurement.
+  nothing removed while the page lives). This runs whenever the store is at version 2, `packs` unset too: unset makes
+  no pack for new files, but moves packed ones.
+- **Where:** WebKit only (`workspace: { packs: true }`, §6), where the quota is per SAH file. Chromium and Firefox
+  charge bytes; fewer OPFS files would make creation faster there too, but that is a separate measurement.
+- **No object before the close:** with packs, a new object waits for its file's close (or a flush) before it is made,
+  on iOS 18 too (without `createWritable` it was made at once through a sync access handle, its 1 MiB charged before
+  the file went into a pack); one that grows past `PACK_MAX` is made then. A file packed whose object was made already
+  (before packs, or flushed) keeps it until a sync has logged the extent: the log may have the file as that object
+  until then. Written again meanwhile, it takes that object back.
 
 ### 2.2 Where an extent is recorded: the metadata log, version 2
 
@@ -71,7 +77,9 @@ version 1, and nothing else:
 ### 2.3 The guard
 
 `meta.a` and `meta.b` become version 1 files of generation `u64::MAX` with one record: a snapshot whose root (ino 1) is
-a regular file of size 0, with the xattr `user.webpod.format` = `workspace v2 (packs): WebPod 0.3.N or later`.
+a regular file of size 0, with the xattr `user.webpod.format` = `workspace v2 (packs): open it with a WebPod release
+that knows it, or its workspace option packs: false`. At a version 2 open, a `meta.*` that is not the guard (a
+version 1 file left by a switch cut short) is written as the guard again.
 Releases that read version 1 stop at EIO (§1) and change nothing. A release that knows version 2 reads `meta2.*`
 first; the guard tells it they must be there (missing or corrupt: EIO, "the workspace's version 2 metadata is
 missing").
@@ -99,10 +107,11 @@ missing").
   every pod it opened. On iOS 18 the objects cost their 1 MiB each again.
 - **Export** (`pod.fs.exportTar`) and **snapshots** (memory and disk: workspace dumps, `"WPWD"` version 1, carry the
   files' bytes, not where they are stored) are the same in both formats, either way.
-- **Two tabs on two releases** (the upgrade check's `mx`): an older tab that takes over a packed workspace gets EIO;
-  while the new tab holds it, the older one's 9P session through it is unaffected.
-- **upgrade-0.3.md** (or the release's notes) says it: pods a release with packs wrote need that release or a later
-  one; to go back, ship `packs: false` first, or export.
+- **Two tabs on two releases** (the upgrade check's `mx-pk`): while the new tab holds a packed workspace, the older
+  one's 9P session through it is unaffected; when the holder goes, the older one's takeover fails at the guard (EIO)
+  and its requests get no answer, nothing lost.
+- **upgrade-0.3.md** ("Workspace packs") and the release's notes say it: pods a release with packs wrote need that
+  release or a later one; to go back, ship `packs: false` first, or export.
 
 ## 5. Tests
 
@@ -111,9 +120,9 @@ missing").
   same crate's, kept as a test function); a packed file written again, grown past `PACK_MAX`, removed; compaction;
   `packs: false` back to version 1, then opened by the version 1 path with every file.
 - FS Worker (`test/browser.mjs`, WebKit with a profile): quota of N packed files against N objects; restart; the guard.
-- **Upgrade check**: C (the old release again) expects EIO for the pods the new one packed, then a phase D on the new
-  release opens them with every file; with `packs: false` in B, C opens them all. `mx`: the old tab's takeover is EIO,
-  the files intact.
+- **Upgrade check**: C (the old release again) expects EIO for the pod the new one packed (`pk`), which the new
+  release then opens with every file; the one that went back with `packs: false` in B (`pk2`) C opens whole.
+  `mx-pk`: the old tab's takeover fails, the files intact.
 
 ## 6. Decided
 
@@ -139,7 +148,11 @@ missing").
   file is packed, the guard against version 1's open (EIO, nothing changed), a switch cut short both ways, a packed
   file written again, truncated and grown past `PACK_MAX`, `packs: false` then version 1's open, compaction, a dump
   restored, a later version refused); the FS Worker's browser test (`packs()` in `test/page.js`).
-- Measured (Linux WebKit 27.2, a persistent profile, 40 files of 40000 bytes through 9P): without `createWritable`
-  (`test/ios18-worker.js`, as iOS 18) as objects 42 MiB of the quota, in a pack 5 MiB; written again in place, 2 MiB
-  more in a pack.
-- Not yet: the upgrade check's phases (§5) and the release notes' paragraph.
+- Measured (Linux WebKit 27.2, a persistent profile, 40 files of 40000 bytes through 9P, one request at a time 5 ms
+  apart): without `createWritable` (`test/ios18-worker.js`, as iOS 18) as objects 40 to 42 MiB of the quota, in a
+  pack 5 to 6 MiB, 7 to 8 once each was written again in place; with `createWritable`, written again 2 MiB more.
+- The upgrade check (`packages/e2e/scripts/upgrade-check`, old v0.2.6, new this branch): `pk`, `pk2` and `mx-pk`.
+  WebKit: the old release's boot of a packed pod fails `EIO: init: EIO: pk`, the new one opens it again with every
+  file; after `packs: false` the old one opens every file; an old tab that joins a new one holding a packed pod is
+  served, and when the holder goes its requests get no answer (its takeover fails at the guard), nothing lost.
+  Chromium and Firefox: nothing packed, every step as before. 137 steps × 3 browsers, 0 failed.

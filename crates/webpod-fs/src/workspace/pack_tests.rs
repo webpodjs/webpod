@@ -210,6 +210,7 @@ fn a_switch_to_version_2_cut_short_leaves_a_store_both_releases_open() {
 fn a_packed_file_written_again_leaves_its_pack_and_goes_back_at_its_close() {
     let mut ws = open(new_store(), PackMode::On);
     let ino = put(&mut ws, "f", &bytes(3 * INLINE_MAX as usize, 7));
+    block_on(ws.sync()).unwrap();
     assert!(ws.content().objects.is_empty());
     ws.pin(ino).unwrap();
     block_on(ws.write(ino, 3 * INLINE_MAX, b"tail")).unwrap();
@@ -219,6 +220,7 @@ fn a_packed_file_written_again_leaves_its_pack_and_goes_back_at_its_close() {
         "an object while open for writing"
     );
     block_on(ws.unpin(ino)).unwrap();
+    block_on(ws.sync()).unwrap();
     assert!(ws.content().objects.is_empty(), "packed again at its close");
     let mut want = bytes(3 * INLINE_MAX as usize, 7);
     want.extend_from_slice(b"tail");
@@ -340,4 +342,87 @@ fn a_log_of_a_later_version_is_refused_not_taken_for_an_empty_store() {
     ));
     assert!(got.is_err());
     assert_eq!(s.content.objects, objects);
+}
+
+// Crashes right after a close that packs a file the log still has as an object: the record that
+// packs it reaches the log at the next sync, and the object goes only after that.
+
+#[test]
+fn the_first_packed_file_survives_a_crash_after_its_close() {
+    // The first pack takes the store to version 2: that sync logs the file as its object first.
+    let mut ws = open(new_store(), PackMode::On);
+    let data = bytes(3 * INLINE_MAX as usize, 4);
+    put(&mut ws, "f", &data);
+    let mut ws = open(close(ws, true), PackMode::On);
+    let got = read(&mut ws, "f");
+    assert!(
+        got == data || got.is_empty(),
+        "{} bytes, zeros: {}",
+        got.len(),
+        got.iter().all(|&b| b == 0)
+    );
+}
+
+#[test]
+fn an_fsynced_file_packed_at_its_close_survives_a_crash() {
+    let mut ws = open(new_store(), PackMode::On);
+    put(&mut ws, "first", &bytes(3 * INLINE_MAX as usize, 1));
+    block_on(ws.sync()).unwrap();
+    let data = bytes(3 * INLINE_MAX as usize, 2);
+    let ino = block_on(ws.create(ROOT_INO, b"f", Kind::File, 0o644, 0, 0, 0))
+        .unwrap()
+        .ino;
+    ws.pin(ino).unwrap();
+    block_on(ws.write(ino, 0, &data)).unwrap();
+    block_on(ws.fsync(ino)).unwrap();
+    block_on(ws.unpin(ino)).unwrap();
+    let mut ws = open(close(ws, true), PackMode::On);
+    assert_eq!(read(&mut ws, "f"), data);
+}
+
+#[test]
+fn an_object_from_before_packs_written_again_survives_a_crash() {
+    let mut ws = open(new_store(), PackMode::Off);
+    let old = bytes(3 * INLINE_MAX as usize, 3);
+    put(&mut ws, "f", &old);
+    block_on(ws.sync()).unwrap();
+    let mut ws = open(close(ws, false), PackMode::On);
+    put(&mut ws, "first", &bytes(3 * INLINE_MAX as usize, 1));
+    block_on(ws.sync()).unwrap();
+    let new = bytes(3 * INLINE_MAX as usize, 9);
+    let ino = ws.lookup(ROOT_INO, b"f").unwrap().ino;
+    ws.pin(ino).unwrap();
+    block_on(ws.write(ino, 0, &new)).unwrap();
+    block_on(ws.unpin(ino)).unwrap();
+    let mut ws = open(close(ws, true), PackMode::On);
+    let got = read(&mut ws, "f");
+    assert!(
+        got == old || got == new,
+        "{} bytes, zeros: {}",
+        got.len(),
+        got.iter().all(|&b| b == 0)
+    );
+}
+
+#[test]
+fn a_packed_file_s_object_goes_after_the_sync_that_logs_it_or_at_the_next_open() {
+    let mut ws = open(new_store(), PackMode::On);
+    put(&mut ws, "first", &bytes(3 * INLINE_MAX as usize, 1));
+    block_on(ws.sync()).unwrap();
+    put(&mut ws, "f", &bytes(3 * INLINE_MAX as usize, 2));
+    assert_eq!(ws.content().objects.len(), 1, "kept until the sync");
+    block_on(ws.sync()).unwrap();
+    assert!(ws.content().objects.is_empty());
+    // Written again before that sync: its object is taken back, the same bytes.
+    let ino = put(&mut ws, "g", &bytes(3 * INLINE_MAX as usize, 3));
+    ws.pin(ino).unwrap();
+    block_on(ws.write(ino, 0, b"G")).unwrap();
+    let mut want = bytes(3 * INLINE_MAX as usize, 3);
+    want[0] = b'G';
+    assert_eq!(read(&mut ws, "g"), want);
+    block_on(ws.unpin(ino)).unwrap();
+    block_on(ws.sync()).unwrap();
+    let mut ws = open(close(ws, true), PackMode::On);
+    assert_eq!(read(&mut ws, "g"), want);
+    assert!(ws.content().objects.is_empty());
 }

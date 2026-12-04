@@ -317,6 +317,11 @@ pub(crate) fn guard() -> Vec<u8> {
     file_bytes(V1, GUARD_GENERATION, 0, &[Op::Put(Box::new(root))])
 }
 
+/// Whether `data` (a log file) is the guard.
+pub(crate) fn is_guard(data: &[u8]) -> bool {
+    matches!(parse(data), Parse::Log(p) if p.generation == GUARD_GENERATION)
+}
+
 struct Parsed {
     generation: u64,
     version: u32,
@@ -346,6 +351,10 @@ fn parse(data: &[u8]) -> Parse {
     } else {
         0
     };
+    // (0: a header written in part)
+    if version == 0 {
+        return Parse::Missing;
+    }
     if version != V1 && version != V2 {
         return Parse::Unsupported(format!(
             "metadata log version {version}: a later WebPod release's"

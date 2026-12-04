@@ -7,7 +7,7 @@
 //! [`Extent`](super::node::Extent) points at the data; the headers make a pack checkable on its
 //! own.
 
-/// A pack's size at most, reserved when it is made.
+/// A pack's size at most (an extent that would pass it starts the next pack).
 pub(crate) const PACK_SIZE: u64 = 64 << 20;
 /// Files up to this size go into packs (larger ones keep an object of their own).
 pub(crate) const PACK_MAX: u64 = 256 << 10;

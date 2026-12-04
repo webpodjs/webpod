@@ -576,6 +576,18 @@ impl WorkspaceFs {
         }
     }
 
+    /// The store's format: 1, or 2 with packs (docs/design/workspace-packs.md); 0 while a request
+    /// holds the workspace, or for another tab's.
+    #[wasm_bindgen(getter, js_name = storeVersion)]
+    pub fn store_version(&self) -> u32 {
+        self.inner
+            .ws
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.as_ref().map(|ws| ws.store_version()))
+            .unwrap_or(0)
+    }
+
     /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
     /// created, closing, writable, writableAgain, writableGaveUp, syncCreated, full, failures: {remove,
     /// removeLast, removeLastHandles, removeRetried, open, openLast, openRetried, openLastHandles,
