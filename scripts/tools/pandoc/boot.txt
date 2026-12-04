@@ -1,7 +1,8 @@
 # GHC's own libraries that pandoc.wasm links (wasm32-wasi-ghc 9.14.1.20260731's, the toolchain's), of which Hackage has
-# a release of that version: their sdists, for their license texts only (licenses.mjs); a line each:
+# a release of that version: their sdists, in the package's source, and their license texts (licenses.mjs); a line each:
 #   <name> <version> <its sdist's sha256>
-# The others (ghc-prim 0.13.1, ghc-boot-th, rts, system-cxx-std-lib) are GHC's, under its LICENSE.
+# The others (ghc-prim 0.13.1, ghc-boot-th, rts) are in GHC's source tree at its commit (build.sh), under its LICENSE;
+# system-cxx-std-lib is the wasi-sdk's libc++.
 array 0.5.8.0 3a022dd6ac608d678f404db0b44fc9849c67dea19702eb3b82f358744f65e66b
 base 4.22.1.0 31310c2ada960204c7d528cc7e5dd02582d70c32a8d6aa29dd01951ec62f6e45
 binary 0.8.9.3 977bc800fb22c85b2c257ef48c9a7236581e859dc76c7e6b7743f6ad55647bef

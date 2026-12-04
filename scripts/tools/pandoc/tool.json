@@ -4,7 +4,7 @@
   "revision": 1,
   "title": "pandoc",
   "summary": "a universal document converter (Markdown, HTML, LaTeX, docx, ODT, EPUB, Typst, reStructuredText and more), with Lua filters",
-  "license": "GPL-2.0-or-later AND GPL-2.0-only AND BSD-3-Clause AND BSD-2-Clause AND MIT AND ISC AND Apache-2.0 AND Zlib AND (LGPL-3.0-or-later OR GPL-2.0-or-later)",
+  "license": "GPL-2.0-or-later AND BSD-3-Clause AND BSD-2-Clause AND MIT AND ISC AND Apache-2.0 AND Zlib AND (LGPL-3.0-or-later OR GPL-2.0-or-later)",
   "homepage": "https://pandoc.org",
   "source": {
     "git": "https://github.com/jgm/pandoc",
@@ -15,8 +15,14 @@
     {
       "name": "pandoc's Haskell dependencies",
       "version": "(160 packages)",
-      "license": "BSD-3-Clause, BSD-2-Clause, MIT, ISC, Apache-2.0, Zlib, GPL-2.0-only (skylighting, texmath)",
+      "license": "BSD-3-Clause, BSD-2-Clause, MIT, ISC, Apache-2.0, Zlib, GPL-2.0-or-later (skylighting, texmath: their .cabal says GPL-2, their sources and README or later)",
       "source": "Hackage's sdists of scripts/tools/pandoc/hackage.txt (154, with their .cabal revisions) and the source-repository-packages of pandoc's cabal.project at their commits (conduit-extra, ram, streaming-commons, xml-conduit, splitmix, lua), with pandoc's wasm/patches"
+    },
+    {
+      "name": "GHC's runtime and libraries",
+      "version": "9.14.1.20260731",
+      "license": "BSD-3-Clause AND BSD-2-Clause",
+      "source": "the toolchain's GHC (its commit e8c751198a5123e81eabbc3aaea1272bac43271c): rts, ghc-prim, ghc-internal, base, ghc-bignum, ghc-boot-th, template-haskell and its other libraries in its tree from GHC's source at that commit (github.com/ghc/ghc, its git archive), those of its own repositories (bytestring, text, containers, ...: scripts/tools/pandoc/boot.txt, 27) as Hackage's sdists of those versions; system-cxx-std-lib is the wasi-sdk's libc++ (Apache-2.0 WITH LLVM-exception)"
     },
     {
       "name": "Lua",
@@ -33,7 +39,7 @@
   ],
   "ghc": true,
   "notes": [
-    "Built from the tag by GHC's WebAssembly backend (GHC 9.14 for wasm32-wasi) as pandoc's own wasm build is (its cabal.project's wasm32 stanza): pandoc-cli with Lua filters and custom writers, its data files (templates, reference docx and odt, syntax definitions, CSL styles) in the wasm, its Haskell libraries the build plan's, fixed by the recipe (hackage.txt); then binaryen's wasm-opt -Oz. Lua's setjmp and longjmp use WebAssembly's legacy exception handling, which every browser host mode runs in and node 16 and later have (pandoc's own build uses exnref).",
+    "Built from the tag by GHC's WebAssembly backend (GHC 9.14 for wasm32-wasi) as pandoc's own wasm build is (its cabal.project's wasm32 stanza): pandoc-cli with Lua filters and custom writers, its data files (templates, reference docx and odt, syntax definitions, CSL styles) in the wasm, its Haskell libraries the build plan's, fixed by the recipe (hackage.txt); then binaryen's wasm-opt -Oz. Lua's setjmp and longjmp use WebAssembly's legacy exception handling, which every browser host mode runs in and node 22 and later have (pandoc's own build uses exnref).",
     "Its output is pandoc 3.14's: the recipe's tests compare it with pandoc's own 3.14 release for Linux (Markdown, HTML, LaTeX, GFM, reStructuredText, Org, Typst, AsciiDoc, DocBook, JSON and plain text; docx, ODT and EPUB read back; templates, defaults files, citeproc, Lua filters and writers, stdin, relative paths, exit codes).",
     "No other programs: PDF output (-o x.pdf: its engines pdflatex, typst, weasyprint, ... are programs), --filter with an executable, pandoc.pipe and pandoc.system in Lua fail (runInteractiveProcess: unsupported operation). No network: remote images and --embed-resources of URLs are not fetched (compiled without HTTP support); local files are read as natively. No server mode (pandoc server, pandoc-server) and no Lua interpreter mode (pandoc lua): `--version` says `Features: -server -lua`, while Lua filters work.",
     "A run of a small document takes about 0.2-0.3 s on the host in Chromium and Firefox and 0.4 s in WebKit (pandoc's native build: 0.05 s), a large one some times what the native build takes. The first run in a page compiles the 63 MB module: 0.7 s more in Chromium, 1.1 s in Firefox, 1.3 s in WebKit, whose page takes about 600 MB more while it compiles (Chromium's about 130 MB). Its memory (GHC's heap) is 45-115 MB for documents of some pages.",

@@ -228,7 +228,7 @@ setup_ghc_wasm() {
     unpack "$b/${GHC_WASM_GHC%:*}" "${GHC_WASM_GHC#*:}" "wasm32-wasi-ghc-$GHC_WASM_VERSION.tar.xz" "$gt/ghc"
     # (its configure and make install as ghc-wasm-meta's setup.sh runs them, then its paths made relative)
     (ghc_wasm_env "$gp" && cd "$gt/ghc" &&./configure --host=x86_64-linux --target=wasm32-wasi --with-intree-gmp --with-system-libffi --prefix="$gp/wasm32-wasi-ghc" && RelocatableBuild=YES make install) > "$gt/install.log" 2>&1 || { tail -30 "$gt/install.log"; die "wasm32-wasi-ghc: its install failed"; }
-    grep -lrIF "$gp" "$gp/wasm32-wasi-ghc" | xargs sed -i "s@$gp@\$topdir/../..@g"
+    grep -lrIF "$gp" "$gp/wasm32-wasi-ghc" | xargs -r sed -i "s@$gp@\$topdir/../..@g"
     "$gp/wasm32-wasi-ghc/bin/wasm32-wasi-ghc-pkg" recache
     rm -rf "$gp/wasm32-wasi-ghc/doc" "$gp/wasm32-wasi-ghc/lib/doc" "$gp/wasm32-wasi-ghc/lib/html" "$gt"
     SOURCES_LOG=$l

@@ -82,8 +82,8 @@ ports are the pod's).
 
 - `common/toolchain.sh`'s `setup_ghc_wasm`: GHC's WebAssembly backend as ghc-wasm-meta sets it up, from its bindists
   (GHC 9.14 for wasm32-wasi, the wasi-sdk and libffi it is built with, a static node for Template Haskell's splices,
-  binaryen) and cabal-install, each sha256-pinned, installed once into `$TOOLS_CACHE` (about 3.3 GB); `wasm32_wasi_cabal`
-  runs cabal with its GHC. x86_64 Linux only.
+  binaryen) and cabal-install, each sha256-pinned, installed once into `$TOOLS_CACHE` (about 3.3 GB);
+  `wasm32_wasi_cabal` runs cabal with its GHC. x86_64 Linux only.
 - A Haskell tool's dependencies are its build plan's, fixed in its directory: `hackage.txt` (each Hackage package's
   version, its sdist's sha256 and the revision of its.cabal the plan took, made by `hackage.py` from a plan and
   Hackage's index) becomes a local no-index repository, cabal's only one: the build needs no index and no network for

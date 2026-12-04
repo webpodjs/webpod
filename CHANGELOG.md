@@ -15,7 +15,7 @@ every commit.
   EPUB read back; templates, defaults files, citeproc, stdin), on Chromium, Firefox and WebKit. No PDF, executable
   filters, network or server mode. 63 MB of wasm (17.5 MB to download): a small document takes 0.2–0.4 s a run, the
   first run in a page 0.7–1.3 s more; it runs on the host only. Its complete source (GPL), with its 160 Haskell
-  packages and GHC's GMP, is in webpod-tool-sources. `scripts/tools` builds Haskell with GHC's WebAssembly toolchain
+  packages and GHC's libraries and GMP, is in webpod-tool-sources. `scripts/tools` builds Haskell with GHC's WebAssembly toolchain
   (`setup_ghc_wasm`, pinned), the dependencies a build plan's sdists in a local repository (`hackage.txt`).
 
 - **Workspace packs, opt-in: `workspace: { packs: true }`**: on WebKit, a file closed through 9P (by the

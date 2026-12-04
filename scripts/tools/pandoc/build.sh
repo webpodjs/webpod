@@ -66,18 +66,20 @@ gmp=https://gitlab.haskell.org/ghc/gmp-tarballs/-/raw/01149ce3471128e9fe0feca607
 gmp_tar=$(fetch "$gmp/gmp-6.3.0-nodoc.tar.xz" 5312838fe855512acfea6ea24197b8620643a823fe309dc6faceb3eee214f4f0 ghc-gmp-tarballs-01149ce3-gmp-6.3.0-nodoc.tar.xz)
 fetch "$gmp/0001-Enable-building-for-wasm32-wasi.patch" 73a0bcf00cd4110d678c36c59c14f537563a4e0b302740d49f228727e1a80389 ghc-gmp-tarballs-01149ce3-0001-Enable-building-for-wasm32-wasi.patch > /dev/null
 fetch "$gmp/gmpsrc.patch" f1af6ed279a5d960424083ef02e12d85b6f0943f89dc744526b4b17e64c94873 ghc-gmp-tarballs-01149ce3-gmpsrc.patch > /dev/null
-# The license texts of what it links: pandoc's (COPYING.md: GPL-2.0-or-later, and COPYRIGHT), each library's
-# (licenses.mjs), GMP's, and GHC's own (its LICENSE, for its runtime and libraries; for those of them Hackage has, their
-# sdists' license texts: boot.txt, the toolchain's, not in the source).
-mkdir -p "$PKG/licenses/libraries" "$WORK/boot"
-cp "$src/COPYING.md" "$src/COPYRIGHT" "$PKG/licenses/"
-for f in COPYING COPYING.LESSERv3 COPYINGv2 COPYINGv3; do tar -xJOf "$gmp_tar" "gmp-6.3.0/$f" > "$PKG/licenses/libraries/gmp-$f"; done
-l=$SOURCES_LOG && SOURCES_LOG=
-cp "$(fetch https://raw.githubusercontent.com/ghc/ghc/e8c751198a5123e81eabbc3aaea1272bac43271c/LICENSE e06c13b8a117652621781c15d622bd4c62c568307954f7136955b4b656d14ec1 ghc-e8c75119-LICENSE)" "$PKG/licenses/libraries/GHC-LICENSE"
+# GHC's own runtime and libraries, which the toolchain's GHC links in: its source tree at the GHC's git commit
+# (rts, ghc-prim, ghc-internal, base, ghc-bignum, ghc-boot-th, template-haskell,...), and those of its libraries that
+# are packages of their own (bytestring, text, containers,...: boot.txt) as Hackage's sdists of those versions.
+fetch_git https://github.com/ghc/ghc.git - e8c751198a5123e81eabbc3aaea1272bac43271c "$WORK/ghc"
+mkdir -p "$WORK/boot"
 grep -v '^#' "$TOOLS/pandoc/boot.txt" | while read -r n v s; do
   cp "$(fetch "https://hackage.haskell.org/package/$n-$v/$n-$v.tar.gz" "$s" "hackage-$n-$v.tar.gz")" "$WORK/boot/"
 done
-SOURCES_LOG=$l
+# The license texts of what it links: pandoc's (COPYING.md: GPL-2.0-or-later, and COPYRIGHT), each library's
+# (licenses.mjs; GHC's own from those sdists, else GHC's LICENSE), GMP's.
+mkdir -p "$PKG/licenses/libraries"
+cp "$src/COPYING.md" "$src/COPYRIGHT" "$PKG/licenses/"
+cp "$WORK/ghc/LICENSE" "$PKG/licenses/libraries/GHC-LICENSE"
+for f in COPYING COPYING.LESSERv3 COPYINGv2 COPYINGv3; do tar -xJOf "$gmp_tar" "gmp-6.3.0/$f" > "$PKG/licenses/libraries/gmp-$f"; done
 # (licenses/PACKAGES.txt: each license and the packages of it)
 { echo "The licenses of what pandoc.wasm links, a line each: a license (its.cabal's) and its packages; their texts are in libraries/."; node "$TOOLS/pandoc/licenses.mjs" "$builddir/cache/plan.json" "$repo" "$WORK/boot" "$PKG/licenses/libraries"; } > "$PKG/licenses/PACKAGES.txt"
 # The package's complete source: what this fetched (common/toolchain.sh).
