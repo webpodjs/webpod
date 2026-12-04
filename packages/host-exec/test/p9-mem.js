@@ -290,6 +290,9 @@ async function pump(m) {
   releaseWaits(tx);
 }
 
+// A session's request handler on this tree.
+export { session };
+
 self.onmessage = ({ data: m }) => {
   if (m.type === "seed") { seed(m.files, m.dirs, m.modes); self.postMessage({ type: "seeded" }); }
   else if (m.type === "attach") { pump(m).catch((e) => self.postMessage({ type: "error", message: String(e?.stack ?? e) })); self.postMessage({ type: "attached" }); }
