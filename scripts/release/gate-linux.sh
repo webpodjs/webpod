@@ -336,7 +336,7 @@ item_toolbuild() {
     sh "$here/scripts/tools/build.sh" "$tool" "$l/out" > "$l/$tool.log" 2>&1 || { ok=; detail="$detail $tool: the build failed;"; continue; }
     f=$(ls "$l/out"/webpodjs-tool-"$tool"-[0-9]*.tgz | tail -1)
     v=$(basename "$f" .tgz); v=${v#webpodjs-tool-"$tool"-}
-    b=
+    b= why=
     if npm view "@webpodjs/tool-$tool@$v" version > /dev/null 2>&1; then
       want=$(cd "$l/npm" && npm pack -s "@webpodjs/tool-$tool@$v") && b=$(node "$here/scripts/tools/content-digest.mjs" "$l/npm/$want" | cut -d' ' -f1); from=npm
     else
@@ -347,17 +347,20 @@ item_toolbuild() {
       if [ -n "$sum" ]; then
         got=$(sha256sum "$f" | cut -d' ' -f1)
         echo "$tool $v: built sha256 $got, reviewed $sum" >> "$l/digests.txt"
-        if [ "$got" = "$sum" ]; then detail="$detail $tool $v: the reviewed build's sha256;"; else ok=; detail="$detail $tool $v: sha256 not the reviewed build's (built at another commit? its tarball or DIGESTS line compares the contents);"; fi
-        continue
+        if [ "$got" = "$sum" ]; then detail="$detail $tool $v: the reviewed build's sha256;"; continue; fi
+        # another sha256: built at another commit (the tarball has it), or other contents; its tarball or DIGESTS
+        # line says which
+        why=", built at another commit (another sha256)"
       fi
       want=$(ls "${GATE_TOOLS:-/nonexistent}"/webpodjs-tool-"$tool-$v".tgz 2>/dev/null)
       if [ -n "$want" ]; then b=$(node "$here/scripts/tools/content-digest.mjs" "$want" | cut -d' ' -f1)
       elif [ -f "${GATE_TOOLS:-/nonexistent}/DIGESTS" ]; then b=$(awk -v f="webpodjs-tool-$tool-$v.tgz" '$2 == f { print $1 }' "$GATE_TOOLS/DIGESTS"); fi
+      if [ -z "$b" ] && [ -n "$sum" ]; then ok=; detail="$detail $tool $v: sha256 not the reviewed build's, and no tarball or DIGESTS line of it to compare the contents with;"; continue; fi
     fi
     if [ -z "$b" ]; then ok=; detail="$detail $tool $v: no $from build to compare with;"; continue; fi
     a=$(node "$here/scripts/tools/content-digest.mjs" "$f" | cut -d' ' -f1)
     echo "$tool $v: built $a, $from $b" >> "$l/digests.txt"
-    if [ "$a" = "$b" ]; then detail="$detail $tool $v: the $from build's contents;"
+    if [ "$a" = "$b" ]; then detail="$detail $tool $v: the $from build's contents${why:-};"
     else ok=; detail="$detail $tool $v: contents differ from the $from build's (content-digest.mjs --files);"; fi
   done
   if [ -n "$new" ]; then
