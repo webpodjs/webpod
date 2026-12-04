@@ -86,6 +86,10 @@ export class P9Vfs {
     // touch; anyone else's bump gen, which drops everything.
     this.gen = gen; this.seenGen = gen ? Atomics.load(gen, 0) : 0; this.maxDirs = maxDirs;
     this.dirs = new Map(); this.stats = new Map();
+    // Cached directory fids a call holds (withParent), by count, and those the cache let go meanwhile: clunked when the
+    // call lets them go (rename looks the destination's parent up while it holds the source's; another client's
+    // change seen there flushed the cache, and the source's fid, clunked, went to the destination's walk).
+    this.holds = new Map(); this.dropped = new Set();
     // The stat entries of paths a resolve answered (it may have followed a symlink: the entry is another path's too,
     // which an own change does not name): dropped at this client's next change (touched).
     this.linked = new Set();
@@ -218,14 +222,27 @@ export class P9Vfs {
     return { dfid: dir.fid, name, dirNames: dir.names };
   }
   withFid(path, follow, f) { const r = this.resolve(path, follow); try { return f(r.fid, r); } finally { this.clunk(r.fid); } }
-  withParent(path, f) { const p = this.parent(path); try { return f(p.dfid, p.name, p); } finally { if (!p.cached) this.clunk(p.dfid); } }
+  withParent(path, f) {
+    const p = this.parent(path), held = p.cached && p.dfid !== this.root;
+    if (held) this.hold(p.dfid);
+    try { return f(p.dfid, p.name, p); } finally { if (held) this.release(p.dfid); else if (!p.cached) this.clunk(p.dfid); }
+  }
 
   /** cb once the requests posted so far have their replies (constructor's whenDrained). */
   whenDrained(cb) { if (this.drainedFn) this.drainedFn(cb); else { this.drain?.(); cb(); } }
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  /** A fid the directory cache lets go: clunked, or once no call holds it. */
+  dropDir(fid) { if (this.holds.has(fid)) this.dropped.add(fid); else this.clunk(fid); }
+  hold(fid) { this.holds.set(fid, (this.holds.get(fid) ?? 0) + 1); }
+  release(fid) {
+    const n = this.holds.get(fid) - 1;
+    if (n > 0) { this.holds.set(fid, n); return; }
+    this.holds.delete(fid);
+    if (this.dropped.delete(fid)) this.clunk(fid);
+  }
   /**
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
@@ -258,7 +275,7 @@ export class P9Vfs {
   knownAbsent(key) { if (!key) return false; const i = key.lastIndexOf("/"), names = this.listed.get(i < 0 ? "" : key.slice(0, i)); return !!names && !names.has(key.slice(i + 1)); }
   cacheDir(key, fid, qid) {
     this.dirs.set(key, { fid, qid });
-    if (this.dirs.size > this.maxDirs) { const [k, d] = this.dirs.entries().next().value; this.dirs.delete(k); this.clunk(d.fid); }
+    if (this.dirs.size > this.maxDirs) { const [k, d] = this.dirs.entries().next().value; this.dirs.delete(k); this.dropDir(d.fid); }
   }
   /** Drops the stat entries of path (and its parent's: mtime, nlink); tree: also everything below. */
   touched(path, tree = false) {
@@ -272,7 +289,7 @@ export class P9Vfs {
     if (tree) {
       const pre = key + "/";
       for (const k of [...this.stats.keys()]) if (k.startsWith(pre)) this.stats.delete(k);
-      for (const [k, d] of [...this.dirs]) if (k === key || k.startsWith(pre)) { this.dirs.delete(k); this.clunk(d.fid); }
+      for (const [k, d] of [...this.dirs]) if (k === key || k.startsWith(pre)) { this.dirs.delete(k); this.dropDir(d.fid); }
     }
   }
   keyOf(path) { try { return this.namesOf(path).join("/"); } catch { return null; } }
@@ -399,6 +416,14 @@ export class P9Vfs {
     };
   }
   openSlow(path, flags, mode) {
+    // O_CREAT without O_EXCL makes the file or opens it, as open(2) does: a create that finds it made meanwhile (by
+    // another client, between the walk and the Tlcreate: EEXIST) opens it then.
+    for (let tries = 1; ; tries++) {
+      try { return this.openOnce(path, flags, mode); }
+      catch (e) { if (e?.code !== "EEXIST" || !(flags & O.CREAT) || flags & O.EXCL || tries === 3) throw e; }
+    }
+  }
+  openOnce(path, flags, mode) {
     let fid, qid;
     try {
       ({ fid, qid } = this.resolve(path, !(flags & O.NOFOLLOW)));
