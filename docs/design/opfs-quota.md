@@ -20,8 +20,8 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
 2. **WebKit charges a file a sync access handle (SAH) wrote by its capacity, not its size**: at least 1 MiB, then the
    next power of two *above* the furthest byte written (1 MiB written in one call: 2 MiB; 4 MiB: 8 MiB), for as long as
    the page lives; truncating or removing it gives nothing back until the page is gone. `createWritable` files are
-   charged at their size. Chromium and Firefox charge bytes either way. (WebKit 27.2 on Linux; Safari and iOS still to
-   be measured with the same page, below.)
+   charged at their size. Chromium and Firefox charge bytes either way. (WebKit 27.2 on Linux and Safari 27.2 on macOS
+   alike; iOS still to be measured with the same page, below.)
 3. **iOS 18 has no `createWritable`**, so every object goes through a SAH there. Modelled with WebKit's rule, nuxt's
    `node_modules` costs 1276 MB on iOS 18 against 211 MB of bytes, its npm cache 1475 MB against 631: **2.75 GB for
    an 841 MB install**; gatsby's `node_modules` (10954 objects past the inline budget) **11.9 GB for 442 MB**.
@@ -99,8 +99,11 @@ file, top-level (Linux, Playwright 1.65.1's Chromium and Firefox, WebKit 27.2):
   `createWritable` files cost their bytes. **Nothing removed is given back while the page lives**; a new page (the
   old one closed) or a restart reads the real usage. A frame of another site gets 100 MiB, which the probe's SAH cases
   overrun (its readings past that are not meaningful).
-- **Safari 27.2, iOS 18.6, iOS 26.0**: to measure (§6). found the 1 MiB minimum on Safari and iOS; the numbers
-  (iOS 18.6 4.4 times iOS 26.0's) fit iOS 18 having no `createWritable` and the same SAH rule.
+- **Safari 27.2 (macOS; otter)**: every row as WebKit's on Linux, `truncate(n - 1)` included; nothing given
+  back while the page lives (614 MiB at its end), 0 once it is closed. Its quota is 78643 MiB top-level, 7864 MiB in a
+  frame of another site.
+- **iOS 18.6, iOS 26.0**: to measure (§6). found the 1 MiB minimum on iOS; the numbers (iOS 18.6 4.4 times iOS
+  26.0's) fit iOS 18 having no `createWritable` and the same SAH rule.
 
 ## 3. Where an install's quota goes
 
@@ -223,12 +226,11 @@ project's files are written. The chunk cache taking the quota a pod's files need
 
 ## 6. To measure on Safari and iOS
 
-The rules above are WebKit 27.2's on Linux. The same page on the team Mac, each in a fresh profile or with its
-website data removed first:
+The rules above are WebKit 27.2's on Linux and Safari 27.2's. The same page on the iOS Simulators, each with its website data removed first:
 
 ```sh
 cd packages/e2e/fixtures && python3 -m http.server 4190
-# Safari 27.2, and Safari on the iOS 18.6 and iOS 26.0 Simulators:
+# Safari on the iOS 18.6 and iOS 26.0 Simulators (and Safari 27.2: done):
 # http://127.0.0.1:4190/opfs-quota/index.html (top-level)
 # http://127.0.0.1:4190/opfs-quota/index.html?frame (a frame on localhost:4190: another site)
 # then, the page closed, http://127.0.0.1:4190/opfs-quota/index.html?usage (and ?usage-frame): what is left
@@ -241,6 +243,6 @@ whether "truncate(4 MiB - 1)" costs 4 MiB, and whether "given back" stays 0.
 ## 7. Order
 
 1. 5.1 (npm's packuments): host-exec's npm tree, measured with `opfs-usage.mjs` on the three browsers.
-2. 5.2 (presized data disk chunks), once Safari and iOS confirm the rule (§6).
+2. 5.2 (presized data disk chunks): Safari 27.2 has the rule (§2); iOS's to confirm (§6).
 3. 5.3 (packs), with its format version and the upgrade check's rollback phase, after 1 and 2 show what is left on
    iOS 18.
