@@ -133,3 +133,9 @@ How to install and pin them, where each runs, their commands, memory and limits:
   handle as at least 1 MiB until the page is gone, so a project of many small files can fill it: `ENOSPC`, which npm
   logs as a warning (at `--loglevel=error` only an `exit 1` without a message is left). Safari on a Mac has tens of
   GB (`docs/deploy.md`).
+- **The image chunk cache keeps the room it takes**: the chunks of base images that pods read are cached in OPFS
+  (`webpod-chunks`, shared by all images and pods, `docs/storage.md`) and count in the origin's quota, and the cache
+  does not give way when the quota is full: room that the app frees by deleting files can go to the cache, and writes
+  fail with `ENOSPC`, also after an `rm`. This shows where the quota is about 100 MB (Playwright's WebKit on Linux in a
+  cross-site frame: about 105 MB): a `node-fast` pod uses about 50 MB once it has booted, and reading 150 MB of its
+  root image adds 22 MB of chunks. The cache is to give way to the pods' files, least recently used first, in 0.3.x.
