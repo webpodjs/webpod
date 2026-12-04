@@ -355,9 +355,17 @@ function flushShare(sh) {
   if (events.length && sh.hosts.size) toHosts(events, sh.hosts);
 }
 
+/**
+ * The stores' packs (init's workspace.packs, docs/design/workspace-packs.md): true puts closed small files into packs on
+ * WebKit, which charges every file a sync access handle wrote at least 1 MiB of the origin's quota ("on"; other
+ * browsers charge bytes: "off"); false takes a store with packs back to the format earlier releases read ("unpack");
+ * unset, packs already there are read and no new ones made.
+ */
+let packsMode = "off";
+
 /** A share's WorkspaceFs, opened at first use. */
 function shareFs(sh) {
-  sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0).then((fs) => {
+  sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
     if (sh.store) limitBuffered(fs);
     if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
     sh.fs = fs;
@@ -409,7 +417,7 @@ async function joinTabs(podId, args) {
   // Held while this tab lives: the holder learns when it is gone.
   navigator.locks.request(tabLock(podId, tabId), () => new Promise(() => {})).catch(() => {});
   const client = new WorkspaceClient(channel, { id: tabId, log });
-  const takeover = WorkspaceFs.takeOver(...args, () => client.session);
+  const takeover = WorkspaceFs.takeOver(...args, () => client.session, packsMode);
   let timer;
   const first = await Promise.race([
     client.found.then(() => "client"),
@@ -572,6 +580,8 @@ async function onInit(m) {
   let wsEphemeral = "";
   let tWorkspace = tVolumes;
   podId = m.podId;
+  const packs = (m.workspace || {}).packs;
+  packsMode = packs === true ? (isWebKit() ? "on" : "off") : packs === false ? "unpack" : "off";
   for (const s of m.shares ?? []) {
     const { id, maxBytes } = typeof s === "string" ? { id: s } : (s ?? {});
     const def = SHARES[id];
@@ -587,7 +597,7 @@ async function onInit(m) {
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
     const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
     wsOwner = { uid: w.uid ?? 0, gid: w.gid ?? 0 };
-    workspace = await openStep("workspace", () => WorkspaceFs.open(...args), (ws) => ws.close());
+    workspace = await openStep("workspace", () => WorkspaceFs.open(...args, packsMode), (ws) => ws.close());
     limitBuffered(workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
     else if (workspace.ephemeral === "locked" && w.shareTabs !== false) {

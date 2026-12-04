@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use super::attr::{Attr, Kind, SetAttr, TimeSet, Timespec};
 use super::content::ContentStore;
 use super::errno::Errno;
-use super::log::{LogFile, LogPair, Op};
-use super::node::{Ino, Node, ROOT_INO};
+use super::log::{FEATURE_PACKS, LogFile, LogPair, Op, V2, guard};
+use super::node::{Extent, Ino, Node, ROOT_INO};
+use super::pack::{self, EXTENT_HEADER, PACK_HEADER, PACK_MAX, PACK_SIZE};
 
 type R<T> = Result<T, Errno>;
 
@@ -37,6 +38,24 @@ pub struct WorkspaceOptions {
     pub default_uid: u32,
     pub default_gid: u32,
     pub clock: Box<dyn Fn() -> Timespec>,
+    /// Small files' contents in packs (docs/design/workspace-packs.md); only where the content
+    /// store keeps packs and the store was opened with version 2's files ([`Workspace::open_v2`]).
+    pub packs: PackMode,
+    /// A pack's size ([`PACK_SIZE`]; smaller in tests).
+    pub pack_size: u64,
+}
+
+/// What [`Workspace`] does with packs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PackMode {
+    /// No new packs; packed files are read as they are (the store stays at version 2).
+    #[default]
+    Off,
+    /// A closed file past the inline limit and up to [`PACK_MAX`] goes into a pack.
+    On,
+    /// At open, every packed file gets an object of its own again and the store goes back to
+    /// version 1, which releases before packs open (the way back, §4).
+    Unpack,
 }
 
 impl Default for WorkspaceOptions {
@@ -50,6 +69,8 @@ impl Default for WorkspaceOptions {
             default_uid: 0,
             default_gid: 0,
             clock: Box::new(Timespec::default),
+            packs: PackMode::Off,
+            pack_size: PACK_SIZE,
         }
     }
 }
@@ -113,6 +134,16 @@ pub struct Workspace<C, L> {
     next_ino: Ino,
     content: C,
     log: LogPair<L>,
+    /// The other pair of log files ([`Workspace::open_v2`]): version 2's while the store is at
+    /// version 1, the guard's while it is at version 2. `None`: a store of version 1 only.
+    alt: Option<[L; 2]>,
+    /// The pack appended to and where its next extent goes, the number a new pack gets, and the
+    /// packs written since their last flush.
+    pack: Option<(u32, u64)>,
+    pack_next: u32,
+    pack_dirty: BTreeSet<u32>,
+    /// [`PACK_SIZE`] (smaller in tests).
+    pack_size: u64,
     dirty: BTreeSet<Ino>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
@@ -225,8 +256,23 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
     }
 
-    /// Logs `ops`; when that fails, puts back what `u` recorded and returns the error.
+    /// Logs `ops`; when that fails, puts back what `u` recorded and returns the error. A packed
+    /// file's pack is flushed before a record that points into it.
     async fn commit(&mut self, ops: &[Op], u: Undo) -> R<()> {
+        let packs: Vec<u32> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Put(n) => n.packed.map(|e| e.pack),
+                _ => None,
+            })
+            .filter(|p| self.pack_dirty.contains(p))
+            .collect();
+        for p in packs {
+            if let Err(e) = self.flush_pack(p).await {
+                self.undo(u);
+                return Err(e);
+            }
+        }
         match self.log.append(ops).await {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -243,6 +289,36 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         Self::open_pinned(content, logs, opts, &[]).await
     }
 
+    /// [`Workspace::open`] with version 2's log files too (docs/design/workspace-packs.md):
+    /// `logs` are version 1's (`meta.a`, `meta.b`), `v2` version 2's (`meta2.a`, `meta2.b`).
+    /// When `logs` hold the guard, the store is `v2`'s; else it is `logs`', and what a switch to
+    /// version 2 that did not finish left in `v2` and the packs goes. Packs need this.
+    pub async fn open_v2(content: C, logs: [L; 2], v2: [L; 2], opts: WorkspaceOptions) -> R<Self> {
+        Self::open_pins(content, logs, Some(v2), opts, &[], true).await
+    }
+
+    /// [`Workspace::open_v2`] as [`Workspace::open_pinned`].
+    pub(crate) async fn open_v2_pinned(
+        content: C,
+        logs: [L; 2],
+        v2: Option<[L; 2]>,
+        opts: WorkspaceOptions,
+        pins: &[Ino],
+    ) -> R<Self> {
+        Self::open_pins(content, logs, v2, opts, pins, true).await
+    }
+
+    /// [`Workspace::open_v2`] as [`Workspace::open_taking_over`].
+    pub async fn open_v2_taking_over(
+        content: C,
+        logs: [L; 2],
+        v2: [L; 2],
+        opts: WorkspaceOptions,
+        pins: &[Ino],
+    ) -> R<Self> {
+        Self::open_pins(content, logs, Some(v2), opts, pins, false).await
+    }
+
     /// [`Workspace::open`] with `pins` pinned (once per entry) before the orphans are collected:
     /// the inodes a resumed 9P session holds open, unlinked ones included.
     pub(crate) async fn open_pinned(
@@ -251,7 +327,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         opts: WorkspaceOptions,
         pins: &[Ino],
     ) -> R<Self> {
-        Self::open_pins(content, logs, opts, pins, true).await
+        Self::open_pins(content, logs, None, opts, pins, true).await
     }
 
     /// [`Workspace::open`] for a tab taking it over from another (docs/design/workspace-fs.md
@@ -264,17 +340,39 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         opts: WorkspaceOptions,
         pins: &[Ino],
     ) -> R<Self> {
-        Self::open_pins(content, logs, opts, pins, false).await
+        Self::open_pins(content, logs, None, opts, pins, false).await
     }
 
     async fn open_pins(
         mut content: C,
         logs: [L; 2],
+        mut alt: Option<[L; 2]>,
         opts: WorkspaceOptions,
         pins: &[Ino],
         strict: bool,
     ) -> R<Self> {
-        let (mut log, txns) = LogPair::open(logs).await?;
+        let (mut log, mut txns) = LogPair::open(logs).await?;
+        if log.guarded() {
+            // Version 2: its log is the other pair (a version 1 caller gets the EIO a release
+            // without packs gets).
+            let v2 = alt.take().ok_or(Errno::EIO)?;
+            let (log2, txns2) = LogPair::open(v2).await?;
+            if txns2.is_empty() || log2.version() != V2 {
+                return Err(Errno::EIO); // the guard without its log: nothing to open
+            }
+            alt = Some(log.into_files());
+            (log, txns) = (log2, txns2);
+        } else if let Some(v2) = alt.as_mut() {
+            // A switch to version 2 that did not finish (the guard is written before anything
+            // else goes to version 2): what it left goes.
+            for f in v2.iter_mut() {
+                f.truncate(0).await?;
+                f.flush().await?;
+            }
+            for n in content.pack_list().await? {
+                content.pack_remove(n).await?;
+            }
+        }
         let mut nodes = HashMap::new();
         if txns.is_empty() {
             let now = (opts.clock)();
@@ -325,10 +423,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         // Content objects without a file inode (deleted before the crash, Del logged first) or
         // belonging to an inline file (spilled but not yet logged when the crash happened).
         for ino in content.list().await? {
-            if !nodes
-                .get(&ino)
-                .is_some_and(|n| n.attr.kind == Kind::File && n.inline.is_none())
-            {
+            if !nodes.get(&ino).is_some_and(|n| {
+                n.attr.kind == Kind::File && n.inline.is_none() && n.packed.is_none()
+            }) {
                 content.remove(ino).await?;
             }
         }
@@ -339,17 +436,33 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             .sum();
         log.flush().await?;
         let next_ino = nodes.keys().max().copied().unwrap_or(ROOT_INO) + 1;
-        Ok(Self {
+        let pack_next = content.pack_list().await?.last().map_or(1, |n| n + 1);
+        let mut ws = Self {
             nodes,
             next_ino,
             content,
             log,
+            alt,
+            pack: None,
+            pack_next,
+            pack_dirty: BTreeSet::new(),
+            pack_size: opts.pack_size,
             dirty: BTreeSet::new(),
             events: Vec::new(),
             opts,
             inline_bytes,
             inline_budget: INLINE_BUDGET,
-        })
+        };
+        // Best effort: what fails (a full origin) leaves the store as it is, at version 2, its
+        // packs read; changed nodes stay dirty for the next sync.
+        if ws.log.version() == V2 {
+            let _ = if ws.opts.packs == PackMode::Unpack {
+                ws.unpack_all().await
+            } else {
+                ws.collect_packs().await
+            };
+        }
+        Ok(ws)
     }
 
     fn now(&self) -> Timespec {
@@ -473,21 +586,35 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     pub async fn unpin(&mut self, ino: Ino) -> R<()> {
         let n = self.node_mut(ino)?;
         n.pins = n.pins.saturating_sub(1);
-        if n.pins == 0 && n.attr.nlink > 0 && n.attr.kind == Kind::File && n.inline.is_none() {
-            // Closed: a store holding the new file's bytes back writes them now (its failure is
-            // that of a later fsync / sync, which wait for the object).
+        if n.pins == 0
+            && n.attr.nlink > 0
+            && n.attr.kind == Kind::File
+            && n.inline.is_none()
+            && n.packed.is_none()
+        {
+            // Closed: small enough, into a pack (its object goes); else a store holding the new
+            // file's bytes back writes them now (its failure is that of a later fsync / sync,
+            // which wait for the object).
+            if self.packing()
+                && (1..=PACK_MAX).contains(&self.nodes[&ino].attr.size)
+                && self.pack_file(ino).await.is_ok()
+            {
+                return Ok(());
+            }
             let _ = self.content.released(ino).await;
             return Ok(());
         }
         if n.pins == 0 && n.attr.nlink == 0 {
             let inline = n.inline.as_ref().map(|d| d.len() as u64);
+            let object = n.packed.is_none();
             let mut u = Undo::default();
             u.dirty.push((ino, self.dirty.remove(&ino)));
             u.removed.push(self.nodes.remove(&ino).expect("exists"));
             self.commit(&[Op::Del(ino)], u).await?;
             match inline {
                 Some(len) => self.inline_bytes -= len,
-                None => self.content.remove(ino).await?,
+                None if object => self.content.remove(ino).await?,
+                None => {}
             }
         }
         Ok(())
@@ -689,7 +816,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         if n.attr.nlink == 0 {
             if n.pins == 0 || n.attr.kind == Kind::Dir {
-                let file = n.attr.kind == Kind::File && n.inline.is_none();
+                let file = n.attr.kind == Kind::File && n.inline.is_none() && n.packed.is_none();
                 let freed = n.inline.as_ref().map_or(0, |d| d.len() as u64);
                 u.inline_bytes.get_or_insert(self.inline_bytes);
                 self.inline_bytes -= freed;
@@ -875,6 +1002,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 Kind::Dir => return Err(Errno::EISDIR),
                 _ => return Err(Errno::EINVAL),
             }
+            if self.nodes[&ino].packed.is_some() {
+                self.unpack(ino).await?;
+            }
             let inline = self.nodes[&ino].inline.is_some();
             if inline
                 && (size > INLINE_MAX
@@ -979,7 +1109,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             buf[..n].copy_from_slice(&d[offset as usize..offset as usize + n]);
             return Ok(n);
         }
-        let got = self.content.read(ino, offset, &mut buf[..n]).await?.min(n);
+        let got = match self.nodes[&ino].packed {
+            Some(e) => {
+                self.content
+                    .pack_read(e.pack, e.off + offset, &mut buf[..n])
+                    .await?
+            }
+            None => self.content.read(ino, offset, &mut buf[..n]).await?,
+        }
+        .min(n);
         buf[got..n].fill(0);
         Ok(n)
     }
@@ -1013,6 +1151,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 return Ok(data.len());
             }
             self.spill(ino).await?;
+        }
+        if self.nodes[&ino].packed.is_some() {
+            self.unpack(ino).await?;
         }
         if offset > a.size {
             // The gap must read as zeros even if the object holds stale bytes there.
@@ -1061,10 +1202,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         self.node(ino)?;
         if self.dirty.remove(&ino) {
             // Still dirty if this fails: a later fsync or sync logs it.
-            let flushed = if self.nodes[&ino].inline.is_none() {
-                self.content.flush(ino).await
-            } else {
-                Ok(())
+            let n = &self.nodes[&ino];
+            let flushed = match (&n.inline, n.packed) {
+                (None, None) => self.content.flush(ino).await,
+                (None, Some(e)) if self.pack_dirty.contains(&e.pack) => {
+                    self.content.pack_flush(e.pack).await.inspect(|_| {
+                        self.pack_dirty.remove(&e.pack);
+                    })
+                }
+                _ => Ok(()),
             };
             let logged = match flushed {
                 Ok(()) => self.log.append(&[self.put(ino)]).await,
@@ -1082,14 +1228,26 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Makes everything durable, compacting the log when it has grown.
     pub async fn sync(&mut self) -> R<()> {
         let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
-        // Still dirty if this fails: the next sync logs them.
+        // Still dirty if this fails: the next sync logs them. Packs first: the records point
+        // into them.
         let mut flushed = Ok(());
+        for p in self.pack_dirty.clone() {
+            flushed = self.content.pack_flush(p).await;
+            if flushed.is_err() {
+                break;
+            }
+            self.pack_dirty.remove(&p);
+        }
         for &ino in &dirty {
-            if self.nodes.get(&ino).is_some_and(|n| n.inline.is_none()) {
+            if flushed.is_err() {
+                break;
+            }
+            if self
+                .nodes
+                .get(&ino)
+                .is_some_and(|n| n.inline.is_none() && n.packed.is_none())
+            {
                 flushed = self.content.flush(ino).await;
-                if flushed.is_err() {
-                    break;
-                }
             }
         }
         let ops: Vec<Op> = dirty
@@ -1115,8 +1273,256 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         Ok(())
     }
 
-    pub(crate) fn snapshot_ops(&self) -> Vec<Op> {
+    /// [`Workspace::snapshot_ops`] as version 1 has them: a packed file as one with an object
+    /// (a workspace dump carries every such file's bytes, packed or not).
+    pub(crate) fn snapshot_ops_v1(&self) -> Vec<Op> {
         snapshot(&self.nodes)
+            .into_iter()
+            .map(|op| match op {
+                Op::Put(mut n) => {
+                    n.packed = None;
+                    Op::Put(n)
+                }
+                op => op,
+            })
+            .collect()
+    }
+
+    /// Whether closed small files go into packs: asked for, the store keeps packs, and the
+    /// workspace has version 2's files.
+    fn packing(&self) -> bool {
+        self.opts.packs == PackMode::On
+            && self.content.has_packs()
+            && (self.alt.is_some() || self.log.version() == V2)
+    }
+
+    /// Puts `ino`'s contents (closed, up to [`PACK_MAX`]) into the pack appended to, the store
+    /// going to version 2 first if it is not there yet; its object goes. Logged at the next
+    /// sync, as any write.
+    async fn pack_file(&mut self, ino: Ino) -> R<()> {
+        let size = self.nodes[&ino].attr.size as usize;
+        let mut data = vec![0u8; size];
+        let got = self.content.read(ino, 0, &mut data).await?.min(size);
+        data[got..].fill(0);
+        self.switch_to_v2().await?;
+        let e = self.append_extent(ino, &data).await?;
+        self.node_mut(ino)?.packed = Some(e);
+        self.dirty.insert(ino);
+        // A failure leaves the object to the next open's orphan pass.
+        let _ = self.content.remove(ino).await;
+        Ok(())
+    }
+
+    /// Appends `ino`'s `data` to the pack appended to, or to a new one when it is full.
+    async fn append_extent(&mut self, ino: Ino, data: &[u8]) -> R<Extent> {
+        let rec = pack::extent(ino, data);
+        let (n, at) = match self.pack {
+            Some((n, at)) if at + rec.len() as u64 <= self.pack_size => (n, at),
+            _ => {
+                let n = self.pack_next;
+                self.content.pack_create(n, self.pack_size).await?;
+                self.content.pack_write(n, 0, &pack::header(n)).await?;
+                self.pack_next = n + 1;
+                (n, PACK_HEADER)
+            }
+        };
+        self.content.pack_write(n, at, &rec).await?;
+        self.pack = Some((n, at + rec.len() as u64));
+        self.pack_dirty.insert(n);
+        Ok(Extent {
+            pack: n,
+            off: at + EXTENT_HEADER,
+            len: data.len() as u32,
+        })
+    }
+
+    async fn flush_pack(&mut self, n: u32) -> R<()> {
+        self.content.pack_flush(n).await?;
+        self.pack_dirty.remove(&n);
+        Ok(())
+    }
+
+    /// A packed file about to change gets an object of its own again, with its contents; its
+    /// extent is left behind (garbage, collected at open).
+    async fn unpack(&mut self, ino: Ino) -> R<()> {
+        let Some(e) = self.nodes[&ino].packed else {
+            return Ok(());
+        };
+        let mut data = vec![0u8; e.len as usize];
+        let got = self
+            .content
+            .pack_read(e.pack, e.off, &mut data)
+            .await?
+            .min(data.len());
+        data[got..].fill(0);
+        self.content.create(ino).await?;
+        if !data.is_empty() {
+            if let Err(err) = self.content.write(ino, 0, &data).await {
+                let _ = self.content.remove(ino).await;
+                return Err(err.into());
+            }
+        }
+        self.node_mut(ino)?.packed = None;
+        self.dirty.insert(ino);
+        Ok(())
+    }
+
+    /// Takes the store to version 2 (docs/design/workspace-packs.md §3): everything synced, its
+    /// snapshot as version 2's log, flushed; then the guard into version 1's files, the inactive
+    /// one first (a crash after it leaves the store at version 2, with that snapshot); only then
+    /// does anything go to version 2. A failure before the first guard is whole leaves the store
+    /// at version 1, as it was.
+    async fn switch_to_v2(&mut self) -> R<()> {
+        if self.log.version() == V2 {
+            return Ok(());
+        }
+        self.sync().await?;
+        let Some(mut v2) = self.alt.take() else {
+            return Err(Errno::EIO);
+        };
+        let snap = snapshot(&self.nodes);
+        let created = match LogPair::init(&mut v2, V2, FEATURE_PACKS, &snap).await {
+            Ok(len) => len,
+            Err(e) => {
+                self.alt = Some(v2);
+                return Err(e.into());
+            }
+        };
+        let active = self.log.active();
+        let g = guard();
+        for i in [1 - active, active] {
+            let f = &mut self.log.files_mut()[i];
+            let written = async {
+                f.truncate(0).await?;
+                f.write_at(0, &g).await?;
+                f.flush().await
+            }
+            .await;
+            if let Err(e) = written {
+                if i != active {
+                    // No guard yet: version 1 as it was; version 2's files go at the next open.
+                    self.alt = Some(v2);
+                    return Err(e.into());
+                }
+                // The inactive file holds the guard: the store is at version 2 from here on.
+                break;
+            }
+        }
+        let v1 = std::mem::replace(
+            &mut self.log,
+            LogPair::created(v2, V2, FEATURE_PACKS, created),
+        );
+        self.alt = Some(v1.into_files());
+        Ok(())
+    }
+
+    /// [`PackMode::Unpack`] at open: every packed file gets an object of its own again, all
+    /// synced; then the store goes back to version 1: version 1's files get its snapshot, the
+    /// first one first (the second still holds the guard until then, which keeps it at version
+    /// 2 if a crash comes in between), and version 2's files and the packs go.
+    async fn unpack_all(&mut self) -> R<()> {
+        let packed: Vec<Ino> = self
+            .nodes
+            .values()
+            .filter(|n| n.packed.is_some())
+            .map(|n| n.attr.ino)
+            .collect();
+        for ino in packed {
+            self.unpack(ino).await?;
+            self.content.flush(ino).await?;
+        }
+        self.sync().await?;
+        let mut v1 = self.alt.take().ok_or(Errno::EIO)?;
+        let snap = snapshot(&self.nodes);
+        let created = match LogPair::init(&mut v1, super::log::V1, 0, &snap).await {
+            Ok(len) => len,
+            Err(e) => {
+                self.alt = Some(v1);
+                return Err(e.into());
+            }
+        };
+        let v2 = std::mem::replace(
+            &mut self.log,
+            LogPair::created(v1, super::log::V1, 0, created),
+        );
+        let mut v2 = v2.into_files();
+        for f in v2.iter_mut() {
+            f.truncate(0).await?;
+            f.flush().await?;
+        }
+        self.alt = Some(v2);
+        for n in self.content.pack_list().await? {
+            self.content.pack_remove(n).await?;
+        }
+        self.pack = None;
+        self.pack_next = 1;
+        self.pack_dirty.clear();
+        Ok(())
+    }
+
+    /// At open, at version 2: packs no file points into go; one less than half used by files
+    /// has their contents appended to the pack appended to (or a new one), logged, and then
+    /// goes. Appends continue in the last pack that has files, past its last one.
+    async fn collect_packs(&mut self) -> R<()> {
+        let mut live: BTreeMap<u32, Vec<(Ino, Extent)>> = BTreeMap::new();
+        for n in self.nodes.values() {
+            if let Some(e) = n.packed {
+                live.entry(e.pack).or_default().push((n.attr.ino, e));
+            }
+        }
+        let used = |v: &[(Ino, Extent)]| v.iter().map(|(_, e)| e.len as u64).sum::<u64>();
+        let end = |v: &[(Ino, Extent)]| {
+            v.iter()
+                .map(|(_, e)| (e.off + e.len as u64).next_multiple_of(8))
+                .max()
+                .unwrap_or(PACK_HEADER)
+        };
+        let last = live.keys().last().copied();
+        if let Some(n) = last {
+            self.pack = Some((n, end(&live[&n])));
+        }
+        let mut gone = Vec::new();
+        for n in self.content.pack_list().await? {
+            match live.get(&n) {
+                None => gone.push(n),
+                // (a pack costs its whole size of the quota on WebKit, used or not)
+                Some(v) if Some(n) != last && used(v) < self.pack_size / 2 => {
+                    let mut moved = Vec::new();
+                    for &(ino, e) in v {
+                        let mut data = vec![0u8; e.len as usize];
+                        let got = self.content.pack_read(n, e.off, &mut data).await?;
+                        let k = got.min(data.len());
+                        data[k..].fill(0);
+                        moved.push((ino, self.append_extent(ino, &data).await?));
+                    }
+                    for (ino, e) in moved {
+                        self.node_mut(ino)?.packed = Some(e);
+                        self.dirty.insert(ino);
+                    }
+                    gone.push(n);
+                }
+                Some(_) => {}
+            }
+        }
+        if !gone.is_empty() {
+            self.sync().await?;
+            for n in gone {
+                self.content.pack_remove(n).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The content store, version 1's log files, version 2's (when opened with
+    /// [`Workspace::open_v2`]) and the options.
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts_v2(self) -> (C, [L; 2], Option<[L; 2]>, WorkspaceOptions) {
+        let v2 = self.log.version() == V2;
+        let active = self.log.into_files();
+        match (v2, self.alt) {
+            (true, Some(v1)) => (self.content, v1, Some(active), self.opts),
+            (_, alt) => (self.content, active, alt, self.opts),
+        }
     }
 
     /// Regular files whose contents live in the content store: `(inode, size)`, by inode. With
@@ -1358,6 +1764,7 @@ fn new_node(ino: Ino, kind: Kind, perm: u32, uid: u32, gid: u32, now: Timespec) 
         parent: 0,
         name: Vec::new(),
         inline: None,
+        packed: None,
         pins: 0,
     }
 }

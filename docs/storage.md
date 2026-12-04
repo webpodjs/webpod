@@ -51,6 +51,7 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
 | `webpod-chunks/<hh>/<sha256>` | base image chunks, shared by all images and pods |
 | `webpod-snapshots/<pod_id>/` | the pod's snapshots: `index`, `manifests/<id>` (and `chunks/<sha256>` of pods from before) |
 | `webpod-snapshot-chunks/<hh>/<sha256>` | snapshot chunks (data disk, workspace, RAM, device state), shared by all pods |
+| `webpod-ws/<pod_id>/` (`webpod-home/<pod_id>/`: a host share) | the workspace: its metadata log `meta.a`, `meta.b`, and `blobs/<ino>`, one object per file past the inline limit; with packs (`workspace.packs`, docs/design/workspace-packs.md) the log in `meta2.a`, `meta2.b`, the guard in `meta.*` and small files in `packs/<n>` |
 
 Browsers count an OPFS file at its full length against the quota, whatever was written into it,
 and mkfs.ext4 writes up to the end of the disk: a disk in one sparse file costs its whole size as

@@ -7,7 +7,7 @@
 use super::content::ContentStore;
 use super::errno::Errno;
 use super::fs::{Workspace, WorkspaceOptions};
-use super::log::{LogFile, LogPair, read_record, record};
+use super::log::{LogFile, LogPair, V1, read_record, record};
 use super::node::Ino;
 use crate::snapshot::{BlobStore, ChunkSink, ChunkSource};
 
@@ -21,7 +21,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// would see).
     pub async fn dump<S: BlobStore>(&mut self, sink: &mut ChunkSink<'_, S>) -> R<()> {
         self.sync().await?;
-        let meta = record(&self.snapshot_ops());
+        // (version 1's ops: a packed file's bytes are in the stream as any other's)
+        let meta = record(&self.snapshot_ops_v1());
         sink.write(MAGIC).await?;
         sink.write(&1u32.to_le_bytes()).await?;
         sink.write(&(meta.len() as u64).to_le_bytes()).await?;
@@ -46,8 +47,21 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Rebuilds a workspace from a dump, replacing whatever `content` and `logs` held. `pins`:
     /// the inodes a resumed 9P session holds open (`P9Server::pinned`), kept even if unlinked.
     pub async fn restore<S: BlobStore>(
-        mut content: C,
+        content: C,
         logs: [L; 2],
+        opts: WorkspaceOptions,
+        src: &mut ChunkSource<'_, S>,
+        pins: &[Ino],
+    ) -> R<Self> {
+        Self::restore_v2(content, logs, None, opts, src, pins).await
+    }
+
+    /// [`Workspace::restore`] of a store with version 2's files too (`v2`, [`Workspace::open_v2`]):
+    /// the store is version 1 afterwards (the guard and version 2's files, its packs, gone).
+    pub async fn restore_v2<S: BlobStore>(
+        mut content: C,
+        mut logs: [L; 2],
+        mut v2: Option<[L; 2]>,
         opts: WorkspaceOptions,
         src: &mut ChunkSource<'_, S>,
         pins: &[Ino],
@@ -67,6 +81,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         for ino in content.list().await? {
             content.remove(ino).await?;
         }
+        for n in content.pack_list().await? {
+            content.pack_remove(n).await?;
+        }
         let mut buf = vec![0u8; PIECE];
         loop {
             let ino: Ino = src.read_u64().await?;
@@ -83,9 +100,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
             content.flush(ino).await?;
         }
-        let (mut log, _) = LogPair::open(logs).await?;
-        log.compact(&ops).await?;
-        Workspace::open_pinned(content, log.into_files(), opts, pins).await
+        // A new version 1 log, whatever the files held (the guard too); version 2's emptied after.
+        LogPair::init(&mut logs, V1, 0, &ops).await?;
+        if let Some(v2) = v2.as_mut() {
+            for f in v2.iter_mut() {
+                f.truncate(0).await?;
+                f.flush().await?;
+            }
+        }
+        Workspace::open_v2_pinned(content, logs, v2, opts, pins).await
     }
 }
 

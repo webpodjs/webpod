@@ -5,9 +5,10 @@
 //! | Offset | Field |
 //! |---|---|
 //! | 0 | magic `"WPWS"` |
-//! | 4 | u32 version = 1 |
+//! | 4 | u32 version: 1, or 2 (a workspace with packs, docs/design/workspace-packs.md) |
 //! | 8 | u64 generation |
-//! | 16 | 16 reserved bytes |
+//! | 16 | version 2: u64 features (bit 0: packs); version 1: reserved |
+//! | 24 | 8 reserved bytes |
 //! | 32 | records |
 //!
 //! and each record is `u32 len | u32 crc32(payload) | payload`, the payload being one
@@ -20,15 +21,26 @@
 //! **Compaction** writes a snapshot as generation `g + 1` into the inactive file, flushes it, and
 //! only then switches appends to it and truncates the old one. A crash at any point leaves
 //! either the old or the new generation intact.
+//!
+//! **Versions**: a version 2 log (`meta2.a` / `meta2.b` in OPFS) may have packed files (`Put`
+//! tag 6); its version 1 files then hold the **guard** ([`guard`]), which releases that read only
+//! version 1 (0.3.0 and before) refuse with EIO without changing anything. A log of a version or
+//! with a feature this code does not know is refused, not taken for an empty store.
 
 use std::collections::BTreeMap;
 
 use super::attr::{Attr, Kind, Timespec};
-use super::node::{Ino, Node};
+use super::node::{Extent, Ino, Node};
 use crate::error::{Error, Result};
 
 const MAGIC: &[u8; 4] = b"WPWS";
-const VERSION: u32 = 1;
+pub(crate) const V1: u32 = 1;
+pub(crate) const V2: u32 = 2;
+/// Version 2 feature: packed files.
+pub(crate) const FEATURE_PACKS: u64 = 1;
+const KNOWN_FEATURES: u64 = FEATURE_PACKS;
+/// The guard's generation: higher than any a log reaches, so a version 1 reader takes it.
+const GUARD_GENERATION: u64 = u64::MAX;
 const HEADER: usize = 32;
 
 /// A file holding one half of the metadata log (an OPFS file in the browser).
@@ -96,34 +108,53 @@ pub(crate) struct LogPair<L> {
     len: u64,
     /// Length of the active file right after its snapshot.
     snapshot_len: u64,
+    /// Written in the header by compaction: [`V1`] or [`V2`], and version 2's features.
+    version: u32,
+    features: u64,
+    /// The pair holds the guard (a version 2 log is elsewhere): not to be appended to.
+    guarded: bool,
 }
 
 impl<L: LogFile> LogPair<L> {
     /// Opens the pair, returning it and the transactions to replay (snapshot first). An empty
     /// list means a fresh store: the caller must [`LogPair::compact`] before appending.
+    ///
+    /// A pair holding the guard opens with [`LogPair::guarded`] set (and the guard's snapshot,
+    /// which is no store). A file of a version or with features this code does not know is an
+    /// error.
     pub async fn open(mut files: [L; 2]) -> Result<(Self, Vec<Vec<Op>>)> {
         let mut best: Option<(usize, Parsed)> = None;
         for (i, f) in files.iter_mut().enumerate() {
             let data = f.read_all().await?;
-            if let Some(p) = parse(&data) {
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, b)| p.generation > b.generation)
-                {
-                    best = Some((i, p));
+            match parse(&data) {
+                Parse::Missing => {}
+                Parse::Unsupported(why) => return Err(Error::Io(why)),
+                Parse::Log(p) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, b)| p.generation > b.generation)
+                    {
+                        best = Some((i, p));
+                    }
                 }
             }
         }
         match best {
             Some((active, p)) => {
+                let guarded = p.generation == GUARD_GENERATION;
                 // Cut a torn tail so later appends do not follow garbage.
-                files[active].truncate(p.len).await?;
+                if !guarded {
+                    files[active].truncate(p.len).await?;
+                }
                 let log = Self {
                     files,
                     active,
                     generation: p.generation,
                     len: p.len,
                     snapshot_len: p.snapshot_len,
+                    version: p.version,
+                    features: p.features,
+                    guarded,
                 };
                 Ok((log, p.txns))
             }
@@ -134,14 +165,64 @@ impl<L: LogFile> LogPair<L> {
                     generation: 0,
                     len: 0,
                     snapshot_len: 0,
+                    version: V1,
+                    features: 0,
+                    guarded: false,
                 },
                 Vec::new(),
             )),
         }
     }
 
+    /// Writes a new log of `version` (and `features`) into `files`, whatever they held:
+    /// `snapshot` as generation 1 in the first, flushed, and only then the second emptied (it may
+    /// hold the guard until then: the switch back to version 1). Returns the first's length, for
+    /// [`LogPair::created`].
+    pub async fn init(
+        files: &mut [L; 2],
+        version: u32,
+        features: u64,
+        snapshot: &[Op],
+    ) -> Result<u64> {
+        let data = file_bytes(version, 1, features, snapshot);
+        files[0].truncate(0).await?;
+        files[0].write_at(0, &data).await?;
+        files[0].flush().await?;
+        files[1].truncate(0).await?;
+        files[1].flush().await?;
+        Ok(data.len() as u64)
+    }
+
+    /// The pair [`LogPair::init`] wrote, `len` its first file's length.
+    pub fn created(files: [L; 2], version: u32, features: u64, len: u64) -> Self {
+        Self {
+            files,
+            active: 0,
+            generation: 1,
+            len,
+            snapshot_len: len,
+            version,
+            features,
+            guarded: false,
+        }
+    }
+
+    /// The file appended to.
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    /// Whether the pair holds the guard ([`guard`]).
+    pub fn guarded(&self) -> bool {
+        self.guarded
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
     pub async fn append(&mut self, ops: &[Op]) -> Result<()> {
-        if self.len == 0 {
+        if self.len == 0 || self.guarded {
             return Err(Error::Io("metadata log not initialised".into()));
         }
         let rec = record(ops);
@@ -163,13 +244,12 @@ impl<L: LogFile> LogPair<L> {
     /// Replaces the log by `snapshot` (ops recreating the whole store) as a new generation.
     pub async fn compact(&mut self, snapshot: &[Op]) -> Result<()> {
         let next = 1 - self.active;
-        let generation = self.generation + 1;
-        let mut data = Vec::with_capacity(HEADER);
-        data.extend_from_slice(MAGIC);
-        data.extend_from_slice(&VERSION.to_le_bytes());
-        data.extend_from_slice(&generation.to_le_bytes());
-        data.extend_from_slice(&[0; 16]);
-        data.extend_from_slice(&record(snapshot));
+        let generation = self
+            .generation
+            .checked_add(1)
+            .filter(|&g| g < GUARD_GENERATION && !self.guarded)
+            .ok_or_else(|| Error::Io("metadata log: the guard is not a log to compact".into()))?;
+        let data = file_bytes(self.version, generation, self.features, snapshot);
         let f = &mut self.files[next];
         f.truncate(0).await?;
         f.write_at(0, &data).await?;
@@ -190,20 +270,93 @@ impl<L: LogFile> LogPair<L> {
     }
 }
 
+/// A whole log file: the header and `snapshot` as its first record.
+fn file_bytes(version: u32, generation: u64, features: u64, snapshot: &[Op]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(HEADER);
+    data.extend_from_slice(MAGIC);
+    data.extend_from_slice(&version.to_le_bytes());
+    data.extend_from_slice(&generation.to_le_bytes());
+    data.extend_from_slice(&if version == V1 { 0 } else { features }.to_le_bytes());
+    data.extend_from_slice(&[0; 8]);
+    data.extend_from_slice(&record(snapshot));
+    data
+}
+
+/// The guard (docs/design/workspace-packs.md §2.3): a version 1 log file whose root (inode 1)
+/// is a regular file. Releases that read version 1 only take it (its generation is the highest
+/// there is) and refuse the store with EIO before changing anything in it.
+pub(crate) fn guard() -> Vec<u8> {
+    let t = Timespec::default();
+    let root = Node {
+        attr: Attr {
+            ino: 1,
+            kind: Kind::File,
+            perm: 0,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            size: 0,
+            rdev: 0,
+            atime: t,
+            mtime: t,
+            ctime: t,
+        },
+        xattrs: [(
+            b"user.webpod.format".to_vec(),
+            b"workspace v2 (packs): open it with a WebPod release that knows it, or its workspace option packs: false".to_vec(),
+        )]
+        .into(),
+        target: vec![],
+        entries: BTreeMap::new(),
+        parent: 1,
+        name: vec![],
+        inline: None,
+        packed: None,
+        pins: 0,
+    };
+    file_bytes(V1, GUARD_GENERATION, 0, &[Op::Put(Box::new(root))])
+}
+
 struct Parsed {
     generation: u64,
+    version: u32,
+    features: u64,
     txns: Vec<Vec<Op>>,
     /// Length up to the end of the last intact record.
     len: u64,
     snapshot_len: u64,
 }
 
-/// Parses a log file; `None` if the header or the snapshot record is missing or corrupt.
-fn parse(data: &[u8]) -> Option<Parsed> {
-    if data.len() < HEADER || &data[0..4] != MAGIC || u32_at(data, 4)? != VERSION {
-        return None;
+enum Parse {
+    /// No header or no intact snapshot record: an empty file, or a torn first write.
+    Missing,
+    /// A log this code cannot read (a later release's): refused, not taken for an empty one.
+    Unsupported(String),
+    Log(Parsed),
+}
+
+/// Parses a log file.
+fn parse(data: &[u8]) -> Parse {
+    if data.len() < HEADER || &data[0..4] != MAGIC {
+        return Parse::Missing;
     }
-    let generation = u64::from_le_bytes(data[8..16].try_into().ok()?);
+    let version = u32_at(data, 4).unwrap_or(0);
+    let features = if version == V2 {
+        u64::from_le_bytes(data[16..24].try_into().expect("8 bytes"))
+    } else {
+        0
+    };
+    if version != V1 && version != V2 {
+        return Parse::Unsupported(format!(
+            "metadata log version {version}: a later WebPod release's"
+        ));
+    }
+    if features & !KNOWN_FEATURES != 0 {
+        return Parse::Unsupported(format!(
+            "metadata log features {features:#x}: a later WebPod release's"
+        ));
+    }
+    let generation = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
     let mut pos = HEADER;
     let mut txns = Vec::new();
     let mut snapshot_len = 0;
@@ -214,8 +367,13 @@ fn parse(data: &[u8]) -> Option<Parsed> {
             snapshot_len = pos as u64;
         }
     }
-    (!txns.is_empty()).then_some(Parsed {
+    if txns.is_empty() {
+        return Parse::Missing;
+    }
+    Parse::Log(Parsed {
         generation,
+        version,
+        features,
         txns,
         len: pos as u64,
         snapshot_len,
@@ -269,7 +427,11 @@ fn write_op(w: &mut Vec<u8>, op: &Op) {
     match op {
         Op::Put(n) => {
             let a = &n.attr;
-            w.push(if n.inline.is_some() { 5 } else { 1 });
+            w.push(match (&n.inline, &n.packed) {
+                (Some(_), _) => 5,
+                (None, Some(_)) => 6,
+                (None, None) => 1,
+            });
             w.extend_from_slice(&a.ino.to_le_bytes());
             w.push(a.kind as u8);
             for v in [a.perm, a.uid, a.gid, a.nlink] {
@@ -290,6 +452,10 @@ fn write_op(w: &mut Vec<u8>, op: &Op) {
             }
             if let Some(data) = &n.inline {
                 put_bytes(w, data);
+            } else if let Some(e) = &n.packed {
+                w.extend_from_slice(&e.pack.to_le_bytes());
+                w.extend_from_slice(&e.off.to_le_bytes());
+                w.extend_from_slice(&e.len.to_le_bytes());
             }
         }
         Op::Del(ino) => {
@@ -343,7 +509,7 @@ impl Reader<'_> {
     }
     fn op(&mut self) -> Option<Op> {
         Some(match self.u8()? {
-            tag @ (1 | 5) => {
+            tag @ (1 | 5 | 6) => {
                 let ino = self.u64()?;
                 let kind = Kind::from_u8(self.u8()?)?;
                 let (perm, uid, gid, nlink) = (self.u32()?, self.u32()?, self.u32()?, self.u32()?);
@@ -371,6 +537,15 @@ impl Reader<'_> {
                     xattrs.insert(k, self.bytes()?);
                 }
                 let inline = if tag == 5 { Some(self.bytes()?) } else { None };
+                let packed = if tag == 6 {
+                    Some(Extent {
+                        pack: self.u32()?,
+                        off: self.u64()?,
+                        len: self.u32()?,
+                    })
+                } else {
+                    None
+                };
                 Op::Put(Box::new(Node {
                     attr,
                     xattrs,
@@ -379,6 +554,7 @@ impl Reader<'_> {
                     parent,
                     name,
                     inline,
+                    packed,
                     pins: 0,
                 }))
             }
@@ -427,6 +603,7 @@ mod tests {
             parent: 0,
             name: vec![],
             inline: None,
+            packed: None,
             pins: 0,
         }
     }

@@ -4,8 +4,8 @@ webpod, 2026-12-04, for 0.3.x. [opfs-quota.md](opfs-quota.md) §5.3 proposed pac
 files: WebKit charges every OPFS file a sync access handle (SAH) wrote at least 1 MiB of the origin's quota, which on
 iOS 18 (no `createWritable`) is every content object, and on Safari 27 / iOS 26 every object written again after its
 creation. This page settles what §5.3 left open before any code: the on-disk format, how a release tells it apart,
-how a workspace gets there, and what an older release does when it opens one (a rollback). Nothing here is
-implemented; §6 lists what needs deciding.
+how a workspace gets there, and what an older release does when it opens one (a rollback). §6 has otter's
+decisions; §7 what is implemented (`feat/t367-packs`) and measured.
 
 ## 1. The constraint: what 0.3.0 does with a workspace it does not know
 
@@ -35,18 +35,21 @@ version 1, and nothing else:
 ### 2.1 Packs
 
 - `<store>/<pod>/packs/<n>`, `n` from 1. A pack starts with a 32-byte header: `"WPPK"`, u32 version 1, u32 `n`, 20
-  reserved bytes. Then extents, each `u64 ino | u64 seq | u32 len | u32 crc32(data) | data`, padded to 8 bytes:
-  self-describing, so that a pack can be checked, and the extents rebuilt from the packs alone if a log is lost
-  (`seq`, a store-wide counter kept in the log, orders two extents of one inode).
-- One pack is open for appends at a time, up to 64 MiB (`PACK_SIZE`), presized at creation with `truncate(PACK_SIZE - 1)`
-  (opfs-quota.md §5.2: WebKit then reserves 64 MiB once, not 128 when the last write reaches its end). Its append
-  position is in the log; bytes past it are unused.
-- **What goes in:** a regular file whose contents at its close are past the inline limit (or the inline budget) and at
-  most 256 KiB (`PACK_MAX`), written whole: the FS Worker already holds a new object's bytes until its close on
-  WebKit (`Creating`). A packed file written again is read into that buffer and appended again at its close (its old
-  extent becomes garbage); one that grows past `PACK_MAX` gets an object of its own. Larger files: `blobs/` as today.
-- **Garbage:** a pack whose live extents are less than half of it has them appended to the open pack and is removed,
-  at open (WebKit gives back nothing removed while the page lives). At most twice the live bytes.
+  reserved bytes. Then extents, each `u64 ino | u32 len | u32 crc32(data) | data`, padded to 8 bytes: self-describing,
+  so that a pack can be checked on its own.
+- One pack is appended to at a time, up to 64 MiB (`PACK_SIZE`), written through a sync access handle and not
+  presized: WebKit charges it the next power of two above its last byte, at most twice what it holds, and 64 MiB when
+  full (an extent that would pass 64 MiB starts the next pack, so the last byte stays below it). Appends continue,
+  after a restart, past the last extent a file points to in the last pack; bytes beyond it are unused.
+- **What goes in:** a regular file whose contents at its last 9P close (the guest's, a host process's) are past the
+  inline limit (or the inline budget) and at most 256 KiB (`PACK_MAX`), written whole: the FS Worker already holds a
+  new object's bytes until its close on WebKit (`Creating`), and its object is then never made. A packed file written
+  again (or truncated) gets an object again, with its contents, and goes back into the pack at its close (its old
+  extent becomes garbage); one that grows past `PACK_MAX` keeps its object. Larger files: `blobs/` as today. The
+  page's writes (`pod.fs`) close no 9P file: they keep objects.
+- **Garbage:** at open, a pack no file points into is removed, and one other than the last whose files hold less than
+  half of `PACK_SIZE` has them appended to the last one (or a new one), logged, and is then removed (WebKit gives back
+  nothing removed while the page lives).
 - **Where:** WebKit at first (`packs: "auto"`), where the quota is per SAH file. Chromium and Firefox charge bytes;
   fewer OPFS files would make creation faster there too, but that is a separate measurement.
 
@@ -112,11 +115,31 @@ missing").
   release opens them with every file; with `packs: false` in B, C opens them all. `mx`: the old tab's takeover is EIO,
   the files intact.
 
-## 6. To decide
+## 6. Decided
 
-1. Extents in the metadata log, version 2 (recommended), or a pack index of their own (§2.2).
-2. Older releases refuse a packed pod with EIO, the guard (recommended: the only outcome that loses nothing, §1), and
-   whether `packs: false` (back to version 1) ships with the first release that packs.
-3. WebKit only at first, or every browser (§2.1).
-4. Which release: a pod a release with packs touched cannot go back to 0.3.0 without `packs: false` or an export, a
-   change users see on a rollback; 0.3.x with the note, or 0.4.0.
+1. Extents in the metadata log, version 2; no pack index of their own (§2.2).
+2. Older releases refuse a packed pod with EIO, the guard (§2.3), and `packs: false` (back to version 1) ships with the
+   first release that packs. 0.3.0 cannot say more than `EIO: <pod>`: the release notes and upgrade-0.3.md say what it
+   means and what to do.
+3. WebKit only: `packs: true` makes no pack in Chromium and Firefox, which charge bytes.
+4. Off by default, `workspace: { packs: true }` opts in, in 0.3.x; when it is on by default on WebKit is decided at a
+   release, with the user.
+
+## 7. Implemented (`feat/t367-packs`)
+
+- `webpod-fs`: `workspace/log.rs` (versions 1 and 2, features, the guard, a later version refused rather than taken
+  for an empty store, `LogPair::init`), `workspace/pack.rs` (the format), `workspace/fs.rs` (`PackMode`,
+  `Workspace::open_v2` and its switches, packing at the last close, `unpack`, `unpack_all`, `collect_packs`), the
+  content store's pack calls (`MemoryContent::with_packs`; `OpfsContent::with_packs`: `packs/` and its sync access
+  handles, made at the first pack), version 2's log files made when first written (`LazyOpfsLogFile`); dumps (pod
+  snapshots) as version 1, a restore at version 1.
+- FS Worker: `init.workspace.packs` (`true`: `"on"` on WebKit, `"off"` elsewhere; `false`: `"unpack"`), for the
+  workspace and the host shares (`webpod-home`), and a tab that takes the workspace over.
+- Tests: `cargo test -p webpod-fs` (`workspace/pack_tests.rs`: packing and a restart and a crash, version 1 until a
+  file is packed, the guard against version 1's open (EIO, nothing changed), a switch cut short both ways, a packed
+  file written again, truncated and grown past `PACK_MAX`, `packs: false` then version 1's open, compaction, a dump
+  restored, a later version refused); the FS Worker's browser test (`packs()` in `test/page.js`).
+- Measured (Linux WebKit 27.2, a persistent profile, 40 files of 40000 bytes through 9P): without `createWritable`
+  (`test/ios18-worker.js`, as iOS 18) as objects 42 MiB of the quota, in a pack 5 MiB; written again in place, 2 MiB
+  more in a pack.
+- Not yet: the upgrade check's phases (§5) and the release notes' paragraph.
