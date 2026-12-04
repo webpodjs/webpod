@@ -466,7 +466,8 @@ wasm. Its output is the native release's (the recipe's tests: 26 cases, docx, OD
   fail (`runInteractiveProcess: unsupported operation`). No network: remote resources are not fetched (a warning).
   No `pandoc server` or `pandoc lua` (`Features: -server -lua`).
 - A small document takes 0.2–0.4 s a run (natively 0.05 s); the first run in a page compiles its 63 MB module, 0.7 s
-  more in Chromium, 1.1 s in Firefox, 1.3 s in WebKit. Its memory: 45–115 MB for documents of some pages.
+  more in Chromium, 1.1 s in Firefox, 1.3 s in WebKit, whose page takes about 600 MB more while it compiles
+  (Chromium's about 130 MB). Its memory: 45–115 MB for documents of some pages.
 - In the guest only the image's own pandoc runs (`apk add pandoc-cli`), else `pandoc` exits 127.
 
 ## Where a command runs
