@@ -57,6 +57,11 @@ export const atomicsWaitGC = function wait(typedArray, index, value, timeout) { 
 // A WASIX program's thread (wasi-worker.js): its signals, looked at after each wait of a pipe's reader or writer
 // here, in slices of HOOK_SLICE_MS while it is set; the hook may end the wait by throwing (EINTR). Not set elsewhere.
 const HOOK_SLICE_MS = 50;
+// The writer's close leaves [0] as it was, which a reader waits on (the reader's close [1], which a writer waits on): a
+// reader that looked at the flag just before the close and waits just after its notify slept for good (Chromium's
+// wasi-stdin-children, a child's stdin ended right after its last write; 26 in 20000 such ends in node). So a wait is
+// in slices of CLOSE_SLICE_MS, the flag looked at again after each.
+const CLOSE_SLICE_MS = 100;
 let waitHook = null;
 export const setWaitHook = (fn) => { waitHook = fn; };
 
@@ -64,13 +69,17 @@ export class PipeReader {
   constructor(sab) { Object.assign(this, view(sab)); }
   available() { return used(this.i); }
   closed() { return Atomics.load(this.i, 2) !== 0; }
-  /** Waits until data or EOF, at most ms (Infinity: no limit); true if readable now. */
+  /** Waits until data or EOF, at most ms (Infinity: no limit; with a hook, one slice); true if readable now. */
   wait(ms) {
-    const w = Atomics.load(this.i, 0);
-    if (this.available() > 0 || this.closed()) return true;
-    waitGC(this.i, 0, w, waitHook ? Math.min(ms, HOOK_SLICE_MS) : ms);
-    waitHook?.();
-    return this.available() > 0 || this.closed();
+    for (const end = now() + ms; ; ) {
+      const w = Atomics.load(this.i, 0);
+      if (this.available() > 0 || this.closed()) return true;
+      const left = end - now();
+      if (left <= 0) return false;
+      waitGC(this.i, 0, w, Math.min(left, waitHook ? HOOK_SLICE_MS : CLOSE_SLICE_MS));
+      if (waitHook) { waitHook(); return this.available() > 0 || this.closed(); }
+      if (isWebKit) letGCRun();
+    }
   }
   /** Reads into buf; blocks unless nonblock. Returns bytes read, 0 at EOF, -1 when it would block. */
   read(buf, nonblock = false) {
@@ -139,13 +148,17 @@ export class PipeWriter {
   /** Bytes it can take now. */
   free() { return this.cap - used(this.i); }
   readerClosed() { return Atomics.load(this.i, 3) !== 0; }
-  /** Waits until there is room or the reader is gone, at most ms; true if a write would not wait now. */
+  /** Waits until there is room or the reader is gone, at most ms (with a hook, one slice); true if a write would not wait now. */
   waitRoom(ms) {
-    const r = Atomics.load(this.i, 1);
-    if (this.free() > 0 || this.readerClosed()) return true;
-    waitGC(this.i, 1, r, waitHook ? Math.min(ms, HOOK_SLICE_MS) : ms);
-    waitHook?.();
-    return this.free() > 0 || this.readerClosed();
+    for (const end = now() + ms; ; ) {
+      const r = Atomics.load(this.i, 1);
+      if (this.free() > 0 || this.readerClosed()) return true;
+      const left = end - now();
+      if (left <= 0) return false;
+      waitGC(this.i, 1, r, Math.min(left, waitHook ? HOOK_SLICE_MS : CLOSE_SLICE_MS));
+      if (waitHook) { waitHook(); return this.free() > 0 || this.readerClosed(); }
+      if (isWebKit) letGCRun();
+    }
   }
   /**
    * Writes data from this thread (a WASI program's write): all of it, waiting for room, or with nonblock what fits.

@@ -689,6 +689,13 @@ every commit.
   terminated before it ran exits with 0, as node's, and no longer starts later: the SDK started one whose end came while
   its Worker still booted, which then held a `maxThreads` slot until its process ended.
 
+- **Host processes: a read of stdin no longer waits for good after the end of its pipe**: a process
+  that had read all of its stdin and looked for more just as its writer ended it slept on (the end does not change
+  the word the wait looks at, and its wake-up came before the wait), now at most 100 ms: a child that reads its stdin
+  synchronously (`fs.readSync(0)`, node:wasi, a WASI program), ended right after its last write
+  (`child.stdin.end(data)`), sometimes never exited (Chromium's wasi-stdin-children; 26 such ends in 20000 in node). A
+  write that waits for room and the reader's close, the same.
+
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
   `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel
