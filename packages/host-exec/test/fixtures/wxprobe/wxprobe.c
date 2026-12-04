@@ -23,8 +23,9 @@
  *                          thread-term (dies of SIGTERM raised in a thread: the runner's proc_raise). With wasix-lite's
  *                          pipes, processes and signals: thread-pipe, thread-spawn, thread-signal, thread-kill (a child
  *                          of wxprobe's, child-kill, signals it), thread-wait-signal (one while the main thread waits in
- *                          sem_wait, in pthread_join): print, exit 0; thread-wait-term, thread-wait-kill (die of SIGTERM,
- *                          SIGKILL from a child while the main thread waits in pthread_join).
+ *                          sem_wait, in pthread_join), thread-wait-timed (sem_timedwait and pthread_cond_timedwait over
+ *                          several of libwebpod-wasix's slices): print, exit 0; thread-wait-term, thread-wait-kill (die of
+ *                          SIGTERM, SIGKILL from a child while the main thread waits in pthread_join).
  * Errors are printed by name (WASI's errno numbers are not Linux's). It runs in a directory of its own (it writes
  * files there: wx-*). */
 #define _GNU_SOURCE
@@ -2281,6 +2282,70 @@ static int wait_end(int sig) {
 }
 static int t_thread_wait_term(void) { return wait_end(SIGTERM); }
 static int t_thread_wait_kill(void) { return wait_end(SIGKILL); }
+/* timed waits over several slices: their time up (ETIMEDOUT, not before it nor a slice after), or woken by another
+ * thread in the middle of a slice (at once) */
+static struct timespec in_ms(int ms) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += ms / 1000;
+  ts.tv_nsec += (ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) ts.tv_sec++, ts.tv_nsec -= 1000000000L;
+  return ts;
+}
+static pthread_mutex_t timed_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t timed_cv = PTHREAD_COND_INITIALIZER;
+static int timed_flag;
+static void *t_post_later(void *a) {
+  msleep(150);
+  sem_post(a);
+  return NULL;
+}
+static void *t_signal_later(void *a) {
+  (void)a;
+  msleep(150);
+  pthread_mutex_lock(&timed_mu);
+  timed_flag = 1;
+  pthread_cond_signal(&timed_cv);
+  pthread_mutex_unlock(&timed_mu);
+  return NULL;
+}
+static int t_thread_wait_timed(void) {
+  sem_t s;
+  sem_init(&s, 0, 0);
+  struct timespec dl = in_ms(250);
+  long long t0 = now_ms();
+  errno = 0;
+  int r = sem_timedwait(&s, &dl);
+  const char *how = r ? ename(errno) : "0";
+  long long took = now_ms() - t0;
+  SAY("sem_timedwait of 250 ms, no post: %d %s, after 240 ms or more %d, before 400 ms %d\n", r, how, took >= 240, took < 400);
+  pthread_t t;
+  pthread_create(&t, NULL, t_post_later, &s);
+  dl = in_ms(1000);
+  t0 = now_ms();
+  r = sem_timedwait(&s, &dl);
+  took = now_ms() - t0;
+  pthread_join(t, NULL);
+  SAY("sem_timedwait of 1 s, a post at 150 ms: %d, before 250 ms %d\n", r, took < 250);
+  pthread_mutex_lock(&timed_mu);
+  dl = in_ms(250);
+  t0 = now_ms();
+  int e = pthread_cond_timedwait(&timed_cv, &timed_mu, &dl);
+  took = now_ms() - t0;
+  pthread_mutex_unlock(&timed_mu);
+  SAY("pthread_cond_timedwait of 250 ms, no signal: %s, after 240 ms or more %d, before 400 ms %d\n", ename(e), took >= 240, took < 400);
+  pthread_create(&t, NULL, t_signal_later, NULL);
+  pthread_mutex_lock(&timed_mu);
+  dl = in_ms(1000);
+  t0 = now_ms();
+  e = 0;
+  while (!timed_flag && !e) e = pthread_cond_timedwait(&timed_cv, &timed_mu, &dl);
+  took = now_ms() - t0;
+  pthread_mutex_unlock(&timed_mu);
+  pthread_join(t, NULL);
+  SAY("pthread_cond_timedwait of 1 s, a signal at 150 ms: %s, woken %d, before 250 ms %d\n", e ? ename(e) : "0", timed_flag, took < 250);
+  return 0;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -2303,7 +2368,7 @@ int main(int argc, char **argv) {
     {"thread-raise", t_thread_raise}, {"thread-exit", t_thread_exit}, {"thread-term", t_thread_term},
     {"thread-return", t_thread_return}, {"thread-pipe", t_thread_pipe}, {"thread-spawn", t_thread_spawn},
     {"thread-signal", t_thread_signal}, {"thread-kill", t_thread_kill}, {"thread-wait-signal", t_thread_wait_signal},
-    {"thread-wait-term", t_thread_wait_term}, {"thread-wait-kill", t_thread_wait_kill},
+    {"thread-wait-term", t_thread_wait_term}, {"thread-wait-kill", t_thread_wait_kill}, {"thread-wait-timed", t_thread_wait_timed},
 #endif
   };
   setvbuf(stdout, NULL, _IOLBF, 0);
