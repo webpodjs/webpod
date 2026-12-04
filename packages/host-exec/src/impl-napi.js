@@ -22,6 +22,8 @@ const LMDB_VERSIONS = /^(?:2\.5\.[0-5]|2\.8\.\d+|3\.[0-5]\.\d+)$/;
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
   const out = base(ctx, b, ref);
+  // For impl-worker.js: an emscripten glue's own Module (host.emGlue), the page's shared one.
+  ctx.wasmModuleOf = (path, read, hook) => wasmModuleOf(ctx, path, read, "", hook);
   const Module = () => ctx.requireBuiltin("internal/modules/cjs/loader").Module;
   const vfs = ctx.host.vfs;
   const td = new TextDecoder();
@@ -286,6 +288,7 @@ function wasmModuleOf(ctx, path, read, tag = "", hook = null) {
     const bytes = read(), sliced = gc?.(bytes, hook);
     // A rewrite this engine does not take (a wasm-gc.js bug): the module as it is, as without the rewrite.
     if (sliced) try { const m = new WebAssembly.Module(sliced); ctx.host.trace?.("wasm-gc", path + ": waits sliced"); return m; } catch (e) { ctx.host.trace?.("wasm-gc", path + ": " + e.message); }
+    ctx.host.trace?.("wasm-module", path + ": compiled");
     return new WebAssembly.Module(bytes);
   };
   if (!ctx.host.wasmModule) return compile();

@@ -35,10 +35,11 @@ const EM_PTHREAD = /\bENVIRONMENT_IS_PTHREAD=ENVIRONMENT_IS_WORKER&&worker_threa
 const EM_PORT = /\bparentPort\.on\("message",\(?(\w+)\)?=>(?:global(?:This)?\.)?onmessage\??\.?\(\{data:\1\}\)\)/;
 const EM_REQUIRES = new Set(["worker_threads", "fs", "path", "os", "crypto", "perf_hooks", "util", "tty", "@emnapi/runtime"]);
 const emLight = (source) => EM_PTHREAD.test(source) && EM_PORT.test(source) && [...source.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)].every((m) => EM_REQUIRES.has(m[1].replace(/^node:/, "")));
-// The glue's own compile of its wasm (instantiateSync), and the import its wasm may call between two slices of a wait
-// (wasm-gc.js gcWaits' hook): _emscripten_check_blocking_allowed, a check of debug builds the glue of a release build
-// makes an empty function, under its minified name in the import object getWasmImports makes ({a: wasmImports}).
-const EM_COMPILE = "new WebAssembly.Module(binary)";
+// The glue's own read and compile of its wasm (instantiateSync's; emscripten 3.1's and 4.0's), and the import its wasm
+// may call between two slices of a wait (wasm-gc.js gcWaits' hook): _emscripten_check_blocking_allowed, a check of debug
+// builds the glue of a release build makes an empty function, under its minified name in the import object
+// getWasmImports makes ({a: wasmImports}).
+const EM_INSTANTIATE = /var binary=getBinarySync\(file\);(var )?module=new WebAssembly\.Module\(binary\);/;
 const emHook = (source) => {
   if (!/\b_emscripten_check_blocking_allowed=\(\)=>\{\}/.test(source)) return null;
   const name = /[{,](\w+):_emscripten_check_blocking_allowed[,}]/.exec(source)?.[1], module = /\{(\w+):wasmImports\}/.exec(source)?.[1];
@@ -289,24 +290,29 @@ Object.assign(impls, {
       return s.w;
     };
     // The source of a CommonJS module this thread compiles that is an emscripten pthreads glue (impl-misc.js): light
-    // Workers started ahead; on WebKit, its own compile of its wasm (instantiateSync's) host mode's (EM_COMPILE), with
-    // the waits sliced (wasm-gc.js gcWaits, its hook emHook's; WEBPOD_WASM_GC=0: as it is). Returns the source, so edited.
+    // Workers started ahead; its own read and compile of its wasm (EM_INSTANTIATE, once in it) host mode's: the page's
+    // shared Module of the file, on WebKit with the waits sliced (wasm-gc.js gcWaits, its hook emHook's; WEBPOD_WASM_GC=0:
+    // as it is). Returns the source, so edited.
     host.emGlue = (source) => {
       if (!EM_PTHREAD.test(source) || !EM_PORT.test(source)) return source;
       if (!emGlue && host.env.WEBPOD_LIGHT_THREADS !== "0" && !String(self?.name ?? "").startsWith("em-pthread")) {
         emGlue = true;
         for (let i = 0; i < EM_AHEAD; i++) spare();
       }
+      if (source.match(new RegExp(EM_INSTANTIATE.source, "g"))?.length !== 1) return source;
       const hook = host.gcWaits && host.env.WEBPOD_WASM_GC !== "0" ? emHook(source) : null;
-      if (!hook || source.split(EM_COMPILE).length !== 2) return source;
-      return source.replace(EM_COMPILE, "globalThis[Symbol.for(\"webpod.em.module\")](binary," + JSON.stringify(hook.module) + "," + JSON.stringify(hook.name) + ")");
+      return source.replace(EM_INSTANTIATE, (all, v) => (v ?? "") + "module=globalThis[Symbol.for(\"webpod.em.module\")](()=>getBinarySync(file),file," + JSON.stringify(hook) + ");");
     };
     host.emHook = emHook;
-    // (a rewrite this engine does not take: the module as it is)
-    globalThis[Symbol.for("webpod.em.module")] = (bytes, module, name) => {
+    // An emscripten glue's Module (host.emGlue): the page's shared one of its file (impl-napi.js wasmModuleOf: by its
+    // path, size and mtime, and the hook; a rewrite this engine does not take, the module as it is), else (no such file,
+    // a compile that fails) its own, as the glue compiles it, its waits sliced still.
+    globalThis[Symbol.for("webpod.em.module")] = (read, file, hook) => {
+      try { return ctx.wasmModuleOf(String(file), read, hook); } catch (e) { host.trace("wasm-module", file + ": " + (e?.message ?? e)); }
+      const bytes = read();
       let sliced = null;
-      try { sliced = host.gcWaits?.(bytes, { module, name }); } catch {}
-      if (sliced) try { const m = new WebAssembly.Module(sliced); host.trace("wasm-gc", "an emscripten module's waits sliced (" + module + "." + name + ")"); return m; } catch (e) { host.trace("wasm-gc", "an emscripten module: " + e.message); }
+      try { sliced = hook ? host.gcWaits?.(bytes, hook) : null; } catch {}
+      if (sliced) try { return new WebAssembly.Module(sliced); } catch {}
       return new WebAssembly.Module(bytes);
     };
     // An emscripten pthread's script (EM_PTHREAD): its source, once a process; null for another one.
