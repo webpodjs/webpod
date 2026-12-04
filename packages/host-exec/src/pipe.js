@@ -43,16 +43,28 @@ export function waitGC(ta, index, value, ms = Infinity) {
   return r;
 }
 
+// The writer's close leaves [0] as it was, which a reader waits on: a reader that looked at the flag just before the
+// close and waits just after its notify slept for good (Chromium's wasi-stdin-children, a child's stdin ended
+// right after its last write; 26 in 20000 such ends in node). So a wait is in slices of CLOSE_SLICE_MS, the flag looked
+// at again after each.
+const CLOSE_SLICE_MS = 100;
+// The realm's, taken when the module loads (a program may replace performance).
+const now = performance.now.bind(performance);
+
 export class PipeReader {
   constructor(sab) { Object.assign(this, view(sab)); }
   available() { return used(this.i); }
   closed() { return Atomics.load(this.i, 2) !== 0; }
   /** Waits until data or EOF, at most ms (Infinity: no limit); true if readable now. */
   wait(ms) {
-    const w = Atomics.load(this.i, 0);
-    if (this.available() > 0 || this.closed()) return true;
-    waitGC(this.i, 0, w, ms);
-    return this.available() > 0 || this.closed();
+    for (const end = now() + ms; ; ) {
+      const w = Atomics.load(this.i, 0);
+      if (this.available() > 0 || this.closed()) return true;
+      const left = end - now();
+      if (left <= 0) return false;
+      waitGC(this.i, 0, w, Math.min(left, CLOSE_SLICE_MS));
+      if (isWebKit) letGCRun();
+    }
   }
   /** Reads into buf; blocks unless nonblock. Returns bytes read, 0 at EOF, -1 when it would block. */
   read(buf, nonblock = false) {

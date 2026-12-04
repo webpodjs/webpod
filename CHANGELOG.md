@@ -4,6 +4,16 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **Host processes: a read of stdin no longer waits for good after the end of its pipe**: a process
+  that had read all of its stdin and looked for more just as its writer ended it slept on (the end does not change
+  the word the wait looks at, and its wake-up came before the wait), now at most 100 ms: a child that reads its stdin
+  synchronously (`fs.readSync(0)`, node:wasi, a WASI program), ended right after its last write
+  (`child.stdin.end(data)`), sometimes never exited (Chromium's wasi-stdin-children; 26 such ends in 20000 in node).
+
 ## v0.2.6 (2026-12-03)
 
 A fix release for memory. In Chromium, a page that had started about 900 host processes (a shell's
