@@ -10,17 +10,18 @@
 #   tree         the checkout's own tests: cargo test, clippy (native, wasm32) and fmt of webpod-fs and webpod-net; abi,
 #                SDK and host-exec unit tests (builds the checkout first unless GATE_SKIP_BUILD=1); and whether the
 #                assets' SDK, Workers and host-exec are this build's, file for file (said, not judged)
-#   harness      host-exec's browser harness (test/run.mjs) in the browsers, --native, --net, --native --net
-#   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1)
-#   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
-#                and net Workers, SDK and host-exec; Pyodide staged for pyodide-pod (scripts/stage-pyodide.sh); every
-#                spec but nodefast's, and but the published boot snapshot case (bsnap)
-#   nodefast     the specs that need node in the guest, node-fast as images/base: guest-arith, pod-tabs, header-bytes,
-#                host-exec, pod-dns, host-listen, curl-pod, cpython-pod (those the tree has)
 #   toolbuild    scripts/tools/build.sh of the tool packages GATE_TOOLBUILD names ("all", or tools; default: each one
 #                npm has not got at its tool.json version): a new one's contents (content-digest.mjs, the commit taken
 #                out) against its reviewed build in GATE_TOOLS (its tarball, or its line in GATE_TOOLS/DIGESTS), one npm
 #                has against npm's; publish.sh --dry-run of the new ones
+#   harness      host-exec's browser harness (test/run.mjs) in the browsers, --native, --net, --native --net
+#   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1)
+#   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
+#                and net Workers, SDK and host-exec; Pyodide staged for pyodide-pod (scripts/stage-pyodide.sh); every
+#                spec but nodefast's and those of their own items (tools-pod, preview-sandbox), and but the published
+#                boot snapshot case (bsnap)
+#   nodefast     the specs that need node in the guest, node-fast as images/base: guest-arith, pod-tabs, header-bytes,
+#                host-exec, pod-dns, host-listen, curl-pod, cpython-pod (those the tree has)
 #   tools-local  tools-pod.spec on tool tarballs: toolbuild's, else GATE_TOOLS', else npm's latest (the loop apart)
 #   tools-npm    tools-pod.spec from registry.npmjs.org (WEBPOD_E2E_TOOLS_NPM=1): the published packages
 # loop tools-pod.spec's 1000 git rev-parse in a guest shell's loop
@@ -42,7 +43,7 @@ assets=$(cd "${1:?usage: gate-linux.sh <assets dir> <out dir> [item...]}" && pwd
 mkdir -p "${2:?usage: gate-linux.sh <assets dir> <out dir> [item...]}"
 out=$(cd "$2" && pwd)
 shift 2
-items=${*:-sums versions tree harness fsw e2e nodefast toolbuild tools-local tools-npm loop bsnap upgrade sandbox smoke}
+items=${*:-sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade sandbox smoke}
 browsers=${GATE_BROWSERS:-chromium firefox webkit}
 version=$(node -p "require('$assets/release.json').version")
 target=${CARGO_TARGET_DIR:-$here/target}
@@ -263,10 +264,11 @@ item_e2e() {
     tool_pkgs && sh "$e2e/scripts/stage-pyodide.sh" "$(ls "$out"/tool-pkgs/webpodjs-tool-pyodide-*.tgz)" "$out/roots/full" > "$out/stage-pyodide.log" 2>&1 \
       || { record e2e fail "staging Pyodide failed" "$out/stage-pyodide.log"; return; }
   fi
+  # (tools-pod and preview-sandbox: their own items)
   specs=
   for f in "$e2e"/tests/*.spec.ts; do
     n=$(basename "$f" .spec.ts)
-    case " $NODEFAST_SPECS " in *" $n "*) ;; *) specs="$specs tests/$n.spec.ts" ;; esac
+    case " $NODEFAST_SPECS tools-pod preview-sandbox " in *" $n "*) ;; *) specs="$specs tests/$n.spec.ts" ;; esac
   done
   # shellcheck disable=SC2086
   e2e_run e2e "$out/roots/full" -- $specs --grep-invert "published boot snapshot"
@@ -292,6 +294,7 @@ item_toolbuild() {
   done
   [ -n "$todo" ] || { record toolbuild skip "npm has every tool package at its tool.json version (GATE_TOOLBUILD=all builds them all)" ""; return; }
   rm -rf "$l/out"
+  tooled= # (the tool tarballs staged again, with these)
   ok=1; detail=; new=
   for tool in $todo; do
     log "toolbuild: $tool"
@@ -417,8 +420,8 @@ use_checkout_host_exec
   echo "| Item | Result | | Log |"
   echo "|---|---|---|---|"
   # in the order of the items' list
-  for i in sums versions tree harness fsw e2e nodefast toolbuild tools-local tools-npm loop bsnap upgrade sandbox smoke; do
-    grep "^$i	" "$status" | while IFS='	' read -r item res detail lg; do echo "| $item | **$res** | $detail | ${lg:+\`$lg\`} |"; done
+  for i in sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade sandbox smoke; do
+    grep "^$i	" "$status" | while IFS='	' read -r item res detail lg; do printf '| %s | **%s** | %s | %s |\n' "$item" "$res" "$detail" "${lg:+\`$lg\`}"; done
   done
 } > "$out/summary.md"
 cat "$out/summary.md"
