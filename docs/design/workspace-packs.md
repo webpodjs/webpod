@@ -1,0 +1,122 @@
+# Workspace packs: format, versions, migration and rollback
+
+webpod, 2026-12-04, for 0.3.x. [opfs-quota.md](opfs-quota.md) §5.3 proposed packing small
+files: WebKit charges every OPFS file a sync access handle (SAH) wrote at least 1 MiB of the origin's quota, which on
+iOS 18 (no `createWritable`) is every content object, and on Safari 27 / iOS 26 every object written again after its
+creation. This page settles what §5.3 left open before any code: the on-disk format, how a release tells it apart,
+how a workspace gets there, and what an older release does when it opens one (a rollback). Nothing here is
+implemented; §6 lists what needs deciding.
+
+## 1. The constraint: what 0.3.0 does with a workspace it does not know
+
+A workspace store is `<store>/<pod>/` in OPFS (`webpod-ws`, and `webpod-home` for host processes' `$HOME`): the
+metadata log `meta.a` / `meta.b` (`workspace/log.rs`: `"WPWS"`, u32 version 1, u64 generation, 16 reserved bytes,
+then records `u32 len | u32 crc32 | payload`) and `blobs/<ino>`, one content object per regular file past the
+inline limit (files up to 16 KiB live in the log while the inline budget, 64 MiB, lasts). Every release so far reads
+version 1, and nothing else:
+
+- **A log file whose header is not version 1 does not parse.** When neither does, `LogPair::open` sees a fresh
+  store: `Workspace::open` writes an empty root as a new generation and its orphan pass then removes every object in
+  `blobs/` without a file inode, that is all of them. A version 2 log under the same names would make 0.3.0, and
+  every release before it, wipe the workspace.
+- **An op it does not know ends the log there.** `read_record` fails on an unknown op tag as on a torn record, and
+  `open` truncates the file to the last record it read. A new op in a version 1 log loses that record and every one
+  after it.
+- **A packed file reads as zeros.** With the log unchanged and the contents elsewhere, 0.3.0 finds no object for the
+  file and zero-fills it to its size; it would let a user commit, edit or rebuild from those zeros.
+- **What 0.3.0 refuses without touching anything:** a version 1 log whose snapshot's root is not a directory. `open`
+  returns EIO right after the replay (`workspace/fs.rs`, `open_pins`), before the orphan pass and before any write
+  but cutting a torn tail; the FS Worker's init fails with `EIO: <pod>` and the pod does not boot (a host share's
+  store, `webpod-home`, fails when it is first opened). That is the only non-destructive outcome older releases
+  allow, so a workspace with packs must look like that to them (§2.3).
+
+## 2. Format
+
+### 2.1 Packs
+
+- `<store>/<pod>/packs/<n>`, `n` from 1. A pack starts with a 32-byte header: `"WPPK"`, u32 version 1, u32 `n`, 20
+  reserved bytes. Then extents, each `u64 ino | u64 seq | u32 len | u32 crc32(data) | data`, padded to 8 bytes:
+  self-describing, so that a pack can be checked, and the extents rebuilt from the packs alone if a log is lost
+  (`seq`, a store-wide counter kept in the log, orders two extents of one inode).
+- One pack is open for appends at a time, up to 64 MiB (`PACK_SIZE`), presized at creation with `truncate(PACK_SIZE - 1)`
+  (opfs-quota.md §5.2: WebKit then reserves 64 MiB once, not 128 when the last write reaches its end). Its append
+  position is in the log; bytes past it are unused.
+- **What goes in:** a regular file whose contents at its close are past the inline limit (or the inline budget) and at
+  most 256 KiB (`PACK_MAX`), written whole: the FS Worker already holds a new object's bytes until its close on
+  WebKit (`Creating`). A packed file written again is read into that buffer and appended again at its close (its old
+  extent becomes garbage); one that grows past `PACK_MAX` gets an object of its own. Larger files: `blobs/` as today.
+- **Garbage:** a pack whose live extents are less than half of it has them appended to the open pack and is removed,
+  at open (WebKit gives back nothing removed while the page lives). At most twice the live bytes.
+- **Where:** WebKit at first (`packs: "auto"`), where the quota is per SAH file. Chromium and Firefox charge bytes;
+  fewer OPFS files would make creation faster there too, but that is a separate measurement.
+
+### 2.2 Where an extent is recorded: the metadata log, version 2
+
+- A file node's contents become one of: an object (as today), inline (as today), or `packed { pack: u32, off: u64,
+  len: u32 }`. In the log, `Put` gets a third tag (today 1, object; 5, inline) for a packed file, followed by its
+  extent. Written in the same transaction as the file's size and times, after the extent's bytes are flushed: a crash
+  in between leaves unreferenced bytes in a pack (garbage), never a node pointing at bytes that are not there.
+- Header: `"WPWS"`, u32 version 2, u64 generation, **u64 features** (bit 0: packs), 8 reserved bytes. A reader refuses
+  a version, or a feature bit, it does not know (EIO, saying which), so that the next change does not repeat §1.
+- In new files, `meta2.a` / `meta2.b`: `meta.a` / `meta.b` hold the guard (§2.3). The guard and the real log never
+  share a file, and a crash in the switch (§3) leaves one or the other whole.
+- **Considered: a pack index of its own** (`packs/index`, records `(ino, pack, off, len)` with a CRC) and the
+  metadata log unchanged. It keeps the log at version 1, but needs the guard all the same (§1: 0.3.0 would read packed
+  files as zeros), and then two logs must agree (a file's size in one, its extent in the other) and be compacted
+  together. The extent in the node is one source of truth.
+
+### 2.3 The guard
+
+`meta.a` and `meta.b` become version 1 files of generation `u64::MAX` with one record: a snapshot whose root (ino 1) is
+a regular file of size 0, with the xattr `user.webpod.format` = `workspace v2 (packs): WebPod 0.3.N or later`.
+Releases that read version 1 stop at EIO (§1) and change nothing. A release that knows version 2 reads `meta2.*`
+first; the guard tells it they must be there (missing or corrupt: EIO, "the workspace's version 2 metadata is
+missing").
+
+## 3. Migration (an upgrade)
+
+- **A version 1 workspace opens as today**, its log appended to as before: nothing is converted until a file is
+  packed, and until then 0.3.0 opens it as it always did.
+- **The first pack, in this order**: (1) `meta2.a` gets a version 2 snapshot of the store, flushed; (2) appends go to
+  `meta2.*`; (3) the guard is written to `meta.a`, then `meta.b`, each flushed; (4) only then the first extent goes to
+  `packs/1` and its node to the log. A crash before (3) ends leaves `meta.*` a version 1 log of the store as it was
+  at (1), nothing packed: 0.3.0 opens it, the new release opens `meta2.*` (or `meta.*` when `meta2.a` did not get
+  whole). After (3) both see the guard.
+- **Existing objects stay in `blobs/`**; a file moves into a pack when it is written again and closed. No pass over
+  the workspace: on iOS 18 copying every object would cost its quota a second time while the page lives.
+- Each store on its own: `webpod-home` (npm's cache, many small files) migrates when it first packs, like the workspace.
+
+## 4. Rollback (an older release opens the pod)
+
+- **0.3.0 and earlier**: the guard, EIO; the pod does not boot (`EIO: <pod>`) and nothing in OPFS changes. The new
+  release opens it again as it left it. Only pods with a packed file have the guard.
+- **Going back on purpose**: an init option of the new release, `workspace: { packs: false }`, writes every packed
+  file back into an object of its own at open, then returns the store to version 1 (`meta.*` a version 1 snapshot,
+  `meta2.*` and `packs/` removed, in that order). An app that must go back to 0.3.0 ships that first; 0.3.0 then opens
+  every pod it opened. On iOS 18 the objects cost their 1 MiB each again.
+- **Export** (`pod.fs.exportTar`) and **snapshots** (memory and disk: workspace dumps, `"WPWD"` version 1, carry the
+  files' bytes, not where they are stored) are the same in both formats, either way.
+- **Two tabs on two releases** (the upgrade check's `mx`): an older tab that takes over a packed workspace gets EIO;
+  while the new tab holds it, the older one's 9P session through it is unaffected.
+- **upgrade-0.3.md** (or the release's notes) says it: pods a release with packs wrote need that release or a later
+  one; to go back, ship `packs: false` first, or export.
+
+## 5. Tests
+
+- `workspace` (cargo, in memory): the switch with a crash at each step (log files as `MemoryLogFile`s, as the log
+  tests tear them); version 1 code against the guard: EIO, no write, `blobs/` untouched (the version 1 `open` is the
+  same crate's, kept as a test function); a packed file written again, grown past `PACK_MAX`, removed; compaction;
+  `packs: false` back to version 1, then opened by the version 1 path with every file.
+- FS Worker (`test/browser.mjs`, WebKit with a profile): quota of N packed files against N objects; restart; the guard.
+- **Upgrade check**: C (the old release again) expects EIO for the pods the new one packed, then a phase D on the new
+  release opens them with every file; with `packs: false` in B, C opens them all. `mx`: the old tab's takeover is EIO,
+  the files intact.
+
+## 6. To decide
+
+1. Extents in the metadata log, version 2 (recommended), or a pack index of their own (§2.2).
+2. Older releases refuse a packed pod with EIO, the guard (recommended: the only outcome that loses nothing, §1), and
+   whether `packs: false` (back to version 1) ships with the first release that packs.
+3. WebKit only at first, or every browser (§2.1).
+4. Which release: a pod a release with packs touched cannot go back to 0.3.0 without `packs: false` or an export, a
+   change users see on a rollback; 0.3.x with the note, or 0.4.0.
