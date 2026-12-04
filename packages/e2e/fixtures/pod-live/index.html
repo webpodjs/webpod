@@ -6,7 +6,7 @@
   // A pod kept running for the test to drive: the QEMU-Wasm engine (/engine/), the FS Worker
   // (/fs-worker/) with /workspace and the base image (/images/base/), as staged for pod-boot.
   // ?pod=<id>. window.__ready resolves to { storage, bootedFrom, error? }; then window.__pod, window.__sh(cmd)
-  // (root shell, stdout + stderr) and window.__log(). &exec=1: in the fixture's execution origin
+  // (root shell, stdout + stderr), window.__log() and window.__fsStats() (the FS Worker's stats). &exec=1: in the fixture's execution origin
   // (another site, http://127.0.0.1:4178), the FS Worker passed as data. &host=1: host node
   // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1). &shares=1: with the FS
   // Worker's host shares (their $HOME and /tmp). &relay=<ws url>&dns=<host:port>, the relay's token in the
@@ -70,6 +70,9 @@
       });
       window.__pod = pod;
       window.__sh = async (cmd) => (await pod.exec("sh", ["-c", cmd + " 2>&1"], { user: "0:0" })).stdout.trim();
+      // The FS Worker's stats (its workspace store's: objects created with createWritable or a sync access handle), when
+      // it is this page's.
+      if (fs?.worker) window.__fsStats = () => fs.worker.request({ type: "stats" }, (m) => m.type === "stats");
       return { storage: exec || boot ? pod.backend.storage : fs.ephemeral, bootedFrom: pod.backend.bootedFrom };
     } catch (e) {
       return { error: `${e?.name ?? "Error"}: ${e?.message ?? e}`, log: window.__log() };
