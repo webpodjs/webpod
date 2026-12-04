@@ -114,7 +114,11 @@ async function run(m) {
     const [op, ...x] = a;
     if (op === "out") out(x[0], x[1]);
     else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env }) + "\n");
-    else if (op === "signals" || op === "tty") report(op === "signals" ? { type: "signals", signals: x[0] } : { type: "tty", fd: x[0], raw: x[1] });
+    else if (op === "signals" || op === "tty") {
+      report(op === "signals" ? { type: "signals", signals: x[0] } : { type: "tty", fd: x[0], raw: x[1] });
+      // (a child's to the controller too, as host-exec's worker.js host.onSignals: another process's kill reaches them)
+      if (op === "signals" && m.port) parentPort.postMessage({ type: "signals", signals: x[0] });
+    }
     else if (op === "await") out(1, JSON.stringify(await control()) + "\n");
     else if (op === "spam") {
       // Output until the stream loses its reader, then say so on the other.
@@ -222,11 +226,11 @@ async function run(m) {
       out(1, JSON.stringify({ t: x[1], memory: !!boot.memory, ...JSON.parse(td.decode(new Uint8Array(boot.ctl, 12, n).slice())) }) + "\n");
     }
     else if (op === "killPid") {
-      // process.kill of another pid: blocks on ctl for the controller's answer ({ errno }).
+      // process.kill of another pid ("ppid": its parent's): blocks on ctl for the controller's answer ({ errno }).
       const names = { 0: null, 9: "SIGKILL", 15: "SIGTERM" };
       const ctl = new Int32Array(boot.ctl, 0, 2);
       Atomics.store(ctl, 0, 0);
-      parentPort.postMessage({ type: "kill-pid", pid: x[0], signal: names[x[1]] ?? null, signum: x[1] });
+      parentPort.postMessage({ type: "kill-pid", pid: x[0] === "ppid" ? m.ppid : x[0], signal: names[x[1]] ?? null, signum: x[1] });
       while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");

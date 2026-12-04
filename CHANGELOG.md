@@ -71,6 +71,14 @@ every commit.
   referenced 88 MB of buffers instead of 188 MB, a worker 50 MB instead of 151 MB (Chromium, host-exec's harness).
   `WEBPOD_COMPAT=0` leaves the file as it is.
 
+- **Host processes: a spawnSync whose child another process kills returns**: a node or wasm child that
+  `spawnSync` / `execSync` / `execFileSync` waited for, killed by another process (typically its own child, with
+  `process.kill(process.ppid)`) with SIGKILL or a signal it has no handler for, ended, but the spawnSync never
+  returned: its parent, blocked in it, was told as an asynchronous parent is, and the child's end reached nothing that
+  answers a spawnSync. It returns now as node's does (`status` null, `signal` the signal), as its own `timeout`'s kill
+  does (a wasm child's once nothing of it runs any more); a handler the child has for the signal takes it as before.
+  A spawnSync's child can be signalled from the spawnSync on, its Worker up or not.
+
 - **WebKit: the data disk takes half the quota it took**: WebKit (Safari 27.2, its Linux build) charges an
   OPFS file a sync access handle writes by its capacity, which grows to the power of two above what a write needs, so
   each 4 MiB chunk of the data disk written to its end cost 8 MiB of the origin's quota. Such a chunk file is grown to
