@@ -689,6 +689,13 @@ every commit.
   terminated before it ran exits with 0, as node's, and no longer starts later: the SDK started one whose end came while
   its Worker still booted, which then held a `maxThreads` slot until its process ended.
 
+- **Host processes, Safari: vite dev's first start in a pod no longer takes a second more**: on
+  JavaScriptCore the project's own modules are loaded as blob: scripts (their frames then name their file), and so
+  were the packages host-exec fetches into the workspace's cache (`.webpod/cache`: the wasm substitutes, rollup's
+  `@rollup/wasm-node`); Safari's synchronous `importScripts` of a blob: URL in a Worker now and then takes about a
+  second, mostly the first one after a fetch: 933 bytes of rollup's `dist/native.js` took 1 s in 4 of 4 cold starts
+  (vite ready 3.2–3.7 s, 0.2.6's 1.9–2.2 s). Those are evaluated as `node_modules`' are now (2.2–2.9 s).
+
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else
   `messageerror`, the message gone with the ports in it), and a port's mailboxes are SharedArrayBuffers: a channel

@@ -26,8 +26,12 @@ const realmImportScripts = typeof importScripts === "function" ? importScripts :
 const RealmBlob = typeof Blob === "function" ? Blob : null;
 const realmObjectURL = typeof URL === "function" && URL.createObjectURL ? [URL.createObjectURL.bind(URL), URL.revokeObjectURL.bind(URL)] : null;
 // JavaScriptCore gives code made by eval or Function no location in error stacks (it ignores //# sourceURL); a
-// script's frames have its URL. There, the project's own modules (not under node_modules) are loaded as blob: scripts,
-// which costs about 0.6 ms more per module: all of an npm install's would add 0.5 s in Playwright's WebKit.
+// script's frames have its URL. There, the project's own modules are loaded as blob: scripts, which costs about 0.6 ms
+// more per module: all of an npm install's would add 0.5 s in Playwright's WebKit. Not the packages' (PACKAGE_FILES): under
+// node_modules, and the ones host-exec fetches for the workspace's cache (.webpod/cache: substitutes.js CACHE, the
+// compat scripts), whose first one after a fetch Safari's synchronous importScripts of a blob: URL in a Worker now and
+// then took about a second over.
+const PACKAGE_FILES = /\/(?:node_modules|\.webpod\/cache)\//;
 let scriptsForStacks = !!(realmImportScripts && RealmBlob && realmObjectURL) && !String(realmEval("new Error().stack\n//# sourceURL=webpod:probe")).includes("webpod:probe");
 // What finds its own file from its frames gets them there too: the bindings package (its getFileName, a native
 // addon's loader: better-sqlite3 before 13.x, its substitute impl-better-sqlite3.js) and the modules that call it.
@@ -38,7 +42,7 @@ const framesFor = (expr, name) => name.endsWith("/node_modules/bindings/bindings
  * first line's columns are shifted by `column` (a wrapper's). Syntax errors throw as eval's.
  */
 export function evaluateAs(expr, name, column = 0, map = undefined) {
-  if (scriptsForStacks && (!name.includes("/node_modules/") || framesFor(expr, name))) {
+  if (scriptsForStacks && (!PACKAGE_FILES.test(name) || framesFor(expr, name))) {
     const head = "self.__webpodScript = ";
     const url = realmObjectURL[0](new RealmBlob([head + expr + ";"], { type: "text/javascript" }));
     try {
