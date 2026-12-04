@@ -1,15 +1,12 @@
 # Tool packages and wpm
 
 WebPod 0.3.0 runs command-line tools built for WebAssembly in its pods: ripgrep, jq, SQLite's shell, coreutils, git,
-CPython, Python with pip (Pyodide), PostgreSQL, Valkey, PHP with Composer and DuckDB. Each is an npm package,
+curl, CPython, Python with pip (Pyodide), PostgreSQL, Valkey, PHP with Composer and DuckDB. Each is an npm package,
 `@webpodjs/tool-<name>`. `wpm`, which the `node` and `node-fast` images carry, installs them and puts their commands
 on `PATH`; with host mode they run in the page's own JavaScript engine instead of the pod's emulated CPU.
 
 This page is for app authors and for anyone who types commands in a pod. How it works inside is in
 `docs/host-exec.md` ("Tools (wpm)"); how a package is built and released is in `scripts/tools/README.md`.
-
-> 0.3.0, against develop with the published packages (the 11 below, `-wp.1`). *(pending)*: not in develop
-> yet; *(check)*: to confirm before the release.
 
 ## What a tool package is
 
@@ -242,19 +239,22 @@ use"). The built-in images name none.
 | `@webpodjs/tool-jq` | 1.8.2-wp.1 | `jq` | wasm | 128 | stdin | the image's `jq` only (exit 127) | 0.5 MB (1.6) |
 | `@webpodjs/tool-sqlite` | 3.54.1-wp.1 | `sqlite3` | wasm | 96 | stdin | the guest's node runs the wasm | 1.0 MB (2.7) |
 | `@webpodjs/tool-coreutils` | 0.13.0-wp.1 | `coreutils` and 73 utilities, after the image's | wasm | 112 | stdin | the image's only (exit 127) | 3.7 MB (11.4) |
-| `@webpodjs/tool-git` | 2.56.1-wp.1 | `git` | wasm | 96 | stdin | the image's `git` only (exit 127) | 1.7 MB (4.5) |
-| `@webpodjs/tool-cpython` | 3.15.2-wp.1 | `python3.15`, `cpython` | wasm | 144 | stdin | the image's `python3.15` only (exit 126) | 11.3 MB (18.1) |
+| `@webpodjs/tool-git` | 2.56.1-wp.2 | `git` | wasm (wasix-lite) | 96 | stdin, spawn | the image's `git` only (exit 127) | 1.7 MB (4.6) |
+| `@webpodjs/tool-curl` | 8.23.0-wp.1 | `curl` | wasm (wasix-lite) | 80 | stdin, net | the image's `curl` only (exit 127) | 1.5 MB (4.3) |
+| `@webpodjs/tool-cpython` | 3.15.2-wp.2 | `python3.15`, `cpython` | wasm (wasix-lite) | 144 | stdin | the image's `python3.15` only (exit 126) | 12.4 MB (21.3) |
 | `@webpodjs/tool-pyodide` | 314.0.8-wp.1 | `python`, `python3`, `python3.14`, `pip`, `pip3`, `pip3.14` | node | 220 | (JSPI, checked by itself) | the guest's node | 6.9 MB (14.4) |
 | `@webpodjs/tool-postgres` | 19.0.0-wp.1 | `postgres` and `initdb` (800 each), `psql` and `pg_isready` (48 each), `pg_dump` (208) | node | per command | stdin, net | the guest's node | 7.9 MB (19.7) |
 | `@webpodjs/tool-valkey` | 9.1.1-wp.1 | `valkey-server` and `redis-server` (144 each), `valkey-cli` and `redis-cli` (48 each) | node | per command | stdin, net | the guest's node | 1.0 MB (2.9) |
 | `@webpodjs/tool-php` | 8.4.28-wp.1 | `php` (160), `composer` (320) | node | per command | stdin, net | the guest's node | 10.7 MB (30.9) |
 | `@webpodjs/tool-duckdb` | 1.4.3-wp.1 | `duckdb` | node | 544 | stdin, net | the guest's node | 11.3 MB (47.2) |
 
-- **Kind**: *wasm* is a `wasm32-wasip1` program (abi `wasip1`), run on the host's WASI; *node* a node program (abi
-  `node`) around an upstream WebAssembly build, run as a host node process.
+- **Kind**: *wasm* is a `wasm32-wasip1` program, run on the host's WASI: of abi `wasip1`, or *(wasix-lite)* of abi
+  `wasix-lite` (WASI with WASIX's process, socket and signal calls, which only host mode's runner has:
+  `docs/design/wasix-lite.md`); *node* a node program (abi `node`) around an upstream WebAssembly build, run as a host
+  node process.
 - **`memoryMB`**: what the program holds, which host mode's memory budget counts ("Memory and concurrency").
-- **`needs`**: what a wasm program needs of the host; host mode gives `stdin`. A node program has node's own stdin and
-  network, so its `needs` are not checked on the host.
+- **`needs`**: what a wasm program needs of the host; host mode gives `stdin`, and `spawn` and `net` to programs of
+  abi `wasix-lite`. A node program has node's own stdin and network, so its `needs` are not checked on the host.
 - **Without host mode**: what runs the command in the guest (the manifest's `guestRun`). In every case the image's own
   program of the same name further on `PATH` comes first; the guest's node is the image's node 22, on the emulated
   CPU, so much slower than the host. "Why jq, coreutils and git need the image's program in the guest" says why
@@ -306,36 +306,61 @@ unexpand, uniq, unlink, vdir, wc, yes.
 
 ### git
 
-git 2.56.1 with zlib, without HTTP(S), OpenSSL, Perl, Python, Tcl/Tk, translations or threads. Its local commands
-(init, add, commit, status, diff, log, branch, switch, checkout, merge, rebase, cherry-pick, revert, reset, tag,
-grep, blame, archive,...) give what a native git of the same source does.
+git 2.56.1 with zlib, without curl, expat, OpenSSL, Perl, Python, Tcl/Tk, translations, iconv, threads or mmap, a
+program of abi `wasix-lite`: its local commands (init, add, commit, status, diff, log, branch, switch, checkout,
+merge, rebase, cherry-pick, revert, reset, tag, grep, blame, archive,...) and its remotes give what a native git of
+the same source does.
 
-- **Run in the guest's own git** (`apk add git` there; else these exit 127 and say so): `clone`, `fetch`, `pull`,
-  `push`, `ls-remote`, `submodule`, `stash`, `gc`, `maintenance`, `repack`, `worktree`, `credential`, `send-email`,
-  `request-pull`, `difftool`, `mergetool`, `filter-branch`, `subtree`, `instaweb`, `help`, `lfs`, `--help`, signing
-  (`commit -S`, `merge -S`, `tag -s` / `-u`) and `rebase -i` / `--exec`. Without host mode git is always the image's.
-- **No processes** (WASI preview 1): hooks fail as git reports it (in a repository with hooks, husky's, use
-  `git commit --no-verify`, or the guest's git: `WEBPOD_NODE=guest git commit`); no editor (commit with `-m` or
-  `-F`), credential helpers or `!` aliases. Aliases of git's own commands work, and so does merge with the strategies
-  that run in git's process (ort, recursive, subtree). No auto maintenance; output is never paged.
-- **No mode bits**: the index's modes are kept, as with `core.filemode=false`; a new executable is added as 100644
-  (`git update-index --chmod=+x` sets it), and a 100755 file that a checkout, `git apply` or `git am` creates is not
-  executable (`chmod +x` it).
+- **Its children** start as natively (`posix_spawn`, `waitpid`): hooks (a node hook on the host, a shell script hook
+  such as husky's in the guest's sh), `!` aliases, `stash`, `gc`, `repack`, `worktree`, merge's and rebase's own git
+  commands, textconv and auto maintenance. A child gets pipes, never the terminal: the output is not paged, and with
+  no editor named (`GIT_EDITOR`, `core.editor`, `VISUAL`, `EDITOR`) git says to use `-m` or `-F`.
+- **Remotes**: `http://` and `https://` through a remote helper in JavaScript (`git-remote-https`, a node program)
+  over the pod's network: smart HTTP's protocol v0 (no dumb HTTP, no v2), `http.extraHeader`, `userAgent`,
+  `followRedirects` and `sslVerify` (no proxies, cookies or client certificates); credentials from `git credential`
+  (its helpers, `GIT_ASKPASS`, the URL's user and password), sent to their URL's origin alone, as curl does. Local
+  paths, `file://` and `ssh://` (the guest's ssh) without a sideband: a server's messages (its hooks') come as they
+  are, without "remote: " and without its progress. `git://` on the pod's sockets.
+- **Run in the guest's own git** (`apk add git` there; else these exit 127 and say so): `submodule`, `maintenance`,
+  `credential`, `send-email`, `request-pull`, `difftool`, `mergetool`, `filter-branch`, `subtree`, `instaweb`, `help`,
+  `lfs`, `--help`, signing (`commit -S`, `merge -S`, `tag -s` / `-u`) and `rebase -i`. External clean and smudge
+  filters fail. Without host mode git is always the image's (the guest's node has no `wasix_32v1`).
+- **Mode bits**: WASI cannot change them. The index's modes are kept, as with `core.filemode=false` (a new executable
+  is added as 100644; `git update-index --chmod=+x` sets it), and a 100755 file that a checkout, `git apply` or
+  `git am` creates is not executable (`chmod +x` it). A hook without its x bit is left out, as natively.
 - After the guest's git wrote the index, plumbing that does not refresh it (`git diff-files`,
   `git diff-index --quiet HEAD`) reports files as changed until a `git status` or `git update-index --refresh`.
 - `/etc/gitconfig` is not read. Local time is UTC.
 
+### curl
+
+curl 8.23.0 with OpenSSL 3.5 and zlib (`--compressed`), a program of abi `wasix-lite` on host mode's sockets: HTTP,
+HTTPS, FTP and FTPS, WebSocket (`ws`, `wss`), `file` and IPFS (through a gateway); not HTTP/2 or HTTP/3, IDN, brotli,
+zstd, SSH (`scp`, `sftp`), LDAP or the mail protocols.
+
+- TLS verifies with the guest's CA bundle (`/etc/ssl/certs/ca-certificates.crt` and `/etc/ssl/certs`, with the pod's
+  CA), as Alpine's curl does; `--cacert`, `--capath`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` as curl
+  reads them.
+- Names are resolved synchronously (no threads): `--connect-timeout` and `--max-time` do not bound a lookup, and IPv4
+  and IPv6 are tried one after the other.
+- `.curlrc` and `.netrc` are `$HOME`'s. Without host mode curl is the image's (exit 127 without one).
+
 ### cpython (`python3.15`, `cpython`)
 
-CPython's own WASI build with zlib, bz2, lzma, sqlite3 and decimal's C implementation: a light, offline interpreter
-for scripts (0.2 s to start). `python`, `python3` and `pip` are Pyodide's (below).
+CPython's own WASI build with zlib, bz2, lzma, sqlite3, decimal's C implementation and OpenSSL 3.5, a program of abi
+`wasix-lite`: a light interpreter for scripts (0.2 s to start). `python`, `python3` and `pip` are Pyodide's (below).
 
 - **Host mode only**: in the guest an image's own `python3.15` runs, else it exits 126.
-- No processes, threads or sockets: `subprocess` fails (`OSError` 58, ENOTSUP), `os` has no `system` or `fork`,
-  `threading.Thread.start` raises `RuntimeError`, and there is no networking: no pip, no `urllib` downloads, no
-  servers (Pyodide has them).
-- No OpenSSL: no `ssl` module, no `hashlib.pbkdf2_hmac` or `scrypt` (hashlib's other algorithms are there). No
-  `compression.zstd`.
+- **Processes**: `subprocess` (its children on `posix_spawn`: the pod's programs, as a node process's, with pipes,
+  cwd, env, exit codes and signals), `os.system` and `os.popen` (the guest's `sh -c`), `os.posix_spawn`, `os.waitpid`
+  and `os.kill`. No fork: `preexec_fn` raises `RuntimeError` and `pass_fds` `ValueError`; there is no `os.fork` or
+  `multiprocessing`.
+- **Sockets**: TCP, UDP, IPv6 and unix sockets (between host processes), `select.poll`, `socket.getaddrinfo` and `ssl`
+  over the pod's network, as a node process's: `urllib` and `http.client` with http and https URLs, `http.server`'s
+  `HTTPServer`. `ssl` verifies with the guest's CA files at `/etc/ssl`, where host mode puts the pod's CA;
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` as OpenSSL reads them.
+- No threads yet: `threading.Thread.start` raises `RuntimeError`, so thread pools and `ThreadingHTTPServer`
+  (`python -m http.server`'s) fail. No `compression.zstd`; no `pwd`, `grp` or `fcntl`.
 - The standard library is one zip, without the tests, IDLE, Tk and ensurepip. Your own packages go on `PYTHONPATH`
   (or `PYTHONUSERBASE`'s `lib/python3.15/site-packages`). `sys.platform` is `"wasi"`; local time is UTC.
 
@@ -430,30 +455,6 @@ dot commands, `~/.duckdbrc`, output modes): its output is the native CLI's.
   host they need the server's CORS headers, or the pod's relay.
 - No line editing or history; no `.excel`, `.once -e`, `.backup` / `.restore` / `.save`.
 
-### Coming with 0.3.0 *(pending)*
-
-These need host mode's wasix-lite runner (processes and sockets for WASI programs, `docs/design/wasix-lite.md`), which
-0.3.0 brings; they are published with it.
-
-| Package | Version | Commands | Kind | `needs` | Without host mode |
-|---|---|---|---|---|---|
-| `@webpodjs/tool-git` | 2.56.1-wp.2 | `git` | wasm, abi `wasix-lite` | stdin, spawn | the image's `git` only (exit 127) |
-| `@webpodjs/tool-curl` | 8.23.0-wp.1 | `curl` | wasm, abi `wasix-lite` | stdin, net | the image's `curl` only (exit 127) |
-
-- **git wp.2** starts its children as natively (`posix_spawn`, `waitpid`): hooks (a node hook on the host, a shell
-  script hook such as husky's in the guest's sh), `!` aliases, `stash`, `gc`, `repack`, `worktree`, merge's and
-  rebase's own git commands, textconv and auto maintenance run on the host. Still in the guest's git: remotes
-  (`clone`, `fetch`, `pull`, `push`, `ls-remote`) *(pending:, remotes on the host)*, submodules,
-  credential helpers, scheduled maintenance, signing, `rebase -i`, and git's shell-script and Perl commands. A child
-  of git gets pipes, never the terminal: no pager, and with no editor named git says to use `-m` or `-F`. External
-  clean and smudge filters fail.
-- **curl 8.23.0** with OpenSSL 3.5 and zlib: HTTP, HTTPS, FTP(S), WebSocket, file and IPFS; not HTTP/2 or HTTP/3,
-  IDN, brotli, zstd, SSH, LDAP or the mail protocols. TLS verifies with the guest's CA bundle
-  (`/etc/ssl/certs/ca-certificates.crt`, with the pod's CA) as Alpine's curl; `--cacert`, `CURL_CA_BUNDLE` and
-  `SSL_CERT_FILE` as curl reads them. Names are resolved synchronously: `--connect-timeout` and `--max-time` do not
-  bound a lookup. `.curlrc` and `.netrc` are `$HOME`'s.
-- **CPython wp.2** *(pending)*: `subprocess`, `os.system`, sockets and `ssl` on the same runner.
-
 ## Where a command runs
 
 On the host (host mode), in order:
@@ -461,7 +462,7 @@ On the host (host mode), in order:
 1. **The version**: the package of the launcher, or the version the nearest `.webpod/tools.json` pins. One that is
    not there is downloaded now when its integrity is known (a pin with it, a registration), else the command exits
    127.
-2. **The manifest's guest arguments** (git's `clone`, `push`, `commit -S`): the command runs in the guest from the
+2. **The manifest's guest arguments** (git's `submodule`, `commit -S`): the command runs in the guest from the
    start.
 3. **`needs`** that the host cannot give a wasm program (`stdin`, `net`, `spawn`, `threads`; the wasix-lite abi on a
    host without its runner): in the guest from the start. A program that needs JSPI where the browser has none
@@ -537,7 +538,8 @@ code is optimized: a bug in walking wasm frames, fixed in node 24. It hits jq on
 `sort` of a 16 MB file, git's `log -p` of a hundred commits and `fsck`, and CPython on scripts that hold some MB of
 data. So in the guest these packages run only the image's own program (`guestRun: "path"`; CPython `"none"`), not
 their wasm: `apk add jq git coreutils` there gives the guest its own. On the host the browser's engine runs them and
-does not crash. ripgrep and sqlite3 still run their wasm in the guest.
+does not crash. ripgrep and sqlite3 still run their wasm in the guest. git, curl and CPython, of abi `wasix-lite`, could
+not anyway: the guest's node has no `wasix_32v1`.
 
 ## Security
 
