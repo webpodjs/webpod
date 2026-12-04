@@ -12,8 +12,9 @@
 #                assets' SDK, Workers and host-exec are this build's, file for file (said, not judged)
 #   toolbuild    scripts/tools/build.sh of the tool packages GATE_TOOLBUILD names ("all", or tools; default: each one
 #                npm has not got at its tool.json version): a new one's contents (content-digest.mjs, the commit taken
-#                out) against its reviewed build in GATE_TOOLS (its tarball, or its line in GATE_TOOLS/DIGESTS), one npm
-#                has against npm's; publish.sh --dry-run of the new ones
+#                out) against its reviewed build in GATE_TOOLS (its sha256 in GATE_TOOLS/SHA256SUMS when it was built at
+#                this commit, else its tarball or its line in GATE_TOOLS/DIGESTS), one npm has against npm's;
+#                publish.sh --dry-run of the new ones
 #   harness      host-exec's browser harness (test/run.mjs) in the browsers, --native, --net, --native --net
 #   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1)
 #   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
@@ -316,8 +317,16 @@ item_toolbuild() {
     if npm view "@webpodjs/tool-$tool@$v" version > /dev/null 2>&1; then
       want=$(cd "$l/npm" && npm pack -s "@webpodjs/tool-$tool@$v") && b=$(node "$here/scripts/tools/content-digest.mjs" "$l/npm/$want" | cut -d' ' -f1); from=npm
     else
-      # the reviewed build: its tarball in GATE_TOOLS, or its line in GATE_TOOLS/DIGESTS (content-digest.mjs's output)
+      # the reviewed build: its sha256 in GATE_TOOLS/SHA256SUMS (built at this commit: the same bytes), its tarball in
+      # GATE_TOOLS, or its line in GATE_TOOLS/DIGESTS (content-digest.mjs's output)
       new="$new $f"; from=reviewed
+      sum=$(awk -v f="webpodjs-tool-$tool-$v.tgz" '$2 == f || $2 == "*" f { print $1 }' "${GATE_TOOLS:-/nonexistent}/SHA256SUMS" 2>/dev/null)
+      if [ -n "$sum" ]; then
+        got=$(sha256sum "$f" | cut -d' ' -f1)
+        echo "$tool $v: built sha256 $got, reviewed $sum" >> "$l/digests.txt"
+        if [ "$got" = "$sum" ]; then detail="$detail $tool $v: the reviewed build's sha256;"; else ok=; detail="$detail $tool $v: sha256 not the reviewed build's (built at another commit? its tarball or DIGESTS line compares the contents);"; fi
+        continue
+      fi
       want=$(ls "${GATE_TOOLS:-/nonexistent}"/webpodjs-tool-"$tool-$v".tgz 2>/dev/null)
       if [ -n "$want" ]; then b=$(node "$here/scripts/tools/content-digest.mjs" "$want" | cut -d' ' -f1)
       elif [ -f "${GATE_TOOLS:-/nonexistent}/DIGESTS" ]; then b=$(awk -v f="webpodjs-tool-$tool-$v.tgz" '$2 == f { print $1 }' "$GATE_TOOLS/DIGESTS"); fi
