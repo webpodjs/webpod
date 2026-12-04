@@ -8,7 +8,8 @@
     "refs.bib": "@book{knuth1984,\n  author = {Donald E. Knuth},\n  title = {The {\\TeX}book},\n  publisher = {Addison-Wesley},\n  year = {1984}\n}\n@article{macfarlane2006,\n  author = {John MacFarlane},\n  title = {Pandoc: a universal document converter},\n  journal = {Journal of Examples},\n  year = {2006},\n  volume = {1},\n  pages = {1--10}\n}\n",
     "cites.md": "---\ntitle: Citations\n---\n\nTypesetting is an art [@knuth1984, p. 3]. Pandoc converts documents\n[see @macfarlane2006].\n\n# References\n",
     "defaults.yaml": "# defaults.yaml: a defaults file, its input, output format and filter\ninput-files:\n  - doc.md\nto: html\nfilters:\n  - upper.lua\n",
-    "sub/note.md": "A note in a subdirectory, with an image: ![logo](../logo.png)\n"
+    "sub/note.md": "A note in a subdirectory, with an image: ![logo](../logo.png)\n",
+    "lua-version.lua": "-- lua-version.lua: pandoc's Version objects read by index and walked (hslua's list extension), at the end of the document\nfunction Pandoc(doc)\n  local api = {}\n  for i, n in ipairs(PANDOC_API_VERSION) do api[#api + 1] = tostring(n) end\n  local v = pandoc.types.Version('1.2.3')\n  local line = \"pandoc \" .. tostring(PANDOC_VERSION[1]) .. \".\" .. tostring(PANDOC_VERSION[2]) .. \", api \" .. table.concat(api, \".\")\n    .. \", Version('1.2.3')[2] \" .. tostring(v[2]) .. \", [4] \" .. tostring(v[4]) .. \", \" .. #v .. \" parts, >= {3, 0} \" .. tostring(PANDOC_VERSION >= {3, 0})\n  doc.blocks:insert(pandoc.Para(pandoc.Str(line)))\n  return doc\nend\n"
   },
   "env": {
     "SOURCE_DATE_EPOCH": "1764806400"
@@ -213,6 +214,16 @@
         "doc.md",
         "-t",
         "writer.lua"
+      ]
+    },
+    {
+      "name": "lua-version",
+      "cmd": [
+        "pandoc",
+        "doc.md",
+        "--lua-filter=lua-version.lua",
+        "-t",
+        "plain"
       ]
     },
     {

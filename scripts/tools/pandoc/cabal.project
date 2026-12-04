@@ -1,8 +1,9 @@
 -- pandoc 3.14's cabal.project (its wasm32 stanza) as the pandoc tool builds it (scripts/tools/pandoc/build.sh), in the
 -- pandoc tag's tree: pandoc-cli with Lua and its data files embedded, no server; the source-repository-packages local
--- packages here (.webpod-deps/, at their commits, with pandoc's wasm/patches applied); Lua's setjmp and longjmp on
--- Wasm's legacy exception handling (pandoc's own: exnref); objects deterministic (-fobject-determinism). Its Hackage
--- packages are hackage.txt's, a local repository's (build.sh), which this plan takes all of.
+-- packages here (.webpod-deps/, at their commits, with pandoc's wasm/patches applied), and hslua-objectorientation's
+-- sdist with hslua-objectorientation.patch (build.sh); Lua's setjmp and longjmp on Wasm's legacy exception handling
+-- (pandoc's own: exnref); objects deterministic (-fobject-determinism). Its Hackage packages are hackage.txt's, a
+-- local repository's (build.sh), which this plan takes all of.
 packages: .
           pandoc-lua-engine
           pandoc-cli
@@ -12,6 +13,7 @@ packages: .
           .webpod-deps/xml/xml-conduit
           .webpod-deps/splitmix
           .webpod-deps/hslua/lua
+          .webpod-deps/hslua-objectorientation
 constraints: skylighting-format-blaze-html >= 0.1.2.2,
              skylighting-format-context >= 0.1.0.2,
              auto-update >= 0.2.6,

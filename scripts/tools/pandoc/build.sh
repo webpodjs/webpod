@@ -31,6 +31,11 @@ grep -v '^#' "$TOOLS/pandoc/hackage.txt" | while read -r n v s r c; do
   cp "$(fetch "https://hackage.haskell.org/package/$n-$v/$n-$v.tar.gz" "$s" "hackage-$n-$v.tar.gz")" "$repo/$n-$v.tar.gz"
   [ -z "$r" ] || cp "$(fetch "https://hackage.haskell.org/package/$n-$v/revision/$r.cabal" "$c" "hackage-$n-$v-r$r.cabal")" "$repo/$n-$v.cabal"
 done
+# hslua-objectorientation 2.5.0's header declares hslua_get_caching_table int, its definition is void: a call of it
+# through the header (hsllist.c: a Version's __index, PANDOC_VERSION[1] in a Lua filter) wasm-ld links to a stub that
+# traps (signature_mismatch). A local package of its sdist with hslua-objectorientation.patch (the header's void).
+tar -xzf "$repo/hslua-objectorientation-2.5.0.tar.gz" -C "$d" && mv "$d/hslua-objectorientation-2.5.0" "$d/hslua-objectorientation"
+patch -s -d "$d/hslua-objectorientation" -p1 < "$TOOLS/pandoc/hslua-objectorientation.patch"
 # cabal's configuration: that repository alone, ghc-wasm-meta's settings for Template Haskell (shared libraries).
 # (its store and build directory out of the tree, which fetch_git makes again: a build again in the same WORK builds
 # what changed)
@@ -57,6 +62,8 @@ for t in alex happy; do
 done
 (cd "$src" && PATH=$tools/bin:$PATH wasm32_wasi_cabal build --project-file=cabal.project.webpod --builddir="$builddir" pandoc-cli) > "$WORK/cabal-build.log" 2>&1 || { grep -B2 -A12 -E "rror" "$WORK/cabal-build.log" | head -60; exit 1; }
 w=$(cd "$src" && wasm32_wasi_cabal list-bin --project-file=cabal.project.webpod --builddir="$builddir" pandoc-cli | tail -1)
+# (a call wasm-ld linked to a trap, its arguments or result not the definition's, fails the build)
+! grep -aq 'signature_mismatch:' "$w" || die "pandoc: calls of a signature not their function's, linked to a trap: $(grep -ao 'signature_mismatch:[A-Za-z0-9_]*' "$w" | sort -u | tr '\n' ' ')"
 # its names out, then binaryen's -Oz, as pandoc's own optimized build (OPTIMIZE_WASM=1): 186 MB as linked, 63 MB
 "$GHC_WASM/wasi-sdk/bin/llvm-strip" --strip-all -o "$WORK/pandoc-stripped.wasm" "$w"
 wasm-opt -Oz "$WORK/pandoc-stripped.wasm" -o "$PKG/bin/pandoc.wasm"
