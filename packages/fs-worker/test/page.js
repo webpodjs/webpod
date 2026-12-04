@@ -131,7 +131,8 @@ async function run() {
   const usage0 = (await navigator.storage.estimate()).usage;
   c = (await exchange(r.dev(1), [blk(60, 1, (64 << 20) / 512 - 8, 4096, new Uint8Array(4096).fill(0xee)), blk(61, 4, 0, 0)])).map(completion);
   const grown = (await navigator.storage.estimate()).usage - usage0;
-  check("writing the last block of the data disk costs little quota", c[0].status === 0 && grown < 16 << 20, { grown });
+  // Its chunk's 4 MiB, not the 8 MiB WebKit gave a sync access handle's file written to its 4 MiB end.
+  check("writing the last block of the data disk costs little quota", c[0].status === 0 && grown <= (4 << 20) + (64 << 10), { grown });
   c = (await exchange(r.dev(1), [blk(62, 0, (64 << 20) / 512 - 8, 4096)])).map(completion);
   check("last block reads back", c[0].status === 0 && c[0].data.every((b) => b === 0xee));
 

@@ -231,6 +231,14 @@ impl BlockDevice for OpfsChunkedDevice {
         for (i, inner, pos, n) in spans {
             // A chunk that cannot be made (a full disk or origin) fails the write: an I/O error of the guest's disk.
             let h = made(self.handle(i, true).await?, &i.to_string())?;
+            // WebKit charges a file a sync access handle writes by its capacity, which grows to the power of two
+            // above what a write needs: a write that reaches the chunk's end (4 MiB) would make it 8 MiB. Grown to
+            // one byte short of the end first, the file gets 4 MiB, and the write fits. Elsewhere the file
+            // ends there all the same.
+            let end = inner + n as u64;
+            if end == self.chunk && (h.get_size().map_err(js_err)? as u64) < end - 1 {
+                h.truncate_with_f64((end - 1) as f64).map_err(js_err)?;
+            }
             write_at(&h, inner, &buf[pos..pos + n])?;
         }
         Ok(())
