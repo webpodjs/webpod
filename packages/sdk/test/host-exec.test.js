@@ -854,7 +854,8 @@ test("the guest's fallback tables (image's, learned) go to every host process fo
   await be.fs.mkdir("/etc/webpod", { recursive: true });
   await be.fs.writeFile("/etc/webpod/host-exec.json", JSON.stringify({ guest: ["next", "**/node-gyp/**"] }));
   await be.fs.mkdir("/root/.cache/webpod", { recursive: true });
-  await be.fs.writeFile("/root/.cache/webpod/host-exec-fallback.json", JSON.stringify({ guest: ["vitest", "next"] }));
+  // (the learned corepack does not count: its package managers run on the host)
+  await be.fs.writeFile("/root/.cache/webpod/host-exec-fallback.json", JSON.stringify({ guest: ["vitest", "next", "corepack"] }));
   await be.fs.mkdir("/workspace", { recursive: true });
   const workers = hostWorkers();
   const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });

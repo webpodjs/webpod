@@ -1,6 +1,6 @@
 // Boots Node's own lib on bindings of ours, in whatever realm this runs in (a Worker in the
 // browser, a vm context in the spike). Mirrors node.cc / node_realm.cc / node_builtins.cc.
-import { REDIRECT, scriptSubstitute } from "./substitutes.js";
+import { REDIRECT, dropEnv, scriptSubstitute } from "./substitutes.js";
 // The realm's Function, taken before webpod_esm wraps the global one for user code.
 const BuiltinFunction = Function;
 // The realm's clock, before node's bootstrap replaces the global performance (WEBPOD_HOST_STATS' timings, ctx.now).
@@ -278,8 +278,9 @@ function markStackFrames(fn, id, names) {
 // package name, or a path under node_modules/<name>/, is looked at: no loader hook on every resolution.
 // A program another one runs as its main module in its own process: corepack sets process.argv, then calls
 // Module.runMain(bin). substitutes.js SCRIPT applies to it as to a process's own main at its start (worker.js): pnpm
-// 12's bin/pnpm.mjs runs as @pnpm/wasm's (WEBPOD_HOST_PNPM_WASM=1), not as the wrapper that downloads and execs pnpm's
-// native executable. own: the process's main module comes through here first (worker.js substituted it already).
+// 12's bin/pnpm.mjs runs as @pnpm/wasm's (unless WEBPOD_HOST_PNPM_WASM=0), not as the wrapper that downloads and execs
+// pnpm's native executable; its environment as the substitute says (dropEnv). own: the process's main module comes
+// through here first (worker.js substituted it already).
 function laterMains(ctx, own) {
   const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
   const process = ctx.process, vfs = ctx.host.vfs, td = new TextDecoder();
@@ -299,6 +300,7 @@ function laterMains(ctx, own) {
       if (got.dir) {
         if (process.argv[1] === main) process.argv[1] = got.dir + "/" + sub.bin;
         main = got.dir + "/" + sub.bin;
+        dropEnv(sub.dropEnv, process.env, true);
       }
     }
     return runMain.call(this, main, ...rest);

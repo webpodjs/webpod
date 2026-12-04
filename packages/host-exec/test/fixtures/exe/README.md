@@ -14,7 +14,8 @@ BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/ts7-vite --build --wasm-cach
 MAX_THREADS=16 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/pnpm12-tools --build # pnpm 12 installs 41 packages, its wasm threads light ones
 ```
 
-pnpm 12's substitute is opt-in (WEBPOD_HOST_PNPM_WASM=1, which run.cjs and exe.cjs set for their children). Its
+pnpm 12's substitute was opt-in until (WEBPOD_HOST_PNPM_WASM=1, which run.cjs and exe.cjs still set for their
+children); WEBPOD_HOST_PNPM_WASM=0 turns it off. Its
 wasm threads are light threads: MAX_THREADS=16 is the SDK's limit (hostExec.maxThreads), which they are not
 counted against; without it the harness has none. With --scripts, npm runs
 pnpm's install script without it, which links a binary over the wrapper's bins as natively: node_modules differs from

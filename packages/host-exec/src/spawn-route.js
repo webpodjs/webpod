@@ -17,7 +17,7 @@
 //         available (fetched into the cache); its bin is then run as a host node script
 //   listed: (script) -> reason | null: a node script of the fallback tables ({ "guest": [pattern] }, listedIn) runs in
 //         the guest, as the shim does for the processes the guest starts (docs/agent-protocol.md "Host mode")
-import { execSubstitute } from "./substitutes.js";
+import { dropEnv, execSubstitute } from "./substitutes.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";
 
 // 's platform-binary table: the x86-64 Linux executable -> the same version's wasm build. The version
@@ -252,7 +252,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
         reasons.push(got.reason);
       }
       if (!got.dir) return guest(reasons.join("; "));
-      return { kind: "node", file: execPath, argv: sub.runner ? [execPath, "-e", sub.runner, got.dir, ...args.slice(1)] : [execPath, got.dir + "/" + sub.bin, ...args.slice(1)], via: pkg + "@" + sub.version };
+      return { kind: "node", file: execPath, argv: sub.runner ? [execPath, "-e", sub.runner, got.dir, ...args.slice(1)] : [execPath, got.dir + "/" + sub.bin, ...args.slice(1)], ...(sub.dropEnv ? { env: dropEnv(sub.dropEnv, env) } : {}), via: pkg + "@" + sub.version };
     }
     for (const t of WASI_TABLE) {
       if (!t.test.test(real) && !t.test.test(path)) continue;

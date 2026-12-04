@@ -30,7 +30,7 @@
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net and --npm also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize } from "node:path";
@@ -252,6 +252,13 @@ if (projectMode) {
     const prefix = join(dirname(process.execPath), ".."), pairs = [];
     for (const p of ["npm", "corepack"]) pairs.push(join(prefix, "lib/node_modules", p), "/usr/local/lib/node_modules/" + p);
     for (const b of ["npm", "npx", "corepack"]) if (existsSync(join(prefix, "bin", b))) pairs.push(join(prefix, "bin", b), "/usr/local/bin/" + b);
+    //... and corepack's pnpm and pnpx shims, which the node and node-fast images have
+    for (const b of ["pnpm", "pnpx"]) {
+      const link = join(fixtureDir, "corepack-" + b);
+      rmSync(link, { force: true });
+      symlinkSync("../lib/node_modules/corepack/dist/" + b + ".js", link);
+      pairs.push(link, "/usr/local/bin/" + b);
+    }
     execFileSync(process.execPath, [join(root, "test/npm-tree.mjs"), ...pairs, join(fixtureDir, "npm-tree.bin")], { stdio: "inherit" });
     await appendNpmPatches(join(prefix, "lib/node_modules/npm"), join(fixtureDir, "npm-tree.bin"));
   }

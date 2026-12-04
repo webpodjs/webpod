@@ -10,20 +10,33 @@
 /** Where the substitutes are unpacked, one directory per <name>@<version> (a 9P share host processes and the guest see). */
 export const CACHE = "/workspace/.webpod/cache/npm-wasm";
 
+// pnpm 12 as @pnpm/wasm (EXEC and SCRIPT below), unless WEBPOD_HOST_PNPM_WASM=0 (optOut) or WEBPOD_LIGHT_THREADS=0
+// (light: its 40 to 60 wasm threads for an install are light threads, impl-worker.js; as host Workers of their own
+// they do not fit in hostExec.maxThreads). It was opt-in until. Its environment without the pod's CA as
+// NODE_EXTRA_CA_CERTS (dropEnv: that variable only with that value, the SDK's controller's POD_CA_FILE, not one of
+// the user's): @pnpm/wasm refuses to install with custom TLS trust roots ("Custom TLS trust roots is unavailable in
+// WebContainers"), and its requests are host mode's fetch, the browser's TLS.
+const PNPM_WASM = { optOut: "WEBPOD_HOST_PNPM_WASM", light: true, dropEnv: { NODE_EXTRA_CA_CERTS: "/etc/webpod/pod-ca.pem" } };
+/** Whether a table's entry applies in env (its optOut not "0", its light threads not off). */
+const applies = (t, env) => !(t.optOut && (env?.[t.optOut] === "0" || (t.light && env?.WEBPOD_LIGHT_THREADS === "0")));
+/** env without what a substitute's dropEnv names, each only with the value it gives (in place when inPlace). */
+export function dropEnv(drop, env, inPlace = false) {
+  const out = inPlace ? env : { ...env };
+  for (const [k, v] of Object.entries(drop ?? {})) if (out?.[k] === v) delete out[k];
+  return out;
+}
+
 // The executable's version comes from the package that ships it (esbuild/bin/esbuild is a hard link to the
 // platform package's binary after esbuild's postinstall, so both carry the version).
 export const EXEC = [
   { test: /(?:^|\/)(?:@esbuild\/linux-x64|esbuild)\/bin\/esbuild$/, pkg: (p) => p.replace(/\/bin\/esbuild$/, "/package.json"), use: "esbuild-wasm", bin: "bin/esbuild" },
   // pnpm 12's native executable (@pnpm/exe.<target>, or linked over the pnpm wrapper's bins by its install script):
-  // @pnpm/wasm's entries of the same version (SCRIPT below; none for an older pnpm: it runs in the guest). Only with
-  // WEBPOD_HOST_PNPM_WASM=1 (optIn): @pnpm/wasm's wasm threads are worker_threads threads, 40 to 60 at once for an
-  // install, more than hostExec.maxThreads (16 by default) allows, each a host Worker of its own (about 55 MB), so
-  // pnpm 12 runs in the guest by default.
-  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
-  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  // @pnpm/wasm's entries of the same version (SCRIPT below; none for an older pnpm: it runs in the guest), PNPM_WASM's.
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", ...PNPM_WASM },
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs", ...PNPM_WASM },
   // ... and the one the wrapper's bin/pnpm.mjs downloads next to itself when that package is not there (corepack's
   // pnpm/<version>/, an install whose scripts did not run), which it execs through sh -c 'exec "$@"'.
-  { test: /\/pnpm(?:\/\d[^/]*)?\/pnpm-native$/, pkg: (p) => p.replace(/\/pnpm-native$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /\/pnpm(?:\/\d[^/]*)?\/pnpm-native$/, pkg: (p) => p.replace(/\/pnpm-native$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", ...PNPM_WASM },
   // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
   // (a lib/tsc.wasm, no runner: TSGO is), which it publishes from 7.1 on; for 7.0.x, which has none, ours,
   // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: scripts/typescript-wasip1).
@@ -178,8 +191,8 @@ export const REDIRECT = [
 // node runs on the host), once @pnpm/wasm of that version is there. min: the first version @pnpm/wasm has.
 export const SCRIPT = [
   // (corepack's copy is in pnpm/<version>/, whose bin/pnpm.mjs it runs as its own main module: boot.js laterMains)
-  { test: /\/pnpm(?:\/\d[^/]*)?\/bin\/(pnpm|pnpx)\.mjs$/, pkg: (p) => p.replace(/\/bin\/[^/]+$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
-  { test: /\/pnpm\/install\.js$/, pkg: (p) => p.replace(/\/install\.js$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /\/pnpm(?:\/\d[^/]*)?\/bin\/(pnpm|pnpx)\.mjs$/, pkg: (p) => p.replace(/\/bin\/[^/]+$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", ...PNPM_WASM },
+  { test: /\/pnpm\/install\.js$/, pkg: (p) => p.replace(/\/install\.js$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, ...PNPM_WASM },
 ];
 
 // worker_threads scripts that run as light threads (impl-worker.js): a module Web Worker of the process, the script's
@@ -232,8 +245,9 @@ export function threadEnv(path, fs) {
 
 /**
  * The script substitute for a node process's argv (its script, `node script ...`, resolved against cwd; env its
- * environment): null when the table has none, else { pkg, version, bin, index } (bin null: nothing to run), index the
- * script's in argv. An entry with optIn applies only when that variable is "1" in env.
+ * environment): null when the table has none, else { pkg, version, bin, index, dropEnv } (bin null: nothing to run),
+ * index the script's in argv, dropEnv what to take out of its environment (dropEnv()). An entry with optOut does not
+ * apply when that variable is "0" in env (applies()).
  */
 export function scriptSubstitute(argv, cwd, fs, env = {}) {
   const index = 1, script = argv[index];
@@ -241,14 +255,14 @@ export function scriptSubstitute(argv, cwd, fs, env = {}) {
   const path = script.startsWith("/") ? script : (cwd === "/" ? "" : cwd) + "/" + script;
   const real = fs.realpath(path) ?? path;
   for (const t of SCRIPT) {
-    if (t.optIn && env[t.optIn] !== "1") continue;
+    if (!applies(t, env)) continue;
     const m = t.test.exec(real) ?? t.test.exec(path);
     if (!m) continue;
     let pj = null;
     try { pj = JSON.parse(fs.text(t.pkg(m.input)) ?? "null"); } catch {}
     const v = /^(\d+)\.(\d+)\.(\d+)/.exec(pj?.version ?? "")?.slice(1).map(Number);
     if (pj?.name !== t.name || !v || v[0] !== t.min[0] || v[1] < t.min[1] || (v[1] === t.min[1] && v[2] < t.min[2])) return null;
-    return { pkg: t.use, version: pj.version, bin: t.bin(m), index };
+    return { pkg: t.use, version: pj.version, bin: t.bin(m), index, ...(t.dropEnv ? { dropEnv: t.dropEnv } : {}) };
   }
   return null;
 }
@@ -256,12 +270,12 @@ export function scriptSubstitute(argv, cwd, fs, env = {}) {
 /**
  * The executable substitute for `path` (its realpath `real`, run with `args` in `env`): null when the table has
  * none, else the package to run ({ pkg, version, bin | runner, versionText: what --version prints; pkgs: the packages
- * to try in order, an entry's use when it names more than one, pkg the first }) or why not ({ reason }). An entry
- * with optIn applies only when that variable is "1" in env.
+ * to try in order, an entry's use when it names more than one, pkg the first; dropEnv as scriptSubstitute's) or why not
+ * ({ reason }). An entry with optOut does not apply when that variable is "0" in env (applies()).
  */
 export function execSubstitute(path, real, fs, args = [], env = {}) {
   for (const t of EXEC) {
-    if (t.optIn && env?.[t.optIn] !== "1") continue;
+    if (!applies(t, env)) continue;
     const hit = t.test.test(path) ? path : t.test.test(real) ? real : null;
     if (!hit) continue;
     let version;
@@ -270,7 +284,7 @@ export function execSubstitute(path, real, fs, args = [], env = {}) {
     const pkgs = [].concat(t.use);
     const arg = t.guest && args.slice(1).find((a) => t.guest.test(a));
     if (arg) return { reason: arg + " (" + pkgs.join(", ") + ")" };
-    return { pkg: pkgs[0], pkgs, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version) };
+    return { pkg: pkgs[0], pkgs, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version), ...(t.dropEnv ? { dropEnv: t.dropEnv } : {}) };
   }
   return null;
 }

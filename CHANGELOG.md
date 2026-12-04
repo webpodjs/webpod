@@ -42,6 +42,15 @@ every commit.
   concurrency 1 (four threads) peaked 140 MB lower in WebKit and 270 MB in Chromium, and its first operations took
   0.9 s less (host-exec's harness, sharp 0.32's binding). `WEBPOD_LIGHT_THREADS=0`: none.
 
+- **Host processes: pnpm 12 runs on the host by default**: pnpm 12's npm package wraps a native
+  executable (Rust), which ran in the guest unless `WEBPOD_HOST_PNPM_WASM=1`: on webpod.top (0.3.0, Chromium) a
+  `pnpm --version` took 16 s there, an install of vite (14 packages) 85 s with an empty store, 61 s with a full one.
+  It runs as `@pnpm/wasm` of the same version on the host now (fetched on first use): 1 s, 8 s and 6 s (npm: 0.3 s,
+  2 s, 4 s); corepack's pnpm (`corepack pnpm`, the `pnpm` shim) and the binary its wrapper downloads too.
+  `WEBPOD_HOST_PNPM_WASM=0` (or `WEBPOD_LIGHT_THREADS=0`) runs the native executable in the guest, as before. It gets
+  no `NODE_EXTRA_CA_CERTS` that is the pod's CA, with which `@pnpm/wasm` refused to install ("Custom TLS trust roots
+  is unavailable in WebContainers"), on 0.3.0 with `WEBPOD_HOST_PNPM_WASM=1` too.
+
 - **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
   the lockfile's licenses and the libc of optional dependencies) and keeps every one in its cache, `$HOME/.npm`, the
   pod's, which counts in the origin's storage quota: nuxt's install wrote 576 MB of them beside 54 MB of tarballs and
@@ -96,6 +105,16 @@ every commit.
   guest agent: an engine change). `wpm which` names a command's launcher first
   (`git: /root/.webpod/bin/git runs...`; `--json` and `pod.tools.which`: `launcher`): the `.wasm` it runs is no
   program of the guest's, whose shell read it as a script. On 0.3.0: `docs/tools.md`, "Files and PATH".
+
+- **corepack's package managers stay on the host after `corepack enable`**: `corepack enable` writes
+  its shims to the image's `/usr/local/bin`, outside the host's shares, and runs in the guest (about 20 s); the SDK
+  then learned corepack as a program to run in the guest (`$HOME/.cache/webpod/host-exec-fallback.json`), and every
+  corepack command after it, its `pnpm` and `yarn` shims too, ran in the guest's node: `corepack pnpm --version` in
+  19 s instead of 1. corepack is not learned now, and a learned `corepack` is not read (the SDK, and the guest agent's
+  node shim: an engine change). The `node-fast` image has corepack's `pnpm` and `pnpx` shims in `/usr/local/bin`, as
+  `node` has, and so does the host's tree (`webpod-npm-tree-<version>.bin`): `pnpm` runs on the host without
+  `corepack enable`, whose shims the host did not see (`pnpm` then ran in the guest), and `corepack enable pnpm` has
+  nothing to write. `corepack enable` itself still runs in the guest, its `yarn` shims replacing the image's yarn 1.
 
 - **WebKit: the data disk takes half the quota it took**: WebKit (Safari 27.2, its Linux build) charges an
   OPFS file a sync access handle writes by its capacity, which grows to the power of two above what a write needs, so
