@@ -35,6 +35,16 @@ every commit.
   without a call runs on until the browser ends it (Chromium after 2 s; WebKit, Safari's and iOS's too, does not stop a
   wasm loop without a call at all), doing nothing more once it calls; its end is reported after that second.
 
+- **libwebpod-wasix: a signal reaches a thread that waits**: the threads build's futex waits
+  (`pthread_join`, mutexes, conditions, semaphores: wasi-libc's `__wasilibc_futex_wait_maybe_busy`) wait in slices
+  of 100 ms with a `sched_yield` between two, where host mode's runner delivers the process's signals. A SIGTERM or
+  SIGINT to a program whose main thread waited in a join took effect when the join ended (Chromium and Firefox; WebKit
+  slices waits itself), never for a thread that runs on; it does within 100 ms now, and a wait in which a handler ran
+  answers EINTR as Linux's futex wait does, which `sem_wait` returns. Its `<unistd.h>` says `_POSIX_SEMAPHORES`
+  (wasi-libc's has musl's semaphores but does not say so), so that CPython's locks and joins wait on them rather than
+  on a pthread condition, which goes on waiting: Ctrl-C's `KeyboardInterrupt` in a join. Programs built with it
+  before need a rebuild (`docs/design/wasix-lite.md` §2.4).
+
 ## v0.3.0 (2026-12-04)
 
 The summary, the highlights and the known issues are `docs/release-notes-0.3.0.md`; upgrading from 0.2.x:

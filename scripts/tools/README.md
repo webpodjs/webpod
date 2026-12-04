@@ -122,7 +122,11 @@ ports are the pod's).
   `_REENTRANT`'s state: the dispositions, the timer, popen's children, mmap's mappings and the cwd under locks; the
   signal mask, the signals held and `h_errno` a thread's, and a new thread's mask its creator's
   (`common/webpod-wasix-thread.c`, `-Wl,--wrap=pthread_create`). The single-threaded objects are what they were.
-  wasi-libc's threads have no `pthread_exit` (no unwinding without Wasm exceptions): a thread ends by returning.
+  wasi-libc's threads have no `pthread_exit` (no unwinding without Wasm exceptions): a thread ends by returning. Its
+  futex waits are in slices of 100 ms, between two a `sched_yield` where the runner gives the thread its signals, and a
+  wait in which a handler ran answers EINTR (`sem_wait`'s), as on Linux; wasix-include's `<unistd.h>` says
+  `_POSIX_SEMAPHORES`, which wasi-libc's leaves out, so that what looks for it (CPython's locks) waits on semaphores
+  (docs/design/wasix-lite.md §2.4).
   CPython's threads build, for its evaluation: `CPYTHON_THREADS=1 scripts/tools/build.sh cpython <out>`.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.

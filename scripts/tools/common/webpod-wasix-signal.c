@@ -31,6 +31,9 @@ static struct sigaction actions[_NSIG];
 #ifdef _REENTRANT
 /* (no runner's call while it is held: no handler runs in it) */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+/* the handlers run on this thread: a futex wait in which one ran answers EINTR (webpod-wasix-thread.c) */
+static _Thread_local unsigned handled;
+unsigned __webpod_wasix_handled(void) { return handled; }
 #define ACTIONS_LOCK() pthread_mutex_lock(&lock)
 #define ACTIONS_UNLOCK() pthread_mutex_unlock(&lock)
 static _Thread_local sigset_t blocked, pending;
@@ -119,6 +122,9 @@ static int deliver(int sig) {
   if (!(a.sa_flags & SA_NODEFER)) sigaddset(&blocked, sig);
   sigdelset(&blocked, SIGKILL);
   sigdelset(&blocked, SIGSTOP);
+#ifdef _REENTRANT
+  handled++;
+#endif
   if (a.sa_flags & SA_SIGINFO) {
     siginfo_t si;
     memset(&si, 0, sizeof si);
