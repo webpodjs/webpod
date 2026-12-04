@@ -1036,6 +1036,47 @@ every commit.
   for npm's install event in such a package exits 0 at once now, as npm without a lockfile (`WEBPOD_COMPAT=0`: not;
   `docs/host-exec.md`, "Package adjustments").
 
+## v0.2.7 (2026-12-04)
+
+A fix release for host processes' renames and pipes. Two host processes that changed one directory at once (two npm
+installs on one cache, a build's workers writing theirs) could have a rename look its source up in the destination's
+directory: it failed with ENOENT or EBADF, or, the destination's directory having a file of the source's name,
+reported success having renamed that file. A child that read its stdin synchronously could wait for good when its
+stdin ended right after the last write, or get EOF before the last bytes. Only host-exec (`p9-vfs.js`, `pipe.js`) and
+the SDK's `pipe.ts` change, as in 0.3.0; the sources of the engine, the FS Worker, the net Worker and the images are
+0.2.6's. As every release, memory snapshots are bound to the engine's build (its id names the commit), so v0.2.6's do
+not resume: such a pod boots cold and says why; disk snapshots restore as before.
+
+### Fixed
+
+- **Host processes: a read of stdin no longer waits for good after the end of its pipe**: a process
+  that had read all of its stdin and looked for more just as its writer ended it slept on (the end does not change
+  the word the wait looks at, and its wake-up came before the wait), now at most 100 ms: a child that reads its stdin
+  synchronously (`fs.readSync(0)`, `node:wasi`), ended right after its last write (`child.stdin.end(data)`),
+  sometimes never exited (26 such ends in 20000 in node).
+
+- **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
+  reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
+  still unread, when they came in just as it looked (after its look at the data, before its look at the
+  end). The e2e caught it once: a child at a socket on fd 3 got its parent's "a", then EOF, not "ab".
+
+- **Host processes: a rename while other processes change the tree moves the file it names**: the 9P
+  client looked the destination's directory up while it held the source's from its directory cache, and when another
+  process had changed the tree meanwhile (any change: another npm install on the same cache) that lookup dropped the
+  cache, the source directory's fid with it, which the walk to the destination's directory then took: the rename looked
+  its source up in the destination's directory. It failed with ENOENT (npm's `EEXIST` for `rename
+  …/_cacache/tmp/…`: cacache reports any failed rename so; two npm installs at once on one cache), or, the destination
+  there already, "succeeded" without moving anything. A fid the cache lets go while a call holds it is now clunked once
+  the call is done with it. An `open()` with `O_CREAT` and without `O_EXCL` (`appendFile`) that found the file another
+  process made between its lookup and its create failed with EEXIST; it opens that file now, as open(2) does.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.6: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+
 ## v0.2.6 (2026-12-03)
 
 A fix release for memory. In Chromium, a page that had started about 900 host processes (a shell's
