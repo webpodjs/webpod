@@ -681,6 +681,12 @@ every commit.
 
 ### Fixed
 
+- **WebKit: the data disk takes half the quota it took**: WebKit (Safari 27.2, its Linux build) charges an
+  OPFS file a sync access handle writes by its capacity, which grows to the power of two above what a write needs, so
+  each 4 MiB chunk of the data disk written to its end cost 8 MiB of the origin's quota. Such a chunk file is grown to
+  one byte short of its end first, which gives it 4 MiB (`docs/design/opfs-quota.md`). Other browsers charge bytes,
+  as before.
+
 - **Host processes: `worker.terminate()` stops the thread before it resolves**: a thread that does not
   return to its event loop (a tight loop) went on running after `await worker.terminate()`, 2 s in Chromium (which ends
   such a Worker by force only then), some ms in Firefox and WebKit, and changed what it shares with others meanwhile
