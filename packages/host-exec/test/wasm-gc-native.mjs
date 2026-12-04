@@ -1,13 +1,14 @@
-// node test/wasm-gc-native.mjs: src/wasm-gc.js on hand-made modules, natively: what a rewritten
-// memory.atomic.wait32 / wait64 returns (not equal, timed out after its timeout, woken by another thread), with an offset,
-// in a function with locals of its own, and its sched_yield calls; modules it leaves as they are. The module, as WAT:
+// node test/wasm-gc-native.mjs: src/wasm-gc.js on hand-made modules,
+// natively: what a rewritten memory.atomic.wait32 / wait64 returns (not equal, timed out after its timeout, woken by
+// another thread), with an offset, in a function with locals of its own, and its sched_yield calls; modules it leaves
+// as they are. The module, as WAT:
 //   (import "wasi_snapshot_preview1" "sched_yield" (func (result i32)))  (import "env" "memory" (memory 1 1 shared))
 //   (func (export "wait32") (param i32 i32 i64) (result i32) local.get 0 local.get 1 local.get 2 memory.atomic.wait32)
 //   (func (export "wait32o") ... memory.atomic.wait32 offset=8)  (func (export "wait64") (param i32 i64 i64) ... wait64)
 //   (func (export "nested") (param i32 i32 i64) (result i32) (local i32 i64) i32.const 1000 local.set 3 i64.const 7
 //     local.set 4 (block (result i32) (loop (result i32) ... memory.atomic.wait32)) local.get 3 i32.mul local.get 4
 //     i32.wrap_i64 i32.add)
-import { gcWaits, MARK } from "../src/wasm-gc.js";
+import { gcWaits, gcYield, MARK } from "../src/wasm-gc.js";
 import { Worker } from "node:worker_threads";
 import assert from "node:assert/strict";
 
@@ -16,13 +17,15 @@ const str = (s) => [...uleb(s.length), ...Buffer.from(s)];
 const vec = (items) => [...uleb(items.length), ...items.flat()];
 const section = (id, body) => [id, ...uleb(body.length), ...body];
 const I32 = 0x7f, I64 = 0x7e;
-// funcs: [{ name, params, results, locals: [[n, type]], code: [bytes without end] }]; imports sched_yield unless noYield.
-function module({ funcs, noYield = false }) {
+// funcs: [{ name, params, results, locals: [[n, type]], code: [bytes without end] }]; imports sched_yield unless noYield,
+// or hook instead: [module, name, its type's params, results] (an emscripten module's).
+function module({ funcs, noYield = false, hook = null }) {
   const types = funcs.map((f) => [0x60, ...vec(f.params.map((t) => [t])), ...vec(f.results.map((t) => [t]))]);
-  types.push([0x60, 0x00, 0x01, I32]);
+  types.push(hook ? [0x60, ...vec(hook[2].map((t) => [t])), ...vec(hook[3].map((t) => [t]))] : [0x60, 0x00, 0x01, I32]);
   const yieldType = types.length - 1;
   const imports = [];
-  if (!noYield) imports.push([...str("wasi_snapshot_preview1"), ...str("sched_yield"), 0x00, ...uleb(yieldType)]);
+  if (hook) imports.push([...str(hook[0]), ...str(hook[1]), 0x00, ...uleb(yieldType)]);
+  else if (!noYield) imports.push([...str("wasi_snapshot_preview1"), ...str("sched_yield"), 0x00, ...uleb(yieldType)]);
   imports.push([...str("env"), ...str("memory"), 0x02, 0x03, 0x01, 0x01]);
   const nImp = noYield ? 0 : 1;
   const bodies = funcs.map((f) => { const b = [...vec((f.locals ?? []).map(([n, t]) => [...uleb(n), t])), ...f.code, 0x0b]; return [...uleb(b.length), ...b]; });
@@ -131,4 +134,42 @@ for (const [i, e] of exp.entries()) { assert.equal(out[i], "plain " + e); assert
 assert.ok(out.some((l) => l.endsWith("sched_yield true")));
 assert.equal(out.at(-2), "plain changed, no notify: 2");
 assert.equal(out.at(-1), "rewritten changed, no notify: 0");
+
+// An emscripten module's: no wasi, another import between two slices (impl-worker.js emHook: the glue's empty
+// _emscripten_check_blocking_allowed), () -> void or () -> i32; MARK names it, gcYield wraps that one.
+const em = module({ funcs, hook: ["a", "b", [], []] }), emI32 = module({ funcs, hook: ["a", "b", [], [I32]] });
+assert.equal(gcWaits(em), null, "no sched_yield, no hook: kept");
+assert.equal(gcWaits(em, { module: "a", name: "zz" }), null, "no such import: kept");
+assert.equal(gcWaits(module({ funcs, hook: ["a", "b", [I32], []] }), { module: "a", name: "b" }), null, "a hook (i32) -> void: kept");
+const emR = gcWaits(em, { module: "a", name: "b" }), emI32R = gcWaits(emI32, { module: "a", name: "b" });
+assert.ok(emR && WebAssembly.validate(emR) && emI32R && WebAssembly.validate(emI32R), "hooked: rewritten");
+assert.equal(new TextDecoder().decode(WebAssembly.Module.customSections(new WebAssembly.Module(emR), MARK)[0]), "a\nb");
+let hooks = 0;
+const emOut = [];
+for (const [name, bytes, ret] of [["void hook", emR, undefined], ["i32 hook", emI32R, 0]]) {
+  const E = new WebAssembly.Instance(new WebAssembly.Module(bytes), { a: { b: () => { hooks++; return ret; } }, env: { memory } }).exports;
+  i32[0] = 5;
+  hooks = 0;
+  const w = later(350, 0, 6, false);
+  let [r, ms] = timed(() => E.wait32(0, 5, -1n));
+  emOut.push(name + " woken after 350 ms: " + r + " " + (ms >= 300 && ms < 2000) + " hook " + (hooks >= 3));
+  await w.terminate();
+  i32[0] = 5;
+  [r, ms] = timed(() => E.wait32(0, 5, 250_000_000n));
+  emOut.push(name + " timeout 250 ms: " + r + " " + (ms >= 245 && ms < 1000) + ", not-equal " + E.wait32(0, 4, -1n) + ", nested " + E.nested(0, 4, -1n));
+}
+console.log(emOut.join("\n"));
+assert.deepEqual(emOut, ["void hook woken after 350 ms: 0 true hook true", "void hook timeout 250 ms: 2 true, not-equal 1, nested 1007", "i32 hook woken after 350 ms: 0 true hook true", "i32 hook timeout 250 ms: 2 true, not-equal 1, nested 1007"]);
+// gcYield: the hook MARK names, calling letGCRun at most every 50 ms; a module without MARK, or imports without the
+// hook, as they are
+let ran = 0, called = 0;
+const imports = { a: { b: () => { called++; }, c: 1 }, env: { memory } };
+const y = gcYield(new WebAssembly.Module(emR), imports, () => ran++);
+assert.notEqual(y.a.b, imports.a.b);
+assert.equal(y.a.c, 1);
+y.a.b(); y.a.b();
+assert.equal(called, 2);
+assert.equal(ran, 1);
+assert.equal(gcYield(new WebAssembly.Module(em), imports, () => ran++), imports);
+assert.equal(gcYield(new WebAssembly.Module(emR), { env: { memory } }, () => ran++).a, undefined);
 console.log("wasm-gc: ok");

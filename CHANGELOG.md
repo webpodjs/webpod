@@ -54,6 +54,14 @@ every commit.
 
 ### Fixed
 
+- **Host processes, WebKit: an emscripten build's idle threads no longer stop the page's garbage collections**: sharp's libvips threads (`@img/sharp-wasm32`) idle in their futexes' `memory.atomic.wait32`, which has no
+  timeout, and on WebKit a thread blocked there keeps its heap's collection from ending: the page's GC helper threads
+  wait in it, and another heap's synchronous collection (a WebAssembly memory past JavaScriptCore's fast ones, a
+  Worker's end) then waits for ever. Such a module's waits are now 100 ms slices as
+  well, with the glue's empty `_emscripten_check_blocking_allowed` called between two, where the thread lets its
+  collection end: the module the glue compiles, and sharp 0.32's binding's. A process whose six threads blocked so
+  while it made memories and garbage was stuck in 3 runs of 3 before, in none since. `WEBPOD_WASM_GC=0`: as before.
+
 - **Host processes, WebKit: gatsby's processes no longer hold a buffer of 128 MiB each**:
   yoga-layout-prebuilt 1.x (Yoga in asm.js: ink 2's and 3's layout, so gatsby-cli's reporter, which every process of
   gatsby's loads) has its heap in an ArrayBuffer of a fixed 128 MiB, which node commits only where it is touched.

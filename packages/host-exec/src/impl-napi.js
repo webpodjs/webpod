@@ -219,7 +219,7 @@ impls.process_methods = (ctx, b, ref) => {
       const src = readText(path);
       if (!src.includes(require) || !src.includes(compile)) throw fail(filename, "@img/sharp-wasm32 " + SHARP_WASM_VERSION + "'s loader is not the one host mode knows");
       ctx.host.trace?.("napi", filename + " -> " + path);
-      globalThis[Symbol.for("webpod.napi.module")] = (read) => wasmModuleOf(ctx, wasmPkg.dir + "/lib/sharp-wasm32.node.wasm", read);
+      globalThis[Symbol.for("webpod.napi.module")] = (read) => wasmModuleOf(ctx, wasmPkg.dir + "/lib/sharp-wasm32.node.wasm", read, "", ctx.host.emHook?.(src));
       module.exports = lazy("sharp").sharp032Binding(ctx, pj.config?.libvips, nodeLoader(() => compilePatched(ctx, Module(), path, src.replace(require, "require(" + JSON.stringify(runtime.dir) + ")").replace(compile, 'module=globalThis[Symbol.for("webpod.napi.module")](()=>getBinarySync(file));'))));
       return;
     }
@@ -278,18 +278,19 @@ impls.process_methods = (ctx, b, ref) => {
 // A compiled WebAssembly.Module for a file, shared by the processes of the page (ctx.host.wasmModule: the
 // controller keeps the Modules it is given and hands them to the processes it starts), keyed by path, size
 // and mtime. Without it, every process compiles the 13-16 MB addons again.
-function wasmModuleOf(ctx, path, read, tag = "") {
-  // On WebKit with its waits sliced (worker.js host.gcWaits; WEBPOD_WASM_GC=0: as it is).
+function wasmModuleOf(ctx, path, read, tag = "", hook = null) {
+  // On WebKit with its waits sliced (worker.js host.gcWaits; WEBPOD_WASM_GC=0: as it is), hook: the import called
+  // between two slices if not wasi's sched_yield (an emscripten module's, impl-worker.js emHook).
   const gc = ctx.host.env.WEBPOD_WASM_GC !== "0" ? ctx.host.gcWaits : null;
   const compile = () => {
-    const bytes = read(), sliced = gc?.(bytes);
+    const bytes = read(), sliced = gc?.(bytes, hook);
     // A rewrite this engine does not take (a wasm-gc.js bug): the module as it is, as without the rewrite.
-    if (sliced) try { return new WebAssembly.Module(sliced); } catch (e) { ctx.host.trace?.("wasm-gc", path + ": " + e.message); }
+    if (sliced) try { const m = new WebAssembly.Module(sliced); ctx.host.trace?.("wasm-gc", path + ": waits sliced"); return m; } catch (e) { ctx.host.trace?.("wasm-gc", path + ": " + e.message); }
     return new WebAssembly.Module(bytes);
   };
   if (!ctx.host.wasmModule) return compile();
   const st = ctx.host.vfs.stat(path, true);
-  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag + (gc ? ":gc" : ""), compile);
+  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag + (gc ? ":gc" + (hook ? ":" + hook.module + "." + hook.name : "") : ""), compile);
 }
 
 // A CommonJS module compiled from patched source (line numbers kept), as Module._load would.

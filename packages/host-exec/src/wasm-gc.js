@@ -11,6 +11,10 @@
 // gcWaits(bytes): the rewritten module's bytes (its custom section MARK says so), or null (no wait, no sched_yield
 // import of wasi's type, () -> i32, a 64-bit memory, or an instruction this reader does not know: the module is kept as
 // it is). gcYield(module, imports): the imports with sched_yield allocating, for a module rewritten so.
+// gcWaits(bytes, hook): the same with another import called between two slices instead, hook { module, name }, of
+// type -> void or -> i32: emscripten's modules import no wasi (sharp's libvips threads idle in their
+// futexes' waits, which have no timeout), and a function their glue makes an empty one is that (impl-worker.js
+// emHook). MARK's content names it ("module\nname"), for gcYield.
 const SLICE_NS = 100_000_000n; // 100 ms, as waitGC's slices
 const YIELD_MS = 50;
 export const MARK = "webpod.gc-wait";
@@ -72,7 +76,7 @@ function skip(b, p) {
 
 // What replaces a wait (stack: address i32, expected i32 / i64, timeout i64 -> i32), its memarg bytes as they were.
 // L: the new locals (A, E32, R, F: i32; E64, T, S: i64). F: a slice timed out before (a later slice's 1 is 0).
-function sliced(wide, memarg, L, yieldFn) {
+function sliced(wide, memarg, L, yieldFn, drop) {
   const get = (i) => [0x20, ...uleb(i)], set = (i) => [0x21, ...uleb(i)], tee = (i) => [0x22, ...uleb(i)];
   const E = wide ? L.E64 : L.E32, SLICE = [0x42, ...sleb64(SLICE_NS)];
   return [
@@ -88,13 +92,13 @@ function sliced(wide, memarg, L, yieldFn) {
     ...get(L.T), ...get(L.S), 0x7d, ...tee(L.T), 0x50, 0x04, 0x40, 0x41, 0x02, 0x0c, 0x03, 0x0b,
     0x0b,
     0x41, 0x01, ...set(L.F),
-    0x10, ...uleb(yieldFn), 0x1a, // sched_yield
+    0x10, ...uleb(yieldFn), ...(drop ? [0x1a] : []), // sched_yield (the hook)
     0x0c, 0x00, // again
     0x0b, 0x00, 0x0b, // end loop, unreachable, end block
   ];
 }
 
-export function gcWaits(bytes) {
+export function gcWaits(bytes, hook = null) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (b.length < 8 || b[0] !== 0 || b[1] !== 0x61 || b[2] !== 0x73 || b[3] !== 0x6d) return null;
   // Sections: [id, start of payload, end].
@@ -103,15 +107,16 @@ export function gcWaits(bytes) {
   const sec = (id) => sections.find((s) => s[0] === id);
   const code = sec(10), imp = sec(2), types = sec(1), funcs = sec(3);
   if (!code || !imp || !types || !funcs) return null;
-  // sched_yield's function index and type; the number of imported functions.
-  let yieldFn = -1, yieldType = -1, nImported = 0;
+  // sched_yield's (the hook's) function index and type; the number of imported functions.
+  const [ymod, yname] = hook ? [hook.module, hook.name] : ["wasi_snapshot_preview1", "sched_yield"];
+  let yieldFn = -1, yieldType = -1, nImported = 0, drop = true;
   {
     let [n, p] = leb(b, imp[1]);
     const td = new TextDecoder();
     const str = () => { const [l, q] = leb(b, p); const s = td.decode(b.subarray(q, q + l)); p = q + l; return s; };
     for (let i = 0; i < n; i++) {
       const mod = str(), name = str(), kind = b[p++];
-      if (kind === 0) { const [t, q] = leb(b, p); if (mod === "wasi_snapshot_preview1" && name === "sched_yield") { yieldFn = nImported; yieldType = t; } nImported++; p = q; }
+      if (kind === 0) { const [t, q] = leb(b, p); if (mod === ymod && name === yname) { yieldFn = nImported; yieldType = t; } nImported++; p = q; }
       else if (kind === 1) { p++; const [f, q] = leb(b, p); p = skipLeb(b, q); if (f & 1) p = skipLeb(b, p); }
       // A 64-bit memory's waits take an i64 address: not this rewrite's.
       else if (kind === 2) { const [f, q] = leb(b, p); if (f & 4) return null; p = skipLeb(b, q); if (f & 1) p = skipLeb(b, p); }
@@ -126,7 +131,7 @@ export function gcWaits(bytes) {
     if (mem) { let [n, p] = leb(b, mem[1]); for (let i = 0; i < n; i++) { const [f, q] = leb(b, p); if (f & 4) return null; p = skipLeb(b, q); if (f & 1) p = skipLeb(b, p); } }
   }
   // Parameter counts of the types, the type of each defined function; sched_yield's must be () -> i32 (its call is
-  // dropped).
+  // dropped), a hook's that or () -> void.
   const params = [];
   {
     let [n, p] = leb(b, types[1]);
@@ -136,7 +141,10 @@ export function gcWaits(bytes) {
       const nParams = k;
       for (let j = 0; j < k; j++) { if (b[p] === 0x63 || b[p] === 0x64) return null; p++; }
       [k, p] = leb(b, p);
-      if (i === yieldType && (nParams !== 0 || k !== 1 || b[p] !== 0x7f)) return null;
+      if (i === yieldType) {
+        if (nParams !== 0 || (k !== 1 && !(hook && k === 0)) || (k === 1 && b[p] !== 0x7f)) return null;
+        drop = k === 1;
+      }
       for (let j = 0; j < k; j++) { if (b[p] === 0x63 || b[p] === 0x64) return null; p++; }
     }
   }
@@ -167,7 +175,7 @@ export function gcWaits(bytes) {
       const at = q, next = skip(b, q);
       if (next < 0 || next > end) return null;
       if (b[at] === 0xfe && (b[at + 1] === 0x01 || b[at + 1] === 0x02)) {
-        parts.push(b.subarray(from, at), Uint8Array.from(sliced(b[at + 1] === 0x02, b.subarray(at + 2, next), L, yieldFn)));
+        parts.push(b.subarray(from, at), Uint8Array.from(sliced(b[at + 1] === 0x02, b.subarray(at + 2, next), L, yieldFn, drop)));
         from = next;
         waits++;
       }
@@ -183,8 +191,8 @@ export function gcWaits(bytes) {
   if (!changed) return null;
   const codeBody = [Uint8Array.from(uleb(n)), ...out];
   const codeLen = codeBody.reduce((s, x) => s + x.length, 0);
-  const mark = new TextEncoder().encode(MARK);
-  const custom = [0x00, ...uleb(mark.length + uleb(mark.length).length), ...uleb(mark.length), ...mark];
+  const mark = new TextEncoder().encode(MARK), named = hook ? new TextEncoder().encode(hook.module + "\n" + hook.name) : new Uint8Array(0);
+  const custom = [0x00, ...uleb(mark.length + uleb(mark.length).length + named.length), ...uleb(mark.length), ...mark, ...named];
   const pieces = [b.subarray(0, code[3]), Uint8Array.of(10, ...uleb(codeLen)), ...codeBody, b.subarray(code[2]), Uint8Array.from(custom)];
   const total = pieces.reduce((s, x) => s + x.length, 0);
   const res = new Uint8Array(total);
@@ -193,13 +201,18 @@ export function gcWaits(bytes) {
   return res;
 }
 
-// The imports of a module gcWaits rewrote, its sched_yield allocating at most every YIELD_MS (letGCRun).
+// The imports of a module gcWaits rewrote, its sched_yield (its hook, MARK's content) allocating at most every
+// YIELD_MS (letGCRun).
 export function gcYield(module, imports, letGCRun) {
-  if (!imports?.wasi_snapshot_preview1?.sched_yield || !(module instanceof WebAssembly.Module) || !WebAssembly.Module.customSections(module, MARK).length) return imports;
-  const orig = imports.wasi_snapshot_preview1.sched_yield;
+  const marks = module instanceof WebAssembly.Module ? WebAssembly.Module.customSections(module, MARK) : [];
+  if (!marks.length) return imports;
+  const named = new TextDecoder().decode(marks[0]);
+  const [mod, name] = named ? named.split("\n") : ["wasi_snapshot_preview1", "sched_yield"];
+  const orig = imports?.[mod]?.[name];
+  if (typeof orig !== "function") return imports;
   let last = 0;
-  const sched_yield = (...a) => { const t = performance.now(); if (t - last >= YIELD_MS) { last = t; letGCRun(); } return orig(...a); };
-  return { ...imports, wasi_snapshot_preview1: { ...imports.wasi_snapshot_preview1, sched_yield } };
+  const hook = (...a) => { const t = performance.now(); if (t - last >= YIELD_MS) { last = t; letGCRun(); } return orig(...a); };
+  return { ...imports, [mod]: { ...imports[mod], [name]: hook } };
 }
 
 // WebAssembly.Instance and instantiate of this realm with gcYield's imports for a module gcWaits rewrote (a process's
