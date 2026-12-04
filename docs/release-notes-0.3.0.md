@@ -1,6 +1,6 @@
 # WebPod 0.3.0: release notes (draft)
 
-> Draft for the GitHub release, against 0.2.6 (what is new since the latest 0.2.x release). The release's
+> Draft for the GitHub release, against 0.2.7 (what is new since the latest 0.2.x release). The release's
 > notes are `CHANGELOG.md`'s "v0.3.0" section (`scripts/release/changelog.mjs`); this is the summary at its top and
 > the known issues, to be checked against the CHANGELOG once develop is pushed. *(pending)*: not in develop yet;
 > *(check)*: to confirm before the release. Upgrading from 0.2.x: `docs/upgrade-0.3.md`.
