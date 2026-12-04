@@ -460,7 +460,7 @@ dot commands, `~/.duckdbrc`, output modes): its output is the native CLI's.
 
 pandoc 3.14 built from its tag for wasm32-wasi by GHC's WebAssembly backend, as pandoc's own wasm build is: its
 readers and writers, templates, defaults files, citeproc, Lua filters and custom Lua writers, its data files in the
-wasm. Its output is the native release's (the recipe's tests: 26 cases, docx, ODT and EPUB read back).
+wasm. Its output is the native release's (the recipe's tests: 27 cases, docx, ODT and EPUB read back).
 
 - No other programs: PDF output (its engines are programs), `--filter` with an executable and Lua's `pandoc.pipe`
   fail (`runInteractiveProcess: unsupported operation`). No network: remote resources are not fetched (a warning).
