@@ -571,7 +571,9 @@ every commit.
   and then its network process until it is collected. A file of 16 MiB or more now gets a sync access handle, which
   WebKit charges the next power of two of the origin's quota while the page lives (at most twice its bytes) and writes
   4 to 5 times faster. Four files of 24 MiB, two of 48 and one of 100 written by host processes on Linux WebKit: the
-  network process at most 60 MB instead of 230–290, the page's usage meanwhile 446 MiB instead of 504.
+  network process at most 60 MB instead of 230–290, the page's usage meanwhile 446 MiB instead of 504. An object a
+  sync access handle creates whose size is a power of two of 1 MiB or more is truncated to a byte less first, which
+  WebKit charges its size instead of twice (a 16 MiB file: 16 MiB, was 32; iOS 18's objects too).
 
 - **Host processes: each Worker holds 7 MiB of shared buffers, not 28**: its ctl (the synchronous answers:
   spawnSync, WebCrypto, assets) starts at 1 MiB and grows to what an answer needs, up to `hostExec.syncBufferBytes`

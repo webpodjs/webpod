@@ -326,7 +326,10 @@ async fn write_failed(bg: &Rc<RefCell<Background>>, e: Error) -> Error {
 
 /// Creates `ino`'s object through a sync access handle and writes its bytes so far. A new object
 /// starts empty, even over an orphan left with this name (a removal that failed, see remove); a
-/// truncate costs about 0.25 ms in Chromium, so only when there is something to cut.
+/// truncate costs about 0.25 ms in Chromium, so only when there is something to cut, or
+/// when the bytes are a power of two of 1 MiB or more: WebKit charges a sync access handle's file
+/// the next power of two above the furthest byte written, twice such an object, unless it was
+/// truncated to one byte less first (opfs-quota.md §2: "truncate(4 MiB - 1), then write 4 MiB").
 async fn create_sync(
     dir: &FileSystemDirectoryHandle,
     ino: Ino,
@@ -341,7 +344,10 @@ async fn create_sync(
             .get_size()
             .map_err(js_err)
             .and_then(|n| {
-                if n > 0.0 {
+                let len = c.data.len();
+                if len >= 1 << 20 && len.is_power_of_two() {
+                    h.truncate_with_f64((len - 1) as f64).map_err(js_err)
+                } else if n > 0.0 {
                     h.truncate_with_f64(0.0).map_err(js_err)
                 } else {
                     Ok(())
