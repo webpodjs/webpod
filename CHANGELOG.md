@@ -4,7 +4,7 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.2.7 (2026-12-04)
 
 A fix release for host processes' renames and pipes. Two host processes that changed one directory at once (two npm
 installs on one cache, a build's workers writing theirs) could have a rename look its source up in the destination's
