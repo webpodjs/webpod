@@ -694,7 +694,8 @@ every commit.
   were the packages host-exec fetches into the workspace's cache (`.webpod/cache`: the wasm substitutes, rollup's
   `@rollup/wasm-node`); Safari's synchronous `importScripts` of a blob: URL in a Worker now and then takes about a
   second, mostly the first one after a fetch: 933 bytes of rollup's `dist/native.js` took 1 s in 4 of 4 cold starts
-  (vite ready 3.2–3.7 s, 0.2.6's 1.9–2.2 s). Those are evaluated as `node_modules`' are now (2.2–2.9 s).
+  (vite ready 3.2–3.7 s, 0.2.6's 1.9–2.2 s). Those are evaluated as `node_modules`' are now (2.2–2.9 s), and so are
+  wpm's packages' node scripts (`$HOME/.webpod/pkgs`: tool-git's `git-remote-https` right after `wpm install git`).
 
 - **Host processes, Firefox: worker_threads messages with a SharedArrayBuffer or a port arrive** (sparrow;
   aspen): Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes (else

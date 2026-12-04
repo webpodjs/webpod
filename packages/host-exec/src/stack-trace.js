@@ -28,10 +28,11 @@ const realmObjectURL = typeof URL === "function" && URL.createObjectURL ? [URL.c
 // JavaScriptCore gives code made by eval or Function no location in error stacks (it ignores //# sourceURL); a
 // script's frames have its URL. There, the project's own modules are loaded as blob: scripts, which costs about 0.6 ms
 // more per module: all of an npm install's would add 0.5 s in Playwright's WebKit. Not the packages' (PACKAGE_FILES): under
-// node_modules, and the ones host-exec fetches for the workspace's cache (.webpod/cache: substitutes.js CACHE, the
-// compat scripts), whose first one after a fetch Safari's synchronous importScripts of a blob: URL in a Worker now and
-// then took about a second over.
-const PACKAGE_FILES = /\/(?:node_modules|\.webpod\/cache)\//;
+// node_modules, the ones host-exec fetches for the workspace's cache (.webpod/cache: substitutes.js CACHE, the compat
+// scripts) and wpm's ($HOME/.webpod/pkgs: a tool package's node scripts), whose first one after a fetch Safari's
+// synchronous importScripts of a blob: URL in a Worker now and then took about a second over (@rollup/wasm-node's
+// dist/native.js, 933 bytes, in a cold pod's vite start).
+const PACKAGE_FILES = /\/(?:node_modules|\.webpod\/(?:cache|pkgs))\//;
 let scriptsForStacks = !!(realmImportScripts && RealmBlob && realmObjectURL) && !String(realmEval("new Error().stack\n//# sourceURL=webpod:probe")).includes("webpod:probe");
 // What finds its own file from its frames gets them there too: the bindings package (its getFileName, a native
 // addon's loader: better-sqlite3 before 13.x, its substitute impl-better-sqlite3.js) and the modules that call it.
