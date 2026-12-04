@@ -201,6 +201,8 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
         if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
+        // (a spawnSync's child: its end the spawnSync's result, its parent blocked in it)
+        else if (k && m.signal && syncKids.has(pid)) syncKids.get(pid)(m.signal);
         else if (k && m.signal) { const ppid = parents.get(pid); stop(k); kids.delete(pid); kids.get(ppid)?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
         answerCtl(ctl, { errno: k ? 0 : 3 });
       }
@@ -427,10 +429,12 @@ let chain = Promise.resolve(), nextClient = 0;
     send({ type: "exit", code: 127, signal: null });
   };
   const detachedKids = new Set();
+  // spawnSync's node and wasi children: pid -> their end by another process's kill (as the SDK's controller has it).
+  const syncKids = new Map();
   const spawn = (m, port) => { if (m.detached) detachedKids.add(m.pid); return m.runner === "node" || m.runner === "wasi" ? startNode(m, port, null) : guest(m, port); };
   // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
   const spawnSync = (m, ctl) => {
-    let ch = new MessageChannel();
+    let ch = new MessageChannel(), done = false;
     const segs = [], chunks = [];
     let stdin = m.stdin;
     if ((m.runner === "node" || m.runner === "wasi") && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
@@ -453,6 +457,9 @@ let chain = Promise.resolve(), nextClient = 0;
         const k = m.stdio[x.fd] === "pipe" ? x.fd : m.stdio[x.fd] === "inherit" ? -x.fd : 0;
         if (k) { segs.push([k, x.data.length]); chunks.push(x.data); }
       } else if (x.type === "exit") {
+        if (done) return;
+        done = true;
+        syncKids.delete(m.pid);
         ch.port1.close();
         stop(kids.get(m.pid));
         kids.delete(m.pid);
@@ -473,7 +480,10 @@ let chain = Promise.resolve(), nextClient = 0;
       }
     };
     ch.port1.onmessage = onReport;
-    if (m.runner === "node" || m.runner === "wasi") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
+    if (m.runner === "node" || m.runner === "wasi") {
+      syncKids.set(m.pid, (signal) => onReport({ data: { type: "exit", code: null, signal } }));
+      startNode({ ...m, stdin }, ch.port2, null);
+    } else guest(m, ch.port2);
   };
 
   const td = new TextDecoder();

@@ -1082,6 +1082,35 @@ test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", 
   await pod.dispose();
 });
 
+test("spawnSync: a child another process kills is the spawnSync's result, its default action's or its handler's", async () => {
+  const { pod, workers } = await boot({ pool: 0 });
+  try {
+    // Its own child kills it (process.kill of its parent) while it hangs: 9, and 15 it has no handler for, its end
+    // (status null, the signal), a node child's and a wasm one's; 15 it has a handler for, its exit.
+    const killer = (sig) => ["spawnNoWait", ["node", ...js(["killPid", "ppid", sig])]];
+    const r = await Promise.race([
+      pod.exec("node", js(
+        ["spawnSync", { runner: "node", argv: ["node", ...js(killer(9), ["hang"])] }],
+        ["spawnSync", { runner: "node", argv: ["node", ...js(killer(15), ["hang"])] }],
+        ["spawnSync", { runner: "wasi", argv: ["node", ...js(killer(9), ["hang"])] }],
+        ["spawnSync", { runner: "node", argv: ["node", ...js(["signals", [15]], ["wait", 50], killer(15), ["await"], ["exit", 7])] }],
+      )),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("a spawnSync never returned")), 5000)),
+    ]);
+    const [a, b, c, d] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual([a.status, a.signal], [null, "SIGKILL"]);
+    assert.deepEqual([b.status, b.signal], [null, "SIGTERM"]);
+    assert.deepEqual([c.status, c.signal], [null, "SIGKILL"]);
+    assert.deepEqual([d.status, d.signal, JSON.parse(d.stdout)], [7, null, { type: "signal", signal: 15 }]);
+    // The parent, four children and their four killers: all terminated.
+    await until(() => workers.made.length >= 9 && workers.made.every((w) => w.terminated)).catch((e) => {
+      throw new Error(e.message + ": " + JSON.stringify(workers.made.map((w) => [w.terminated, w.url ?? null])));
+    });
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("spawnSync: a node child's Worker and process slot go when it exits", async () => {
   const { pod, workers } = await boot({ maxProcesses: 2, pool: 0 });
   try {

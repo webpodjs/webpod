@@ -352,9 +352,9 @@ Worker -> controller (child processes, design §8):
   name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
   into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a host child with a
   handler for it, its `signals`, as `{ type: "signal", signal }`; otherwise it ends, and a node child's parent then gets
-  `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
-  ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller started the process with
-  (docs/agent-protocol.md, Kill).
+  `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal; a spawnSync's child, from the spawnSync
+  on, ends as the spawnSync's `timeout` ends it, its result `status` null and that signal: its parent waits in it), a pid above the host ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller
+  started the process with (docs/agent-protocol.md, Kill).
 
 Worker -> controller (servers, design §7.2):
 

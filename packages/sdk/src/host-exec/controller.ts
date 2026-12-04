@@ -393,6 +393,12 @@ export class HostExecController implements HostExecSide {
   readonly #gone = new Set<number>();
   /** The children being started (spawn received, not in the table yet): pid -> its parent's Worker. */
   readonly #starting = new Map<number, HostWorker>();
+  /**
+   * spawnSync's host children, from the spawnSync on: pid -> the end of one another process's kill ends (its default
+   * action), the spawnSync's result as its own kill's (a timeout) is; false for a guest one, whose end its port
+   * reports.
+   */
+  readonly #syncKills = new Map<number, (signal: string) => boolean>();
   /** The first host pid (hostPidBase): any pid below is the guest's. */
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
@@ -1791,10 +1797,13 @@ export class HostExecController implements HostExecSide {
     if (m.pid === -1) return EPERM;
     const pid = Math.abs(m.pid);
     const e = this.#table.get(pid);
-    if (e) {
+    // (a spawnSync's child, its Worker up or not: its parent waits in the spawnSync, which gets its end)
+    const sync = this.#syncKills.get(pid);
+    if (e || sync) {
       if (m.signal) {
         // (a host child with a handler for it takes it there; else its default action, its end)
-        if (e.signal?.(m.signum)) return 0;
+        if (e?.signal?.(m.signum)) return 0;
+        if (sync?.(m.signal) || !e) return 0;
         e.kill(signalName(m.signal));
         if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid, signal: m.signal });
       }
@@ -1875,14 +1884,19 @@ export class HostExecController implements HostExecSide {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      this.#syncKills.delete(m.pid);
       ch.port1.close();
       writeSync(parent.ctl, { pid: m.pid, status: signal ? null : code, signal, ...(error !== undefined ? { error } : {}), segs: [] }, segs);
       // A node child that exited goes with its Worker and its process slot: no parent reaps it as one does an async
       // child.
       if (runner !== "guest") this.#table.get(m.pid)?.kill("SIGKILL");
     };
+    let killed = false;
     const kill = (signal: string) => {
       if (runner === "guest") return ch.port1.postMessage({ type: "kill", signal });
+      // (once: its end is under way, the result the first signal's)
+      if (killed) return;
+      killed = true;
       const e = this.#table.get(m.pid);
       if (e) e.kill(signalName(signal));
       else this.#gone.add(m.pid);
@@ -1890,6 +1904,8 @@ export class HostExecController implements HostExecSide {
       if (runner === "wasi") void this.#procStopped(m.pid).then(() => finish(null, signal));
       else finish(null, signal);
     };
+    // Another process's kill of it (#killPid): as this one's.
+    this.#syncKills.set(m.pid, (signal) => runner !== "guest" && (kill(signal), true));
     // A host child that falls back: with nothing visible done yet it runs again in the guest
     // (its input written again; guestArgv: its own command line, before the route expanded it), else it ends with 70.
     // One killed or timed out meanwhile has its result already. One that read an inherited stdin (stdio[0] "inherit")
