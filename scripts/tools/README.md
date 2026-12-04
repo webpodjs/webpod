@@ -90,7 +90,7 @@ ports are the pod's).
   cabal, and the source has every sdist. The build tools packages run (alex, happy) are the plan's, built for
   wasm32-wasi first and run on node's WASI (`pandoc/wasm-run.mjs`); `-fobject-determinism` keeps GHC's objects the same
   from build to build.
-- `tool.json`'s `ghc: true` gives package.json and SOURCES.md the GHC toolchain. pandoc's build takes about 75 minutes
+- `tool.json`'s `ghc: true` gives package.json and SOURCES.md the GHC toolchain. pandoc's build takes about 20 minutes
   on 4 cores and 3 GB of its work directory beside the toolchain.
 
 ## What every build shares

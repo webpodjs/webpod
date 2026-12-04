@@ -206,7 +206,7 @@ CABAL_SHA256=7f7d7819e71dd198f47b108ce8d8a1450f38ea705f334c2e63e4d6301dc41319
 export GHC_WASM_VERSION CABAL_VERSION
 
 # setup_ghc_wasm: the toolchain above in $TOOLS_CACHE/ghc-wasm-<version> (GHC_WASM), its tools on PATH and the
-# variables of ghc-wasm-meta's env (the C toolchain, for packages' configure scripts and hsc2hs); wasm32-wasi-cabal
+# variables of ghc-wasm-meta's env (the C toolchain, for packages' configure scripts and hsc2hs); wasm32_wasi_cabal
 # runs cabal with its GHC (CABAL_DIR: the caller's).
 setup_ghc_wasm() {
   [ "$(uname -m)" = x86_64 ] || die "no GHC wasm bindists here for $(uname -m)"

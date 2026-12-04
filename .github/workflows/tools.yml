@@ -42,8 +42,8 @@ jobs:
       matrix:
         tool: ${{ fromJSON(needs.list.outputs.tools) }}
     runs-on: ubuntu-latest
-    # (pandoc's GHC build takes about 75 minutes on 4 cores)
-    timeout-minutes: 150
+    # (pandoc's: its GHC toolchain's download and install, then about 20 minutes of build on 4 cores)
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
