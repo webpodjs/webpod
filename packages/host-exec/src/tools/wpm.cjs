@@ -221,14 +221,15 @@ function which(cmd) {
   const launcher = cmd && launcherOf(cmd);
   if (!cmd || !markerOf(cmd)) fail((cmd ?? "wpm which <command>") + (cmd ? ": no tool command" : ""));
   const plan = R.resolveTool({ launcher, command: cmd, args: [], env: process.env, cwd: process.cwd() }, fsView);
-  return { command: cmd, package: plan.pkg?.name ?? null, version: plan.pkg?.version ?? null, abi: plan.abi, file: plan.file, installed: !plan.missing, ...(plan.pinnedBy ? { pinnedBy: plan.pinnedBy } : {}), ...(plan.error && !plan.missing ? { error: plan.error.message } : {}) };
+  return { command: cmd, launcher, package: plan.pkg?.name ?? null, version: plan.pkg?.version ?? null, abi: plan.abi, file: plan.file, installed: !plan.missing, ...(plan.pinnedBy ? { pinnedBy: plan.pinnedBy } : {}), ...(plan.error && !plan.missing ? { error: plan.error.message } : {}) };
 }
 
 const human = {
   install: (r) => r.map((p) => (p.lazy ? "registered " : "installed ") + p.name + "@" + p.version + ": " + p.commands.join(", ")).join("\n"),
   list: (r) => r.length ? r.map((p) => p.name + "@" + p.version + (p.lazy ? " (not downloaded yet)" : "") + "  " + p.commands.map((c) => ((p.low ?? []).includes(c) ? c + " (after the image's)" : c)).join(", ") + (p.default ? "" : "  (not the default)") + (p.license ? "  " + p.license : "") + (p.source ? "  source " + p.source : "")).join("\n") : "no tools in " + HOME + " (with hostExec, node-fast's $HOME is a host share: a pod booted without it has another $HOME)",
   remove: (r) => r.map((k) => "removed " + k).join("\n"),
-  which: (r) => r.command + ": " + r.package + "@" + r.version + " (" + r.abi + ") " + (r.file ?? "") + (r.installed ? "" : " (not installed)") + (r.pinnedBy ? " (pinned by " + r.pinnedBy + ")" : "") + (r.error ? "\n" + r.error : ""),
+  // The launcher first: what to run (the file is a WebAssembly module or a node program, which a shell does not run).
+  which: (r) => r.command + ": " + r.launcher + " runs " + r.package + "@" + r.version + " (" + r.abi + ") " + (r.file ?? "") + (r.installed ? "" : " (not installed)") + (r.pinnedBy ? " (pinned by " + r.pinnedBy + ")" : "") + (r.error ? "\n" + r.error : ""),
 };
 
 // A host process whose $HOME is read-only (hostExec with the node image: no host shares) has none of wpm's packages,

@@ -102,6 +102,10 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   image's programs: an installed tool of the same name as one of the image's (`git`, `sqlite3`) is the one
   that runs. A manifest's `"shadow": false` commands go to `/root/.webpod/bin-low`, after them.
 - A tool runs on the host when host mode can give it what its manifest `needs`, else in the guest.
+- On 0.3.0 a login shell (`sh -l`, as `examples/mini-ide`'s terminal) has neither directory on `PATH` (Alpine's
+  `/etc/profile` sets it anew) and no `HOME`: `export HOME=/root
+  PATH="/root/.webpod/bin:$PATH:/root/.webpod/bin-low"` in it, or `<PodTerminal command="sh" env={{ HOME: "/root" }} />`
+  for an app's terminal (`docs/tools.md`, "Files and PATH").
 - The GPL tools' (git, PHP) sources are offered in `mirrorange/webpod-tool-sources` (their `SOURCES.md`).
 - The guide, with every package's commands and limits: `docs/tools.md`.
 

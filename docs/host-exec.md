@@ -433,7 +433,7 @@ latest. A pin chooses among the versions of the package that has the command: it
 ```js
 await pod.tools.install(["git", "rg"]); // ToolPackage[]: name, version, integrity, abi, commands
 await pod.tools.install([], { cwd: "/workspace/app" }); // what its.webpod/tools.json pins
-await pod.tools.which("git"); // { command, package, version, abi, file, installed, pinnedBy? }
+await pod.tools.which("git"); // { command, launcher, package, version, abi, file, installed, pinnedBy? }
 await pod.tools.list();
 await pod.tools.remove("rg");
 ```

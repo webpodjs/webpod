@@ -87,6 +87,16 @@ every commit.
   does (a wasm child's once nothing of it runs any more); a handler the child has for the signal takes it as before.
   A spawnSync's child can be signalled from the spawnSync on, its Worker up or not.
 
+- **A terminal's login shell has wpm's tools and `HOME`**: a login shell (`sh -l`, webpod.top's terminal)
+  reads Alpine's `/etc/profile`, which sets `PATH` anew without `/root/.webpod/bin` and `bin-low`, so a tool `wpm`
+  installed was `not found` there; the `node` and `node-fast` images' `/etc/profile.d/webpod.sh` puts them back where
+  the images' `PATH` has them. And a process started without a `user` had no `HOME`, `USER` or `LOGNAME`: now
+  `pod.spawn`, `pod.exec` and a `PodTerminal` without one get root's (`HOME=/root`, `USER=root`, `LOGNAME=root`, from
+  the guest's passwd) unless the image's environment or the call's `env` sets them, as a container runtime does (the
+  guest agent: an engine change). `wpm which` names a command's launcher first
+  (`git: /root/.webpod/bin/git runs...`; `--json` and `pod.tools.which`: `launcher`): the `.wasm` it runs is no
+  program of the guest's, whose shell read it as a script. On 0.3.0: `docs/tools.md`, "Files and PATH".
+
 - **WebKit: the data disk takes half the quota it took**: WebKit (Safari 27.2, its Linux build) charges an
   OPFS file a sync access handle writes by its capacity, which grows to the power of two above what a write needs, so
   each 4 MiB chunk of the data disk written to its end cost 8 MiB of the origin's quota. Such a chunk file is grown to
