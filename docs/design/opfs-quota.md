@@ -4,7 +4,8 @@ webpod, 2026-12-04, for 0.3.x. heath's baseline found a nuxt `npm install` using
 WebKit/Linux's quota for a 204 MB `node_modules`, and the gate's bench install +441 MB on iOS 18.6
 against +101 MB on iOS 26.0 (gate-v026.md). This page says how the FS Worker lays out a pod in OPFS, how each
 browser charges OPFS files (measured), where an install's quota goes (measured in a pod, and modelled for iOS 18),
-and what to change, with the expected gains. Nothing here is implemented; the probes are
+and what to change, with the expected gains. 5.1 and 5.2 are on branches for 0.3.1 (`feat/t359-npm-packuments`,
+`fix/t359-data-chunk-capacity`), 5.3 is not; the probes are
 `packages/e2e/fixtures/opfs-quota`, `packages/e2e/scripts/opfs-quota.mjs` and `packages/e2e/scripts/opfs-usage.mjs`,
 their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359/](../testing/results/2026-12-04/t359/).
 
@@ -26,15 +27,17 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
    `node_modules` costs 1276 MB on iOS 18 against 211 MB of bytes, its npm cache 1475 MB against 631: **2.75 GB for
    an 841 MB install**; gatsby's `node_modules` (10954 objects past the inline budget) **11.9 GB for 442 MB**.
 4. Proposals, by gain for the effort:
-   - **npm's packuments out of the persisted `$HOME`** (every browser): nuxt's install 841 → 265 MB (Safari 27,
-     iOS 26, Chromium, Firefox), the largest single gain, and a small change (§5.1).
+   - **npm's packuments kept gzipped in the persisted `$HOME`** (every browser): nuxt's npm cache 629 → 154 MiB in a
+     pod (Chromium), and the install that filled WebKit's 1 GB passes (648 MiB), the largest single gain, and a small
+     change (§5.1).
    - **The data disk's chunk files presized** to `4 MiB - 1` (WebKit): a chunk written to its end, as most of ext4's
      are, costs 4 MiB instead of 8 (measured). A few lines in `opfs_chunked.rs` (§5.2).
    - **Small files packed** (iOS 18, and any later SAH write on WebKit): content objects up to 256 KiB appended to
      64 MiB pack files instead of one OPFS file each; nuxt's `node_modules` on iOS 18 1276 → 301 MB, gatsby's 11.9 GB →
      672 MB. A new content store behind the existing `ContentStore` trait, with compaction and a format version
      (§5.3).
-   - With all three, nuxt's install on iOS 18 **2.75 GB → about 375 MB**; on Safari 27 / iOS 26 **841 → 265 MB**.
+   - With all three, nuxt's install on iOS 18 **2.75 GB → about 375 MB**; on Safari 27 / iOS 26 **841 → 265 MB**
+     (modelled with the packuments out of the cache; kept gzipped, they add their 78 MB).
 
 ## 1. How a pod is laid out in OPFS
 
@@ -195,24 +198,41 @@ verify` all work.
 
 The guest's own npm (without host processes) keeps its cache on the data disk, which 1 and 3 would not reach.
 
-Measured with 1 (a first version of `packages/host-exec/scripts/npm-patches.mjs`, appended to dev.6's npm tree),
-Chromium, a node-fast pod, `opfs-usage.mjs --steps` (`steps-npm.json`; "offline": the browser's requests to
-registry.npmjs.org aborted), MiB of the origin's usage after each step:
+Measured in a node-fast pod, `opfs-usage.mjs --steps` (`steps-npm.json`; "offline": the browser's requests to
+registry.npmjs.org aborted), MiB of the origin's usage after each step. Today: dev.6's npm tree (Chromium), rc.0's
+(WebKit); 1: a first version of `packages/host-exec/scripts/npm-patches.mjs` (`no-store`) appended to dev.6's tree;
+4: `feat/t359-npm-packuments`'s `npm-patches.mjs` appended to rc.0's tree, as `build-assets.sh` does. Chromium:
 
-| Step | Today | Packuments not kept |
+| Step | Today | 1: not kept | 4: gzipped |
+|---|---|---|---|
+| `npm install nuxt` in a new project | 1032, 90 s | 513, 105 s | **546**, 90 s |
+| `rm -rf node_modules && npm ci` | 1177 | 650 | 693 |
+| the same offline | 1223: works | 670: works | 749: works |
+| `rm -rf node_modules && npm install` offline (the lockfile's packages) | 1226: works | 672: works | 749: works |
+| another project, `npm install nuxt` offline | E502 (npm revalidates) | E502 | E502 |
+| the same with `--offline` | **works** (469 packages from the cache), 1429 | **ENOTCACHED** (no packument) | **works**, 952 |
+| the same online (5 more packages) | 1542 | — | 1065 |
+| OPFS at the end: `webpod-home` (npm's cache) | 629 (763 files) | — | **154** (594 files) |
+
+WebKit (Playwright's, a persistent profile; the origin's quota 1000 MiB):
+
+| Step | Today | 4: gzipped |
 |---|---|---|
-| `npm install nuxt` in a new project | 1032, 90 s | **513**, 105 s |
-| `rm -rf node_modules && npm ci` | 1177 | 650 |
-| the same offline | 1223: works | 670: works |
-| `rm -rf node_modules && npm install` offline (the lockfile's packages) | 1226: works | 672: works |
-| another project, `npm install nuxt` offline | E502 (npm revalidates) | E502 |
-| the same with `--offline` | **works** (469 packages from the cache) | **ENOTCACHED** (no packument) |
+| `npm install nuxt` in a new project | **nospc** (the packuments fill the quota) | **648**, 95 s |
+| `rm -rf node_modules && npm ci` | fails (no lockfile), and so does each step after | 757 |
+| the same offline | | 963 |
+| `rm -rf node_modules && npm install` offline | | 803 |
+| another project, `npm install nuxt` offline | | E502 |
+| the same with `--offline` | | works, 921 |
+| the same online | | nospc (921 before it; 772 after the browser's restart: what the `rm -rf`s removed is not all given back in the page) |
+| after the browser's restart | 655 (`webpod-home` 604) | 772 (`webpod-home` 155, the two projects' `node_modules` 539) |
 
 What 1 changes, and 4 does not: an install that must resolve packages (a new project, a new dependency) needs the
 network, even with `--offline`; a project's own lockfile installs (`npm ci`, `npm install` with nothing new) work
 offline as before, from the cached tarballs. Each such resolving install downloads the full packuments again (nuxt:
-576 MB), where npm revalidated its cached ones. (The `rm -rf` steps' time is the guest's `rm` of 11,700 files over 9P:
-about 110 s.)
+576 MB), where npm revalidated its cached ones. With 4 the install takes as long as today's (Chromium 90 s), and
+everything works offline as today. (The `rm -rf` steps' time is the guest's `rm` of 11,700 files over 9P: about
+110 s.)
 
 ### 5.2 The data disk's chunks presized (WebKit)
 
@@ -279,8 +299,7 @@ whether "truncate(4 MiB - 1)" costs 4 MiB, and whether "given back" stays 0.
 
 ## 7. Order
 
-1. 5.1 (npm's packuments kept gzipped, 0.3.1): `feat/t359-npm-packuments`, measured natively (above); in a pod after
-   the 0.3.0 gate.
+1. 5.1 (npm's packuments kept gzipped, 0.3.1): `feat/t359-npm-packuments`, measured natively and in a pod (above).
 2. 5.2 (presized data disk chunks, 0.3.1): `fix/t359-data-chunk-capacity`; Safari and iOS have the rule (§2).
 3. 5.3 (packs), with its format version and the upgrade check's rollback phase, after 1 and 2 show what is left on
    iOS 18.
