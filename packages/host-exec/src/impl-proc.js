@@ -263,9 +263,11 @@ Object.assign(impls, {
       const env = {};
       for (const p of options.envPairs ?? []) { const i = p.indexOf("="); if (i > 0) env[p.slice(0, i)] = p.slice(i + 1); }
       if ((options.stdio ?? []).some((s, i) => i > 2 && s.type !== "ignore")) throw ctx.unsupported?.("spawnSync with stdio fds 3 and up") ?? new Error("unsupported child stdio");
-      // (fd 1 or 2 of the child to another of this process's, the other one or a pipe its parent gave it: { fd })
+      // (fd 1 or 2 of the child to another of this process's, the other one or a pipe its parent gave it: { fd };
+      // another fd, a file's, unsupported, as spawn's)
       const other = (s, i) => i > 0 && s.type === "fd" && s.fd !== i && (s.fd === 1 || s.fd === 2 || (s.fd > 2 && ctx.host.handleType?.(s.fd) === "PIPE"));
-      const stdio = (options.stdio ?? []).map((s, i) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : other(s, i) ? { fd: s.fd } : "inherit"));
+      const stdio = (options.stdio ?? []).map((s, i) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : s.type !== "fd" || s.fd === i ? "inherit" : other(s, i) ? { fd: s.fd } : s.fd <= 2 ? "inherit" : null));
+      if (stdio.includes(null)) throw ctx.unsupported?.("spawnSync's stdio of an fd that is not this process's stdio (a file's)") ?? new Error("unsupported child stdio");
       const input = options.stdio?.[0]?.input;
       const r = ctx.host.spawnSync({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env, stdio, input, timeout: options.timeout, maxBuffer: options.maxBuffer, killSignal: options.killSignal });
       const Buffer = ctx.requireBuiltin("buffer").Buffer;
