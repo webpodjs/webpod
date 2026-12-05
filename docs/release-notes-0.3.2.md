@@ -25,10 +25,21 @@
   60.7 (Chromium and Firefox as before); zlib's deflate is zlib's own as wasm, 2.3 times pako's speed.
 - **Faster host processes**: npm scripts' `sh -c` glue (`tsc -b && vite build`, `NODE_ENV=production webpack`) runs on
   the host (create-vite's react-ts build 2.86 s instead of 3.49 in Chromium, 3.17 instead of 3.79 in WebKit); reads,
-  readlinks and closes take fewer round trips (a pnpm 12 install 4.7 s instead of 5.4 in Chromium); pnpm 12's wasm is
-  compiled once a page (`pnpm --version` 0.81 s instead of 1.39 in WebKit), and its install is 13 to 21 % faster (a
-  Nuxt app's cold install 35.1 s instead of 44.6 in Chromium, 47.3 instead of 54.2 in WebKit, 56.2 instead of 64.3 in
-  Firefox); in WebKit it no longer stops for 50 s, or for good, in its update check.
+  readlinks and closes take fewer round trips; pnpm 12's wasm is compiled once a page (`pnpm --version` 0.81 s instead
+  of 1.39 in WebKit), and its threads no longer ask the process's main thread for clocks and random bytes. In a pod,
+  pnpm 12's cold install (an empty store) is 12 to 30 % faster than on 0.3.1, a warm one (the store full) 21 to 39 %,
+  Firefox gaining the most; 0.3.1's WebKit stalled once in each project's cold installs (65.7 s, 113.4 s: the update
+  check's wait, fixed below), 0.3.2 in none (medians of three, the release candidate against 0.3.1):
+
+  | pnpm 12 install, cold / warm (s) | 0.3.2 | 0.3.1 |
+  |---|---|---|
+  | SvelteKit app, Chromium | 11.3 / 4.4 | 12.9 / 5.6 |
+  | SvelteKit app, WebKit | 14.7 / 6.1 | 16.9 / 8.2 |
+  | SvelteKit app, Firefox | 20.1 / 7.4 | 27.9 / 12.2 |
+  | Nuxt app, Chromium | 46.3 / 15.8 | 55.3 / 24.4 |
+  | Nuxt app, WebKit | 55.4 / 19.8 | 68.6 / 27.9 |
+  | Nuxt app, Firefox | 89.0 / 33.4 | 127.0 / 52.3 |
+
 - **yarn 1 runs on the host**: the `node` and `node-fast` images' `yarn` and `yarnpkg` are yarn 1's `bin/yarn.js`,
   which the release's tree carries (0.3.1: a sh launcher, and yarn in the guest's node): a SvelteKit app's cold install
   27.5 to 33.3 s, warm 3.3 s in Chromium (16.9 min and 3.7 min with the guest's yarn), a Nuxt app's 85 to 94 s and 22
