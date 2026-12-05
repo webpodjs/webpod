@@ -365,8 +365,8 @@ CPython's own WASI build with zlib, bz2, lzma, sqlite3, decimal's C implementati
   which WASI has not). `PYTHON_BASIC_REPL` is set for CPython's main only (the standard library's `sitecustomize`), not
   in the program's `os.environ` (its children's environment has it); one your environment has is kept. Not with
   `-S`, `-E` or `-I`, nor with a `sitecustomize` of your own first on `sys.path`: the warning then comes first. ^C at
-  `>>>`, in `input()` and in a wait (a sleep, a child, a socket) is a KeyboardInterrupt; a computation that
-  makes no system call sees it at its next one.
+  `>>>`, in `input()`, in a wait (a sleep, a child, a socket) and in a computation (`while True: pass`: the eval
+  loop makes a system call every 1024 of its checks, where host mode delivers a signal) is a KeyboardInterrupt.
 - **Processes**: `subprocess` (its children on `posix_spawn`: the pod's programs, as a node process's, with pipes,
   cwd, env, exit codes and signals), `os.system` and `os.popen` (the guest's `sh -c`), `os.posix_spawn`, `os.waitpid`
   and `os.kill`. No fork: `preexec_fn` raises `RuntimeError` and `pass_fds` `ValueError`; there is no `os.fork` or
