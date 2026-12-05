@@ -201,6 +201,15 @@ every commit.
   (`RangeError: offset is outside the bounds of the DataView`), as docusaurus's dev server died at an edit in Firefox, or decoded another reply as its own. Every reply now goes to its request in the order
   they were sent (`p9-vfs.js`'s `p9Link`).
 
+- **Host processes: a napi-rs substitute's thread takes its own file call's answer**: a thread of a
+  wasm substitute (rolldown's, oxc's, rspack's) asks its process for each file call and waits in one buffer it keeps
+  for all of them; the process's wake-up for one call could come after the thread had seen that answer and made its
+  next call, which then took the wake-up as its answer and decoded the last one's. Rolldown's thread failed (`can't
+  convert undefined to BigInt`: an `ENOENT` read as stats), and every later call of the addon waited for good: nuxt
+  dev in Firefox under load showed no first page (vite's resolve of its SSR entry, through vite-node's 60 s retries:
+  `Rendering GET / (7m 53s)`), or no edit, or stopped (heath's loops; 7 of 33 rounds in the harness with two busy
+  cores). The call waits until its answer is there (`impl-napi.js`'s `threadFsProxy`).
+
 - **Host processes: a child has its parent's terminal**: the children of a process the guest's shell
   started on a terminal have it at the fds 0 to 2 they inherit (`stdio: "inherit"`, `{ fd }` of one): a node child's
   `isTTY`, size and resizes, a WASI program's `isatty` and wasix-lite's `tty_get`, their raw mode the terminal's. They

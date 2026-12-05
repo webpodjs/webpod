@@ -950,7 +950,7 @@ function napiRsThreads(ctx, threadScript) {
 // The thread script's fs (its WASI's): @napi-rs/wasm-runtime's createFsProxy(memfs), whose results the thread revives
 // with memfs's classes, and a result larger than its buffer fetched with one of that size (napiRsThreads' fsProxy).
 // Source text for the thread: it uses nothing of this scope.
-function threadFsProxy(memfs) {
+export function threadFsProxy(memfs) {
   const td = new TextDecoder();
   const revive = (obj, seen = new WeakSet()) => {
     if (!obj || typeof obj !== "object" || seen.has(obj)) return;
@@ -979,10 +979,16 @@ function threadFsProxy(memfs) {
     for (const [k, v] of Object.entries(obj)) if (k !== "message" && k !== "stack" && k !== "__error__") err[k] = v;
     return err;
   };
+  // Until its answer is there, whatever wakes the wait: with one buffer for all of the thread's calls (below), the
+  // process's notify of the call before may come late, after this thread saw that answer's status without waiting and
+  // made this call (the process's thread between its store and its notify:, a Firefox page under load). One wait
+  // took that wake as this call's answer and decoded the last one's in its place: rolldown's thread read an lstat's
+  // ENOENT as its stats, failed (`can't convert undefined to BigInt`), and every later call of the addon, vite's
+  // resolveId of nuxt's SSR entry among them, waited for good.
   const ask = (sab, type, payload) => {
     Atomics.store(sab, 0, 21);
     postMessage({ __fs__: { sab, type, payload } });
-    Atomics.wait(sab, 0, 21);
+    while (Atomics.load(sab, 0) === 21) Atomics.wait(sab, 0, 21);
     return Atomics.load(sab, 0);
   };
   // One buffer for the thread's calls (it waits for each): a new SharedArrayBuffer for every stat of a resolver's took
