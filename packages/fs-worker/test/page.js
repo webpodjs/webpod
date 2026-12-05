@@ -86,7 +86,7 @@ const u16 = (v) => [2, v], u32 = (v) => [4, v], u64 = (v) => [8, v];
 
 async function boot(image, extra = {}, workerUrl) {
   const wk = startWorker(workerUrl);
-  // (a file an object: WebKit and Firefox pack small files by default, which packs() checks)
+  // (a file an object: Safari, iOS and Firefox pack small files by default, which packs() checks)
   const init = { type: "init", podId: "e2e", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { uid: 1000, gid: 1000, msize: 65536, packs: false }, ...extra };
   const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
   const r = rings();
@@ -1505,15 +1505,16 @@ async function hostShares(image, opfs) {
   lw.w.terminate();
 }
 
-// Packs (workspace.packs, docs/design/workspace-packs.md): closed small files go into packs, by default in WebKit and
-// Firefox, with packs: true in every browser. Without createWritable (iOS 18: test/ios18-worker.js) WebKit
-// charges each object at least 1 MiB of the quota, a pack its bytes at most twice; files written again move out of the
-// pack and back in; every file reads back, after a restart and after packs: false took the store back to version 1.
+// Packs (workspace.packs, docs/design/workspace-packs.md): closed small files go into packs, by default in Firefox and
+// in WebKit through sync access handles, with packs: true in every browser. Without createWritable (iOS 18:
+// test/ios18-worker.js) WebKit charges each object at least 1 MiB of the quota, a pack its bytes at most twice; files
+// written again move out of the pack and back in; every file reads back, after a restart and after packs: false took
+// the store back to version 1.
 async function packs(opfs) {
   let pod = `e2e-packs-${Date.now()}`;
   const ua = navigator.userAgent;
   const webkit = /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua);
-  const byDefault = webkit || /Firefox\//.test(ua);
+  const firefox = /Firefox\//.test(ua);
   const start = async (packs, url) => {
     const wk = startWorker(url);
     const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, packs } }, (m) => m.type === "volumes" || m.type === "error");
@@ -1624,29 +1625,34 @@ async function packs(opfs) {
   check("packs: packs: false takes the store back to version 1, every file there", bad === -1 && !dir2["packs/"] && !dir2["meta2.a"] && !dir2["meta2.b"],
     { bad, dir2 });
   await stop(wk);
-  // workspace.packs unset: packs in WebKit and Firefox, none in Chromium. A pack no file is left in goes at the
-  // next sync, the one appended to too, and the next files packed start a new one: its bytes stayed until the pod's
-  // next open (148 MiB after a guest's rm -rf of nuxt's node_modules).
-  pod += "-d";
-  const dflt = opfs && byDefault;
-  ({ wk, ws } = await start(undefined));
-  codes = await writeAll(ws);
-  await sleep(1500);
-  const dirA = await podDir();
-  codes.push(...(await each(ws, Array.from({ length: N }, (_, i) => p9(76, 30, u32(0), `p${i}`, u32(0))))));
-  await sleep(1500);
-  const dirB = await podDir();
-  codes.push(...(await writeAll(ws)));
-  await sleep(1500);
-  const dirC = await podDir();
-  await stop(wk);
-  ({ wk, ws } = await start(undefined));
-  bad = await allBack(ws, data);
-  check(dflt ? "packs: by default here, and a pack whose files were all unlinked goes at the next sync, new files starting a new one" : "packs: none by default here",
-    codes.every((c) => c === 0) && bad === -1 &&
-      (dflt ? dirA["packs/"] === 1 && dirB["packs/"] === 0 && dirC["packs/"] === 1 : !dirA["packs/"] && !dirC["packs/"]),
-    { dirA, dirB, dirC, bad, codes: codes.filter(Boolean) });
-  await stop(wk);
+  // workspace.packs unset: packs where WebKit writes new files through sync access handles (a large quota, as
+  // Safari's and iOS's: test/big-quota-worker.js; iOS 18) and in Firefox; none in WebKit with a small quota (Linux's)
+  // nor in Chromium. A pack no file is left in goes at the next sync, the one appended to too, and the next files
+  // packed start a new one: its bytes stayed until the pod's next open (148 MiB after a guest's rm -rf of nuxt's
+  // node_modules).
+  const defaults = webkit ? [["/dist/worker.js", false], ["/test/big-quota-worker.js", true], ["/test/ios18-worker.js", true]] : [["/dist/worker.js", firefox]];
+  for (const [url, on] of defaults) {
+    pod += "-d";
+    const dflt = opfs && on;
+    ({ wk, ws } = await start(undefined, url));
+    codes = await writeAll(ws);
+    await sleep(1500);
+    const dirA = await podDir();
+    codes.push(...(await each(ws, Array.from({ length: N }, (_, i) => p9(76, 30, u32(0), `p${i}`, u32(0))))));
+    await sleep(1500);
+    const dirB = await podDir();
+    codes.push(...(await writeAll(ws)));
+    await sleep(1500);
+    const dirC = await podDir();
+    await stop(wk);
+    ({ wk, ws } = await start(undefined, url));
+    bad = await allBack(ws, data);
+    check(dflt ? `packs: by default here (${url}), and a pack whose files were all unlinked goes at the next sync, new files starting a new one` : `packs: none by default here (${url})`,
+      codes.every((c) => c === 0) && bad === -1 &&
+        (dflt ? dirA["packs/"] === 1 && dirB["packs/"] === 0 && dirC["packs/"] === 1 : !dirA["packs/"] && !dirC["packs/"]),
+      { dirA, dirB, dirC, bad, codes: codes.filter(Boolean) });
+    await stop(wk);
+  }
 }
 
 // The site's storage not answering: test/stall-worker.js makes some of its calls never settle. Init opens

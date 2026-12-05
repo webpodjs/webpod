@@ -33,7 +33,7 @@ const SAME_ENGINE = engineId(REL.old) === engineId(REL.new);
 const SAME_IMAGE = { base: imageId(REL.old, "base") === imageId(REL.new, "base"), "node-fast": imageId(REL.old, "node-fast") === imageId(REL.new, "node-fast") };
 const NODE_FAST = existsSync(join(REL.old, "images/node-fast/root.erofs")) && existsSync(join(REL.new, "images/node-fast/root.erofs"));
 // Whether the old release reads packs (0.3.1 on: its FS Worker knows init.workspace.packs): a pod the new one packed
-// opens there; one before refuses it (the guard, EIO). The new one packs by default in WebKit and Firefox.
+// opens there; one before refuses it (the guard, EIO). The new one packs by default in Safari, iOS and Firefox.
 const OLD_READS_PACKS = readFileSync(join(REL.old, "fs-worker/worker.js"), "utf8").includes("packsMode");
 console.log(`old ${REL.old}, new ${REL.new}: same engine ${SAME_ENGINE}, same base image ${SAME_IMAGE.base}, node-fast ${NODE_FAST ? "same image " + SAME_IMAGE["node-fast"] : "not staged in both"}, the old release reads packs ${OLD_READS_PACKS}`);
 

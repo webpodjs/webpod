@@ -18,16 +18,19 @@ every commit.
 
 ### Changed
 
-- **Workspace packs by default in WebKit and Firefox**: a small file (past the
-  inline limit, at most 256 KiB) a guest or host process closes goes into a pack, in the workspace and `webpod-home`,
-  unless `workspace.packs` says otherwise. WebKit charges an object written through a sync access handle at least 1
-  MiB (iOS 18: every object; 40 files of 40 KB took 40 MiB of the quota as objects, 5 to 8 in a pack), and Firefox
-  makes an OPFS file slowly: nuxt's npm install from npm's cache took 39 s instead of 54 there, 23 instead of 27 in
-  WebKit (Linux); Chromium, 22 against 23, packs by default not. `packs: true` packs in every browser (0.3.1: WebKit
-  only), `false` in none and takes a pod back to the format 0.3.0 reads. A pod with a packed file cannot be opened by
-  0.3.0 or earlier (`EIO: init: EIO: <pod>`, nothing changed; 0.3.1 opens it): to go back to 0.3.0, ship
-  `packs: false` first (`docs/upgrade-0.3.md`, "Workspace packs"). The upgrade check's `pk` expects what the old
-  release does with a packed pod (from 0.3.1 it reads it).
+- **Workspace packs by default in Safari, iOS and Firefox**: a small file
+  (past the inline limit, at most 256 KiB) a guest or host process closes goes into a pack, in the workspace and
+  `webpod-home`, unless `workspace.packs` says otherwise, where that pays: in WebKit where new files go through sync
+  access handles (a quota of 2 GiB or more: Safari, iOS 26; iOS 18, without `createWritable`), which it charges at
+  least 1 MiB each until it measures the origin's files again (40 files of 40 KB took 40 MiB of the quota as objects,
+  5 to 8 in a pack), and in Firefox, which makes an OPFS file slowly (nuxt's npm install from npm's cache took 39 s
+  instead of 54, Linux). Not in WebKit with a smaller quota (Linux: Playwright, GNOME Web), which charges
+  `createWritable`'s files their bytes (23 s instead of 27 there, for room the bytes of files written again or deleted
+  keep in their pack), nor in Chromium (22 s against 23). `packs: true` packs in every browser (0.3.1: WebKit only),
+  `false` in none and takes a pod back to the format 0.3.0 reads. A pod with a packed file cannot be opened by 0.3.0
+  or earlier (`EIO: init: EIO: <pod>`, nothing changed; 0.3.1 opens it): to go back to 0.3.0, ship `packs: false`
+  first (`docs/upgrade-0.3.md`, "Workspace packs"). The upgrade check's `pk` expects what the old release does with a
+  packed pod (from 0.3.1 it reads it).
 
 - **Workspace packs: a pack no file is left in goes at the next sync**: the bytes of files deleted from a
   pack, or out of it to be written again, stayed in it until the pod's next open, which removes the packs no file

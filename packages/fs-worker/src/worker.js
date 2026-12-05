@@ -391,17 +391,24 @@ function flushShare(sh) {
 
 /**
  * The stores' packs (init's workspace.packs, docs/design/workspace-packs.md): closed small files go into packs ("on"),
- * by default in WebKit, which charges every file a sync access handle wrote at least 1 MiB of the origin's quota, and
- * in Firefox, which makes an OPFS file slowly; not
- * in Chromium ("off": no pack is made for new files, packs already there are read and compacted at open, the design's
- * §2.1). true: "on" in every browser; false takes a store with packs back to the format releases before 0.3.1 read
- * ("unpack").
+ * by default where it pays (packsByDefault); elsewhere no pack is made for new files, packs already there are read and
+ * compacted at open ("off", the design's §2.1). true: "on" in every browser; false takes a store with packs back to the
+ * format releases before 0.3.1 read ("unpack").
  */
 let packsMode = "off";
 
-/** Where packs are on unless init's workspace.packs says otherwise. */
+/**
+ * Where packs are on unless init's workspace.packs says otherwise: in WebKit where new files go through sync
+ * access handles (a large quota: Safari, iOS 26; iOS 18, without createWritable), each of which it charges at least
+ * 1 MiB of the quota until it measures the origin's files again, and in Firefox, which makes an OPFS file slowly
+ * (nuxt's npm install from npm's cache took 39 s instead of 54). Not in WebKit with a small quota (Linux: Playwright,
+ * GNOME Web, 1000 MiB), which charges createWritable's files their bytes (packs would only save time there, 23 s
+ * instead of 27, while the bytes of files written again or deleted stay in their pack until it has no file left or
+ * the next open), nor in Chromium (22 s against 23).
+ */
 function packsByDefault() {
-  return isWebKit() || /Firefox\//.test(self.navigator?.userAgent ?? "");
+  if (isWebKit()) return !webkit?.writable;
+  return /Firefox\//.test(self.navigator?.userAgent ?? "");
 }
 
 /** packs: false that could not take a store back (a full origin): releases before packs still refuse it. */

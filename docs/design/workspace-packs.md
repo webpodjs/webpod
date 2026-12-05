@@ -55,10 +55,12 @@ version 1, and nothing else:
   pack to be written again) removes the packs no file points into any more, once the log it flushed says so, the one
   appended to too (the next file packed starts a new one):, where a guest's `rm -rf` of nuxt's `node_modules`
   left 148 MiB of packs until the next open, against 31 MiB of metadata log without packs.
-- **Where:** by default in WebKit, where the quota is per SAH file, and in Firefox, which makes an OPFS file slowly
-  (Linux: nuxt's npm install from npm's cache took 39 s instead of 54 there, 23 instead of 27 in WebKit, and in
-  Chromium 22 against 23, which packs by default not); `workspace: { packs: true }` packs in every browser, `false` in
-  none (§6).
+- **Where:** by default in WebKit where new files go through sync access handles (a quota of 2 GiB or more: Safari,
+  iOS 26; iOS 18, without `createWritable`), where the quota is per SAH file, and in Firefox, which makes an OPFS file
+  slowly. Not in WebKit with a smaller
+  quota (Linux: Playwright, GNOME Web), which charges `createWritable`'s files their bytes (23 s instead of 27 there,
+  for room the garbage keeps), nor in Chromium (22 s against 23). `workspace: { packs: true }` packs in every browser,
+  `false` in none (§6).
 - **No object before the close:** with packs, a new object waits for its file's close (or a flush) before it is made,
   on iOS 18 too (without `createWritable` it was made at once through a sync access handle, its 1 MiB charged before
   the file went into a pack); one that grows past `PACK_MAX` is made then. A file packed whose object was made already
@@ -139,9 +141,9 @@ missing").
 3. WebKit only: `packs: true` makes no pack in Chromium and Firefox, which charge bytes.
 4. Off by default, `workspace: { packs: true }` opts in, in 0.3.x; when it is on by default on WebKit is decided at a
    release, with the user.
-5. After 0.3.1: on by default in WebKit and Firefox, off in Chromium;
-   `packs: true` packs in every browser, `false` in none. Before it, a sync removes the packs no file is left in
-   (§2.1).
+5. After 0.3.1: on by default in Firefox and in WebKit through
+   sync access handles (Safari, iOS), off in WebKit with a quota under 2 GiB (Linux) and in Chromium; `packs: true`
+   packs in every browser, `false` in none. Before it, a sync removes the packs no file is left in (§2.1).
 
 ## 7. Implemented (`feat/t367-packs`)
 
@@ -152,7 +154,8 @@ missing").
   handles, made at the first pack), version 2's log files made when first written (`LazyOpfsLogFile`); dumps (pod
   snapshots) as version 1, a restore at version 1.
 - FS Worker: `init.workspace.packs` (`true`: `"on"` on WebKit, `"off"` elsewhere; `false`: `"unpack"`; after
-  unset is `"on"` in WebKit and Firefox, `"off"` in Chromium, and `true` `"on"` everywhere), for the workspace and
+  unset is `"on"` in Firefox and in WebKit without `createWritable` for new files (`packsByDefault`), `"off"` elsewhere,
+  and `true` `"on"` everywhere), for the workspace and
   the host shares (`webpod-home`), and a tab that takes the workspace over.
 - Tests: `cargo test -p webpod-fs` (`workspace/pack_tests.rs`: packing and a restart and a crash, version 1 until a
   file is packed, the guard against version 1's open (EIO, nothing changed), a switch cut short both ways, a packed
