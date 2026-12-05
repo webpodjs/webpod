@@ -366,6 +366,9 @@ async function run() {
     [g0, Atomics.load(h2.word, 0), g1own, Atomics.load(h1.word, 0)]);
   // A mode alone is a change too: host processes drop what they cached of the file by it (a guest's chmod +x, then a
   // host process's spawn of the script). The guest's chmod bumps both host sessions' generations, a host's the other's.
+  // (the replays of earlier changes settled first: the guest's touch of a replay is a change too, flint)
+  await fs.settle();
+  await replayQ;
   let gm = [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)];
   const chmod = (fid, mode) => p9(26, p9tag++, u32(fid), u32(0x1), u32(mode), u32(0), u32(0), u64(0), u64(0), u64(0), u64(0), u64(0));
   rep = await p9x([p9(110, p9tag++, u32(0), u32(830), u16(1), "fromguest.txt"), chmod(830, 0o755), p9(120, p9tag++, u32(830))]);
