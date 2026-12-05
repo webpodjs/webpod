@@ -1036,11 +1036,17 @@ function onAttach(m) {
       if (making) guestInFlight++;
       try {
         // p9FastView answers most requests synchronously; the others (OPFS calls that wait) as promises. One that fails
-        // (a WorkspaceClient's call in flight when the holder goes: EIO) is answered so: an unanswered request, and the
-        // pump gone with it, left the guest's /workspace waiting for good.
+        // (a WorkspaceClient's call in flight when the holder goes: EIO; a throw) is answered so: an unanswered request,
+        // and the pump gone with it, left the guest's /workspace waiting for good.
+        const failed = (msg, e) => rlerror(msg, Math.abs(e?.errno) || EIO);
         const replies = await Promise.all(batch.map((msg) => {
-          const reply = p9Of(workspace, msg, mem);
-          return reply instanceof Promise ? reply.catch((e) => rlerror(msg, e?.errno > 0 ? e.errno : EIO)) : reply;
+          let reply;
+          try {
+            reply = p9Of(workspace, msg, mem);
+          } catch (e) {
+            return failed(msg, e);
+          }
+          return reply instanceof Promise ? reply.catch((e) => failed(msg, e)) : reply;
         }));
         // A replay may just have finished; host sessions see the guest's changes at once.
         if (replays.busy || hosts.size) flushEvents();
