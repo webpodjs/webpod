@@ -124,6 +124,14 @@ export function gcWaits(bytes, hook = null) {
   const sec = (id) => sections.find((s) => s[0] === id);
   const code = sec(10), imp = sec(2), types = sec(1), funcs = sec(3);
   if (!code || !imp || !types || !funcs) return null;
+  // Where a wait may be in the code, found with indexOf (the engine's loop, not one in JS over every byte): 0xfe 0x01 /
+  // 0xfe 0x02 and its memarg's alignment, which an atomic access's must be its natural one (2 for wait32, 3 for wait64;
+  // with 0x40, a memory index follows). Most modules have none (pnpm 12's pnpm.wasm, 58 MB, has 1581 of the two bytes in
+  // 610 bodies, and no wait: 0.28 s on WebKit for nothing), and then nothing else is read; nor is any body without
+  // one.
+  const at = [];
+  for (let q = b.indexOf(0xfe, code[1]); q >= 0 && q < code[2] - 2; q = b.indexOf(0xfe, q + 1)) { const op = b[q + 1]; if ((op === 0x01 || op === 0x02) && (b[q + 2] & 0x3f) === op + 1) at.push(q); }
+  if (!at.length) return null;
   // sched_yield's (the hook's) function index and type; the number of imported functions.
   const [ymod, yname] = hook ? [hook.module, hook.name] : ["wasi_snapshot_preview1", "sched_yield"];
   let yieldFn = -1, yieldType = -1, nImported = 0, drop = true;
@@ -172,15 +180,14 @@ export function gcWaits(bytes, hook = null) {
   if (n !== typeOf.length) return null;
   const out = [];
   let changed = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = 0, k = 0; i < n; i++) {
     const sizeAt = p;
     let size; [size, p] = leb(b, p);
     const start = p, end = p + size;
     p = end;
-    // Only bodies with a 0xfe 0x01 / 0xfe 0x02 in them may have one.
-    let maybe = false;
-    for (let q = start; q < end - 1; q++) if (b[q] === 0xfe && (b[q + 1] === 0x01 || b[q + 1] === 0x02)) { maybe = true; break; }
-    if (!maybe) { out.push(b.subarray(sizeAt, end)); continue; }
+    // Only bodies with one of those in them (at) may have one.
+    while (k < at.length && at[k] < start) k++;
+    if (!(k < at.length && at[k] < end - 2)) { out.push(b.subarray(sizeAt, end)); continue; }
     let q = start, groups, nLocals = params[typeOf[i]];
     [groups, q] = leb(b, q);
     for (let g = 0; g < groups; g++) { let c; [c, q] = leb(b, q); nLocals += c; if (b[q] === 0x63 || b[q] === 0x64) q = skipLeb(b, q + 1); else q++; }
