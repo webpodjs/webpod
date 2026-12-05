@@ -201,10 +201,11 @@ impl Creating {
 }
 
 /// A removal started: an attempt running, or else a retry waiting; those waiting for the
-/// attempt.
-#[derive(Default)]
+/// attempt. `seq` tells it from a later removal of the same inode's object (once this one was
+/// cancelled, see [`OpfsContent::unremoved`]).
 struct Removal {
     running: bool,
+    seq: u64,
     waiters: Vec<Function>,
 }
 
@@ -239,6 +240,7 @@ struct Background {
     /// and those waiting for them to be done ([`made_room`]).
     removing: BTreeMap<Ino, u32>,
     removals: HashMap<Ino, Removal>,
+    removal_seq: u64,
     removers: usize,
     drained: Vec<Function>,
     /// Evicted handles to close (an object reopened meanwhile takes its handle back).
@@ -310,6 +312,7 @@ impl Default for Background {
             sync_created: 0,
             removing: BTreeMap::new(),
             removals: HashMap::new(),
+            removal_seq: 0,
             removers: 0,
             drained: Vec::new(),
             closing: VecDeque::new(),
@@ -762,14 +765,21 @@ impl Background {
                                 // Being removed already: an attempt running, or a retry waiting.
                                 Some((ino, _)) if b.removals.contains_key(&ino) => {}
                                 Some((ino, handles)) => {
-                                    b.removals.entry(ino).or_default().running = true;
-                                    break Some((ino, handles));
+                                    b.removal_seq += 1;
+                                    let seq = b.removal_seq;
+                                    let r = Removal {
+                                        running: true,
+                                        seq,
+                                        waiters: Vec::new(),
+                                    };
+                                    b.removals.insert(ino, r);
+                                    break Some((ino, handles, seq));
                                 }
                                 None => break None,
                             }
                         }
                     };
-                    let Some((ino, handles)) = next else {
+                    let Some((ino, handles, seq)) = next else {
                         let drained = {
                             let mut b = bg.borrow_mut();
                             b.removers -= 1;
@@ -791,20 +801,20 @@ impl Background {
                         f.remove_last = error_name(e);
                         f.remove_last_handles = handles;
                     }
-                    if !Self::attempted(&bg, ino, r.is_ok()) {
-                        Self::retry_removal(&bg, &dir, ino);
+                    if !Self::attempted(&bg, ino, seq, r.is_ok()) {
+                        Self::retry_removal(&bg, &dir, ino, seq);
                     }
                 }
             });
         }
     }
 
-    /// After an attempt at removing `ino`'s object: done (`ok`), or to be retried unless it was
-    /// made again meanwhile; whether it is done.
-    fn attempted(this: &Rc<RefCell<Self>>, ino: Ino, ok: bool) -> bool {
+    /// After an attempt of removal `seq` of `ino`'s object: done (`ok`), or to be retried unless
+    /// it was cancelled meanwhile (the object made again); whether it is done.
+    fn attempted(this: &Rc<RefCell<Self>>, ino: Ino, seq: u64, ok: bool) -> bool {
         let (done, waiters) = {
             let mut b = this.borrow_mut();
-            match b.removals.get_mut(&ino) {
+            match b.removals.get_mut(&ino).filter(|r| r.seq == seq) {
                 Some(r) if !ok => {
                     r.running = false;
                     (false, std::mem::take(&mut r.waiters))
@@ -823,7 +833,12 @@ impl Background {
     /// unlink failed with EIO): again a moment later, unless the object is made again
     /// meanwhile ([`OpfsContent::unremoved`]); one still left is collected on the next open, like
     /// any orphan.
-    fn retry_removal(this: &Rc<RefCell<Self>>, dir: &FileSystemDirectoryHandle, ino: Ino) {
+    fn retry_removal(
+        this: &Rc<RefCell<Self>>,
+        dir: &FileSystemDirectoryHandle,
+        ino: Ino,
+        seq: u64,
+    ) {
         let (bg, dir) = (this.clone(), dir.clone());
         spawn_local(async move {
             for ms in [20, 200, 2000] {
@@ -833,7 +848,8 @@ impl Background {
                     if b.dropped {
                         return;
                     }
-                    let Some(r) = b.removals.get_mut(&ino) else {
+                    // Cancelled meanwhile: a later removal of the inode's object is not this one's.
+                    let Some(r) = b.removals.get_mut(&ino).filter(|r| r.seq == seq) else {
                         return;
                     };
                     r.running = true;
@@ -842,11 +858,11 @@ impl Background {
                 if ok {
                     bg.borrow_mut().failures.remove_retried += 1;
                 }
-                if Self::attempted(&bg, ino, ok) {
+                if Self::attempted(&bg, ino, seq, ok) {
                     return;
                 }
             }
-            Self::attempted(&bg, ino, true);
+            Self::attempted(&bg, ino, seq, true);
         });
     }
 
