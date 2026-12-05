@@ -20,7 +20,7 @@ pub(crate) fn no_space(m: String) -> Error {
 }
 
 /// A JS exception as an [`Error`]: `"<name>: <message>"`, `QuotaExceededError` as
-/// [`Error::NoSpace`].
+/// [`Error::NoSpace`], which the image chunk cache gives way for ([`no_space`]).
 pub(crate) fn js_err(v: JsValue) -> Error {
     let named = |name: String, message: String| {
         let m = format!("{name}: {message}");

@@ -11,8 +11,9 @@
 //! - Where `estimate()` tells what the disk holds ([`set_reserve`]: not where WebKit counts a sync
 //!   access handle's grants, which it measures again only when a request does not fit), no chunk is
 //!   cached while less than [`reserve`] is free.
-//! - The cache is the origin's: one tab removes at a time (Web Lock [`EVICT_LOCK`]); a chunk another
-//!   tab reads meanwhile is a miss there (fetched again), one it writes is left.
+//! - The cache is the origin's: one tab removes at a time (Web Lock [`EVICT_LOCK`]), another's write
+//!   waits for it ([`OTHER_TAB_MS`] at most) and is tried again; a chunk another tab reads meanwhile
+//!   is a miss there (fetched again), one it writes is left.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,8 @@ const EVICT_MIN: u64 = 32 << 20;
 pub(crate) const RECENT: u64 = 128;
 /// One tab of the origin removes chunks at a time.
 pub(crate) const EVICT_LOCK: &str = "webpod:chunks:evict";
+/// How long a write that found the origin full waits for another tab's removal (ms).
+const OTHER_TAB_MS: u32 = 10_000;
 /// How long a reading of `estimate()` is used for the reserve (ms).
 const ESTIMATE_MS: f64 = 5_000.0;
 /// A removal that found nothing more to remove is not run again for this long (ms) unless a chunk
@@ -219,22 +222,35 @@ pub(crate) async fn make_room(need: usize) -> bool {
         Ok(None) => {}
     }
     let target = (need as u64 * 2).max(EVICT_MIN);
-    let freed = evict(target).await;
-    let waiters = ROOM.with(|r| {
+    let outcome = evict(target).await;
+    let (freed, waiters) = ROOM.with(|r| {
         let mut r = r.borrow_mut();
         r.evicting = false;
-        r.last_freed = freed.as_ref().map_or(0, |&(n, _)| n);
-        // Short of the target: every chunk it could remove is gone (another tab removing: not).
-        r.exhausted = freed.as_ref().is_ok_and(|&(n, ran)| ran && n < target);
+        // Another tab removed meanwhile: as if this one had (the write is tried again).
+        let freed = match outcome {
+            Ok(Evicted::Freed(n)) => n,
+            Ok(Evicted::OtherTab) => 1,
+            Err(_) => 0,
+        };
+        r.last_freed = freed;
+        // Short of the target: every chunk it could remove is gone.
+        r.exhausted = matches!(outcome, Ok(Evicted::Freed(n)) if n < target);
         r.puts_at_evict = r.puts;
         r.evicted_at = js_sys::Date::now();
-        std::mem::take(&mut r.waiters)
+        (freed, std::mem::take(&mut r.waiters))
     });
-    let freed = freed.map_or(0, |(n, _)| n);
     for w in waiters {
         let _ = w.call0(&JsValue::NULL);
     }
     freed > 0
+}
+
+/// What [`evict`] did.
+enum Evicted {
+    /// It removed this many bytes.
+    Freed(u64),
+    /// Another tab was removing: it waited for that.
+    OtherTab,
 }
 
 /// A chunk file's name: its hash.
@@ -249,14 +265,19 @@ fn parse_hash(name: &str) -> Option<Hash> {
     Some(h)
 }
 
-/// Removes cached chunks of at least `target` bytes (see the top): what it freed, and whether it
-/// looked (not when another tab is removing).
-async fn evict(target: u64) -> Result<(u64, bool)> {
+/// Removes cached chunks of at least `target` bytes (see the top), or waits for another tab doing so.
+async fn evict(target: u64) -> Result<Evicted> {
     let Some(root) = ROOM.with(|r| r.borrow().cache.clone()) else {
-        return Ok((0, false));
+        return Ok(Evicted::Freed(0));
     };
-    let Ok(Some(_lock)) = VolumeLock::try_acquire_within(EVICT_LOCK).await? else {
-        return Ok((0, false)); // another tab is removing
+    let _lock = match VolumeLock::try_acquire_within(EVICT_LOCK).await? {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            // Taken once the other tab is done, and let go.
+            drop(VolumeLock::acquire_within(EVICT_LOCK, OTHER_TAB_MS).await?);
+            return Ok(Evicted::OtherTab);
+        }
+        Err(()) => return Ok(Evicted::Freed(0)), // Web Locks did not answer
     };
     let (kept, image) = ROOM.with(|r| {
         let mut r = r.borrow_mut();
@@ -310,5 +331,5 @@ async fn evict(target: u64) -> Result<(u64, bool)> {
             });
         }
     }
-    Ok((freed, true))
+    Ok(Evicted::Freed(freed))
 }

@@ -160,9 +160,10 @@ every commit.
   image's boot profile (an offline boot needs them). The data disk's write, a workspace object's creation or write and
   the metadata log's write that hit it are tried again once after. Where `estimate()` tells what the disk holds
   (Chromium, Firefox, WebKit with a small quota and `createWritable`), no chunk is cached while less than a tenth of
-  the quota (32 to 256 MiB) is free. One tab removes at a time (Web Lock `webpod:chunks:evict`); a chunk removed is downloaded again
-  when next read (not offline). The FS Worker's root stats say what it gave up: `cacheFull`, `cacheEvictions`,
-  `cacheEvicted`, `cacheEvictedBytes`, `cacheSkipped`.
+  the quota (32 to 256 MiB) is free. One tab removes at a time (Web Lock `webpod:chunks:evict`), another tab's write
+  waiting for it (10 s at most) before it tries again; a chunk removed is downloaded again when next read (not
+  offline). The FS Worker's root stats say what it gave up: `cacheFull`, `cacheEvictions`, `cacheEvicted`,
+  `cacheEvictedBytes`, `cacheSkipped`.
 
 - **WebKit: a new file still open when the workspace syncs is charged its size** (hazel; aspen found it): the FS Worker syncs the workspace every second, and a new file it found still open got its object then with
   its bytes so far, the rest through a sync access handle, which WebKit charges the next power of two above the

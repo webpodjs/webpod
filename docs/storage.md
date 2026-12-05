@@ -58,8 +58,9 @@ Worker stops new chunks for five minutes (another one starts it again) and remov
 first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its
 image's boot profile (an offline boot needs them), and the write that hit it (the data disk's, a workspace object's or
 the metadata log's) is tried again once. Where `estimate()` tells what the disk holds (Chromium, Firefox, WebKit with
-a small quota and `createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free. One tab removes at a
-time (Web Lock `webpod:chunks:evict`); a chunk removed is downloaded again when next read, so not offline.
+a small quota and `createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free.
+One tab removes at a time (Web Lock `webpod:chunks:evict`), another tab's write waiting for it (10 s at most) before it
+tries again; a chunk removed is downloaded again when next read, so not offline.
 
 Browsers count an OPFS file at its full length against the quota, whatever was written into it,
 and mkfs.ext4 writes up to the end of the disk: a disk in one sparse file costs its whole size as

@@ -588,12 +588,21 @@ impl Background {
                         create_sync(&dir2, ino, &bg).await
                     }
                 };
+                let before = {
+                    let f = &bg.borrow().failures;
+                    (f.write, f.write_last.clone())
+                };
                 let mut res = create().await;
-                // A full origin: again once the image chunk cache has given way.
+                // A full origin: again once the image chunk cache has given way; the failure
+                // it then makes up for is not counted.
                 if matches!(res, Err(Error::NoSpace(_))) {
                     let len = bg.borrow().creating.get(&ino).map_or(0, |c| c.data.len());
                     if room::make_room(len).await {
                         res = create().await;
+                        if res.is_ok() {
+                            let f = &mut bg.borrow_mut().failures;
+                            (f.write, f.write_last) = before;
+                        }
                     }
                 }
                 let mut b = bg.borrow_mut();
