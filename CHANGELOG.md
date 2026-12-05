@@ -18,6 +18,15 @@ every commit.
 
 ### Changed
 
+- **Workspace packs: a pack no file is left in goes at the next sync**: the bytes of files deleted from a
+  pack, or out of it to be written again, stayed in it until the pod's next open, which removes the packs no file
+  points into and compacts the half-empty ones but the last: after a guest's `rm -rf` of nuxt's `node_modules` the
+  workspace kept 148 MiB of packs and metadata log (Linux WebKit, `workspace: { packs: true }`; without packs 31 MiB
+  of log), and each reinstall in the session added its small files again. The sync after a packed file went now
+  removes the packs no file points into once its log is flushed, the one appended to too (the next file packed starts
+  a new one): 95 MiB were left, mostly the last pack's (vite-react's files, packed after nuxt's), which an open still
+  does not compact. `docs/design/workspace-packs.md` §2.1.
+
 - **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
   a file's fd at fds 0 to 2 (`fs.openSync("out.log", "a")`, a stream on it, `/dev/null`'s) made the process fall back
   to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The
