@@ -124,6 +124,15 @@ every commit.
 
 ### Fixed
 
+- **Tool packages: pyodide's `python` on a terminal is CPython's REPL**: `@webpodjs/tool-pyodide`
+  314.0.8-wp.2. Pyodide's fds 0 to 2 were never terminals (its runtime asked node:fs, which has no isatty), so
+  `python` without a script read its input as a script until ^D, and `sys.stdin.isatty()` was False; it is CPython's
+  line REPL now (`python -i` was, and still is; 3.13's PyREPL needs a terminal in raw mode). A ^C while the REPL waits
+  (`time.sleep`, a server) ended the process with a traceback: it is a KeyboardInterrupt there, and the REPL goes on.
+  A read of stdin that ends with EINTR at a signal (webpod 0.3.2's host mode) gives Python the signal, as CPython has
+  it: KeyboardInterrupt at `>>>` and in `input()`. A terminal some other process made non-blocking (EAGAIN) was the
+  end of stdin; Pyodide waits and reads again now.
+
 - **A chmod or chown in the workspace is a change**: a setattr that changed a file's
   mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
   script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw

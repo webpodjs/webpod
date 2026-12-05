@@ -64,6 +64,10 @@ def main(o):
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+    # CPython's line REPL on a terminal (PyREPL needs one in raw mode, which Pyodide's is not): PYTHON_BASIC_REPL for
+    # CPython's main only, not in the program's os.environ nor its children's, unless the program's environment has it
+    if "PYTHON_BASIC_REPL" not in os.environ:
+        os.putenv("PYTHON_BASIC_REPL", "1")
     if env:
         sys.prefix = sys.exec_prefix = env
         base = venv_cfg(env).get("executable")
