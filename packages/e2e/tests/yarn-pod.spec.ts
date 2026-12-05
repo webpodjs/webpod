@@ -137,6 +137,12 @@ test('yarn 1 on the host: the images\' links, the guest\'s own link, an install 
   runs.install = await sh('cd y1 && yarn install --non-interactive --no-progress');
   runs.hash = await sh('cd y1 && node -e \'' + HASH.replace(/'/g, "'\\''") + '\'');
   runs.run = await sh('cd y1 && yarn run --silent hello');
+  // On a terminal (a user's): no check of yarn's latest version (yarnpkg.com sends no CORS headers: yarn threw, exit 1).
+  runs.tty = await page.evaluate(async () => {
+    const p = (window as any).__pod.spawn('sh', ['-c', 'cd /workspace/y1 && yarn install'], { user: '0:0', pty: true });
+    const [out, st] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+    return { code: st.code, out: out.replace(/\r\n/g, '\n') };
+  });
   // The guest's link elsewhere (as corepack enable makes it: here npm's, a file of the tree): what it leads to.
   runs.relinked = await sh('ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/yarn && yarn --version; ln -sf /opt/yarn-v1.22.22/bin/yarn.js /usr/local/bin/yarn');
   const npmVersion = JSON.parse(treeFiles('/usr/local/lib/node_modules/npm/package.json').get('/usr/local/lib/node_modules/npm/package.json')!.data.toString('utf8')).version;
@@ -154,6 +160,8 @@ test('yarn 1 on the host: the images\' links, the guest\'s own link, an install 
   expect(runs.install.out).not.toMatch(/node runs in the guest/);
   expect(runs.hash).toEqual({ code: 0, out: nativeHash + '\n' });
   expect(runs.run).toEqual({ code: 0, out: 'dep:hi\n' });
+  expect(runs.tty.code, runs.tty.out).toBe(0);
+  expect(runs.tty.out).toMatch(/Already up-to-date/);
   expect(runs.relinked).toEqual({ code: 0, out: npmVersion + '\n' });
   expect(runs.global.out).toMatch(/^webpod: node runs in the guest: npm -g: the global packages are the guest's \(\/usr\/local\)\nexit=0\n(?:.*\n)*t401-dep\n/);
   // (the shim's fallbacks: npm -g's alone)

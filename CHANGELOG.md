@@ -26,7 +26,7 @@ every commit.
   node-fast pod, Linux Chromium). `yarn install` in a pod, cold (no cache or lockfile) / warm (the cache,
   `--prefer-offline`): a SvelteKit app's (1,917 entries in node_modules) 27.5-33.3 s / 3.3-3.4 s in Chromium, 52.7-56.3
   / 8.8-9.0 in Firefox, 16.9 min / 3.7 min with the guest's yarn (Chromium); a Nuxt app's (14,504) 85-94 s / 22-25 s in
-  Chromium, 193-197 / 69-71 in Firefox (natively 6.3 / 0.7-1.1 s and 18.7-21.9 / 5.9-6.6 s); node_modules and yarn.lock
+  Chromium, 193-197 / 69-71 in Firefox, 59 min cold with the guest's (natively 6.3 / 0.7-1.1 s and 18.7-21.9 / 5.9-6.6 s); node_modules and yarn.lock
   native yarn 1's in each. yarn 1 keeps every platform's optional packages in its cache (607 MB and 1.3 GB, natively
   too), which Linux WebKit's 1 GB quota has no room for (Known gaps). The SDK's shim runs a script the tree has as a
   link (`/usr/local/bin/*`) as what the guest's link leads to, a readlink in the guest (7 to 12 ms): after `corepack
@@ -191,6 +191,12 @@ every commit.
   read-only. `npm i -g cowsay` failed on the host with EROFS after 4.4 s, once npm had written its cache; in the guest
   it takes 3 min 51 s (Chromium), and the bins it installs run in the guest's node. `docs/host-exec.md`, Known gaps:
   what to use instead (`npx`, the project's own install, a tool package).
+
+- **yarn 1's `yarn install` on a terminal**: on a terminal an install asks yarnpkg.com for yarn's
+  latest version, which sends no CORS headers: the net Worker answered 502, and yarn, after four tries, threw from the
+  request's callback, exit 1 about 12 s in (the guest's yarn in 0.3.1 too). A host process's yarn 1 gets
+  `YARN_DISABLE_SELF_UPDATE_CHECK=true` unless the check is configured (the variable, `--disable-self-update-check`);
+  1.22.22 is yarn 1's last release.
 
 - **`yarnpkg` in the guest is the image's yarn 1**: the SDK ran the guest's `/usr/local/bin/yarnpkg`, yarn
   1's, as corepack's `yarnpkg.js` on the host (corepack's yarn, which it downloads).
