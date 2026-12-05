@@ -39,13 +39,22 @@ every commit.
 
 ### Changed
 
+- **Host processes' npm keeps its packuments as zstd, in every browser**: 0.3.1 kept them gzipped on
+  WebKit only, pako's gzip costing nuxt's install 11 s there and 13 to 25 s in Chromium and Firefox. They are
+  kept as zstd at level 1 now, in every browser, under cache keys of their own (` webpod-zstd`), which costs an install
+  little or nothing: nuxt's took 21.3 s instead of 23.2 not compressed in Chromium, 32.1 instead of 34.4 in WebKit, 39.8
+  instead of 37.8 in Firefox, again from its cache 16.4 s instead of 18.8 (Chromium); its 600 MB of packuments take
+  118 MB (gzipped: 141), kit's 170 MB 39 (host-exec's harness). 0.3.1's gzipped entries and those an npm without the
+  change kept are still read; a process whose page could not fetch zstd's wasm (482 KB, fetched when first used)
+  keeps them gzipped. `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`docs/design/opfs-quota.md` §5.1).
+
 - **Host processes: zlib's deflate is zlib's own, as wasm**: `zlib.deflate*`, `zlib.gzip*` and their streams
-  (npm's packuments kept gzipped on WebKit, vite build's gzip sizes, compression middleware) ran on pako, zlib's port to
+  (npm's packuments where zstd is missing, vite build's gzip sizes, compression middleware) ran on pako, zlib's port to
   JavaScript; they run on zlib 1.3.1's deflate compiled to wasm with its inflate (one module of 60 KB in `host-node.js`,
   instead of 28 KB), at 2.3 times pako's speed (135 MB/s instead of 58 at level 1, 86 instead of 37 at level 6, in V8).
   Gzipping nuxt's 600 MB of packuments added 5 s to its npm install instead of 13 in Chromium, 4.5 instead of 11 in
-  WebKit (where 0.3.1 does it: the install took 41.5 s instead of 48.1), 7 instead of 25 in Firefox (host-exec's
-  harness). A build of host-exec without the wasm codecs (no clang for wasm32) still has pako.
+  WebKit (where 0.3.1 does it), 7 instead of 25 in Firefox (host-exec's harness). A build of host-exec without the
+  wasm codecs (no clang for wasm32) still has pako.
 
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
