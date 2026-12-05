@@ -196,7 +196,9 @@ A second tab of a pod gets an in-memory data disk (the pod lock, docs/storage.md
   Until the push was all a takeover had, and fids made or clunked in its last ~300 ms were
   `EBADF` (one the guest's dentry had, a number it used again). So on a takeover:
   - a listing begun in the last ~300 ms before it is taken again from the directory (its
-    offsets the new one's), an xattr transfer then is `EBADF`;
+    offsets the new one's), and so is one whose fid number had just opened the same directory
+    again (the push's older listing goes on: an entry may be missed or seen twice); an xattr
+    transfer then is `EBADF`;
   - files the old holder had not synced (it syncs every second) are lost, as when a single tab
     crashes, and so are the fids on them (`EBADF`); files unlinked while open in another tab
     may be gone;

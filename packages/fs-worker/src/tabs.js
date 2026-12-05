@@ -315,14 +315,16 @@ export class WorkspaceClient {
   #onMessage(m) {
     if (this.closed || !m) return;
     switch (m.t) {
-      case "holder":
+      case "holder": {
         if (m.from === this.#holder) return;
         this.#failPending(`the workspace's holder changed`);
         this.#holder = m.from;
         // A new holder (the old one went): it goes on with this guest's 9P session.
-        if (this.session) this.channel.postMessage({ t: "attach", to: m.from, from: this.id, session: this.session });
+        const session = this.session;
+        if (session) this.channel.postMessage({ t: "attach", to: m.from, from: this.id, session });
         this.#found(m.from);
         return;
+      }
       case "events":
         if (m.from !== this.#holder) return;
         for (const e of m.events) this.#events.push({ ...e, origin: e.origin === `guest:${this.id}` ? "guest" : "page" });
