@@ -223,6 +223,24 @@ pub(crate) fn set_writable_create(on: bool) {
     WRITABLE_CREATE.with(|w| w.set(on));
 }
 
+thread_local! {
+    /// The metadata logs keep room after their records ([`set_log_reserve`]).
+    static LOG_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the metadata logs' OPFS files keep room after their records (WebKit): WebKit
+/// charges a sync access handle's file the power of two above its last byte, so on a full origin
+/// the record that needed the next one failed with ENOSPC, an unlink's too, and nothing could be
+/// removed (also after a reload). A file made `2^k - 1` bytes long while there is room is charged
+/// `2^k` and takes the records written into it later (`workspace::log::reserve_to`).
+pub(crate) fn log_reserve() -> bool {
+    LOG_RESERVE.with(|w| w.get())
+}
+
+pub(crate) fn set_log_reserve(on: bool) {
+    LOG_RESERVE.with(|w| w.set(on));
+}
+
 /// The largest piece [`write_whole_from`] copies at a time, and the smallest one it pools.
 const WRITE_CHUNK: usize = 1 << 20;
 const POOLED_MIN: usize = 4 << 10;

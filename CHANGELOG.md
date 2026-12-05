@@ -184,6 +184,19 @@ every commit.
 
 ### Fixed
 
+- **WebKit: `rm` works on a full origin**: an unlink is a record in its store's metadata log, whose file
+  WebKit charges the power of two above its last byte; on a full origin the record that needed the next one failed
+  with ENOSPC, and nothing could be removed, also after a reload (`rm -rf` of what a host process wrote in `$HOME`
+  stopped at its 21st file, in a 100 MB frame of another site). In WebKit the log's file now keeps room after its
+  records (an eighth of it, 256 KiB at least), made `2^k - 1` bytes long while the origin has room, which WebKit
+  charges `2^k` and which takes the later records; zeros end a log for every release, and a torn tail is zeroed at
+  open, not cut. A compaction that finds no room no longer fails the sync (its records are flushed first; it is tried
+  again once the log has grown an eighth more), and a share that cannot sync at the FS Worker's stop no longer keeps
+  the workspace and the data disk from closing. A sync with a file whose contents it cannot make durable logs the
+  others' and flushes the log (it logged nothing, the records since the last one not durable either). And after a
+  reload on a full origin the pod's stores open from it: the OPFS probe makes a new file, which WebKit refuses there,
+  and they opened in memory (`$HOME` empty to the pod's processes). `docs/design/opfs-quota.md` §5.4.
+
 - **`npm i -g` runs in the guest**: npm's commands on its global packages (with `-g`, `--global`,
   `--location=global`, `npm_config_global` or `npm_config_location`, but those that print a path or a setting,
   `npm root -g`; and `npm link`) and yarn 1's `yarn global`, `yarn link` and `yarn unlink` (corepack's yarn's

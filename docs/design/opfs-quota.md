@@ -44,7 +44,7 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
 
 | OPFS path | What | Written with | Size of a file |
 |---|---|---|---|
-| `webpod-ws/<pod>/meta.a`, `meta.b` | the workspace's metadata log, two halves (generations): every inode and entry, and the bytes of files up to 16 KiB (`INLINE_MAX`) while their total stays under 64 MiB (`INLINE_BUDGET`) | SAH (appends; compaction writes the other half) | grows with the tree: 25 MiB for nuxt's |
+| `webpod-ws/<pod>/meta.a`, `meta.b` | the workspace's metadata log, two halves (generations): every inode and entry, and the bytes of files up to 16 KiB (`INLINE_MAX`) while their total stays under 64 MiB (`INLINE_BUDGET`) | SAH (appends; compaction writes the other half); in WebKit kept `2^k - 1` bytes long ahead of its records (§5.4) | grows with the tree: 25 MiB for nuxt's |
 | `webpod-ws/<pod>/blobs/<inode>` | a workspace file's contents past the inline limit, one OPFS file per inode | new: `createWritable` at close on WebKit where it exists and the quota is small (`writable_create`), else SAH; later writes SAH | the file's |
 | `webpod-home/<pod>/...` | host processes' `$HOME` (`/root`), the same store as the workspace | as `webpod-ws` | |
 | (memory) | host processes' `/tmp` (`webpod-tmp`, at most 512 MiB) | — | |
@@ -332,6 +332,32 @@ unchanged:
 The image chunk cache and the snapshot chunks are content-addressed 256 KiB files written with `createWritable` on
 WebKit where it exists; on iOS 18 they cost 1 MiB each too, but a root image's chunks are read far less than a
 project's files are written. The chunk cache taking the quota a pod's files need is the 0.3.0 Known issue.
+
+### 5.4 Room for the metadata log on a full origin (WebKit)
+
+Found on a full origin in a 100 MB frame of another site (Linux WebKit): `rm -rf` of the files a host process had
+written in `$HOME` failed with ENOSPC at its 21st file, every try, also after a reload, and nothing could be removed.
+Every unlink is a record in the store's metadata log, whose file a SAH writes: at 2 MiB of records the next one needs
+the next power of two, 2 MiB more, which a full origin has not got. Files kept in the log free nothing when removed,
+and WebKit gives back nothing a SAH wrote while the page lives. Measured there: a SAH file `truncate(4 MiB - 1)` while
+the origin had room takes writes up to 4 MiB on the full origin, also after a reload (truncated to less and back,
+after a reload it is charged again: refused).
+
+So in WebKit (`setLogReserve`) `OpfsLogFile` keeps room after its records, zeros: once less than an eighth of the
+file (256 KiB at least, some 4,000 unlinks) is left after them, it is made `2^k - 1` bytes long for the next power of
+two that leaves it (`workspace::log::reserve_to`), while there is room; refused on a full origin, it is tried again
+a little later. A record of length 0 ends a log for every release (it is torn), and reading stops at a whole zero MiB
+(no record holds that many zeros). At open a torn tail is zeroed rather than cut, so the file keeps its size and
+charge. A compaction, which writes the other file, may find no room on a full origin: the records are flushed first,
+and it is tried again once the log has grown an eighth more. The cost: the log charged the next power of two from
+seven eighths of the one before (nuxt's 25 MiB: 32 MiB as before; from 28 MiB of records, 64).
+
+Two more things a full origin did, found with it. A sync stopped at the first file whose contents it could not make
+durable (its object not made) and logged nothing, not even flushing the records logged since the last one: it now logs
+the others' (inline, or with their objects made) and flushes the log. And a new page's stores opened in memory: the
+OPFS probe makes a new file, which WebKit refuses there (`InvalidStateError`), so `$HOME` was empty to the pod's
+processes after a reload; a full origin is OPFS that works now (`OpfsProbe::Full`), a store that is there opens from
+it, one not made yet in memory.
 
 ## 6. The probe on Safari and iOS
 

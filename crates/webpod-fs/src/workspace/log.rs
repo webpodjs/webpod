@@ -50,6 +50,12 @@ pub trait LogFile {
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()>;
     async fn truncate(&mut self, len: u64) -> Result<()>;
     async fn flush(&mut self) -> Result<()>;
+    /// Cuts what follows the records at `len` (a torn tail, its last byte that is not zero at
+    /// `upto`): truncated, or zeroed where the file keeps room after its records (zeros end a
+    /// log for every release: a record of length 0 is torn), as an OPFS one does in WebKit.
+    async fn cut(&mut self, len: u64, _upto: u64) -> Result<()> {
+        self.truncate(len).await
+    }
 }
 
 /// In-memory log file. `durable` is what survives a simulated crash: data is copied there on
@@ -113,6 +119,8 @@ pub(crate) struct LogPair<L> {
     features: u64,
     /// The pair holds the guard (a version 2 log is elsewhere): not to be appended to.
     guarded: bool,
+    /// After a compaction failed, the length the log is to reach before one is tried again.
+    compact_after: u64,
 }
 
 impl<L: LogFile> LogPair<L> {
@@ -144,7 +152,7 @@ impl<L: LogFile> LogPair<L> {
                 let guarded = p.generation == GUARD_GENERATION;
                 // Cut a torn tail so later appends do not follow garbage.
                 if !guarded {
-                    files[active].truncate(p.len).await?;
+                    files[active].cut(p.len, p.end.max(p.len)).await?;
                 }
                 let log = Self {
                     files,
@@ -155,6 +163,7 @@ impl<L: LogFile> LogPair<L> {
                     version: p.version,
                     features: p.features,
                     guarded,
+                    compact_after: 0,
                 };
                 Ok((log, p.txns))
             }
@@ -168,6 +177,7 @@ impl<L: LogFile> LogPair<L> {
                     version: V1,
                     features: 0,
                     guarded: false,
+                    compact_after: 0,
                 },
                 Vec::new(),
             )),
@@ -204,6 +214,7 @@ impl<L: LogFile> LogPair<L> {
             version,
             features,
             guarded: false,
+            compact_after: 0,
         }
     }
 
@@ -235,10 +246,17 @@ impl<L: LogFile> LogPair<L> {
         self.files[self.active].flush().await
     }
 
-    /// Whether the log has grown enough to be worth compacting.
+    /// Whether the log has grown enough to be worth compacting (after a compaction failed, an
+    /// eighth more since: [`LogPair::defer_compaction`]).
     pub fn wants_compaction(&self) -> bool {
         let growth = self.len.saturating_sub(self.snapshot_len);
-        growth > (4 << 20) && growth > self.snapshot_len
+        growth > (4 << 20) && growth > self.snapshot_len && self.len >= self.compact_after
+    }
+
+    /// A compaction failed (a full origin, where the other file has no room): not tried
+    /// again before the log has grown an eighth more.
+    pub fn defer_compaction(&mut self) {
+        self.compact_after = self.len + self.len / 8;
     }
 
     /// Replaces the log by `snapshot` (ops recreating the whole store) as a new generation.
@@ -257,6 +275,7 @@ impl<L: LogFile> LogPair<L> {
         let old = self.active;
         (self.active, self.generation, self.len, self.snapshot_len) =
             (next, generation, data.len() as u64, data.len() as u64);
+        self.compact_after = 0;
         self.files[old].truncate(0).await?;
         self.files[old].flush().await
     }
@@ -327,8 +346,10 @@ struct Parsed {
     version: u32,
     features: u64,
     txns: Vec<Vec<Op>>,
-    /// Length up to the end of the last intact record.
+    /// Length up to the end of the last intact record, and past the file's last byte that is not
+    /// zero (a torn tail ends there, room kept after the records is zeros).
     len: u64,
+    end: u64,
     snapshot_len: u64,
 }
 
@@ -385,8 +406,36 @@ fn parse(data: &[u8]) -> Parse {
         features,
         txns,
         len: pos as u64,
+        end: data
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| i as u64 + 1),
         snapshot_len,
     })
+}
+
+/// Room kept after a log file's records where its storage charges what it may hold, not its bytes
+/// (WebKit's sync access handles): an eighth of the file, 256 KiB at least (some 4,000
+/// unlinks' records).
+pub fn reserve_room(size: u64) -> u64 {
+    (size / 8).max(256 << 10)
+}
+
+/// The size to make a log file of `size` bytes whose records end at `end`, zeros after them, when
+/// it is short of [`reserve_room`]: `2^k - 1` bytes (1 MiB at least), the least such that keeps it.
+/// WebKit charges a sync access handle's file the power of two above its last byte, a file of
+/// `2^k - 1` bytes `2^k` (docs/design/opfs-quota.md §2): made while the origin has room, the
+/// records written into it later need none, also on a full origin and after a reload, where an
+/// unlink's record that needed the next power of two failed with ENOSPC (nothing could be removed).
+pub fn reserve_to(size: u64, end: u64) -> Option<u64> {
+    if size.saturating_sub(end) >= reserve_room(size) {
+        return None;
+    }
+    let mut p = (end + 1).next_power_of_two().max(1 << 20);
+    while p - 1 - end < reserve_room(p - 1) {
+        p *= 2;
+    }
+    (p - 1 > size).then_some(p - 1)
 }
 
 fn u32_at(b: &[u8], i: usize) -> Option<u32> {
@@ -671,6 +720,110 @@ mod tests {
             let (_, txns) = LogPair::open(files).await.unwrap();
             assert_eq!(txns.last(), Some(&vec![Op::Del(3)]));
         });
+    }
+
+    /// A log file that keeps room after its records, as an OPFS one does in WebKit: a cut
+    /// zeroes what follows the records instead of truncating.
+    #[derive(Debug, Default, Clone)]
+    struct Reserving(MemoryLogFile);
+
+    impl LogFile for Reserving {
+        async fn read_all(&mut self) -> Result<Vec<u8>> {
+            self.0.read_all().await
+        }
+        async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+            self.0.write_at(offset, data).await
+        }
+        async fn truncate(&mut self, len: u64) -> Result<()> {
+            self.0.truncate(len).await
+        }
+        async fn flush(&mut self) -> Result<()> {
+            self.0.flush().await
+        }
+        async fn cut(&mut self, len: u64, upto: u64) -> Result<()> {
+            self.0.write_at(len, &vec![0; (upto - len) as usize]).await
+        }
+    }
+
+    #[test]
+    fn zeros_after_the_records_end_the_log_and_appends_go_over_them() {
+        block_on(async {
+            let (mut log, _) = LogPair::open([Reserving::default(), Reserving::default()])
+                .await
+                .unwrap();
+            log.compact(&[Op::Del(1)]).await.unwrap();
+            log.append(&ops()).await.unwrap();
+            let mut files = std::mem::take(log.files_mut());
+            let f = files.iter_mut().find(|f| !f.0.data.is_empty()).unwrap();
+            let len = f.0.data.len();
+            f.0.data.resize((1 << 20) - 1, 0);
+            // A release that truncates (MemoryLogFile's cut) opens it as it was, and cuts the room.
+            let plain = files.clone().map(|f| f.0);
+            let (mut log0, txns) = LogPair::open(plain).await.unwrap();
+            assert_eq!(txns, vec![vec![Op::Del(1)], ops()]);
+            assert!(log0.files_mut().iter().any(|f| f.data.len() == len));
+            // One that keeps the room appends into it.
+            let (mut log, txns) = LogPair::open(files).await.unwrap();
+            assert_eq!(txns, vec![vec![Op::Del(1)], ops()]);
+            log.append(&[Op::Del(2)]).await.unwrap();
+            let files = std::mem::take(log.files_mut());
+            assert!(files.iter().any(|f| f.0.data.len() == (1 << 20) - 1));
+            let (_, txns) = LogPair::open(files).await.unwrap();
+            assert_eq!(txns, vec![vec![Op::Del(1)], ops(), vec![Op::Del(2)]]);
+        });
+    }
+
+    #[test]
+    fn a_torn_tail_before_the_room_is_zeroed_and_what_followed_it_stays_gone() {
+        block_on(async {
+            let (mut log, _) = LogPair::open([Reserving::default(), Reserving::default()])
+                .await
+                .unwrap();
+            log.compact(&[Op::Del(1)]).await.unwrap();
+            log.append(&[Op::Del(2)]).await.unwrap();
+            let mut files = std::mem::take(log.files_mut());
+            let f = files.iter_mut().find(|f| !f.0.data.is_empty()).unwrap();
+            // A record torn (its last 3 bytes not there) and, after it, a whole one (writes that
+            // reached storage out of order), then room.
+            let torn = record(&[Op::Del(u64::MAX - 3)]);
+            let at = f.0.data.len();
+            f.0.data.extend_from_slice(&torn[..torn.len() - 3]);
+            f.0.data.extend_from_slice(&[0; 3]);
+            f.0.data.extend_from_slice(&record(&[Op::Del(4)]));
+            f.0.data.resize(1 << 16, 0);
+            let (mut log, txns) = LogPair::open(files).await.unwrap();
+            assert_eq!(txns, vec![vec![Op::Del(1)], vec![Op::Del(2)]]);
+            let f = log
+                .files_mut()
+                .iter()
+                .find(|f| !f.0.data.is_empty())
+                .unwrap();
+            assert_eq!(f.0.data.len(), 1 << 16);
+            assert!(f.0.data[at..].iter().all(|&b| b == 0));
+            // A record as long as the torn one: the whole one after it does not come back.
+            log.append(&[Op::Del(5)]).await.unwrap();
+            let files = std::mem::take(log.files_mut());
+            let (_, txns) = LogPair::open(files).await.unwrap();
+            assert_eq!(
+                txns,
+                vec![vec![Op::Del(1)], vec![Op::Del(2)], vec![Op::Del(5)]]
+            );
+        });
+    }
+
+    #[test]
+    fn room_is_kept_after_the_records() {
+        const MIB: u64 = 1 << 20;
+        // A new log: 1 MiB - 1 (WebKit charges a sync access handle's file 1 MiB at least).
+        assert_eq!(reserve_to(2048, 2048), Some(MIB - 1));
+        assert_eq!(reserve_to(MIB - 1, 700 << 10), None);
+        assert_eq!(reserve_to(MIB - 1, 800 << 10), Some(2 * MIB - 1));
+        assert_eq!(reserve_to(2 * MIB - 1, MIB * 18 / 10), Some(4 * MIB - 1));
+        // An eighth: 4 MiB of 32.
+        assert_eq!(reserve_to(32 * MIB - 1, 27 * MIB), None);
+        assert_eq!(reserve_to(32 * MIB - 1, 28 * MIB + 1), Some(64 * MIB - 1));
+        // Records past the file's end (a write that grew it): the power of two above them.
+        assert_eq!(reserve_to(5 * MIB, 5 * MIB), Some(8 * MIB - 1));
     }
 
     #[test]

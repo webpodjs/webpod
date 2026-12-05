@@ -136,3 +136,70 @@ test('a full origin: a host process writing in $HOME gets ENOSPC and exits; its 
   if (syncWarnings(await log()).length) await expect.poll(async () => (await log()).includes('[fs info] webpod-home sync: ok again'), { timeout: 15_000 }).toBe(true);
   await frame.evaluate(() => (window as any).__pod.dispose());
 });
+
+//: a host process fills $HOME with files kept in the log (10 KB) and files with objects, and the page reloads. On
+// the full origin the new page's stores opened in memory (the OPFS probe makes a new file, which WebKit refuses there):
+// $HOME empty to its processes. And an rm failed with ENOSPC: an unlink is a record in the store's metadata log, whose
+// file WebKit charges the power of two above its last byte, in a new page its size: `rm -rf` could remove nothing.
+// Now a full origin's stores open from it, and the log keeps room after its records, made while the origin has room:
+// after the reload the files are there, the rm works, a write after it too.
+const FILL_HOME = `
+const fs = require("fs"), out = {}, codes = {};
+const count = (k) => (codes[k] = (codes[k] || 0) + 1);
+fs.mkdirSync("/root/fill", { recursive: true });
+const fd = fs.openSync("/root/fill/big", "w"), buf = Buffer.alloc(1 << 20, 1);
+try { for (;;) fs.writeSync(fd, buf); } catch (e) { out.big = e.code; }
+try { fs.closeSync(fd); } catch {}
+const put = (name, n) => { try { fs.writeFileSync("/root/fill/" + name, Buffer.alloc(n, 2)); count("ok"); } catch (e) { count(e.code); } };
+for (let i = 0; i < 100; i++) put("s" + i, 10000);
+for (let i = 0; i < 20; i++) put("m" + i, 300000);
+const all = (n, start) => new Promise((done) => { let left = n; for (let i = 0; i < n; i++) start(i, (k) => { count(k); if (--left === 0) done(); }); });
+(async () => {
+  await all(100, (i, end) => fs.writeFile("/root/fill/a" + i, Buffer.alloc(10000, 3), (e) => end(e ? e.code : "ok")));
+  await all(50, (i, end) => {
+    const ws = fs.createWriteStream("/root/fill/w" + i);
+    let err = "ok";
+    ws.on("error", (e) => (err = e.code));
+    ws.on("close", () => end(err));
+    for (let o = 0; o < 200000; o += 16384) ws.write(Buffer.alloc(16384, 4));
+    ws.end();
+  });
+  try { fs.fsyncSync(fs.openSync("/root/fill/s0", "r+")); } catch {}
+  out.codes = codes;
+  console.log(JSON.stringify(out));
+})();
+`;
+
+test('a full origin, then a reload: rm -rf in $HOME works, and a write after it (WebKit)', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'webkit', 'only WebKit has a quota small enough to fill here');
+  test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+  test.setTimeout(300_000);
+  const pod = `e2e-quota-rm-${Date.now()}`;
+  let frame = await podFrame(page, pod, '&host=1&shares=1');
+  const node = (script: string) =>
+    frame.evaluate(async (script) => {
+      const p = (window as any).__pod.spawn('node', ['-e', script], { stdin: '' });
+      const td = new TextDecoder();
+      let out = '';
+      const read = async (s: ReadableStream<Uint8Array>) => { for await (const c of s as any) out += td.decode(c); };
+      const [st] = await Promise.all([p.exit, read(p.stdout), read(p.stderr)]);
+      return { code: st.code as number, out: out.trim() };
+    }, script);
+  const fill = await node(FILL_HOME);
+  console.log(`fill: ${fill.out.split('\n').pop()}`);
+  expect(fill.code, fill.out).toBe(0);
+  expect(JSON.parse(fill.out.split('\n').pop()!).big).toBe('ENOSPC');
+  // (the objects of the files closed last made by then, all of it synced)
+  await page.waitForTimeout(5_000);
+  await frame.evaluate(() => (window as any).__pod.dispose());
+  // A reload: the same pod, its stores opened again on the full origin.
+  frame = await podFrame(page, pod, '&host=1&shares=1');
+  const rm = await node("require('fs').rmSync('/root/fill', { recursive: true }); console.log('removed')");
+  console.log(`rm after the reload: ${rm.out.split('\n')[0]}`);
+  expect(rm.code, rm.out).toBe(0);
+  expect(rm.out).toBe('removed');
+  const write = "const fs = require('fs'); fs.writeFileSync('/root/after', Buffer.alloc(1 << 20, 5)); const fd = fs.openSync('/root/after', 'r+'); fs.fsyncSync(fd); fs.closeSync(fd); console.log(fs.statSync('/root/after').size, fs.existsSync('/root/fill'))";
+  expect((await node(write)).out).toBe(`${1 << 20} false`);
+  await frame.evaluate(() => (window as any).__pod.dispose());
+});
