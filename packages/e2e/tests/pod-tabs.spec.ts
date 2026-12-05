@@ -79,7 +79,10 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
 // The holder goes while the other tab's guest is busy on /workspace: of its requests, the one in flight then
 // fails (EIO), the others go on, with the fids it made and clunked up to then (its own record of them, FidTracker: the
 // holder's last push of its session missed the last moments, EBADF), and the mount answers on (the request in flight
-// used to stop the guest's 9P pump: nothing answered it again). A user's close: no dispose. Three takeovers in a row.
+// used to stop the guest's 9P pump: nothing answered it again). Those it sends while this tab takes over (from the
+// lock's grant to the open workspace) wait for it: a Tclunk then failed, the new holder kept its fid, and the guest,
+// which makes each new fid with the lowest free number, made that one again and again (EBADF). A user's close:
+// no dispose. Three takeovers in a row.
 test('the holder closes while the other tab\'s guest uses /workspace: its guest goes on', async ({ context, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.setTimeout(300_000);
@@ -106,6 +109,29 @@ test('the holder closes while the other tab\'s guest uses /workspace: its guest 
     holder = next;
   }
   await holder.evaluate(() => (window as any).__pod.dispose());
+});
+
+// A constrained device's budgets (limitBuffered: here 32 MiB of new files' bytes held in memory) on the workspace a tab
+// takes over, as on one it opens: the takeover went on with the defaults (and in WebKit with 16 OPFS objects created at
+// once rather than 4). Constrained: navigator.deviceMemory 2 (GB).
+test('a tab that takes the workspace over sets its budgets on it, as one that opens it', async ({ context, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  await context.addInitScript(() => Object.defineProperty(Navigator.prototype, 'deviceMemory', { get: () => 2, configurable: true }));
+  const pod = `e2e-tabs-limits-${browserName}-${Date.now()}`;
+  const bufferedMax = (p: Page) => p.evaluate(() => (window as any).__fsStats().then((s: any) => s.workspace?.bufferedMax as number | undefined));
+  const a = await context.newPage();
+  const ta = await open(a, pod);
+  expect(ta.error, ta.log).toBeUndefined();
+  await expect.poll(() => bufferedMax(a)).toBe(32 << 20);
+  const b = await context.newPage();
+  const tb = await open(b, pod);
+  expect(tb.error, tb.log).toBeUndefined();
+  expect(tb.storage?.workspace).toBe('shared');
+  await a.close();
+  await expect.poll(async () => (await b.evaluate(() => (window as any).__log() as string)).includes('taken over'), { timeout: 30_000 }).toBe(true);
+  await expect.poll(() => bufferedMax(b)).toBe(32 << 20);
+  await b.evaluate(() => (window as any).__pod.dispose());
 });
 
 // Host processes of a pod in two tabs: only the tab that holds the workspace serves host sessions, so only its

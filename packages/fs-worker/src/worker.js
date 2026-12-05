@@ -485,7 +485,7 @@ async function joinTabs(podId, args) {
   // Held while this tab lives: the holder learns when it is gone.
   navigator.locks.request(tabLock(podId, tabId), () => new Promise(() => {})).catch(() => {});
   const client = new WorkspaceClient(channel, { id: tabId, log });
-  const takeover = WorkspaceFs.takeOver(...args, () => client.session, packsMode);
+  const takeover = WorkspaceFs.takeOver(...args, () => client.takeOver(), packsMode);
   let timer;
   const first = await Promise.race([
     client.found.then(() => "client"),
@@ -510,15 +510,20 @@ async function joinTabs(podId, args) {
   takeover.then(
     (ws) => {
       if (workspace !== client) return void ws.close();
+      limitBuffered(ws);
       flushEvents();
-      client.detach("the workspace's holder changed");
+      // The calls made since the lock's grant (WorkspaceClient.takeOver) go to ws.
+      client.detach("the workspace's holder changed", ws);
       workspace = ws;
       startHost(podId, channel);
       log("info", "workspace: taken over from the tab that held it");
       // Host sessions open here now (the page's hostExec runs node on the host from now on).
       post({ type: "workspace-held" });
     },
-    (e) => log("warn", `workspace takeover: ${e?.message ?? e}`),
+    (e) => {
+      client.resume();
+      log("warn", `workspace takeover: ${e?.message ?? e}`);
+    },
   );
   return client;
 }

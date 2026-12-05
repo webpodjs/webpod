@@ -4,7 +4,8 @@
 // calls. Every change is broadcast with its origin, `page:<tab>` or `guest:<tab>`. When the
 // holder goes (closed, crashed), the next tab in the lock's queue takes the workspace over from
 // OPFS and goes on with its guest's 9P session: its fids as the tab saw them made and clunked
-// (FidTracker), with what the holder's last push of it has that the replies do not tell.
+// (FidTracker), with what the holder's last push of it has that the replies do not tell, as of
+// the takeover's start (WorkspaceClient.takeOver): the calls from then on wait for the new holder.
 //
 // tab -> all:    { t: "hello", from }  |  { t: "bye", from }
 // holder -> all: { t: "holder", from }  |  { t: "events", from, events: [{ origin, type, path, dir? }] }
@@ -289,6 +290,8 @@ export class WorkspaceClient {
   #nextId = 1;
   #holder = null;
   #found = null;
+  /** The calls made since this tab began to take the workspace over (takeOver), for the new holder. */
+  #waiting = null;
 
   constructor(channel, { id, log = () => {} }) {
     Object.assign(this, { channel, id, log });
@@ -312,6 +315,28 @@ export class WorkspaceClient {
     this.#pushed = s;
   }
 
+  /**
+   * This tab's guest's 9P session for this tab to take the workspace over with (its holder is gone): its fids as of
+   * now, and as they stay. The holder's answers are not taken from now on (the calls in flight fail with EIO on
+   * `detach`, as the guest then sees them) and new calls wait for `detach`'s `next`, the new holder: a
+   * Tclunk sent meanwhile failed, and the new holder kept the fid the guest made again (EBADF for every new fid).
+   */
+  takeOver() {
+    this.#waiting ??= [];
+    return this.session;
+  }
+
+  /**
+   * The takeover failed: the calls in flight fail with EIO (their answers were not taken), those made since it began
+   * go to the holder.
+   */
+  resume() {
+    this.#failPending("the workspace takeover failed");
+    const waiting = this.#waiting ?? [];
+    this.#waiting = null;
+    for (const c of waiting) this.#call(c.op, c.args).then(c.resolve, c.reject);
+  }
+
   #onMessage(m) {
     if (this.closed || !m) return;
     switch (m.t) {
@@ -333,7 +358,7 @@ export class WorkspaceClient {
         if (m.to === this.id && m.session instanceof Uint8Array) this.#pushed = m.session;
         return;
       case "res": {
-        if (m.to !== this.id) return;
+        if (m.to !== this.id || this.#waiting) return;
         const p = this.#pending.get(m.id);
         if (!p) return;
         this.#pending.delete(m.id);
@@ -351,6 +376,7 @@ export class WorkspaceClient {
 
   #call(op, args) {
     if (this.closed) return Promise.reject(toError({ code: "EIO", errno: 5, message: "workspace closed" }));
+    if (this.#waiting) return new Promise((resolve, reject) => this.#waiting.push({ op, args, resolve, reject }));
     if (!this.#holder) return Promise.reject(toError({ code: "EIO", errno: 5, message: "no tab holds the workspace" }));
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
@@ -359,11 +385,23 @@ export class WorkspaceClient {
     });
   }
 
-  /** Stops serving calls (this tab takes the workspace over, or closes). */
-  detach(why = "workspace closed") {
+  /** Stops serving calls (this tab takes the workspace over, or closes); those made since `takeOver` go to `next`. */
+  detach(why = "workspace closed", next = null) {
     this.closed = true;
     this.channel.onmessage = null;
     this.#failPending(why);
+    const waiting = this.#waiting ?? [];
+    this.#waiting = null;
+    for (const c of waiting) {
+      if (!next) c.reject(toError({ code: "EIO", errno: 5, message: why }));
+      else {
+        try {
+          c.resolve(next[c.op](...c.args));
+        } catch (e) {
+          c.reject(e);
+        }
+      }
+    }
   }
 
   takeEvents() {
