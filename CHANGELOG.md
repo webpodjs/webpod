@@ -18,6 +18,13 @@ every commit.
 
 ### Changed
 
+- **Host processes: three small costs less**: `new URL` of an invalid string without the engine's
+  exception (`URL.parse`; npm's hosted-git-info tries one for each dependency's spec: half its time in Chromium); a
+  directory's rename or removal drops what host processes cached below it by an index of their keys, not a scan of
+  all of them (`rm -rf` of 600 directories 5 to 13 % faster, a rename of one 20 to 45 %); and in Chromium and Firefox a
+  socket's data is the buffer the net Worker transferred, not copied once more (a cold npm install's 600 MB of
+  responses; WebKit copies it as before). A cold npm install of nuxt is as fast as before within its noise.
+
 - **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
   a file's fd at fds 0 to 2 (`fs.openSync("out.log", "a")`, a stream on it, `/dev/null`'s) made the process fall back
   to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The
