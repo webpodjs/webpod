@@ -3,8 +3,9 @@
 // UNZIP detects gzip, GUNZIP continues across concatenated members, errors through onerror.
 // Brotli and zstd: the official C sources (brotli 1.1.0, zstd 1.5.7, the versions node 22 has) compiled to wasm
 // (scripts/wasm-codecs.mjs), fetched when a process first uses one (host.codecWasm); without them HostUnsupported.
-// Inflate runs on zlib 1.3.1 itself compiled to wasm (wasm/zlib/build.sh, embedded by build.mjs as zlibInflateWasm,
-// base64) when the bundle has it: about 3x pako's speed. Deflate stays on pako (standard zlib's output).
+// Inflate and deflate run on zlib 1.3.1 itself compiled to wasm (scripts/wasm-codecs.mjs, embedded by build.mjs as
+// zlibWasm, base64) when the bundle has it: about 3x pako's speed for inflate, 2.3x for deflate (npm's
+// packuments kept gzipped); pako's port without it.
 import { impls } from "./impls.js";
 import { lazy } from "./lazy.js";
 
@@ -106,6 +107,91 @@ class WasmInflate {
   end() { this.release(); this.closed = true; if (this.win.owner === this) this.win.owner = null; this.pool?.close(); }
 }
 
+// An encoder's input in a block of its own (st.inPtr, st.inCap; a power of two, which the allocator reuses), all of it:
+// node hands the rest of the same input back while the output fills chunk by chunk, which is there already.
+function inputBlock(st, input) {
+  const l = st.lastIn;
+  if (l && l.buffer === input.buffer && input.byteOffset + input.length === l.end && input.length <= l.left) return st.inPtr + (l.len - input.length);
+  if (input.length > st.inCap) {
+    if (st.inPtr) st.x.free(st.inPtr);
+    st.inCap = Math.max(16384, 2 ** Math.ceil(Math.log2(input.length)));
+    st.inPtr = st.x.malloc(st.inCap);
+  }
+  st.mem().set(input, st.inPtr);
+  st.lastIn = { buffer: input.buffer, end: input.byteOffset + input.length, len: input.length, left: input.length };
+  return st.inPtr;
+}
+
+// One deflate z_stream in the wasm module's memory: its input whole
+// (inputBlock: a flush is at its end, as one call of zlib's on all of it), its output through the instance's window.
+// dict: deflate's and deflate-raw's dictionary, which node sets at its init and again at a reset. At its end its state
+// goes (deflateEnd: about 256 KiB at windowBits 15 and memLevel 8).
+class WasmDeflate {
+  constructor(x, level, windowBits, memLevel, strategy, dict, pool) {
+    this.x = x; this.pool = pool; this.dict = dict;
+    this.win = windowsOf(x);
+    this.availIn = 0; this.availOut = 0; this.inPtr = 0; this.inCap = 0; this.lastIn = null;
+    this.s = x.malloc(56);
+    this.mem().fill(0, this.s, this.s + 56);
+    const v = x.malloc(8);
+    this.mem().set([0x31, 0x2e, 0x33, 0x2e, 0x31, 0], v); // "1.3.1"
+    this.initErr = x.deflateInit2_(this.s, level, 8, windowBits, memLevel, strategy, v, 56);
+    x.free(v);
+    if (this.initErr === 0) this.setDictionary();
+  }
+  mem() { return new Uint8Array(this.x.memory.buffer); }
+  dv() { return new DataView(this.x.memory.buffer); }
+  get msg() { const p = this.s ? this.dv().getUint32(this.s + 24, true) : 0; if (!p) return ""; const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
+  // (node_zlib.cc's SetDictionary: its error is not reported)
+  setDictionary() {
+    const dict = this.dict;
+    if (!dict) return;
+    const big = dict.length > WINDOW, p = big ? this.x.malloc(dict.length) : this.win.inPtr;
+    this.win.owner = null;
+    this.mem().set(dict, p);
+    this.x.deflateSetDictionary(this.s, p, dict.length);
+    if (big) this.x.free(p);
+  }
+  // Deflates input into out as one call of zlib's on all of them would: zlib's code, availIn and availOut after. The
+  // calls go on while one stopped at the output window's end only (more room).
+  deflate(flush, input, out) {
+    const x = this.x, w = this.win, s = this.s, at = inputBlock(this, input);
+    let used = 0, made = 0, err;
+    for (;;) {
+      const room = Math.min(WINDOW, out.length - made);
+      let d = this.dv();
+      d.setUint32(s, at + used, true); d.setUint32(s + 4, input.length - used, true);
+      d.setUint32(s + 12, w.outPtr, true); d.setUint32(s + 16, room, true);
+      err = x.deflate(s, flush);
+      d = this.dv();
+      const leftIn = d.getUint32(s + 4, true), leftOut = d.getUint32(s + 16, true), took = input.length - used - leftIn, gave = room - leftOut;
+      if (gave) out.set(this.mem().subarray(w.outPtr, w.outPtr + gave), made);
+      used += took; made += gave;
+      if ((err === 0 || err === -5) && (took || gave) && !leftOut && made < out.length) continue;
+      break;
+    }
+    // (zlib's for the whole: Z_BUF_ERROR where none of it went anywhere)
+    if (err === -5 && (used || made)) err = 0;
+    this.lastIn.left = input.length - used;
+    this.availIn = input.length - used; this.availOut = out.length - made;
+    return err;
+  }
+  // deflateParams. Its flush of what is left (Z_BLOCK) has no room: node flushed (Z_SYNC_FLUSH) first, and with
+  // something left the parameters stay (Z_BUF_ERROR).
+  params(level, strategy) {
+    const d = this.dv(), s = this.s;
+    d.setUint32(s + 4, 0, true); d.setUint32(s + 12, this.win.outPtr, true); d.setUint32(s + 16, 0, true);
+    return this.x.deflateParams(s, level, strategy);
+  }
+  reset() { const e = this.x.deflateReset(this.s); this.setDictionary(); return e; }
+  end() {
+    if (this.s) { this.x.deflateEnd(this.s); this.x.free(this.s); this.s = 0; }
+    if (this.inPtr) { this.x.free(this.inPtr); this.inPtr = 0; this.inCap = 0; this.lastIn = null; }
+    this.closed = true;
+    this.pool?.close();
+  }
+}
+
 // The names node_zlib.cc's ZstdStrerror gives zstd's error codes (zstd_errors.h).
 const ZSTD_ERRORS = { 1: "GENERIC", 10: "prefix_unknown", 12: "version_unsupported", 14: "frameParameter_unsupported", 16: "frameParameter_windowTooLarge", 20: "corruption_detected", 22: "checksum_wrong", 24: "literals_headerWrong", 30: "dictionary_corrupted", 32: "dictionary_wrong", 34: "dictionaryCreation_failed", 40: "parameter_unsupported", 41: "parameter_combination_unsupported", 42: "parameter_outOfBound", 44: "tableLog_tooLarge", 46: "maxSymbolValue_tooLarge", 48: "maxSymbolValue_tooSmall", 49: "cannotProduce_uncompressedBlock", 50: "stabilityCondition_notRespected", 60: "stage_wrong", 62: "init_missing", 64: "memory_allocation", 66: "workSpace_tooSmall", 70: "dstSize_tooSmall", 72: "srcSize_wrong", 74: "dstBuffer_null", 80: "noForwardProgress_destFull", 82: "noForwardProgress_inputEmpty", 100: "frameIndex_tooLarge", 102: "seekableIO", 104: "dstBuffer_wrong", 105: "srcBuffer_wrong", 106: "sequenceProducer_failed", 107: "externalSequences_invalid" };
 
@@ -148,24 +234,10 @@ class CodecStream {
     }
     return null;
   }
-  // An encoder's input in its block: node hands the rest of the same input back while the output fills chunk by chunk,
-  // which is there already.
-  inputAt(input) {
-    const l = this.lastIn;
-    if (l && l.buffer === input.buffer && input.byteOffset + input.length === l.end && input.length <= l.left) return this.inPtr + (l.len - input.length);
-    if (input.length > this.inCap) {
-      if (this.inPtr) this.x.free(this.inPtr);
-      this.inCap = Math.max(16384, 2 ** Math.ceil(Math.log2(input.length)));
-      this.inPtr = this.x.malloc(this.inCap);
-    }
-    this.mem().set(input, this.inPtr);
-    this.lastIn = { buffer: input.buffer, end: input.byteOffset + input.length, len: input.length, left: input.length };
-    return this.inPtr;
-  }
   // As one call of the codec's on all of input and output would (WasmInflate.inflate's windows): on while a call
   // stopped at a window's end only, not past the end of a stream (brotli's success, zstd's frame) or an error.
   run(flush, input, output) {
-    const x = this.x, k = this.kind, w = this.win, sc = this.scratch, at = this.enc ? this.inputAt(input) : 0, t = this.tail;
+    const x = this.x, k = this.kind, w = this.win, sc = this.scratch, at = this.enc ? inputBlock(this, input) : 0, t = this.tail;
     const tail = !this.enc && !!t && t.buffer === input.buffer && t.end === input.byteOffset + input.length && input.length <= t.left;
     this.flush = flush;
     let used = 0, made = 0;
@@ -250,18 +322,18 @@ function slideHash(s) {
 
 Object.assign(impls, {
   zlib: (ctx, b) => {
-    // pako's port of zlib (the chunk "pako", src/lazy.js): deflate, and inflate without the wasm one, loaded when first
-    // used.
+    // pako's port of zlib (the chunk "pako", src/lazy.js): crc32, and deflate and inflate without the wasm ones, loaded
+    // when first used.
     let I, D, ZStream, crc, messages;
     const pako = () => { if (!D) ({ inflate: I, deflate: D, ZStream, crc32: crc, messages } = lazy("pako")); };
     const NONE = 0, DEFLATE = 1, INFLATE = 2, GZIP = 3, GUNZIP = 4, DEFLATERAW = 5, INFLATERAW = 6, UNZIP = 7;
     const Z_OK = 0, Z_STREAM_END = 1, Z_NEED_DICT = 2, Z_BUF_ERROR = -5, Z_FINISH = 4;
     const codes = { 1: "Z_STREAM_END", 2: "Z_NEED_DICT", "-1": "Z_ERRNO", "-2": "Z_STREAM_ERROR", "-3": "Z_DATA_ERROR", "-4": "Z_MEM_ERROR", "-5": "Z_BUF_ERROR", "-6": "Z_VERSION_ERROR" };
     let ids = 7000;
-    const inflates = instances(ctx.host, () => {
-      if (typeof zlibInflateWasm !== "string" || ctx.host.wasmCodecs === false) return null;
-      const compile = () => new WebAssembly.Module(Uint8Array.from(atob(zlibInflateWasm), (c) => c.charCodeAt(0)));
-      return new WebAssembly.Instance(ctx.host.wasmModule?.("zlib-inflate", compile) ?? compile(), {}).exports;
+    const zlibs = instances(ctx.host, () => {
+      if (typeof zlibWasm !== "string" || ctx.host.wasmCodecs === false) return null;
+      const compile = () => new WebAssembly.Module(Uint8Array.from(atob(zlibWasm), (c) => c.charCodeAt(0)));
+      return new WebAssembly.Instance(ctx.host.wasmModule?.("zlib", compile) ?? compile(), {}).exports;
     });
     const u8 = (v) => (v instanceof Uint8Array ? v : new Uint8Array(v.buffer ?? v, v.byteOffset ?? 0, v.byteLength));
     // A stream's wasm state where nobody closes its handle (minizlib's end() does not: npm's tarballs) goes with
@@ -282,9 +354,9 @@ Object.assign(impls, {
         if (m === UNZIP) wb += 32;
         if (m === DEFLATERAW || m === INFLATERAW) wb = -wb;
         let err;
-        const x = !this.isDeflate() && inflates.open();
+        const x = zlibs.open();
         if (x) {
-          this.w = new WasmInflate(x, wb, inflates);
+          this.w = this.isDeflate() ? new WasmDeflate(x, level, wb, memLevel, strategy, m === GZIP ? undefined : this.dictionary, zlibs) : new WasmInflate(x, wb, zlibs);
           unclosed.register(this, this.w, this.w);
           err = this.w.initErr;
           if (err !== Z_OK) return this.fail(err, "Init error");
@@ -303,8 +375,8 @@ Object.assign(impls, {
       run(flush, input, inOff, inLen, out, outOff, outLen) {
         if (this.w) {
           const w = this.w, inp = input ? u8(input).subarray(inOff, inOff + inLen) : new Uint8Array(0), dst = u8(out).subarray(outOff, outOff + outLen);
-          let err = w.inflate(flush, inp, dst, this.mode === GUNZIP || this.mode === UNZIP);
-          if (this.mode !== INFLATERAW && err === Z_NEED_DICT && this.dictionary) {
+          let err = this.isDeflate() ? w.deflate(flush, inp, dst) : w.inflate(flush, inp, dst, this.mode === GUNZIP || this.mode === UNZIP);
+          if (!this.isDeflate() && this.mode !== INFLATERAW && err === Z_NEED_DICT && this.dictionary) {
             err = w.setDictionary(this.dictionary);
             if (err === Z_OK) err = w.inflate(flush, inp.subarray(inp.length - w.availIn), dst.subarray(dst.length - w.availOut), false);
             else if (err === -3) err = Z_NEED_DICT;
@@ -364,9 +436,11 @@ Object.assign(impls, {
           });
         });
       }
-      // zlib's deflateParams on pako's state (pako has none). node_zlib.cc's SetParams: deflate and deflate-raw only.
+      // node_zlib.cc's SetParams, deflate and deflate-raw only: zlib's deflateParams (WasmDeflate's), else on pako's state
+      // (pako has none).
       params(level, strategy) {
         if (this.mode !== DEFLATE && this.mode !== DEFLATERAW) return;
+        if (this.w) { const e = this.w.params(level, strategy); if (e !== Z_OK && e !== Z_BUF_ERROR) this.fail(e, "Failed to set parameters"); return; }
         const s = this.strm.state, kind = (l) => (l === 0 ? 0 : l <= 3 ? 1 : 2);
         if (level === -1) level = 6;
         if (!(level >= 0 && level <= 9) || !(strategy >= 0 && strategy <= 4)) return this.fail(-2, "Failed to set parameters");

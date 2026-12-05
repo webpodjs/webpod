@@ -52,7 +52,7 @@ version's.
 | Release asset | |
 |---|---|
 | `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`: the host process Worker (`dist/worker.js`, with Node's lib in `node-lib.json`), and a wasm program's (`dist/wasi-worker.js`, next to it). Packed, not published to npm: `npm install` the file |
-| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1) (`release.json`'s `npmTree`; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm and yarn run in the guest. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). On WebKit its npm keeps the packuments in its cache gzipped (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB, 91 MB so: `docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=1` does so in any browser, `=0` in none (`scripts/npm-patches.mjs`, appended to the tree by `build-assets.sh`) |
+| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1) (`release.json`'s `npmTree`; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm and yarn run in the guest. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). Its npm keeps the packuments in its cache compressed (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB): as zstd from 0.3.2, in every browser (115 MB; gzip where the page could not fetch `zstd.wasm`), gzipped on WebKit only in 0.3.1 (`docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`scripts/npm-patches.mjs`, appended to the tree by `build-assets.sh`) |
 | `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
 
 From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
@@ -617,6 +617,15 @@ The task that closes one updates this list when it is merged:
   responses have them serves it (`ELECTRON_MIRROR=https://cdn.npmmirror.com/binaries/electron/` with
   `ELECTRON_CUSTOM_DIR={{ version }}`), or a CORS proxy or relay route carries github.com and
   release-assets.githubusercontent.com.
+- A registry (or any server) that speaks HTTP/1.1 gets at most 6 connections at once from the browser's `fetch()`,
+  which host processes' and the guest's requests to it go through (the browsers' limit per host for HTTP/1.1, in
+  Chromium, Firefox and WebKit alike), where npm opens up to 15 and pnpm 16: an install's downloads from it queue in
+  the browser. Verdaccio as it is, a private registry behind a server without HTTP/2, any `http://` one (browsers
+  speak HTTP/2 over TLS only) are such; the public npm registry speaks HTTP/2, on which the requests share one
+  connection. Where such a registry's installs matter, serve it over HTTPS with HTTP/2 (a reverse proxy in front of
+  it: nginx's `http2`, Caddy). The network path itself adds a few milliseconds to a request (nuxt's install
+  from a registry 40 ms away over HTTP/2 took 37.6 s in Chromium, 47.5 s in WebKit, 32 to 34 s natively; each
+  response's head 44 to 52 ms in all three).
 - UDP: host processes' `dgram` sockets reach one another on the pod's loopback only (Differences, "UDP"). A
   datagram to any other address fails with `ENETUNREACH` (a browser sends no UDP; the first says so on stderr),
   multicast (`addMembership`) with `ENOSYS`, and the guest's UDP sockets are not reached, nor the other way

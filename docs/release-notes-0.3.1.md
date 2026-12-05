@@ -2,8 +2,7 @@
 
 > The GitHub release's summary and its known issues, against 0.3.0: everything is in `CHANGELOG.md`'s "v0.3.1"
 > section (`scripts/release/changelog.mjs`). Pods of 0.3.0 open on 0.3.1 and back, but for one opt-in (workspace
-> packs, below: `docs/upgrade-0.3.md`, "Workspace packs (opt-in, after 0.3.0)"). Draft: to be checked
-> against the release's CHANGELOG before the tag.
+> packs, below: `docs/upgrade-0.3.md`, "Workspace packs (opt-in, after 0.3.0)").
 
 ## Highlights
 
@@ -128,7 +127,22 @@ The other packages are 0.3.0's. `docs/tools.md`.
   file so. Workspace packs (above) are the opt-in for it. The image chunk cache keeps the room it takes, also when
   the quota is full (`ENOSPC` after an `rm`). An install can still come close to WebKit's 1 GB (electron-vite's
   template: 983 to 992 MB after it, in Linux WebKit); a host process whose wasm substitute cannot be fetched then runs
-  in the guest, slower.
+  in the guest, slower. gatsby's install comes to 920 to 993 MB there, and sharp 0.32's install script then fails at
+  times (2 runs in 5 on 0.3.1, 2 in 2 on 0.3.0).
+- **WebKit keeps a copy of every file written with `createWritable`** in its temporary directory: it writes the stream
+  into a temporary file (`FileSystemWritableStream-*`) and copies that over the file at the close, without deleting it.
+  On WebKit the FS Worker writes each new workspace file so, whole at its close (where `createWritable` is: not iOS 18),
+  and the chunks of the image chunk cache and of snapshots too. The copies are not in the origin's quota but take the
+  system's disk, as much as was written: in `/tmp` on Linux (GNOME Web, Playwright's WebKit) until it is cleaned or
+  the machine restarts, in the Networking process's temporary directory on macOS and iOS until the system cleans it
+  (macOS: files unused for three days; iOS: when it needs the room). A Mac after four days of gate runs had 186,046 of
+  them, 39 GB, its iOS 26 Simulator's Safari 68,631, 18 GB. A WebKit bug; deleting `/tmp/FileSystemWritableStream-*`
+  on Linux, or `$TMPDIR/com.apple.WebKit.Networking+com.apple.Safari/FileSystemWritableStream*` on macOS, while no
+  WebPod page is open gives the room back.
+- **Python's REPL in a terminal** (found after the release): `python` (Pyodide) and `python3.15` (CPython) do not
+  see the terminal as one, so without arguments they start no REPL: they read their input to the end (Ctrl-D) and run
+  it as a script. Ctrl-C ends CPython's; Pyodide's it does not reach, which waits for Ctrl-D. `python -i` gives
+  Pyodide's REPL (Ctrl-C at its prompt does nothing yet).
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
   its WebAssembly mode; **tool packages**: DuckDB runs one thread, PostgreSQL is PGlite (one backend), PHP has no

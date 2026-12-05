@@ -27,7 +27,8 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
    `node_modules` costs 1276 MB on iOS 18 against 211 MB of bytes, its npm cache 1475 MB against 631: **2.75 GB for
    an 841 MB install**; gatsby's `node_modules` (10954 objects past the inline budget) **11.9 GB for 442 MB**.
 4. Proposals, by gain for the effort:
-   - **npm's packuments kept gzipped in the persisted `$HOME`** (every browser; 0.3.1: WebKit only, §5.1): nuxt's npm
+   - **npm's packuments kept compressed in the persisted `$HOME`** (every browser, zstd, from 0.3.2; 0.3.1: gzip, WebKit
+     only, §5.1): nuxt's npm
      cache 629 → 154 MiB in a pod (Chromium), and the install that filled WebKit's 1 GB passes (648 MiB), the largest
      single gain, and a small change (§5.1).
    - **The data disk's chunk files presized** to `4 MiB - 1` (WebKit): a chunk written to its end, as most of ext4's
@@ -109,6 +110,27 @@ file, top-level (Linux, Playwright 1.65.1's Chromium and Firefox, WebKit 27.2):
   26.0's `createWritable` costs bytes, iOS 18.6 has none (its "writable" rows: "no createWritable"); nothing given back
   while the page lives, 0 once it is closed. Quota 39322 MiB top-level, 3932 MiB in a frame (a tenth, as Safari's).
   The numbers (iOS 18.6 4.4 times iOS 26.0's) are iOS 18 having no `createWritable`.
+- **`createWritable` with more than one `write()`**: WebKit counts each
+  write the file's size after it (a 100 KiB file in three writes: 260 KiB; a 64 MiB one in four of 16 MiB: 160 MiB)
+  until it measures the origin's files again, which it does before it refuses a request: as many files fit as in one
+  write each (Linux: 15 of 64 MiB in a quota of 1000 MiB, in writes of 4 MiB too), and Safari and iOS, whose quota is
+  tens of GB, raise it themselves (×4, no prompt). Only `estimate()` shows the count, until WebKit measures (Linux) or
+  while the page lives (Safari, iOS). One write of a large Blob costs WebKit's network process a copy of it, which it
+  keeps a while: a new 180 MiB file +283 MB on Safari, +548 on iOS 26 (in writes of 16 MiB +13, +21), a
+  64 MiB one through the FS Worker on Linux +233 (in writes of 16 MiB +138). So the FS Worker writes a new object
+  in one write up to 16 MiB, past it in writes of a quarter of it (16 to 64 MiB) with the rest first: counted at most
+  2.5 times its size up to 256 MiB. On Linux 15 files of 64 MiB fit a quota of 1000 MiB so in three runs out of three
+  (0.3.1: 14, 14, 15). Every stream also leaves a copy of the whole file in the browser's temporary directory however
+  many writes it has.
+- **A new file still open when the workspace syncs** (every second; aspen): it gets its object then,
+  with `createWritable` and the bytes so far, which the FS Worker keeps and writes whole again at the file's close
+  when they changed (until 0.3.2 its later bytes went through a sync access handle: 16 MiB + 4 KiB written across a
+  sync, 40 MiB of the estimate; 16 since). The page's `writeFile` says which write is the file's last, its close. A
+  file that changed at more than three syncs while open (a log) goes through a sync access handle, as one past the
+  bytes the FS Worker holds for creations (`BUFFERED_MAX`, 64 MiB) does past them: **a known limitation** where
+  `createWritable` is used, WebKit counting those bytes the next power of two above the file's last byte while its
+  handle is open (the FS Worker closes it at the file's close: a quota of 1000 MiB on Linux holds 9 new files of
+  100 MiB so, 7 with the handles left open).
 
 ## 3. Where an install's quota goes
 
@@ -174,6 +196,18 @@ processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`webpod-hom
 (0.3.1-rc.0 and rc.1) it made nuxt's install 12.5 s slower on Chromium, kit's 3.7 s; Chromium's and
 Firefox's quotas are not the tight ones. Level 1 halves its time; nuxt's packuments take 91 MB instead of 78
 (natively: the cache 156 MB instead of 143). `WEBPOD_NPM_PACKUMENT_GZIP=1` gzips them in any browser, `=0` in none.
+
+**0.3.2: zstd at level 1, in every browser**, under the packument's key with ` webpod-zstd` after it
+(the suffix is the format: 0.3.1's npm reads ` webpod-gzip` and the plain key only), its metadata `webpodZstd`. It costs
+an install little or nothing where gzip, even zlib's own deflate as wasm, costs 5 to 8 s: nuxt's
+in host-exec's harness (an in-memory workspace) 21.3 s instead of 23.2 not compressed in Chromium, 32.1 instead of 34.4
+in WebKit, 39.8 instead of 37.8 in Firefox (wasm gzip: 30.0, 41.5, 49.2; pako's: 38.4, 48.1, 67.7), again from its
+cache 16.4 s instead of 18.8 (Chromium); its 600 MB of packuments take 118 MB (gzip: 141), kit's 170 MB 39 (its
+install 4.7 s instead of 4.9 in Chromium, 7.1 instead of 7.0 in WebKit, 7.9 instead of 8.1 in Firefox). A lookup takes
+zstd's entry, then gzip's (0.3.1's), then the plain one; an invalidation (a PUT, a cached body's EINTEGRITY) removes
+all three. A process that has no zstd (its page could not fetch zstd.wasm, 482 KB, which host-exec fetches when it is
+first used) keeps them gzipped and does not look for zstd's. `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does.
+
 The options, as first listed and as measured:
 
 1. **Packuments not stored**: host processes' npm with make-fetch-happen's `cache: "no-store"` for registry metadata

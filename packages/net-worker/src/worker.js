@@ -381,12 +381,11 @@ async function pump(memory, fromEngine, toEngine) {
         continue;
       }
       rounds = 0;
+      // Until a frame, wake() (the sleep's end: no AbortController and abort event for each sleep, which took 10% of
+      // this Worker's busy time at 150 MB/s of host downloads), the watchdog or the stack's next timer (the
+      // sleep's bound: one timer, the wait's own).
       const d = pod.delay(performance.now());
-      const ctl = new AbortController();
-      wake = () => ctl.abort();
-      const timer = d >= 0 ? setTimeout(() => ctl.abort(), Math.max(0, Math.min(d, 1000))) : null;
-      await waitReadable(rx, { signal: ctl.signal, watchdogMs: idleWatchdogMs });
-      if (timer) clearTimeout(timer);
+      await waitReadable(rx, { watchdogMs: d >= 0 ? Math.max(0, Math.min(d, idleWatchdogMs)) : idleWatchdogMs, onSleep: (end) => (wake = end) });
       wake = null;
     }
   } catch (e) {

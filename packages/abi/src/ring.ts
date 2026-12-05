@@ -287,6 +287,11 @@ export interface WaitOptions {
   /** Upper bound on one sleep: WebKit can lose waitAsync wake-ups. Default 50 ms. */
   watchdogMs?: number;
   signal?: AbortSignal;
+  /**
+   * Called with what ends the sleep early, once it sleeps: a wake without an AbortController and its abort event for
+   * each sleep (the net Worker's pump sleeps and wakes thousands of times a second under load).
+   */
+  onSleep?: (end: () => void) => void;
 }
 
 type WaitAsync = (a: Int32Array, i: number, v: number, t?: number) => { async: boolean; value: Promise<string> | string };
@@ -390,6 +395,7 @@ async function waitWord(words: Int32Array, index: number, value: number, options
     }, ms);
     signal?.addEventListener("abort", end, { once: true });
     waiter?.sleepers.add(end);
+    options.onSleep?.(end);
   });
   if (timedOut && waiter && Atomics.load(words, index) !== value) {
     const byIndex = waiters.get(words);

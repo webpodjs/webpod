@@ -188,14 +188,23 @@ A second tab of a pod gets an in-memory data disk (the pod lock, docs/storage.md
   on it and ends the tab's 9P session when the tab goes, without a goodbye too (crash).
 - Takeover: the other tabs queue for the workspace lock. When the holder goes (closed or
   crashed), the next one opens the workspace from OPFS, goes on with its guest's 9P session and
-  serves the rest, which re-attach their own sessions to it. The holder sends each tab its 9P
-  session (fids, open files) at most every 300 ms after its 9P calls. So on a takeover:
-  - fids made in the last ~300 ms before it are unknown: the guest gets `EBADF` on them;
+  serves the rest, which re-attach their own sessions to it. Each tab keeps the fids of its
+  guest's session from the 9P requests it sends and their answers (`FidTracker`: `Tattach`,
+  `Twalk`, `Tlopen`, `Tlcreate`, `Tclunk`, `Tremove`, the xattr walks; the inode is the qid's
+  path); the holder sends each tab its session at most every 300 ms after its 9P calls, for what
+  the answers do not tell (the listing a `Treaddir` goes on with, an xattr transfer's bytes).
+  Until the push was all a takeover had, and fids made or clunked in its last ~300 ms were
+  `EBADF` (one the guest's dentry had, a number it used again). So on a takeover:
+  - a listing begun in the last ~300 ms before it is taken again from the directory (its
+    offsets the new one's), and so is one whose fid number had just opened the same directory
+    again (the push's older listing goes on: an entry may be missed or seen twice); an xattr
+    transfer then is `EBADF`;
   - files the old holder had not synced (it syncs every second) are lost, as when a single tab
     crashes, and so are the fids on them (`EBADF`); files unlinked while open in another tab
     may be gone;
   - calls in flight to the old holder fail with `EIO`, whether or not they ran (not retried:
-    a create could run twice).
+    a create could run twice); the guest gets that answer (until it got none, and its
+    `/workspace` stopped).
 - The tab that is not the holder cannot snapshot or restore the workspace (`EBUSY`): memory
   snapshots of its pod fail. Its durable writes and its flush when the page goes away have the
   holder sync.

@@ -16,36 +16,58 @@ every commit.
   `@webpodjs/tool-pyodide` 314.0.8-wp.2). Without the call nothing changes (a read goes on, as node's).
   `docs/host-exec.md`, "The signal word".
 
-- **Tool packages: pandoc**: `@webpodjs/tool-pandoc` 3.14.0 (`-wp.1`), pandoc 3.14 built from its tag for
-  wasm32-wasi by GHC's WebAssembly backend as pandoc's own wasm build is (its data files in the wasm), with Lua filters
-  and custom Lua writers (Lua's setjmp and longjmp on WebAssembly's legacy exception handling). Its output is pandoc
-  3.14's Linux release's in the recipe's 27 cases (Markdown, HTML, LaTeX, Typst, DocBook and the others; docx, ODT and
-  EPUB read back; templates, defaults files, citeproc, stdin), on Chromium, Firefox and WebKit. No PDF, executable
-  filters, network or server mode. 63 MB of wasm (17.5 MB to download): a small document takes 0.2–0.4 s a run, the
-  first run in a page 0.7–1.3 s more; it runs on the host only. Its complete source (GPL), with its 160 Haskell
-  packages and GHC's libraries and GMP, is in webpod-tool-sources. `scripts/tools` builds Haskell with GHC's WebAssembly toolchain
-  (`setup_ghc_wasm`, pinned), the dependencies a build plan's sdists in a local repository (`hackage.txt`).
-
-- **Workspace packs, opt-in: `workspace: { packs: true }`**: on WebKit, a file closed through 9P (by the
-  guest or a host process) that is past the inline limit and at most 256 KiB goes into a pack, a file of many such
-  files' contents, instead of an OPFS file of its own: WebKit charges every file a sync access handle wrote at least
-  1 MiB of the origin's quota, which without `createWritable` (iOS 18) is every object (40 files of 40000 bytes: 42 MiB
-  as objects, at most 6 MiB in a pack, 8 once each was written again). For the workspace and `webpod-home`; Chromium and
-  Firefox charge bytes and get no packs. A pod with a packed file can no longer be opened by a release without packs
-  (0.3.0 and before: `EIO: init: EIO: <pod>`, nothing in it changed, the new release opens it again; a tab of such a
-  release that takes the pod over from one of this release gets no answer): `workspace: { packs: false }` takes its
-  files out of the packs and the store back to the format those releases read (the FS Worker warns when it could
-  not). Exports and snapshots are the same either way. `docs/design/workspace-packs.md`, `docs/upgrade-0.3.md`.
-
-- **Tool packages: CPython's threads**: `@webpodjs/tool-cpython` 3.15.2-wp.3 is CPython's
-  wasm32-wasip1-threads build: `threading`, `queue`, `concurrent.futures`' thread pools, `socketserver`'s
-  `ThreadingMixIn` and `http.server`'s `ThreadingHTTPServer` (`python -m http.server`), a thread's sockets,
-  subprocesses and files the process's. A thread is a Worker of the process on its shared memory (50–80 ms to start,
-  about 5 MB of the page in Chromium); Ctrl-C and `kill` reach a script that waits in a join, a lock or a queue
-  (below). It needs host mode's `threads` (0.3.0's); with threads every file call goes through the process's Worker,
-  and WebKit starts it in about 0.8 s, 0.165 s more than wp.2 (Chromium and Firefox as before).
-
 ### Changed
+
+- **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
+  a file's fd at fds 0 to 2 (`fs.openSync("out.log", "a")`, a stream on it, `/dev/null`'s) made the process fall back
+  to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The
+  parent now writes what the child writes there into the file at the fd's offset, O_APPEND as the fd is (its own writes
+  and other children's at the same fd by turns, also once it closed its fd), feeds a stdin from the file from the offset
+  on and leaves the offset where the child stopped reading (a guest child's: where the feed got to); `/dev/null`'s fd
+  is `"ignore"`. A detached child (node's docs' long-running process: `{ detached: true, stdio: ["ignore", out, err] }`,
+  `unref()`) opens the files again at the parent's offset and goes on writing them once its parent is gone (its fds 0
+  to 2 those files: `process.stdout` a SyncWriteStream); one that runs in the guest or as wasm still makes its parent
+  fall back. A child that is not detached sees a pipe there, a guest child's stdout and stderr into one file keep each
+  its order but not the order between them, and a detached child's writes do not move its parent's offset
+  (`docs/host-exec.md`, "Stdio of files"). In a pod the long-running process's case took 1.7 to 2.0 s on the host, 30
+  to 45 s by the guest's node ( `stdio-file-diff`).
+
+- **Host processes' npm keeps its packuments as zstd, in every browser**: 0.3.1 kept them gzipped on
+  WebKit only, pako's gzip costing nuxt's install 11 s there and 13 to 25 s in Chromium and Firefox. They are
+  kept as zstd at level 1 now, in every browser, under cache keys of their own (` webpod-zstd`), which costs an install
+  little or nothing: nuxt's took 21.3 s instead of 23.2 not compressed in Chromium, 32.1 instead of 34.4 in WebKit, 39.8
+  instead of 37.8 in Firefox, again from its cache 16.4 s instead of 18.8 (Chromium); its 600 MB of packuments take
+  118 MB (gzipped: 141), kit's 170 MB 39 (host-exec's harness). 0.3.1's gzipped entries and those an npm without the
+  change kept are still read; a process whose page could not fetch zstd's wasm (482 KB, fetched when first used)
+  keeps them gzipped. `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`docs/design/opfs-quota.md` §5.1).
+
+- **Host processes: zlib's deflate is zlib's own, as wasm**: `zlib.deflate*`, `zlib.gzip*` and their streams
+  (npm's packuments where zstd is missing, vite build's gzip sizes, compression middleware) ran on pako, zlib's port to
+  JavaScript; they run on zlib 1.3.1's deflate compiled to wasm with its inflate (one module of 60 KB in `host-node.js`,
+  instead of 28 KB), at 2.3 times pako's speed (135 MB/s instead of 58 at level 1, 86 instead of 37 at level 6, in V8).
+  Gzipping nuxt's 600 MB of packuments added 5 s to its npm install instead of 13 in Chromium, 4.5 instead of 11 in
+  WebKit (where 0.3.1 does it), 7 instead of 25 in Firefox (host-exec's harness). A build of host-exec without the
+  wasm codecs (no clang for wasm32) still has pako.
+
+- **WebKit: a new file past 16 MiB goes to its object in a few writes**: `createWritable` gets it in
+  writes of a quarter of it (16 to 64 MiB, the rest first), not in one `Blob`, whose copy WebKit's network process
+  keeps a while: a 64 MiB file took 233 MB more of it on Linux in one write, 138 in four (a 180 MiB one on Safari 27.2
+  +283 MB and on iOS 26 +548 in one write, +13 and +21 in writes of 16 MiB: probes). WebKit counts each write
+  the file's size after it until it measures the origin's files again: `navigator.storage.estimate()` shows such a
+  file up to 2.5 times its size until then (Linux) or while the page lives (Safari, iOS, whose quota of tens of GB
+  grows by itself), and as many files fit as before (Linux, a quota of 1000 MiB: 15 of 64 MiB). As many
+  `createWritable` streams as before (the copies WebKit leaves in its temporary directory); the FS Worker's
+  workspace stats count their writes (`writableWrites`). A file past the 64 MiB the FS Worker holds for creations, or
+  one still open when the workspace syncs, still gets its object then and the rest of its bytes through a sync access
+  handle. `docs/design/opfs-quota.md` §2.
+
+- **The net Worker wakes for less**: its pump made an `AbortController` for each sleep and aborted it to
+  wake, which under load is thousands of times a second (a host process's message, a fetch's chunk): 10% of its busy
+  time in Chromium while host processes downloaded 150 MB/s. A sleep's end is handed over instead
+  (`@webpodjs/abi`'s `waitReadable` option `onSleep`), and the stack's next timer bounds the sleep's own watchdog: 120
+  documents of 20 KB to 8 MB (155 MB) through 16 sockets of a host process took 3% less time in Chromium, 6.5% in
+  WebKit, 8.5% in Firefox (median of 12 runs each, a server on the LAN). An install from a registry over the internet
+  does not see it: there the network path adds a few milliseconds to a request (`docs/host-exec.md`, Known gaps).
 
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
@@ -80,19 +102,111 @@ every commit.
   `npm run` of `node -e 0 && node -e 0` 0.48 s instead of 0.63, 0.46 instead of 0.77, 0.57 instead of 0.87.
   `WEBPOD_HOST_SH=0` in a process's environment: its `sh -c` in the guest.
 
-- **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
-  a file's fd at fds 0 to 2 (`fs.openSync("out.log", "a")`, a stream on it, `/dev/null`'s) made the process fall back
-  to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The
-  parent now writes what the child writes there into the file at the fd's offset, O_APPEND as the fd is (its own writes
-  and other children's at the same fd by turns, also once it closed its fd), feeds a stdin from the file from the offset
-  on and leaves the offset where the child stopped reading (a guest child's: where the feed got to); `/dev/null`'s fd
-  is `"ignore"`. A detached child (node's docs' long-running process: `{ detached: true, stdio: ["ignore", out, err] }`,
-  `unref()`) opens the files again at the parent's offset and goes on writing them once its parent is gone (its fds 0
-  to 2 those files: `process.stdout` a SyncWriteStream); one that runs in the guest or as wasm still makes its parent
-  fall back. A child that is not detached sees a pipe there, a guest child's stdout and stderr into one file keep each
-  its order but not the order between them, and a detached child's writes do not move its parent's offset
-  (`docs/host-exec.md`, "Stdio of files"). In a pod the long-running process's case took 1.7 to 2.0 s on the host, 30
-  to 45 s by the guest's node ( `stdio-file-diff`).
+### Fixed
+
+- **Host processes: a child has its parent's terminal**: the children of a process the guest's shell
+  started on a terminal have it at the fds 0 to 2 they inherit (`stdio: "inherit"`, `{ fd }` of one): a node child's
+  `isTTY`, size and resizes, a WASI program's `isatty` and wasix-lite's `tty_get`, their raw mode the terminal's. They
+  had pipes there, so python3.15 (`@webpodjs/tool-cpython`, its launcher's child) did not start its REPL. And a
+  wasix-lite tool's launcher passes the signals it gets to its command and ends as it does: Ctrl-C in python3.15's REPL
+  is a KeyboardInterrupt (it ended the launcher, and python with it).
+
+- **SDK: a pty's `TERM`**: `pod.spawn` with `pty` sets `TERM=xterm-256color` unless `env` has one (there
+  was none in the guest's terminal, nor in the host processes its shell starts).
+
+- **Host processes: a path with a trailing slash names a directory**: `stat("file/")`, `readlink`, `open`,
+  `existsSync`, `readFileSync` and the others took `file/` as `file` (and `lstat("link-to-dir/")` returned the link):
+  a trailing slash now means what it does on Linux, the last component a directory (a symlink to one followed; ENOTDIR
+  for anything else), `x/.` the directory itself, for node's fs and the WASI programs' path calls alike. Code that tells
+  a directory by `existsSync(p + "/")`, and glob libraries, got the wrong answer.
+
+- **Host processes: four differences from node fixed**: `node -p code -- x` had `--` in
+  `process.argv` (node's options after `-e` / `-p`'s code were taken for its arguments); SIGPIPE ended a node process
+  (its own `process.kill(process.pid, "SIGPIPE")`, its parent's or another process's kill), which node ignores, and the
+  guest's shim of one that did died by SIGTERM (it does by the signal its host process ended by now: SIGPIPE, SIGALRM,
+  a trap's SIGABRT); spawn's stdio of another of the parent's fds (`["ignore", "inherit", 1]`, a stream's fd, what
+  `2>&1` makes) had the child's own fd instead, its stderr at fd 2; and pnpm 12 colored what it wrote into a pipe or a
+  file, which its native executable does not (@pnpm/wasm's WASI has fds 0 to 2 a terminal: one that is none is a
+  socket to it now).
+
+- **A pod in two tabs: the other tab's guest goes on when the holder closes while it uses `/workspace`**: a 9P request of its guest in flight when the holder went (closed or crashed) fails with EIO, its answer gone
+  with the holder, but the FS Worker did not give the guest that answer: the request stayed unanswered and its 9P
+  device stopped with it, so the guest's `/workspace` waited for good (a dev server or an install in the second tab
+  when the first one was closed). The guest gets the EIO now, and its other requests go on.
+
+- **A pod in two tabs: no EBADF in the other tab's guest after a takeover**: the tab that takes the
+  workspace over went on with its guest's 9P session as the holder had last sent it, at most every 300 ms and not
+  after it was closed, so a file its guest had looked up in the last moments was EBADF there, and so was a fid number
+  it had clunked and used again (0.3.1-rc.1's upgrade check; a user's close of the holder tab, mostly). The tab keeps
+  its guest's fids itself now, from the requests it sends and their answers, and takes from the holder's last push
+  only what those do not tell (a listing being read, an xattr transfer); so does a tab that a new holder goes on with.
+
+- **WebKit: a new file still open when the workspace syncs is charged its size** (hazel; aspen found it): the FS Worker syncs the workspace every second, and a new file it found still open got its object then with
+  its bytes so far, the rest through a sync access handle, which WebKit charges the next power of two above the
+  file's last byte (16 MiB + 4 KiB written across a sync: 40 MiB of `estimate()`, 16 now). Such a file keeps its
+  bytes with the FS Worker and is written whole again with `createWritable` at its close (one that changed at more
+  than three syncs while open, a log, goes through a sync access handle as before). The page's `writeFile` says which
+  write is the file's last, which the FS Worker takes as its close: its object is written then, whole, not at the next
+  sync (a small one goes into a pack when packs are on); an older SDK sends no such flag (its files get their object
+  at a sync, kept, as above), and an older FS Worker ignores it. A new file past the 64 MiB the FS Worker holds for
+  creations still gets the rest of its bytes through a sync access handle, now closed at the file's close, which
+  WebKit counted the next power of two while open (Linux, a quota of 1000 MiB: 9 such files of 100 MiB fit, 7 before;
+  `docs/design/opfs-quota.md` §2).
+
+- **A chmod or chown in the workspace is a change**: a setattr that changed a file's
+  mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
+  script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
+  nothing. It is a modify event now, as Linux's `IN_ATTRIB` (node's `fs.watch` reports a change); a change of atime
+  alone still is not.
+
+- **WebKit: a killed wasm tool that computes stops**: WebKit's `Worker.terminate()` (Safari, iOS, WPE)
+  does not end a wasm loop that makes no call, nor one whose calls return, so a WASI or WASIX program killed while it
+  computed (a long jq, sqlite or CPython run, Ctrl-C in a terminal) kept a CPU core until the page was closed (0.3.0's
+  known issue). On WebKit a WASI program's module is now rewritten as it is compiled (once a page, `src/wasm-stop.js`):
+  each call of a function with loops counts their iterations, and every 4096 of them asks the runner whether the program
+  was stopped, which then ends it with a trap. A killed program spinning in a loop ends within 10 ms, and the page's CPU
+  use goes from a core to 0.03–0.05 (without the rewrite each killed one kept its core); hot loops are 2 to 10 % slower
+  (jq 3–5 %, CPython 2–9 %, ripgrep 5–7 %, sqlite 8–10 %), and a tool's first run on a page longer by the rewrite (in
+  WebKit 20 ms for jq's 1.5 MB, 85 ms for CPython's 13 MB, 0.3 s for 58 MB of wasm), which is compiled in place of the
+  module as it was. Not on Chromium and Firefox, which end such a Worker (Chromium after 2 s): `WEBPOD_WASM_STOP=0` in a
+  program's environment leaves it as it is, `=1` rewrites it there too (a kill then stops it at once on Chromium as
+  well).
+## v0.3.1 (2026-12-05)
+
+The summary, the highlights and the known issues are `docs/release-notes-0.3.1.md`; from 0.3.0 and back:
+`docs/upgrade-0.3.md`, "Workspace packs (opt-in, after 0.3.0)".
+### Added
+
+- **Tool packages: pandoc**: `@webpodjs/tool-pandoc` 3.14.0 (`-wp.1`), pandoc 3.14 built from its tag for
+  wasm32-wasi by GHC's WebAssembly backend as pandoc's own wasm build is (its data files in the wasm), with Lua filters
+  and custom Lua writers (Lua's setjmp and longjmp on WebAssembly's legacy exception handling). Its output is pandoc
+  3.14's Linux release's in the recipe's 27 cases (Markdown, HTML, LaTeX, Typst, DocBook and the others; docx, ODT and
+  EPUB read back; templates, defaults files, citeproc, stdin), on Chromium, Firefox and WebKit. No PDF, executable
+  filters, network or server mode. 63 MB of wasm (17.5 MB to download): a small document takes 0.2–0.4 s a run, the
+  first run in a page 0.7–1.3 s more; it runs on the host only. Its complete source (GPL), with its 160 Haskell
+  packages and GHC's libraries and GMP, is in webpod-tool-sources. `scripts/tools` builds Haskell with GHC's WebAssembly toolchain
+  (`setup_ghc_wasm`, pinned), the dependencies a build plan's sdists in a local repository (`hackage.txt`).
+
+- **Workspace packs, opt-in: `workspace: { packs: true }`**: on WebKit, a file closed through 9P (by the
+  guest or a host process) that is past the inline limit and at most 256 KiB goes into a pack, a file of many such
+  files' contents, instead of an OPFS file of its own: WebKit charges every file a sync access handle wrote at least
+  1 MiB of the origin's quota, which without `createWritable` (iOS 18) is every object (40 files of 40000 bytes: 42 MiB
+  as objects, at most 6 MiB in a pack, 8 once each was written again). For the workspace and `webpod-home`; Chromium and
+  Firefox charge bytes and get no packs. A pod with a packed file can no longer be opened by a release without packs
+  (0.3.0 and before: `EIO: init: EIO: <pod>`, nothing in it changed, the new release opens it again; a tab of such a
+  release that takes the pod over from one of this release gets no answer): `workspace: { packs: false }` takes its
+  files out of the packs and the store back to the format those releases read (the FS Worker warns when it could
+  not). Exports and snapshots are the same either way. `docs/design/workspace-packs.md`, `docs/upgrade-0.3.md`.
+
+- **Tool packages: CPython's threads**: `@webpodjs/tool-cpython` 3.15.2-wp.3 is CPython's
+  wasm32-wasip1-threads build: `threading`, `queue`, `concurrent.futures`' thread pools, `socketserver`'s
+  `ThreadingMixIn` and `http.server`'s `ThreadingHTTPServer` (`python -m http.server`), a thread's sockets,
+  subprocesses and files the process's. A thread is a Worker of the process on its shared memory (50–80 ms to start,
+  about 5 MB of the page in Chromium); Ctrl-C and `kill` reach a script that waits in a join, a lock or a queue
+  (below). It needs host mode's `threads` (0.3.0's); with threads every file call goes through the process's Worker,
+  and WebKit starts it in about 0.8 s, 0.165 s more than wp.2 (Chromium and Firefox as before).
+
+### Changed
 
 - **Host processes: sharp's own wasm build is compiled once a page**: sharp 0.33 and later load
   `@img/sharp-wasm32`, whose glue read and compiled its 9–11 MB module in every process that loaded sharp (and on WebKit
@@ -145,44 +259,6 @@ every commit.
   process's copy is 0.3.2's to look at again.
 
 ### Fixed
-
-- **Host processes: a child has its parent's terminal**: the children of a process the guest's shell
-  started on a terminal have it at the fds 0 to 2 they inherit (`stdio: "inherit"`, `{ fd }` of one): a node child's
-  `isTTY`, size and resizes, a WASI program's `isatty` and wasix-lite's `tty_get`, their raw mode the terminal's. They
-  had pipes there, so python3.15 (`@webpodjs/tool-cpython`, its launcher's child) did not start its REPL. And a
-  wasix-lite tool's launcher passes the signals it gets to its command and ends as it does: Ctrl-C in python3.15's REPL
-  is a KeyboardInterrupt (it ended the launcher, and python with it).
-
-- **SDK: a pty's `TERM`**: `pod.spawn` with `pty` sets `TERM=xterm-256color` unless `env` has one (there
-  was none in the guest's terminal, nor in the host processes its shell starts).
-
-- **Host processes: four differences from node fixed**: `node -p code -- x` had `--` in
-  `process.argv` (node's options after `-e` / `-p`'s code were taken for its arguments); SIGPIPE ended a node process
-  (its own `process.kill(process.pid, "SIGPIPE")`, its parent's or another process's kill), which node ignores, and the
-  guest's shim of one that did died by SIGTERM (it does by the signal its host process ended by now: SIGPIPE, SIGALRM,
-  a trap's SIGABRT); spawn's stdio of another of the parent's fds (`["ignore", "inherit", 1]`, a stream's fd, what
-  `2>&1` makes) had the child's own fd instead, its stderr at fd 2; and pnpm 12 colored what it wrote into a pipe or a
-  file, which its native executable does not (@pnpm/wasm's WASI has fds 0 to 2 a terminal: one that is none is a
-  socket to it now).
-
-- **A chmod or chown in the workspace is a change**: a setattr that changed a file's
-  mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
-  script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
-  nothing. It is a modify event now, as Linux's `IN_ATTRIB` (node's `fs.watch` reports a change); a change of atime
-  alone still is not.
-
-- **WebKit: a killed wasm tool that computes stops**: WebKit's `Worker.terminate()` (Safari, iOS, WPE)
-  does not end a wasm loop that makes no call, nor one whose calls return, so a WASI or WASIX program killed while it
-  computed (a long jq, sqlite or CPython run, Ctrl-C in a terminal) kept a CPU core until the page was closed (0.3.0's
-  known issue). On WebKit a WASI program's module is now rewritten as it is compiled (once a page, `src/wasm-stop.js`):
-  each call of a function with loops counts their iterations, and every 4096 of them asks the runner whether the program
-  was stopped, which then ends it with a trap. A killed program spinning in a loop ends within 10 ms, and the page's CPU
-  use goes from a core to 0.03–0.05 (without the rewrite each killed one kept its core); hot loops are 2 to 10 % slower
-  (jq 3–5 %, CPython 2–9 %, ripgrep 5–7 %, sqlite 8–10 %), and a tool's first run on a page longer by the rewrite (in
-  WebKit 20 ms for jq's 1.5 MB, 85 ms for CPython's 13 MB, 0.3 s for 58 MB of wasm), which is compiled in place of the
-  module as it was. Not on Chromium and Firefox, which end such a Worker (Chromium after 2 s): `WEBPOD_WASM_STOP=0` in a
-  program's environment leaves it as it is, `=1` rewrites it there too (a kill then stops it at once on Chromium as
-  well).
 
 - **WebKit: the FS Worker no longer makes gigabytes of garbage before it collects**: each message
   that carried the engine's memory (a `SharedArrayBuffer`, 1.7 GB with a 512 MB pod) made another object of it in the

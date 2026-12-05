@@ -18,7 +18,7 @@ No GPL component is included, and npm is not bundled (host processes read it fro
 | HdrHistogram_c (Node's `deps/histogram`), ported to JS in `src/impl-loop.js` (`HdrHistogram`: bucket layout, equivalent-value ranges, the percentile iterator) as `src/node_histogram.cc` uses it | `host-node.js` | CC0 1.0 or BSD-2-Clause, in `LICENSE.node` |
 | Node.js `lib/internal/fs/cp/cp.js`'s checks and error messages, which `fs.cpSync`'s binding in `src/impl-fs.js` follows | `host-node.js` | MIT, `LICENSE.node` |
 | pako 2.1.0, `lib/zlib/*` (a port of zlib) | `host-node.js` (`pakoZlib`) | MIT and zlib License, below |
-| zlib 1.3.1 (`inflate.c`, `inftrees.c`, `inffast.c`, `adler32.c`, `crc32.c`), compiled to wasm | `host-node.js` (`zlibInflateWasm`) | zlib License, below |
+| zlib 1.3.1 (`inflate.c`, `inftrees.c`, `inffast.c`, `adler32.c`, `crc32.c`, `deflate.c`, `trees.c`), compiled to wasm | `host-node.js` (`zlibWasm`) | zlib License, below |
 | SQLite 3.54.1, the official wasm build (`sqlite3.wasm` of @sqlite.org/sqlite-wasm 3.54.1-build1, as published) | `sqlite3.wasm` | public domain (SQLite's blessing; the package's wrapper JS, Apache-2.0, is not shipped) |
 | brotli 1.1.0 (`c/common`, `c/dec`, `c/enc`), compiled to wasm | `brotli.wasm` | MIT, below |
 | zstd 1.5.7 (`lib/common`, `lib/compress`, `lib/decompress`), compiled to wasm | `zstd.wasm` | BSD-3-Clause (zstd is dual-licensed BSD / GPLv2; used under BSD), below |

@@ -77,6 +77,37 @@ test("read, write (chunked and streamed), readdir, stat, errors", async () => {
   }
 });
 
+test("writeFile says which write is a file's last; the first six arguments are an older FS Worker's", async () => {
+  const { ws, fs, close } = setup();
+  try {
+    const calls = [];
+    const write = ws.write.bind(ws);
+    ws.write = async (...args) => {
+      calls.push([args[0], args[1], args[2].length, ...args.slice(3)]);
+      return write(...args);
+    };
+    const M = 1 << 20;
+    await fs.writeFile("/workspace/big", new Uint8Array(2.5 * M));
+    await fs.writeFile("/workspace/empty", new Uint8Array(0));
+    const enc = new TextEncoder();
+    const stream = new ReadableStream({ start(c) { c.enqueue(enc.encode("ab")); c.enqueue(new Uint8Array(0)); c.enqueue(enc.encode("cd")); c.close(); } });
+    await fs.writeFile("/workspace/s", stream, { mode: 0o600 });
+    // [path, offset, bytes, create, truncate, mode, last]: an FS Worker before takes the first six, as it did.
+    assert.deepEqual(calls, [
+      ["/workspace/big", 0, M, true, true, 0o644, false],
+      ["/workspace/big", M, M, true, false, 0o644, false],
+      ["/workspace/big", 2 * M, M / 2, true, false, 0o644, true],
+      ["/workspace/empty", 0, 0, true, true, 0o644, true],
+      ["/workspace/s", 0, 2, true, true, 0o600, false],
+      ["/workspace/s", 2, 2, true, false, 0o600, true],
+    ]);
+    assert.equal(await fs.readFile("/workspace/s", "utf8"), "abcd");
+    assert.equal((await fs.stat("/workspace/big")).size, 2.5 * M);
+  } finally {
+    close();
+  }
+});
+
 test("events: page changes go to onPageChanges, watchers filter by path", async () => {
   const page = [];
   const { fs, broadcast, close } = setup({ onPageChanges: (e) => page.push(...e) });

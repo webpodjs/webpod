@@ -87,7 +87,13 @@ Object.assign(impls, {
       if (s.startsWith("/")) return s;
       const out = [];
       for (const c of (ctx.host.cwd + "/" + s).split("/")) { if (!c || c === ".") continue; if (c === "..") out.pop(); else out.push(c); }
-      return "/" + out.join("/");
+      // (a trailing slash, or "/.", kept: the path names a directory then)
+      return "/" + out.join("/") + (out.length && s !== "." && /(?:^|\/)\.$/.test(s) ? "/." : out.length && s.endsWith("/") ? "/" : "");
+    };
+    // mkdir -p's path without a trailing slash (but for an end that is no directory, mkdirp's slash), in a batch or not.
+    const mkdirpOf = (path, mode, batch) => {
+      const p = abs(path), q = p.replace(/\/\.?$/, "") || "/", slow = (x) => mkdirp(x, mode, q !== p);
+      return batch ? vfs.begin("mkdirp", q, mode, slow) : slow(q);
     };
     const errors = () => ctx.requireBuiltin("internal/errors");
     const uvErr = (e, syscall, path, dest) => {
@@ -174,10 +180,11 @@ Object.assign(impls, {
     };
     const dirents = (path, encoding, withTypes) => direntsOf(vfs.readdir(abs(path)), encoding, withTypes);
     // libuv's MKDirpSync: the full path first, parents only on ENOENT (one call when the parent exists).
-    // Returns the first directory created, as node's mkdir({ recursive }) does.
-    const mkdirp = (p, mode) => {
+    // Returns the first directory created, as node's mkdir({ recursive }) does. slash: the path had a trailing one,
+    // which an end that is no directory makes ENOTDIR (node's stat of "file/" after the EEXIST).
+    const mkdirp = (p, mode, slash) => {
       try { vfs.mkdir(p, mode); return p; } catch (e) {
-        if (e.code === "EEXIST") { if (!vfs.knownDir?.(p) && !vfs.stat(p, true).isDir) throw Object.assign(new Error("EEXIST"), { code: "EEXIST", errno: -17 }); return undefined; }
+        if (e.code === "EEXIST") { if (!vfs.knownDir?.(p) && !vfs.stat(p, true).isDir) throw slash ? Object.assign(new Error("ENOTDIR"), { code: "ENOTDIR", errno: -20 }) : Object.assign(new Error("EEXIST"), { code: "EEXIST", errno: -17 }); return undefined; }
         if (e.code !== "ENOENT") throw e;
         const parent = p.slice(0, p.lastIndexOf("/")) || "/";
         if (parent === p) throw e;
@@ -268,8 +275,8 @@ Object.assign(impls, {
         : batched(req, "scandir", path, undefined, () => vfs.begin("readdir", abs(path)), (list) => direntsOf(list, encoding, withTypes)),
       // In a batch, in one round trip; mkdir -p falls back to libuv's order, the full path
       // first, then the parents on ENOENT.
-      mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(abs(path), mode) : vfs.mkdir(abs(path), mode)))
-        : batched(req, "mkdir", path, undefined, () => (recursive ? vfs.begin("mkdirp", abs(path), mode, (p) => mkdirp(p, mode)) : vfs.begin("mkdir", abs(path), mode)), (x) => (recursive ? x : undefined)),
+      mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirpOf(path, mode, false) : vfs.mkdir(abs(path), mode)))
+        : batched(req, "mkdir", path, undefined, () => (recursive ? mkdirpOf(path, mode, true) : vfs.begin("mkdir", abs(path), mode)), (x) => (recursive ? x : undefined)),
       // mkdtemp(3): the prefix and six random characters, relative to the cwd as given.
       mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = pathStr(prefix) + tempSuffix(); try { vfs.mkdir(abs(p), 0o700); return encName(p, enc); } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
       rmdir: (path, req) => call(req, "rmdir", path, undefined, () => vfs.rmdir(abs(path))),

@@ -176,17 +176,22 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
   async function writeChunks(path: string, chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, mode: number): Promise<void> {
     let offset = 0;
     let first = true;
+    // One part held back, so that the last goes with `last`: the FS Worker then takes the file as closed (a
+    // new one's object written whole, a small one packed; an FS Worker before it ignores the argument).
+    let held: Uint8Array | undefined;
+    const send = async (part: Uint8Array, last: boolean) => {
+      const len = part.length; // before the call, which transfers (detaches) its buffer
+      await call("write", path, offset, part, true, first, mode, last);
+      offset += len;
+      first = false;
+    };
     for await (const chunk of chunks) {
-      for (let i = 0; i < chunk.length || (first && chunk.length === 0); i += CHUNK) {
-        const part = chunk.slice(i, i + CHUNK); // a copy: its buffer is transferred (detached)
-        const len = part.length;
-        await call("write", path, offset, part, true, first, mode);
-        offset += len;
-        first = false;
-        if (chunk.length === 0) break;
+      for (let i = 0; i < chunk.length; i += CHUNK) {
+        if (held) await send(held, false);
+        held = chunk.slice(i, i + CHUNK); // a copy: its buffer is transferred (detached)
       }
     }
-    if (first) await call("write", path, 0, new Uint8Array(0), true, true, mode);
+    await send(held ?? new Uint8Array(0), true);
   }
 
   /** The workspace's contents and metadata to storage (an FS Worker without the op: as it syncs). */

@@ -5,7 +5,7 @@
 //                 { type: "events", events: [{ origin: "page" | "guest", type, path, dir? }], seq }
 //
 // ops map 1:1 onto WorkspaceFs methods: readFile(path), readAt(path, offset, len),
-// write(path, offset, data, create, truncate, mode), readdir(path), mkdir(path, recursive, mode),
+// write(path, offset, data, create, truncate, mode, last), readdir(path), mkdir(path, recursive, mode),
 // rm(path, recursive, force), stat(path, follow), rename(from, to), chmod(path, mode),
 // symlink(target, path), readlink(path), sync() (contents and metadata to storage: a durable
 // writeFile).
