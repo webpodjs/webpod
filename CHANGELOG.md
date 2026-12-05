@@ -77,14 +77,14 @@ every commit.
   to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The
   parent now writes what the child writes there into the file at the fd's offset, O_APPEND as the fd is (its own writes
   and other children's at the same fd by turns, also once it closed its fd), feeds a stdin from the file from the offset
-  on and leaves the offset where the child got to; `/dev/null`'s fd is `"ignore"`. A detached child (node's docs'
-  long-running process: `{ detached: true, stdio: ["ignore", out, err] }`, `unref()`) opens the files again at the
-  parent's offset and goes on writing them once its parent is gone (its fds 0 to 2 those files: `process.stdout` a
-  SyncWriteStream); one that runs in the guest or as wasm still makes its parent fall back. A child that is not
-  detached sees a pipe there, a guest child's stdout and stderr into one file keep each its order but not the order
-  between them, and a detached child's writes do not move its parent's offset (`docs/host-exec.md`, "Stdio of files").
-  In a pod the long-running process's case took 1.7 to 2.0 s on the host, 25 to 35 s by the guest's node
-  ( `stdio-file-diff`).
+  on and leaves the offset where the child stopped reading (a guest child's: where the feed got to); `/dev/null`'s fd
+  is `"ignore"`. A detached child (node's docs' long-running process: `{ detached: true, stdio: ["ignore", out, err] }`,
+  `unref()`) opens the files again at the parent's offset and goes on writing them once its parent is gone (its fds 0
+  to 2 those files: `process.stdout` a SyncWriteStream); one that runs in the guest or as wasm still makes its parent
+  fall back. A child that is not detached sees a pipe there, a guest child's stdout and stderr into one file keep each
+  its order but not the order between them, and a detached child's writes do not move its parent's offset
+  (`docs/host-exec.md`, "Stdio of files"). In a pod the long-running process's case took 1.7 to 2.0 s on the host, 25
+  to 35 s by the guest's node ( `stdio-file-diff`).
 
 - **Host processes: sharp's own wasm build is compiled once a page**: sharp 0.33 and later load
   `@img/sharp-wasm32`, whose glue read and compiled its 9–11 MB module in every process that loaded sharp (and on WebKit

@@ -445,10 +445,10 @@ let chain = Promise.resolve(), nextClient = 0;
   const spawnSync = (m, ctl) => {
     let ch = new MessageChannel(), done = false;
     const segs = [], chunks = [];
-    let stdin = m.stdin;
+    let stdin = m.stdin, fed = null;
     if ((m.runner === "node" || m.runner === "wasi") && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
       stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
-      const pw = new PipeWriter(stdin);
+      const pw = (fed = new PipeWriter(stdin));
       (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());
     }
     // A host child that falls back: again in the guest when it may (rerun), else exit 70 (as the SDK's controller).
@@ -457,7 +457,7 @@ let chain = Promise.resolve(), nextClient = 0;
       if (x.type === "fallback") {
         stop(kids.get(m.pid));
         kids.delete(m.pid);
-        if (x.rerun) { ch.port1.close(); ch = new MessageChannel(); ch.port1.onmessage = onReport; return guest({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv }, ch.port2); }
+        if (x.rerun) { fed = null; ch.port1.close(); ch = new MessageChannel(); ch.port1.onmessage = onReport; return guest({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv }, ch.port2); }
         const msg = te.encode("webpod: " + x.reason + "; this program needs regular node (WEBPOD_NODE=guest)\n");
         if (m.stdio[2] === "pipe" || m.stdio[2] === "inherit" || m.stdio[2]?.fd) { segs.push([m.stdio[2] === "pipe" ? 2 : -(m.stdio[2]?.fd ?? 2), msg.length]); chunks.push(msg); }
         return onReport({ data: { type: "exit", code: 70, signal: null } });
@@ -473,7 +473,8 @@ let chain = Promise.resolve(), nextClient = 0;
         ch.port1.close();
         stop(kids.get(m.pid));
         kids.delete(m.pid);
-        let json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs }));
+        // (what a host child left of its input in the pipe: a stdin file's offset, as the SDK's)
+        let json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs, ...(fed ? { stdinLeft: fed.cap - fed.free() } : {}) }));
         // As the SDK's: what does not fit in ctl (its most) is ENOBUFS, without the output.
         if (!ctlRoom(ctl, 4 + json.length + chunks.reduce((t, c) => t + c.length, 0))) {
           json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs: [], error: -105 }));

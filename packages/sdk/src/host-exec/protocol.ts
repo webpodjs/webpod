@@ -457,8 +457,10 @@ export interface SyncResult {
   signal: string | null;
   /** Negative errno (ENOBUFS, ETIMEDOUT, ENOENT), when it failed. */
   error?: number;
-  /** [kind, length]: kind 1 / 2 the pipes, -1 / -2 output the parent writes to its own fd. */
+  /** [kind, length]: kind 1 / 2 the pipes, -1 / -2 output the parent writes to its own fd (-n: its fd n). */
   segs: [number, number][];
+  /** A host child's input it did not read (what is still in its stdin pipe): the offset of a file the input was. */
+  stdinLeft?: number;
 }
 
 /** A WebAssembly.Memory alive in a host Worker (bytes; initial and maximum as its limits say, null where unknown). */

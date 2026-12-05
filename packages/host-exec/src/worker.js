@@ -918,6 +918,8 @@ async function boot(m) {
       if (exited) return;
       exited = true;
       for (const r of stdinWaits.splice(0)) r();
+      // (a host child's offset where it stopped reading: what it left in its pipe is not read; a guest child's, the feed's)
+      if (held?.feed && held.feed.at !== null && !guest && stdin) held.feed.at -= stdin.cap - stdin.free();
       dropFiles(held);
       children.delete(pid);
       childEnds.delete(pid);
@@ -1091,20 +1093,24 @@ async function boot(m) {
       return { pid: newPid(), status: 0, signal: null, output: [null, o.stdio[1] === "pipe" ? out : null, o.stdio[2] === "pipe" ? new Uint8Array(0) : null], error: undefined };
     }
     // stdin one of this process's files, its own fd 0 that is one too: the file from its offset on as the input
-    // (spawnSync's own input is not used then, as node's), the offset at its end (a child's that read it all).
+    // (spawnSync's own input is not used then, as node's), the offset then where the child stopped reading (a host
+    // child's: what it left in its pipe, the controller's stdinLeft; else the file's end).
     if (o.stdio[0] === "inherit" && fileFds.has(0)) o.stdio[0] = { fd: 0 };
+    let fileIn = null;
     if (o.stdio[0]?.fd !== undefined) {
-      const parts = [];
-      for (;;) {
+      const fd = o.stdio[0].fd, start = host.vfs.tell(fd) ?? 0, parts = [];
+      for (let at = start; ;) {
         const b = new Uint8Array(FEED_CHUNK);
         let n = 0;
-        try { n = host.vfs.read(o.stdio[0].fd, b, 0, b.length, -1); } catch {}
+        try { n = host.vfs.read(fd, b, 0, b.length, at); } catch {}
         if (!n) break;
         parts.push(b.subarray(0, n));
+        at += n;
       }
       const all = new Uint8Array(parts.reduce((t, x) => t + x.length, 0));
       let at = 0;
       for (const x of parts) { all.set(x, at); at += x.length; }
+      fileIn = { fd, end: start + all.length };
       o.input = all;
       o.stdio[0] = "pipe";
     }
@@ -1120,6 +1126,7 @@ async function boot(m) {
     const output = [null, o.stdio[1] === "pipe" ? [] : null, o.stdio[2] === "pipe" ? [] : null];
     let off = 4 + jl;
     for (const [k, n] of res.segs) { const b = u8.slice(off, off + n); off += n; if (k > 0) output[k].push(b); else host.writeFd(-k, b); }
+    if (fileIn) { try { host.vfs.seek(fileIn.fd, fileIn.end - (res.stdinLeft ?? 0)); } catch {} }
     const cat = (l) => { if (!l) return null; const b = new Uint8Array(l.reduce((t, x) => t + x.length, 0)); let p = 0; for (const x of l) { b.set(x, p); p += x.length; } return b; };
     return { pid: res.pid, status: res.status, signal: res.signal, output: output.map(cat), error: res.error };
   };
