@@ -169,8 +169,10 @@ pod booting from the same boot snapshot downloads only `boot.json`, the manifest
 state, and reads its RAM back from the store while the rest is imported (node image: 0.4 MB
 instead of 27.4 MB, 40 MB more storage instead of 81 MB; with 40 ms and 100 Mbit/s per request,
 its boot takes 1.8 s instead of 4.5-4.9 s in Chromium, 2.4 s instead of 3.2 s in WebKit; served
-locally, about the same). A chunk is written whole or not at all where `createWritable` exists
-(an empty file reads as absent); without it (iOS 18) a write cut short can leave part of one.
+locally, about the same). A chunk is written whole or not at all where `createWritable` is used
+(an empty file reads as absent); without it (iOS 18, and Safari and iOS since 0.3.2, whose streams
+each leave a copy of the file in the browser's temporary directory) it is one sync access
+handle write, emptied if it fails, and a write cut short can leave part of one.
 Every read verifies the chunk and deletes a corrupt one; a boot snapshot's import reads back the
 chunks the store had (RAM and data disk) and downloads the corrupt ones again, and
 `import-snapshot` writes them again. The pod's own `chunks/` of earlier versions stay readable and

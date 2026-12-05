@@ -136,6 +136,21 @@ every commit.
 
 ### Fixed
 
+- **Safari and iOS: no copy of each new file left in the browser's temporary directory** (aspen; otter found it): every `createWritable` stream, which the FS Worker used on WebKit for each new workspace file, image chunk
+  and snapshot chunk, leaves a copy of the whole file in the
+  browser's temporary directory, which WebKit never removes (macOS clears files unused for three days, iOS when it
+  needs the room): the team's Mac had 39 GB of them after four days of gates, its iOS 26 Simulator 18 GB (0.3.1's
+  known issue). Where `navigator.storage.estimate()` reports a quota of 2 GiB or more as the FS Worker starts (Safari
+  82 GB, iOS 41 GB, a tenth of it in a frame of another site, growing with the usage), every file now goes through a
+  sync access handle, which leaves none: WebKit measures the origin's files before it refuses a request, so the MiB a
+  file it grants such handles is no limit there (100,000 new files in a frame of another site on Safari, 60,000 on
+  iOS: no error). The estimate then counts those grants while the page lives (nuxt's 139 MB of files: about 1.1 GB),
+  so the FS Worker no longer takes a full estimate for a full origin there (a write WebKit refuses is still ENOSPC).
+  nuxt's files took 308 ms instead of 509 on Safari, 442 instead of 741 on iOS; a 512 MiB snapshot's chunks 580
+  instead of 1068 and 781 instead of 1474. Playwright's WebKit on Linux (1000 MiB, 100 MiB in such a frame) writes
+  them with `createWritable` as before, copies included. The FS Worker's init
+  log line says which (`WebKit's quota <n> MiB: new files...`). `docs/design/opfs-quota.md` §2.
+
 - **WebKit: a new file still open when the workspace syncs is charged its size** (hazel; aspen found it): the FS Worker syncs the workspace every second, and a new file it found still open got its object then with
   its bytes so far, the rest through a sync access handle, which WebKit charges the next power of two above the
   file's last byte (16 MiB + 4 KiB written across a sync: 40 MiB of `estimate()`, 16 now). Such a file keeps its
