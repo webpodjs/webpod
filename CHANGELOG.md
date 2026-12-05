@@ -124,6 +124,15 @@ every commit.
 
 ### Fixed
 
+- **Host processes: four differences from node fixed**: `node -p code -- x` had `--` in
+  `process.argv` (node's options after `-e` / `-p`'s code were taken for its arguments); SIGPIPE ended a node process
+  (its own `process.kill(process.pid, "SIGPIPE")`, its parent's or another process's kill), which node ignores, and the
+  guest's shim of one that did died by SIGTERM (it does by the signal its host process ended by now: SIGPIPE, SIGALRM,
+  a trap's SIGABRT); spawn's stdio of another of the parent's fds (`["ignore", "inherit", 1]`, a stream's fd, what
+  `2>&1` makes) had the child's own fd instead, its stderr at fd 2; and pnpm 12 colored what it wrote into a pipe or a
+  file, which its native executable does not (@pnpm/wasm's WASI has fds 0 to 2 a terminal: one that is none is a
+  socket to it now).
+
 - **A chmod or chown in the workspace is a change**: a setattr that changed a file's
   mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
   script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
