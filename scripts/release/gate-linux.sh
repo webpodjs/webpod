@@ -20,12 +20,13 @@
 #   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1)
 #   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
 #                and net Workers, SDK and host-exec; Pyodide staged for pyodide-pod (scripts/stage-pyodide.sh); every
-#                spec but nodefast's and those of their own items (tools-pod, preview-sandbox), and but the published
-#                boot snapshot case (bsnap)
+#                spec but nodefast's and those of their own items (tools-pod, yarn-pod, preview-sandbox), and but
+#                the published boot snapshot case (bsnap)
 #   nodefast     the specs that need node in the guest, node-fast as images/base: guest-arith, pod-tabs, header-bytes,
 #                host-exec (and -loops), pod-dns, host-listen, curl-pod and cpython-pod (those the tree has; their
 #                packages as tools-local's, staged by scripts/stage-tool.sh)
-#   tools-local  tools-pod.spec on tool tarballs: toolbuild's, else GATE_TOOLS', else npm's latest (the loop apart)
+#   tools-local  tools-pod.spec on tool tarballs: toolbuild's, else GATE_TOOLS', else npm's latest (the loop apart);
+# yarn-pod.spec, which needs the same node-fast and npm tree
 #   tools-npm    tools-pod.spec from registry.npmjs.org (WEBPOD_E2E_TOOLS_NPM=1): the published packages
 # loop tools-pod.spec's 1000 git rev-parse in a guest shell's loop
 #   bsnap        the published boot snapshot case: base's snapshot made again with --data 256 (webpod-build snapshot,
@@ -313,11 +314,11 @@ item_e2e() {
     tool_pkgs && sh "$e2e/scripts/stage-pyodide.sh" "$(ls "$out"/tool-pkgs/webpodjs-tool-pyodide-*.tgz)" "$out/roots/full" > "$out/stage-pyodide.log" 2>&1 \
       || { record e2e fail "staging Pyodide failed" "$out/stage-pyodide.log"; return; }
   fi
-  # (tools-pod and preview-sandbox: their own items)
+  # (tools-pod, yarn-pod and preview-sandbox: their own items)
   specs=
   for f in "$e2e"/tests/*.spec.ts; do
     n=$(basename "$f" .spec.ts)
-    case " $NODEFAST_SPECS tools-pod preview-sandbox " in *" $n "*) ;; *) specs="$specs tests/$n.spec.ts" ;; esac
+    case " $NODEFAST_SPECS tools-pod yarn-pod preview-sandbox " in *" $n "*) ;; *) specs="$specs tests/$n.spec.ts" ;; esac
   done
   # shellcheck disable=SC2086
   e2e_run e2e "$out/roots/full" -- $specs --grep-invert "published boot snapshot"
@@ -399,7 +400,10 @@ tools_from() { awk -v b="$out/toolbuild/out" -v g="${GATE_TOOLS:-}" '{ k = $2 ==
 item_tools_local() {
   stage_assets && use_assets_host_exec && tool_pkgs || { record tools-local fail "staging failed" "$out/stage-tools.log"; return; }
   note="packages: $(tools_from) (tool-pkgs/from.txt)"
-  e2e_run tools-local "$out/roots/full:$out/roots/tools" -- tests/tools-pod.spec.ts --grep-invert "1000 git rev-parse"
+  # yarn-pod needs the same roots: node-fast and the assets' npm tree, which has yarn 1
+  y=; [ -f "$e2e/tests/yarn-pod.spec.ts" ] && y=tests/yarn-pod.spec.ts
+  # shellcheck disable=SC2086
+  e2e_run tools-local "$out/roots/full:$out/roots/tools" -- tests/tools-pod.spec.ts $y --grep-invert "1000 git rev-parse"
 }
 
 item_tools_npm() {

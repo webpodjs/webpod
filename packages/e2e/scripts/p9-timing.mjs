@@ -49,7 +49,8 @@ async function run(name, rel, round) {
   try {
     const page = ctx.pages()[0] ?? (await ctx.newPage());
     const t0 = Date.now();
-    await page.goto(`http://127.0.0.1:${PORT}/upgrade.html?rel=${rel}&pod=p9-${rel}&boot=1`);
+    // (with the net Worker: base's boot snapshot has the network device, a pod without it boots cold)
+    await page.goto(`http://127.0.0.1:${PORT}/upgrade.html?rel=${rel}&pod=p9-${rel}&boot=1&net=1`);
     const ready = await page.evaluate(() => window.__ready);
     if (ready.error) throw new Error(ready.error + "\n" + (ready.log ?? "").slice(-1500));
     r.bootMs = Date.now() - t0;
