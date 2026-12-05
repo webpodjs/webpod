@@ -266,6 +266,24 @@ test('node image: a login shell has HOME and wpm\'s launchers on PATH', async ({
   }
 });
 
+//: a host process's stdout and stderr on one terminal come in the order it wrote them: the guest agent writes
+// both from one thread when they are one file (from a thread each they passed each other: python's prompt, on stderr,
+// before the result of the line before, on stdout).
+test('a host process\'s stdout and stderr on a terminal keep their order', async ({ page }) => {
+  skipUnless();
+  test.setTimeout(300_000);
+  await bootPod(page);
+  const out = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    const p = pod.spawn('sh', ['-l'], { cwd: '/workspace', pty: { cols: 120, rows: 40 } });
+    const w = p.stdin.getWriter();
+    await w.write(new TextEncoder().encode('node -e \'for (let i = 0; i < 400; i++) (i % 2 ? process.stderr : process.stdout).write(i + "\\n")\'; exit\n'));
+    const [o] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+    return o.replace(/\r\n/g, '\n');
+  });
+  expect(out).toContain('\n' + Array.from({ length: 400 }, (_, i) => i).join('\n') + '\n');
+});
+
 //: a tool's stdin piped from the guest's shell. The wasix-lite tools' launchers (git wp.2, curl, cpython wp.2) run
 // the wasm in a child process with the stdin they inherit; the guest's pipe comes when a reader asks for it (the shim's
 // stdin-want), which such a child did not: it waited for good. (wp.1's preview1 tools ran in the launcher's own process.)

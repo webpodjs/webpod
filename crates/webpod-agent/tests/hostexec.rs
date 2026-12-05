@@ -111,6 +111,26 @@ impl Fixture {
     }
 
     fn shim(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Child {
+        self.shim_to(
+            cwd,
+            args,
+            env,
+            Stdio::piped(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )
+    }
+
+    /// The same with these stdin, stdout and stderr.
+    fn shim_to(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> Child {
         Command::new(self.dir.join("bin/node"))
             .args(args)
             .current_dir(self.dir.join(cwd))
@@ -119,9 +139,9 @@ impl Fixture {
             .env("WEBPOD_AGENT_SYSROOT", self.dir.join("root"))
             .env_remove("NODE_OPTIONS")
             .envs(env.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .unwrap()
     }
@@ -228,6 +248,56 @@ fn runs_on_the_host_with_stdio_and_exit_code() {
     assert_eq!(status.code(), Some(7));
     assert_eq!(out, "hello\nbye\n");
     assert_eq!(err, "warn\n");
+}
+
+///: stdout and stderr that are one file (a terminal, `2>&1`) have one writer, in the order the
+/// host sent them (python's prompt on stderr after the result of the line before, on stdout); each
+/// stream's credit comes back as before.
+#[test]
+fn stdout_and_stderr_of_one_file_keep_their_order() {
+    let mut fx = Fixture::new("order", true);
+    let (mut r, w) = std::io::pipe().unwrap();
+    let child = fx.shim_to(
+        "ws",
+        &["app.js"],
+        &[],
+        Stdio::null(),
+        w.try_clone().unwrap().into(),
+        w.into(),
+    );
+    let id = fx.host_spawn().id;
+    fx.send(HostMsg::HostStarted { id });
+    let (mut want, mut sent) = (String::new(), [0u32; 2]);
+    for i in 0..400 {
+        let stream = [OutputStream::Stdout, OutputStream::Stderr][i % 2];
+        let data = format!("{i}\n");
+        want += &data;
+        sent[i % 2] += data.len() as u32;
+        fx.send(HostMsg::HostOutput {
+            id,
+            stream,
+            data: data.into(),
+        });
+    }
+    let mut acked = [0u32; 2];
+    while acked != sent {
+        match fx.recv() {
+            GuestMsg::HostOutputAck {
+                id: i,
+                stream,
+                bytes,
+            } if i == id => acked[stream as usize - 1] += bytes,
+            m => panic!("expected HostOutputAck, got {m:?}"),
+        }
+    }
+    fx.send(HostMsg::HostExited {
+        id,
+        status: ExitStatus::Code(0),
+    });
+    let mut got = String::new();
+    std::io::Read::read_to_string(&mut r, &mut got).unwrap();
+    assert_eq!(output(child).0.code(), Some(0));
+    assert_eq!(got, want);
 }
 
 #[test]

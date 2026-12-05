@@ -377,6 +377,16 @@ pub fn inherited_socket() -> Option<libc::c_int> {
     })
 }
 
+/// Whether fds `a` and `b` are one file (st_dev and st_ino: the same terminal, pipe or file).
+pub fn same_file(a: libc::c_int, b: libc::c_int) -> bool {
+    let id = |fd| {
+        // SAFETY: stat is plain old data; fstat fills it or fails.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
+    };
+    matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
+}
+
 pub fn isatty(fd: libc::c_int) -> bool {
     // SAFETY: plain syscall.
     unsafe { libc::isatty(fd) == 1 }
