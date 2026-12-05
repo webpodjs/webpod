@@ -119,8 +119,9 @@ tool_pkgs() {
   p=$out/tool-pkgs
   rm -rf "$p" && mkdir -p "$p" "$out/npm-tools"
   : > "$p/from.txt"
-  for t in "$here"/scripts/tools/*/tool.json; do
-    tool=$(basename "$(dirname "$t")")
+  # (tj: the shell's variables are global, and nodefast's loop that calls this has a t)
+  for tj in "$here"/scripts/tools/*/tool.json; do
+    tool=$(basename "$(dirname "$tj")")
     f= from=
     for d in "$out/toolbuild/out" "${GATE_TOOLS:-}" "$out/npm-tools"; do
       [ -n "$d" ] && f=$(ls "$d"/webpodjs-tool-"$tool"-[0-9]*.tgz 2>/dev/null | tail -1) && [ -n "$f" ] && from=$d && break
