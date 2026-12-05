@@ -667,8 +667,8 @@ async function run() {
   const wcWritable = wsPersistent && /AppleWebKit/.test(wcUa) && !/Chrome\/|Chromium\//.test(wcUa) && typeof FileSystemFileHandle.prototype.createWritable === "function";
   const wcStats = () => workspaceStats(wk);
   const wcUsage = async () => (await navigator.storage.estimate()).usage;
-  // The usage once it stopped moving (WebKit's createWritable writes a swap file first, which counts until it is moved
-  // over the file: read at once, a new file of 16 MiB showed 33.6 in a gate run).
+  // The usage once it stopped moving: read at once, a new file of 16 MiB + 4 KiB showed 33.6 MiB in a gate run (rc.3's,
+  // WebKit with a profile), 16 in every other; why is not known yet.
   const wcSettled = async () => {
     let last = await wcUsage();
     for (let i = 0; i < 20; i++) {
@@ -746,7 +746,7 @@ async function run() {
     if (!(hugeAfter?.creating > 0)) break;
     await new Promise((res) => setTimeout(res, 20));
   }
-  const hugeMade = { writable: hugeAfter?.writable - hugeBefore?.writable, syncCreated: hugeAfter?.syncCreated - hugeBefore?.syncCreated, MiB: +(((await wcSettled()) - hugeUsage0) / (1 << 20)).toFixed(2) };
+  const hugeMade = { writable: hugeAfter?.writable - hugeBefore?.writable, syncCreated: hugeAfter?.syncCreated - hugeBefore?.syncCreated, again: hugeAfter?.writableAgain - hugeBefore?.writableAgain, gaveUp: hugeAfter?.writableGaveUp - hugeBefore?.writableGaveUp, MiB: +(((await wcSettled()) - hugeUsage0) / (1 << 20)).toFixed(2) };
   check(wcWritable ? "WebKit: a new file of 16 MiB + 4 KiB is written with createWritable once closed, at its size in quota" : wsPersistent ? "a new file of 16 MiB or more gets its object through a sync access handle" : "a large new file of a workspace in memory reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/huge.bin"), hugeData) &&
     (wcWritable ? hugeMade.writable === 1 && hugeMade.syncCreated === 0 && hugeMade.MiB < 20 : wsPersistent ? hugeMade.writable === 0 && hugeMade.syncCreated === 1 : !(hugeMade.writable > 0) && !(hugeMade.syncCreated > 0)), hugeMade);
