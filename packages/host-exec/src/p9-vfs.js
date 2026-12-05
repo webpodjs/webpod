@@ -705,7 +705,7 @@ export class P9Vfs {
       // after (readFile): whether what it sent went with the fid the open took.
       if (after) after.took = !!got;
       const { fid, qid } = got || this.openSlow(path, flags, mode);
-      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), dir: !!(qid.type & QTDIR), path, ino: qid.path };
+      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), acc: flags & O.ACCMODE, dir: !!(qid.type & QTDIR), path, ino: qid.path };
       this.fds.set(fd, f);
       if (flags & O.TRUNC && !f.dir) this.inoChanged(f.ino);
       if (ahead && after.took && !f.dir) this.keepAhead(fd, f, ahead);
@@ -903,6 +903,11 @@ export class P9Vfs {
     }
     return buf.subarray(0, n);
   }
+  // An fd's offset and a new one, what opens its file again (its path, its access and O_APPEND): a child's stdio of one
+  // of the process's files (worker.js).
+  tell(fd) { const f = this.fd(fd); if (f.atEnd) { f.pos = this.getattr(f.fid).size; f.atEnd = false; } return f.pos; }
+  seek(fd, pos) { const f = this.fd(fd); f.pos = pos; f.atEnd = false; }
+  reopen(fd) { const f = this.fd(fd); return { path: f.path, flags: f.acc | (f.append ? O.APPEND : 0) }; }
   write(fd, buf, off, len, pos) {
     const f = this.fd(fd);
     // An append the server places: sent behind like an asynchronous write, its failure at close or fsync (npm's
@@ -1331,7 +1336,7 @@ export class MountVfs {
     }
     if (op === "close" || op === "fstat") {
       const f = this.fd(a[0]);
-      if (op === "close") this.fds.delete(a[0]);
+      if (op === "close") { this.fds.delete(a[0]); if (f.refs > 1) { f.refs--; return () => {}; } }
       return f.v.begin ? f.v.begin(op, f.inner) : () => f.v[op](f.inner);
     }
     return () => this[op](...a);
@@ -1353,7 +1358,13 @@ export class MountVfs {
   entryType(p) { return this.on(p, (v, p) => v.entryType?.(p)); }
   /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */
   readFile(p) { return this.on(p, (v, p) => (v.readFile && v.post && v.gen ? v.readFile(p) : null)); }
-  close(fd) { const f = this.fd(fd); this.fds.delete(fd); f.v.close(f.inner); }
+  close(fd) { const f = this.fd(fd); this.fds.delete(fd); if (f.refs > 1) f.refs--; else f.v.close(f.inner); }
+  /** dup(2): fd's open file at another fd (to: dup2's, which is not open), its offset the same; it closes with the last of them. */
+  dup(fd, to = this.nextFd++) { const f = this.fd(fd); f.refs = (f.refs ?? 1) + 1; this.fds.set(to, f); return to; }
+  /** An fd's offset, a new one, what opens its file again (P9Vfs.reopen): null where its mount has none. */
+  tell(fd) { const f = this.fd(fd); return f.v.tell ? f.v.tell(f.inner) : null; }
+  seek(fd, pos) { const f = this.fd(fd); f.v.seek?.(f.inner, pos); }
+  reopen(fd) { const f = this.fd(fd); return f.v.reopen ? f.v.reopen(f.inner) : null; }
   fstat(fd) { const f = this.fd(fd); return f.v.fstat(f.inner); }
   read(fd, ...a) { const f = this.fd(fd); return f.v.read(f.inner, ...a); }
   readAll(fd) { const f = this.fd(fd); return f.v.readAll(f.inner); }

@@ -94,6 +94,8 @@ export function roTree(buf, { execPath, onWrite }) {
     // TextDecoder and node's Buffer take no shared views: file data is copied out of a shared tree, and out of files
     // added on a SharedArrayBuffer (the controller's rootFiles: one copy for every process).
     readAll: (fd) => { const d = tree.get(fds.get(fd).path).data; return shared || d.buffer instanceof SharedArrayBuffer ? d.slice() : d; },
+    // (a child's stdio of one of its files: worker.js)
+    tell: (fd) => fds.get(fd).pos, seek: (fd, pos) => { fds.get(fd).pos = pos; }, reopen: (fd) => ({ path: fds.get(fd).path, flags: 0 }),
     readdir: (p) => {
       if (!dirs.has(p)) E(tree.has(p) ? "ENOTDIR" : "ENOENT", tree.has(p) ? -20 : -2);
       const pre = p === "/" ? "/" : p + "/", out = new Map();
