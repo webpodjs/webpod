@@ -167,7 +167,7 @@ const SHARES = {
   "webpod-home": { mountPoint: "/root", store: "webpod-home", mode: 0o700 },
   "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777, maxBytes: 512 << 20 },
 };
-/** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, syncing, hosts }. */
+/** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, hosts }. */
 const shares = new Map();
 let podId = "";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
@@ -202,32 +202,43 @@ const log = (level, text) => post({ type: "log", level, text });
 /** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */
 let constrainedHint;
 
+/** The longest wait before a store's periodic sync is tried again after it failed (ms). */
+const SYNC_RETRY_MAX_MS = 10000;
+
 /**
- * The workspace's periodic sync. One at a time: a sync that takes longer than the period (a full
- * origin, a slow disk) must not queue more of them ahead of the guest's requests. A failure
- * is logged when it changes, else once a minute.
+ * A store's periodic sync, every second (the workspace's, each share's): `sync()` of what `store()` returns. One at a
+ * time: a sync that takes longer than the period (a full origin, a slow disk) must not queue more of them ahead of the
+ * guest's requests. After a failure the next ones wait longer, 2 s, 4 s, 8 s, then 10 s, until one succeeds: on
+ * a full origin each makes the object it could not make again, a whole file's createWritable in WebKit (webpod-home's,
+ * a 64 MiB one, every second), ahead of the requests. A failure is logged when it changes, else once a minute,
+ * and so is the first success after it.
  */
-let syncing = false;
-let syncFailure = { text: "", at: 0 };
-function syncWorkspace() {
-  if (!workspace || syncing) return;
-  syncing = true;
-  workspace.sync().then(
-    () => {
-      if (syncFailure.text) log("info", "workspace sync: ok again");
-      syncFailure = { text: "", at: 0 };
-    },
-    (e) => {
-      const text = `workspace sync: ${e?.message ?? e}`;
-      const now = performance.now();
-      if (text !== syncFailure.text || now - syncFailure.at > 60000) {
-        const s = workspace?.contentStats?.();
-        const f = s?.failures;
-        log("warn", s ? `${text} (creating ${s.creating}, buffered ${s.buffered}${s.full ? ", out of space" : ""}; failed opens ${f.open} ${f.openLast}, writes ${f.write} ${f.writeLast})` : text);
-        syncFailure = { text, at: now };
-      }
-    },
-  ).finally(() => (syncing = false));
+function periodicSync(name, store) {
+  let busy = false, failure = { text: "", at: 0 }, wait = 0, next = 0;
+  return () => {
+    const s = store();
+    if (!s || busy || performance.now() < next) return;
+    busy = true;
+    s.sync().then(
+      () => {
+        if (failure.text) log("info", `${name} sync: ok again`);
+        failure = { text: "", at: 0 };
+        wait = next = 0;
+      },
+      (e) => {
+        const text = `${name} sync: ${e?.message ?? e}`;
+        const now = performance.now();
+        wait = Math.min(wait ? wait * 2 : 2000, SYNC_RETRY_MAX_MS);
+        next = now + wait;
+        if (text !== failure.text || now - failure.at > 60000) {
+          const c = s.contentStats?.();
+          const f = c?.failures;
+          log("warn", c ? `${text} (creating ${c.creating}, buffered ${c.buffered}${c.full ? ", out of space" : ""}; failed opens ${f.open} ${f.openLast}, writes ${f.write} ${f.writeLast}; retried until it succeeds)` : text);
+          failure = { text, at: now };
+        }
+      },
+    ).finally(() => (busy = false));
+  };
 }
 
 function isWebKit() {
@@ -643,7 +654,7 @@ async function onInit(m) {
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
     const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, syncing: false, hosts: new Map() });
+    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map() });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -671,23 +682,15 @@ async function onInit(m) {
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
     // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
-    setInterval(syncWorkspace, 1000);
+    setInterval(periodicSync("workspace", () => workspace), 1000);
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
   for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, mountPoint: sh.mountPoint });
   // Their events reach their host sessions after each request; what no session takes is dropped here.
   if (shares.size && !workspace) setInterval(flushEvents, 30);
-  // webpod-home's: one at a time (a sync on a full origin takes seconds; requests would queue behind more).
-  if ([...shares.values()].some((sh) => sh.store)) {
-    setInterval(() => {
-      for (const sh of shares.values()) {
-        if (!sh.store || !sh.fs || sh.syncing) continue;
-        sh.syncing = true;
-        sh.fs.sync().catch((e) => log("warn", `${sh.id} sync: ${e?.message ?? e}`)).finally(() => (sh.syncing = false));
-      }
-    }, 1000);
-  }
+  // webpod-home's (a share kept in OPFS), as the workspace's.
+  for (const sh of shares.values()) if (sh.store) setInterval(periodicSync(sh.id, () => sh.fs), 1000);
   if (isWebKit()) setInterval(() => performance.now() - lastActive < IDLE_GC_MS && (gcLitter = new ArrayBuffer(4096)), 1000);
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
   snapshots = storageStalled() ? null : await initStep("snapshots", () => SnapshotStore.open(m.podId)).catch((e) => {

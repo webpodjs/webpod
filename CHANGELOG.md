@@ -169,6 +169,15 @@ every commit.
 
 ### Fixed
 
+- **FS Worker: a full origin's periodic sync warns once and backs off**: webpod-home's (host
+  processes' `$HOME`), which fails while a file written as the origin filled up has no object, warned every second and
+  made that object again each time (a whole file's `createWritable` in WebKit, ahead of the share's requests) for as
+  long as the file stayed. It is now the workspace's: warned when its error changes, else once a minute, with the
+  store's counts, and tried again after 2, 4, 8, then every 10 s until it succeeds, which it says
+  (`webpod-home sync: ok again`). (The yarn 1 install in Linux WebKit that did not exit after its ENOSPC was waiting
+  for the responses it had paused, up to its `--network-timeout`, as native yarn 1 does: 70 to 170 s after the error
+  with the default 30 s.)
+
 - **Host processes: a 9P reply goes to its own request**: a host process's synchronous file call
   could take the reply of a clunk that a cached walk's callback sent while the call waited (the directory cache of a
   `mkdir`, once another process had changed the tree), and the call the clunk's reply: a walk read past it
