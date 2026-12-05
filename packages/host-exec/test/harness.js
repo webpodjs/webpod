@@ -180,7 +180,12 @@ let chain = Promise.resolve(), nextClient = 0;
       if (spec.thread) return;
       if (kids.get(spec.pid) === w) kids.delete(spec.pid);
       parents.delete(spec.pid);
-      for (const [pid, ppid] of [...parents]) if (ppid === spec.pid && !detachedKids.has(pid)) { stop(kids.get(pid)); kids.delete(pid); parents.delete(pid); }
+      // (a detached one is adopted, as by init: it ends by itself then, its Worker with it; at once if it did already)
+      for (const [pid, ppid] of [...parents]) {
+        if (ppid !== spec.pid) continue;
+        if (detachedKids.has(pid) && !kids.get(pid)?.detachedExit) { parents.set(pid, 1); continue; }
+        stop(kids.get(pid)); kids.delete(pid); parents.delete(pid);
+      }
     };
     // Its host socket on the net Worker: one per Worker, a thread's its own (as the SDK's controller has them).
     const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
@@ -194,6 +199,8 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "spawn") spawn({ ...m, parentWant: w.stdinWant }, m.port);
       else if (m.type === "spawnSync") spawnSync({ ...m, parentWant: w.stdinWant }, ctl);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
+      // A detached child's end (as the SDK's controller has it): its Worker goes with it once its parent is gone.
+      else if (m.type === "detached-exit") { w.detachedExit = true; if (parents.get(spec.pid) === 1) { stop(w); kids.delete(spec.pid); parents.delete(spec.pid); } }
       // No guest here: it has a shell in /bin and /usr/bin (what the guest emulation below answers for), nothing else.
       else if (m.type === "guest-which") answerCtl(ctl, { found: m.candidates.some((c) => /^\/(?:usr\/)?bin\/(?:sh|bash|dash)$/.test(c)) });
       // As the SDK's: a process here (its handler takes the signal, else it ends and its parent hears: child-exit), else
@@ -302,7 +309,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
