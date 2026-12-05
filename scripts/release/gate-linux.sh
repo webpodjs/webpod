@@ -169,8 +169,14 @@ item_tree() {
       && cargo build -q -p webpod-agent -p webpod-relay) > "$l/build.log" 2>&1 || { record tree fail "the build failed" "$l/build.log"; return; }
   fi
   ok=1
-  (cd "$here" && cargo test -q -p webpod-fs -p webpod-net -p webpod-agent) > "$l/cargo-test.log" 2>&1 || ok=
+  # (every crate's tests, a failure in one too)
+  (cd "$here" && cargo test -q --no-fail-fast -p webpod-fs -p webpod-net -p webpod-agent) > "$l/cargo-test.log" 2>&1 || ok=
   detail="cargo test $(grep -o 'test result: [a-zA-Z]*\. [0-9]* passed; [0-9]* failed' "$l/cargo-test.log" | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}')"
+  # SIGHUP ignored (the script run under nohup) is inherited by the agent's children: webpod-agent's
+  # children_get_default_signal_dispositions fails then (the agent resets only what pod-init's `&` ignores)
+  case $(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status 2>/dev/null) in
+    *[13579bdfBDF]) detail="$detail (SIGHUP is ignored here, nohup's: webpod-agent's children_get_default_signal_dispositions fails so; run the script without nohup, e.g. under setsid)" ;;
+  esac
   (cd "$here" && cargo clippy -q -p webpod-fs -p webpod-net -p webpod-agent --all-targets -- -D warnings && cargo clippy -q -p webpod-fs-wasm -p webpod-net-wasm --target wasm32-unknown-unknown -- -D warnings \
     && cargo fmt --check -p webpod-fs -p webpod-net -p webpod-agent) > "$l/clippy.log" 2>&1 && detail="$detail; clippy, fmt clean" || { ok=; detail="$detail; clippy or fmt not clean"; }
   for p in abi sdk host-exec; do
