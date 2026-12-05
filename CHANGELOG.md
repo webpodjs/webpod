@@ -114,10 +114,14 @@ every commit.
 - **SDK: a pty's `TERM`**: `pod.spawn` with `pty` sets `TERM=xterm-256color` unless `env` has one (there
   was none in the guest's terminal, nor in the host processes its shell starts).
 
-- **Tool packages: python3.15's REPL without PyREPL's warning**: `@webpodjs/tool-cpython` 3.15.2-wp.4
-  starts CPython's line REPL on a terminal at once; it said `warning: can't use pyrepl: No module named 'termios'`
-  first (WASI has no termios). Its standard library's `sitecustomize` sets `PYTHON_BASIC_REPL` for CPython's main only
-  (`os.putenv`: not in the program's `os.environ`), as `@webpodjs/tool-pyodide` does; one the environment has is kept.
+- **Tool packages: python3.15's REPL without PyREPL's warning; ^C in a computation**:
+  `@webpodjs/tool-cpython` 3.15.2-wp.4 starts CPython's line REPL on a terminal at once; it said `warning: can't use
+  pyrepl: No module named 'termios'` first (WASI has no termios). Its standard library's `sitecustomize` sets
+  `PYTHON_BASIC_REPL` for CPython's main only (`os.putenv`: not in the program's `os.environ`), as
+  `@webpodjs/tool-pyodide` does; one the environment has is kept. And ^C reaches a computation that makes no system
+  call of its own (`while True: pass`): wasix-lite's runner delivers a signal when a WASI call returns, and the eval
+  loop makes one (`sched_yield`, which does nothing there) every 1024 of its checks: a KeyboardInterrupt as CPython's
+  natively, for about 0.5 µs a call, 0.3–0.4% of a tight loop's time.
 
 - **A host process's stdout and stderr on one terminal keep their order**: the guest agent wrote a
   host process's stdout and its stderr to the shim's fds from a thread each, so where both are one file (a terminal,
