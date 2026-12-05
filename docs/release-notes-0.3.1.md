@@ -140,9 +140,9 @@ The other packages are 0.3.0's. `docs/tools.md`.
   on Linux, or `$TMPDIR/com.apple.WebKit.Networking+com.apple.Safari/FileSystemWritableStream*` on macOS, while no
   WebPod page is open gives the room back.
 - **Python's REPL in a terminal** (found after the release): `python` (Pyodide) and `python3.15` (CPython) do not
-  see the terminal as one, so without arguments they start no REPL: Pyodide's reads its input to the end (Ctrl-D) and
-  runs it as a script, Ctrl-C does not stop it; CPython's ends on Ctrl-C, but the terminal then takes no more input.
-  `python -i` gives Pyodide's REPL (Ctrl-C at its prompt does nothing yet).
+  see the terminal as one, so without arguments they start no REPL: they read their input to the end (Ctrl-D) and run
+  it as a script. Ctrl-C ends CPython's; Pyodide's it does not reach, which waits for Ctrl-D. `python -i` gives
+  Pyodide's REPL (Ctrl-C at its prompt does nothing yet).
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
   its WebAssembly mode; **tool packages**: DuckDB runs one thread, PostgreSQL is PGlite (one backend), PHP has no
