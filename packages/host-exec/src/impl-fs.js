@@ -87,8 +87,11 @@ Object.assign(impls, {
       if (s.startsWith("/")) return s;
       const out = [];
       for (const c of (ctx.host.cwd + "/" + s).split("/")) { if (!c || c === ".") continue; if (c === "..") out.pop(); else out.push(c); }
-      return "/" + out.join("/");
+      // (a trailing slash, or "/.", kept: the path names a directory then)
+      return "/" + out.join("/") + (out.length && s !== "." && /(?:^|\/)\.$/.test(s) ? "/." : out.length && s.endsWith("/") ? "/" : "");
     };
+    // mkdir -p's path: a trailing slash is nothing to it.
+    const noTrail = (p) => p.replace(/\/\.?$/, "") || "/";
     const errors = () => ctx.requireBuiltin("internal/errors");
     const uvErr = (e, syscall, path, dest) => {
       if (!e || typeof e.errno !== "number") return e;
@@ -265,8 +268,8 @@ Object.assign(impls, {
         : batched(req, "scandir", path, undefined, () => vfs.begin("readdir", abs(path)), (list) => direntsOf(list, encoding, withTypes)),
       // In a batch, in one round trip; mkdir -p falls back to libuv's order, the full path
       // first, then the parents on ENOENT.
-      mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(abs(path), mode) : vfs.mkdir(abs(path), mode)))
-        : batched(req, "mkdir", path, undefined, () => (recursive ? vfs.begin("mkdirp", abs(path), mode, (p) => mkdirp(p, mode)) : vfs.begin("mkdir", abs(path), mode)), (x) => (recursive ? x : undefined)),
+      mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(noTrail(abs(path)), mode) : vfs.mkdir(abs(path), mode)))
+        : batched(req, "mkdir", path, undefined, () => (recursive ? vfs.begin("mkdirp", noTrail(abs(path)), mode, (p) => mkdirp(p, mode)) : vfs.begin("mkdir", abs(path), mode)), (x) => (recursive ? x : undefined)),
       // mkdtemp(3): the prefix and six random characters, relative to the cwd as given.
       mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = pathStr(prefix) + tempSuffix(); try { vfs.mkdir(abs(p), 0o700); return encName(p, enc); } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
       rmdir: (path, req) => call(req, "rmdir", path, undefined, () => vfs.rmdir(abs(path))),

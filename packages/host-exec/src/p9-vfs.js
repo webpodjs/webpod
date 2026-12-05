@@ -1293,8 +1293,15 @@ const clean = (p) => {
   if (!UNCLEAN.test(p)) return p;
   const out = [];
   for (const c of p.split("/")) if (c && c !== "." && (c !== ".." || out.length)) out.push(c);
-  return "/" + out.join("/") + (out.length && /\/\.?$/.test(p) ? "/" : "");
+  return "/" + out.join("/") + (out.length && /\/\.$/.test(p) ? "/." : out.length && /\/$/.test(p) ? "/" : "");
 };
+// A path that ends with a slash names a directory: its last component must be one, a symlink to one
+// followed ("x/"), or the path is that directory itself ("x/."): { base, dot }, else null (the mount's root, or none).
+const trail = (p) => {
+  const dot = p.length > 2 && p.endsWith("/."), slash = !dot && p.length > 1 && p.endsWith("/");
+  return dot || slash ? { base: p.slice(0, dot ? -2 : -1) || "/", dot } : null;
+};
+const fail = (code, errno) => { throw { code, errno: -errno }; };
 
 /**
  * The mount table: longest prefix wins; fds are global; a P9Escape restarts the operation on the
@@ -1306,11 +1313,30 @@ export class MountVfs {
   find(path) { for (const m of this.mounts) if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; throw { code: "ENOENT", errno: -2 }; }
   on(path, f) { path = clean(path); for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = clean(e.path); } } throw { code: "ELOOP", errno: -40 }; }
   fd(fd) { const f = this.fds.get(fd); if (!f) throw { code: "EBADF", errno: -9 }; return f; }
-  stat(p, follow, list) { return this.on(p, (v, p) => v.stat(p, follow, list)); }
+  stat(p, follow, list) { const t = trail(clean(p)); return t ? this.dirOf(t) : this.on(p, (v, p) => v.stat(p, follow, list)); }
+  // ---- a path with a trailing slash (trail): what Linux does with each call, the checks here, the call on the
+  // base path then ----
+  /** The directory t names (its base followed): its stat; ENOTDIR for anything else, the stat's ENOENT for nothing. */
+  dirOf(t) { const st = this.stat(t.base, true); if (!st.isDir) fail("ENOTDIR", 20); return st; }
+  /** The lstat of p, or null for nothing there (ENOENT; another error is thrown). */
+  lstatOf(p) { try { return this.stat(p, false); } catch (e) { if (e?.code === "ENOENT") return null; throw e; } }
+  /** An open of t: with O_CREAT EISDIR (its parent there), else its directory, for reading only. */
+  openTrail(t, flags, mode, open) {
+    if (flags & O.CREAT) {
+      if (t.dot) this.dirOf(t);
+      else { const i = t.base.lastIndexOf("/"); if (i > 0) this.dirOf({ base: t.base.slice(0, i) }); }
+      fail("EISDIR", 21);
+    }
+    this.dirOf(t);
+    if ((flags & O.ACCMODE) !== O.RDONLY) fail("EISDIR", 21);
+    return open(t.base, flags & ~O.NOFOLLOW, mode);
+  }
   /** P9Vfs.begin across the mounts: a P9Escape (at begin or at finish) restarts the call one-phase. */
   begin(op, ...a) {
     if (op === "stat" || op === "open" || op === "mkdir" || op === "mkdirp" || op === "readdir") a[0] = clean(a[0]);
     else if (op === "rename") { a[0] = clean(a[0]); a[1] = clean(a[1]); }
+    // (a trailing slash: one-phase, its checks first)
+    if ((op === "stat" || op === "open" || op === "mkdir" || op === "readdir" || op === "rename") && (trail(a[0]) || (op === "rename" && trail(a[1])))) return () => this[op](...a);
     const two = (path, mk, retry) => {
       let fin;
       try { const v = this.find(path).vfs; fin = mk(v, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; return () => retry(e.path); }
@@ -1345,14 +1371,26 @@ export class MountVfs {
     one();
   }
   knownDir(p) { p = clean(p); try { return !!this.find(p).vfs.knownDir?.(p); } catch { return false; } }
-  access(p, m) { return this.on(p, (v, p) => v.access(p, m)); }
-  open(p, flags, mode) { return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
+  access(p, m) { const t = trail(clean(p)); if (t) { this.dirOf(t); p = t.base; } return this.on(p, (v, p) => v.access(p, m)); }
+  open(p, flags, mode) {
+    const t = trail(clean(p));
+    if (t) return this.openTrail(t, flags, mode, (b, f, m) => this.open(b, f, m));
+    return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; });
+  }
   /** open() for reading with a read-ahead where the mount has one (P9Vfs.openAhead). */
-  openAhead(p, flags) { return this.on(p, (v, p) => { const inner = v.openAhead ? v.openAhead(p, flags) : v.open(p, flags, 0o666); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
+  openAhead(p, flags) {
+    const t = trail(clean(p));
+    if (t) return this.openTrail(t, flags, 0o666, (b, f) => this.openAhead(b, f));
+    return this.on(p, (v, p) => { const inner = v.openAhead ? v.openAhead(p, flags) : v.open(p, flags, 0o666); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; });
+  }
   /** What p is, where its mount knows (P9Vfs.entryType): "file", "dir", null (nothing), else undefined. */
-  entryType(p) { return this.on(p, (v, p) => v.entryType?.(p)); }
+  entryType(p) {
+    const t = trail(clean(p));
+    if (t) { try { this.dirOf(t); return "dir"; } catch { return null; } }
+    return this.on(p, (v, p) => v.entryType?.(p));
+  }
   /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */
-  readFile(p) { return this.on(p, (v, p) => (v.readFile && v.post && v.gen ? v.readFile(p) : null)); }
+  readFile(p) { const t = trail(clean(p)); if (t) { this.dirOf(t); fail("EISDIR", 21); } return this.on(p, (v, p) => (v.readFile && v.post && v.gen ? v.readFile(p) : null)); }
   close(fd) { const f = this.fd(fd); this.fds.delete(fd); f.v.close(f.inner); }
   fstat(fd) { const f = this.fd(fd); return f.v.fstat(f.inner); }
   read(fd, ...a) { const f = this.fd(fd); return f.v.read(f.inner, ...a); }
@@ -1364,7 +1402,7 @@ export class MountVfs {
   futimes(fd, a, m) { const f = this.fd(fd); return f.v.futimes(f.inner, a, m); }
   ftruncate(fd, l) { const f = this.fd(fd); return f.v.ftruncate(f.inner, l); }
   fsync(fd) { const f = this.fd(fd); return f.v.fsync(f.inner); }
-  readdir(p) { return this.on(p, (v, p) => this.withMounts(p, v.readdir(p))); }
+  readdir(p) { const t = trail(clean(p)); if (t) { this.dirOf(t); p = t.base; } return this.on(p, (v, p) => this.withMounts(p, v.readdir(p))); }
   // A listing of p with the mount points directly below it ("/" was the read-only tree's usr alone, and a program
   // that walks the root, php-wasm's, found no workspace, tmp or dev).
   withMounts(p, list) {
@@ -1377,20 +1415,57 @@ export class MountVfs {
     }
     return list;
   }
-  mkdir(p, m) { return this.on(p, (v, p) => v.mkdir(p, m)); }
-  mknod(p, m, d) { return this.on(p, (v, p) => v.mknod(p, m, d)); }
-  rmdir(p) { return this.on(p, (v, p) => v.rmdir(p)); }
-  unlink(p) { return this.on(p, (v, p) => v.unlink(p)); }
-  readlink(p) { return this.on(p, (v, p) => v.readlink(p)); }
-  symlink(t, p) { return this.on(p, (v, p) => v.symlink(t, p)); }
-  realpath(p) { return this.on(p, (v, p) => v.realpath(p)); }
-  chmod(p, m) { return this.on(p, (v, p) => v.chmod(p, m)); }
-  chown(p, u, g, f) { return this.on(p, (v, p) => v.chown(p, u, g, f)); }
-  utimes(p, a, m, f) { return this.on(p, (v, p) => v.utimes(p, a, m, f)); }
-  rename(a, b) { a = clean(a); b = clean(b); const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.rename(a, b); }
-  link(a, b) { a = clean(a); b = clean(b); const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.link(a, b); }
+  // (a name made with a trailing slash: there already, EEXIST; nothing, ENOENT but mkdir's, which makes it)
+  mkdir(p, m) {
+    const t = trail(clean(p));
+    if (t) { if (t.dot) { this.dirOf(t); fail("EEXIST", 17); } if (this.lstatOf(t.base)) fail("EEXIST", 17); p = t.base; }
+    return this.on(p, (v, p) => v.mkdir(p, m));
+  }
+  mknod(p, m, d) { const t = trail(clean(p)); if (t) { if (t.dot) this.dirOf(t); else if (!this.lstatOf(t.base)) fail("ENOENT", 2); fail("EEXIST", 17); } return this.on(p, (v, p) => v.mknod(p, m, d)); }
+  // (rmdir and unlink do not follow a symlink at the base: one there is ENOTDIR)
+  rmdir(p) {
+    const t = trail(clean(p));
+    if (t) { if (t.dot) { this.dirOf(t); fail("EINVAL", 22); } if (!this.stat(t.base, false).isDir) fail("ENOTDIR", 20); p = t.base; }
+    return this.on(p, (v, p) => v.rmdir(p));
+  }
+  unlink(p) {
+    const t = trail(clean(p));
+    if (t) { if (t.dot) { this.dirOf(t); fail("EISDIR", 21); } if (this.stat(t.base, false).isDir) fail("EISDIR", 21); fail("ENOTDIR", 20); }
+    return this.on(p, (v, p) => v.unlink(p));
+  }
+  readlink(p) { const t = trail(clean(p)); if (t) { this.dirOf(t); fail("EINVAL", 22); } return this.on(p, (v, p) => v.readlink(p)); }
+  symlink(target, p) { const t = trail(clean(p)); if (t) { if (t.dot) this.dirOf(t); else if (!this.lstatOf(t.base)) fail("ENOENT", 2); fail("EEXIST", 17); } return this.on(p, (v, p) => v.symlink(target, p)); }
+  realpath(p) { const t = trail(clean(p)); if (t) { this.dirOf(t); p = t.base; } return this.on(p, (v, p) => v.realpath(p)); }
+  chmod(p, m) { const t = trail(clean(p)); if (t) { this.dirOf(t); p = t.base; } return this.on(p, (v, p) => v.chmod(p, m)); }
+  chown(p, u, g, f) { const t = trail(clean(p)); if (t) { this.dirOf(t); p = t.base; f = true; } return this.on(p, (v, p) => v.chown(p, u, g, f)); }
+  utimes(p, a, m, f) { const t = trail(clean(p)); if (t) { this.dirOf(t); p = t.base; f = true; } return this.on(p, (v, p) => v.utimes(p, a, m, f)); }
+  rename(a, b) {
+    a = clean(a); b = clean(b);
+    const ta = trail(a), tb = trail(b);
+    if (ta || tb) {
+      // (a directory itself, x/.: EBUSY; a slash: a directory, not a symlink to one, on either side)
+      if (ta?.dot || tb?.dot) { if (ta?.dot) this.dirOf(ta); if (tb?.dot) this.dirOf(tb); fail("EBUSY", 16); }
+      if (ta) { if (!this.stat(ta.base, false).isDir) fail("ENOTDIR", 20); a = ta.base; }
+      if (tb) { const to = this.lstatOf(tb.base); if ((to && !to.isDir) || !this.stat(a, false).isDir) fail("ENOTDIR", 20); b = tb.base; }
+    }
+    const va = this.find(a).vfs;
+    if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 };
+    return va.rename(a, b);
+  }
+  link(a, b) {
+    a = clean(a); b = clean(b);
+    const ta = trail(a), tb = trail(b);
+    if (ta) { this.dirOf(ta); fail("EPERM", 1); }
+    if (tb) { if (tb.dot) this.dirOf(tb); else if (!this.lstatOf(tb.base)) fail("ENOENT", 2); fail("EEXIST", 17); }
+    const va = this.find(a).vfs;
+    if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 };
+    return va.link(a, b);
+  }
   copyFile(a, b, mode) {
     a = clean(a); b = clean(b);
+    const ta = trail(a), tb = trail(b);
+    if (ta) { this.dirOf(ta); fail("EISDIR", 21); }
+    if (tb) this.openTrail(tb, 1 | O.CREAT, 0o666, () => {});
     const va = this.find(a).vfs;
     if (va === this.find(b).vfs) return va.copyFile(a, b, mode);
     const src = this.open(a, 0);

@@ -106,6 +106,12 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a path with a trailing slash names a directory**: `stat("file/")`, `readlink`, `open`,
+  `existsSync`, `readFileSync` and the others took `file/` as `file` (and `lstat("link-to-dir/")` returned the link):
+  a trailing slash now means what it does on Linux, the last component a directory (a symlink to one followed; ENOTDIR
+  for anything else), `x/.` the directory itself, for node's fs and the WASI programs' path calls alike. Code that tells
+  a directory by `existsSync(p + "/")`, and glob libraries, got the wrong answer.
+
 - **WebKit: a killed wasm tool that computes stops**: WebKit's `Worker.terminate()` (Safari, iOS, WPE)
   does not end a wasm loop that makes no call, nor one whose calls return, so a WASI or WASIX program killed while it
   computed (a long jq, sqlite or CPython run, Ctrl-C in a terminal) kept a CPU core until the page was closed (0.3.0's
