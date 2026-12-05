@@ -46,6 +46,19 @@ impl VolumeLock {
         }
     }
 
+    /// Takes the exclusive lock `name`, waiting for it `ms` at most: `None` then (a lock granted
+    /// after that is released at once).
+    pub async fn acquire_within(name: &str, ms: u32) -> Result<Option<VolumeLock>> {
+        let abandoned = Rc::new(Cell::new(false));
+        match within(ms, Self::request(name, false, &abandoned)).await {
+            Some(r) => r,
+            None => {
+                abandoned.set(true);
+                Ok(None)
+            }
+        }
+    }
+
     /// Takes the exclusive lock `name`, waiting until the context holding it releases it (or
     /// ends): a tab taking over the workspace from another.
     pub async fn acquire(name: &str) -> Result<VolumeLock> {
