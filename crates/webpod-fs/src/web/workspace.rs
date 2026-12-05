@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use js_sys::{AsyncIterator, Function, Promise, Reflect};
@@ -9,7 +9,7 @@ use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemS
 
 use super::chunk_cache::{file, made, make_subdir, subdir};
 use super::js::{
-    await_promise, js_err, no_space, no_space_if_full, sleep_ms, storage, storage_stalled,
+    await_promise, js_err, no_space, no_space_if_full, sleep_ms, storage, storage_stalled, within,
     writable_create, write_whole_from,
 };
 use super::room;
@@ -148,6 +148,13 @@ pub const CREATING_MAX: usize = 16;
 pub const BUFFERED_MAX: usize = 64 << 20;
 /// Evicted handles closed per task.
 const CLOSE_BATCH: usize = 8;
+/// Unlinked files' objects removed at once in the background: each removal takes the
+/// Worker's time from the requests (Firefox: an unlink of a file with an object answered in 0.7 ms
+/// with one remover, 0.9 with two, 2.0 with eight; 6.9 removed at once).
+const REMOVERS: usize = 2;
+/// How long a write that found the origin full waits for the removals queued (ms; thousands take
+/// longer in Firefox).
+const DRAIN_MS: u32 = 5_000;
 /// Evicted handles left for the closer at most; older ones are closed at once. Safari fails
 /// `createSyncAccessHandle` with "I/O error" when npm left a few hundred waiting.
 const CLOSING_MAX: usize = 16;
@@ -193,6 +200,15 @@ impl Creating {
     }
 }
 
+/// A removal started: an attempt running, or else a retry waiting; those waiting for the
+/// attempt. `seq` tells it from a later removal of the same inode's object (once this one was
+/// cancelled, see [`OpfsContent::unremoved`]).
+struct Removal {
+    running: bool,
+    seq: u64,
+    waiters: Vec<Function>,
+}
+
 struct Background {
     creating: HashMap<Ino, Creating>,
     queue: VecDeque<Ino>,
@@ -219,6 +235,14 @@ struct Background {
     writable_kept: u32,
     /// Objects created through a sync access handle.
     sync_created: u32,
+    /// Objects to remove (unlinked files': in the background), with the handles the store
+    /// had on each; the removals started and not done; the tasks removing ([`REMOVERS`] at most)
+    /// and those waiting for them to be done ([`made_room`]).
+    removing: BTreeMap<Ino, u32>,
+    removals: HashMap<Ino, Removal>,
+    removal_seq: u64,
+    removers: usize,
+    drained: Vec<Function>,
     /// Evicted handles to close (an object reopened meanwhile takes its handle back).
     closing: VecDeque<(Ino, FileSystemSyncAccessHandle)>,
     closer: bool,
@@ -286,6 +310,11 @@ impl Default for Background {
             writable_writes: 0,
             writable_kept: 0,
             sync_created: 0,
+            removing: BTreeMap::new(),
+            removals: HashMap::new(),
+            removal_seq: 0,
+            removers: 0,
+            drained: Vec::new(),
             closing: VecDeque::new(),
             closer: false,
             dropped: false,
@@ -310,6 +339,8 @@ pub struct ContentStats {
     /// Handles of created objects not in the LRU yet, and evicted handles not closed yet.
     pub created: usize,
     pub closing: usize,
+    /// Objects of unlinked files still to be removed.
+    pub removing: usize,
     /// Objects created with `createWritable` (written again / given a sync access handle after
     /// all, see [`OpfsContent`]; their streams' `write()` calls; kept after a flush while open)
     /// and through a sync access handle.
@@ -392,6 +423,16 @@ enum Made {
 /// `createWritable` writes of an object whose bytes keep changing meanwhile, before it gets a sync
 /// access handle instead.
 const WRITABLE_ROUNDS: usize = 3;
+
+/// After an ENOSPC: whether room was made to try again, by the removals of objects queued or
+/// running (an unlinked file's room comes back once its object is gone; [`DRAIN_MS`] at
+/// most) or by the image chunk cache.
+async fn made_room(bg: &Rc<RefCell<Background>>, need: usize) -> bool {
+    let removed = within(DRAIN_MS, Background::drain(bg))
+        .await
+        .unwrap_or(true);
+    room::make_room(need).await || removed
+}
 
 /// Records a failed write to an object, as ENOSPC when the origin is full.
 async fn write_failed(bg: &Rc<RefCell<Background>>, e: Error) -> Error {
@@ -593,11 +634,11 @@ impl Background {
                     (f.write, f.write_last.clone())
                 };
                 let mut res = create().await;
-                // A full origin: again once the image chunk cache has given way; the failure
-                // it then makes up for is not counted.
+                // A full origin: again once room was made; the failure it then makes
+                // up for is not counted.
                 if matches!(res, Err(Error::NoSpace(_))) {
                     let len = bg.borrow().creating.get(&ino).map_or(0, |c| c.data.len());
-                    if room::make_room(len).await {
+                    if made_room(&bg, len).await {
                         res = create().await;
                         if res.is_ok() {
                             let f = &mut bg.borrow_mut().failures;
@@ -616,6 +657,7 @@ impl Background {
                     return;
                 };
                 let waiters = std::mem::take(&mut c.waiters);
+                let mut remove = false;
                 match res {
                     Ok(made) if c.removed => {
                         if let Made::Handle(h) = made {
@@ -623,27 +665,8 @@ impl Background {
                         }
                         b.full = false;
                         b.buffered -= c.data.len();
-                        let d = dir2.clone();
-                        let bg2 = bg.clone();
-                        spawn_local(async move {
-                            for (i, ms) in [0, 20, 200, 2000].into_iter().enumerate() {
-                                sleep_ms(ms).await;
-                                match remove_entry(&d, ino).await {
-                                    Ok(()) => {
-                                        if i > 0 {
-                                            bg2.borrow_mut().failures.remove_retried += 1;
-                                        }
-                                        return;
-                                    }
-                                    Err(e) => {
-                                        let f = &mut bg2.borrow_mut().failures;
-                                        f.remove += 1;
-                                        f.remove_last = error_name(&e);
-                                        f.remove_last_handles = 0;
-                                    }
-                                }
-                            }
-                        });
+                        b.removing.insert(ino, 0);
+                        remove = true;
                     }
                     Ok(Made::Handle(h)) if b.dropped => {
                         let _ = h.flush();
@@ -707,12 +730,155 @@ impl Background {
                 if evict {
                     Self::schedule_close(&bg);
                 }
+                if remove {
+                    Self::start_removals(&bg, &dir2);
+                }
                 for w in waiters {
                     let _ = w.call0(&JsValue::NULL);
                 }
                 Self::pump(&bg, &dir2);
             });
         }
+    }
+
+    /// Removes the queued objects, [`REMOVERS`] at a time. Stops once the store is dropped: what is
+    /// left is collected on the next open, like any orphan (another tab may hold the volume then).
+    fn start_removals(this: &Rc<RefCell<Self>>, dir: &FileSystemDirectoryHandle) {
+        loop {
+            {
+                let mut b = this.borrow_mut();
+                if b.removers >= REMOVERS || b.removing.is_empty() || b.dropped {
+                    return;
+                }
+                b.removers += 1;
+            }
+            let (bg, dir) = (this.clone(), dir.clone());
+            spawn_local(async move {
+                loop {
+                    let next = {
+                        let mut b = bg.borrow_mut();
+                        loop {
+                            if b.dropped {
+                                break None;
+                            }
+                            match b.removing.pop_first() {
+                                // Being removed already: an attempt running, or a retry waiting.
+                                Some((ino, _)) if b.removals.contains_key(&ino) => {}
+                                Some((ino, handles)) => {
+                                    b.removal_seq += 1;
+                                    let seq = b.removal_seq;
+                                    let r = Removal {
+                                        running: true,
+                                        seq,
+                                        waiters: Vec::new(),
+                                    };
+                                    b.removals.insert(ino, r);
+                                    break Some((ino, handles, seq));
+                                }
+                                None => break None,
+                            }
+                        }
+                    };
+                    let Some((ino, handles, seq)) = next else {
+                        let drained = {
+                            let mut b = bg.borrow_mut();
+                            b.removers -= 1;
+                            if b.removers == 0 {
+                                std::mem::take(&mut b.drained)
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        for w in drained {
+                            let _ = w.call0(&JsValue::NULL);
+                        }
+                        return;
+                    };
+                    let r = remove_entry(&dir, ino).await;
+                    if let Err(e) = &r {
+                        let f = &mut bg.borrow_mut().failures;
+                        f.remove += 1;
+                        f.remove_last = error_name(e);
+                        f.remove_last_handles = handles;
+                    }
+                    if !Self::attempted(&bg, ino, seq, r.is_ok()) {
+                        Self::retry_removal(&bg, &dir, ino, seq);
+                    }
+                }
+            });
+        }
+    }
+
+    /// After an attempt of removal `seq` of `ino`'s object: done (`ok`), or to be retried unless
+    /// it was cancelled meanwhile (the object made again); whether it is done.
+    fn attempted(this: &Rc<RefCell<Self>>, ino: Ino, seq: u64, ok: bool) -> bool {
+        let (done, waiters) = {
+            let mut b = this.borrow_mut();
+            match b.removals.get_mut(&ino).filter(|r| r.seq == seq) {
+                Some(r) if !ok => {
+                    r.running = false;
+                    (false, std::mem::take(&mut r.waiters))
+                }
+                Some(_) => (true, b.removals.remove(&ino).expect("present").waiters),
+                None => (true, Vec::new()),
+            }
+        };
+        for w in waiters {
+            let _ = w.call0(&JsValue::NULL);
+        }
+        done
+    }
+
+    /// WebKit refuses to remove a file whose sync access handle was closed just now (Safari 27.2:
+    /// unlink failed with EIO): again a moment later, unless the object is made again
+    /// meanwhile ([`OpfsContent::unremoved`]); one still left is collected on the next open, like
+    /// any orphan.
+    fn retry_removal(
+        this: &Rc<RefCell<Self>>,
+        dir: &FileSystemDirectoryHandle,
+        ino: Ino,
+        seq: u64,
+    ) {
+        let (bg, dir) = (this.clone(), dir.clone());
+        spawn_local(async move {
+            for ms in [20, 200, 2000] {
+                sleep_ms(ms).await;
+                {
+                    let mut b = bg.borrow_mut();
+                    if b.dropped {
+                        return;
+                    }
+                    // Cancelled meanwhile: a later removal of the inode's object is not this one's.
+                    let Some(r) = b.removals.get_mut(&ino).filter(|r| r.seq == seq) else {
+                        return;
+                    };
+                    r.running = true;
+                }
+                let ok = remove_entry(&dir, ino).await.is_ok();
+                if ok {
+                    bg.borrow_mut().failures.remove_retried += 1;
+                }
+                if Self::attempted(&bg, ino, seq, ok) {
+                    return;
+                }
+            }
+            Self::attempted(&bg, ino, seq, true);
+        });
+    }
+
+    /// Waits for the removals queued or running: whether there were any.
+    async fn drain(this: &Rc<RefCell<Self>>) -> bool {
+        let p = {
+            let mut b = this.borrow_mut();
+            if b.dropped || (b.removing.is_empty() && b.removers == 0) {
+                return false;
+            }
+            let (p, f) = signal();
+            b.drained.push(f);
+            p
+        };
+        let _ = JsFuture::from(p).await;
+        true
     }
 
     /// Closes the oldest evicted handles at once beyond [`CLOSING_MAX`].
@@ -797,6 +963,40 @@ impl OpfsContent {
             + b.closing.iter().filter(|(n, _)| *n == ino).count()) as u32
     }
 
+    /// Before `ino`'s object is made or opened again (an inode's bytes spilled, packed and unpacked,
+    /// restored; an orphan's number given again after an open): its removal still queued is done
+    /// now, a running one waited for, and one waiting to be retried is not retried anymore (a new
+    /// object starts empty).
+    async fn unremoved(&mut self, ino: Ino) {
+        loop {
+            let p = {
+                let mut b = self.bg.borrow_mut();
+                match b.removals.get_mut(&ino) {
+                    Some(r) if r.running => {
+                        let (p, f) = signal();
+                        r.waiters.push(f);
+                        p
+                    }
+                    Some(_) => {
+                        b.removals.remove(&ino);
+                        break;
+                    }
+                    None => break,
+                }
+            };
+            let _ = JsFuture::from(p).await;
+        }
+        let Some(handles) = self.bg.borrow_mut().removing.remove(&ino) else {
+            return;
+        };
+        if let Err(e) = remove_entry(&self.dir, ino).await {
+            let f = &mut self.bg.borrow_mut().failures;
+            f.remove += 1;
+            f.remove_last = error_name(&e);
+            f.remove_last_handles = handles;
+        }
+    }
+
     /// Bytes held for objects being created before writes wait ([`BUFFERED_MAX`] by default).
     pub fn set_buffered_max(&mut self, bytes: usize) {
         self.bg.borrow_mut().buffered_max = bytes;
@@ -817,6 +1017,7 @@ impl OpfsContent {
             kept: b.creating.values().filter(|c| c.made_as_is()).count(),
             created: b.created.len(),
             closing: b.closing.len(),
+            removing: b.removing.len() + b.removals.len(),
             writable: b.writable,
             writable_again: b.writable_again,
             writable_gave_up: b.writable_gave_up,
@@ -874,6 +1075,7 @@ impl OpfsContent {
         let h = match taken {
             Some(h) => h,
             None => {
+                self.unremoved(ino).await;
                 match open_retrying(&self.dir, &ino.to_string(), create, &self.bg, OPEN_RETRIES)
                     .await?
                 {
@@ -1027,6 +1229,7 @@ impl ContentStore for OpfsContent {
         if self.bg.borrow().creating.contains_key(&ino) {
             return Ok(());
         }
+        self.unremoved(ino).await;
         // A full origin: made at once instead of in the background, so that the create gets
         // the ENOSPC and no bytes are held for an object that cannot be made.
         if self.bg.borrow().full {
@@ -1145,8 +1348,8 @@ impl ContentStore for OpfsContent {
             offset,
             data,
         );
-        // A full origin: again once the image chunk cache has given way.
-        if matches!(written, Err(Error::NoSpace(_))) && room::make_room(data.len()).await {
+        // A full origin: again once room was made.
+        if matches!(written, Err(Error::NoSpace(_))) && made_room(&self.bg, data.len()).await {
             written = write_at(
                 made(self.handle(ino, true).await?, &ino.to_string())?,
                 offset,
@@ -1207,30 +1410,14 @@ impl ContentStore for OpfsContent {
                 }
             }
         }
+        // The inode is gone from the metadata already (logged): the unlink stands, and its object
+        // goes in the background (removeEntry took 0.7 ms in Chromium and WebKit, 6.9 ms in
+        // Firefox, for each file a rm -rf removes); one the page left before it was removed is
+        // collected on the next open, like any orphan.
         let handles = self.handles_on(ino);
         self.close_handle(ino);
-        if let Err(e) = remove_entry(&self.dir, ino).await {
-            {
-                let f = &mut self.bg.borrow_mut().failures;
-                f.remove += 1;
-                f.remove_last = error_name(&e);
-                f.remove_last_handles = handles;
-            }
-            // WebKit refuses to remove a file whose sync access handle was closed just now
-            // (Safari 27.2: unlink failed with EIO). The inode is gone from the metadata
-            // already, so the unlink stands: retry in the background; an object still left is
-            // collected on the next open, like any orphan.
-            let (dir, bg) = (self.dir.clone(), self.bg.clone());
-            spawn_local(async move {
-                for ms in [20, 200, 2000] {
-                    sleep_ms(ms).await;
-                    if remove_entry(&dir, ino).await.is_ok() {
-                        bg.borrow_mut().failures.remove_retried += 1;
-                        return;
-                    }
-                }
-            });
-        }
+        self.bg.borrow_mut().removing.insert(ino, handles);
+        Background::start_removals(&self.bg, &self.dir);
         Ok(())
     }
 
@@ -1388,8 +1575,8 @@ impl ContentStore for OpfsContent {
     async fn pack_write(&mut self, n: u32, offset: u64, data: &[u8]) -> Result<()> {
         let h = self.packs()?.handle(n).await?;
         let mut r = write_at(&h, offset, data);
-        // A full origin: again once the image chunk cache has given way.
-        if matches!(r, Err(Error::NoSpace(_))) && room::make_room(data.len()).await {
+        // A full origin: again once room was made.
+        if matches!(r, Err(Error::NoSpace(_))) && made_room(&self.bg, data.len()).await {
             r = write_at(&h, offset, data);
         }
         match r {
