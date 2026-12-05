@@ -423,8 +423,10 @@ export const MODULE_COMPAT = [
 ];
 
 // ES modules loaded with an edit (impl-esm.js textOf), as MODULE_COMPAT's: test on the module's path, from replaced
-// by to. (A module of 64 KB and more is kept rewritten in the rewrite cache, by its file: an edit of one goes with a
-// new ESM_REWRITE_VERSION.) Not with WEBPOD_COMPAT=0.
+// by to. Not with WEBPOD_COMPAT=0. (A module of 64 KB and more is kept rewritten in the rewrite cache, by its file, under
+// a key that has neither these edits nor WEBPOD_COMPAT: an edit of one would need a new ESM_REWRITE_VERSION and
+// WEBPOD_COMPAT in that key, else a process with WEBPOD_COMPAT=0 gets the edited rewrite, or one without it the
+// unedited one. @pnpm/wasm's run.mjs has 6 KB.)
 // @pnpm/wasm (pnpm 12 in host mode): its runtime reads and compiles its 58 MB pnpm.wasm in every process that
 //     runs pnpm, 0.2 s to read it and 0.1 s (Chromium) to 0.5 s (WebKit) to compile it, a third of a pnpm install's
 // time when the store has what it needs. It gets the page's shared Module of that file instead
