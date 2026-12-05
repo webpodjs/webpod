@@ -355,10 +355,10 @@ index 9923805..ba2c28e 100644
        [xxlimited],
        [xxlimited_35],
 diff --git a/Include/internal/pycore_emscripten_signal.h b/Include/internal/pycore_emscripten_signal.h
-index 754193e..e10475b 100644
+index 754193e..c1feeca 100644
 --- a/Include/internal/pycore_emscripten_signal.h
 +++ b/Include/internal/pycore_emscripten_signal.h
-@@ -20,11 +20,30 @@ _Py_CheckEmscriptenSignalsPeriodically(void);
+@@ -20,11 +20,36 @@ _Py_CheckEmscriptenSignalsPeriodically(void);
  extern int Py_EMSCRIPTEN_SIGNAL_HANDLING;
  extern int _Py_emscripten_signal_clock;
  
@@ -366,11 +366,17 @@ index 754193e..e10475b 100644
 +
 +/* webpod's wasix-lite build: its runner delivers a signal to the program (its __wasm_signal) when a WASI call returns,
 +   so the eval loop makes one now and then, as Pyodide's looks at its signal buffer: sched_yield, which does nothing
-+   there. A computation that makes no call of its own sees a ^C then (scripts/tools/cpython/wasi.patch). */
++   there. A computation that makes no call of its own sees a ^C then (scripts/tools/cpython/wasi.patch). Each thread
++   counts its own checks. */
 +#include <sched.h>
 +
 +#define _Py_WASI_SIGNAL_INTERVAL 1024
-+extern int _Py_wasi_signal_clock;
++#ifdef _Py_thread_local
++#  define _Py_WASI_SIGNAL_CLOCK _Py_thread_local int
++#else
++#  define _Py_WASI_SIGNAL_CLOCK int
++#endif
++extern _Py_WASI_SIGNAL_CLOCK _Py_wasi_signal_clock;
 +
 +#define _Py_CHECK_EMSCRIPTEN_SIGNALS_PERIODICALLY() \
 +    do { \
@@ -391,7 +397,7 @@ index 754193e..e10475b 100644
  
  #endif // ndef Py_EMSCRIPTEN_SIGNAL_H
 diff --git a/Python/ceval.c b/Python/ceval.c
-index ce397c1..e554cd3 100644
+index ce397c1..5c803a5 100644
 --- a/Python/ceval.c
 +++ b/Python/ceval.c
 @@ -7,6 +7,11 @@
@@ -399,8 +405,8 @@ index ce397c1..e554cd3 100644
  #endif
  
 +#if defined(__wasi__)
-+// (pycore_emscripten_signal.h: the eval loop's WASI call for its signals, every so many checks)
-+int _Py_wasi_signal_clock = _Py_WASI_SIGNAL_INTERVAL;
++// (pycore_emscripten_signal.h: the eval loop's WASI call for its signals, every so many checks of a thread)
++_Py_WASI_SIGNAL_CLOCK _Py_wasi_signal_clock = _Py_WASI_SIGNAL_INTERVAL;
 +#endif
 +
  
