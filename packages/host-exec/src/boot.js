@@ -536,13 +536,19 @@ export function parseNodeArgv(argv, info) {
       continue;
     }
     if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); setBoolean(options, negated ? "--" + name.slice(5) : name, !negated); continue; }
-    // The code; node's options go on after it (a later -e's code replaces it), then its arguments: from the first word
-    // that is no option, or after --.
-    if (a === "-e" || a === "--eval" || a === "-p" || a === "--print") {
-      execArgv.push(a, rest[i + 1]);
-      options["--eval"] = rest[++i] ?? "";
+    // The code (-e, --eval, -p, --print, node's alias -pe for --print --eval): the next word, --eval=code's inline;
+    // --print=x's x is none (the next word is, when it is no option: node's alias "--print <arg>"; else print what the
+    // script gives). Node's options go on after it (a later -e's code replaces it), then its arguments: from the first
+    // word that is no option, or after --.
+    const ev = eq > 0 ? a.slice(0, eq) : a;
+    if (ev === "-e" || ev === "--eval" || ev === "-p" || ev === "--print" || (ev === "-pe" && eq < 0)) {
+      const next = eq < 0 || (ev === "--print" && rest[i + 1] !== undefined && !rest[i + 1].startsWith("-"));
+      const code = ev === "--eval" && eq > 0 ? a.slice(eq + 1) : next ? rest[++i] : null;
+      execArgv.push(a, ...(next ? [code] : []));
+      if (ev !== "-e" && ev !== "--eval") options["--print"] = true;
+      if (code === null) continue;
+      options["--eval"] = code ?? "";
       options["[has_eval_string]"] = true;
-      if (a === "-p" || a === "--print") options["--print"] = true;
       main = "internal/main/eval_string";
       continue;
     }
