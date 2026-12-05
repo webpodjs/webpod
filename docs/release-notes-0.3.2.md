@@ -79,7 +79,8 @@
 - **A pod in two tabs**: a 9P request in flight when the holder tab went (closed or crashed) got no answer, and
   the other tab's `/workspace` waited for good; that tab's guest gets EIO for it now and goes on. A tab that takes the
   workspace over keeps its guest's fids itself (EBADF for a file looked up in the holder's last moments, 0.3.1-rc.1's
-  upgrade check).
+  upgrade check). A file its guest closed while it took the workspace over no longer leaves every later open
+  with EBADF; its requests then wait for the new holder.
 - **WebKit: a killed wasm tool that computes stops**: a WASI program's module is rewritten as it is compiled
   on WebKit (once a page) so that its loops ask the runner every 4096 iterations whether it was stopped; hot loops are
   2 to 10 % slower, `WEBPOD_WASM_STOP=0` leaves it as it is.
