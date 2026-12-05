@@ -129,6 +129,13 @@ The other packages are 0.3.0's. `docs/tools.md`.
   the quota is full (`ENOSPC` after an `rm`). An install can still come close to WebKit's 1 GB (electron-vite's
   template: 983 to 992 MB after it, in Linux WebKit); a host process whose wasm substitute cannot be fetched then runs
   in the guest, slower.
+- **WebKit keeps a copy of every file written with `createWritable`** in its temporary directory: it writes the stream
+  into a temporary file (`FileSystemWritableStream-*`) and copies that over the file at the close, without deleting it.
+  On WebKit the FS Worker writes each new workspace file so, whole at its close (where `createWritable` is: not iOS 18).
+  The copies are not in the origin's quota but take the system's disk: in `/tmp` on Linux (GNOME Web, Playwright's
+  WebKit) until it is cleaned or the machine restarts, in the Networking process's temporary directory on macOS and
+  iOS until the system cleans it (a Mac after a day of tests: 185,912 files, about 580 MB). A WebKit bug; on Linux,
+  deleting `/tmp/FileSystemWritableStream-*` while no WebKit browser runs gives the room back.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
   its WebAssembly mode; **tool packages**: DuckDB runs one thread, PostgreSQL is PGlite (one backend), PHP has no
