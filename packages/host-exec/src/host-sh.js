@@ -433,7 +433,8 @@ function shellRunner(plan) {
     return r.code;
   };
   const spawned = (argv, table) => new Promise((resolve) => {
-    const stdio = table.map((t, k) => (t.own === k ? "inherit" : t.none ? "ignore" : "pipe"));
+    // (the runner's own fd as it is, another one of them too: 2>&1's, in the order the command writes)
+    const stdio = table.map((t, k) => (t.own === k ? "inherit" : t.own !== undefined ? t.own : t.none ? "ignore" : "pipe"));
     let child, done = false;
     const end = (r) => { if (!done) { done = true; current = null; resolve(r); } };
     const failed = (e) => {

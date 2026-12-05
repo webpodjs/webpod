@@ -29,13 +29,13 @@
 ["echo a # a comment\necho b",[0,null,"a\nb\n",""]],
 ["echo one\necho two\n\necho three\n",[0,null,"one\ntwo\nthree\n",""]],
 ["echo a;echo b ; echo c;",[0,null,"a\nb\nc\n",""]],
-[{"s":"node -p 'process.argv.length' -- $NOPE_UNSET \"$NOPE_UNSET\"","pod":"host-exec's node -p keeps the -- in process.argv"},[0,null,"2\n",""]],
+["node -p 'process.argv.length' -- $NOPE_UNSET \"$NOPE_UNSET\"",[0,null,"2\n",""]],
 ["false && echo a || echo b && echo c",[0,null,"b\nc\n",""]],
 ["node -e 'process.exit(7)'",[7,null,"",""]],
 ["node -e 'process.kill(process.pid, \"SIGKILL\")'; echo \"rc $?\"",[0,null,"rc 137\n","Killed\n"]],
 ["node -e 'process.kill(process.pid, \"SIGINT\")'; echo \"rc $?\"",[0,null,"rc 130\n",""]],
 ["node -e 'process.kill(process.pid, \"SIGHUP\")'; echo \"rc $?\"",[0,null,"rc 129\n","Hangup\n"]],
-[{"s":"node -e 'process.kill(process.pid, \"SIGPIPE\")'; echo \"rc $?\"","pod":"host-exec ends a node process at its own SIGPIPE, which node ignores (the guest's sh: the shim's end, SIGTERM)"},[0,null,"rc 0\n",""]],
+["node -e 'process.kill(process.pid, \"SIGPIPE\")'; echo \"rc $?\"",[0,null,"rc 0\n",""]],
 ["node -e 'process.kill(process.pid, \"SIGTERM\")'",[null,"SIGTERM","",""]],
 ["node -e 'process.kill(process.pid, \"SIGTERM\")'\n",[143,null,"","Terminated\n"]],
 ["node -e 'process.kill(process.pid, \"SIGTERM\")';",[null,"SIGTERM","",""]],
@@ -109,5 +109,6 @@
 ["echo a > o.txt > p.txt; node -p 'require(\"fs\").readFileSync(\"o.txt\",\"utf8\").length'",[0,null,"0\n",""]],
 ["echo \"$A\" -n",[0,null," -n\n",""]],
 ["echo $NOPE_UNSET -n x",[0,null,"x",""]],
-["echo -n -n x",[0,null,"x",""]]
+["echo -n -n x",[0,null,"x",""]],
+["node -e 'process.stdout.write(\"a\"); process.stderr.write(\"b\"); process.stdout.write(\"c\")' 2>&1; node -e 'process.stdout.write(\"d\"); process.stderr.write(\"e\")' 1>&2",[0,null,"abc","de"]]
 ]
