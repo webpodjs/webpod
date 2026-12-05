@@ -852,12 +852,12 @@ async function boot(m) {
   // (the process runs in the guest, as before). null: no files; else their dups, the feed, a detached child's files.
   const FEED_CHUNK = 1 << 16;
   const fileStdio = (o, r) => {
-    // (and a detached node child's inherit of this process's own fd 0 to 2 that is a file: a detached child's)
+    // (and an inherit of this process's own fd 0 to 2 that is a file: a detached child's)
     const direct = !!o.detached && r.kind === "node";
     const given = [0, 1, 2].filter((k) => o.stdio[k] && typeof o.stdio[k] === "object" && host.fdKind(o.stdio[k].fd) === "file");
-    const at = [0, 1, 2].filter((k) => given.includes(k) || (direct && o.stdio[k] === "inherit" && fileFds.has(k)));
+    const at = [0, 1, 2].filter((k) => given.includes(k) || (o.stdio[k] === "inherit" && fileFds.has(k)));
     if (!at.length) return null;
-    if (o.detached && !direct && r.kind !== "answer") throw unsupported("a detached child's stdio of a file (spawn's stdio) where it runs " + (r.kind === "guest" ? "in the guest (" + (r.reason ?? r.argv[0]) + ")" : "as wasm"));
+    if (given.length && o.detached && !direct && r.kind !== "answer") throw unsupported("a detached child's stdio of a file (spawn's stdio) where it runs " + (r.kind === "guest" ? "in the guest (" + (r.reason ?? r.argv[0]) + ")" : "as wasm"));
     const held = { dups: [], feed: null, files: direct ? [] : null }, from = new Map();
     for (const k of at) {
       const fd = given.includes(k) ? o.stdio[k].fd : k;
@@ -899,13 +899,13 @@ async function boot(m) {
     if (ipcFd >= 0 && guest) throw unsupported("an IPC channel (fork, stdio 'ipc') to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
     // Nor fds above 2 (the agent's spawn has stdin, stdout and stderr): the same.
     if (guest && o.stdio.some((x, i) => i > 2 && x !== "ignore" && x !== "ipc" && x != null)) throw unsupported("stdio fds 3 and up (spawn's stdio) to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
+    const extra = guest ? [] : extraFds(o);
     const held = fileStdio(o, r);
     host.effects = true;
     const pid = newPid();
     let chan = new HostMessageChannel();
     const sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
-    const extra = guest ? [] : extraFds(o);
     // This process's writes to the child's pipes at fds 3 and up, in order per fd; which of them ended.
     const fdWriters = new Map(extra.filter((x) => x.from === undefined).map((x) => [x.fd, { w: new PipeWriter(x.sab), chain: Promise.resolve() }]));
     const ended = new Set();
@@ -1090,8 +1090,9 @@ async function boot(m) {
       if (o.stdio[1] === "inherit" || o.stdio[1]?.fd) host.writeFd(o.stdio[1]?.fd ?? 1, out);
       return { pid: newPid(), status: 0, signal: null, output: [null, o.stdio[1] === "pipe" ? out : null, o.stdio[2] === "pipe" ? new Uint8Array(0) : null], error: undefined };
     }
-    // stdin one of this process's files: the file from its offset on as the input (spawnSync's own input is not
-    // used then, as node's), the offset at its end (a child's that read it all).
+    // stdin one of this process's files, its own fd 0 that is one too: the file from its offset on as the input
+    // (spawnSync's own input is not used then, as node's), the offset at its end (a child's that read it all).
+    if (o.stdio[0] === "inherit" && fileFds.has(0)) o.stdio[0] = { fd: 0 };
     if (o.stdio[0]?.fd !== undefined) {
       const parts = [];
       for (;;) {

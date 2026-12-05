@@ -1359,7 +1359,7 @@ export class MountVfs {
   /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */
   readFile(p) { return this.on(p, (v, p) => (v.readFile && v.post && v.gen ? v.readFile(p) : null)); }
   close(fd) { const f = this.fd(fd); this.fds.delete(fd); if (f.refs > 1) f.refs--; else f.v.close(f.inner); }
-  /** dup(2): fd's open file at another fd (to: dup2's, which is not open), its offset the same; it closes with the last of them. */
+  /** dup(2): fd's open file at another fd (to: dup2's, replacing what is there), its offset the same; it closes with the last of them. */
   dup(fd, to = this.nextFd++) { const f = this.fd(fd); f.refs = (f.refs ?? 1) + 1; this.fds.set(to, f); return to; }
   /** An fd's offset, a new one, what opens its file again (P9Vfs.reopen): null where its mount has none. */
   tell(fd) { const f = this.fd(fd); return f.v.tell ? f.v.tell(f.inner) : null; }
