@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { bootPod, preview } from "virtual:webpod";
 import { PodFileTree, PodPreview, PodProvider, PodTerminal, usePod, useProcess } from "@webpodjs/react";
 import { FAST_ROOT, ROOT, fastFiles, files } from "./template.js";
@@ -143,6 +143,34 @@ function FastPreview() {
   );
 }
 
+// The terminal's shell, and another once it ends (exit, Ctrl-D): a line says how it ended, Enter or the button starts
+// the next one (the terminal stayed as it was and looked stuck).
+function Shell() {
+  const [run, setRun] = useState(0);
+  const [exited, setExited] = useState(null);
+  const box = useRef(null);
+  const restart = useCallback(() => {
+    setExited(null);
+    setRun((n) => n + 1);
+  }, []);
+  // The new terminal takes the keyboard (the button had it).
+  useEffect(() => {
+    if (run) box.current?.querySelector(".xterm textarea")?.focus();
+  }, [run]);
+  return (
+    // (capture: xterm.js stops the keys it takes; not "terminal", xterm.js's own element's class)
+    <div className="shell" ref={box} onKeyDownCapture={(e) => exited && e.key === "Enter" && e.target.tagName !== "BUTTON" && restart()}>
+      <PodTerminal key={run} command="sh" args={["-l"]} cwd={M.root} onExit={setExited} style={{ height: "auto", flex: 1, minHeight: 0 }} />
+      {exited && (
+        <div className="term-exit">
+          [process exited with {exited.code === null ? `signal ${exited.signal}` : `code ${exited.code}`}]{" "}
+          <button onClick={restart}>Restart the shell</button> or press Enter
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Ide() {
   const [path, setPath] = useState(`${M.root}/${M.first}`);
   return (
@@ -153,9 +181,7 @@ function Ide() {
       </aside>
       <main>
         <Editor path={path} />
-        <div className="terminal">
-          <PodTerminal command="sh" args={["-l"]} cwd={M.root} />
-        </div>
+        <Shell />
       </main>
       <section className="preview">
         {mode === "fast" ? <FastPreview /> : <GuestPreview />}

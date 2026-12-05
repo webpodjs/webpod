@@ -11,6 +11,9 @@ Editor, terminal and live preview on a webpod pod, in two modes:
   The project is a dependency-free Node server (`/app/server.js`) on port 3000; saving a file
   reloads the preview. (`npm install` of the Vite app takes minutes there.)
 
+The terminal is a login shell on a PTY in the pod (`<PodTerminal>`); when it ends (`exit`, Ctrl-D) a line says how,
+and Enter or its button starts another.
+
 Each mode has its own pod (`mini-ide-fast`, `mini-ide`); the bar at the top shows the mode, host mode's
 status (`pod.hostExec.status`) and the commands that ran in the guest instead of the host, with why
 (its `fallback` events), and switches between them.
@@ -51,7 +54,8 @@ storage: it survives reloads.
 ## Test
 
 `test/e2e.mjs` boots the IDE, waits for the preview, edits the page (the preview reloads), in the
-fast mode edits the CSS (Vite's HMR, no reload) and runs a command in the terminal:
+fast mode edits the CSS (Vite's HMR, no reload), runs a command in the terminal and ends its shell twice
+(`exit 3`, then Enter; Ctrl-D, then the button), a new one answering each time:
 
 ```sh
 node test/e2e.mjs http://localhost:5173/ chromium               # vite dev; webkit too

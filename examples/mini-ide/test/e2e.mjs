@@ -1,6 +1,6 @@
-// End to end on a real pod: boots the IDE, checks the preview, edits a file (live reload) and
-// runs a command in the terminal. The fast mode (the default) also edits the CSS: Vite's HMR
-// updates the preview without a reload. ?mode=guest in the URL: the regular mode.
+// End to end on a real pod: boots the IDE, checks the preview, edits a file (live reload), runs a
+// command in the terminal and starts its shell again once it exits. The fast mode (the default) also
+// edits the CSS: Vite's HMR updates the preview without a reload. ?mode=guest in the URL: the regular mode.
 //   node test/e2e.mjs <url of the running app> [chromium|firefox|webkit]
 // PW_IGNORE_HTTPS_ERRORS=1 behind a TLS-inspecting egress gateway (npm's registry).
 import { mkdtempSync } from "node:fs";
@@ -65,10 +65,26 @@ try {
     if (fallbacks.length) console.log("fallbacks:", fallbacks);
   }
   // The terminal is a real shell on a PTY (in the guest; node there runs on the host in the fast mode).
-  await page.locator(".terminal .xterm").click();
+  await page.locator(".shell .xterm").click();
   await page.keyboard.type(`echo answer=$((6*7)) ${fast ? "$(node -p process.versions.node)" : ""}\n`);
-  await page.waitForFunction(() => /answer=42/.test(document.querySelector(".terminal .xterm-rows")?.textContent ?? ""), null, { timeout: 60_000 });
+  await page.waitForFunction(() => /answer=42/.test(document.querySelector(".shell .xterm-rows")?.textContent ?? ""), null, { timeout: 60_000 });
   step("terminal");
+  // Its shell's end shows, and another starts: Enter after `exit 3`, the button after Ctrl-D (it looked stuck).
+  const rows = (re) => page.waitForFunction((s) => new RegExp(s).test(document.querySelector(".shell .xterm-rows")?.textContent ?? ""), re, { timeout: 60_000 });
+  const ended = page.locator(".shell .term-exit");
+  await page.keyboard.type("exit 3\n");
+  await ended.filter({ hasText: "[process exited with code 3]" }).waitFor({ timeout: 30_000 });
+  await page.keyboard.press("Enter");
+  await ended.waitFor({ state: "detached", timeout: 10_000 });
+  await page.keyboard.type("echo again=$((5*5))\n");
+  await rows("again=25");
+  await page.keyboard.press("Control+d");
+  await ended.filter({ hasText: "[process exited with code 0]" }).waitFor({ timeout: 30_000 });
+  await ended.locator("button").click();
+  await ended.waitFor({ state: "detached", timeout: 10_000 });
+  await page.keyboard.type("echo third=$((2*4))\n");
+  await rows("third=8");
+  step("terminal: a shell again after exit 3 (Enter) and Ctrl-D (the button)");
   ok = errors.length === 0;
 } catch (e) {
   console.log("FAIL", e.message.split("\n")[0]);

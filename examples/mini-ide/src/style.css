@@ -12,7 +12,9 @@ main { display: grid; grid-template-rows: 1fr 260px; min-width: 0; min-height: 0
 .bar { padding: 4px 8px; background: #252526; border-bottom: 1px solid #333; font-size: 12px; white-space: nowrap; overflow: hidden; }
 .bar button { margin-left: 8px; }
 .bar .log { color: #888; }
-.terminal { border-top: 1px solid #333; background: #000; padding: 4px; min-height: 0; }
+.shell { display: flex; flex-direction: column; border-top: 1px solid #333; background: #000; padding: 4px; min-height: 0; }
+.term-exit { padding: 4px 4px 0; font: 12px ui-monospace, monospace; color: #ddd; }
+.term-exit button { margin: 0 4px; }
 .preview { display: flex; flex-direction: column; border-left: 1px solid #333; background: #fff; }
 .preview iframe { flex: 1; }
 .empty { padding: 1em; color: #888; }

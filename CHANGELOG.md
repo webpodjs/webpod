@@ -184,6 +184,11 @@ every commit.
 
 ### Fixed
 
+- **mini-ide (webpod.top): a terminal whose shell ended starts another**: after `exit` or Ctrl-D
+  the terminal showed nothing more and took no input, as if stuck. It now says how the shell ended
+  (`[process exited with code N]`, or the signal) and starts a new one at Enter or with its button, in the fast and
+  the regular mode.
+
 - **WebKit: `rm` works on a full origin**: an unlink is a record in its store's metadata log, whose file
   WebKit charges the power of two above its last byte; on a full origin the record that needed the next one failed
   with ENOSPC, and nothing could be removed, also after a reload (`rm -rf` of what a host process wrote in `$HOME`
