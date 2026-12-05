@@ -25,6 +25,18 @@ every commit.
   socket's data is the buffer the net Worker transferred, not copied once more (a cold npm install's 600 MB of
   responses; WebKit copies it as before). A cold npm install of nuxt is as fast as before within its noise.
 
+- **9P: a guest's request to `/workspace` is answered sooner**: the engine's 9P device completed each
+  reply from QEMU's main loop, which then woke the guest's waiting task: a request took 0.85 ms from the guest in
+  Chromium and 1.6 in Firefox, where the FS Worker answers most in 0.05 to 0.16 ms, and a file's `rm` is 6 to 10 of
+  them. After the guest's kick the vCPU now waits up to 200 µs for the reply and completes it before it returns to the
+  guest. On Linux (4 cores, a pod's one vCPU), `rm -rf` of nuxt's `node_modules` (13,601 entries) took 77 s instead
+  of 123 in Chromium, 78 instead of 133 in WebKit, 158 instead of 207 in Firefox; `find` over it 52 s instead of 76,
+  52 instead of 82, 84 instead of 118; 20,000 reads of one byte 12.5 s instead of 23.8, 13.0 instead of 24.3, 32.9
+  instead of 36.1 (a reply that takes longer than the wait comes as before); `npm install express` in the guest from
+  npm's cache 97 s instead of 110 (Chromium). Boots and an idle guest's CPU are unchanged. The vCPU holds QEMU's global
+  lock while it waits: the device property `spin-us` sets the wait (`virtio-9p-webpod-pci,...,spin-us=N` in the
+  engine's `qemu-args.js`; 0 turns it off).
+
 - **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
   a file's fd at fds 0 to 2 (`fs.openSync("out.log", "a")`, a stream on it, `/dev/null`'s) made the process fall back
   to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The

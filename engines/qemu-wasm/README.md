@@ -184,8 +184,11 @@ remaining engine start variance is allocating the initial wasm memory. Boot to s
 `mountPoint` default `/workspace`) adds `virtio-9p-webpod-pci`; its raw 9P2000.L messages are served
 by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`). The guest does not mount it at boot:
 the host has the agent mount it after Hello or Resume (`trans=virtio,version=9p2000.L,msize=<msize>,`
-`cache=none,access=client,posixacl`), so that boot snapshots hold no 9P state. Its vmstate is that of
-QEMU's `virtio-9p` (same name), which `webpod-build snapshot` uses natively in its place. Requests in
+`cache=none,access=client,posixacl`), so that boot snapshots hold no 9P state. After the guest's kick
+the vCPU waits up to `spin-us` (a device property, default 200 µs, 0: not at all) for the reply and
+completes it before it returns to the guest, holding the BQL meanwhile: through the main loop a
+request took 0.85 to 1.6 ms from the guest. Its vmstate is that of QEMU's `virtio-9p` (same
+name), which `webpod-build snapshot` uses natively in its place. Requests in
 flight cannot be saved: while the VM is stopped the device takes no new request from the
 virtqueue but completes those in flight, counted in the stats as `p9_inflight`; after `stop` a host
 waits for 0 before saving (saving earlier fails with "requests in flight"). Block devices take `blockSize`

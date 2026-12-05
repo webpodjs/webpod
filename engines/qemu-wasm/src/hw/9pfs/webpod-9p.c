@@ -10,6 +10,14 @@
  * announced through Module.onWebpodChannel({ id, rx, tx, capacity, kind: "9p" }); rx carries
  * replies, tx requests.
  *
+ *   -device virtio-9p-webpod-pci,...,spin-us=N
+ *
+ * After the guest's kick the vCPU waits up to spin-us microseconds (default 200, 0: not at all)
+ * for the host's reply and completes it there, before it returns to the guest: the host answers
+ * most requests (those its metadata answers) in well under that, and a reply that comes back
+ * through this device's thread, a bottom half on the main loop and the guest's interrupt took
+ * 0.85-1.6 ms a request from the guest.
+ *
  * Snapshots: requests in flight live in the host's FS Worker and in this device, neither of which
  * a snapshot can carry. While the VM is stopped the device takes no new request from the
  * virtqueue (they wait there, in guest memory, and are taken on resume) but completes those in
@@ -54,6 +62,7 @@ typedef struct Webpod9p {
     char *tag;
     char *channel;
     uint32_t ring_size;
+    uint32_t spin_us;
     void *mem;
     WpRing req, rsp;
     uint8_t *buf;
@@ -152,15 +161,9 @@ static void wp9p_kick(Webpod9p *s)
     virtio_notify(VIRTIO_DEVICE(s), s->vq);
 }
 
-static void wp9p_handle_output(VirtIODevice *vdev, VirtQueue *vq)
+/* Completes the requests whose replies are in the ring (under the BQL); whether it did any. */
+static bool wp9p_take_replies(Webpod9p *s)
 {
-    wp9p_kick(WEBPOD_9P(vdev));
-}
-
-/* Replies, on the main loop. */
-static void wp9p_bh(void *opaque)
-{
-    Webpod9p *s = opaque;
     bool completed = false;
 
     for (;;) {
@@ -195,7 +198,49 @@ static void wp9p_bh(void *opaque)
             emscripten_futex_wake(wp_ring_word(&s->rsp, WP_RING_TAIL), INT_MAX);
         }
     }
-    if (completed) {
+    return completed;
+}
+
+/* Whether a reply came within spin-us. */
+static bool wp9p_spin(Webpod9p *s)
+{
+    double until = emscripten_get_now() + s->spin_us / 1000.0;
+
+    for (unsigned i = 1;; i++) {
+        if (wp_ring_has_messages(&s->rsp)) {
+            return true;
+        }
+        if ((i & 63) == 0 && emscripten_get_now() > until) {
+            return false;
+        }
+    }
+}
+
+static void wp9p_handle_output(VirtIODevice *vdev, VirtQueue *vq)
+{
+    Webpod9p *s = WEBPOD_9P(vdev);
+
+    wp9p_kick(s);
+    /*
+     * The reply, completed before the vCPU returns to the guest (see the top). The bottom half
+     * this device's thread schedules for it finds the ring empty then; both run under the BQL.
+     */
+    if (s->spin_us && s->inflight && !s->corrupt && wp9p_spin(s)) {
+        if (wp9p_take_replies(s)) {
+            virtio_notify(vdev, s->vq);
+        }
+        if (!g_queue_is_empty(&s->backlog)) {
+            wp9p_kick(s);
+        }
+    }
+}
+
+/* Replies, on the main loop. */
+static void wp9p_bh(void *opaque)
+{
+    Webpod9p *s = opaque;
+
+    if (wp9p_take_replies(s)) {
         virtio_notify(VIRTIO_DEVICE(s), s->vq);
     }
     __atomic_store_n(&s->scheduled, 0, __ATOMIC_SEQ_CST);
@@ -368,6 +413,7 @@ static Property wp9p_properties[] = {
     DEFINE_PROP_STRING("mount_tag", Webpod9p, tag),
     DEFINE_PROP_STRING("channel", Webpod9p, channel),
     DEFINE_PROP_UINT32("ring-size", Webpod9p, ring_size, 2 << 20),
+    DEFINE_PROP_UINT32("spin-us", Webpod9p, spin_us, 200),
     DEFINE_PROP_END_OF_LIST(),
 };
 
