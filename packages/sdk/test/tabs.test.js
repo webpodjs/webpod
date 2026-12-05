@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SESSION_PUSH_MS, WorkspaceClient, WorkspaceHost, tabLock } from "../../fs-worker/src/tabs.js";
+import { FidTracker, SESSION_PUSH_MS, WorkspaceClient, WorkspaceHost, parseSession, tabLock } from "../../fs-worker/src/tabs.js";
 
 const wait = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 let n = 0;
@@ -165,5 +165,91 @@ test("a tab that says bye, or whose lock is released (it crashed), loses its 9P 
   assert.deepEqual(h.calls.filter((x) => x[1] === "p9Reset").map((x) => x[0]).sort(), ["b", "c"]);
   b.close();
   c.close();
+  h.close();
+});
+
+// 9P messages for FidTracker: size[4] type[1] tag[2] and the fields (u32s, u16s, strings, raw bytes).
+function msg(type, ...fields) {
+  const parts = fields.map((f) => {
+    if (typeof f === "string") { const s = new TextEncoder().encode(f); return Uint8Array.from([s.length & 255, s.length >> 8, ...s]); }
+    if (f instanceof Uint8Array) return f;
+    if (typeof f === "object") return Uint8Array.from([f.u16 & 255, f.u16 >> 8]);
+    return Uint8Array.from([f & 255, (f >>> 8) & 255, (f >>> 16) & 255, (f >>> 24) & 255]);
+  });
+  const len = 7 + parts.reduce((s, p) => s + p.length, 0), m = new Uint8Array(len);
+  m.set([len & 255, len >> 8, 0, 0, type, 1, 0]);
+  let o = 7;
+  for (const p of parts) m.set(p, o), (o += p.length);
+  return m;
+}
+const qid = (ino, type = 0) => Uint8Array.from([type, 0, 0, 0, 0, ino, 0, 0, 0, 0, 0, 0, 0]);
+const lerror = msg(7, 2);
+/** A parsed session as [fid, kind, ino, uid, open, listing bytes] (nodes) or [fid, kind] for the others. */
+const summary = (s) => [...parseSession(s).fids].map(([fid, f]) => (f.kind === 0 ? [fid, 0, f.ino[0], new DataView(f.raw.buffer, f.raw.byteOffset).getUint32(13, true), f.raw[17], [...f.listing]] : [fid, f.kind]));
+
+test("FidTracker: the fids a session's requests and replies made and clunked", () => {
+  const t = new FidTracker();
+  const pushed = new Uint8Array([1, 2, 3]);
+  // Before its Tversion it knows too little: the pushed session as it is.
+  assert.equal(t.session(pushed), pushed);
+  const steps = [
+    [msg(100, 8192, "9P2000.L"), msg(101, 4096, "9P2000.L")],
+    [msg(104, 0, 0xffffffff, "root", "/workspace", 0), msg(105, qid(1, 0x80))],
+    [msg(110, 0, 1, { u16: 1 }, "a"), msg(111, { u16: 1 }, qid(5))], // a: ino 5
+    [msg(12, 1, 0), msg(13, qid(5), 0)], // open
+    [msg(110, 0, 2, { u16: 2 }, "d", "b"), msg(111, { u16: 2 }, qid(3, 0x80), qid(6))], // d/b: ino 6
+    [msg(110, 0, 3, { u16: 2 }, "d", "missing"), msg(111, { u16: 1 }, qid(3, 0x80))], // partial: no fid 3
+    [msg(110, 0, 4, { u16: 1 }, "nope"), lerror], // failed: no fid 4
+    [msg(110, 0, 7, { u16: 0 }), msg(111, { u16: 0 })], // a clone of the root
+    [msg(14, 7, "new", 0o102, 0o644, 0), msg(15, qid(9), 0)], // created: fid 7 is ino 9, open
+    [msg(110, 2, 2, { u16: 0 }), msg(111, { u16: 0 })], // a walk to itself: 2 is not open
+    [msg(30, 0, 8, "user.x"), msg(31, 0, 0)], // an xattr read
+  ];
+  for (const [m, r] of steps) { t.sent(m); t.note(m, r); }
+  // A clunk and a remove: gone at once, whatever their answers.
+  t.sent(msg(120, 1));
+  t.sent(msg(122, 6));
+  const s = t.session(undefined);
+  assert.equal(parseSession(s).msize, 4096);
+  assert.deepEqual(summary(s), [[0, 0, 1, 0, 0, [0]], [2, 0, 6, 0, 0, [0]], [7, 0, 9, 0, 1, [0]]]);
+  // A new Tversion: a new session.
+  t.note(msg(100, 8192, "9P2000.L"), msg(101, 8192, "9P2000.L"));
+  assert.deepEqual(summary(t.session(undefined)), []);
+});
+
+test("FidTracker: a listing and an xattr transfer of the last push go on, for the same fid on the same inode", () => {
+  const t = new FidTracker();
+  for (const [m, r] of [
+    [msg(100, 8192, "9P2000.L"), msg(101, 8192, "9P2000.L")],
+    [msg(104, 0, 0xffffffff, "", "", 1000), msg(105, qid(1, 0x80))],
+    [msg(110, 0, 1, { u16: 0 }), msg(111, { u16: 0 })], // a clone of the root, listed in the push
+    [msg(110, 0, 2, { u16: 1 }, "d"), msg(111, { u16: 1 }, qid(3, 0x80))], // fid 2 is d now (the push: another inode)
+    [msg(30, 1, 5, "user.x"), msg(31, 3, 0, 0, 0)],
+  ]) { t.sent(m); t.note(m, r); }
+  // The push: fid 1 on the root listed (one entry "a"), fid 2 on inode 7 listed, fid 5 an xattr read of 3 bytes, fid 6
+  // (clunked since) a node.
+  const entry = (fid, ino, listed) => [...msg(0, fid).subarray(7), 0, ino, 0, 0, 0, 0, 0, 0, 0, 0xe8, 3, 0, 0, 0, ...(listed ? [1, 1, 0, 0, 0, 1, 0, 97, ...qid(5), 8] : [0])];
+  const pushed = Uint8Array.from([87, 80, 57, 83, 1, 0, 0, 0, 0, 32, 0, 0, 4, 0, 0, 0, ...entry(1, 1, true), ...entry(2, 7, true), 5, 0, 0, 0, 1, 3, 0, 0, 0, 1, 2, 3, ...entry(6, 9, false)]);
+  assert.equal(parseSession(pushed).fids.size, 4);
+  const s = t.session(pushed);
+  assert.equal(parseSession(s).msize, 8192);
+  assert.deepEqual(summary(s), [[0, 0, 1, 1000, 0, [0]], [1, 0, 1, 1000, 0, [1, 1, 0, 0, 0, 1, 0, 97, ...qid(5), 8]], [2, 0, 3, 1000, 0, [0]], [5, 1]]);
+});
+
+test("a tab's session for a takeover is its tracked one once its guest's Tversion went through the holder", async () => {
+  const name = channelName();
+  const ws = fakeWorkspace();
+  // The holder's view answers Tversion and Tattach.
+  const p9 = (m) => (m[4] === 100 ? msg(101, 4096, "9P2000.L") : m[4] === 104 ? msg(105, qid(1, 0x80)) : lerror);
+  ws.ws.forClient = ((view) => (client) => ({ ...view(client), p9: async (m) => p9(m) }))(ws.ws.forClient);
+  const h = holder(name, { ws });
+  const b = client(name, "b");
+  await b.c.found;
+  b.c.session = new Uint8Array([9, 9]); // a push
+  assert.deepEqual(b.c.session, new Uint8Array([9, 9]));
+  await b.c.p9(msg(100, 8192, "9P2000.L"));
+  await b.c.p9(msg(104, 3, 0xffffffff, "", "", 0));
+  assert.deepEqual(summary(b.c.session), [[3, 0, 1, 0, 0, [0]]]);
+  b.close();
   h.close();
 });
