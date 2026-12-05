@@ -5,7 +5,7 @@ use web_sys::{
 };
 
 use super::js::{
-    await_promise, js_err, no_space, note_stalled, seconds, storage, storage_stalled,
+    await_promise, js_err, no_space, note_stalled, origin_full, seconds, storage, storage_stalled,
     storage_timeout_ms, sync_access_handle, within,
 };
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
@@ -101,25 +101,44 @@ impl Drop for OpfsBlockDevice {
 /// Feature detection alone is not enough: WebKit with a temporary profile (and some private
 /// modes) exposes `createSyncAccessHandle` but fails every call with `UnknownError`. A probe
 /// that does not answer in `storage_timeout_ms` (the site's storage left inconsistent) is
-/// false too, and so is every later one at once (`storage_stalled`).
+/// false too, and so is every later one at once (`storage_stalled`). A full origin works
+/// ([`probe_opfs`]).
 pub async fn probe_opfs_sync() -> bool {
+    probe_opfs().await != OpfsProbe::No
+}
+
+/// What [`probe_opfs`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpfsProbe {
+    Works,
+    /// The origin is full: WebKit refuses a new file's sync access handle there
+    /// (`InvalidStateError`), a browser a write past its quota (`QuotaExceededError`). What
+    /// the origin has opens and reads (WebKit grants a file that is there its handle): a pod's
+    /// stores open from it, not in memory, where a reload on a full origin left `$HOME` empty to
+    /// its processes.
+    Full,
+    No,
+}
+
+/// [`probe_opfs_sync`], telling a full origin from storage that does not work.
+pub async fn probe_opfs() -> OpfsProbe {
     if !super::js::opfs_sync_supported() || storage_stalled().is_some() {
-        return false;
+        return OpfsProbe::No;
     }
     let ms = storage_timeout_ms();
     match within(ms, probe_once()).await {
-        Some(ok) => ok,
+        Some(p) => p,
         None => {
             note_stalled(&format!(
                 "OPFS (a write of {PROBE_PATH}) did not answer in {}",
                 seconds(ms)
             ));
-            false
+            OpfsProbe::No
         }
     }
 }
 
-async fn probe_once() -> bool {
+async fn probe_once() -> OpfsProbe {
     let attempt = async {
         let file = file_handle(PROBE_PATH, true).await?;
         let h: FileSystemSyncAccessHandle = await_promise(file.create_sync_access_handle())
@@ -138,14 +157,22 @@ async fn probe_once() -> bool {
         h.close();
         res
     };
-    let ok = matches!(attempt.await, Ok(true));
+    let found = match attempt.await {
+        Ok(true) => OpfsProbe::Works,
+        Ok(false) => OpfsProbe::No,
+        Err(Error::NoSpace(_)) => OpfsProbe::Full,
+        Err(Error::Io(m)) if m.starts_with("InvalidStateError") && origin_full().await => {
+            OpfsProbe::Full
+        }
+        Err(_) => OpfsProbe::No,
+    };
     if let Ok(root) = storage() {
         if let Ok(root) = await_promise(root.get_directory()).await {
             let root: FileSystemDirectoryHandle = root.unchecked_into();
             let _ = await_promise(root.remove_entry(PROBE_PATH)).await;
         }
     }
-    ok
+    found
 }
 
 const PROBE_PATH: &str = "webpod-opfs-probe";

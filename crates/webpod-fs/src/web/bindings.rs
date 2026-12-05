@@ -1054,6 +1054,13 @@ pub fn set_writable_create(on: bool) {
     super::js::set_writable_create(on);
 }
 
+/// The metadata logs keep room after their records (WebKit: see `log_reserve`): the FS
+/// Worker sets it in WebKit before opening anything.
+#[wasm_bindgen(js_name = setLogReserve)]
+pub fn set_log_reserve(on: bool) {
+    super::js::set_log_reserve(on);
+}
+
 /// WebKit with a large quota (Safari, iOS): every OPFS file through a sync access handle,
 /// snapshot chunks too (`createWritable` leaves a copy of each in the browser's temporary
 /// directory), and a full `navigator.storage.estimate()` (which counts what WebKit granted such

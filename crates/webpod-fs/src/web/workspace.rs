@@ -7,14 +7,16 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
+use super::VolumeLock;
 use super::chunk_cache::{file, made, make_subdir, subdir};
 use super::js::{
-    await_promise, js_err, no_space, no_space_if_full, sleep_ms, storage, storage_stalled, within,
-    writable_create, write_whole_from,
+    await_promise, js_err, log_reserve, no_space, no_space_if_full, sleep_ms, storage,
+    storage_stalled, within, writable_create, write_whole_from,
 };
+use super::opfs::{OpfsProbe, probe_opfs};
 use super::room;
-use super::{VolumeLock, probe_opfs_sync};
 use crate::error::{Error, Result};
+use crate::workspace::log::{reserve_room, reserve_to};
 use crate::workspace::{
     ContentStore, Errno, Ino, LogFile, MemoryContent, MemoryLogFile, Timespec, Workspace,
     WorkspaceOptions,
@@ -1645,16 +1647,51 @@ impl ContentStore for OpfsContent {
     }
 }
 
-/// One half of the metadata log, an OPFS file held open with a sync access handle.
+/// One half of the metadata log, an OPFS file held open with a sync access handle. In WebKit
+/// ([`log_reserve`]) it keeps room after its records, zeros: WebKit charges such a file the power of
+/// two above its last byte, and on a full origin the record that needed the next one failed with
+/// ENOSPC, an unlink's too: nothing could be removed, also after a reload. Made `2^k - 1`
+/// bytes long while the origin has room (charged `2^k`), as soon as less than an eighth of it is
+/// left after the records ([`reserve_to`]), it takes the records written into it later.
 pub struct OpfsLogFile {
     h: FileSystemSyncAccessHandle,
+    /// The file's size: its records, then zeros.
+    size: u64,
+    /// After an extension the origin had no room for, where the records must end before it is
+    /// tried again.
+    retry_at: u64,
 }
+
+/// What an [`OpfsLogFile`] reads and zeroes at a time.
+const LOG_CHUNK: usize = 1 << 20;
 
 impl OpfsLogFile {
     pub async fn open(dir: &FileSystemDirectoryHandle, name: &str) -> Result<Self> {
+        let h = made(open_sync(dir, name, true).await?, name)?;
+        let size = h.get_size().map_err(js_err)? as u64;
         Ok(Self {
-            h: made(open_sync(dir, name, true).await?, name)?,
+            h,
+            size,
+            retry_at: 0,
         })
+    }
+
+    /// Room after the records, now that they end at `end` (see [`OpfsLogFile`]).
+    fn reserve(&mut self, end: u64) {
+        if end < self.retry_at {
+            return;
+        }
+        let Some(to) = reserve_to(self.size, end) else {
+            return;
+        };
+        match self.h.truncate_with_f64(to as f64) {
+            Ok(()) => {
+                self.size = to;
+                self.retry_at = 0;
+            }
+            // A full origin: tried again once the records have gone on a little.
+            Err(_) => self.retry_at = end + (reserve_room(to) / 16),
+        }
     }
 }
 
@@ -1666,10 +1703,25 @@ impl Drop for OpfsLogFile {
 }
 
 impl LogFile for OpfsLogFile {
+    /// Up to a whole zero MiB (aligned): room kept after the records (no record holds that many
+    /// zeros: inline contents are 16 KiB at most, an xattr's value 64 KiB).
     async fn read_all(&mut self) -> Result<Vec<u8>> {
-        let mut buf = vec![0; self.h.get_size().map_err(js_err)? as usize];
-        let n = read_at(&self.h, 0, &mut buf)?;
-        buf.truncate(n);
+        let size = self.h.get_size().map_err(js_err)? as usize;
+        let mut buf = Vec::new();
+        while buf.len() < size {
+            let at = buf.len();
+            let n = (size - at).min(LOG_CHUNK);
+            buf.resize(at + n, 0);
+            let got = read_at(&self.h, at as u64, &mut buf[at..])?;
+            buf.truncate(at + got);
+            if got < n {
+                break;
+            }
+            if n == LOG_CHUNK && buf[at..].iter().all(|&b| b == 0) {
+                buf.truncate(at);
+                break;
+            }
+        }
         Ok(buf)
     }
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
@@ -1679,18 +1731,44 @@ impl LogFile for OpfsLogFile {
             r = write_at(&self.h, offset, data);
         }
         match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let end = offset + data.len() as u64;
+                self.size = self.size.max(end);
+                if log_reserve() {
+                    self.reserve(end);
+                }
+                Ok(())
+            }
             Err(e) => Err(no_space_if_full(e).await),
         }
     }
     async fn truncate(&mut self, len: u64) -> Result<()> {
-        self.h.truncate_with_f64(len as f64).map_err(js_err)
+        self.h.truncate_with_f64(len as f64).map_err(js_err)?;
+        self.size = len;
+        Ok(())
     }
     async fn flush(&mut self) -> Result<()> {
         match self.h.flush().map_err(js_err) {
             Ok(()) => Ok(()),
             Err(e) => Err(no_space_if_full(e).await),
         }
+    }
+    /// Zeroed, the file kept as long as it is, where it keeps room ([`log_reserve`]): truncated
+    /// and made again, its room would take what a full origin has not got (and after a reload
+    /// WebKit charges it again).
+    async fn cut(&mut self, len: u64, upto: u64) -> Result<()> {
+        if !log_reserve() || self.size <= len {
+            return self.truncate(len).await;
+        }
+        let upto = upto.min(self.size);
+        let zeros = vec![0; ((upto.saturating_sub(len)) as usize).min(LOG_CHUNK)];
+        let mut at = len;
+        while at < upto {
+            let n = ((upto - at) as usize).min(LOG_CHUNK);
+            write_at(&self.h, at, &zeros[..n])?;
+            at += n as u64;
+        }
+        Ok(())
     }
 }
 
@@ -1730,7 +1808,12 @@ impl LazyOpfsLogFile {
     async fn file(&mut self, create: bool) -> Result<Option<&mut OpfsLogFile>> {
         if self.file.is_none() {
             if let Some(h) = open_sync(&self.dir, self.name, create).await? {
-                self.file = Some(OpfsLogFile { h });
+                let size = h.get_size().map_err(js_err)? as u64;
+                self.file = Some(OpfsLogFile {
+                    h,
+                    size,
+                    retry_at: 0,
+                });
             }
         }
         Ok(self.file.as_mut())
@@ -1754,6 +1837,12 @@ impl LogFile for LazyOpfsLogFile {
     async fn truncate(&mut self, len: u64) -> Result<()> {
         match self.file(len > 0).await? {
             Some(f) => f.truncate(len).await,
+            None => Ok(()),
+        }
+    }
+    async fn cut(&mut self, len: u64, upto: u64) -> Result<()> {
+        match self.file(false).await? {
+            Some(f) => f.cut(len, upto).await,
             None => Ok(()),
         }
     }
@@ -1851,6 +1940,9 @@ impl LogFile for AnyLogFile {
     async fn flush(&mut self) -> Result<()> {
         log_file!(self, l => l.flush().await)
     }
+    async fn cut(&mut self, len: u64, upto: u64) -> Result<()> {
+        log_file!(self, l => l.cut(len, upto).await)
+    }
 }
 
 impl AnyContent {
@@ -1924,7 +2016,8 @@ pub async fn open_store(
     pod_id: &str,
     opts: WorkspaceOptions,
 ) -> std::result::Result<(WebWorkspace, Option<VolumeLock>, Ephemeral), Errno> {
-    if !probe_opfs_sync().await {
+    let probe = probe_opfs().await;
+    if probe == OpfsProbe::No {
         let why = match storage_stalled() {
             Some(_) => Ephemeral::Stalled,
             None => Ephemeral::NoOpfs,
@@ -1936,6 +2029,12 @@ pub async fn open_store(
         Ok(None) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Locked)),
         Err(()) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Stalled)),
     };
+    // A full origin: a store that is there opens from it; one not made yet, whose files
+    // cannot be made, in memory.
+    if probe == OpfsProbe::Full && !store_made(store, pod_id).await {
+        drop(lock);
+        return Ok((open_memory(opts, None).await?, None, Ephemeral::NoOpfs));
+    }
     let (content, logs, v2) = opfs_stores(store, pod_id).await?;
     let ws = Workspace::open_v2(content, logs, v2, opts).await?;
     Ok((ws, Some(lock), Ephemeral::No))
@@ -1971,6 +2070,23 @@ pub fn store_lock_name(store: &str, pod_id: &str) -> String {
         "webpod:{}:{pod_id}",
         store.strip_prefix("webpod-").unwrap_or(store)
     )
+}
+
+/// Whether `<store>/<pod_id>/meta.a` is there (the store was made).
+async fn store_made(store: &str, pod_id: &str) -> bool {
+    let found = async {
+        let root: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
+            .await?
+            .unchecked_into();
+        let Some(top) = subdir(&root, store, false).await? else {
+            return Ok(false);
+        };
+        let Some(dir) = subdir(&top, pod_id, false).await? else {
+            return Ok(false);
+        };
+        Ok::<bool, Error>(file(&dir, "meta.a", false).await?.is_some())
+    };
+    found.await.unwrap_or(false)
 }
 
 /// The OPFS stores of `pod_id`'s workspace in `store` (`<store>/<pod_id>/{meta.a,meta.b,blobs/}`).

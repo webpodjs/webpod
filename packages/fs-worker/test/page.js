@@ -110,6 +110,10 @@ async function run() {
     await fullShare(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "fulllog") {
+    await fullLog(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "removals") {
     await removals(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -1351,6 +1355,7 @@ async function run() {
   wk.w.terminate();
   await hostShares(image, wsPersistent);
   await fullShare(wsPersistent);
+  await fullLog(wsPersistent);
   await storageStalls(image, wsPersistent);
   await packs(wsPersistent);
   await removals(wsPersistent);
@@ -1580,6 +1585,78 @@ async function fullShare(opfs) {
   check("webpod-home: the files accepted while the origin was full are kept once it synced", accepted >= 1 && back.every(Boolean), { accepted, back });
   timings.fullShare = { accepted, warnings: warnings.length, refused: during.refused, okAgainMs: waited };
   await exchange(hs, Array.from({ length: accepted + 1 }, (_, i) => p9(76, 6 + i, u32(0), `f${i}.bin`, u32(0))));
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+}
+
+// A full origin and a metadata log past a power of two: WebKit charges a sync access handle's file the power of
+// two above its last byte (test/quota-worker.js's capacity), so on a full origin the record that needed the next one
+// failed, an unlink's too: nothing could be removed, also after a reload. With setLogReserve (WebKit's, set here in any
+// browser) the log keeps room after its records while the origin has room: a host process's files, kept in the log
+// until its records end just below a power of two, are all removed on a full origin, and in a new FS Worker (what a
+// reload makes, the capacity its files' sizes) they stay removed and more changes are logged.
+async function fullLog(opfs) {
+  if (!opfs) return;
+  const pod = `e2e-fulllog-${Date.now()}`;
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const quota = (wk, armed) => wk.request({ type: "test-quota", armed, webkit: true, capacity: true, logReserve: true }, (m) => m.type === "test-quota");
+  // (capacity and the reserve before the share's log is opened: at its first host session)
+  const start = async (armed) => {
+    const wk = startWorker("/test/quota-worker.js");
+    await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: false, shares: ["webpod-home"] }, (m) => m.type === "volumes" || m.type === "error");
+    await quota(wk, armed);
+    const memory = new SharedArrayBuffer(slot(2));
+    initRing(memory, slot(0), CAP);
+    initRing(memory, slot(1), CAP);
+    const hs = { memory, fromEngine: slot(0), toEngine: slot(1) };
+    await wk.request({ type: "attach", id: "webpod-home", client: "h@log", ...hs }, (m) => m.client === "h@log");
+    await exchange(hs, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+    return { wk, hs };
+  };
+  const MIB = 1 << 20;
+  const small = new Uint8Array(4096).fill(0x4c);
+  const records = async (wk, armed) => Math.max(0, ...(await quota(wk, armed)).logs.map((l) => l.records));
+  const create = (name, data) => [p9(110, 2, u32(0), u32(10), u16(0)), p9(14, 3, u32(10), name, u32(0o102), u32(0o644), u32(0)),
+    ...(data ? [p9(118, 4, u32(10), u64(0), u32(data.length), data)] : []), p9(120, 5, u32(10))];
+  let { wk, hs } = await start(false);
+  await exchange(hs, create("kept", small));
+  // Files of 4 KiB until the records end within 24 KiB below a power of two (2 MiB at least; each file's contents are
+  // logged at the next sync): their unlinks' records then pass it.
+  let n = 0, end = await records(wk, false), edge = 0;
+  for (let round = 0; round < 40; round++) {
+    let p = 2 * MIB;
+    while (p <= end) p *= 2;
+    const gap = p - end;
+    if (gap <= 24 << 10) { edge = p; break; }
+    const k = Math.max(1, Math.floor((gap - (16 << 10)) / 4700));
+    for (let i = 0; i < k; i++) await exchange(hs, create(`f${n++}`, small));
+    await sleep(1300);
+    end = await records(wk, false);
+  }
+  // A full origin: no file grows past what it holds, no new one is made.
+  const before = await records(wk, true);
+  const failed = [];
+  for (let i = 0; i < n; i += 50) {
+    const rep = await exchange(hs, Array.from({ length: Math.min(50, n - i) }, (_, j) => p9(76, 6 + j, u32(0), `f${i + j}`, u32(0))));
+    rep.forEach((m, j) => ecode(m) && failed.push([i + j, ecode(m)]));
+  }
+  const rep = await exchange(hs, [...create("empty"), p9(76, 9, u32(0), "empty", u32(0))]);
+  const after = await records(wk, true);
+  check("a full origin: a host process's rm of its files works when the log's records pass a power of two",
+    edge > 0 && failed.length === 0 && after > edge && rep.every((m) => ecode(m) === 0), { files: n, edge, before, after, failed: failed.slice(0, 5), failures: failed.length, rep: rep.map((m) => [m[4], ecode(m)]) });
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  // A new FS Worker on the full origin (a reload: its log files, open, charged their sizes).
+  ({ wk, hs } = await start(false));
+  await quota(wk, true);
+  const look = await exchange(hs, [p9(110, 2, u32(0), u32(11), u16(1), "kept"), p9(110, 3, u32(0), u32(12), u16(1), "f0"), p9(110, 4, u32(0), u32(13), u16(1), `f${n - 1}`)]);
+  const more = [];
+  for (let i = 0; i < 100; i++) more.push(...(await exchange(hs, [...create(`g${i}`), p9(76, 9, u32(0), `g${i}`, u32(0))])));
+  check("a full origin, then a new FS Worker: the files stay removed, and creates and unlinks are logged",
+    look[0][4] === 111 && ecode(look[1]) === 2 && ecode(look[2]) === 2 && more.every((m) => ecode(m) === 0), { look: look.map((m) => [m[4], ecode(m)]), failed: more.filter((m) => ecode(m)).length });
+  timings.fullLog = { files: n, edge, before, after };
+  await quota(wk, false);
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
 }

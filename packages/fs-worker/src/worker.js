@@ -50,7 +50,7 @@
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
-import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setChunkCacheReserve, setLargeQuota, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
+import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setChunkCacheReserve, setLargeQuota, setLogReserve, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
@@ -98,6 +98,9 @@ const ready = init().then(async (v) => {
     writable = !big && typeof self.FileSystemFileHandle?.prototype?.createWritable === "function";
     setWritableCreate(writable);
     setLargeQuota(big);
+    // The metadata logs keep room after their records: WebKit charges a sync access handle's file the power of two
+    // above its last byte, and on a full origin the record that needed the next one failed, an unlink's too.
+    setLogReserve(true);
     webkit = { quota, ms, writable };
   }
   // The image chunk cache keeps a reserve free by the estimate where it tells the disk: not in WebKit through
@@ -1135,10 +1138,11 @@ async function onStop() {
   for (const sh of shares.values()) {
     for (const h of sh.hosts.values()) h?.events?.close();
     sh.hosts.clear();
-    await sh.opening?.then((fs) => fs.close(), () => {});
+    // One that cannot sync (on a full origin, a file whose object could not be made) still lets the others close.
+    await sh.opening?.then((fs) => fs.close(), () => {}).catch((e) => log("warn", `${sh.id}: close: ${e?.message ?? e}`));
   }
   host?.close();
-  await workspace?.close();
+  await workspace?.close()?.catch((e) => log("warn", `workspace: close: ${e?.message ?? e}`));
   await volumes?.close();
   await settleWaits();
   post({ type: "stopped" });

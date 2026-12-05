@@ -1276,47 +1276,70 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Makes everything durable, compacting the log when it has grown.
     pub async fn sync(&mut self) -> R<()> {
         let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
-        // Still dirty if this fails: the next sync logs them. Packs first: the records point
-        // into them.
-        let mut flushed = Ok(());
+        // Packs first: the records point into them. A file whose contents cannot be made durable
+        // (on a full origin, an object that could not be made) stays dirty, and so do those with
+        // objects after it, not tried: the next sync logs them. The others' records are logged all
+        // the same, and the log is flushed (with what was logged since the last sync: on a full
+        // origin a sync failed there, and none of it was durable).
+        let mut failed = None;
         for p in self.pack_dirty.clone() {
-            flushed = self.content.pack_flush(p).await;
-            if flushed.is_err() {
+            if let Err(e) = self.content.pack_flush(p).await {
+                failed = Some(e);
                 break;
             }
             self.pack_dirty.remove(&p);
         }
+        let packs = failed.is_none();
+        let (mut ops, mut kept) = (Vec::new(), Vec::new());
         for &ino in &dirty {
-            if flushed.is_err() {
-                break;
-            }
-            if self
-                .nodes
-                .get(&ino)
-                .is_some_and(|n| n.inline.is_none() && n.packed.is_none())
-            {
-                flushed = self.content.flush(ino).await;
+            let Some(n) = self.nodes.get(&ino) else {
+                continue;
+            };
+            let durable = if n.inline.is_some() || n.attr.kind != Kind::File {
+                true
+            } else if n.packed.is_some() {
+                packs
+            } else if failed.is_none() {
+                match self.content.flush(ino).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if durable {
+                ops.push(self.put(ino));
+            } else {
+                kept.push(ino);
             }
         }
-        let ops: Vec<Op> = dirty
-            .iter()
-            .filter(|i| self.nodes.contains_key(i))
-            .map(|&i| self.put(i))
-            .collect();
-        let logged = match flushed {
-            Ok(()) if !ops.is_empty() => self.log.append(&ops).await,
-            other => other,
+        let logged = if ops.is_empty() {
+            Ok(())
+        } else {
+            self.log.append(&ops).await
         };
         if let Err(e) = logged {
             self.dirty
                 .extend(dirty.into_iter().filter(|i| self.nodes.contains_key(i)));
+            let _ = self.log.flush().await;
             return Err(e.into());
         }
+        self.dirty.extend(kept);
+        if let Some(e) = failed {
+            let _ = self.log.flush().await;
+            return Err(e.into());
+        }
+        // Durable first: a compaction (into the other file) that fails, as on a full origin where
+        // that file has no room (WebKit), leaves them logged, and is tried again later.
+        self.log.flush().await?;
         if self.log.wants_compaction() {
             let snap = snapshot(&self.nodes);
-            self.log.compact(&snap).await?;
-        } else {
-            self.log.flush().await?;
+            if self.log.compact(&snap).await.is_err() {
+                self.log.defer_compaction();
+            }
         }
         // Logged: the objects of files packed since go (a failure: the next open's orphan pass).
         for ino in std::mem::take(&mut self.stale) {

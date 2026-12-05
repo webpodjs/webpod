@@ -7,11 +7,24 @@
 // writes, no new directory or file is made (NotFoundError, where an existing one opens as before).
 // With untilRemoved, it is disarmed by the first removal of an entry (the room it frees). Each test-quota reply
 // counts the sync access handles and createWritable streams refused since the last one (refused).
+// With capacity, a sync access handle's file holds what WebKit charges it (docs/design/opfs-quota.md §2): the
+// power of two above its last byte written or truncated to, 1 MiB at least, as much as its size when it is opened;
+// while armed nothing grows past that (QuotaExceededError, also with webkit). The reply then has, for each metadata log
+// file opened (meta*), its name, size, capacity and where its last write that was not all zeros ended (records). And
+// logReserve sets the FS Worker's setLogReserve (WebKit's, in any browser).
 let armed = false;
 let refused = 0;
 let webkit = false;
 let disk = false;
 let untilRemoved = false;
+let capacity = false;
+const MIB = 1 << 20;
+/** The least power of two above `n`, 1 MiB at least. */
+const above = (n) => { let p = MIB; while (p <= n) p *= 2; return p; };
+/** Sync access handles and what their files hold: { name, cap, records }; the logs' too, in order. */
+const held = new WeakMap();
+const logs = [];
+const quotaExceeded = () => new DOMException("The quota has been exceeded.", "QuotaExceededError");
 const removeEntry = FileSystemDirectoryHandle.prototype.removeEntry;
 FileSystemDirectoryHandle.prototype.removeEntry = async function (...args) {
   const r = await removeEntry.apply(this, args);
@@ -31,23 +44,53 @@ for (const [proto, method] of [[FileSystemDirectoryHandle.prototype, "getDirecto
 }
 const write = FileSystemSyncAccessHandle.prototype.write;
 FileSystemSyncAccessHandle.prototype.write = function (...args) {
-  if (armed && !webkit) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+  if (armed && !webkit) throw quotaExceeded();
+  const f = capacity && held.get(this);
+  if (f) {
+    const end = (args[1]?.at ?? 0) + (args[0].byteLength ?? args[0].length);
+    if (end > f.cap) {
+      if (armed) {
+        refused++;
+        throw quotaExceeded();
+      }
+      f.cap = above(end);
+    }
+    if (f.log && end > f.records && new Uint8Array(args[0].buffer ?? args[0], args[0].byteOffset ?? 0, args[0].byteLength).some((b) => b !== 0)) f.records = end;
+  }
   return write.apply(this, args);
 };
+const truncate = FileSystemSyncAccessHandle.prototype.truncate;
+FileSystemSyncAccessHandle.prototype.truncate = function (n) {
+  const f = capacity && held.get(this);
+  if (f && n > 0 && above(n) > f.cap) {
+    if (armed) {
+      refused++;
+      throw quotaExceeded();
+    }
+    f.cap = above(n);
+  }
+  if (f?.log) f.records = Math.min(f.records, n);
+  return truncate.call(this, n);
+};
 const createSync = FileSystemFileHandle.prototype.createSyncAccessHandle;
-FileSystemFileHandle.prototype.createSyncAccessHandle = function (...args) {
+FileSystemFileHandle.prototype.createSyncAccessHandle = async function (...args) {
   if (armed && webkit) {
     refused++;
-    return Promise.reject(new DOMException("The object is in an invalid state.", "InvalidStateError"));
+    throw new DOMException("The object is in an invalid state.", "InvalidStateError");
   }
-  return createSync.apply(this, args);
+  const h = await createSync.apply(this, args);
+  const size = h.getSize();
+  const f = { name: this.name, cap: size ? above(size - 1) : 0, records: size, log: /^meta/.test(this.name), h };
+  held.set(h, f);
+  if (f.log) logs.push(f);
+  return h;
 };
 const createWritable = FileSystemFileHandle.prototype.createWritable;
 if (createWritable) {
   FileSystemFileHandle.prototype.createWritable = function (...args) {
     if (armed) {
       refused++;
-      return Promise.reject(new DOMException("The quota has been exceeded.", "QuotaExceededError"));
+      return Promise.reject(quotaExceeded());
     }
     return createWritable.apply(this, args);
   };
@@ -59,6 +102,7 @@ StorageManager.prototype.estimate = async function (...args) {
 };
 // Messages that arrive while the worker module loads wait for its handler.
 let early = [];
+let pkg = null;
 self.addEventListener("message", (e) => {
   if (e.data?.type === "test-quota") {
     e.stopImmediatePropagation();
@@ -66,7 +110,10 @@ self.addEventListener("message", (e) => {
     webkit = e.data.webkit === true;
     disk = e.data.disk === true;
     untilRemoved = e.data.untilRemoved === true;
-    self.postMessage({ type: "test-quota", armed, refused });
+    capacity = e.data.capacity === true;
+    if (typeof e.data.logReserve === "boolean") pkg?.setLogReserve(e.data.logReserve);
+    const open = logs.filter((f) => { try { f.size = f.h.getSize(); return true; } catch { return false; } });
+    self.postMessage({ type: "test-quota", armed, refused, logs: open.map(({ name, size, cap, records }) => ({ name, size, cap, records })) });
     refused = 0;
   } else if (early && !e.__replayed) {
     e.stopImmediatePropagation();
@@ -74,6 +121,7 @@ self.addEventListener("message", (e) => {
   }
 });
 await import("/dist/worker.js");
+pkg = await import("/dist/pkg/webpod_fs_wasm.js");
 const queued = early;
 early = null;
 for (const e of queued) {

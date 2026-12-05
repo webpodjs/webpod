@@ -650,6 +650,81 @@ impl LogFile for FlakyLog {
     }
 }
 
+/// A log file whose writes at its start fail while `full` is set: a compaction's, which writes the
+/// other file from its start (appends never do), as on a full origin where that file has no room
+/// (WebKit).
+#[derive(Default)]
+struct NoRoomLog {
+    inner: MemoryLogFile,
+    full: std::rc::Rc<Cell<bool>>,
+    refused: std::rc::Rc<Cell<u32>>,
+}
+
+impl LogFile for NoRoomLog {
+    async fn read_all(&mut self) -> crate::Result<Vec<u8>> {
+        self.inner.read_all().await
+    }
+    async fn write_at(&mut self, offset: u64, data: &[u8]) -> crate::Result<()> {
+        if offset == 0 && self.full.get() {
+            self.refused.set(self.refused.get() + 1);
+            return Err(crate::Error::NoSpace("injected: no room".into()));
+        }
+        self.inner.write_at(offset, data).await
+    }
+    async fn truncate(&mut self, len: u64) -> crate::Result<()> {
+        self.inner.truncate(len).await
+    }
+    async fn flush(&mut self) -> crate::Result<()> {
+        self.inner.flush().await
+    }
+}
+
+#[test]
+fn a_compaction_with_no_room_leaves_the_sync_durable_and_is_tried_again_later() {
+    let full = std::rc::Rc::new(Cell::new(false));
+    let refused = std::rc::Rc::new(Cell::new(0));
+    let logs = [0, 1].map(|_| NoRoomLog {
+        full: full.clone(),
+        refused: refused.clone(),
+        ..Default::default()
+    });
+    let mut ws = block_on(Workspace::open(MemoryContent::default(), logs, opts())).unwrap();
+    let file = |ws: &mut Workspace<MemoryContent, NoRoomLog>, name: &str, data: &[u8]| {
+        let a = block_on(ws.create(ROOT_INO, name.as_bytes(), Kind::File, 0o644, 0, 0, 0)).unwrap();
+        block_on(ws.write(a.ino, 0, data)).unwrap();
+    };
+    // Files kept in the log, past 4 MiB of it: the sync that logs them wants a compaction, which
+    // finds no room.
+    for i in 0..300 {
+        file(&mut ws, &format!("f{i}"), &[7u8; 16 << 10]);
+    }
+    full.set(true);
+    block_on(ws.sync()).unwrap();
+    assert_eq!(refused.get(), 1);
+    // Durable: after a crash every file is there.
+    let durable = ws.log_files_mut().each_ref().map(|f| MemoryLogFile {
+        data: f.inner.durable.clone(),
+        durable: f.inner.durable.clone(),
+    });
+    let mut crashed = block_on(Workspace::open(ws.content_mut().clone(), durable, opts())).unwrap();
+    let f299 = crashed.resolve(b"/workspace/f299", true).unwrap();
+    assert_eq!(read_all(&mut crashed, f299), vec![7u8; 16 << 10]);
+    // Not tried again at the next syncs, until the log has grown an eighth more.
+    for i in 0..10 {
+        file(&mut ws, &format!("g{i}"), b"small");
+        block_on(ws.sync()).unwrap();
+    }
+    assert_eq!(refused.get(), 1);
+    // Room again, the log grown an eighth: compacted into the other file.
+    full.set(false);
+    for i in 0..40 {
+        file(&mut ws, &format!("h{i}"), &[8u8; 16 << 10]);
+    }
+    block_on(ws.sync()).unwrap();
+    let lens = ws.log_files_mut().each_ref().map(|f| f.inner.data.len());
+    assert!(lens[0] == 0 && lens[1] > 0, "{lens:?}");
+}
+
 type Flaky = Workspace<MemoryContent, FlakyLog>;
 
 fn flaky() -> (Flaky, std::rc::Rc<Cell<bool>>) {
@@ -905,6 +980,90 @@ impl ContentStore for Quota {
     async fn list(&mut self) -> crate::Result<Vec<Ino>> {
         self.inner.list().await
     }
+}
+
+/// A content store whose flush fails for one inode (on a full origin, an object that could not be
+/// made: OpfsContent).
+#[derive(Default)]
+struct NoFlush {
+    inner: MemoryContent,
+    refused: std::rc::Rc<Cell<Ino>>,
+}
+
+impl ContentStore for NoFlush {
+    async fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        self.inner.read(ino, offset, buf).await
+    }
+    async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> crate::Result<()> {
+        self.inner.write(ino, offset, data).await
+    }
+    async fn truncate(&mut self, ino: Ino, size: u64) -> crate::Result<()> {
+        self.inner.truncate(ino, size).await
+    }
+    async fn remove(&mut self, ino: Ino) -> crate::Result<()> {
+        self.inner.remove(ino).await
+    }
+    async fn flush(&mut self, ino: Ino) -> crate::Result<()> {
+        if ino == self.refused.get() {
+            return Err(crate::Error::NoSpace(
+                "injected: no room for its object".into(),
+            ));
+        }
+        self.inner.flush(ino).await
+    }
+    async fn list(&mut self) -> crate::Result<Vec<Ino>> {
+        self.inner.list().await
+    }
+}
+
+#[test]
+fn a_sync_with_a_file_that_cannot_be_made_logs_the_others_and_flushes_the_log() {
+    let refused = std::rc::Rc::new(Cell::new(0));
+    let store = NoFlush {
+        refused: refused.clone(),
+        ..Default::default()
+    };
+    let mut ws: Workspace<NoFlush, MemoryLogFile> =
+        block_on(Workspace::open(store, Default::default(), opts())).unwrap();
+    // A file past the inline limit whose object cannot be made, then a directory with a small file.
+    let big = block_on(ws.create(ROOT_INO, b"big", Kind::File, 0o644, 0, 0, 0)).unwrap();
+    block_on(ws.write(big.ino, 0, &vec![1; 3 * INLINE_MAX as usize])).unwrap();
+    refused.set(big.ino);
+    let d = block_on(ws.mkdir(ROOT_INO, b"d", 0o755, 0, 0)).unwrap();
+    let small = block_on(ws.create(d.ino, b"small", Kind::File, 0o644, 0, 0, 0)).unwrap();
+    block_on(ws.write(small.ino, 0, b"kept")).unwrap();
+    assert_eq!(block_on(ws.sync()), Err(Errno::ENOSPC));
+    // A crash now: the directory and the small file's contents are there, the big file as its
+    // create logged it (its contents are not durable).
+    let durable = ws.log_files_mut().each_ref().map(|f| MemoryLogFile {
+        data: f.durable.clone(),
+        durable: f.durable.clone(),
+    });
+    let mut crashed = block_on(Workspace::open(
+        ws.content_mut().inner.clone(),
+        durable,
+        opts(),
+    ))
+    .unwrap();
+    let s = crashed.resolve(b"/workspace/d/small", true).unwrap();
+    assert_eq!(read_all(&mut crashed, s), b"kept");
+    let b = crashed.resolve(b"/workspace/big", true).unwrap();
+    assert_eq!(crashed.getattr(b).unwrap().size, 0);
+    // With room again, the next sync logs it.
+    refused.set(0);
+    block_on(ws.sync()).unwrap();
+    let durable = ws.log_files_mut().each_ref().map(|f| MemoryLogFile {
+        data: f.durable.clone(),
+        durable: f.durable.clone(),
+    });
+    let mut crashed = block_on(Workspace::open(
+        ws.content_mut().inner.clone(),
+        durable,
+        opts(),
+    ))
+    .unwrap();
+    let b = crashed.resolve(b"/workspace/big", true).unwrap();
+    assert_eq!(read_all(&mut crashed, b), vec![1; 3 * INLINE_MAX as usize]);
 }
 
 #[test]
