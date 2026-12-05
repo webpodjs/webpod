@@ -176,11 +176,27 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   const word = host?.useSignals?.() ?? null;
   const sig = { interrupt: word ?? new Int32Array(new SharedArrayBuffer(4)), word: !!word, handled: () => true, interactive: a.inspect || !!process.env.PYTHONINSPECT || (a.mode === "repl" && isatty(0)) };
   py.setInterruptBuffer(sig.interrupt);
+  // Without the signal word (0.3.1's host mode, node) a ^C while Python reads a line of the terminal (at >>>, in
+  // input()) reaches process.on only once Python next waits, in the statement it read: queued before that first wait,
+  // which came right after the line was read, it came at the prompt (whose line the terminal dropped), not in the
+  // statement, which it does not interrupt (sig.stale, signals() below; 0.3.2's EINTR has it at the prompt).
+  const prompt = !word && sig.interactive && isatty(0);
+  let readAt = 0, turnAt = 0;
+  sig.stale = () => turnAt > 0 && performance.now() - turnAt < 50 && turnAt - readAt < 50;
   // (EAGAIN, a terminal or pipe some other process made non-blocking: Pyodide waits and reads again. EINTR, a signal
   // while it waited, in the interrupt buffer already: CPython runs its handler then, a KeyboardInterrupt in the REPL's
   // or input()'s read, as on Linux; one the program does not handle: the signal's default action)
   py.setStdin({ read: (buf) => {
-    try { return fs.readSync(0, buf, 0, buf.length, null); } catch (e) {
+    try {
+      const n = fs.readSync(0, buf, 0, buf.length, null);
+      if (prompt && n > 0) {
+        readAt = performance.now();
+        turnAt = 0;
+        // (when Python first waits: node's tasks run then, the queued signal's among them)
+        queueMicrotask(() => { turnAt ||= performance.now(); });
+      }
+      return n;
+    } catch (e) {
       if (e.code === "EOF") return 0;
       if (e.code === "EINTR" && SIGNALS[e.signal] && !sig.handled(SIGNALS[e.signal])) { process.removeAllListeners(e.signal); process.kill(process.pid, e.signal); }
       throw e;
@@ -324,6 +340,7 @@ function signals(py, wakers, sig) {
   const die = (name) => { off(); process.kill(process.pid, name); };
   const on = Object.entries(SIGNALS).map(([name, num]) => [name, () => {
     if (!handled(num)) return die(name);
+    if (name === "SIGINT" && sig.stale?.()) return;
     // (host mode's signal word, which the controller wrote as it delivered this signal: 0, Python took it already as
     // it ran or read stdin)
     if (sig.word && !Atomics.load(interrupt, 0)) return;

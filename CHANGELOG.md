@@ -132,8 +132,9 @@ every commit.
   blocking calls do: a KeyboardInterrupt out of the wait (it ended the process before), so the REPL's statement ends
   there and a script's traceback is CPython's; after a handler that returns, the wait goes on (PEP 475). A read of
   stdin that ends with EINTR at a signal (webpod 0.3.2's host mode) gives Python the signal, as CPython has it:
-  KeyboardInterrupt at `>>>` and in `input()`. A terminal some other process made non-blocking (EAGAIN) was the end
-  of stdin; Pyodide waits and reads again now.
+  KeyboardInterrupt at `>>>` and in `input()` (before, a ^C at `>>>` is seen once the next statement waits, which
+  it leaves alone). A terminal some other process made non-blocking (EAGAIN) was the end of stdin; Pyodide waits and
+  reads again now.
 
 - **A chmod or chown in the workspace is a change**: a setattr that changed a file's
   mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a

@@ -675,6 +675,11 @@ for (const [tool, cmd, banner] of [
       await type('\r', /\n$/);
       await page.waitForTimeout(1000);
       await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
+    } else {
+      // (without it a ^C at >>> comes once Python waits, in the next statement, which it leaves alone)
+      await type('\x03', /\^C$/);
+      await page.waitForTimeout(500);
+      await type('time.sleep(1); print("next")\r', result('next'));
     }
     await type('2*21\r', result('42'));
     await type('\x04', /\n/);
