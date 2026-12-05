@@ -147,6 +147,9 @@ pub struct Workspace<C, L> {
     /// Objects of files gone into a pack, removed once a sync has logged that (until then the
     /// log may have the file as its object).
     stale: BTreeSet<Ino>,
+    /// A packed file went (unlinked, or out of its pack to be written again) since the last
+    /// sync: the next one removes the packs no file points into ([`Workspace::remove_dead_packs`]).
+    pack_gone: bool,
     dirty: BTreeSet<Ino>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
@@ -465,6 +468,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             pack_dirty: BTreeSet::new(),
             pack_size: opts.pack_size,
             stale: BTreeSet::new(),
+            pack_gone: false,
             dirty: BTreeSet::new(),
             events: Vec::new(),
             opts,
@@ -621,7 +625,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             match inline {
                 Some(len) => self.inline_bytes -= len,
                 None if object => self.content.remove(ino).await?,
-                None => {}
+                None => self.pack_gone = true,
             }
         }
         Ok(())
@@ -851,11 +855,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if n.attr.nlink == 0 {
             if n.pins == 0 || n.attr.kind == Kind::Dir {
                 let file = n.attr.kind == Kind::File && n.inline.is_none() && n.packed.is_none();
+                let packed = n.packed.is_some();
                 let freed = n.inline.as_ref().map_or(0, |d| d.len() as u64);
                 u.inline_bytes.get_or_insert(self.inline_bytes);
                 self.inline_bytes -= freed;
                 u.dirty.push((ino, self.dirty.remove(&ino)));
                 u.removed.push(self.nodes.remove(&ino).expect("exists"));
+                self.pack_gone |= packed;
                 return (vec![Op::Del(ino)], file);
             }
             return (vec![self.put(ino)], false);
@@ -1318,7 +1324,36 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 let _ = self.content.remove(ino).await;
             }
         }
+        if std::mem::take(&mut self.pack_gone) {
+            self.remove_dead_packs().await;
+        }
         Ok(())
+    }
+
+    /// Once a sync has logged that packed files went: the packs no file points into go, the one
+    /// appended to too (the next file packed starts a new one). Until then a pack kept the bytes
+    /// of every file deleted from it until the next open (148 MiB after a guest's `rm -rf`
+    /// of nuxt's `node_modules`, against 31 MiB of log without packs). One that cannot be
+    /// removed now is tried again at the next sync.
+    async fn remove_dead_packs(&mut self) {
+        let live: BTreeSet<u32> = self
+            .nodes
+            .values()
+            .filter_map(|n| n.packed.map(|e| e.pack))
+            .collect();
+        let Ok(packs) = self.content.pack_list().await else {
+            self.pack_gone = true;
+            return;
+        };
+        for n in packs.into_iter().filter(|n| !live.contains(n)) {
+            if self.pack.is_some_and(|(p, _)| p == n) {
+                self.pack = None;
+            }
+            self.pack_dirty.remove(&n);
+            if self.content.pack_remove(n).await.is_err() {
+                self.pack_gone = true;
+            }
+        }
     }
 
     /// [`Workspace::snapshot_ops`] as version 1 has them: a packed file as one with an object
@@ -1394,7 +1429,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     }
 
     /// A packed file about to change gets an object of its own again, with its contents; its
-    /// extent is left behind (garbage, collected at open).
+    /// extent is left behind (garbage: its pack goes at the next sync once no file is left in it,
+    /// [`Workspace::remove_dead_packs`], else it is compacted at an open).
     async fn unpack(&mut self, ino: Ino) -> R<()> {
         let Some(e) = self.nodes[&ino].packed else {
             return Ok(());
@@ -1403,6 +1439,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if self.stale.remove(&ino) {
             self.node_mut(ino)?.packed = None;
             self.dirty.insert(ino);
+            self.pack_gone = true;
             return Ok(());
         }
         let mut data = vec![0u8; e.len as usize];
@@ -1421,6 +1458,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         self.node_mut(ino)?.packed = None;
         self.dirty.insert(ino);
+        self.pack_gone = true;
         Ok(())
     }
 

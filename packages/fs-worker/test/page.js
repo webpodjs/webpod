@@ -1627,6 +1627,26 @@ async function packs(opfs) {
   check("packs: packs: false takes the store back to version 1, every file there", bad === -1 && !dir2["packs/"] && !dir2["meta2.a"] && !dir2["meta2.b"],
     { bad, dir2 });
   await stop(wk);
+  // A pack no file is left in goes at the next sync, the one appended to too, and the next files packed start
+  // a new one: its bytes stayed until the pod's next open (148 MiB after a guest's rm -rf of nuxt's node_modules).
+  pod += "-d";
+  ({ wk, ws } = await start(true));
+  codes = await writeAll(ws);
+  await sleep(1500);
+  const dirA = await podDir();
+  codes.push(...(await each(ws, Array.from({ length: N }, (_, i) => p9(76, 30, u32(0), `p${i}`, u32(0))))));
+  await sleep(1500);
+  const dirB = await podDir();
+  codes.push(...(await writeAll(ws)));
+  await sleep(1500);
+  const dirC = await podDir();
+  await stop(wk);
+  ({ wk, ws } = await start(true));
+  bad = await allBack(ws, data);
+  check(packed ? "packs: a pack whose files were all unlinked goes at the next sync, and new files start a new one" : "packs: files unlinked and written again",
+    codes.every((c) => c === 0) && bad === -1 && (!packed || (dirA["packs/"] === 1 && dirB["packs/"] === 0 && dirC["packs/"] === 1)),
+    { dirA, dirB, dirC, bad, codes: codes.filter(Boolean) });
+  await stop(wk);
 }
 
 // Unlinked files' objects go in the background (removeEntry took 0.7 ms in Chromium and WebKit, 6.9 ms in

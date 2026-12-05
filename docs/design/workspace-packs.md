@@ -51,7 +51,10 @@ version 1, and nothing else:
 - **Garbage:** at open, a pack no file points into is removed, and one other than the last whose files hold less than
   half of `PACK_SIZE` has them appended to the last one (or a new one), logged, and is then removed (WebKit gives back
   nothing removed while the page lives). This runs whenever the store is at version 2, `packs` unset too: unset makes
-  no pack for new files, but moves packed ones.
+  no pack for new files, but moves packed ones. In between, a sync after a packed file went (unlinked, or out of its
+  pack to be written again) removes the packs no file points into any more, once the log it flushed says so, the one
+  appended to too (the next file packed starts a new one):, where a guest's `rm -rf` of nuxt's `node_modules`
+  left 148 MiB of packs until the next open, against 31 MiB of metadata log without packs.
 - **Where:** WebKit only (`workspace: { packs: true }`, §6), where the quota is per SAH file. Chromium and Firefox
   charge bytes; fewer OPFS files would make creation faster there too, but that is a separate measurement.
 - **No object before the close:** with packs, a new object waits for its file's close (or a flush) before it is made,

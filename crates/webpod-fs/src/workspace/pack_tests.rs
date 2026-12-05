@@ -297,6 +297,64 @@ fn packs_mostly_garbage_are_compacted_at_open_and_empty_ones_go() {
 }
 
 #[test]
+fn a_pack_no_file_is_left_in_goes_at_the_next_sync() {
+    let packs = |ws: &Ws| {
+        let mut v: Vec<u32> = ws.content().packs.keys().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    let mut ws = open(new_store(), PackMode::On);
+    // 1 MiB packs (opts): f0..f7 in pack 1, f8..f15 in pack 2, f16..f19 in pack 3.
+    let files: Vec<Vec<u8>> = (0..20).map(|i| bytes(120 << 10, i as u8)).collect();
+    for (i, data) in files.iter().enumerate() {
+        put(&mut ws, &format!("f{i}"), data);
+    }
+    block_on(ws.sync()).unwrap();
+    assert_eq!(packs(&ws), [1, 2, 3]);
+    // Unlinked, and a crash before any sync: the log still has them, and their pack.
+    for i in 8..16 {
+        block_on(ws.unlink(ROOT_INO, format!("f{i}").as_bytes(), false)).unwrap();
+    }
+    assert_eq!(packs(&ws), [1, 2, 3], "until the sync");
+    let mut ws = open(close(ws, true), PackMode::On);
+    assert_eq!(read(&mut ws, "f8"), files[8]);
+    // Unlinked again: pack 2 goes at the next sync.
+    for i in 8..16 {
+        block_on(ws.unlink(ROOT_INO, format!("f{i}").as_bytes(), false)).unwrap();
+    }
+    block_on(ws.sync()).unwrap();
+    assert_eq!(packs(&ws), [1, 3]);
+    // The pack appended to goes too; the next file packed starts a new one.
+    for i in 16..20 {
+        block_on(ws.unlink(ROOT_INO, format!("f{i}").as_bytes(), false)).unwrap();
+    }
+    block_on(ws.sync()).unwrap();
+    assert_eq!(packs(&ws), [1]);
+    let new = bytes(3 * INLINE_MAX as usize, 99);
+    put(&mut ws, "new", &new);
+    assert_eq!(packs(&ws), [1, 4]);
+    // Pack 1's files each written again (out of it, and back into the pack appended to at
+    // their close): pack 1 goes at the next sync.
+    let mut want = files[..8].to_vec();
+    for (i, w) in want.iter_mut().enumerate() {
+        let ino = ws.lookup(ROOT_INO, format!("f{i}").as_bytes()).unwrap().ino;
+        ws.pin(ino).unwrap();
+        block_on(ws.write(ino, 0, b"X")).unwrap();
+        block_on(ws.unpin(ino)).unwrap();
+        w[0] = b'X';
+    }
+    block_on(ws.sync()).unwrap();
+    assert!(!packs(&ws).contains(&1), "{:?}", packs(&ws));
+    for crash in [false, true] {
+        ws = open(close(ws, crash), PackMode::On);
+        assert_eq!(read(&mut ws, "new"), new);
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(&read(&mut ws, &format!("f{i}")), w, "f{i}");
+        }
+    }
+}
+
+#[test]
 fn a_dump_of_a_packed_store_restores_at_version_1() {
     let mut ws = open(new_store(), PackMode::On);
     let (small, medium, big) = three(&mut ws);
