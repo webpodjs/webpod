@@ -813,18 +813,25 @@ test("routeTopLevel: npm's commands on its global packages go to the guest", () 
   assert.equal(routeTopLevel({ command: "npm", args: ["i", "x"], env: { NPM_CONFIG_GLOBAL: "true" } }, ctx).reason, reason);
   assert.equal(routeTopLevel({ command: "npm", args: ["i", "x"], env: { npm_config_location: "global" } }, ctx).reason, reason);
   assert.equal(routeTopLevel({ command: "npm", args: ["link"] }, ctx).reason, "npm link: the global packages are the guest's (/usr/local)");
+  // A global setting written: the global npmrc, /usr/local/etc/npmrc.
+  for (const args of [["config", "set", "-g", "k=v"], ["set", "-g", "k=v"], ["config", "delete", "k", "--global"], ["c", "edit", "-g"]]) assert.equal(routeTopLevel({ command: "npm", args }, ctx).reason, reason, args.join(" "));
   // Local ones, what prints a path or a setting, -g taken back, an argument of a script's.
-  for (const args of [["i", "x"], ["root", "-g"], ["prefix", "-g"], ["config", "get", "prefix", "-g"], ["i", "-g", "--no-global", "x"], ["i", "--location=user", "x"], ["run", "build", "--", "-g"]]) assert.equal(routeTopLevel({ command: "npm", args }, ctx).runner, "host", args.join(" "));
+  for (const args of [["i", "x"], ["root", "-g"], ["prefix", "-g"], ["config", "get", "prefix", "-g"], ["config", "list", "-g"], ["get", "prefix", "-g"], ["config", "set", "k=v"], ["i", "-g", "--no-global", "x"], ["i", "--location=user", "x"], ["run", "build", "--", "-g"]]) assert.equal(routeTopLevel({ command: "npm", args }, ctx).runner, "host", args.join(" "));
   assert.equal(routeTopLevel({ command: "npm", args: ["i", "x"], env: { npm_config_global: "false" } }, ctx).runner, "host");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js", "-g"] }, ctx).runner, "host");
 });
 
-test("globalCommand: yarn 1's global (but bin and dir), link and unlink", () => {
+test("globalCommand: yarn 1's global (but bin and dir), link and unlink, corepack's yarn's global", () => {
   const yarn = "/opt/yarn-v1.22.22/bin/yarn.js";
   for (const s of [yarn, "/opt/yarn-v1.22.22/bin/yarnpkg", "/usr/local/lib/node_modules/yarn/bin/yarn.js"]) assert.equal(globalCommand(s, ["global", "add", "x"], {}), "yarn global: the global packages are the guest's (/usr/local)", s);
   assert.equal(globalCommand(yarn, ["--silent", "global", "upgrade"], {}), "yarn global: the global packages are the guest's (/usr/local)");
   for (const args of [["link"], ["unlink", "x"]]) assert.equal(globalCommand(yarn, args, {}), "yarn link: the links are the guest's (/usr/local/share/.config/yarn/link)");
   for (const args of [["global", "bin"], ["global", "dir"], ["install"], ["add", "x"], ["run", "global"]]) assert.equal(globalCommand(yarn, args, {}), null, args.join(" "));
+  // corepack's yarn: its global (yarn 1's when corepack picks one, berry has none), not link (berry's is the project's).
+  for (const s of ["/usr/local/lib/node_modules/corepack/dist/yarn.js", "/usr/local/lib/node_modules/corepack/dist/yarnpkg.js"]) {
+    assert.equal(globalCommand(s, ["global", "add", "x"], {}), "yarn global: the global packages are the guest's (/usr/local)", s);
+    assert.equal(globalCommand(s, ["link", "../x"], {}), null, s);
+  }
   assert.equal(globalCommand("/workspace/a.js", ["i", "-g", "x"], {}), null);
 });
 

@@ -590,9 +590,10 @@ The task that closes one updates this list when it is merged:
 - Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
 - npm's and yarn 1's commands on their global packages run in the guest from their start: npm's with its global
   switch (`-g`, `--global`, `--location=global`; `npm_config_global` or `npm_config_location` in its environment), but
-  those that print a path or a setting (`npm root -g`, `npm prefix -g`, `npm config get prefix -g`), and `npm link`;
-  yarn 1's `yarn global` (but `yarn global bin` and `dir`), `yarn link` and `yarn unlink`; started by the guest (the
-  shim) and by `pod.spawn`. Their packages are in the guest's `/usr/local`, npm's prefix (`lib/node_modules`, their bins
+  those that print a path or a setting (`npm root -g`, `npm prefix -g`, `npm config get prefix -g`; `npm config set -g`
+  writes the global npmrc, `/usr/local/etc/npmrc`), and `npm link`; yarn 1's `yarn global` (but `yarn global bin` and
+  `dir`), `yarn link` and `yarn unlink`, and corepack's yarn's `yarn global`; started by the guest (the shim) and by
+  `pod.spawn`. Their packages are in the guest's `/usr/local`, npm's prefix (`lib/node_modules`, their bins
   linked in `bin`; yarn's in `share/.config/yarn`), on the guest's root disk (its overlay on the pod's data disk), which
   the page does not share: host processes see the image's there, a read-only copy of its npm, corepack and yarn 1. On
   the host such an install failed with EROFS once npm had written its cache in `$HOME`, too late to run it again in the

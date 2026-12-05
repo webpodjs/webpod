@@ -64,8 +64,9 @@ function guestNodeOption(args: string[], nodeOptions: string | undefined): strin
   return (nodeOptions ? check(nodeOptionsWords(nodeOptions), true) : null) ?? check(args, false);
 }
 
-/** npm's commands that print a path or a setting, the same on the host with its global switch (npm root -g). */
-const NPM_PRINTS = new Set(["root", "prefix", "bin", "config", "c", "get", "set", "help"]);
+/** npm's commands that print a path or a setting, the same on the host with its global switch (npm root -g); and config's. */
+const NPM_PRINTS = new Set(["root", "prefix", "bin", "get", "help"]);
+const NPM_CONFIG_PRINTS = new Set([undefined, "get", "list", "ls"]);
 
 /** An npm setting from the environment (npm_config_<key>, in any case, as npm reads it). */
 function npmEnv(env: Record<string, string | undefined> | undefined, key: string): string | undefined {
@@ -76,7 +77,9 @@ function npmEnv(env: Record<string, string | undefined> | undefined, key: string
 /**
  * Why a package manager's command on its global packages runs in the guest, else null: npm's with its global
  * switch (-g, --global, --location=global, npm_config_global, npm_config_location), but those that only print a path or
- * a setting, and npm link (its global folder, without -g too); yarn 1's global (but its bin and dir), link and unlink.
+ * a setting (a global one's set writes the global npmrc, /usr/local/etc/npmrc), and npm link (its global folder,
+ * without -g too); yarn 1's global (but its bin and dir), link and unlink, and global of corepack's yarn (yarn 1's when
+ * corepack picks one; berry has no global).
  * Their folders are the guest's /usr/local, which host processes see as the image's, read-only: an install there failed
  * with EROFS once npm had written its cache (too late to run it again in the guest), and what the guest installed there
  * is not in it. `script` is what node runs (npm's bin/npm-cli.js, yarn 1's bin/yarn.js), `args` its arguments; the
@@ -93,11 +96,13 @@ export function globalCommand(script: string, args: string[], env: Record<string
       else if (a === "--no-global" || a === "--global=false") global = false;
       else if (a === "--location" || a.startsWith("--location=")) global = (a === "--location" ? args[i + 1] : a.slice(11)) === "global";
     }
-    return global && !NPM_PRINTS.has(words[0] ?? "") ? "npm -g: the global packages are the guest's (/usr/local)" : null;
+    const prints = NPM_PRINTS.has(words[0] ?? "") || ((words[0] === "config" || words[0] === "c") && NPM_CONFIG_PRINTS.has(words[1]));
+    return global && !prints ? "npm -g: the global packages are the guest's (/usr/local)" : null;
   }
-  if (/\/bin\/yarn(?:\.js|pkg)$/.test(script)) {
+  const yarn1 = /\/bin\/yarn(?:\.js|pkg)$/.test(script);
+  if (yarn1 || /\/corepack\/dist\/yarn(?:pkg)?\.js$/.test(script)) {
     if (words[0] === "global" && words[1] !== "bin" && words[1] !== "dir") return "yarn global: the global packages are the guest's (/usr/local)";
-    if (words[0] === "link" || words[0] === "unlink") return "yarn link: the links are the guest's (/usr/local/share/.config/yarn/link)";
+    if (yarn1 && (words[0] === "link" || words[0] === "unlink")) return "yarn link: the links are the guest's (/usr/local/share/.config/yarn/link)";
   }
   return null;
 }
