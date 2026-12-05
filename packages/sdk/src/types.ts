@@ -24,7 +24,7 @@ export interface SpawnOptions {
   cwd?: string;
   /** Merged over the image's default environment. */
   env?: Record<string, string>;
-  /** Allocate a PTY. stderr is merged into stdout when set. */
+  /** Allocate a PTY. stderr is merged into stdout when set; `TERM` is `xterm-256color` unless `env` has one. */
   pty?: boolean | PtySize;
   /** `uid[:gid]` or `name[:group]`; defaults to the image's user. */
   user?: string;

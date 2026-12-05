@@ -1,6 +1,6 @@
 import type { HostModeChannel } from "../agent/backend.js";
 import { DEFAULT_WINDOW, type GuestHostModeMsg, type HostModeMsg, type HostSpawnMsg, MAX_CHUNK, STDIO_KIND } from "../agent/protocol.js";
-import { outCredit, outTaken } from "./protocol.js";
+import { markSignal, outCredit, outTaken } from "./protocol.js";
 import { type PodFs, SIGNAL_NUMBERS } from "../types.js";
 import type { HostExecController, HostWorker } from "./controller.js";
 import { PipeWriter, createPipe } from "./pipe.js";
@@ -151,10 +151,11 @@ class ShimProcess {
         return this.#end();
       }
       this.#worker = w;
-      // (its children that inherit its stdin ask for it here too)
+      // (its children that inherit its stdin ask for it here too:; and its terminal's raw mode)
       w.stdinWant = (bytes) => {
         if (this.#state === "running" && !this.#exit) this.#want(bytes);
       };
+      w.tty = (x) => this.#onReport(x);
     } catch (e) {
       if (this.#state === "starting" && !this.#exit) this.#fallback(`host start failed: ${(e as Error).message}`);
       else this.#end();
@@ -256,6 +257,8 @@ class ShimProcess {
   #signal(sig: number): void {
     if (this.#state === "done" || this.#exit) return;
     if (sig !== SIGKILL && this.#handled.has(sig) && this.#state === "running") {
+      // (its signal word first: a read of stdin that waits ends with EINTR)
+      markSignal(this.#worker?.sigWord, sig);
       this.#worker?.w.postMessage({ type: "signal", signal: sig });
       return;
     }

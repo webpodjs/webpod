@@ -159,6 +159,9 @@ let chain = Promise.resolve(), nextClient = 0;
     // Who hands its stdin over on demand (the shim's stdinDemand): the run's for a top-level process, its parent's
     // for a child that inherits it (as the SDK's controller has it).
     w.stdinWant = spec.stdinDemand ? spec.parentWant ?? null : sink ? (bytes) => sink({ type: "stdin-want", bytes }) : null;
+    // Where its terminal's raw mode goes: the run's for a top-level process, its parent's for a child (a spawnSync one's
+    // goes there, as the SDK's controller has it).
+    w.ttyUp = sink ? (x) => sink(x) : spec.ttyUp ?? null;
     // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
     // ended process; and its children end with it unless detached, as the SDK's controller ends a process's tree
     // (its _killChildren): one left running kept what it had (esbuild's service, its wasm heap); its threads too,
@@ -196,8 +199,8 @@ let chain = Promise.resolve(), nextClient = 0;
       if (m.type === "signals") w.handled = new Set(m.signals);
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
-      else if (m.type === "spawn") spawn({ ...m, parentWant: w.stdinWant }, m.port);
-      else if (m.type === "spawnSync") spawnSync({ ...m, parentWant: w.stdinWant }, ctl);
+      else if (m.type === "spawn") spawn({ ...m, parentWant: w.stdinWant, ttyUp: w.ttyUp }, m.port);
+      else if (m.type === "spawnSync") spawnSync({ ...m, parentWant: w.stdinWant, ttyUp: w.ttyUp }, ctl);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
       // A detached child's end (as the SDK's controller has it): its Worker goes with it once its parent is gone.
       else if (m.type === "detached-exit") { w.detachedExit = true; if (parents.get(spec.pid) === 1) { stop(w); kids.delete(spec.pid); parents.delete(spec.pid); } }
@@ -309,7 +312,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
@@ -454,6 +457,8 @@ let chain = Promise.resolve(), nextClient = 0;
     // A host child that falls back: again in the guest when it may (rerun), else exit 70 (as the SDK's controller).
     const onReport = ({ data: x }) => {
       if (x.type === "stdin-want") return m.parentWant?.(x.bytes);
+      // (its terminal's raw mode: its parent's terminal's, as the SDK's controller has it)
+      if (x.type === "tty") return m.ttyUp?.(x);
       if (x.type === "fallback") {
         stop(kids.get(m.pid));
         kids.delete(m.pid);
@@ -500,9 +505,10 @@ let chain = Promise.resolve(), nextClient = 0;
   const td = new TextDecoder();
   /**
    * Runs one top-level host process: { code, signal, stdout, stderr, ms, events, fallback? }. shim: what the SDK's
-   * shim bridge passes and sends, { tty, size, stdinDemand, control: [[stdout text, message],...] }: with
-   * stdinDemand, stdin is written only as stdin-want asks for it; each control message goes to the Worker once
-   * stdout contains its text. events: the Worker's tty / signals / fallback messages and the first stdin-want.
+   * shim bridge passes and sends, { tty, size, stdinDemand, stdinOpen, control: [[stdout text, message],...] }: with
+   * stdinDemand, stdin is written only as stdin-want asks for it; with stdinOpen it does not end; each control message
+   * goes to the Worker once stdout contains its text (a signal: the process's signal word first, as the SDK's shim
+   * writes it). events: the Worker's tty / signals / fallback messages and the first stdin-want.
    */
   const run = async ({ argv, env = {}, cwd = "/workspace", stdin = null, timeoutMs = 30000, shim = null }) => {
     const pid = Atomics.add(new Int32Array(pids), 0, 1);
@@ -511,27 +517,31 @@ let chain = Promise.resolve(), nextClient = 0;
       sab = PipeWriter.create(1 << 16);
       pw = new PipeWriter(sab);
       if (shim?.stdinDemand) pending = te.encode(stdin);
-      else pw.write(te.encode(stdin)).then(() => pw.close());
+      // (stdinOpen: not ended, a terminal's)
+      else pw.write(te.encode(stdin)).then(() => shim?.stdinOpen || pw.close());
     }
     const out = { 1: [], 2: [] };
     const events = [];
     const control = [...(shim?.control ?? [])];
+    let word = null;
     const t0 = performance.now();
     let w;
     const text = (l) => td.decode(l.reduce((a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; }, new Uint8Array(0)));
-    const { control: _, ...start } = shim ?? {};
+    const { control: _, stdinOpen: _open, ...start } = shim ?? {};
     const result = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ code: null, signal: "timeout" }), timeoutMs);
       startNode({ argv, env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root", ...env }, cwd, pid, ppid: 1, stdin: sab, shim: start }, null, (m) => {
         if (m.type === "out") {
           out[m.fd]?.push(m.data);
           const s = text(out[1]);
-          while (control.length && s.includes(control[0][0])) w?.postMessage(control.shift()[1]);
+          // (a signal: the process's signal word first, as the SDK's shim writes it)
+          while (control.length && s.includes(control[0][0])) { const c = control.shift()[1]; if (c.type === "signal" && word) { Atomics.store(word, 0, c.signal); Atomics.add(word, 1, 1); Atomics.notify(word, 1); } w?.postMessage(c); }
         } else if (m.type === "stdin-want") {
           if (!events.some((e) => e.type === "stdin-want")) events.push({ type: "stdin-want" });
           if (pending) { const chunk = pending.subarray(0, m.bytes); pending = pending.subarray(chunk.length); pw.write(chunk).then(() => { if (!pending.length) pw.close(); }); }
         } else if (m.type === "exit") { clearTimeout(timer); resolve({ code: m.code, signal: m.signal }); }
         else if (m.type === "fallback") { events.push(m); clearTimeout(timer); resolve({ code: null, signal: null, fallback: { reason: m.reason, rerun: m.rerun } }); }
+        else if (m.type === "signals" && m.word) { word = new Int32Array(m.word); events.push({ type: "signals", signals: m.signals, word: true }); }
         else events.push(m);
       }).then((x) => { w = x; });
     });

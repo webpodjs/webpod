@@ -6,6 +6,16 @@ every commit.
 
 ## Unreleased
 
+### Added
+
+- **Host processes: the signal word**: `globalThis[Symbol.for("webpod.host")].useSignals()` gives a host
+  node process an `Int32Array(2)` on shared memory that whoever delivers it a signal it has a handler for writes first
+  (`[0]` the signal, which the program clears: Pyodide's interrupt buffer; `[1]` a count), and from then on a read of
+  stdin that waits ends with `EINTR` (the error's `signal` its name) at each such signal, the read waiting then or the
+  next one: Pyodide's `python` takes Ctrl-C at `>>>`, in `input()` and in a computation (with
+  `@webpodjs/tool-pyodide` 314.0.8-wp.2). Without the call nothing changes (a read goes on, as node's).
+  `docs/host-exec.md`, "The signal word".
+
 ### Changed
 
 - **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
@@ -93,6 +103,16 @@ every commit.
   `WEBPOD_HOST_SH=0` in a process's environment: its `sh -c` in the guest.
 
 ### Fixed
+
+- **Host processes: a child has its parent's terminal**: the children of a process the guest's shell
+  started on a terminal have it at the fds 0 to 2 they inherit (`stdio: "inherit"`, `{ fd }` of one): a node child's
+  `isTTY`, size and resizes, a WASI program's `isatty` and wasix-lite's `tty_get`, their raw mode the terminal's. They
+  had pipes there, so python3.15 (`@webpodjs/tool-cpython`, its launcher's child) did not start its REPL. And a
+  wasix-lite tool's launcher passes the signals it gets to its command and ends as it does: Ctrl-C in python3.15's REPL
+  is a KeyboardInterrupt (it ended the launcher, and python with it).
+
+- **SDK: a pty's `TERM`**: `pod.spawn` with `pty` sets `TERM=xterm-256color` unless `env` has one (there
+  was none in the guest's terminal, nor in the host processes its shell starts).
 
 - **Host processes: a path with a trailing slash names a directory**: `stat("file/")`, `readlink`, `open`,
   `existsSync`, `readFileSync` and the others took `file/` as `file` (and `lstat("link-to-dir/")` returned the link):

@@ -6,7 +6,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 
@@ -283,6 +283,13 @@ export interface HostWorker {
   report?: (m: WorkerToPage) => void;
   /** The signals its program has handlers for (its "signals", a child's too: another process's kill reaches them). */
   handled?: Set<number>;
+  /** Its signal word, once its program asked for one (its "signals"): written before such a signal is posted. */
+  sigWord?: Int32Array;
+  /**
+   * Where the raw mode of its terminal goes: the guest shim's (its process's terminal), a child's its parent's. A
+   * spawnSync child's goes there (its parent waits); an asynchronous one's through its parent's Worker.
+   */
+  tty?: (m: { type: "tty"; fd: number; raw: boolean }) => void;
   /** Fails its boot (while booting). */
   abort?: () => void;
   pid?: number;
@@ -1317,6 +1324,7 @@ export class HostExecController implements HostExecSide {
         return void this.#wasixThread(rec, m).catch((e) => this.#log("warn", `host-exec: the wasm thread of ${rec.pid}: ${(e as Error).message}`));
       case "signals":
         rec.handled = new Set(m.signals);
+        if (m.word) rec.sigWord = new Int32Array(m.word);
         return rec.report?.(m);
       case "thread-end": {
         const t = rec.threads?.get(m.tid);
@@ -1666,11 +1674,13 @@ export class HostExecController implements HostExecSide {
     w.ppid = spec.ppid;
     // (its stdin its parent's, on demand)
     if (spec.stdinDemand) w.stdinWant = parent?.stdinWant;
+    if (parent?.tty) w.tty = parent.tty;
     // A signal it has a handler for goes to it; node ignores SIGPIPE: a node process without a handler for it is
     // not ended by it (true: taken). Else (false) the default action, its end.
     const signal = (signum: number): boolean => {
       if (w.dead) return false;
       if (!w.handled?.has(signum)) return spec.runner === "node" && signum === SIGPIPE;
+      markSignal(w.sigWord, signum);
       w.w.postMessage({ type: "signal", signal: signum });
       return true;
     };
@@ -1712,6 +1722,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
         ...(spec.stdinDemand ? { stdinDemand: true } : {}),
+        ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}),
         ...this._startFields(w),
       },
       [port],
@@ -1949,10 +1960,12 @@ export class HostExecController implements HostExecSide {
       this.#guestChild({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv, reason: x.reason }, ch.port2);
     };
     const onReport = ({ data }: MessageEvent) => {
-      const x = data as ProcessReport | { type: "fallback"; reason: string; rerun: boolean } | { type: "stdin-want"; bytes: number };
+      const x = data as ProcessReport | { type: "fallback"; reason: string; rerun: boolean } | { type: "stdin-want"; bytes: number } | { type: "tty"; fd: number; raw: boolean };
       if (x.type === "fallback") return fellBack(x);
       // (the stdin it inherited, on demand: asked for there, its parent blocked meanwhile)
       if (x.type === "stdin-want") return parent.stdinWant?.(x.bytes);
+      // (its terminal's raw mode, its parent's terminal's: the shim's)
+      if (x.type === "tty") return void parent.tty?.(x);
       if (x.type === "out") {
         const kind = m.stdio[x.fd];
         if (kind === "inherit") segs.push([-x.fd, x.data]);

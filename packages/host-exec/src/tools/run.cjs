@@ -90,13 +90,21 @@ module.exports = function run(launcher, command) {
   }
   // wasix-lite: not this process's to run (node:wasi is preview 1's): the launcher again, as a child the route takes
   // to the light WASI runner (a process the guest's shell started is node, a launcher there this process). One the
-  // route does not take comes back here: 126, as in the guest.
+  // route does not take comes back here: 126, as in the guest. The child is the command, as if exec'd: the signals this
+  // process gets go to it (^C to python3.15's REPL is its KeyboardInterrupt; spawn, not spawnSync, so that this
+  // process's handlers run while it waits), and its end is this process's.
   if (plan.abi === "wasix-lite") {
     if (!host || process.env.WEBPOD_WASIX_RUN === "1") die(126, command + ": " + plan.pkg.name + " needs webpod's host mode (the wasix-lite abi)" + (host ? ", whose WASI runner did not take it" : ""));
-    const r = require("child_process").spawnSync(launcher, args, { stdio: "inherit", env: { ...process.env, WEBPOD_WASIX_RUN: "1" } });
-    if (r.error) die(126, command + ": " + r.error.message);
-    if (r.signal) process.kill(process.pid, r.signal);
-    process.exit(r.status ?? 1);
+    const child = require("child_process").spawn(launcher, args, { stdio: "inherit", env: { ...process.env, WEBPOD_WASIX_RUN: "1" } });
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2"], forward = (s) => child.kill(s);
+    for (const s of signals) process.on(s, forward);
+    child.on("error", (e) => die(126, command + ": " + e.message));
+    child.on("exit", (code, signal) => {
+      for (const s of signals) process.off(s, forward);
+      if (signal) process.kill(process.pid, signal);
+      process.exit(code ?? 1);
+    });
+    return;
   }
   Object.assign(process.env, plan.env);
   if (plan.abi === "node") {
