@@ -68,9 +68,10 @@
   quota is not the tight one, keep them as npm does (host processes' gzip is JavaScript: it made nuxt's install 12.5 s
   slower). `WEBPOD_NPM_PACKUMENT_GZIP=1` gzips them in any browser, `=0` in none. The guest's npm does not read those
   entries.
-- **WebKit: a new file of 16 MiB or more is written through a sync access handle**, not in one `Blob` that
-  WebKit kept copies of in the page's and its network process (that one at most 60 MB instead of 230 to 290 for
-  seven such files); it writes 4 to 5 times as fast, and a file of a power of two of 1 MiB or more is charged its size.
+- **WebKit: a file of a power of two of 1 MiB or more that a sync access handle creates is charged its size**, not
+  twice. New files of 16 MiB or more are still written with `createWritable` in one
+  `Blob` (0.3.0's): a sync access handle would have cost the next power of two of the quota for each (electron's
+  180 MB binary: 256 MB, past WebKit's 1 GB in an install); 0.3.2 takes the network process's copies of them up again.
 - **Processes without a `user` have `HOME`, `USER` and `LOGNAME`**: see Fixed; an app that relied on an
   empty `HOME` sees `/root`.
 
