@@ -435,10 +435,11 @@ fn start(p: &Arc<HProc>) {
     // A writer for each of stdout and stderr, so that one whose reader stops reading does not hold
     // up the other; one for both when they are one file (a terminal, `2>&1`), which then has them in
     // the order the process wrote them (a prompt on stderr after the output before it on stdout).
+    // (stderr's own if stdout's has none: its fd could not be duplicated)
     let one = matches!((p.fd(1), p.fd(2)), (Some(a), Some(b)) if sys::same_file(a, b));
     let mut writers = [None, None];
     for i in 0..2 {
-        if one && i == 1 {
+        if one && i == 1 && writers[0].is_some() {
             writers[1] = writers[0].clone();
             break;
         }
