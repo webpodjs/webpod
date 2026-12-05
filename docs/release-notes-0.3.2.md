@@ -1,10 +1,10 @@
 # WebPod 0.3.2: release notes
 
-> DRAFT: the GitHub release's summary and its known issues,
-> against 0.3.1; everything is in `CHANGELOG.md`'s "v0.3.2" section (`scripts/release/changelog.mjs`). [TODO] marks
-> what is not in release/0.3.2 yet or needs the gate's numbers. Pods of 0.3.1 open on 0.3.2 and back (0.3.1
-> reads packs, which Safari, iOS and Firefox now make by default; going back, host processes' npm finds none of the
-> packuments 0.3.2 kept as zstd, and fetches them again). **To go back to 0.3.0 or earlier, ship
+> DRAFT: the GitHub release's
+> summary and its known issues, against 0.3.1; everything is in `CHANGELOG.md`'s "v0.3.2" section
+> (`scripts/release/changelog.mjs`). [TODO] marks what needs the gate's numbers. Pods of 0.3.1 open on 0.3.2 and
+> back (0.3.1 reads packs, which Safari, iOS and Firefox now make by default; going back, host processes' npm finds
+> none of the packuments 0.3.2 kept as zstd, and fetches them again). **To go back to 0.3.0 or earlier, ship
 > `workspace: { packs: false }` first**, also when the app never set it (`docs/upgrade-0.3.md`).
 
 ## Highlights
@@ -29,6 +29,11 @@
   compiled once a page (`pnpm --version` 0.81 s instead of 1.39 in WebKit), and its install is 13 to 21 % faster (a
   Nuxt app's cold install 35.1 s instead of 44.6 in Chromium, 47.3 instead of 54.2 in WebKit, 56.2 instead of 64.3 in
   Firefox); in WebKit it no longer stops for 50 s, or for good, in its update check.
+- **yarn 1 runs on the host**: the `node` and `node-fast` images' `yarn` and `yarnpkg` are yarn 1's `bin/yarn.js`,
+  which the release's tree carries (0.3.1: a sh launcher, and yarn in the guest's node): a SvelteKit app's cold install
+  27.5 to 33.3 s, warm 3.3 s in Chromium (16.9 min and 3.7 min with the guest's yarn), a Nuxt app's 85 to 94 s and 22
+  to 25 s (59 min cold in the guest), Firefox about twice that; node_modules and yarn.lock as native yarn 1's. npm's
+  and yarn's commands on their global packages (`npm i -g`, `yarn global add`) start in the guest, where they work.
 - **A guest's `/workspace` answers sooner**: the engine completes a 9P reply in the vCPU when it comes within 200 µs,
   instead of through QEMU's main loop: `rm -rf` of nuxt's `node_modules` in the guest's shell takes 77 s instead of
   123 in Chromium, 78 instead of 133 in WebKit, 158 instead of 207 in Firefox, `find` over it 52 s instead of 76 to
@@ -87,6 +92,20 @@
 - **Host processes: a 9P reply goes to its own request**: a synchronous file call could take the reply of a
   clunk that a cached walk's callback sent while it waited, and decode it as its own: docusaurus's dev server died at
   an edit in Firefox (`RangeError: offset is outside the bounds of the DataView`, 3 runs in 9 on 0.3.1).
+- **Host processes: a napi-rs substitute's thread takes its own file call's answer**: the wake-up of a thread's
+  call (rolldown's, oxc's, rspack's wasm) could come late, after its next call had begun, which took it for its own
+  answer and decoded the last one's; the thread failed (`can't convert undefined to BigInt`) and every later call of
+  the addon waited for good: nuxt's dev server in Firefox under load showed no first page or no edit, or stopped (7
+  rounds in 33 with two busy cores; none in 24 now).
+- **yarn 1's `yarn install` on a terminal**: it asks yarnpkg.com for yarn's latest version, which sends no CORS
+  headers, and threw after its retries, exit 1 about 12 s in (0.3.1's guest yarn too). The images set
+  `YARN_DISABLE_SELF_UPDATE_CHECK=true`, and a host process's yarn 1 gets it unless the check is configured.
+  `yarnpkg` in the guest is the image's yarn 1 (it ran corepack's).
+- **A full origin's periodic sync warns once and backs off**: a share's (`webpod-home`, host processes'
+  `$HOME`), which fails while a file written as the origin filled up has no object, warned every second and made that
+  object again each time; now as the workspace's, warned once a minute at most, tried again after 2, 4, 8, then every
+  10 s, and `ok again` when it succeeds. (A yarn 1 install that seemed not to exit after its ENOSPC was waiting for the
+  responses it had paused, up to its `--network-timeout`, as native yarn 1 does.)
 - **WebKit: pnpm 12's install no longer stops in its update check**: a short `Atomics.wait` that a program
   repeats in a loop (@pnpm/wasm's threads: 100 ms at a time) left a garbage collection of its heap unfinished, and the
   supervisor's synchronous instantiation of zlib's wasm waited for it: in Linux WebKit 50 s in six installs of 25, for
@@ -129,6 +148,10 @@
   Chromium. `packs: true` packs in every browser (0.3.1: WebKit only), `false` in none and takes a pod back to the
   format 0.3.0 reads. **A pod with a packed file cannot be opened by 0.3.0 or earlier**: ship `packs: false` first to
   go back there. A pack no file is left in goes at the next sync (after nuxt's `rm -rf` 95 MiB left, 148 before).
+- **Host processes: npm's and yarn 1's commands on their global packages start in the guest**: `npm` with
+  `-g`, `--global`, `--location=global` (or `npm_config_global`, `npm_config_location`), but those that print a path
+  or a setting, and `npm link`; yarn 1's `yarn global`, `yarn link`, `yarn unlink`. Their packages are in the
+  guest's `/usr/local`, which host processes see as the image's, read-only (`npm i -g` failed there with EROFS).
 - **Host processes: three small costs less**: `new URL` of an invalid string, a directory's rename or removal
   in host processes' cache, and a socket's data copied once less in Chromium and Firefox. WebKit's extra CPU in a cold
   npm install is its own fetch path (each response chunk through its network process, `docs/host-exec.md`,
@@ -183,9 +206,18 @@ The other packages are 0.3.1's. `docs/tools.md`.
 - **`rm -rf` of a big `node_modules` in the guest's shell still takes a minute or more** (nuxt's: 77 s in Chromium, 158
   in Firefox): each file is 6 to 10 9P round trips. A host process removes it in seconds (an npm script's `rm`, `node
   -e "require('fs').rmSync('node_modules', { recursive: true })"`).
-- **Firefox: nuxt's dev server in host mode at times does not show an edit** ( second part, under investigation:
-  the IPC of its forked child). [TODO: if fixed in 0.3.2, out.]
-- [TODO: yarn 1 on the host, `npm i -g`'s EROFS, if they make it.]
+- **yarn 1 keeps every platform's optional packages in its cache** (natively too): 607 MB for a SvelteKit app, 1.3 GB
+  for a Nuxt app, whose cold `yarn install` Linux WebKit's 1 GB quota has no room for (ENOSPC; npm and pnpm take this
+  platform's only). After `corepack enable` the guest's `yarn` is corepack's, host processes' from `PATH` still the
+  image's yarn 1.
+- **`npm i -g` runs in the guest**, slowly (`npm i -g cowsay` 3 min 51 s in Chromium), and the bins it installs run
+  in the guest's node: `npx`, the project's own install or a tool package are faster (`docs/host-exec.md`, Known gaps).
+- **WebKit: on a full origin an `rm` can fail with ENOSPC**: an unlink's record goes into
+  the store's metadata log, which WebKit charges the next power of two above its size, and a log past 2 MiB needs 4
+  for the next record; files kept in the log (up to 16 KiB) free nothing when removed, and WebKit gives nothing back
+  while the page lives. Seen in a 100 MB frame of another site after filling `$HOME`: `rm -rf` stopped at its 21st
+  file, also after a reload. Chromium and Firefox are not affected. Clearing the site's data (its pods with it) gives
+  the room back.
 - **`corepack enable` runs in the guest** (about 20 s), as it writes the image's `/usr/local/bin`.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
