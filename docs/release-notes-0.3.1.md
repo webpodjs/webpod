@@ -133,7 +133,8 @@ The other packages are 0.3.0's. `docs/tools.md`.
   On WebKit the FS Worker writes each new workspace file so, whole at its close (where `createWritable` is: not iOS 18).
   The copies are not in the origin's quota but take the system's disk: in `/tmp` on Linux (GNOME Web, Playwright's
   WebKit) until it is cleaned or the machine restarts, in the Networking process's temporary directory on macOS and
-  iOS until the system cleans it (a Mac after a day of tests: 185,912 files, about 580 MB). A WebKit bug; on Linux,
+  iOS until the system cleans it (macOS: files unused for three days; iOS: when it needs the room). A Mac after four
+  days of gate runs had 186,046 of them, 39 GB, its iOS 26 Simulator's Safari 68,631, 18 GB. A WebKit bug; on Linux,
   deleting `/tmp/FileSystemWritableStream-*` while no WebKit browser runs gives the room back.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
