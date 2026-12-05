@@ -18,7 +18,9 @@
 - **pandoc as a tool package**: `@webpodjs/tool-pandoc` 3.14.0-wp.1, pandoc with its Lua filters and custom Lua
   writers, on the host (`wpm install pandoc`).
 - **Less of WebKit's storage quota**: the data disk takes half of it, and npm's cache in `$HOME` keeps its packuments
-  gzipped there (nuxt's install: 618 MB of cache, 156 now); small files can go into packs (experimental, below).
+  gzipped there (nuxt's install: 618 MB of cache, 156 now); small files can go into packs (experimental, below). In
+  Linux WebKit electron-vite's template now builds on the host, in 5.5 s instead of 110, with the same output: 0.3.0's
+  install left no room for rolldown's wasm build (`ENOSPC` fetching it), and the build ran in the guest's node.
 - **Less memory on WebKit**: the FS Worker no longer makes gigabytes of garbage before it collects (it got another copy
   of the engine's memory with each of its devices): in Linux WebKit a gatsby build's page process peaked at 5.1 GB at
   most in 6 runs, where two of 6 reached 7.7 and 8.2 GB before; Safari's and iOS's pods have the same fix.
@@ -124,7 +126,9 @@ The other packages are 0.3.0's. `docs/tools.md`.
 - **Storage quotas**: WebKit charges a file written through a sync access handle by its capacity (at least 1 MiB)
   and gives nothing of a deleted file back until the page is closed; iOS 18, without `createWritable`, charges every
   file so. Workspace packs (above) are the opt-in for it. The image chunk cache keeps the room it takes, also when
-  the quota is full (`ENOSPC` after an `rm`).
+  the quota is full (`ENOSPC` after an `rm`). An install can still come close to WebKit's 1 GB (electron-vite's
+  template: 983 to 992 MB after it, in Linux WebKit); a host process whose wasm substitute cannot be fetched then runs
+  in the guest, slower.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
   its WebAssembly mode; **tool packages**: DuckDB runs one thread, PostgreSQL is PGlite (one backend), PHP has no

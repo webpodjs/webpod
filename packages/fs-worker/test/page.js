@@ -683,6 +683,18 @@ async function run() {
   const wcWritable = wsPersistent && /AppleWebKit/.test(wcUa) && !/Chrome\/|Chromium\//.test(wcUa) && typeof FileSystemFileHandle.prototype.createWritable === "function";
   const wcStats = () => workspaceStats(wk);
   const wcUsage = async () => (await navigator.storage.estimate()).usage;
+  // The usage once it stopped moving: read at once, a new file of 16 MiB + 4 KiB showed 33.6 MiB in a gate run (rc.3's,
+  // WebKit with a profile), 16 in every other; why is not known yet.
+  const wcSettled = async () => {
+    let last = await wcUsage();
+    for (let i = 0; i < 20; i++) {
+      await new Promise((res) => setTimeout(res, 150));
+      const u = await wcUsage();
+      if (u === last) return u;
+      last = u;
+    }
+    return last;
+  };
   const NWC = 20, wbytes = 40000, wcBig = (4 << 20) + 300 * 1024;
   const wcFs = createWorkspaceFs((() => { const ch = new MessageChannel(); wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]); return ch.port1; })(), { onPageChanges: () => {} });
   await wcFs.mkdir("/workspace/wc");
@@ -736,7 +748,7 @@ async function run() {
   // A new file of 16 MiB or more closed in one go is written with createWritable too, at its size in quota: a sync
   // access handle costs the next power of two (16 MiB + 4 KiB: 32 MiB; electron's 180 MB binary: 256, past WebKit's
   // 1 GB in heath's install), which is why 0.3.1 has not got.
-  const wcHuge = (16 << 20) + 4096, hugeData = pattern(wcHuge, 71), hugeBefore = await wcStats(), hugeUsage0 = await wcUsage();
+  const wcHuge = (16 << 20) + 4096, hugeData = pattern(wcHuge, 71), hugeBefore = await wcStats(), hugeUsage0 = await wcSettled();
   const hugeWrites = [p9(110, 2000, u32(0), u32(1501), u16(1), "wc"), p9(14, 2001, u32(1501), "huge.bin", u32(0o102), u32(0o644), u32(1000))];
   for (let off = 0, t = 2002; off < wcHuge; off += 60000, t++) {
     const n = Math.min(60000, wcHuge - off);
@@ -750,13 +762,13 @@ async function run() {
     if (!(hugeAfter?.creating > 0)) break;
     await new Promise((res) => setTimeout(res, 20));
   }
-  const hugeMade = { writable: hugeAfter?.writable - hugeBefore?.writable, syncCreated: hugeAfter?.syncCreated - hugeBefore?.syncCreated, MiB: +(((await wcUsage()) - hugeUsage0) / (1 << 20)).toFixed(2) };
+  const hugeMade = { writable: hugeAfter?.writable - hugeBefore?.writable, syncCreated: hugeAfter?.syncCreated - hugeBefore?.syncCreated, again: hugeAfter?.writableAgain - hugeBefore?.writableAgain, gaveUp: hugeAfter?.writableGaveUp - hugeBefore?.writableGaveUp, MiB: +(((await wcSettled()) - hugeUsage0) / (1 << 20)).toFixed(2) };
   check(wcWritable ? "WebKit: a new file of 16 MiB + 4 KiB is written with createWritable once closed, at its size in quota" : wsPersistent ? "a new file of 16 MiB or more gets its object through a sync access handle" : "a large new file of a workspace in memory reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/huge.bin"), hugeData) &&
     (wcWritable ? hugeMade.writable === 1 && hugeMade.syncCreated === 0 && hugeMade.MiB < 20 : wsPersistent ? hugeMade.writable === 0 && hugeMade.syncCreated === 1 : !(hugeMade.writable > 0) && !(hugeMade.syncCreated > 0)), hugeMade);
   // One of exactly 16 MiB: truncated to a byte less before its write, WebKit charges it 16 MiB, not 32 (the next power
   // of two above its last byte).
-  const pow2 = 16 << 20, pow2Data = pattern(pow2, 72), pow2Usage0 = await wcUsage();
+  const pow2 = 16 << 20, pow2Data = pattern(pow2, 72), pow2Usage0 = await wcSettled();
   const pow2Writes = [p9(110, 3000, u32(0), u32(1502), u16(1), "wc"), p9(14, 3001, u32(1502), "pow2.bin", u32(0o102), u32(0o644), u32(1000))];
   for (let off = 0, t = 3002; off < pow2; off += 60000, t++) {
     const n = Math.min(60000, pow2 - off);
@@ -768,7 +780,7 @@ async function run() {
     if (!((await wcStats())?.creating > 0)) break;
     await new Promise((res) => setTimeout(res, 20));
   }
-  const pow2MiB = +(((await wcUsage()) - pow2Usage0) / (1 << 20)).toFixed(2);
+  const pow2MiB = +(((await wcSettled()) - pow2Usage0) / (1 << 20)).toFixed(2);
   check(wcWritable ? "WebKit: a new file of exactly 16 MiB costs 16 MiB of quota, not 32" : "a new file of exactly 16 MiB reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/pow2.bin"), pow2Data) && (!wcWritable || pow2MiB < 24), { pow2MiB });
   wcFs.close();
