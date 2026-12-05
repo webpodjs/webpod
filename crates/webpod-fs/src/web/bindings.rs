@@ -589,13 +589,13 @@ impl WorkspaceFs {
     }
 
     /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
-    /// created, closing, writable, writableAgain, writableGaveUp, syncCreated, full, failures: {remove,
-    /// removeLast, removeLastHandles, removeRetried, open, openLast, openRetried, openLastHandles,
+    /// created, closing, writable, writableAgain, writableGaveUp, writableWrites, syncCreated, full, failures:
+    /// {remove, removeLast, removeLastHandles, removeRetried, open, openLast, openRetried, openLastHandles,
     /// openLastAtMs, write, writeLast}}` (`writable` ... `syncCreated`: objects created with createWritable,
-    /// written again, given a sync access handle after all, created through one; `full`: out of
-    /// space since a creation failed; failed OPFS calls: the last one's DOMException name; for a removal, the handles
-    /// this store had on the file before closing them), or `undefined` while a request holds the
-    /// workspace.
+    /// written again, given a sync access handle after all, those streams' write() calls, objects created
+    /// through a sync access handle; `full`: out of space since a creation failed; failed OPFS calls: the
+    /// last one's DOMException name; for a removal, the handles this store had on the file before closing
+    /// them), or `undefined` while a request holds the workspace.
     #[wasm_bindgen(js_name = contentStats)]
     pub fn content_stats(&self) -> JsValue {
         let Some(s) = self
@@ -618,6 +618,7 @@ impl WorkspaceFs {
             ("writable", s.writable as usize),
             ("writableAgain", s.writable_again as usize),
             ("writableGaveUp", s.writable_gave_up as usize),
+            ("writableWrites", s.writable_writes as usize),
             ("syncCreated", s.sync_created as usize),
         ] {
             let _ = Reflect::set(&o, &k.into(), &JsValue::from(v as f64));

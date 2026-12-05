@@ -39,6 +39,18 @@ every commit.
   WebKit (where 0.3.1 does it), 7 instead of 25 in Firefox (host-exec's harness). A build of host-exec without the
   wasm codecs (no clang for wasm32) still has pako.
 
+- **WebKit: a new file past 16 MiB goes to its object in a few writes**: `createWritable` gets it in
+  writes of a quarter of it (16 to 64 MiB, the rest first), not in one `Blob`, whose copy WebKit's network process
+  keeps a while: a 64 MiB file took 233 MB more of it on Linux in one write, 138 in four (a 180 MiB one on Safari 27.2
+  +283 MB and on iOS 26 +548 in one write, +13 and +21 in writes of 16 MiB: probes). WebKit counts each write
+  the file's size after it until it measures the origin's files again: `navigator.storage.estimate()` shows such a
+  file up to 2.5 times its size until then (Linux) or while the page lives (Safari, iOS, whose quota of tens of GB
+  grows by itself), and as many files fit as before (Linux, a quota of 1000 MiB: 15 of 64 MiB). As many
+  `createWritable` streams as before (the copies WebKit leaves in its temporary directory); the FS Worker's
+  workspace stats count their writes (`writableWrites`). A file past the 64 MiB the FS Worker holds for creations, or
+  one still open when the workspace syncs, still gets its object then and the rest of its bytes through a sync access
+  handle. `docs/design/opfs-quota.md` §2.
+
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
   (while nothing changed the file); `readlink` answers from what the process knows of the path (a directory's listing,
