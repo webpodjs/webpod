@@ -105,14 +105,13 @@ every commit.
   for host processes carries the change (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`);
   the guest's npm is as it was.
 
-- **WebKit: a new file of 16 MiB or more is written through a sync access handle**: 0.3.0 writes a new
-  file to `createWritable` in one write of a Blob, a copy of the whole file that WebKit keeps in the page's process
-  and then its network process until it is collected. A file of 16 MiB or more now gets a sync access handle, which
-  WebKit charges the next power of two of the origin's quota while the page lives (at most twice its bytes) and writes
-  4 to 5 times faster. Four files of 24 MiB, two of 48 and one of 100 written by host processes on Linux WebKit: the
-  network process at most 60 MB instead of 230–290, the page's usage meanwhile 446 MiB instead of 504. An object a
-  sync access handle creates whose size is a power of two of 1 MiB or more is truncated to a byte less first, which
-  WebKit charges its size instead of twice (a 16 MiB file: 16 MiB, was 32; iOS 18's objects too).
+- **WebKit: an object of a power of two of 1 MiB or more that a sync access handle creates costs its size**: it is truncated to a byte less before its write, which WebKit charges its size instead of twice (the next power
+  of two above its last byte: a 16 MiB file 16 MiB, was 32). iOS 18's objects, which all get a sync access handle, and
+  those on WebKit whose bytes kept changing while `createWritable` wrote them. The candidates rc.0 to rc.2 also wrote
+  every new file of 16 MiB or more through a sync access handle, not in one `Blob` (whose copy WebKit's network process
+  holds a while: 352 MB at its peak for 100 MiB); not 0.3.1's: WebKit charges such a file the next power of two of the
+  quota whatever it is truncated to (180 MiB: 256), which failed electron's install on WebKit's 1 GB. The network
+  process's copy is 0.3.2's to look at again.
 
 ### Fixed
 
