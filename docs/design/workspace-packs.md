@@ -46,7 +46,8 @@ version 1, and nothing else:
   new object's bytes until its close on WebKit (`Creating`), and its object is then never made. A packed file written
   again (or truncated) gets an object again, with its contents, and goes back into the pack at its close (its old
   extent becomes garbage); one that grows past `PACK_MAX` keeps its object. Larger files: `blobs/` as today. The
-  page's writes (`pod.fs`) close no 9P file: they keep objects.
+  page's `writeFile` closes the file at its last write; an older SDK's page writes
+  close nothing and keep objects.
 - **Garbage:** at open, a pack no file points into is removed, and one other than the last whose files hold less than
   half of `PACK_SIZE` has them appended to the last one (or a new one), logged, and is then removed (WebKit gives back
   nothing removed while the page lives). This runs whenever the store is at version 2, `packs` unset too: unset makes

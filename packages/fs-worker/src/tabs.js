@@ -380,7 +380,7 @@ export class WorkspaceClient {
   p9Reset = () => this.#call("p9Reset", []);
   readFile = (path) => this.#call("readFile", [path]);
   readAt = (path, offset, len) => this.#call("readAt", [path, offset, len]);
-  write = (path, offset, data, create, truncate, mode) => this.#call("write", [path, offset, data, create, truncate, mode]);
+  write = (path, offset, data, create, truncate, mode, last) => this.#call("write", [path, offset, data, create, truncate, mode, last]);
   readdir = (path) => this.#call("readdir", [path]);
   mkdir = (path, recursive, mode) => this.#call("mkdir", [path, recursive, mode]);
   rm = (path, recursive, force) => this.#call("rm", [path, recursive, force]);

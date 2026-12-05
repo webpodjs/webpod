@@ -120,10 +120,17 @@ file, top-level (Linux, Playwright 1.65.1's Chromium and Firefox, WebKit 27.2):
   64 MiB one through the FS Worker on Linux +233 (in writes of 16 MiB +138). So the FS Worker writes a new object
   in one write up to 16 MiB, past it in writes of a quarter of it (16 to 64 MiB) with the rest first: counted at most
   2.5 times its size up to 256 MiB. On Linux 15 files of 64 MiB fit a quota of 1000 MiB so in three runs out of three
-  (0.3.1: 14, 14, 15). A file past the bytes the FS Worker holds for creations (`BUFFERED_MAX`, 64 MiB), or one still
-  open when the workspace syncs (every second), gets its object then, and the rest of its bytes through a sync access
-  handle. Every stream also leaves a copy of the whole file in the browser's temporary directory however
+  (0.3.1: 14, 14, 15). Every stream also leaves a copy of the whole file in the browser's temporary directory however
   many writes it has.
+- **A new file still open when the workspace syncs** (every second; aspen): it gets its object then,
+  with `createWritable` and the bytes so far, which the FS Worker keeps and writes whole again at the file's close
+  when they changed (until 0.3.2 its later bytes went through a sync access handle: 16 MiB + 4 KiB written across a
+  sync, 40 MiB of the estimate; 16 since). The page's `writeFile` says which write is the file's last, its close. A
+  file that changed at more than three syncs while open (a log) goes through a sync access handle, as one past the
+  bytes the FS Worker holds for creations (`BUFFERED_MAX`, 64 MiB) does past them: **a known limitation** where
+  `createWritable` is used, WebKit counting those bytes the next power of two above the file's last byte while its
+  handle is open (the FS Worker closes it at the file's close: a quota of 1000 MiB on Linux holds 9 new files of
+  100 MiB so, 7 with the handles left open).
 
 ## 3. Where an install's quota goes
 

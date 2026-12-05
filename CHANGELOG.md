@@ -113,6 +113,18 @@ every commit.
   its guest's fids itself now, from the requests it sends and their answers, and takes from the holder's last push
   only what those do not tell (a listing being read, an xattr transfer); so does a tab that a new holder goes on with.
 
+- **WebKit: a new file still open when the workspace syncs is charged its size** (hazel; aspen found it): the FS Worker syncs the workspace every second, and a new file it found still open got its object then with
+  its bytes so far, the rest through a sync access handle, which WebKit charges the next power of two above the
+  file's last byte (16 MiB + 4 KiB written across a sync: 40 MiB of `estimate()`, 16 now). Such a file keeps its
+  bytes with the FS Worker and is written whole again with `createWritable` at its close (one that changed at more
+  than three syncs while open, a log, goes through a sync access handle as before). The page's `writeFile` says which
+  write is the file's last, which the FS Worker takes as its close: its object is written then, whole, not at the next
+  sync (a small one goes into a pack when packs are on); an older SDK sends no such flag (its files get their object
+  at a sync, kept, as above), and an older FS Worker ignores it. A new file past the 64 MiB the FS Worker holds for
+  creations still gets the rest of its bytes through a sync access handle, now closed at the file's close, which
+  WebKit counted the next power of two while open (Linux, a quota of 1000 MiB: 9 such files of 100 MiB fit, 7 before;
+  `docs/design/opfs-quota.md` §2).
+
 - **A chmod or chown in the workspace is a change**: a setattr that changed a file's
   mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
   script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
