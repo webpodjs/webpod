@@ -44,7 +44,8 @@ export const sockets = {
   soError: (id) => { const st = get(id); return st.error && !st.errorTaken ? (st.errorTaken = true, st.error.code ?? "EIO") : ""; },
   listen: (host, port, backlog) => new Promise((ok) => {
     const st = track(null);
-    const srv = net.createServer({ allowHalfOpen: true }, (c) => { st.pending.push(c); wake(st); });
+    // (a connection's data and end as they come, before Python accepts it: a peer that closes at once, a probe)
+    const srv = net.createServer({ allowHalfOpen: true }, (c) => { st.pending.push(track(c)); wake(st); });
     st.server = srv;
     srv.once("error", (e) => { socks.delete(st.id); ok(err(e)); });
     srv.listen({ host, port, backlog }, () => ok({ id: st.id, port: srv.address().port, address: srv.address().address }));
@@ -75,7 +76,7 @@ export const sockets = {
     const st = get(id);
     const c = st.pending.shift();
     if (!c) return undefined;
-    return { id: track(c).id, address: c.remoteAddress ?? "127.0.0.1", port: c.remotePort ?? 0 };
+    return { id: c.id, address: c.sock.remoteAddress ?? "127.0.0.1", port: c.sock.remotePort ?? 0 };
   },
   // ready (true) or not before timeoutMs (false; < 0: no timeout); mode r, w or a (accept). waitAny: [[id, mode]...]
   wait: (id, mode, timeoutMs) => sockets.waitAny([[id, mode]], timeoutMs).then((r) => r.length > 0),
@@ -98,7 +99,7 @@ export const sockets = {
   },
   noDelay: (id, on) => { get(id).sock?.setNoDelay?.(!!on); },
   shutdown: (id, how) => { const st = get(id); if (how !== 0 && st.sock && !st.sock.writableEnded) st.sock.end(); if (how !== 1) st.chunks.length = st.size = 0; },
-  close: (id) => { const st = socks.get(id); if (!st) return; socks.delete(id); st.sock?.destroy(); st.server?.close(); for (const c of st.pending) c.destroy(); },
+  close: (id) => { const st = socks.get(id); if (!st) return; socks.delete(id); st.sock?.destroy(); st.server?.close(); for (const c of st.pending) { socks.delete(c.id); c.sock.destroy(); } },
   // TLS over the connection (a client's): what the handshake agreed, or its error
   startTLS: (id, o) => new Promise(async (ok) => {
     const st = get(id);

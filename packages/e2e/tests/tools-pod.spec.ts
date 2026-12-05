@@ -629,12 +629,13 @@ async function terminal(page: Page) {
     w.__tty = t;
   });
   const out = () => page.evaluate(() => (window as any).__tty.out as string);
-  // What the terminal shows after typing input, \r\n as \n, once it matches re (within ms).
+  // What the terminal shows after typing input, \r\n as \n and without colours (CPython's tracebacks on a terminal
+  // with TERM), once it matches re (within ms).
   return async (input: string, re: RegExp, ms = 15000) => {
     const from = (await out()).length;
     await page.evaluate((s) => (window as any).__tty.w.write(new TextEncoder().encode(s)), input);
     for (const end = Date.now() + ms; ; ) {
-      const o = (await out()).slice(from).replace(/\r\n/g, '\n');
+      const o = (await out()).slice(from).replace(/\r\n/g, '\n').replace(/\x1b\[[0-9;]*m/g, '');
       if (re.test(o)) return o;
       if (Date.now() > end) throw new Error('typed ' + JSON.stringify(input) + ': no ' + re + ' in ' + JSON.stringify(o.slice(-1500)));
       await page.waitForTimeout(100);
@@ -644,7 +645,8 @@ async function terminal(page: Page) {
 
 for (const [tool, cmd, banner] of [
   ['pyodide', 'python', /Python 3\.14\.\d+ [^\n]*\nType "help", "copyright", "credits" or "license" for more information\.\n>>> $/],
-  ['cpython', 'python3.15', /Python 3\.15\.\d+[^\n]*\nType "help", "copyright", "credits" or "license" for more information\.\n>>> $/],
+  // (CPython's warning where it has no termios, WASI: its line REPL then)
+  ['cpython', 'python3.15', /Python 3\.15\.\d+[^\n]*\nType "help", "copyright", "credits" or "license" for more information\.\n(?:warning: can't use pyrepl: No module named 'termios'\n)?>>> $/],
 ] as const) {
   test(`${tool}: ${cmd} on a terminal is CPython's REPL, ^C a KeyboardInterrupt in it`, async ({ page }) => {
     skipUnless(tool);
@@ -671,10 +673,13 @@ for (const [tool, cmd, banner] of [
       await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
       await type("input('q? ')\r", /q\? $/);
       await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
-      await type('while True: pass\r', /\.\.\. $/);
-      await type('\r', /\n$/);
-      await page.waitForTimeout(1000);
-      await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
+      // (python3.15: a computation that makes no system call does not see a signal, which wasix-lite delivers at them)
+      if (tool === 'pyodide') {
+        await type('while True: pass\r', /\.\.\. $/);
+        await type('\r', /\n$/);
+        await page.waitForTimeout(1000);
+        await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
+      }
     } else {
       // (without it a ^C at >>> comes once Python waits, in the next statement, which it leaves alone)
       await type('\x03', /\^C$/);

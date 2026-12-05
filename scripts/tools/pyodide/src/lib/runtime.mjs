@@ -177,28 +177,29 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   const sig = { interrupt: word ?? new Int32Array(new SharedArrayBuffer(4)), word: !!word, handled: () => true, interactive: a.inspect || !!process.env.PYTHONINSPECT || (a.mode === "repl" && isatty(0)) };
   py.setInterruptBuffer(sig.interrupt);
   // Without the signal word (0.3.1's host mode, node) a ^C while Python reads a line of the terminal (at >>>, in
-  // input()) reaches process.on only once Python next waits, in the statement it read: queued before that first wait,
-  // which came right after the line was read, it came at the prompt (whose line the terminal dropped), not in the
-  // statement, which it does not interrupt (sig.stale, signals() below; 0.3.2's EINTR has it at the prompt).
+  // input()) reaches process.on only once Python next waits, in the statement it read: one queued before Python first
+  // waits after the read came at the prompt (whose line the terminal dropped) or as the statement computed, which
+  // nothing interrupts there, and does not interrupt the statement's waits (sig.stale, signals() below: what comes in
+  // the first 30 ms of that first wait; 0.3.2's EINTR has the prompt's at the prompt).
   const prompt = !word && sig.interactive && isatty(0);
-  let readAt = 0, turnAt = 0;
-  sig.stale = () => turnAt > 0 && performance.now() - turnAt < 50 && turnAt - readAt < 50;
+  let fence = false, armed = false;
+  sig.stale = () => fence;
   // (EAGAIN, a terminal or pipe some other process made non-blocking: Pyodide waits and reads again. EINTR, a signal
   // while it waited, in the interrupt buffer already: CPython runs its handler then, a KeyboardInterrupt in the REPL's
   // or input()'s read, as on Linux; one the program does not handle: the signal's default action)
   py.setStdin({ read: (buf) => {
     try {
       const n = fs.readSync(0, buf, 0, buf.length, null);
-      if (prompt && n > 0) {
-        readAt = performance.now();
-        turnAt = 0;
+      if (prompt && n > 0 && !armed) {
+        armed = true;
         // (when Python first waits: node's tasks run then, the queued signal's among them)
-        queueMicrotask(() => { turnAt ||= performance.now(); });
+        queueMicrotask(() => { armed = false; fence = true; setTimeout(() => { fence = false; }, 30); });
       }
       return n;
     } catch (e) {
       if (e.code === "EOF") return 0;
-      if (e.code === "EINTR" && SIGNALS[e.signal] && !sig.handled(SIGNALS[e.signal])) { process.removeAllListeners(e.signal); process.kill(process.pid, e.signal); }
+      // (CPython reads with the GIL released: taken again to ask Python)
+      if (e.code === "EINTR" && SIGNALS[e.signal] && !withGil(py, () => sig.handled(SIGNALS[e.signal]))) { process.removeAllListeners(e.signal); process.kill(process.pid, e.signal); }
       throw e;
     }
   }, isatty: isatty(0) });
@@ -322,6 +323,12 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   // Py_FinalizeEx: after a stack switch it ends in a fatal error.)
   try { py.runPython("import atexit, sys\nimport webpod_py.setup\nwebpod_py.setup.manual.append(1)\natexit._run_exitfuncs()\nfor s in (sys.stdout, sys.stderr):\n    try:\n        s.flush()\n    except Exception:\n        pass"); } catch {}
   return Number(code ?? 0);
+}
+
+/** f() with Python's GIL held (CPython releases it around a blocking read, whose callbacks are JS here). */
+function withGil(py, f) {
+  const m = py._module, st = m._PyGILState_Ensure();
+  try { return f(); } finally { m._PyGILState_Release(st); }
 }
 
 /**
