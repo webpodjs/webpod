@@ -83,8 +83,8 @@ every commit.
   to 2 those files: `process.stdout` a SyncWriteStream); one that runs in the guest or as wasm still makes its parent
   fall back. A child that is not detached sees a pipe there, a guest child's stdout and stderr into one file keep each
   its order but not the order between them, and a detached child's writes do not move its parent's offset
-  (`docs/host-exec.md`, "Stdio of files"). In a pod the long-running process's case took 1.7 to 2.0 s on the host, 25
-  to 35 s by the guest's node ( `stdio-file-diff`).
+  (`docs/host-exec.md`, "Stdio of files"). In a pod the long-running process's case took 1.7 to 2.0 s on the host, 30
+  to 45 s by the guest's node ( `stdio-file-diff`).
 
 - **Host processes: sharp's own wasm build is compiled once a page**: sharp 0.33 and later load
   `@img/sharp-wasm32`, whose glue read and compiled its 9–11 MB module in every process that loaded sharp (and on WebKit
