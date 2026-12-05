@@ -31,9 +31,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
   shareTabs?: true, // another tab holds the workspace: served by it (src/tabs.js), else
                                     // in memory here (false; ephemeral.workspace "locked")
-  packs?: true | false }, // true: on WebKit, small files closed through 9P go into packs (the
-                                    // workspace and webpod-home; docs/design/workspace-packs.md; releases
-                                    // before packs then refuse the pod, EIO); false: back to the format they read
+  packs?: true | false }, // small files closed through 9P go into packs (the workspace and
+                                    // webpod-home; docs/design/workspace-packs.md; releases before 0.3.1
+                                    // then refuse the pod, EIO): unset, in WebKit and Firefox; true: in every
+                                    // browser; false: none, and a pod with packs back to the format they read
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)

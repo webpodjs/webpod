@@ -56,10 +56,16 @@ in its own page.
 - **mx**: one pod in two tabs at once, one on each release (a deploy while a tab stays open). Each release holds it in
   turn and the other joins: both read and write the workspace, the second tab takes over when the holder closes, and
   every file is there when the pod is opened alone again.
+- **pk**, **pk2**, **mx-pk**: pods the new release packed (`workspace: { packs: true }`, docs/design/workspace-packs.md),
+  opened by the old one: one with packs (0.3.1 on) reads them, one without refuses them (EIO, nothing changed) and the
+  new one opens them again; `pk2` went back with `packs: false` first, which every release opens. The new release
+  packs by default in WebKit and Firefox: against a release without packs, any pod it packed there is refused
+  in C, so run it against the last release.
 - **e** (WebKit's ephemeral context): a disk snapshot kept in IndexedDB, restored by both releases.
 
 The engines' and images' ids (`engine-manifest.json`, `images/<name>/boot/boot.json`) decide what is expected of the
-snapshots, and the first line of output says which apply.
+snapshots, and whether the old release's FS Worker knows packs what is expected of `pk`; the first line of output
+says which apply.
 
 ## Results
 

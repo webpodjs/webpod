@@ -390,12 +390,19 @@ function flushShare(sh) {
 }
 
 /**
- * The stores' packs (init's workspace.packs, docs/design/workspace-packs.md): true puts closed small files into packs on
- * WebKit, which charges every file a sync access handle wrote at least 1 MiB of the origin's quota ("on"; other
- * browsers charge bytes: "off"); false takes a store with packs back to the format earlier releases read ("unpack");
- * unset, no pack is made for new files; packs already there are read, and compacted at open (the design's §2.1).
+ * The stores' packs (init's workspace.packs, docs/design/workspace-packs.md): closed small files go into packs ("on"),
+ * by default in WebKit, which charges every file a sync access handle wrote at least 1 MiB of the origin's quota, and
+ * in Firefox, which makes an OPFS file slowly; not
+ * in Chromium ("off": no pack is made for new files, packs already there are read and compacted at open, the design's
+ * §2.1). true: "on" in every browser; false takes a store with packs back to the format releases before 0.3.1 read
+ * ("unpack").
  */
 let packsMode = "off";
+
+/** Where packs are on unless init's workspace.packs says otherwise. */
+function packsByDefault() {
+  return isWebKit() || /Firefox\//.test(self.navigator?.userAgent ?? "");
+}
 
 /** packs: false that could not take a store back (a full origin): releases before packs still refuse it. */
 function warnUnpacked(name, fs) {
@@ -621,7 +628,7 @@ async function onInit(m) {
   let tWorkspace = tVolumes;
   podId = m.podId;
   const packs = (m.workspace || {}).packs;
-  packsMode = packs === true ? (isWebKit() ? "on" : "off") : packs === false ? "unpack" : "off";
+  packsMode = packs === true ? "on" : packs === false ? "unpack" : packsByDefault() ? "on" : "off";
   for (const s of m.shares ?? []) {
     const { id, maxBytes } = typeof s === "string" ? { id: s } : (s ?? {});
     const def = SHARES[id];
