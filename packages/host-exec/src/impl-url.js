@@ -65,7 +65,11 @@ Object.assign(impls, {
       comps[8] = SCHEME[u.protocol] ?? 1;
       return h;
     };
-    const tryURL = (input, base) => { try { return base === undefined ? new NativeURL(input) : new NativeURL(input, base); } catch { return undefined; } };
+    // URL.parse where the engine has it: null for what new URL would throw at, without the engine's exception (half of an
+    // invalid URL's time: npm's hosted-git-info tries one for each dependency's spec).
+    const tryURL = typeof NativeURL.parse === "function"
+      ? (input, base) => (base === undefined ? NativeURL.parse(input) : NativeURL.parse(input, base)) ?? undefined
+      : (input, base) => { try { return base === undefined ? new NativeURL(input) : new NativeURL(input, base); } catch { return undefined; } };
     const setters = ["protocol", "host", "hostname", "port", "username", "password", "pathname", "search", "hash"];
     return {
       urlComponents: comps,

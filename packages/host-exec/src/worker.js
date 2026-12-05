@@ -1267,6 +1267,8 @@ async function boot(m) {
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
   // A substitute's wasm with its waits sliced, on WebKit (wasm-gc.js; null: as it is).
   host.gcWaits = isWebKit ? gcWaits : null;
+  // (the bindings' engine checks: a socket's data copied on WebKit only, impl-net.js)
+  host.webkit = isWebKit;
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone

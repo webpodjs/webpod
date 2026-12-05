@@ -114,6 +114,10 @@ export class P9Vfs {
     // A prefetch's answers are kept unless something changed meanwhile: anyone else (gen), a tree here (mutTree), or
     // something in that directory (dirMut).
     this.listings = new Map(); this.dirMut = new Map(); this.mutTree = 0; this.streak = { dir: null, n: 0 };
+    // The keys of the stats, listings and dirs entries by their directory's key, the directories' up to the root:
+    // what a tree's change drops (touched(path, true): a rename, a directory removed, each of rm -rf's), without a look
+    // at every entry. Names whose entries went otherwise stay until then, or flush().
+    this.below = new Map();
     // Read-ahead windows: this client's changes of a file's contents by its inode (writes, truncates; the windows
     // of its other fds are dropped), and the fds with a window, oldest first, within AHEAD_BUDGET bytes.
     this.inoMut = new Map(); this.contentMut = 0; this.aheads = new Map(); this.aheadBytes = 0;
@@ -253,7 +257,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.below.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /** A fid the directory cache lets go: clunked, or once no call holds it. */
   dropDir(fid) { if (this.holds.has(fid)) this.dropped.add(fid); else this.clunk(fid); }
   hold(fid) { this.holds.set(fid, (this.holds.get(fid) ?? 0) + 1); }
@@ -311,6 +315,7 @@ export class P9Vfs {
   }
   cacheDir(key, fid, qid) {
     this.dirs.set(key, { fid, qid });
+    this.noteKey(key);
     if (this.dirs.size > this.maxDirs) { const [k, d] = this.dirs.entries().next().value; this.dirs.delete(k); this.dropDir(d.fid); }
   }
   /** Drops the stat entries of path (and its parent's: mtime, nlink); tree: also everything below. */
@@ -324,10 +329,31 @@ export class P9Vfs {
     for (const k of [key, parentKey]) { this.stats.delete(k + "\0" + 1); this.stats.delete(k + "\0" + 0); this.dirMut.set(k, (this.dirMut.get(k) ?? 0) + 1); }
     if (tree) {
       this.mutTree++;
-      for (const k of [...this.listings.keys()]) if (k === key || k.startsWith(key + "/")) this.listings.delete(k);
-      const pre = key + "/";
-      for (const k of [...this.stats.keys()]) if (k.startsWith(pre)) this.stats.delete(k);
-      for (const [k, d] of [...this.dirs]) if (k === key || k.startsWith(pre)) { this.dirs.delete(k); this.dropDir(d.fid); }
+      const drop = (k) => {
+        this.listings.delete(k);
+        const d = this.dirs.get(k);
+        if (d) { this.dirs.delete(k); this.dropDir(d.fid); }
+      };
+      drop(key);
+      if (key === "") return;
+      this.below.get(parentKey)?.delete(key);
+      for (const todo = [key]; todo.length; ) {
+        const k = todo.pop(), names = this.below.get(k);
+        if (!names) continue;
+        this.below.delete(k);
+        for (const n of names) { this.stats.delete(n + "\0" + 1); this.stats.delete(n + "\0" + 0); drop(n); todo.push(n); }
+      }
+    }
+  }
+  /** Notes key (an entry of stats, listings or dirs) in below, with its directories up to the first one there. */
+  noteKey(key) {
+    for (let k = key; k !== ""; ) {
+      const i = k.lastIndexOf("/"), dir = i < 0 ? "" : k.slice(0, i);
+      let names = this.below.get(dir);
+      if (!names) this.below.set(dir, (names = new Set()));
+      else if (names.has(k)) return;
+      names.add(k);
+      k = dir;
     }
   }
   keyOf(path) { try { return this.namesOf(path).join("/"); } catch { return null; } }
@@ -375,14 +401,14 @@ export class P9Vfs {
     const hit = key !== null && this.stats.get(ck);
     if (hit) { this.cstats.statHits++; if (this.listings.size) this.prefetchAhead(key); return () => { if (hit.err) throw hit.err; return hit.st; }; }
     if (key !== null && (this.listings.size || list)) this.prefetchAt(key, list);
-    if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); return () => { throw err; }; }
+    if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); this.noteKey(key); return () => { throw err; }; }
     this.cstats.statMisses++;
     const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
     // A change between begin and finish (another call of the batch) leaves the result uncached.
     const mut = this.mut;
     // Not answered by the walk (statPipelined: no symlink on the way), by a resolve: a linked entry.
     let resolved = false;
-    const keep = (v) => { this.stats.set(ck, v); if (resolved) this.linked.add(ck); };
+    const keep = (v) => { this.stats.set(ck, v); this.noteKey(key); if (resolved) this.linked.add(ck); };
     return () => {
       try {
         let st = fast && fast();
@@ -603,6 +629,7 @@ export class P9Vfs {
     if (!st.isDir && st.nlink !== 1) return;
     this.stats.set(key + "\0" + 0, { st });
     if (!(q.type & QTSYMLINK)) this.stats.set(key + "\0" + 1, { st });
+    this.noteKey(key);
     this.cstats.prefetched = (this.cstats.prefetched ?? 0) + 1;
   }
   /**
@@ -1005,7 +1032,7 @@ export class P9Vfs {
           d = this.rpc(new Enc(T.READDIR).u32(fid).u64(offset).u32(count).done());
         }
         this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
-        if (!plain && fresh && this.seenGen === g) this.listings.set(key, { names: out.map((x) => x[0]), index: null, last: undefined, next: 0, batch: PREFETCH_FIRST });
+        if (!plain && fresh && this.seenGen === g) { this.listings.set(key, { names: out.map((x) => x[0]), index: null, last: undefined, next: 0, batch: PREFETCH_FIRST }); this.noteKey(key); }
         return out;
       } finally { this.clunk(fid); }
     };

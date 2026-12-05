@@ -100,3 +100,26 @@ test("read-ahead: a read-only open of what the caches say is no regular file rea
   assert.equal(opened(d + "/sub"), 0, "a directory this client made");
 });
 
+test("a tree's change drops every cached entry below it, and nothing else (touched's index of keys)", { skip }, () => {
+  const gen = new Int32Array(new SharedArrayBuffer(4)), serve = session(() => {}, () => {});
+  const v = new P9Vfs({ call: (msg) => serve(msg.slice()).slice(), prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), gen, msize: 65536 });
+  const d = "/workspace/tree";
+  for (const p of [d, d + "/a", d + "/a/b", d + "/a/b/c", d + "/ab", d + "/k"]) v.mkdir(p);
+  const files = [d + "/a/x", d + "/a/b/y", d + "/a/b/c/z", d + "/ab/q", d + "/k/w"];
+  for (const p of files) write(v, p, "1");
+  for (const p of [...files, d + "/a/b/c", d + "/ab"]) { v.stat(p, true); v.stat(p, false); }
+  assert.throws(() => v.stat(d + "/a/b/none", true), { code: "ENOENT" });
+  // (a walk through the directories: their fids cached)
+  write(v, d + "/a/b/c/z2", "2");
+  const key = v.keyOf(d + "/a");
+  const below = (k) => [...v.stats.keys()].filter((s) => s.startsWith(k + "/")).length + [...v.dirs.keys(), ...v.listings.keys()].filter((s) => s === k || s.startsWith(k + "/")).length;
+  assert.ok(below(key) > 2, "entries below " + key + ": " + below(key));
+  const others = [...v.stats.keys()].filter((s) => !s.startsWith(key + "/") && !s.startsWith(key + "\0")).sort();
+  v.touched(d + "/a", true);
+  assert.equal(below(key), 0);
+  // (its sibling "ab" and the rest kept: the parent's own entries go, as before)
+  const parent = v.keyOf(d);
+  assert.deepEqual([...v.stats.keys()].filter((s) => !s.startsWith(parent + "\0")).sort(), others.filter((s) => !s.startsWith(parent + "\0")));
+  assert.equal(read(v, d + "/ab/q"), "1");
+  assert.equal(read(v, d + "/a/b/c/z"), "1");
+});
