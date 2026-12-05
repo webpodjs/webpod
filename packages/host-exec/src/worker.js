@@ -179,7 +179,7 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
@@ -333,67 +333,12 @@ async function boot(m) {
   const p9mount = ({ prefix, session: s, events, dev }, index) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
     const st = host.stats.p9;
-    // post() sends without waiting: the server answers in order, so the replies of posted requests come first and
-    // go to their callbacks when call() or drain() reads them.
-    const posted = [];
-    // whenDrained: a batch of asynchronous calls (impl-fs.js) completes once the replies up to its last request
-    // are in, without blocking: replies are taken as they come (takeReplies) while the loop runs other work; a call()
-    // or drain() meanwhile takes them too. [the posted count to reach, cb], counts increasing.
-    let postedN = 0, takenN = 0, waiting = false;
-    const waiters = [];
-    const settle = () => { while (waiters.length && takenN >= waiters[0][0]) host.defer(waiters.shift()[1]); };
-    const take = (r) => { takenN++; posted.shift()?.(r); };
-    const nextReply = (block) => {
-      let r = rx.tryPop();
-      if (r || !block) return r;
-      const t0 = performance.now();
-      try {
-      if (clientSpin) { const until = performance.now() + clientSpin; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
-      for (let n = 0; ; n++) {
-        r = rx.tryPop();
-        if (r) return r;
-        if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); waitGC(w, i, v, 1000); }
-        if (n % 5 === 4) diag("waiting for a 9P reply on " + prefix + " " + (n + 1) + " s, posted " + posted.length + ", fsOp " + host.fsOp);
-      }
-      } finally { st.waits++; st.waitMs += performance.now() - t0; }
-    };
-    const send = (msg) => {
-      for (let spins = 1; !tx.tryPush(msg); spins++) {
-        if (!(spins % 100)) letGCRun();
-        // The server may be waiting for room in the reply ring: take what is there.
-        const r = posted.length ? nextReply(false) : null;
-        if (r) { take(r); settle(); } else { Atomics.wait(...tx.waitTarget(), 1); if (spins % 5000 === 0) diag("request ring full on " + prefix + " " + spins + " ms"); }
-      }
-    };
-    const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
-    const types = (st.types ??= {});
-    const callTypes = (st.callTypes ??= {});
-    const call = (msg) => { st.calls++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; callTypes[msg[4]] = (callTypes[msg[4]] ?? 0) + 1; send(msg); drain(); return nextReply(true); };
-    const post = (msg, onReply) => { st.posts++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; send(msg); postedN++; posted.push(onReply ?? (() => {})); };
-    // The wait for more replies: one Atomics.waitAsync on the reply ring outstanding at a time, and a watchdog on the
-    // realm's own timer (node's would keep its loop alive and post loop turns; WebKit can lose a waitAsync wake-up).
-    let armed = null, watchdog = 0;
-    const wake = () => { if (!waiting) return; waiting = false; hostClearTimeout(watchdog); takeReplies(); };
-    const takeReplies = () => {
-      while (posted.length) { const r = rx.tryPop(); if (!r) break; take(r); }
-      settle();
-      if (!waiters.length || waiting) return;
-      waiting = true;
-      if (!rx.prepareWait()) { Promise.resolve().then(wake); return; }
-      if (!armed) {
-        const [w, i, v] = rx.waitTarget(), res = Atomics.waitAsync(w, i, v);
-        if (!res.async) { Promise.resolve().then(wake); return; }
-        armed = res.value.then(() => { armed = null; });
-      }
-      armed.then(wake);
-      watchdog = hostSetTimeout(wake, 20);
-    };
-    const whenDrained = (cb) => {
-      if (!posted.length) return cb();
-      st.async = (st.async ?? 0) + 1;
-      waiters.push([postedN, cb]);
-      takeReplies();
-    };
+    // call, post, drain, whenDrained: the session's
+    // transport, each reply to its request in the order they were sent.
+    const { call, post, drain, whenDrained } = p9Link(tx, rx, {
+      st, spinMs: clientSpin, label: prefix, defer: (f) => host.defer(f), diag: (t) => diag(t), where: () => ", fsOp " + host.fsOp, letGCRun, waitGC,
+      wait: (ta, i, v, ms) => Atomics.wait(ta, i, v, ms), waitAsync: (ta, i, v) => Atomics.waitAsync(ta, i, v), setTimer: hostSetTimeout, clearTimer: hostClearTimeout,
+    });
     drains.push(drain);
     const pipeline = opt.pipeline !== false;
     const vfs = new P9Vfs({

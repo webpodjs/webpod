@@ -58,6 +58,90 @@ class Dec {
 
 export class P9Escape { constructor(path) { this.path = path; } }
 
+/**
+ * A 9P session's transport over its two rings (worker.js's mounts): call(Tmsg) -> Rmsg blocking, post(Tmsg, cb)
+ * without waiting, drain() (every posted reply taken), whenDrained(cb) (once the replies up to now are in, without
+ * blocking: the replies taken as they come, Atomics.waitAsync on the reply ring). The server answers in order, so the
+ * replies go to the requests in the order they were sent: a call is one of them too, and what a reply's callback posts
+ * meanwhile (cacheMade's clunk once the tree changed, a directory the cache drops) comes after the call's request and
+ * its reply after the call's. (Before, call() drained the posted replies and then took the next one as its own: a
+ * clunk a callback posted in that drain took the call's reply, the call got the Rclunk, and a walk read past it, as
+ * docusaurus's dev server died at an edit, heath.)
+ *   tx, rx: the request ring's producer and the reply ring's consumer (@webpodjs/abi's).
+ *   o: { st (stats: calls, posts, bytesOut, types, callTypes, waits, waitMs, async), spinMs, defer(f) (a later turn),
+ *        diag(text), where() (more for a diag), letGCRun(), waitGC(ta, i, v, ms), wait(ta, i, v, ms) (for the request
+ *        ring's room), waitAsync, setTimer(f, ms), clearTimer(t), label }
+ */
+export function p9Link(tx, rx, o) {
+  const st = o.st, types = (st.types ??= {}), callTypes = (st.callTypes ??= {});
+  // The callbacks of the requests sent and not answered yet, in their order; [the count to reach, cb] of whenDrained.
+  const posted = [];
+  let postedN = 0, takenN = 0, waiting = false;
+  const waiters = [];
+  const settle = () => { while (waiters.length && takenN >= waiters[0][0]) o.defer(waiters.shift()[1]); };
+  const take = (r) => { takenN++; posted.shift()?.(r); };
+  const nextReply = (block) => {
+    let r = rx.tryPop();
+    if (r || !block) return r;
+    const t0 = performance.now();
+    try {
+      if (o.spinMs) { const until = performance.now() + o.spinMs; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
+      for (let n = 0; ; n++) {
+        r = rx.tryPop();
+        if (r) return r;
+        if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); o.waitGC(w, i, v, 1000); }
+        if (n % 5 === 4) o.diag("waiting for a 9P reply on " + o.label + " " + (n + 1) + " s, posted " + posted.length + (o.where?.() ?? ""));
+      }
+    } finally { st.waits++; st.waitMs += performance.now() - t0; }
+  };
+  const send = (msg) => {
+    for (let spins = 1; !tx.tryPush(msg); spins++) {
+      if (!(spins % 100)) o.letGCRun();
+      // The server may be waiting for room in the reply ring: take what is there.
+      const r = posted.length ? nextReply(false) : null;
+      if (r) { take(r); settle(); } else { o.wait(...tx.waitTarget(), 1); if (spins % 5000 === 0) o.diag("request ring full on " + o.label + " " + spins + " ms"); }
+    }
+  };
+  const count = (msg) => { st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; };
+  const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
+  const call = (msg) => {
+    st.calls++; count(msg); callTypes[msg[4]] = (callTypes[msg[4]] ?? 0) + 1;
+    send(msg);
+    let reply = null;
+    postedN++;
+    posted.push((r) => { reply = r; });
+    while (reply === null) take(nextReply(true));
+    settle();
+    return reply;
+  };
+  const post = (msg, onReply) => { st.posts++; count(msg); send(msg); postedN++; posted.push(onReply ?? (() => {})); };
+  // The wait for more replies: one Atomics.waitAsync on the reply ring outstanding at a time, and a watchdog on the
+  // realm's own timer (node's would keep its loop alive and post loop turns; WebKit can lose a waitAsync wake-up).
+  let armed = null, watchdog = 0;
+  const wake = () => { if (!waiting) return; waiting = false; o.clearTimer(watchdog); takeReplies(); };
+  const takeReplies = () => {
+    while (posted.length) { const r = rx.tryPop(); if (!r) break; take(r); }
+    settle();
+    if (!waiters.length || waiting) return;
+    waiting = true;
+    if (!rx.prepareWait()) { Promise.resolve().then(wake); return; }
+    if (!armed) {
+      const [w, i, v] = rx.waitTarget(), res = o.waitAsync(w, i, v);
+      if (!res.async) { Promise.resolve().then(wake); return; }
+      armed = res.value.then(() => { armed = null; });
+    }
+    armed.then(wake);
+    watchdog = o.setTimer(wake, 20);
+  };
+  const whenDrained = (cb) => {
+    if (!posted.length) return cb();
+    st.async = (st.async ?? 0) + 1;
+    waiters.push([postedN, cb]);
+    takeReplies();
+  };
+  return { call, post, drain, whenDrained, pending: () => posted.length };
+}
+
 const split = (p) => p.split("/").filter((c) => c && c !== ".");
 const timeOf = (sec, nsec) => sec * 1000 + nsec / 1e6;
 

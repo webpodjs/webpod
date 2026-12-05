@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
-import { P9Vfs } from "../src/p9-vfs.js";
+import { P9Vfs, p9Link } from "../src/p9-vfs.js";
 
 // p9-mem.js is the browser tests' server Worker (it imports dist/abi).
 const built = existsSync(new URL("../dist/abi/index.js", import.meta.url));
@@ -100,3 +100,49 @@ test("read-ahead: a read-only open of what the caches say is no regular file rea
   assert.equal(opened(d + "/sub"), 0, "a directory this client made");
 });
 
+// The transport: each reply to its request in the order they were sent, a call's too. Rings of a fake
+// server that answers one request at each pop, in order.
+const fakeRings = (serve) => {
+  const reqs = [], word = new Int32Array(new SharedArrayBuffer(4));
+  const tx = { tryPush: (m) => { reqs.push(m.slice()); return true; }, waitTarget: () => [word, 0, 0] };
+  const rx = { tryPop: () => (reqs.length ? serve(reqs.shift()) : null), prepareWait: () => false, waitTarget: () => [word, 0, 0] };
+  return { tx, rx };
+};
+const linkOf = (tx, rx) => p9Link(tx, rx, { st: { calls: 0, posts: 0, bytesOut: 0, waits: 0, waitMs: 0 }, defer: (f) => f(), diag: () => {}, letGCRun: () => {}, waitGC: () => {}, wait: () => {}, waitAsync: () => ({ async: false }), setTimer: () => 0, clearTimer: () => {}, label: "test" });
+
+test("p9Link: what a reply's callback posts while a call waits goes after the call's request, its reply after the call's", () => {
+  // a message is [size u32, type, tag u16, its name's byte]; the reply its name + 100
+  const msg = (c) => Uint8Array.of(8, 0, 0, 0, 1, 0, 0, c.charCodeAt(0));
+  const { tx, rx } = fakeRings((m) => Uint8Array.of(8, 0, 0, 0, 2, 0, 0, m[7] + 100));
+  const l = linkOf(tx, rx), got = [];
+  const name = (r) => String.fromCharCode(r[7] - 100);
+  l.post(msg("A"), (r) => { got.push("A:" + name(r)); l.post(msg("C"), (r2) => got.push("C:" + name(r2))); });
+  got.push("call B:" + name(l.call(msg("B"))));
+  l.drain();
+  assert.deepEqual(got, ["A:A", "call B:B", "C:C"]);
+  // a call in a callback (nested): its own reply too
+  l.post(msg("D"), () => got.push("nested E:" + name(l.call(msg("E")))));
+  got.push("call F:" + name(l.call(msg("F"))));
+  assert.deepEqual(got.slice(3), ["nested E:E", "call F:F"]);
+});
+
+test("p9Link: a mkdir's cached walk, the tree changed meanwhile, then a call: the walk's clunk does not take the call's reply", { skip }, () => {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const serve = [0, 1].map((i) => session(() => Atomics.add(gens[1 - i], 0, 1), () => {}));
+  const { tx, rx } = fakeRings((m) => serve[0](m).slice());
+  const { call, post, drain } = linkOf(tx, rx);
+  const opts = { prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), msize: 65536 };
+  const a = new P9Vfs({ ...opts, call, post, drain, gen: gens[0] });
+  const b = new P9Vfs({ ...opts, call: (m) => serve[1](m.slice()).slice(), gen: gens[1] });
+  const d = "/workspace/link";
+  b.mkdir(d);
+  write(b, d + "/f", "from b");
+  // a's mkdir caches the new directory with a walk it posts (cacheMade); b changes the tree before a takes its reply
+  a.mkdir(d + "/made");
+  write(b, d + "/g", "b again");
+  // a's next call (another mkdir's walk to its parent, heath's walkNames): the walk's reply, whose callback clunks its
+  // fid (the tree changed), then the call's own
+  a.mkdir(d + "/made2");
+  assert.equal(read(a, d + "/f"), "from b");
+  assert.deepEqual(a.readdir(d).map((e) => e[0]).sort(), ["f", "g", "made", "made2"]);
+});

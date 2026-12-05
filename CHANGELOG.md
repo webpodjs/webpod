@@ -104,6 +104,12 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a 9P reply goes to its own request**: a host process's synchronous file call
+  could take the reply of a clunk that a cached walk's callback sent while the call waited (the directory cache of a
+  `mkdir`, once another process had changed the tree), and the call the clunk's reply: a walk read past it
+  (`RangeError: offset is outside the bounds of the DataView`), as docusaurus's dev server died at an edit in Firefox, or decoded another reply as its own. Every reply now goes to its request in the order
+  they were sent (`p9-vfs.js`'s `p9Link`).
+
 - **Host processes: a child has its parent's terminal**: the children of a process the guest's shell
   started on a terminal have it at the fds 0 to 2 they inherit (`stdio: "inherit"`, `{ fd }` of one): a node child's
   `isTTY`, size and resizes, a WASI program's `isatty` and wasix-lite's `tty_get`, their raw mode the terminal's. They
