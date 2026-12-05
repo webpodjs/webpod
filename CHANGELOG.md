@@ -145,7 +145,8 @@ every commit.
   sync access handle, which leaves none: WebKit measures the origin's files before it refuses a request, so the MiB a
   file it grants such handles is no limit there (100,000 new files in a frame of another site on Safari, 60,000 on
   iOS: no error). The estimate then counts those grants while the page lives (nuxt's 139 MB of files: about 1.1 GB),
-  so the FS Worker no longer takes a full estimate for a full origin there (a write WebKit refuses is still ENOSPC).
+  so the FS Worker no longer takes a full estimate for a full origin there (a write WebKit refuses is still ENOSPC; a
+  sync access handle it refuses on a really full disk is EIO there, after the retries).
   nuxt's files took 308 ms instead of 509 on Safari, 442 instead of 741 on iOS; a 512 MiB snapshot's chunks 580
   instead of 1068 and 781 instead of 1474. Playwright's WebKit on Linux (1000 MiB, 100 MiB in such a frame) writes
   them with `createWritable` as before, copies included. The FS Worker's init
