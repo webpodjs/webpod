@@ -135,7 +135,9 @@ every commit.
   nuxt's files took 308 ms instead of 509 on Safari, 442 instead of 741 on iOS; a 512 MiB snapshot's chunks 580
   instead of 1068 and 781 instead of 1474. Playwright's WebKit on Linux (1000 MiB, 100 MiB in such a frame) writes
   them with `createWritable` as before, copies included. The FS Worker's init
-  log line says which (`WebKit's quota <n> MiB: new files...`). `docs/design/opfs-quota.md` §2.
+  log line says which (`WebKit's quota <n> MiB: new files...`). The net Worker writes its pod CA
+  (`webpod-net/<caKey>.ca.pem`) through a sync access handle on WebKit, so a pod leaves no copy at all (one a CA
+  before). `docs/design/opfs-quota.md` §2.
 
 - **The image chunk cache gives way to the pods' files**: the root images' chunks
   it keeps in OPFS (`webpod-chunks`, the origin's) stayed when the quota was full, and room an `rm` freed went to the

@@ -305,33 +305,51 @@ async function loadCa(name) {
   }
 }
 
+/** `h`'s contents replaced by `bundle` at the stream's close. */
+async function writeStream(h, bundle) {
+  const w = await h.createWritable();
+  try {
+    await w.write(bundle);
+    await w.close();
+  } catch (e) {
+    await w.abort().catch(() => {});
+    throw e;
+  }
+}
+/** The same through a sync access handle (Workers have them). */
+async function writeHandle(h, bundle) {
+  const s = await h.createSyncAccessHandle();
+  try {
+    s.truncate(0);
+    s.write(new TextEncoder().encode(bundle), { at: 0 });
+    s.flush();
+  } finally {
+    s.close();
+  }
+}
+
+/**
+ * WebKit's createWritable leaves a copy of the file in the browser's temporary directory, which it never removes:
+ * saveCa writes through a sync access handle there first (older Safari has no createWritable), elsewhere with
+ * createWritable first; with the other if that fails.
+ */
+const ua = self.navigator?.userAgent ?? "";
+const webkit = /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua);
+
 async function saveCa(name, bundle) {
   if (!name) return;
   let error = null;
   try {
     const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-net", { create: true });
     const h = await dir.getFileHandle(`${name}.ca.pem`, { create: true });
-    try {
-      const w = await h.createWritable();
+    for (const write of webkit ? [writeHandle, writeStream] : [writeStream, writeHandle]) {
       try {
-        await w.write(bundle);
-        await w.close();
+        await write(h, bundle);
+        error = null;
+        break;
       } catch (e) {
-        await w.abort().catch(() => {});
-        throw e;
+        error = e;
       }
-    } catch (e) {
-      // Older Safari has no createWritable; sync access handles work in Workers.
-      error = e;
-      const s = await h.createSyncAccessHandle();
-      try {
-        s.truncate(0);
-        s.write(new TextEncoder().encode(bundle), { at: 0 });
-        s.flush();
-      } finally {
-        s.close();
-      }
-      error = null;
     }
   } catch (e) {
     error = e;
