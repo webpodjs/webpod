@@ -201,6 +201,8 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
         if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
+        // (node ignores SIGPIPE: a node process without a handler for it goes on)
+        else if (k && m.signal && m.signum === 13 && k.spec?.runner !== "wasi") {}
         // (a spawnSync's child: its end the spawnSync's result, its parent blocked in it)
         else if (k && m.signal && syncKids.has(pid)) syncKids.get(pid)(m.signal);
         else if (k && m.signal) { const ppid = parents.get(pid); stop(k); kids.delete(pid); kids.get(ppid)?.postMessage({ type: "child-exit", pid, signal: m.signal }); }

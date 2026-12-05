@@ -255,6 +255,8 @@ export function wasixProcess(o) {
   const kill = (c, sig) => {
     const name = SIGNAL_NAMES[sig];
     if (!c.guest && c.handled.includes(sig)) return c.port.postMessage({ type: "signal", signal: sig });
+    // (node ignores SIGPIPE: a node child without a handler for it goes on)
+    if (!c.guest && c.route.kind === "node" && sig === 13) return;
     // one it ignores (its parent's disposition) and has no handler for: nothing
     if (c.ignored.has(sig)) return;
     if (!c.port) return;

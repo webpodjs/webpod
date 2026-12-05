@@ -265,6 +265,7 @@ const HELD_BY_ANOTHER_TAB = "another tab of this pod holds its workspace (shareT
 const te = new TextEncoder();
 
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
+const SIGPIPE = 13;
 
 /** A booted node Worker with its 9P sessions. */
 export interface HostWorker {
@@ -1665,8 +1666,11 @@ export class HostExecController implements HostExecSide {
     w.ppid = spec.ppid;
     // (its stdin its parent's, on demand)
     if (spec.stdinDemand) w.stdinWant = parent?.stdinWant;
+    // A signal it has a handler for goes to it; node ignores SIGPIPE: a node process without a handler for it is
+    // not ended by it (true: taken). Else (false) the default action, its end.
     const signal = (signum: number): boolean => {
-      if (!w.handled?.has(signum) || w.dead) return false;
+      if (w.dead) return false;
+      if (!w.handled?.has(signum)) return spec.runner === "node" && signum === SIGPIPE;
       w.w.postMessage({ type: "signal", signal: signum });
       return true;
     };
@@ -1917,7 +1921,8 @@ export class HostExecController implements HostExecSide {
       else finish(null, signal);
     };
     // Another process's kill of it (#killPid): as this one's.
-    this.#syncKills.set(m.pid, (signal) => runner !== "guest" && (kill(signal), true));
+    // (node ignores SIGPIPE)
+    this.#syncKills.set(m.pid, (signal) => runner !== "guest" && ((runner === "node" && signal === "SIGPIPE") || kill(signal), true));
     // A host child that falls back: with nothing visible done yet it runs again in the guest
     // (its input written again; guestArgv: its own command line, before the route expanded it), else it ends with 70.
     // One killed or timed out meanwhile has its result already. One that read an inherited stdin (stdio[0] "inherit")
@@ -2193,7 +2198,8 @@ class HostProcess implements BackendProcess {
       abort: () => this.#closeStdin(),
     });
     this.exit = new Promise((r) => (this.#resolveExit = r));
-    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig) });
+    // (another process's SIGPIPE does nothing to it: node ignores it)
+    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => signum === SIGPIPE });
     void this.#start({ ...DEFAULT_ENV, ...o.env, ...req.env }, cwd);
   }
 

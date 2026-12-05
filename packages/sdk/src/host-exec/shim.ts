@@ -13,8 +13,15 @@ import type { WorkerToPage } from "./protocol.js";
  */
 
 const SIGKILL = 9;
-/** Signals whose default action is to do nothing: SIGCHLD, SIGCONT, SIGURG, SIGWINCH. */
-const IGNORED = new Set([17, 18, 23, 28]);
+/** Signals that do nothing to a node process without a handler for them: SIGCHLD, SIGCONT, SIGURG, SIGWINCH (their
+ * default action), SIGPIPE (node ignores it). */
+const IGNORED = new Set([13, 17, 18, 23, 28]);
+/** Linux's signals by name, their numbers (host-exec's wasix-lite.js SIGNAL_NAMES): a host process may end by any
+ * (SIGPIPE, SIGALRM, a WASI program's trap SIGABRT, a WASIX program's raise), the shim dies by it too (it took
+ * SIGTERM for one that is no deliverable Signal). */
+const EXIT_SIGNALS = new Map(
+  ["SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"].map((n, i) => [n, i + 1]),
+);
 const EXIT_FALLBACK = 70;
 const te = new TextEncoder();
 
@@ -266,7 +273,7 @@ class ShimProcess {
         return this.#pump();
       case "exit":
         // Killed by a signal of its own (process.kill(process.pid)): the shim dies by it too.
-        return this.#ended(x.signal ? { code: null, signal: SIGNAL_NUMBERS[x.signal as keyof typeof SIGNAL_NUMBERS] ?? 15 } : { code: x.code ?? 0, signal: null });
+        return this.#ended(x.signal ? { code: null, signal: EXIT_SIGNALS.get(x.signal) ?? 15 } : { code: x.code ?? 0, signal: null });
       case "stdin-want":
         return this.#want(x.bytes);
       case "tty":

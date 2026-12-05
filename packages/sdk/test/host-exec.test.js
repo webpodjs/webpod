@@ -951,6 +951,22 @@ test("process.kill of another pid: the table's processes, none above the host pi
   await pod.dispose();
 });
 
+test("SIGPIPE to a node host process does nothing, as node ignores it", async () => {
+  const { pod } = await boot({ pool: 0 });
+  // a pod.spawn's process, and a host child (its own pid's kill as another process's would be)
+  const p = pod.spawn("node", js(["hang"]));
+  const other = await p.pid;
+  const r = await Promise.race([
+    pod.exec("node", js(["killPid", other, 13], ["sleep", 50], ["killPid", other, 0], ["spawn", { runner: "node", argv: ["node", ...js(["killPid", "pid", 13], ["exit", 0])] }])),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("the SIGPIPE ended a process")), 5000)),
+  ]);
+  const [pipe, alive, child] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual([pipe.errno, alive.errno, child.code, child.signal], [0, 0, 0, null]);
+  await p.kill();
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
+  await pod.dispose();
+});
+
 test("a child killed before its Worker was up: kill(pid, 0) is ESRCH after its parent's kill; another's kill tells its parent", async () => {
   const { pod } = await boot({ pool: 0 });
   const hang = ["node", "-e", JSON.stringify([["hang"]])];

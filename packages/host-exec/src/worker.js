@@ -54,8 +54,9 @@ function indexedSources(sab) {
   }
   return out;
 }
-// Signals whose default action is to do nothing: SIGCHLD, SIGCONT, SIGURG, SIGWINCH.
-const DEFAULT_IGNORED = new Set([17, 18, 23, 28]);
+// Signals that do nothing to a node process without a handler for them: SIGCHLD, SIGCONT, SIGURG, SIGWINCH (their
+// default action), SIGPIPE (node ignores it).
+const DEFAULT_IGNORED = new Set([13, 17, 18, 23, 28]);
 
 let booting = null;
 self.addEventListener("message", ({ data: m }) => {
@@ -930,6 +931,8 @@ async function boot(m) {
     const kill = (sig) => {
       const signum = typeof sig === "string" ? SIGNALS[sig] : sig;
       if (!guest && handled.includes(signum)) return void chan.port1.postMessage({ type: "signal", signal: signum });
+      // (node ignores SIGPIPE: a node child without a handler for it goes on)
+      if (!guest && r.kind === "node" && signum === SIGNALS.SIGPIPE) return;
       killed ??= sigName(sig);
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); stoppedThen(() => finish(null, sigName(sig))); }
