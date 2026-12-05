@@ -50,7 +50,7 @@
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
-import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
+import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setLargeQuota, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
@@ -66,13 +66,39 @@ const started = performance.now();
 let wasmReady = 0;
 /** The wasm module's memory: its size is in stats (it only grows). */
 let wasmMemory = null;
-const ready = init().then((v) => {
+/**
+ * WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB of the origin's quota while the page
+ * lives, one written with createWritable at its size; but each createWritable stream leaves a copy of the whole
+ * file in the browser's temporary directory. Where the quota is small, new files (workspace objects, the
+ * image's chunk cache, snapshot blobs) are written with createWritable: Playwright's WebKit on Linux gives 1000 MiB
+ * (100 MiB to a frame of another site). Safari and iOS report tens of GB (the team's Mac 82 GB, its iOS Simulators
+ * 41 GB, a tenth of it to a frame of another site) and grow it as the usage does, and they measure the origin's files
+ * before they refuse a request (in such a frame 100,000 new files through sync access handles, 100 GB of grants: no
+ * error): from 2 GiB every file goes through a sync access handle, snapshot chunks too, and the estimate, which counts
+ * the grants since WebKit last measured, is not taken for what the files hold (setLargeQuota). iOS 18 has no
+ * createWritable. The quota is asked for as the Worker starts.
+ */
+const BIG_QUOTA = 2 ** 31;
+const quotaAsked = isWebKit()
+  ? Promise.race([self.navigator?.storage?.estimate?.(), new Promise((r) => setTimeout(r, 2000))])
+    .then((e) => ({ quota: e?.quota, ms: performance.now() - started }), () => ({}))
+  : undefined;
+/**
+ * WebKit: its quota as the Worker started (bytes, undefined if it did not say in 2 s) and when it said (ms after the
+ * start), how new files are written.
+ */
+let webkit = null;
+const ready = init().then(async (v) => {
   wasmReady = performance.now();
   wasmMemory = v.memory;
-  // WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB while the page lives
-  //; one written with createWritable at its size. New files (workspace objects, the image's
-  // chunk cache, snapshot blobs) are written that way where it exists (Safari 27, iOS 26; not iOS 18).
-  if (isWebKit() && typeof self.FileSystemFileHandle?.prototype?.createWritable === "function") setWritableCreate(true);
+  if (isWebKit()) {
+    const { quota, ms } = await quotaAsked;
+    const big = quota >= BIG_QUOTA;
+    const writable = !big && typeof self.FileSystemFileHandle?.prototype?.createWritable === "function";
+    setWritableCreate(writable);
+    setLargeQuota(big);
+    webkit = { quota, ms, writable };
+  }
   return v;
 });
 let volumes = null;
@@ -672,7 +698,7 @@ async function onInit(m) {
   const ms = (a, b) => Math.round(b - a);
   const [retries, waited] = syncHandleRetries();
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
-  log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes.openTimings ?? ""}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}`);
+  log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes.openTimings ?? ""}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
   post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh });
   if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot

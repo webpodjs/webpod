@@ -100,11 +100,16 @@ async function boot(image, extra = {}, workerUrl) {
 const timings = {};
 
 async function run() {
-  if (new URLSearchParams(location.search).get("only") === "packs") {
+  const only = new URLSearchParams(location.search).get("only");
+  if (only === "packs") {
     await packs(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
   const image = new Uint8Array(await (await fetch("/fixture/root.img")).arrayBuffer());
+  if (only === "bigquota") {
+    await bigQuota(image, await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   let { wk, vol, r } = await boot(image);
   // Without working OPFS (WebKit temporary profiles) the data disk uses IndexedDB (still
   // persistent) and the workspace runs in memory.
@@ -1277,7 +1282,65 @@ async function run() {
   await hostShares(image, wsPersistent);
   await storageStalls(image, wsPersistent);
   await packs(wsPersistent);
+  await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
+}
+
+// WebKit's quota: with Playwright's (1000 MiB) new files go through createWritable, each stream leaving a copy of
+// the file in the browser's temporary directory (browser.mjs's /tmp-copies counts those of the WebKit it runs); with a
+// large one (Safari, iOS: test/big-quota-worker.js) through sync access handles, which leave none. The workspace's
+// files, the image's chunk cache and a snapshot's blobs; every file reads back.
+async function bigQuota(image, opfs) {
+  const ua = navigator.userAgent;
+  if (!opfs || !/AppleWebKit/.test(ua) || /Chrome\/|Chromium\//.test(ua)) return;
+  const copies = async () => (await (await fetch("/tmp-copies")).json()).n;
+  const root = await navigator.storage.getDirectory();
+  const chunkFiles = async () => {
+    const d = await root.getDirectoryHandle("webpod-chunks").catch(() => null);
+    let n = 0;
+    if (d) for await (const s of d.values()) if (s.kind === "directory") for await (const _ of s.keys()) n++;
+    return n;
+  };
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const N = 20, size = 40000;
+  // (each run's own bytes: its snapshot's chunks are new, the origin's being shared by its pods)
+  const run = async (url, podId, salt) => {
+    const data = (i) => Uint8Array.from({ length: size }, (_, k) => (k * 7 + i * 31 + salt) & 255);
+    // (the image's chunks were cached by the checks before: read again from the server, cached again)
+    await root.removeEntry("webpod-chunks", { recursive: true }).catch(() => {});
+    const before = await copies();
+    const { wk, vol, r } = await boot(image, { podId }, url);
+    const ws = r.dev(2);
+    const hello = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+    const codes = [];
+    for (let i = 0; i < N; i++) {
+      codes.push(...(await exchange(ws, [p9(110, 10, u32(0), u32(20), u16(0)), p9(14, 11, u32(20), `q${i}`, u32(0o102), u32(0o644), u32(0)),
+        p9(118, 12, u32(20), u64(0), u32(size), data(i)), p9(120, 13, u32(20))])).map(ecode));
+    }
+    const c = (await exchange(r.dev(0), [30, 31, 32, 33].map((k) => blk(k, 0, k * 128, 4096)))).map(completion);
+    for (let i = 0; i < 30 && (await chunkFiles()) < 4; i++) await new Promise((res) => setTimeout(res, 100));
+    const snap = await wk.request({ type: "snapshot", name: "bq" }, (m) => m.type === "snapshot" || m.type === "error");
+    const st = await workspaceStats(wk);
+    let bad = -1;
+    for (let i = 0; i < N && bad < 0; i++) {
+      const rep = await exchange(ws, [p9(110, 2, u32(0), u32(50), u16(1), `q${i}`), p9(12, 3, u32(50), u32(0)), p9(116, 4, u32(50), u64(0), u32(size + 100)), p9(120, 5, u32(50))]);
+      const got = rep[2][4] === 117 ? rep[2].subarray(11, 11 + new DataView(rep[2].buffer, rep[2].byteOffset).getUint32(7, true)) : new Uint8Array(0);
+      const want = data(i);
+      if (got.length !== size || !got.every((b, k) => b === want[k])) bad = i;
+    }
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+    const said = wk.logs.find((l) => /WebKit's quota/.test(l.text))?.text.replace(/^.*; WebKit's quota/, "WebKit's quota");
+    return { ok: vol.type === "volumes" && hello.map((m) => m[4]).join() === "101,105" && codes.every((x) => x === 0) && c.every((x) => x.status === 0) && snap.type === "snapshot",
+      bad, copies: (await copies()) - before, chunks: await chunkFiles(), writable: st?.writable, syncCreated: st?.syncCreated, said };
+  };
+  const small = await run(undefined, `e2e-bq-small-${Date.now()}`, 1);
+  const big = await run("/test/big-quota-worker.js", `e2e-bq-big-${Date.now()}`, 2);
+  check("WebKit with Playwright's quota (1000 MiB): new files with createWritable, each stream leaving a copy in the temporary directory",
+    small.ok && small.bad === -1 && small.writable >= N && small.chunks >= 4 && small.copies >= N + 4 && / with createWritable$/.test(small.said), small);
+  check("WebKit with a large quota (Safari, iOS): the workspace's new files, the chunk cache's and a snapshot's through sync access handles, no copy left",
+    big.ok && big.bad === -1 && big.writable === 0 && big.syncCreated >= N && big.chunks >= 4 && big.copies === 0 && /^WebKit's quota 8192 MiB \(\d+ ms after start\): new files through sync access handles$/.test(big.said), big);
+  timings.bigQuota = { small, big };
 }
 
 // Host shares (init.shares, e4-integration.md §2.3): webpod-home (OPFS, opened at first use) and webpod-tmp
