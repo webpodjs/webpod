@@ -16,7 +16,11 @@
 import { RingConsumer, RingProducer, releaseWaits, waitReadable, waitWritable } from "../dist/abi/index.js";
 
 const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, MKNOD: 18, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
-const MUTATES = new Set([T.LCREATE, T.SYMLINK, T.MKNOD, T.SETATTR, T.LINK, T.MKDIR, T.RENAMEAT, T.UNLINKAT, T.WRITE]);
+const MUTATES = new Set([T.LCREATE, T.SYMLINK, T.MKNOD, T.LINK, T.MKDIR, T.RENAMEAT, T.UNLINKAT, T.WRITE]);
+// A Tsetattr's attributes that make it a change, as the FS Worker's (webpod-fs Workspace::setattr's event, which moves
+// the other sessions' generation words): the mode, the owner, the size or the mtime; not the atime alone (since
+// fix/setattr-mode-event; before, only the size or the mtime: 0x28).
+const SETATTR_CHANGES = 0x2f;
 const S_IFDIR = 0o040000, S_IFREG = 0o100000, S_IFLNK = 0o120000, S_IFMT = 0o170000;
 const E = { NOENT: 2, BADF: 9, EXIST: 17, NOTDIR: 20, ISDIR: 21, INVAL: 22, NOTEMPTY: 39 };
 const te = new TextEncoder(), td = new TextDecoder();
@@ -114,7 +118,7 @@ function session(onMutate, event) {
       if (valid & 0x10) n.atime = valid & 0x80 ? at : nowT();
       if (valid & 0x20) n.mtime = valid & 0x100 ? mt : nowT();
       n.ctime = nowT();
-      event("modify", f.path, isDir(n));
+      if (valid & SETATTR_CHANGES) { event("modify", f.path, isDir(n)); onMutate(); }
     },
     // O_APPEND: the fid's writes go to the end whatever their offset (the FS Worker's P9Server).
     [T.LOPEN]: (r, w) => { const f = fidOf(r), flags = r.u32(); if (flags & 0o1000 && !isDir(f.node)) { resize(f.node, 0); touch(f.node); event("modify", f.path, false); } f.open = true; f.append = !!(flags & 0o2000) && !isDir(f.node); w.qid(f.node).u32(0); },
