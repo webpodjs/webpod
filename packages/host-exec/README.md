@@ -147,7 +147,7 @@ To move to another node: change `images/node/source`, then `node-version.json` (
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.
 
-`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `guest-files.js`, `wasm-gc.js`, `mem-report.js`, `abi/`),
+`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `guest-files.js`, `wasm-gc.js`, `wasm-stop.js`, `mem-report.js`, `abi/`),
 `host-node.js` (the bindings, classic script, 0.9 MB) and its chunks (`host-node-<name>.js`, listed in
 `host-node-chunks.json`, below), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
 `brotli.wasm` and `zstd.wasm` (0.9, 0.8 and 0.5 MB, fetched for a process when it first uses one: `asset`s, below),
@@ -177,6 +177,7 @@ npm run test:browser -w @webpodjs/host-exec # BROWSERS=chromium,webkit,firefox t
 node packages/host-exec/test/run.mjs --native # the same cases on the local node: checks the expectations
 node packages/host-exec/test/serdes-native.mjs # src/impl-serdes.js against the local node's V8: same bytes, reads both ways
 node packages/host-exec/test/wasm-gc-native.mjs # src/wasm-gc.js's sliced wasm waits against the module as it was
+node packages/host-exec/test/wasm-stop-native.mjs # src/wasm-stop.js's polled loops against the module as it was
 node packages/host-exec/test/run.mjs --serve 8124 # then open http://localhost:8124/test/page.html?only=eval,cjs
 sh packages/net-worker/build.sh # for the next two
 node packages/host-exec/test/run.mjs --net # host sockets through a net Worker (--no-internet: no registry cases)
@@ -232,8 +233,16 @@ and its thread, not the threads of a program with threads (what they do goes thr
 nothing once it ended or was killed). Whoever reports the end of a killed wasm child takes that lock first (exclusive,
 then kept 10 s, so that a Worker of it that did not take it yet is gone before it could; 1 s at most): its owner's kill (`src/worker.js`,
 `src/wasix-proc.js`), another process's (`child-exit`), the SDK's spawnSync `timeout` and `maxBuffer`. A program that
-computes without a call runs on, doing nothing more once it calls, until the browser ends it (Chromium after 2 s;
-WebKit, Safari's and iOS's too, never stops a wasm loop without a call), and its end is reported after that second.
+computes without a call runs on, doing nothing more once it calls, until the browser ends it (Chromium after 2 s), and
+its end is reported after that second. WebKit (Safari's and iOS's too) never ends a terminated Worker's wasm loop
+without a call, nor one whose calls return: there the program's module is rewritten as it is compiled (once a page, the
+Module shared; `src/wasm-stop.js`), each call of a function with loops counting their iterations and calling the
+runner's poll every 4096 of them, which ends the program with a trap once its stop is set: a killed tool that computes
+stops within milliseconds instead of using a core until the page closes (hot loops 2 to 10 % slower: jq 3–5 %, CPython
+2–9 %, ripgrep 5–7 %, sqlite 8–10 %; the rewrite, once a page, 20 ms for jq's 1.5 MB to 0.3 s for 58 MB). Not a module
+it cannot read (a dynamic library, instructions it does not know); nor, in time, a computation in calls that each turn
+their loops fewer than 4096 times (recursion), which polls later. `WEBPOD_WASM_STOP=0` in the program's environment: not
+rewritten; `=1`: on any browser too (a killed program stops at once on Chromium as well).
 
 A WASIX program (one that imports `wasix_32v1`) runs on a thread of its process: the process's Worker reports
 `{ type: "wasix-thread", tid, port }`, and the controller boots another `wasi-worker.js` Worker (its own sessions, as a

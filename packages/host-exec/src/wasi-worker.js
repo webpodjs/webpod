@@ -14,8 +14,9 @@
 // A WASI program has no signal handlers: a kill is the controller's terminate(), as for a node process without one.
 // Its stop (boot's: an Int32 the controller sets before it terminates this Worker) ends the program at its next
 // call or in its wait, nothing more of it seen: Chromium lets a Worker that does not return to its event loop run 2 s
-// after terminate(). The program runs holding its process's Web Lock (proc-lock.js): the end of a killed process is
-// seen once the lock is free (its owner's kill, wasix-proc.js's).
+// after terminate(). On WebKit, which does not end a terminated Worker's wasm loop at all, in its loops too: its module
+// is rewritten so (wasm-stop.js: pollsOn). The program runs holding its process's Web Lock (proc-lock.js): the
+// end of a killed process is seen once the lock is free (its owner's kill, wasix-proc.js's).
 // What it writes to a pipe nobody reads any more ends it with SIGPIPE, as the kernel's default action. A trap
 // (unreachable: wasi-libc's abort(), a Rust panic) is SIGABRT. A module that cannot be instantiated here (imports
 // other than WASI preview1's and wasix-lite's: threads, the rest of WASIX) falls back: the guest runs the command
@@ -79,8 +80,8 @@ self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Sto
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -91,7 +92,10 @@ async function boot(m) {
   const session = pids && pids.length > 1 && Atomics.load(pids, 1) ? (Atomics.load(pids, 1) >>> 0).toString(16) : "";
   // Its stop (see the top), looked at in each wait (its slices shorter with one) and at each of the program's calls.
   const stopWord = m.stop ? new Int32Array(m.stop) : null, slice = (ms) => (stopWord ? Math.min(ms, 100) : ms);
-  const checkStop = () => { if (stopWord && Atomics.load(stopWord, 0)) throw new Stopped(); };
+  const stopped = () => !!stopWord && Atomics.load(stopWord, 0) !== 0;
+  const checkStop = () => { if (stopped()) throw new Stopped(); };
+  // (wasm-stop.js's import: the stop, which the program's polled loops then end with a trap)
+  const webpod = { poll: () => (stopped() ? 1 : 0) };
   // A message the controller answers in ctl while this process waits (worker.js's ctlCall): a reserve.
   const ctlCall = (msg) => {
     const ctl = new Int32Array(m.ctl, 0, 2);
@@ -159,23 +163,44 @@ async function boot(m) {
   const modules = new Map(Object.entries(m.wasmModules ?? {}));
   // (the bytes of the ones compiled here: a module that imports its memory says its limits only there)
   const bytesOf = new WeakMap();
-  const bytesAt = (path, mod) => {
-    const b = bytesOf.get(mod) ?? vfs.readFile(path);
+  const readBytes = (path) => {
+    const b = vfs.readFile(path);
     if (b) return b;
     const fd = vfs.open(path, 0, 0);
     try { return vfs.readAll(fd); } finally { vfs.close(fd); }
   };
-  const moduleOf = (path) => {
+  const bytesAt = (path, mod) => bytesOf.get(mod) ?? readBytes(path);
+  const moduleOf = (path, bytes) => {
     const st = vfs.stat(path, true), key = path + ":" + st.size + ":" + st.mtimeMs;
     let mod = modules.get(key);
     if (mod) return mod;
-    let bytes = vfs.readFile(path);
-    if (!bytes) { const fd = vfs.open(path, 0, 0); try { bytes = vfs.readAll(fd); } finally { vfs.close(fd); } }
+    bytes ??= readBytes(path);
     mod = new WebAssembly.Module(bytes);
     bytesOf.set(mod, bytes);
     modules.set(key, mod);
     hostPost({ type: "wasm-module", key, module: mod });
     return mod;
+  };
+  // On WebKit, which does not end a terminated Worker's wasm loop, the program's loops polled: wasm-stop.js's
+  // webpod.poll, its stop word, every POLL_EVERY iterations of a call's loops. WEBPOD_WASM_STOP in its env: 0 not, 1 on
+  // any browser (Chromium's 2 s after terminate() spared too).
+  const pollsOn = (env) => !!stopWord && (env?.WEBPOD_WASM_STOP === "1" || (isWebKit && env?.WEBPOD_WASM_STOP !== "0"));
+  // The module of path so rewritten, as moduleOf shares it (a rewritten Module's key ends in its rewrites), compiled
+  // from its bytes (not as it was too); as it was when it cannot be, shared under the same key, so that no later
+  // process tries again. null for one with threads, which imports its memory: threaded's rewrite polls its loops.
+  const polledOf = (path) => {
+    const st = vfs.stat(path, true), key = path + ":" + st.size + ":" + st.mtimeMs + ":stop-poll";
+    let pm = modules.get(key);
+    if (pm) return pm;
+    const bytes = readBytes(path);
+    try { if (memoryImport(bytes)) return null; } catch { return null; }
+    let rb = null;
+    try { rb = stopLoops(bytes); } catch {}
+    if (rb) try { pm = new WebAssembly.Module(rb); } catch {}
+    pm ??= moduleOf(path, bytes);
+    modules.set(key, pm);
+    hostPost({ type: "wasm-module", key, module: pm });
+    return pm;
   };
 
   // The end: once, after the last request reached the server (a child that looks next sees what this one wrote); the
@@ -276,13 +301,13 @@ async function boot(m) {
     x.proc_signal = (pid, sig) => (pid === proc.pid ? wx.imports.proc_signal(pid, sig) : signalThere(pid, sig));
     let instance, code;
     // (on WebKit its waits in slices, the module rewritten by the process side: sched_yield lets a collection end, wasm-gc.js)
-    try { instance = new WebAssembly.Instance(r.module, gcYield(r.module, { env: { memory }, wasi: { "thread-spawn": wx.threadSpawn }, wasi_snapshot_preview1: p1, wasi_unstable: p1, wasix_32v1: x }, letGCRun)); }
+    try { instance = new WebAssembly.Instance(r.module, gcYield(r.module, { env: { memory }, wasi: { "thread-spawn": wx.threadSpawn }, wasi_snapshot_preview1: p1, wasi_unstable: p1, wasix_32v1: x, webpod }, letGCRun)); }
     catch (e) {
       if (main) return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e));
       return sink({ type: "error", message: "instantiating a thread: " + (e?.message ?? e) });
     }
     const ended = (e) => {
-      if (e instanceof Stopped) return;
+      if (e instanceof Stopped || stopped()) return;
       if (e instanceof ThreadExit) return sink({ type: "thread-done", tid });
       if (e instanceof WasiExit) return e.signal ? exit(null, SIGNAL_NAMES[e.signal] ?? "SIGTERM") : exit(e.code >>> 0 & 0xff);
       try { sink({ type: "out", fd: 2, data: te.encode((r.argv[0] ?? "wasm") + ": wasm trap: " + (e?.message ?? e) + "\n") }); } catch {}
@@ -387,11 +412,11 @@ async function boot(m) {
     let instance, code;
     // (WEBPOD_HOST_STATS: its memory at its end, for the process side's stats trace)
     if (r.env?.WEBPOD_HOST_STATS) proc.stats = () => ({ memoryBytes: instance?.exports.memory?.buffer.byteLength ?? 0 });
-    try { instance = new WebAssembly.Instance(r.module, { wasi_snapshot_preview1: imp, wasi_unstable: imp, wasix_32v1: wx.imports }); }
+    try { instance = new WebAssembly.Instance(r.module, { wasi_snapshot_preview1: imp, wasi_unstable: imp, wasix_32v1: wx.imports, webpod }); }
     catch (e) { return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e)); }
     try { code = w.start(instance); }
     catch (e) {
-      if (e instanceof Stopped) return;
+      if (e instanceof Stopped || stopped()) return;
       if (e instanceof WasiExit) { if (e.signal) return exit(null, SIGNAL_NAMES[e.signal] ?? "SIGTERM"); code = e.code; }
       else {
         try { sink({ type: "out", fd: 2, data: te.encode((r.argv[0] ?? "wasm") + ": wasm trap: " + (e?.message ?? e) + "\n") }); } catch {}
@@ -504,11 +529,23 @@ async function boot(m) {
       catch (e) { return fallback("a shared memory of " + (limits.maximum ?? limits.initial) + " pages: " + (e?.message ?? e)); }
       // On WebKit its memory.atomic.wait32 / wait64 (pthread's mutexes, conditions, joins) in slices with sched_yield
       // between them, as a napi-rs substitute's (wasm-gc.js): a thread blocked there keeps its heap's collection
-      // from ending. The rewritten Module is shared as the others are (wasm-module).
-      if (isWebKit) {
-        const st = vfs.stat(s.wasm, true), key = s.wasm + ":" + st.size + ":" + st.mtimeMs + ":gc-wait";
+      // from ending; its loops polled (pollsOn). The rewritten Module is shared as the others are (wasm-module).
+      const poll = pollsOn(s.env);
+      if (isWebKit || poll) {
+        const st = vfs.stat(s.wasm, true), key = s.wasm + ":" + st.size + ":" + st.mtimeMs + (isWebKit ? ":gc-wait" : "") + (poll ? ":stop-poll" : "");
         let gm = modules.get(key);
-        if (!gm) { const gb = gcWaits(bytesAt(s.wasm, mod)); if (gb) { gm = new WebAssembly.Module(gb); modules.set(key, gm); hostPost({ type: "wasm-module", key, module: gm }); } }
+        if (!gm) {
+          const bytes = bytesAt(s.wasm, mod);
+          let g = null, p = null;
+          if (isWebKit) try { g = gcWaits(bytes); } catch {}
+          if (poll) try { p = stopLoops(g ?? bytes); } catch {}
+          // (one that does not compile: the one rewritten less, else the module as it was)
+          for (const b of [p, g]) {
+            if (!b || gm) continue;
+            try { gm = new WebAssembly.Module(b); } catch {}
+          }
+          if (gm) { modules.set(key, gm); hostPost({ type: "wasm-module", key, module: gm }); }
+        }
         if (gm) mod = gm;
       }
       // ---- its stdio (fds 0 to 2 the process's own) ----
@@ -816,8 +853,8 @@ async function boot(m) {
     };
     let instance;
     try {
-      const mod = moduleOf(s.wasm);
-      const imports = { wasi_snapshot_preview1: w.imports.wasi_snapshot_preview1, wasi_unstable: w.imports.wasi_snapshot_preview1 };
+      const mod = (pollsOn(s.env) && polledOf(s.wasm)) || moduleOf(s.wasm);
+      const imports = { wasi_snapshot_preview1: w.imports.wasi_snapshot_preview1, wasi_unstable: w.imports.wasi_snapshot_preview1, webpod };
       if (WebAssembly.Module.imports(mod).some((i) => i.module === "wasix_32v1")) return wasix(mod, { ...imports, wasix_32v1: Object.fromEntries(WASIX_IMPORTS.map((n) => [n, true])) });
       const missing = WebAssembly.Module.imports(mod).filter((i) => !(i.module in imports) || (i.kind === "function" && !(i.name in imports[i.module])));
       if (missing.length) return fallback("the wasm imports " + missing.slice(0, 3).map((i) => i.module + "." + i.name).join(", ") + (missing.length > 3 ? ", ..." : ""));
@@ -838,7 +875,7 @@ async function boot(m) {
     let code;
     try { code = w.start(instance); }
     catch (e) {
-      if (e instanceof Ended || e instanceof Stopped) return;
+      if (e instanceof Ended || e instanceof Stopped || stopped()) return;
       if (e instanceof WasiExit) code = e.code;
       else {
         // A trap: what the kernel does to a program that aborts.
