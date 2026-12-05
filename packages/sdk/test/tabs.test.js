@@ -296,16 +296,25 @@ test("a takeover: the tab's session as of the lock's grant, the calls made since
   b.close();
 });
 
-test("a takeover that fails: the calls made since it began go to the holder", async () => {
+test("a takeover that fails: the calls in flight fail with EIO, those made since it began go to the holder", async () => {
   const name = channelName();
-  const h = holder(name);
+  const ws = fakeWorkspace();
+  // The holder's view answers 9P once `gate` opens.
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  ws.ws.forClient = ((view) => (client) => ({ ...view(client), p9: async (m) => (await gate, m) }))(ws.ws.forClient);
+  const h = holder(name, { ws });
   const b = client(name, "b");
   await b.c.found;
+  const walk = b.c.p9(msg(110, 0, 1, { u16: 0 })); // in flight
+  await wait();
   b.c.takeOver();
   const read = b.c.readFile("/workspace/a");
+  open(); // its answer comes while the takeover holds the calls: not taken
   await wait();
   assert.deepEqual(h.calls, []);
   b.c.resume();
+  await assert.rejects(walk, (e) => e.code === "EIO");
   assert.equal(new TextDecoder().decode(await read), "/workspace/a for b");
   b.close();
   h.close();

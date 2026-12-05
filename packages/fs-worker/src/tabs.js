@@ -326,8 +326,12 @@ export class WorkspaceClient {
     return this.session;
   }
 
-  /** The takeover failed: the calls made since `takeOver` go to the holder. */
+  /**
+   * The takeover failed: the calls in flight fail with EIO (their answers were not taken), those made since it began
+   * go to the holder.
+   */
   resume() {
+    this.#failPending("the workspace takeover failed");
     const waiting = this.#waiting ?? [];
     this.#waiting = null;
     for (const c of waiting) this.#call(c.op, c.args).then(c.resolve, c.reject);
