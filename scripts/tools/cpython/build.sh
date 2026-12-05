@@ -96,10 +96,11 @@ lib=$stage/lib/python3.15
 # the checkout's, wasix-include's -I)
 grep -rlI -e "$WORK" -e "$TOOLS_CACHE" -e "$TOOLS" "$lib" | xargs -r sed -i -e "s#$WORK#/build#g" -e "s#$TOOLS_CACHE#/toolchain#g" -e "s#$TOOLS#/tools#g"
 mkdir -p "$PKG/lib/python3.15/site-packages" "$PKG/lib/python3.15/lib-dynload"
+# (CPython's line REPL on a terminal, without PyREPL's warning: PYTHON_BASIC_REPL for its main only; in the
+# zip, which is on sys.path in a venv too)
+cp "$TOOLS/cpython/sitecustomize.py" "$lib/sitecustomize.py"
 "$build_py" "$TOOLS/cpython/stdlib-zip.py" "$lib" "$PKG/lib/python315.zip"
 cp "$lib/site-packages/README.txt" "$PKG/lib/python3.15/site-packages/README.txt"
-# (CPython's line REPL on a terminal, without PyREPL's warning: PYTHON_BASIC_REPL for its main only)
-cp "$TOOLS/cpython/sitecustomize.py" "$PKG/lib/python3.15/site-packages/sitecustomize.py"
 printf 'The extension modules of this build are built into python.wasm.\n' > "$PKG/lib/python3.15/lib-dynload/README.txt"
 mkdir -p "$PKG/licenses"
 cp "$src/LICENSE" "$PKG/licenses/CPython-LICENSE"

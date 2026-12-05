@@ -116,7 +116,7 @@ every commit.
 
 - **Tool packages: python3.15's REPL without PyREPL's warning**: `@webpodjs/tool-cpython` 3.15.2-wp.4
   starts CPython's line REPL on a terminal at once; it said `warning: can't use pyrepl: No module named 'termios'`
-  first (WASI has no termios). The package's `sitecustomize` sets `PYTHON_BASIC_REPL` for CPython's main only
+  first (WASI has no termios). Its standard library's `sitecustomize` sets `PYTHON_BASIC_REPL` for CPython's main only
   (`os.putenv`: not in the program's `os.environ`), as `@webpodjs/tool-pyodide` does; one the environment has is kept.
 
 - **A host process's stdout and stderr on one terminal keep their order**: the guest agent wrote a
