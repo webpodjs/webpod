@@ -27,7 +27,8 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
    `node_modules` costs 1276 MB on iOS 18 against 211 MB of bytes, its npm cache 1475 MB against 631: **2.75 GB for
    an 841 MB install**; gatsby's `node_modules` (10954 objects past the inline budget) **11.9 GB for 442 MB**.
 4. Proposals, by gain for the effort:
-   - **npm's packuments kept gzipped in the persisted `$HOME`** (every browser; 0.3.1: WebKit only, §5.1): nuxt's npm
+   - **npm's packuments kept compressed in the persisted `$HOME`** (every browser, zstd, from 0.3.2; 0.3.1: gzip, WebKit
+     only, §5.1): nuxt's npm
      cache 629 → 154 MiB in a pod (Chromium), and the install that filled WebKit's 1 GB passes (648 MiB), the largest
      single gain, and a small change (§5.1).
    - **The data disk's chunk files presized** to `4 MiB - 1` (WebKit): a chunk written to its end, as most of ext4's
@@ -174,6 +175,18 @@ processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`webpod-hom
 (0.3.1-rc.0 and rc.1) it made nuxt's install 12.5 s slower on Chromium, kit's 3.7 s; Chromium's and
 Firefox's quotas are not the tight ones. Level 1 halves its time; nuxt's packuments take 91 MB instead of 78
 (natively: the cache 156 MB instead of 143). `WEBPOD_NPM_PACKUMENT_GZIP=1` gzips them in any browser, `=0` in none.
+
+**0.3.2: zstd at level 1, in every browser**, under the packument's key with ` webpod-zstd` after it
+(the suffix is the format: 0.3.1's npm reads ` webpod-gzip` and the plain key only), its metadata `webpodZstd`. It costs
+an install little or nothing where gzip, even zlib's own deflate as wasm, costs 5 to 8 s: nuxt's
+in host-exec's harness (an in-memory workspace) 21.3 s instead of 23.2 not compressed in Chromium, 32.1 instead of 34.4
+in WebKit, 39.8 instead of 37.8 in Firefox (wasm gzip: 30.0, 41.5, 49.2; pako's: 38.4, 48.1, 67.7), again from its
+cache 16.4 s instead of 18.8 (Chromium); its 600 MB of packuments take 118 MB (gzip: 141), kit's 170 MB 39 (its
+install 4.7 s instead of 4.9 in Chromium, 7.1 instead of 7.0 in WebKit, 7.9 instead of 8.1 in Firefox). A lookup takes
+zstd's entry, then gzip's (0.3.1's), then the plain one; an invalidation (a PUT, a cached body's EINTEGRITY) removes
+all three. A process that has no zstd (its page could not fetch zstd.wasm, 482 KB, which host-exec fetches when it is
+first used) keeps them gzipped and does not look for zstd's. `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does.
+
 The options, as first listed and as measured:
 
 1. **Packuments not stored**: host processes' npm with make-fetch-happen's `cache: "no-store"` for registry metadata
