@@ -39,6 +39,15 @@ every commit.
 
 ### Changed
 
+- **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
+  the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
+  (while nothing changed the file); `readlink` answers from what the process knows of the path (a directory's listing,
+  its lstat: EINVAL or ENOENT, nearly always) or with one round trip; `closeSync` waits only for the fd's own writes on
+  their way. pnpm 12 on the host (whose WASI reads 4 KB at a time and readlinks every path it opens) made half as many
+  9P waits: an install took 4.7 s instead of 5.4 in Chromium, 5.3 s instead of 5.9 in WebKit (an empty store; 1.56 s
+  instead of 1.66 and 1.74 instead of 1.81 with its store and lockfile; a vite project of 14 packages, host-exec's
+  harness). npm and vite build as before.
+
 - **Host processes: pnpm 12's wasm is compiled once a page**: @pnpm/wasm, which runs pnpm 12 on the host, read and compiled its 58 MB pnpm.wasm in every process that ran pnpm: 0.2 s to read it, and 0.1 s in Chromium,
   0.5 s in WebKit to compile it. Host mode gives it the page's shared Module of that file (by its path, size and mtime),
   as sharp's own build gets its own: `pnpm --version` took 0.68 s instead of 0.97 in Chromium, 0.81 s instead of

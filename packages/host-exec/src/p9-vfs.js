@@ -10,8 +10,10 @@ const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR =
 // Prefetched stats: the first batch, the most in one (a directory of node_modules/.pnpm may have tens of thousands
 // of entries), the misses in a row in a directory not listed that list it; the bytes a read-ahead reads with an open.
 const PREFETCH_FIRST = 32, PREFETCH = 256, PREFETCH_STREAK = 4, AHEAD = 65536;
+// Read-ahead: the window a sequential read gets next, and what the windows of a client's fds hold at most.
+const AHEAD_NEXT = 256 << 10, AHEAD_BUDGET = 8 << 20;
 const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
-const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFLNK = 0o120000;
+const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFREG = 0o100000;
 const DT = { 1: "fifo", 2: "char", 4: "dir", 6: "block", 8: "file", 10: "link", 12: "socket" };
 const te9 = new TextEncoder(), td9 = new TextDecoder();
 
@@ -112,6 +114,11 @@ export class P9Vfs {
     // A prefetch's answers are kept unless something changed meanwhile: anyone else (gen), a tree here (mutTree), or
     // something in that directory (dirMut).
     this.listings = new Map(); this.dirMut = new Map(); this.mutTree = 0; this.streak = { dir: null, n: 0 };
+    // Read-ahead windows: this client's changes of a file's contents by its inode (writes, truncates; the windows
+    // of its other fds are dropped), and the fds with a window, oldest first, within AHEAD_BUDGET bytes.
+    this.inoMut = new Map(); this.contentMut = 0; this.aheads = new Map(); this.aheadBytes = 0;
+    // (and its changes of attributes by path or of names, a link count's: a window's attributes go with them)
+    this.attrMut = 0;
     this.cstats = { statHits: 0, statMisses: 0, dirHits: 0, flushes: 0 };
     const r = this.rpc(new Enc(T.VERSION).u32(msize).str("9P2000.L").done());
     this.msize = r.u32();
@@ -260,15 +267,19 @@ export class P9Vfs {
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
    */
-  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.named(key); }
+  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.kinds.set(key, new Map()); this.named(key, "dir"); }
   /** A batch's mkdir of `key` begins (makingDone when it finishes): the names made in it meanwhile are kept. */
   makingDir(key) { const m = this.making.get(key); if (m) m.n++; else this.making.set(key, { names: new Set(), n: 1 }); }
   makingDone(key) { const m = this.making.get(key); if (m && !--m.n) this.making.delete(key); }
-  /** `key` now names something (made, linked, renamed to): its directory's listing has it. */
-  named(key) {
+  /**
+   * `key` now names something (made, linked, renamed to): its directory's listing has it; kind: "file" or "dir" when this
+   * client made it so, else its kind is not known.
+   */
+  named(key, kind) {
     const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
     this.listed.get(dir)?.add(name);
-    this.kinds.get(dir)?.delete(name);
+    const kinds = this.kinds.get(dir);
+    if (kinds) { if (kind) kinds.set(name, kind); else kinds.delete(name); }
     this.making.get(dir)?.names.add(name);
   }
   /** `key` names nothing any more; tree: nor anything below it (a directory removed or moved). */
@@ -388,6 +399,9 @@ export class P9Vfs {
   fstatBegin(fd) {
     const f = this.fd(fd);
     if (!this.post) return () => this.getattr(f.fid);
+    // (the open's: openBegin's read-ahead)
+    const st = this.aheadStat(f);
+    if (st) return () => st;
     let r;
     this.post(new Enc(T.GETATTR).u32(f.fid).u64(0x3fff).done(), (x) => { r = x; });
     return () => { const e = this.lerror(r); if (e) throw e; return this.attrs(new Dec(r)); };
@@ -422,35 +436,100 @@ export class P9Vfs {
     this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
     return this.attrs(new Dec(attr));
   }
-  fstat(fd) { const f = this.fd(fd), a = f.ahead && this.aheadOf(f); if (a?.st) { const st = a.st; a.st = null; return st; } return this.getattr(f.fid); }
+  fstat(fd) { const f = this.fd(fd), st = this.aheadStat(f); return st ?? this.getattr(f.fid); }
+  /** The attributes the fd's open read ahead (keepAhead), while they hold: the file unchanged, nor its names here. */
+  aheadStat(f) { const a = f.ahead && this.aheadOf(f); return a && a.am === this.attrMut ? a.st : null; }
+  /** This client changed the contents of inode ino (written, truncated): the read-ahead windows on it are dropped. */
+  inoChanged(ino) { if (ino === undefined) return; this.inoMut.set(ino, (this.inoMut.get(ino) ?? 0) + 1); this.contentMut++; }
   /**
-   * open() for reading with its first bytes and attributes in the same round trip (WASI's path_open for reading,
-   * as rg and git grep open each file, fstat it and read it): a Tgetattr and a Tread of up to AHEAD bytes on its fid go
-   * with the open's, for the first fstat and the reads within them (read, fstat).
+   * An open's read-ahead (openBegin): its attributes (attr) and the first bytes (data, of want asked for) read with it,
+   * kept as fd's window while nobody else changed the tree (gen, at the open's begin g) and this client did not change the
+   * file's contents (inoMut; none of its own changes of contents between begin and finish, c); a regular file's only.
+   * Its attributes go with this client's changes of attributes by path and of names too (attrMut, am).
    */
-  openAhead(path, flags) {
-    if (!this.post || !this.gen) return this.open(path, flags);
-    let attr, data;
-    const want = Math.min(this.msize - IOHDR, AHEAD);
-    const sent = { send: (fid) => {
-      this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
-      this.post(new Enc(T.READ).u32(fid).u64(0).u32(want).done(), (r) => { data = r; });
-    } };
-    const finish = this.openBegin(path, flags, 0, sent);
-    this.drain?.();
-    const fd = finish(), f = this.fd(fd), key = this.keyOf(path);
-    if (!f.dir && sent.took && key !== null && !this.lerror(attr) && !this.lerror(data)) {
-      const d = new Dec(data), n = d.u32();
-      f.ahead = { st: this.attrs(new Dec(attr)), bytes: d.bytes(n).slice(), eof: n < want, key, g: this.seenGen, t: this.mutTree, m: this.dirMut.get(key) ?? 0 };
-    }
-    return fd;
+  keepAhead(fd, f, { attr, data, want, g, c, am }) {
+    if (this.lerror(attr) || this.lerror(data) || this.seenGen !== g || this.contentMut !== c) return;
+    const st = this.attrs(new Dec(attr));
+    if ((st.mode & S_IFMT) !== S_IFREG) return;
+    const d = new Dec(data), n = d.u32();
+    f.ahead = { fd, st, am, off: 0, bytes: d.bytes(n).slice(), eof: n < want, g, ino: f.ino, m: this.inoMut.get(f.ino) ?? 0, next: null };
+    this.aheadAdd(fd, f, n);
   }
+  aheadAdd(fd, f, n) {
+    this.aheads.delete(fd);
+    this.aheads.set(fd, f);
+    this.aheadBytes += n;
+    for (const [k, o] of this.aheads) { if (this.aheadBytes <= AHEAD_BUDGET || k === fd) break; this.aheadDrop(k, o); }
+  }
+  aheadDrop(fd, f) {
+    const a = f.ahead;
+    if (!a) return;
+    this.aheadBytes -= a.bytes.length + (a.next?.bytes?.length ?? 0);
+    a.next = null;
+    f.ahead = null;
+    this.aheads.delete(fd);
+  }
+  /**
+   * What the caches say path is not: a regular file (its directory listing's kind, or its stat): a read-only open of it
+   * reads nothing ahead (a directory, a FIFO or a device node, which webpod-fs reads as empty anyway).
+   */
+  knownNotFile(path) {
+    const key = this.keyOf(path);
+    if (key === null) return true;
+    const i = key.lastIndexOf("/"), kind = this.kinds.get(i < 0 ? "" : key.slice(0, i))?.get(key.slice(i + 1));
+    if (kind !== undefined) return kind !== "file";
+    const st = this.stats.get(key + "\0" + 1)?.st;
+    return !!st && (st.mode & S_IFMT) !== S_IFREG;
+  }
+  /** WASI's path_open for reading: open(), which reads ahead for every read-only open now. */
+  openAhead(path, flags) { return this.open(path, flags); }
   /** An fd's read-ahead while it is current: nobody else changed the tree since, nor this client the file. */
   aheadOf(f) {
     const a = f.ahead;
-    if (this.seenGen === a.g && Atomics.load(this.gen, 0) === a.g && this.mutTree === a.t && (this.dirMut.get(a.key) ?? 0) === a.m) return a;
-    f.ahead = null;
+    if (this.seenGen === a.g && Atomics.load(this.gen, 0) === a.g && (this.inoMut.get(a.ino) ?? 0) === a.m) return a;
+    this.aheadDrop(a.fd, f);
     return null;
+  }
+  /**
+   * What fd's windows have of [at, at + len) from at on, into buf at off: the bytes copied (0: at is not in them). The
+   * next window is taken once the read reaches it (waited for if its reply is not in yet); past half of the last one, a
+   * read of up to AHEAD bytes sends the one after it (AHEAD_NEXT), so that a sequential read of small pieces finds it
+   * there (a bigger read gets what it wants past the windows in one Tread: read).
+   */
+  fromAhead(fd, f, a, buf, off, len, at) {
+    let k = 0;
+    while (k < len) {
+      const p = at + k;
+      if (a.next && p >= a.next.off) {
+        if (!a.next.done) this.drain();
+        // (a change meanwhile: aheadOf drops the windows; its read failed: so does this)
+        if (!a.next?.bytes || this.aheadOf(f) !== a) { if (f.ahead) this.aheadDrop(fd, f); break; }
+        const nx = a.next;
+        this.aheadBytes -= a.bytes.length;
+        Object.assign(a, { off: nx.off, bytes: nx.bytes, eof: nx.eof, next: null });
+      }
+      const end = a.off + a.bytes.length;
+      if (p < a.off || p >= end) break;
+      const n = Math.min(len - k, end - p);
+      buf.set(a.bytes.subarray(p - a.off, p - a.off + n), off + k);
+      k += n;
+      // (small reads only: a big one takes the rest of what it wants in one Tread, as before)
+      if (!a.eof && !a.next && len <= AHEAD && p + n > a.off + a.bytes.length / 2) this.aheadNext(f, a, end);
+    }
+    return k;
+  }
+  aheadNext(f, a, from) {
+    const want = Math.min(this.msize - IOHDR, AHEAD_NEXT), nx = { off: from, done: false, bytes: null, eof: false };
+    a.next = nx;
+    this.post(new Enc(T.READ).u32(f.fid).u64(from).u32(want).done(), (r) => {
+      nx.done = true;
+      if (this.lerror(r) || a.next !== nx || f.ahead !== a) return;
+      const d = new Dec(r), n = d.u32();
+      nx.bytes = d.bytes(n).slice();
+      nx.eof = n < want;
+      this.aheadBytes += n;
+    });
+    this.cstats.aheadNext = (this.cstats.aheadNext ?? 0) + 1;
   }
   /**
    * A stat that missed in a directory the program listed here (listings): when it follows the last one there in
@@ -609,14 +688,27 @@ export class P9Vfs {
     if (this.gen) this.fresh();
     if (this.gen && (flags & (O.ACCMODE | O.TRUNC | O.CREAT))) this.touched(path);
     if (this.gen && !(flags & O.CREAT)) { const neg = this.stats.get(this.keyOf(path) + "\0" + (flags & O.NOFOLLOW ? 0 : 1)); if (neg?.err) { this.cstats.statHits++; return () => { throw neg.err; }; } }
+    // A read-only open ( for WASI, every one since: pnpm's reads a file 4 KB at a time and fstats it, @pnpm/wasm's
+    // WASI on node's fs): a Tgetattr and a Tread of up to AHEAD bytes on its fid go with the open's, for the first fstat
+    // and the reads within them (keepAhead, read, fstat).
+    let ahead = null;
+    if (!after && this.post && this.gen && !(flags & (O.ACCMODE | O.CREAT | O.TRUNC | O.DIRECTORY)) && !this.knownNotFile(path)) {
+      ahead = { want: Math.min(this.msize - IOHDR, AHEAD), attr: null, data: null, g: this.seenGen, c: this.contentMut, am: this.attrMut };
+      after = { send: (fid) => {
+        this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { ahead.attr = r; });
+        this.post(new Enc(T.READ).u32(fid).u64(0).u32(ahead.want).done(), (r) => { ahead.data = r; });
+      } };
+    }
     const fast = this.post && this.gen ? this.openPipelined(path, flags, mode, after) : null;
     return () => {
       const got = fast && fast();
       // after (readFile): whether what it sent went with the fid the open took.
       if (after) after.took = !!got;
       const { fid, qid } = got || this.openSlow(path, flags, mode);
-      const fd = this.nextFd++;
-      this.fds.set(fd, { fid, pos: 0, append: !!(flags & O.APPEND), dir: !!(qid.type & QTDIR), path });
+      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), dir: !!(qid.type & QTDIR), path, ino: qid.path };
+      this.fds.set(fd, f);
+      if (flags & O.TRUNC && !f.dir) this.inoChanged(f.ino);
+      if (ahead && after.took && !f.dir) this.keepAhead(fd, f, ahead);
       return fd;
     };
   }
@@ -646,7 +738,7 @@ export class P9Vfs {
       const { gid, umask } = this.creds();
       try { qid = this.rpc(new Enc(T.LCREATE).u32(fid).str(p.name).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done()).qid(); }
       catch (e2) { this.clunk(fid); throw e2; }
-      this.named([...p.dirNames, p.name].join("/"));
+      this.named([...p.dirNames, p.name].join("/"), "file");
     }
     return { fid, qid };
   }
@@ -677,7 +769,7 @@ export class P9Vfs {
         this.post(new Enc(T.LCREATE).u32(cfid).str(names[names.length - 1]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
         this.named(key);
         return () => {
-          if (!this.lerror(clone) && !this.lerror(lcreate)) { this.named(key); this.cstats.absent = (this.cstats.absent ?? 0) + 1; return { fid: cfid, qid: new Dec(lcreate).qid() }; }
+          if (!this.lerror(clone) && !this.lerror(lcreate)) { this.named(key, "file"); this.cstats.absent = (this.cstats.absent ?? 0) + 1; return { fid: cfid, qid: new Dec(lcreate).qid() }; }
           if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid);
           return null;
         };
@@ -746,7 +838,7 @@ export class P9Vfs {
       return { fid, qid };
     }
     this.freeFids.push(fid);
-    if (created) { this.named(key); return { fid: cfid, qid: new Dec(lcreate).qid() }; }
+    if (created) { this.named(key, "file"); return { fid: cfid, qid: new Dec(lcreate).qid() }; }
     if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); }
     // Not there, and not created: the plain errors when the walk stopped at a known directory or file. Another error of
     // the walk (EACCES: a directory it may not search) is the component-by-component path's.
@@ -762,6 +854,7 @@ export class P9Vfs {
   closeBegin(fd) {
     const f = this.fd(fd);
     this.fds.delete(fd);
+    if (f.ahead) this.aheadDrop(fd, f);
     this.fdPending = !!f.pending;
     this.clunk(f.fid);
     return () => { if (f.err) throw f.err; };
@@ -772,18 +865,17 @@ export class P9Vfs {
     // After appends the server placed: the position is the end of the file.
     if (pos < 0 && f.atEnd) { f.pos = this.getattr(f.fid).size; f.atEnd = false; }
     const at = pos < 0 ? f.pos : pos;
-    // What openAhead read with the open, while nothing changed it: a read within it, or past its end at the file's end.
+    // What the fd's read-ahead windows have (openBegin's, then the next ones as a sequential read goes on), while nothing
+    // changed the file: what is past the last one at the file's end is nothing.
+    let k = 0;
     const a = f.ahead && this.aheadOf(f);
-    if (a && (at + len <= a.bytes.length || a.eof)) {
-      const k = Math.max(0, Math.min(len, a.bytes.length - at));
-      buf.set(a.bytes.subarray(at, at + k), off);
-      if (pos < 0) f.pos += k;
-      this.cstats.aheadReads = (this.cstats.aheadReads ?? 0) + 1;
-      return k;
+    if (a) {
+      k = this.fromAhead(fd, f, a, buf, off, len, at);
+      if (k) this.cstats.aheadReads = (this.cstats.aheadReads ?? 0) + 1;
+      if (k === len || (f.ahead === a && a.eof && !a.next && at + k >= a.off + a.bytes.length)) { if (pos < 0) f.pos += k; return k; }
     }
     // One Tread carries at most msize - IOHDR bytes: keep reading until len or EOF, as v9fs does, since
     // callers take a short read from a regular file as its end (fs.promises.readFile does).
-    let k = 0;
     while (k < len) {
       const want = Math.min(len - k, this.msize - IOHDR);
       const d = this.rpc(new Enc(T.READ).u32(f.fid).u64(at + k).u32(want).done());
@@ -799,7 +891,7 @@ export class P9Vfs {
   // of a file whose size it does not know (0) or that is shorter now.
   readAll(fd) {
     const f = this.fd(fd);
-    const size = this.getattr(f.fid).size;
+    const size = (this.aheadStat(f) ?? this.getattr(f.fid)).size;
     return this.readOn(fd, new Uint8Array(size || 4096), 0, size);
   }
   readOn(fd, buf, n, size) {
@@ -817,6 +909,7 @@ export class P9Vfs {
     // debug log, a writeSync per line, waited each time for everything sent before it).
     if (f.append && this.serverAppend && this.post) return this.writeBehind(fd, buf, off, len, pos);
     if (this.gen) this.touched(f.path);
+    this.inoChanged(f.ino);
     const placed = f.append && this.serverAppend;
     let at = placed ? 0 : f.append ? this.getattr(f.fid).size : pos < 0 ? f.pos : pos, done = 0;
     const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -840,6 +933,7 @@ export class P9Vfs {
     if (!this.post || (f.append && !this.serverAppend)) return this.write(fd, buf, off, len, pos);
     if (f.err) throw f.err;
     if (this.gen) this.touched(f.path);
+    this.inoChanged(f.ino);
     const at = pos < 0 ? f.pos : pos;
     const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     for (let done = 0; done < len;) {
@@ -918,7 +1012,7 @@ export class P9Vfs {
     const fn = this.namesOf(from), tn = this.namesOf(to);
     if (!fn.length || !tn.length) return () => this.rename(from, to);
     // A directory or symlink may move: drop every stat (aliases through symlinks) and the fids below both.
-    this.touched(from, true); this.touched(to, true); this.stats.clear();
+    this.attrMut++; this.touched(from, true); this.touched(to, true); this.stats.clear();
     const dir = (names) => (names.length === 1 ? this.root : this.dirs.get(names.slice(0, -1).join("/"))?.fid);
     const ofid = dir(fn), nfid = dir(tn);
     if (ofid === undefined || nfid === undefined) return () => this.rename(from, to);
@@ -1086,10 +1180,11 @@ export class P9Vfs {
       this.named([...p.dirNames, name].join("/"));
     });
   }
-  rmdir(path) { this.touched(path, true); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0x200).done()); this.unnamed([...p.dirNames, name].join("/"), true); }); }
-  unlink(path) { this.touched(path); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0).done()); this.unnamed([...p.dirNames, name].join("/")); }); }
+  rmdir(path) { this.attrMut++; this.touched(path, true); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0x200).done()); this.unnamed([...p.dirNames, name].join("/"), true); }); }
+  unlink(path) { this.attrMut++; this.touched(path); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0).done()); this.unnamed([...p.dirNames, name].join("/")); }); }
   rename(from, to) {
     // A directory or symlink may move: drop every stat (aliases through symlinks) and the fids below both.
+    this.attrMut++;
     if (this.gen) { this.touched(from, true); this.touched(to, true); this.stats.clear(); }
     this.withParent(from, (ofid, oname, op) => this.withParent(to, (nfid, nname, np) => {
       this.rpc(new Enc(T.RENAMEAT).u32(ofid).str(oname).u32(nfid).str(nname).done());
@@ -1097,23 +1192,64 @@ export class P9Vfs {
       this.unnamed(ok, true); this.unnamed(nk, true); this.named(nk);
     }));
   }
+  /**
+   * readlink, from the caches where they know (@pnpm/wasm's WASI, @tybys/wasm-util's, readlinks each path a
+   * path_open follows, 1440 in a pnpm install, nearly all EINVAL or ENOENT, three round trips each): the directory
+   * listing's kind or the lstat's says it is no symlink (EINVAL) or not there (ENOENT); a symlink's target, once read, is
+   * kept with its lstat (dropped with it). Else an lstat (one round trip, kept as stat's) and, for a symlink, its
+   * Treadlink with its walk (readlinkPipelined).
+   */
   readlink(path) {
+    const key = this.gen && this.post ? this.keyOf(path) : null;
+    if (key) {
+      const kind = this.entryType(path);
+      if (kind === null || kind === "file" || kind === "dir") { this.cstats.links = (this.cstats.links ?? 0) + 1; throw this.err(kind === null ? 2 : 22); }
+      const st = this.stat(path, false), e = this.stats.get(key + "\0" + 0);
+      if ((st.mode & S_IFMT) !== S_IFLNK) throw this.err(22);
+      if (e?.st === st && e.target !== undefined) { this.cstats.links = (this.cstats.links ?? 0) + 1; return e.target; }
+      const target = this.readlinkPipelined(key) ?? this.readlinkNames(this.resolve(path, false, false).names);
+      if (e?.st === st && this.stats.get(key + "\0" + 0) === e) e.target = target;
+      return target;
+    }
     const r = this.resolve(path, false, false);
     return this.readlinkNames(r.names);
   }
+  /** A symlink's target in one round trip (Twalk from the deepest cached directory, Treadlink), or null: a symlink before it. */
+  readlinkPipelined(key) {
+    const names = key.split("/");
+    let from = this.root, base = 0;
+    for (let k = names.length - 1; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
+    const rest = names.slice(base);
+    if (rest.length > MAX_WALK) return null;
+    const fid = this.fid(), e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
+    for (const n of rest) e.str(n);
+    let walk, link;
+    this.post(e.done(), (r) => { walk = r; });
+    this.post(new Enc(T.READLINK).u32(fid).done(), (r) => { link = r; });
+    this.drain();
+    const qids = [];
+    if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
+    if (qids.length < rest.length) { this.freeFids.push(fid); return null; }
+    this.clunk(fid);
+    if (qids.slice(0, -1).some((q) => q.type & QTSYMLINK)) return null;
+    const err = this.lerror(link);
+    if (err) throw err;
+    return new Dec(link).str();
+  }
   symlink(target, path) { this.touched(path); const { gid } = this.creds(); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.SYMLINK).u32(dfid).str(name).str(target).u32(gid).done()); this.named([...p.dirNames, name].join("/")); }); }
-  link(from, to) { this.touched(from); this.touched(to); this.withFid(from, false, (fid) => this.withParent(to, (dfid, name, p) => { this.rpc(new Enc(T.LINK).u32(dfid).u32(fid).str(name).done()); this.named([...p.dirNames, name].join("/")); })); }
+  link(from, to) { this.attrMut++; this.touched(from); this.touched(to); this.withFid(from, false, (fid) => this.withParent(to, (dfid, name, p) => { this.rpc(new Enc(T.LINK).u32(dfid).u32(fid).str(name).done()); this.named([...p.dirNames, name].join("/")); })); }
   realpath(path) { const r = this.resolve(path, true, false); return this.prefix + "/" + r.names.join("/") || "/"; }
   chmod(path, mode) { this.attrChanged(path); this.withFid(path, true, (fid) => this.setattr(fid, 0x1, { mode })); }
-  fchmod(fd, mode) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x1, { mode }); }
+  fchmod(fd, mode) { this.inoChanged(this.fd(fd).ino); this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x1, { mode }); }
   chown(path, uid, gid, follow) { this.attrChanged(path); this.withFid(path, follow, (fid) => this.setattr(fid, (uid !== -1 ? 0x2 : 0) | (gid !== -1 ? 0x4 : 0), { uid, gid })); }
-  fchown(fd, uid, gid) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, (uid !== -1 ? 0x2 : 0) | (gid !== -1 ? 0x4 : 0), { uid, gid }); }
+  fchown(fd, uid, gid) { this.inoChanged(this.fd(fd).ino); this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, (uid !== -1 ? 0x2 : 0) | (gid !== -1 ? 0x4 : 0), { uid, gid }); }
   utimes(path, atime, mtime, follow) { this.attrChanged(path); this.withFid(path, follow, (fid) => this.setattr(fid, 0x10 | 0x20 | 0x80 | 0x100, { atime, mtime })); }
-  futimes(fd, atime, mtime) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x10 | 0x20 | 0x80 | 0x100, { atime, mtime }); }
-  ftruncate(fd, size) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x8, { size }); }
+  futimes(fd, atime, mtime) { this.inoChanged(this.fd(fd).ino); this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x10 | 0x20 | 0x80 | 0x100, { atime, mtime }); }
+  ftruncate(fd, size) { const f = this.fd(fd); this.touched(f.path); this.inoChanged(f.ino); this.setattr(f.fid, 0x8, { size }); }
   // chmod/chown/utimes through a path: through a symlink they change its target, whose own path is
   // not known here, so a cached symlink drops all stats.
   attrChanged(path) {
+    this.attrMut++;
     if (!this.gen) return;
     const k = this.keyOf(path);
     if (this.stats.get(k + "\0" + 0)?.st && (this.stats.get(k + "\0" + 0).st.mode & S_IFMT) === S_IFLNK) this.stats.clear();
