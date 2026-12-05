@@ -125,6 +125,17 @@ every commit.
   prompt (stderr) before the result of the line before (stdout), `node x 2>&1 |...`'s lines out of order. One thread
   writes both then, in the order they came (the engine's initramfs: `crates/webpod-agent`).
 
+- **WebKit: pnpm 12's install no longer stops in its update check**: a host process's short
+  `Atomics.wait` (100 ms or less) that a program repeats in a loop left a garbage collection of its heap unfinished, as
+  a long one did before slices: @pnpm/wasm's threads wait 100 ms at a time for their supervisor's answers,
+  JavaScriptCore's GC helper threads stayed in their collections, and the supervisor's synchronous instantiation of
+  zlib's wasm (to gunzip the update check's answer: a WebAssembly memory past the fast ones, a synchronous collection)
+  waited for them. pnpm 12's cold install of a small project in Linux WebKit stopped there 50 s in six installs of 25,
+  for good (until its 300 s limit) in two, about 1 s in others. A short wait that timed out now lets a collection go on
+  as well (at most every 50 ms), and so does a wait of a substitute's wasm whose timeout runs out (`wasm-gc.js`): 14
+  installs of 14 took 10.9 to 12.4 s, against 0.3.1 in rounds between them three of seven under 12 s, three 61 to 62 s
+  and one stopped. Chromium and Firefox are unchanged.
+
 - **Host processes: a path with a trailing slash names a directory**: `stat("file/")`, `readlink`, `open`,
   `existsSync`, `readFileSync` and the others took `file/` as `file` (and `lstat("link-to-dir/")` returned the link):
   a trailing slash now means what it does on Linux, the last component a directory (a symlink to one followed; ENOTDIR
