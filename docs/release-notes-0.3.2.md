@@ -101,6 +101,12 @@
   headers, and threw after its retries, exit 1 about 12 s in (0.3.1's guest yarn too). The images set
   `YARN_DISABLE_SELF_UPDATE_CHECK=true`, and a host process's yarn 1 gets it unless the check is configured.
   `yarnpkg` in the guest is the image's yarn 1 (it ran corepack's).
+- **WebKit: a full origin can be cleaned up from the pod**: an `rm` there failed with ENOSPC (an unlink is a
+  record in the store's metadata log, which WebKit charges the power of two above its last byte: `rm -rf` of what a
+  host process wrote in `$HOME` stopped at its 21st file in a 100 MB frame of another site), and after a reload the
+  pod's stores opened in memory, `$HOME` empty to its processes. The log keeps room after its records now, made while
+  the origin has room, a full origin's stores open from it, and a sync that cannot make one file durable logs the
+  others and flushes the log (it had left even the creates since the last sync unflushed).
 - **A full origin's periodic sync warns once and backs off**: a share's (`webpod-home`, host processes'
   `$HOME`), which fails while a file written as the origin filled up has no object, warned every second and made that
   object again each time; now as the workspace's, warned once a minute at most, tried again after 2, 4, 8, then every
@@ -212,12 +218,6 @@ The other packages are 0.3.1's. `docs/tools.md`.
   image's yarn 1.
 - **`npm i -g` runs in the guest**, slowly (`npm i -g cowsay` 3 min 51 s in Chromium), and the bins it installs run
   in the guest's node: `npx`, the project's own install or a tool package are faster (`docs/host-exec.md`, Known gaps).
-- **WebKit: on a full origin an `rm` can fail with ENOSPC**: an unlink's record goes into
-  the store's metadata log, which WebKit charges the next power of two above its size, and a log past 2 MiB needs 4
-  for the next record; files kept in the log (up to 16 KiB) free nothing when removed, and WebKit gives nothing back
-  while the page lives. Seen in a 100 MB frame of another site after filling `$HOME`: `rm -rf` stopped at its 21st
-  file, also after a reload. Chromium and Firefox are not affected. Clearing the site's data (its pods with it) gives
-  the room back.
 - **`corepack enable` runs in the guest** (about 20 s), as it writes the image's `/usr/local/bin`.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
