@@ -1045,10 +1045,21 @@ pub fn set_chunk_cache_reserve(on: bool) {
 /// New OPFS files (workspace objects, image chunk cache, snapshot blobs) get their contents through
 /// `createWritable` instead of a sync access handle: WebKit counts every file a sync access handle
 /// wrote as at least 1 MiB of the origin's quota while the page lives. The FS Worker turns
-/// it on in WebKit where `createWritable` exists, before opening anything.
+/// it on in WebKit where `createWritable` exists and the quota is small, before opening anything
+///.
 #[wasm_bindgen(js_name = setWritableCreate)]
 pub fn set_writable_create(on: bool) {
     super::js::set_writable_create(on);
+}
+
+/// WebKit with a large quota (Safari, iOS): every OPFS file through a sync access handle,
+/// snapshot chunks too (`createWritable` leaves a copy of each in the browser's temporary
+/// directory), and a full `navigator.storage.estimate()` (which counts what WebKit granted such
+/// handles) is no full origin. The FS Worker sets it in WebKit before opening anything, with
+/// `setWritableCreate(false)`.
+#[wasm_bindgen(js_name = setLargeQuota)]
+pub fn set_large_quota(on: bool) {
+    super::js::set_large_quota(on);
 }
 
 /// `[retries, ms waited]` of refused `createSyncAccessHandle` calls (data disk, snapshots) since

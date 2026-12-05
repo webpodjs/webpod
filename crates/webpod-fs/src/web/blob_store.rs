@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, made, make_file, make_subdir, subdir};
-use super::js::{await_promise, get, js_err, storage, writable_create, write_whole};
+use super::js::{await_promise, get, js_err, large_quota, storage, writable_create, write_whole};
 use crate::error::{Error, Result};
 use crate::snapshot::{BlobStore, Snapshots, WithSharedChunks, referenced_chunks, sweep_shared};
 
@@ -65,7 +65,8 @@ impl OpfsBlobStore {
     }
 }
 
-/// Writes `data` as the whole content of `name` in `dir`.
+/// Writes `data` as the whole content of `name` in `dir`; a write that fails leaves it empty
+/// (not there, [`OpfsBlobStore::contains`]).
 pub(crate) async fn write_file(
     dir: &FileSystemDirectoryHandle,
     name: &str,
@@ -95,6 +96,9 @@ pub(crate) async fn write_file(
         h.flush()
     })()
     .map_err(js_err);
+    if res.is_err() {
+        let _ = h.truncate_with_f64(0.0);
+    }
     h.close();
     res
 }
@@ -182,7 +186,11 @@ pub const SNAPSHOTS_DIR: &str = "webpod-snapshots";
 /// The origin's snapshot chunks in OPFS, `webpod-snapshot-chunks/<hh>/<hash>` (as the image chunk
 /// cache, `webpod-chunks`), under the keys `chunks/<hash>`. A chunk is written whole or not at
 /// all: through `createWritable` (a swap file, in place at `close`) where there is one, so another
-/// tab never reads half of it; an empty file (a write that did not finish) is no chunk.
+/// tab never reads half of it; an empty file (a write that did not finish) is no chunk. Not in
+/// WebKit with a large quota ([`large_quota`]: each stream leaves a copy in the browser's
+/// temporary directory) nor without `createWritable` (iOS 18): one sync access handle
+/// write there (WebKit grants its capacity before it writes), emptied if it fails; a chunk read
+/// is verified ([`crate::snapshot`]'s `get_chunk`).
 #[derive(Clone)]
 pub struct OpfsSharedChunks {
     root: FileSystemDirectoryHandle,
@@ -256,7 +264,7 @@ impl BlobStore for OpfsSharedChunks {
 
     async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
         let fh = made(self.handle(key, true).await?, key)?;
-        let atomic = get(&fh, "createWritable").is_ok_and(|f| f.is_function());
+        let atomic = !large_quota() && get(&fh, "createWritable").is_ok_and(|f| f.is_function());
         let r = if atomic {
             write_whole(&fh, data).await
         } else {

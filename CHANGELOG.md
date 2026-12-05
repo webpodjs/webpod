@@ -136,6 +136,22 @@ every commit.
 
 ### Fixed
 
+- **Safari and iOS: no copy of each new file left in the browser's temporary directory** (aspen; otter found it): every `createWritable` stream, which the FS Worker used on WebKit for each new workspace file, image chunk
+  and snapshot chunk, leaves a copy of the whole file in the
+  browser's temporary directory, which WebKit never removes (macOS clears files unused for three days, iOS when it
+  needs the room): the team's Mac had 39 GB of them after four days of gates, its iOS 26 Simulator 18 GB (0.3.1's
+  known issue). Where `navigator.storage.estimate()` reports a quota of 2 GiB or more as the FS Worker starts (Safari
+  82 GB, iOS 41 GB, a tenth of it in a frame of another site, growing with the usage), every file now goes through a
+  sync access handle, which leaves none: WebKit measures the origin's files before it refuses a request, so the MiB a
+  file it grants such handles is no limit there (100,000 new files in a frame of another site on Safari, 60,000 on
+  iOS: no error). The estimate then counts those grants while the page lives (nuxt's 139 MB of files: about 1.1 GB),
+  so the FS Worker no longer takes a full estimate for a full origin there (a write WebKit refuses is still ENOSPC; a
+  sync access handle it refuses on a really full disk is EIO there, after the retries).
+  nuxt's files took 308 ms instead of 509 on Safari, 442 instead of 741 on iOS; a 512 MiB snapshot's chunks 580
+  instead of 1068 and 781 instead of 1474. Playwright's WebKit on Linux (1000 MiB, 100 MiB in such a frame) writes
+  them with `createWritable` as before, copies included. The FS Worker's init
+  log line says which (`WebKit's quota <n> MiB: new files...`). `docs/design/opfs-quota.md` §2.
+
 - **The image chunk cache gives way to the pods' files**: the root images' chunks
   it keeps in OPFS (`webpod-chunks`, the origin's) stayed when the quota was full, and room an `rm` freed went to the
   next chunks a guest read, so writes failed with `ENOSPC` after it too. Now an `ENOSPC` anywhere in the FS Worker
@@ -143,8 +159,8 @@ every commit.
   first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its
   image's boot profile (an offline boot needs them). The data disk's write, a workspace object's creation or write and
   the metadata log's write that hit it are tried again once after. Where `estimate()` tells what the disk holds
-  (Chromium, Firefox, WebKit with `createWritable`), no chunk is cached while less than a tenth of the quota (32 to
-  256 MiB) is free. One tab removes at a time (Web Lock `webpod:chunks:evict`); a chunk removed is downloaded again
+  (Chromium, Firefox, WebKit with a small quota and `createWritable`), no chunk is cached while less than a tenth of
+  the quota (32 to 256 MiB) is free. One tab removes at a time (Web Lock `webpod:chunks:evict`); a chunk removed is downloaded again
   when next read (not offline). The FS Worker's root stats say what it gave up: `cacheFull`, `cacheEvictions`,
   `cacheEvicted`, `cacheEvictedBytes`, `cacheSkipped`.
 

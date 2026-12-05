@@ -3,7 +3,7 @@
 // Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -64,6 +64,11 @@ else {
   writeFileSync(join(boot, "boot.json"), JSON.stringify(hdr));
 }
 
+// WebKit's temporary directory (TMPDIR), where each createWritable stream leaves a copy of its file:
+// page.js's bigQuota checks count them (/tmp-copies), and they go with it at the end.
+const browserTmp = mkdtempSync(join(tmpdir(), `fsw-tmp-${browserName}-`));
+const copiesLeft = () => readdirSync(browserTmp).filter((n) => n.startsWith("FileSystemWritableStream")).length;
+
 const roots = { "/dist/": join(pkg, "dist"), "/sdk/": join(repo, "packages/sdk/dist"), "/fixture/": fixture, "/test/": here };
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm" };
 // LATENCY_MS: added to every request for the boot snapshot (a CDN's round trip).
@@ -77,6 +82,7 @@ const server = createServer(async (req, res) => {
   }
   const base = Object.keys(roots).find((p) => url.startsWith(p));
   const headers = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "accept-ranges": "bytes" };
+  if (url === "/tmp-copies") return res.writeHead(200, { ...headers, "content-type": "application/json" }).end(JSON.stringify({ n: copiesLeft() }));
   if (!base) return res.writeHead(404, headers).end();
   const file = join(roots[base], url.slice(base.length));
   if (!file.startsWith(roots[base])) return res.writeHead(403, headers).end();
@@ -109,9 +115,10 @@ await new Promise((r) => server.once("listening", r));
 // PROFILE=1: a persistent profile. Playwright's default context is ephemeral: Chromium then keeps
 // OPFS in memory (every sync access handle call is an IPC to the browser process) and WebKit has no
 // sync access handles at all (the workspace falls back to memory).
+const env = { ...process.env, TMPDIR: browserTmp };
 const browser = process.env.PROFILE
-  ? await pw[browserName].launchPersistentContext(mkdtempSync(join(tmpdir(), `fsw-${browserName}-`)))
-  : await pw[browserName].launch();
+  ? await pw[browserName].launchPersistentContext(mkdtempSync(join(tmpdir(), `fsw-${browserName}-`)), { env })
+  : await pw[browserName].launch({ env });
 try {
   const page = await browser.newPage();
   page.on("console", (m) => console.error("[page]", m.text()));
@@ -128,4 +135,5 @@ try {
 } finally {
   await browser.close();
   server.close();
+  rmSync(browserTmp, { recursive: true, force: true });
 }

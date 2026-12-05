@@ -44,12 +44,12 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
 | OPFS path | What | Written with | Size of a file |
 |---|---|---|---|
 | `webpod-ws/<pod>/meta.a`, `meta.b` | the workspace's metadata log, two halves (generations): every inode and entry, and the bytes of files up to 16 KiB (`INLINE_MAX`) while their total stays under 64 MiB (`INLINE_BUDGET`) | SAH (appends; compaction writes the other half) | grows with the tree: 25 MiB for nuxt's |
-| `webpod-ws/<pod>/blobs/<inode>` | a workspace file's contents past the inline limit, one OPFS file per inode | new: `createWritable` at close on WebKit where it exists (`writable_create`), else SAH; later writes SAH | the file's |
+| `webpod-ws/<pod>/blobs/<inode>` | a workspace file's contents past the inline limit, one OPFS file per inode | new: `createWritable` at close on WebKit where it exists and the quota is small (`writable_create`), else SAH; later writes SAH | the file's |
 | `webpod-home/<pod>/...` | host processes' `$HOME` (`/root`), the same store as the workspace | as `webpod-ws` | |
 | (memory) | host processes' `/tmp` (`webpod-tmp`, at most 512 MiB) | — | |
 | `webpod-pods/<pod>/data/<i>` | the data disk (the guest's ext4), chunk `i` of 4 MiB (`DATA_CHUNK`), made when first written | SAH | up to 4 MiB |
-| `webpod-chunks/<hh>/<hash>` | the root image's chunk cache, content-addressed, every image and pod of the origin | `createWritable` (WebKit) or SAH | the image's chunk size |
-| `webpod-snapshots/...`, `webpod-snapshot-chunks/...` | snapshots and their 256 KiB chunks (boot snapshot imports too), shared by the origin's pods | `createWritable` (WebKit) or SAH | 256 KiB |
+| `webpod-chunks/<hh>/<hash>` | the root image's chunk cache, content-addressed, every image and pod of the origin | `createWritable` (WebKit with a small quota) or SAH | the image's chunk size |
+| `webpod-snapshots/...`, `webpod-snapshot-chunks/...` | snapshots and their 256 KiB chunks (boot snapshot imports too), shared by the origin's pods | `createWritable` (WebKit with a small quota; the chunks wherever it exists but on WebKit with a large one) or SAH | 256 KiB |
 
 The guest sees none of this: `/workspace` and the shares are 9P from the metadata layer (docs/design/workspace-fs.md),
 the data disk a block device. A workspace snapshot or export reads files through the `Workspace` API
@@ -130,6 +130,21 @@ file, top-level (Linux, Playwright 1.65.1's Chromium and Firefox, WebKit 27.2):
   `createWritable` is used, WebKit counting those bytes the next power of two above the file's last byte while its
   handle is open (the FS Worker closes it at the file's close: a quota of 1000 MiB on Linux holds 9 new files of
   100 MiB so, 7 with the handles left open).
+- **Safari and iOS: sync access handles for every file**: every
+  `createWritable` stream leaves a copy of the whole file in the browser's temporary directory, which WebKit never
+  removes (it copies the swap file over the file at `close`; macOS clears files unused for three days, iOS when it
+  needs the room): the team's Mac had 39 GB of them after four days of gates. A SAH's grants (1 MiB a file at least)
+  are no limit where the quota is large, as WebKit measures the origin's files before it refuses a request: in a frame
+  of another site (reported 7864 MiB on Safari, 3932 on iOS, growing with the usage up to 56955 on the team's Mac)
+  100,000 new files through SAHs on Safari, 60,000 on iOS (100 and 60 GB of grants, 3.8 and 2.3 GB on disk), went in
+  without an error, the estimate falling back to the disk each time WebKit measured. So the FS Worker writes new files
+  with `createWritable` only where `estimate().quota` is under 2 GiB as it starts (Playwright's WebKit on Linux:
+  1000 MiB, 100 MiB in such a frame; Safari reports 82 GB, iOS 41 GB, a tenth of it in such a frame), and through a SAH
+  otherwise, snapshot chunks too (`createWritable` made them whole for another tab's reads: one SAH write, which
+  WebKit grants before it writes, and chunks are verified when read); a full estimate is no full origin there (it
+  counts the grants since WebKit last measured: nuxt's 13,236 files, 139 MiB, 1111 MiB a round while the page lives).
+  nuxt's files through SAHs on Safari / iOS took 308 / 442 ms, with `createWritable` 509 / 741 (2066 copies,
+  228 MiB, after two rounds); a 512 MiB snapshot's chunks 580 / 781 ms, 1068 / 1474 (512 MiB of copies).
 
 ## 3. Where an install's quota goes
 

@@ -116,9 +116,32 @@ pub(crate) async fn sleep_ms(ms: u32) {
 /// for it, refuses `createSyncAccessHandle` with `InvalidStateError`, not `QuotaExceededError`.
 const FULL_MARGIN: u64 = 2 << 20;
 
+thread_local! {
+    /// WebKit with a large quota ([`large_quota`]).
+    static LARGE_QUOTA: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this is WebKit with a large quota (Safari, iOS: tens of GB), where every OPFS file
+/// is written through a sync access handle (`writable_create` is off): each `createWritable`
+/// stream leaves a copy of the whole file in the browser's temporary directory, and WebKit measures
+/// the origin's files again before it refuses a request, so what it grants such handles (at least
+/// 1 MiB a file) is no limit there. Its estimate counts those grants since it last measured,
+/// up to its real quota, not the one it reports: [`origin_full`] does not read it (a write WebKit
+/// refuses is a `QuotaExceededError`, ENOSPC).
+pub(crate) fn large_quota() -> bool {
+    LARGE_QUOTA.with(Cell::get)
+}
+
+pub(crate) fn set_large_quota(on: bool) {
+    LARGE_QUOTA.with(|t| t.set(on));
+}
+
 /// Whether the origin's storage is (nearly) full, by `navigator.storage.estimate()`; false when
-/// it cannot tell.
+/// it cannot tell, or the estimate is not what the files hold ([`large_quota`]).
 pub(crate) async fn origin_full() -> bool {
+    if large_quota() {
+        return false;
+    }
     match super::storage::storage_estimate().await {
         Ok((usage, quota)) => quota > 0 && usage.saturating_add(FULL_MARGIN) >= quota,
         Err(_) => false,
@@ -184,12 +207,14 @@ thread_local! {
     static WRITABLE_CREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether new files are written with `createWritable` (WebKit: Safari 27, iOS 26). WebKit counts
-/// every file written through a sync access handle as at least 1 MiB against the origin's quota
-/// for as long as the page lives (1 MiB blocks, data included, given back only when the page
-/// goes), and a file written with `createWritable` at its size; a sync access handle opened on it
-/// later only to read costs nothing. The FS Worker turns it on in WebKit when `createWritable`
-/// exists (iOS 18 has none); other browsers count bytes either way.
+/// Whether new files are written with `createWritable` (WebKit with a small quota: Playwright's on
+/// Linux). WebKit counts every file written through a sync access handle as at least 1 MiB against
+/// the origin's quota for as long as the page lives (1 MiB blocks, data included, given back
+/// only when the page goes), and a file written with `createWritable` at its size; a sync access
+/// handle opened on it later only to read costs nothing. But every `createWritable` stream leaves
+/// a copy of the whole file in the browser's temporary directory. The FS Worker turns it on
+/// in WebKit when `createWritable` exists (iOS 18 has none) and the quota is small (not
+/// [`large_quota`]); other browsers count bytes either way.
 pub(crate) fn writable_create() -> bool {
     WRITABLE_CREATE.with(|w| w.get())
 }

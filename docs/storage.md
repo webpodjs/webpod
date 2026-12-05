@@ -58,7 +58,7 @@ Worker stops new chunks for five minutes (another one starts it again) and remov
 first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its
 image's boot profile (an offline boot needs them), and the write that hit it (the data disk's, a workspace object's or
 the metadata log's) is tried again once. Where `estimate()` tells what the disk holds (Chromium, Firefox, WebKit with
-`createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free. One tab removes at a
+a small quota and `createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free. One tab removes at a
 time (Web Lock `webpod:chunks:evict`); a chunk removed is downloaded again when next read, so not offline.
 
 Browsers count an OPFS file at its full length against the quota, whatever was written into it,
@@ -177,8 +177,10 @@ pod booting from the same boot snapshot downloads only `boot.json`, the manifest
 state, and reads its RAM back from the store while the rest is imported (node image: 0.4 MB
 instead of 27.4 MB, 40 MB more storage instead of 81 MB; with 40 ms and 100 Mbit/s per request,
 its boot takes 1.8 s instead of 4.5-4.9 s in Chromium, 2.4 s instead of 3.2 s in WebKit; served
-locally, about the same). A chunk is written whole or not at all where `createWritable` exists
-(an empty file reads as absent); without it (iOS 18) a write cut short can leave part of one.
+locally, about the same). A chunk is written whole or not at all where `createWritable` is used
+(an empty file reads as absent); without it (iOS 18, and Safari and iOS since 0.3.2, whose streams
+each leave a copy of the file in the browser's temporary directory) it is one sync access
+handle write, emptied if it fails, and a write cut short can leave part of one.
 Every read verifies the chunk and deletes a corrupt one; a boot snapshot's import reads back the
 chunks the store had (RAM and data disk) and downloads the corrupt ones again, and
 `import-snapshot` writes them again. The pod's own `chunks/` of earlier versions stay readable and
