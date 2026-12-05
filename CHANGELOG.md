@@ -114,6 +114,11 @@ every commit.
 - **SDK: a pty's `TERM`**: `pod.spawn` with `pty` sets `TERM=xterm-256color` unless `env` has one (there
   was none in the guest's terminal, nor in the host processes its shell starts).
 
+- **Tool packages: python3.15's REPL without PyREPL's warning**: `@webpodjs/tool-cpython` 3.15.2-wp.4
+  starts CPython's line REPL on a terminal at once; it said `warning: can't use pyrepl: No module named 'termios'`
+  first (WASI has no termios). The package's `sitecustomize` sets `PYTHON_BASIC_REPL` for CPython's main only
+  (`os.putenv`: not in the program's `os.environ`), as `@webpodjs/tool-pyodide` does; one the environment has is kept.
+
 - **A host process's stdout and stderr on one terminal keep their order**: the guest agent wrote a
   host process's stdout and its stderr to the shim's fds from a thread each, so where both are one file (a terminal,
   `2>&1`) what the process wrote to one could come before what it had written to the other first: python's `>>>`

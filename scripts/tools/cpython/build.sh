@@ -98,6 +98,8 @@ grep -rlI -e "$WORK" -e "$TOOLS_CACHE" -e "$TOOLS" "$lib" | xargs -r sed -i -e "
 mkdir -p "$PKG/lib/python3.15/site-packages" "$PKG/lib/python3.15/lib-dynload"
 "$build_py" "$TOOLS/cpython/stdlib-zip.py" "$lib" "$PKG/lib/python315.zip"
 cp "$lib/site-packages/README.txt" "$PKG/lib/python3.15/site-packages/README.txt"
+# (CPython's line REPL on a terminal, without PyREPL's warning: PYTHON_BASIC_REPL for its main only)
+cp "$TOOLS/cpython/sitecustomize.py" "$PKG/lib/python3.15/site-packages/sitecustomize.py"
 printf 'The extension modules of this build are built into python.wasm.\n' > "$PKG/lib/python3.15/lib-dynload/README.txt"
 mkdir -p "$PKG/licenses"
 cp "$src/LICENSE" "$PKG/licenses/CPython-LICENSE"

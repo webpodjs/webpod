@@ -55,6 +55,25 @@
       ]
     },
     {
+      "name": "basic-repl-environ",
+      "cmd": [
+        "python3.15",
+        "-c",
+        "import os; print(os.environ.get('PYTHON_BASIC_REPL'))"
+      ]
+    },
+    {
+      "name": "basic-repl-environ-own",
+      "cmd": [
+        "python3.15",
+        "-c",
+        "import os; print(repr(os.environ.get('PYTHON_BASIC_REPL')))"
+      ],
+      "env": {
+        "PYTHON_BASIC_REPL": ""
+      }
+    },
+    {
       "name": "script-args",
       "cmd": [
         "python3.15",

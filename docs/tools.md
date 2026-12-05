@@ -360,6 +360,12 @@ CPython's own WASI build with zlib, bz2, lzma, sqlite3, decimal's C implementati
 `wasix-lite`: a light interpreter for scripts (0.2 s to start). `python`, `python3` and `pip` are Pyodide's (below).
 
 - **Host mode only**: in the guest an image's own `python3.15` runs, else it exits 126.
+- **The REPL** (3.15.2-wp.4, with host mode 0.3.2, whose processes' children have their parent's terminal):
+  `python3.15` on a terminal is CPython's line REPL (its banner, `>>>`, ^D to leave; not PyREPL, which needs termios,
+  which WASI has not). `PYTHON_BASIC_REPL` is set for CPython's main only (the package's `sitecustomize`), not in the
+  program's `os.environ` (its children's environment has it); one your environment has is kept. ^C at `>>>`, in
+  `input()` and in a wait (a sleep, a child, a socket) is a KeyboardInterrupt; a computation that makes no system call
+  sees it at its next one.
 - **Processes**: `subprocess` (its children on `posix_spawn`: the pod's programs, as a node process's, with pipes,
   cwd, env, exit codes and signals), `os.system` and `os.popen` (the guest's `sh -c`), `os.posix_spawn`, `os.waitpid`
   and `os.kill`. No fork: `preexec_fn` raises `RuntimeError` and `pass_fds` `ValueError`; there is no `os.fork` or
