@@ -57,12 +57,13 @@ version's.
 
 From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
 `packages/host-exec/README.md`), `images/build.sh node-fast` (`ENGINE=<engine dist>` for its boot
-snapshot, `images/README.md`), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x, 0.36.x, 1.22.22)
-by `packages/host-exec/test/npm-tree.mjs` (`scripts/release/build-assets.sh` takes them from the `node` image):
+snapshot, `images/README.md`), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x,
+0.36.x, 1.22.22) by `packages/host-exec/test/npm-tree.mjs` (`scripts/release/build-assets.sh` takes them from
+the `node` image):
 
 ```sh
-npm pack npm@10.9.9 corepack@0.36.0 yarn@1.22.22 && tar -xzf npm-10.9.9.tgz && mkdir -p cp y && tar -xzf corepack-0.36.0.tgz -C cp
-tar -xzf yarn-1.22.22.tgz -C y # the same files as node:22-alpine's /opt/yarn-v1.22.22
+npm pack npm@10.9.9 corepack@0.36.0 yarn@1.22.22 && tar -xzf npm-10.9.9.tgz && mkdir -p cp y
+tar -xzf corepack-0.36.0.tgz -C cp && tar -xzf yarn-1.22.22.tgz -C y # y: node:22-alpine's /opt/yarn-v1.22.22
 ln -s../lib/node_modules/npm/bin/npm-cli.js npm && ln -s../lib/node_modules/npm/bin/npx-cli.js npx
 ln -s../lib/node_modules/corepack/dist/corepack.js corepack
 ln -s../lib/node_modules/corepack/dist/pnpm.js pnpm && ln -s../lib/node_modules/corepack/dist/pnpx.js pnpx
@@ -227,7 +228,8 @@ REPL, a script on stdin; `--version`, `--help` and `--completion-bash` print on 
 do; `node --test` runs node:test's runner there, its test files as host children), a cwd or a script
 outside what host processes see (a script the read-only tree has as a link, `/usr/local/bin/yarn`, is what the
 guest's link leads to: corepack's shim after `corepack enable`), a script a fallback table lists, npm's and
-yarn's commands on their global packages (Known gaps), and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
+yarn's commands on their global packages (Known gaps), and when the pod has no host mode. `WEBPOD_NODE_TRACE=1`
+prints why.
 
 **Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`images/node-fast/shares`, its
 `build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and
