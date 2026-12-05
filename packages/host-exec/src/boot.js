@@ -108,7 +108,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     redirectPackages(ctx);
     if (!thread) laterMains(ctx, !cli.main);
     ctx.loop.callback(() => {
-      if (env.error) { ctx.host.write(2, (ctx.host.argv[0] ?? "node") + ": " + env.error + "\n"); ctx.loop.exiting = true; ctx.host.exit(9); return; }
+      const error = cli.error ?? env.error;
+      if (error) { ctx.host.write(2, (ctx.host.argv[0] ?? "node") + ": " + error + "\n"); ctx.loop.exiting = true; ctx.host.exit(9); return; }
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
       // node.cc's InitializeOncePerProcess: --version and --completion-bash print and exit before anything runs, once
       // NODE_OPTIONS and the env files are read (an error there is exit 9 first).
@@ -502,8 +503,8 @@ export function parseNodeOptions(text, info) {
 
 /**
  * Splits a node command line as node's option parser does for what host mode supports:
- * node [options] [-e code | -p code | script] [args]. Unknown options before the script are kept in
- * execArgv (the shim's preflight, design §11.1, has already sent unsupported ones to guest node).
+ * node [options] [-e code | -p code | script] [options after -e or -p's code] [--] [args]. Unknown options before the
+ * script are kept in execArgv (the shim's preflight, design §11.1, has already sent unsupported ones to guest node).
  */
 /** The main script's real path (symlinks resolved, as node runs it: npx's node_modules/.bin links), or null. */
 function mainScript(ctx, arg) {
@@ -536,14 +537,25 @@ export function parseNodeArgv(argv, info) {
       continue;
     }
     if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); setBoolean(options, negated ? "--" + name.slice(5) : name, !negated); continue; }
-    if (a === "-e" || a === "--eval" || a === "-p" || a === "--print") {
-      execArgv.push(a, rest[i + 1]);
-      options["--eval"] = rest[++i] ?? "";
+    // The code (-e, --eval, -p, --print, node's alias -pe for --print --eval): -e's, --eval's and -pe's the next word,
+    // which is no option (else node's "requires an argument", exit 9), --eval=code's inline; -p's and --print's (=x: x
+    // is none) the next word when it is no option (node's alias "--print <arg>"), else they print what the script, or
+    // stdin, gives. Node's options go on after it (a later -e's code replaces it), then its arguments: from the first
+    // word that is no option, or after --.
+    const ev = eq > 0 ? a.slice(0, eq) : a;
+    if (ev === "-e" || ev === "--eval" || ev === "-p" || ev === "--print" || (ev === "-pe" && eq < 0)) {
+      const word = rest[i + 1] !== undefined && !rest[i + 1].startsWith("-");
+      const string = (ev === "-e" || ev === "--eval" || ev === "-pe") && eq < 0;
+      if (string && !word) return { argv: [exec], execArgv, options, error: (ev === "-e" ? "-e" : "--eval") + " requires an argument" };
+      const inline = ev === "--eval" && eq > 0;
+      const code = inline ? a.slice(eq + 1) : word ? rest[++i] : null;
+      execArgv.push(a, ...(!inline && code !== null ? [code] : []));
+      if (ev !== "-e" && ev !== "--eval") options["--print"] = true;
+      if (code === null) continue;
+      options["--eval"] = code;
       options["[has_eval_string]"] = true;
-      if (a === "-p" || a === "--print") options["--print"] = true;
       main = "internal/main/eval_string";
-      i++;
-      break;
+      continue;
     }
     if (a === "--") { i++; break; }
     if (!a.startsWith("-") || a === "-") break;
@@ -554,6 +566,8 @@ export function parseNodeArgv(argv, info) {
     else if (a.startsWith("--trace-require-module=")) options["--trace-require-module"] = a.slice(a.indexOf("=") + 1);
     else if (a === "--trace-require-module" && i + 1 < rest.length) { options["--trace-require-module"] = rest[++i]; execArgv.push(rest[i]); }
   }
+  // -p without its code, nor a script: node's eval_stdin (the code from stdin), printed
+  if (!main && options["--print"] && (i >= rest.length || rest[i] === "-")) main = "internal/main/eval_stdin";
   return { argv: [exec, ...rest.slice(i)], execArgv, options, main };
 }
 

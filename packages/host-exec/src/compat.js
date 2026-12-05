@@ -431,14 +431,19 @@ export const MODULE_COMPAT = [
 //     runs pnpm, 0.2 s to read it and 0.1 s (Chromium) to 0.5 s (WebKit) to compile it, a third of a pnpm install's
 // time when the store has what it needs. It gets the page's shared Module of that file instead
 //     (webpod.wasm.module: impl-napi.js wasmModuleOf, by its path, size and mtime), as sharp's own build does (#231).
+//     And its WASI (@tybys/wasm-util's) has fds 0 to 2 a terminal always (a character device without seek rights:
+//     wasi-libc's isatty), so pnpm 12 colored what it wrote into a pipe or a file, which its native executable does
+// not: one of them that is no terminal (tty.isatty) is a socket there, as node:wasi has a pipe.
+const PNPM_WASM_RUN = /\/@pnpm\/wasm(?:@[^/]*)?\/dist\/run\.mjs$/;
 export const ESM_COMPAT = [
-  { test: /\/@pnpm\/wasm(?:@[^/]*)?\/dist\/run\.mjs$/, from: "const module = await WebAssembly.compile(await readFile(file))", to: "const module = await (globalThis[Symbol.for(\"webpod.wasm.module\")]?.(file) ?? WebAssembly.compile(await readFile(file)))" },
+  { test: PNPM_WASM_RUN, from: "const module = await WebAssembly.compile(await readFile(file))", to: "const module = await (globalThis[Symbol.for(\"webpod.wasm.module\")]?.(file) ?? WebAssembly.compile(await readFile(file)))" },
+  { test: PNPM_WASM_RUN, from: "  const operations = createGuestOperations(", to: "  { const isatty = (await import(\"node:tty\")).isatty, fdstat = wasi.wasiImport.fd_fdstat_get; wasi.wasiImport.fd_fdstat_get = (fd, buf) => { const r = fdstat(fd, buf); if (r === 0 && fd <= 2 && !isatty(fd)) new DataView(memory.buffer).setUint8(buf, 6); return r } }\n  const operations = createGuestOperations(" },
 ];
 
-/** An ES module's source with ESM_COMPAT's edit of it (path: its file's; env: the process's). */
+/** An ES module's source with ESM_COMPAT's edits of it (path: its file's; env: the process's). */
 export function esmCompat(path, text, env) {
   if (env?.WEBPOD_COMPAT === "0") return text;
-  for (const m of ESM_COMPAT) if (m.test.test(path) && text.includes(m.from)) return text.replace(m.from, m.to);
+  for (const m of ESM_COMPAT) if (m.test.test(path) && text.includes(m.from)) text = text.replace(m.from, m.to);
   return text;
 }
 

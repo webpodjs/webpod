@@ -951,6 +951,26 @@ test("process.kill of another pid: the table's processes, none above the host pi
   await pod.dispose();
 });
 
+test("SIGPIPE to a node host process does nothing, as node ignores it", async () => {
+  const { pod } = await boot({ pool: 0 });
+  // a pod.spawn's process, and a host child (its own pid's kill as another process's would be)
+  const p = pod.spawn("node", js(["hang"]));
+  const other = await p.pid;
+  const r = await Promise.race([
+    pod.exec("node", js(["killPid", other, 13], ["sleep", 50], ["killPid", other, 0], ["spawn", { runner: "node", argv: ["node", ...js(["killPid", "pid", 13], ["exit", 0])] }])),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("the SIGPIPE ended a process")), 5000)),
+  ]);
+  const [pipe, alive, child] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual([pipe.errno, alive.errno, child.code, child.signal], [0, 0, 0, null]);
+  // the app's kill of it too
+  await p.kill("SIGPIPE");
+  const still = await pod.exec("node", js(["killPid", other, 0]));
+  assert.equal(JSON.parse(still.stdout.trim()).errno, 0);
+  await p.kill();
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
+  await pod.dispose();
+});
+
 test("a child killed before its Worker was up: kill(pid, 0) is ESRCH after its parent's kill; another's kill tells its parent", async () => {
   const { pod } = await boot({ pool: 0 });
   const hang = ["node", "-e", JSON.stringify([["hang"]])];
@@ -1099,6 +1119,17 @@ test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", 
   assert.equal(c.signal, "SIGTERM");
   assert.deepEqual([d.error, d.signal, d.status], [-110, "SIGTERM", null]);
   assert.deepEqual([e.status, e.stdout], [0, "sync guest"]);
+  await pod.dispose();
+});
+
+test("spawnSync: a child's fd 2 to its parent's fd 1, and fd 1 to fd 2 (stdio { fd })", async () => {
+  const { pod } = await boot();
+  const r = await pod.exec("node", js(
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "o1 "], ["out", 2, "e1 "], ["out", 1, "o2 "])], stdio: ["pipe", "inherit", { fd: 1 }] }],
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "to-err "], ["out", 2, "piped"])], stdio: ["pipe", { fd: 2 }, "pipe"] }],
+  ));
+  assert.equal(r.stdout, 'o1 e1 o2 {"status":0,"signal":null,"error":null,"stdout":"","stderr":""}\n{"status":0,"signal":null,"error":null,"stdout":"","stderr":"piped"}\n');
+  assert.equal(r.stderr, "to-err ");
   await pod.dispose();
 });
 

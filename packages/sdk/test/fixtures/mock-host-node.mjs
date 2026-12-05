@@ -226,11 +226,12 @@ async function run(m) {
       out(1, JSON.stringify({ t: x[1], memory: !!boot.memory, ...JSON.parse(td.decode(new Uint8Array(boot.ctl, 12, n).slice())) }) + "\n");
     }
     else if (op === "killPid") {
-      // process.kill of another pid ("ppid": its parent's): blocks on ctl for the controller's answer ({ errno }).
-      const names = { 0: null, 9: "SIGKILL", 15: "SIGTERM" };
+      // process.kill of another pid ("ppid": its parent's; "pid": its own, as another's would be): blocks on ctl for the
+      // controller's answer ({ errno }).
+      const names = { 0: null, 9: "SIGKILL", 13: "SIGPIPE", 15: "SIGTERM" };
       const ctl = new Int32Array(boot.ctl, 0, 2);
       Atomics.store(ctl, 0, 0);
-      parentPort.postMessage({ type: "kill-pid", pid: x[0] === "ppid" ? m.ppid : x[0], signal: names[x[1]] ?? null, signum: x[1] });
+      parentPort.postMessage({ type: "kill-pid", pid: x[0] === "ppid" ? m.ppid : x[0] === "pid" ? m.pid : x[0], signal: names[x[1]] ?? null, signum: x[1] });
       while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");

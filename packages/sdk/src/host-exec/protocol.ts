@@ -48,7 +48,8 @@ export interface HostSession extends HostSessionRef {
   close(): void;
 }
 
-export type Stdio = "pipe" | "inherit" | "ignore";
+/** A child's fd 0, 1 or 2: { fd } its fd 1 or 2 to its parent's other one, out as that one's (spawn's stdio [.., .., 1]). */
+export type Stdio = "pipe" | "inherit" | "ignore" | { fd: number };
 
 export const PROTOCOL = 1;
 
