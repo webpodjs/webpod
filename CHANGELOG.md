@@ -194,9 +194,9 @@ every commit.
 
 - **yarn 1's `yarn install` on a terminal**: on a terminal an install asks yarnpkg.com for yarn's
   latest version, which sends no CORS headers: the net Worker answered 502, and yarn, after four tries, threw from the
-  request's callback, exit 1 about 12 s in (the guest's yarn in 0.3.1 too). A host process's yarn 1 gets
-  `YARN_DISABLE_SELF_UPDATE_CHECK=true` unless the check is configured (the variable, `--disable-self-update-check`);
-  1.22.22 is yarn 1's last release.
+  request's callback, exit 1 about 12 s in (the guest's yarn in 0.3.1 too). The `node` and `node-fast` images set
+  `YARN_DISABLE_SELF_UPDATE_CHECK=true` in their environment, and a host process's yarn 1 gets it unless the check is
+  configured (the variable, `--disable-self-update-check`); 1.22.22 is yarn 1's last release.
 
 - **`yarnpkg` in the guest is the image's yarn 1**: the SDK ran the guest's `/usr/local/bin/yarnpkg`, yarn
   1's, as corepack's `yarnpkg.js` on the host (corepack's yarn, which it downloads).
