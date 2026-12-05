@@ -1386,7 +1386,8 @@ export class MountVfs {
   /** What p is, where its mount knows (P9Vfs.entryType): "file", "dir", null (nothing), else undefined. */
   entryType(p) {
     const t = trail(clean(p));
-    if (t) { try { this.dirOf(t); return "dir"; } catch { return null; } }
+    // (not there: null; ENOTDIR and the rest: not known, node's fs says)
+    if (t) { try { this.dirOf(t); return "dir"; } catch (e) { return e?.code === "ENOENT" ? null : undefined; } }
     return this.on(p, (v, p) => v.entryType?.(p));
   }
   /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */
