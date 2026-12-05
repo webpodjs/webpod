@@ -337,7 +337,7 @@ async function boot(m) {
     // transport, each reply to its request in the order they were sent.
     const { call, post, drain, whenDrained } = p9Link(tx, rx, {
       st, spinMs: clientSpin, label: prefix, defer: (f) => host.defer(f), diag: (t) => diag(t), where: () => ", fsOp " + host.fsOp, letGCRun, waitGC,
-      wait: (ta, i, v, ms) => Atomics.wait(ta, i, v, ms), waitAsync: (ta, i, v) => Atomics.waitAsync(ta, i, v), setTimer: hostSetTimeout, clearTimer: hostClearTimeout,
+      wait: (ta, i, v, ms) => Atomics.wait(ta, i, v, ms), waitAsync: (ta, i, v) => Atomics.waitAsync(ta, i, v), setTimer: (f, ms) => hostSetTimeout(f, ms), clearTimer: (t) => hostClearTimeout(t),
     });
     drains.push(drain);
     const pipeline = opt.pipeline !== false;
