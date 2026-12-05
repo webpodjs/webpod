@@ -164,7 +164,8 @@ class ShimProcess {
     w.pid = m.pid;
     w.ppid = m.ppid;
     w.report = (x) => this.#onReport(x);
-    c._register({ pid: m.pid, ppid: m.ppid, kill: (sig) => this.#signal(SIGNAL_NUMBERS[sig] ?? SIGKILL) });
+    // (another process's kill of it by number: its handler, ignored, or its end by that signal)
+    c._register({ pid: m.pid, ppid: m.ppid, kill: (sig) => this.#signal(SIGNAL_NUMBERS[sig] ?? SIGKILL), signal: (signum) => (this.#signal(signum), true) });
     this.#state = "running";
     w.w.postMessage({
       type: "start",

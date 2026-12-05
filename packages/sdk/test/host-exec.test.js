@@ -962,6 +962,10 @@ test("SIGPIPE to a node host process does nothing, as node ignores it", async ()
   ]);
   const [pipe, alive, child] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual([pipe.errno, alive.errno, child.code, child.signal], [0, 0, 0, null]);
+  // the app's kill of it too
+  await p.kill("SIGPIPE");
+  const still = await pod.exec("node", js(["killPid", other, 0]));
+  assert.equal(JSON.parse(still.stdout.trim()).errno, 0);
   await p.kill();
   assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
   await pod.dispose();

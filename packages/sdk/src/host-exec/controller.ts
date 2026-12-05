@@ -2337,7 +2337,9 @@ class HostProcess implements BackendProcess {
   async kill(signal: Signal = "SIGTERM"): Promise<void> {
     if (this.#state === "done") return;
     if (this.#state === "guest" && this.#guest) return this.#guest.kill(signal);
-    // Worker processes take the default action of every signal.
+    // Worker processes take the default action of every signal: node's of SIGPIPE is to ignore
+    // it.
+    if ((signal as string) === "SIGPIPE") return;
     this.#finish({ code: null, signal });
   }
 
