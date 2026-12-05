@@ -19,7 +19,7 @@
 //         available (fetched into the cache); its bin is then run as a host node script
 //   listed: (script) -> reason | null: a node script of the fallback tables ({ "guest": [pattern] }, listedIn) runs in
 //         the guest, as the shim does for the processes the guest starts (docs/agent-protocol.md "Host mode")
-import { SHELL_RUNNER, shellCommands, shellPlan } from "./host-sh.js";
+import { SHELL_EVAL, shellCommands, shellPlan } from "./host-sh.js";
 import { dropEnv, execSubstitute } from "./substitutes.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";
 
@@ -275,9 +275,10 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
 // sh -c of a script of host-sh.js's subset: its runner, a host node process (sh only: the guest's sh is busybox
 // ash, whose semantics the runner has). Not when more of its commands run in the guest than on the host: the guest's
 // sh, which starts those there, costs less then (a guest process for each from the host, against one for the script
-// and a round trip to the host for each node command); not with WEBPOD_HOST_SH=0 or WEBPOD_NODE=guest in its
-// environment. The runner's own environment has none of node's variables (NODE_OPTIONS, ...): the plan has its
-// commands' environment.
+// and a round trip to the host for each node command); an estimate, with this environment and directory (not what the
+// script's export or cd make of them: each command is routed as it runs). Not with WEBPOD_HOST_SH=0 or WEBPOD_NODE=guest
+// in its environment. The runner's argv is the script (its source is its Worker's, host-sh.js's SHELL_EVAL), its
+// environment the script's but for node's own variables, NODE_<x> as WEBPOD_SH_NODE_<x> (its commands get them back).
 function hostShell(file, script, env, cwd, o, depth) {
   if (!o.shell || base(file) !== "sh" || env.WEBPOD_HOST_SH === "0" || env.WEBPOD_NODE === "guest") return null;
   const plan = shellPlan(script, env, cwd);
@@ -286,8 +287,9 @@ function hostShell(file, script, env, cwd, o, depth) {
   // (an executable with a substitute counted as the host's: where it runs once fetched)
   for (const c of shellCommands(plan)) route({ file: c[0], args: c, env, cwd }, { ...o, substitute: o.substitute && (() => ({ dir: "/" })) }, depth + 1).kind === "guest" ? inGuest++ : host++;
   if (inGuest > host) return null;
-  const own = Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith("NODE_")));
-  return { kind: "node", file: o.execPath, argv: [o.execPath, "-e", SHELL_RUNNER, JSON.stringify(plan)], env: own, via: "sh -c on the host" };
+  const own = {};
+  for (const [k, v] of Object.entries(env)) own[k.startsWith("NODE_") ? "WEBPOD_SH_" + k : k] = v;
+  return { kind: "node", file: o.execPath, argv: [o.execPath, "-e", SHELL_EVAL, "--", script], env: own, via: "sh -c on the host" };
 }
 
 // npm's default install script of a node-gyp package (@npmcli/run-script: a binding.gyp, no install or preinstall

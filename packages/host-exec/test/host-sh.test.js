@@ -10,7 +10,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { SHELL_RUNNER, shellCommands, shellPlan } from "../src/host-sh.js";
+import { SHELL_EVAL, SHELL_RUNNER, shellCommands, shellPlan } from "../src/host-sh.js";
 import { route } from "../src/spawn-route.js";
 
 const ENV = { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root" };
@@ -60,10 +60,9 @@ test("spawn-route.js: sh -c of the subset is its runner, a host node process", (
   const r = (script, o = {}, e = env, file = "/bin/sh") => route({ file, args: [file, "-c", script], env: e, cwd: "/w" }, { fs, execPath, wasm: { has: () => false }, shell: true, ...o });
   const x = r("tsc -b && vite build");
   assert.equal(x.kind, "node");
-  assert.deepEqual(x.argv.slice(0, 3), [execPath, "-e", SHELL_RUNNER]);
-  assert.deepEqual(JSON.parse(x.argv[3]), shellPlan("tsc -b && vite build", env, "/w"));
-  assert.equal(x.env.NODE_OPTIONS, undefined); // (the runner's own environment; its commands get the plan's)
-  assert.equal(JSON.parse(x.argv[3]).env.NODE_OPTIONS, "--no-warnings");
+  assert.deepEqual(x.argv, [execPath, "-e", SHELL_EVAL, "--", "tsc -b && vite build"]);
+  // (node's own variables not the runner's: its commands get them back)
+  assert.deepEqual(x.env, { PATH: env.PATH, HOME: env.HOME, WEBPOD_SH_NODE_OPTIONS: "--no-warnings" });
   assert.equal(r("echo hi").kind, "node"); // a builtin: the runner's
   assert.equal(r("echo \"Error: no test specified\" && exit 1").kind, "node");
   assert.equal(r("rm -rf dist && vite build").kind, "node"); // one in the guest, one on the host
@@ -115,9 +114,22 @@ test("the runner: what busybox ash does", async () => {
   const got = await each((script, dir, env, c) => {
     const p = shellPlan(script, env, dir);
     if (c.guest) return assert.equal(p, null, script);
-    return p && run(process.execPath, ["-e", SHELL_RUNNER, JSON.stringify(p)], dir, env);
+    return p && run(process.execPath, ["-e", SHELL_RUNNER, "--", script], dir, env);
   });
   CASES.forEach(([c, want], i) => { if (!c.guest) assert.deepEqual(got[i], want, JSON.stringify(c)); });
+});
+
+test("the runner: node's variables its commands', a script it has no plan for the guest's sh", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "host-sh-"));
+  try {
+    writeFileSync(dir + "/pre.js", "console.log('preloaded');\n");
+    const env = { PATH: dirname(process.execPath) + ":/usr/bin:/bin", HOME: dir, WEBPOD_SH_NODE_OPTIONS: "--require " + dir + "/pre.js", WEBPOD_SH_NODE_ENV: "production", NODE_DEBUG: "x" };
+    const sh = (script) => run(process.execPath, ["-e", SHELL_RUNNER, "--", script], dir, env);
+    // (the runner without them: no preload of its own, no NODE_DEBUG output)
+    assert.deepEqual(await sh("node -p process.env.NODE_ENV && node -p 'process.env.NODE_DEBUG + \" \" + process.env.WEBPOD_SH_NODE_ENV'"), [0, null, "preloaded\nproduction\npreloaded\nundefined undefined\n", ""]);
+    // (as a host process's runner never is: its route had a plan)
+    assert.deepEqual(await sh("echo a | tr a b"), [0, null, "b\n", ""]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("busybox ash: the expectations", { skip: !busybox && "no busybox (BUSYBOX=<path>)" }, async () => {

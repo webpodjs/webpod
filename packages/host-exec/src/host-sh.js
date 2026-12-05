@@ -12,7 +12,10 @@
 //   shellPlan(script, env, cwd) -> plan | null
 //   shellCommands(plan) -> the plan's commands that are no builtins, [name, ...its fixed words] (spawn-route.js's
 //     estimate of where they run)
-//   SHELL_RUNNER: the runner, as node -e SHELL_RUNNER <plan as JSON>
+//   SHELL_RUNNER: the runner's source, node -e SHELL_RUNNER -- <script>: the plan made again there from its environment,
+//     where NODE_<x> is WEBPOD_SH_NODE_<x> (none of node's variables for the runner itself; its commands get them
+//     back). A host process has it as globalThis[Symbol.for("webpod.host")].shell (worker.js): the route's argv is
+//     node -e SHELL_EVAL -- <script>, no source, no environment
 //
 // The subset: lists (; and newlines) of and-or lists (&& ||) of simple commands. A command: assignments, then words
 // and redirections (> >> < with a file, 2>&1 1>&2, /dev/null); a word: plain characters, '...', "..." (with \$ \" \\
@@ -287,7 +290,7 @@ export function shellCommands(plan) {
   return plan.list.flatMap((a) => a.cmds).filter((c) => c.words.length && !c.builtin).map((c) => c.words.map((w) => (w.every((p) => typeof p === "string") ? w.join("") : "")));
 }
 
-// The runner: a host node process's program (node -e), the plan its argument; self-contained (its source is the -e).
+// The runner: a host node process's program (shellMain's, node -e), with the plan.
 function shellRunner(plan) {
   const cp = require("child_process"), fs = require("fs"), os = require("os");
   // musl's strsignal (the guest's ash says these of a command a signal ended) and strerror
@@ -442,6 +445,7 @@ function shellRunner(plan) {
     child.on("error", (e) => { if (child.pid === undefined) failed(e); });
     if (child.pid !== undefined) current = child;
     for (const k of [1, 2]) if (stdio[k] === "pipe") child.stdio[k].on("data", (d) => emit(table[k], d));
+    // (< file: the whole file at once, as scripts' inputs are small)
     if (stdio[0] === "pipe") { child.stdin.on("error", () => {}); child.stdin.end(fs.readFileSync(table[0].file)); }
     child.on("close", (code, sig) => end({ code, sig }));
   });
@@ -474,4 +478,20 @@ function shellRunner(plan) {
   })().catch((e) => { process.stderr.write("sh: " + String((e && e.message) || e) + "\n"); finish(2); });
 }
 
-export const SHELL_RUNNER = "(" + shellRunner.toString() + ")(JSON.parse(process.argv[1]));\n";
+// The runner's main: the environment as it was (NODE_<x> its WEBPOD_SH_NODE_<x>), the plan of the script made again from
+// it (the route's); without one (it cannot be: the same script, environment and directory) the guest's sh runs it.
+function shellMain() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("NODE_")) env[k.startsWith("WEBPOD_SH_NODE_") ? k.slice(10) : k] = v;
+  const script = process.argv[process.argv.length - 1], plan = shellPlan(script, env, process.cwd());
+  if (plan) return shellRunner(plan);
+  const c = require("child_process").spawn("/bin/sh", ["-c", script], { stdio: "inherit", env: { ...env, WEBPOD_HOST_SH: "0" } });
+  c.on("close", (code, sig) => (sig ? process.kill(process.pid, sig) : process.exit(code)));
+}
+
+export const SHELL_RUNNER = [
+  "const NAME = " + NAME + ", NAME_AT = " + NAME_AT + ", ASSIGN = " + ASSIGN + ", GLOB = " + GLOB + ", META = " + JSON.stringify(META) + ";",
+  ...Object.entries({ RESERVED, OWN, ASH, SPECIAL }).map(([k, v]) => "const " + k + " = new Set(" + JSON.stringify([...v]) + ");"),
+  lex.toString(), shellPlan.toString(), shellRunner.toString(), shellMain.toString(), "shellMain();",
+].join("\n");
+export const SHELL_EVAL = 'eval(globalThis[Symbol.for("webpod.host")].shell)';
