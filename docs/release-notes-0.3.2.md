@@ -1,9 +1,11 @@
 # WebPod 0.3.2: release notes
 
-> DRAFT: the GitHub release's summary and its known issues, against 0.3.1; everything is in
-> `CHANGELOG.md`'s "v0.3.2" section (`scripts/release/changelog.mjs`). [TODO] marks what is not in develop yet (> B, heath's waitGC fix, the cpython launcher's `PYTHON_BASIC_REPL`) or needs the release's numbers.
-> Pods of 0.3.1 open on 0.3.2 and back: no format changed (going back, host processes' npm finds none of the
-> packuments 0.3.2 kept as zstd, and fetches them again).
+> DRAFT: the GitHub release's summary and its known issues,
+> against 0.3.1; everything is in `CHANGELOG.md`'s "v0.3.2" section (`scripts/release/changelog.mjs`). [TODO] marks
+> what is not in release/0.3.2 yet or needs the gate's numbers. Pods of 0.3.1 open on 0.3.2 and back (0.3.1
+> reads packs, which Safari, iOS and Firefox now make by default; going back, host processes' npm finds none of the
+> packuments 0.3.2 kept as zstd, and fetches them again). **To go back to 0.3.0 or earlier, ship
+> `workspace: { packs: false }` first**, also when the app never set it (`docs/upgrade-0.3.md`).
 
 ## Highlights
 
@@ -24,8 +26,17 @@
 - **Faster host processes**: npm scripts' `sh -c` glue (`tsc -b && vite build`, `NODE_ENV=production webpack`) runs on
   the host (create-vite's react-ts build 2.86 s instead of 3.49 in Chromium, 3.17 instead of 3.79 in WebKit); reads,
   readlinks and closes take fewer round trips (a pnpm 12 install 4.7 s instead of 5.4 in Chromium); pnpm 12's wasm is
-  compiled once a page (`pnpm --version` 0.81 s instead of 1.39 in WebKit). [TODO: pnpm's install, its wasm
-  threads' messages and WASI calls: nuxt's install from its store 27.2 s to 22.3 s in Chromium; the three browsers'.]
+  compiled once a page (`pnpm --version` 0.81 s instead of 1.39 in WebKit), and its install is 13 to 21 % faster (a
+  Nuxt app's cold install 35.1 s instead of 44.6 in Chromium, 47.3 instead of 54.2 in WebKit, 56.2 instead of 64.3 in
+  Firefox); in WebKit it no longer stops for 50 s, or for good, in its update check.
+- **A guest's `/workspace` answers sooner**: the engine completes a 9P reply in the vCPU when it comes within 200 µs,
+  instead of through QEMU's main loop: `rm -rf` of nuxt's `node_modules` in the guest's shell takes 77 s instead of
+  123 in Chromium, 78 instead of 133 in WebKit, 158 instead of 207 in Firefox, `find` over it 52 s instead of 76 to
+  82; an unlinked file's OPFS object goes in the background.
+- **Small files go into packs by default on Safari, iOS and Firefox** (0.3.1: `workspace: { packs: true }`): faster
+  there (nuxt's install from npm's cache in Firefox 39 s instead of 54; on Safari and iOS writing nuxt's files 2 to 3
+  times faster), and iOS 18 no longer charges each a MiB of the quota; a pack no file is left in goes at the next sync.
+  Chromium and Linux WebKit do not pack by default.
 - **WebKit's quota on Linux** (Playwright's WebKit, GNOME Web: 1 GB): a new file still open when the workspace syncs
   is charged its size (gatsby's install 804 to 874 MB instead of 920 to 1000, and it no longer fails at the limit);
   the image chunk cache gives way to the pod's files when the quota is full, in every browser.
@@ -73,8 +84,14 @@
   a node process, which node ignores; spawn's stdio of another of the parent's fds (`2>&1`'s); pnpm 12 colored what it
   wrote into a pipe or a file.
 - **A chmod or chown in the workspace is a change**: host processes and the page's watchers saw none.
-- [TODO: `rm -rf node_modules` in the guest (nuxt's: about 190 s in Chromium and WebKit, 250 in Firefox).]
-- [TODO heath's waitGC fix.]
+- **Host processes: a 9P reply goes to its own request**: a synchronous file call could take the reply of a
+  clunk that a cached walk's callback sent while it waited, and decode it as its own: docusaurus's dev server died at
+  an edit in Firefox (`RangeError: offset is outside the bounds of the DataView`, 3 runs in 9 on 0.3.1).
+- **WebKit: pnpm 12's install no longer stops in its update check**: a short `Atomics.wait` that a program
+  repeats in a loop (@pnpm/wasm's threads: 100 ms at a time) left a garbage collection of its heap unfinished, and the
+  supervisor's synchronous instantiation of zlib's wasm waited for it: in Linux WebKit 50 s in six installs of 25, for
+  good in two; 14 of 14 now took 10.9 to 12.4 s. A short wait that timed out lets a collection go on (at most every
+  50 ms), so does a substitute's wasm wait whose timeout runs out.
 
 ## Changed
 
@@ -95,9 +112,27 @@
   network process keeps a while (a 64 MiB file: 233 MB more of it on Linux in one write, 138 in four). Safari and iOS
   write such files through a sync access handle now (above).
 - **The net Worker wakes for less**: 3 to 8.5 % less time for 155 MB through 16 sockets of a host process.
-- [TODO: pnpm on the host: a light thread's messages straight to its Worker's listeners; @pnpm/wasm's threads read
-  their clocks, take random bytes and yield themselves.]
-- [TODO B: npm's cold install's CPU on WebKit.]
+- **Host processes: pnpm 12 installs faster**: `@pnpm/wasm`'s wasm threads read their clocks, take random bytes
+  and yield themselves instead of asking the process's main thread (150,000 such calls in nuxt's install from its
+  store, 0.9 ms each), and a light thread's messages reach its Worker's listeners at once. pnpm 12.26.0, cold / warm:
+  a SvelteKit app's 11.2 → 9.4 s / 5.5 → 5.0 s in Chromium, 13.4 → 11.5 / 6.4 → 5.8 in WebKit, 14.2 → 13.6 / 8.2 → 6.0
+  in Firefox; a Nuxt app's 44.6 → 35.1 / 31.5 → 26.7, 54.2 → 47.3 / 37.6 → 32.7, 64.3 → 56.2 / 43.9 → 40.4. The same
+  node_modules and lockfile.
+- **9P: the vCPU waits up to 200 µs for a reply after its kick** and completes it there (the device property
+  `spin-us`, 0 turns it off; the vCPU holds QEMU's global lock meanwhile): see the highlights; `npm install express`
+  in the guest from npm's cache 97 s instead of 110 (Chromium); boots and an idle guest's CPU unchanged.
+- **Workspace: an unlinked file's object goes in the background**, two at a time: an unlink of a file with an
+  object took 0.7 ms in Chromium and WebKit, 6.9 in Firefox, 0.19, 0.12 and 1.0 now.
+- **Workspace packs by default in Safari, iOS and Firefox**: in WebKit where new files go
+  through sync access handles (Safari, iOS 26: a quota of 2 GiB or more; iOS 18), and in Firefox; not in WebKit with a
+  smaller quota (Linux: there `createWritable` charges bytes, and packs would only save time for room), nor in
+  Chromium. `packs: true` packs in every browser (0.3.1: WebKit only), `false` in none and takes a pod back to the
+  format 0.3.0 reads. **A pod with a packed file cannot be opened by 0.3.0 or earlier**: ship `packs: false` first to
+  go back there. A pack no file is left in goes at the next sync (after nuxt's `rm -rf` 95 MiB left, 148 before).
+- **Host processes: three small costs less**: `new URL` of an invalid string, a directory's rename or removal
+  in host processes' cache, and a socket's data copied once less in Chromium and Firefox. WebKit's extra CPU in a cold
+  npm install is its own fetch path (each response chunk through its network process, `docs/host-exec.md`,
+  Performance).
 
 ## Added
 
@@ -115,13 +150,18 @@
 | Package | Version | |
 |---|---|---|
 | `@webpodjs/tool-pyodide` | 314.0.8-wp.2 | the REPL on a terminal, Ctrl-C in it |
-| [TODO `@webpodjs/tool-cpython`] | [3.15.2-wp.3?] | [its launcher's `PYTHON_BASIC_REPL`, if it is a new package] |
+| `@webpodjs/tool-cpython` | 3.15.2-wp.4 | the line REPL without PyREPL's warning; Ctrl-C in a computation |
 
 `python` on a terminal is CPython's line REPL (3.13's PyREPL needs a terminal in raw mode). Ctrl-C while a statement
 waits (`time.sleep`, a child process, a socket, a server, `asyncio.run`) is a KeyboardInterrupt out of that wait; at
 `>>>`, in `input()` and in a computation (`while True: pass`) it needs this release's host mode (the signal word):
 with 0.3.1's, a ^C there shows as `^C` only. Waits of Pyodide's own (`pyodide.http.pyfetch`) print the
 KeyboardInterrupt and go on.
+
+`python3.15` starts CPython's line REPL on a terminal at once (the warning `can't use pyrepl: No module named
+'termios'` was first: WASI has no termios; `-S`, `-E` and `-I` still print it), and Ctrl-C reaches a computation that
+makes no system call (`while True: pass`): the eval loop makes one every 1024 of its checks, 0.3 to 0.4 % of a tight
+loop's time.
 
 The other packages are 0.3.1's. `docs/tools.md`.
 
@@ -140,10 +180,12 @@ The other packages are 0.3.1's. `docs/tools.md`.
   since WebKit last measured, GB while the page lives (not what the files hold, nor a limit). In Linux WebKit an
   install can still come close to the 1 GB (electron-vite's template: 983 to 992 MB after it). [TODO: gatsby's with the
   release's assets.]
-- **python3.15's REPL**: a computation that makes no system call (`while True: pass`) does not see Ctrl-C (wasix-lite
-  delivers signals at them), and [TODO: unless the launcher sets `PYTHON_BASIC_REPL`] each start prints CPython's
-  `warning: can't use pyrepl: No module named 'termios'`.
-- [TODO: `rm -rf` of a big `node_modules` in the guest's shell takes minutes (nuxt's: about 190 s), if not fixed.]
+- **`rm -rf` of a big `node_modules` in the guest's shell still takes a minute or more** (nuxt's: 77 s in Chromium, 158
+  in Firefox): each file is 6 to 10 9P round trips. A host process removes it in seconds (an npm script's `rm`, `node
+  -e "require('fs').rmSync('node_modules', { recursive: true })"`).
+- **Firefox: nuxt's dev server in host mode at times does not show an edit** ( second part, under investigation:
+  the IPC of its forked child). [TODO: if fixed in 0.3.2, out.]
+- [TODO: yarn 1 on the host, `npm i -g`'s EROFS, if they make it.]
 - **`corepack enable` runs in the guest** (about 20 s), as it writes the image's `/usr/local/bin`.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
