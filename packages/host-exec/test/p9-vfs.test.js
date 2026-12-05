@@ -53,3 +53,31 @@ test("open with O_CREAT, no O_EXCL: the file another client made between the wal
   write(a, d + "/log", "a\n", O.WRONLY | O.CREAT | O.APPEND);
   assert.equal(read(b, d + "/log"), "b\na\n");
 });
+
+// Clients of one tree whose posted requests reach the server only when the client next waits (call, drain), as a
+// transport's do some time after they were sent; each change bumps the other's generation word.
+function lazyClients() {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const make = (i) => {
+    const serve = session(() => Atomics.add(gens[1 - i], 0, 1), () => {});
+    const queue = [];
+    const flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = serve(msg).slice(); cb?.(r); } };
+    return new P9Vfs({ call: (msg) => { msg = msg.slice(); flush(); return serve(msg).slice(); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), gen: gens[i], msize: 65536 });
+  };
+  return { a: make(0), b: make(1) };
+}
+
+test("close: the fd's writes on their way reach the server before close returns, another client then reads them", { skip }, () => {
+  const { a, b } = lazyClients(), d = "/workspace/close";
+  a.mkdir(d);
+  const fd = a.open(d + "/f", O.WRONLY | O.CREAT, 0o644);
+  for (let i = 0; i < 4; i++) a.writeBehind(fd, te.encode("part" + i), 0, 5, i * 5);
+  a.close(fd);
+  assert.equal(read(b, d + "/f"), "part0part1part2part3");
+  // A close with nothing on its way does not wait: what was posted before it reaches the server later, in order.
+  const fd2 = a.open(d + "/g", O.WRONLY | O.CREAT, 0o644);
+  a.write(fd2, te.encode("x"), 0, 1, 0);
+  a.close(fd2);
+  assert.equal(read(b, d + "/g"), "x");
+});
+

@@ -232,7 +232,9 @@ Object.assign(impls, {
       existsSync: (path) => { try { vfs.stat(abs(path), true); return true; } catch { return false; } },
       open: (path, flags, mode, req) => batched(req, "open", path, undefined, () => (vfs.begin ? vfs.begin("open", abs(path), flags, mode) : () => vfs.open(abs(path), flags, mode))),
       openFileHandle: (path, flags, mode, req) => batched(req, "open", path, undefined, () => (vfs.begin ? vfs.begin("open", abs(path), flags, mode) : () => vfs.open(abs(path), flags, mode)), (fd) => new FileHandle(fd)),
-      close: (fd, req) => batched(req, "close", undefined, undefined, () => (vfs.begin ? vfs.begin("close", fd) : () => vfs.close(fd))),
+      // closeSync waits only when the fd has writes on their way (P9Vfs.close: their failure is its error), not for the
+      // Tclunk alone.
+      close: (fd, req) => (req === undefined ? call(req, "close", undefined, undefined, () => vfs.close(fd)) : batched(req, "close", undefined, undefined, () => (vfs.begin ? vfs.begin("close", fd) : () => vfs.close(fd)))),
       read: (fd, buffer, offset, length, position, req) => {
         const op = () => vfs.read(fd, buffer, offset, length, position === null || position < 0 ? -1 : Number(position));
         // An asynchronous read of an empty stdin pipe waits without blocking the thread, as libuv's thread pool
