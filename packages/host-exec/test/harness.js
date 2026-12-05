@@ -452,11 +452,12 @@ let chain = Promise.resolve(), nextClient = 0;
         kids.delete(m.pid);
         if (x.rerun) { ch.port1.close(); ch = new MessageChannel(); ch.port1.onmessage = onReport; return guest({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv }, ch.port2); }
         const msg = te.encode("webpod: " + x.reason + "; this program needs regular node (WEBPOD_NODE=guest)\n");
-        if (m.stdio[2] === "pipe" || m.stdio[2] === "inherit") { segs.push([m.stdio[2] === "pipe" ? 2 : -2, msg.length]); chunks.push(msg); }
+        if (m.stdio[2] === "pipe" || m.stdio[2] === "inherit" || m.stdio[2]?.fd) { segs.push([m.stdio[2] === "pipe" ? 2 : -(m.stdio[2]?.fd ?? 2), msg.length]); chunks.push(msg); }
         return onReport({ data: { type: "exit", code: 70, signal: null } });
       }
       if (x.type === "out") {
-        const k = m.stdio[x.fd] === "pipe" ? x.fd : m.stdio[x.fd] === "inherit" ? -x.fd : 0;
+        // (an fd of the parent's: -its number)
+        const k = m.stdio[x.fd] === "pipe" ? x.fd : m.stdio[x.fd] === "inherit" ? -x.fd : m.stdio[x.fd]?.fd ? -m.stdio[x.fd].fd : 0;
         if (k) { segs.push([k, x.data.length]); chunks.push(x.data); }
       } else if (x.type === "exit") {
         if (done) return;

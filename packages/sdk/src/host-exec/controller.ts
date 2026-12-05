@@ -1931,7 +1931,7 @@ export class HostExecController implements HostExecSide {
       if (done) return;
       this.#table.get(m.pid)?.kill("SIGKILL");
       if (!x.rerun) {
-        const kind = m.stdio[2] === "pipe" ? 2 : m.stdio[2] === "inherit" ? -2 : 0;
+        const s2 = m.stdio[2], kind = s2 === "pipe" ? 2 : s2 === "inherit" ? -2 : typeof s2 === "object" ? -s2.fd : 0;
         if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; this program needs regular node (WEBPOD_NODE=guest)\n`)]);
         return finish(EXIT_FALLBACK, null);
       }
@@ -1951,6 +1951,8 @@ export class HostExecController implements HostExecSide {
       if (x.type === "out") {
         const kind = m.stdio[x.fd];
         if (kind === "inherit") segs.push([-x.fd, x.data]);
+        // (the parent's other fd, 1 or 2)
+        else if (typeof kind === "object") segs.push([-kind.fd, x.data]);
         else if (kind === "pipe") {
           segs.push([x.fd, x.data]);
           size[x.fd] += x.data.length;

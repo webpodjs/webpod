@@ -1118,6 +1118,17 @@ test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", 
   await pod.dispose();
 });
 
+test("spawnSync: a child's fd 2 to its parent's fd 1, and fd 1 to fd 2 (stdio { fd })", async () => {
+  const { pod } = await boot();
+  const r = await pod.exec("node", js(
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "o1 "], ["out", 2, "e1 "], ["out", 1, "o2 "])], stdio: ["pipe", "inherit", { fd: 1 }] }],
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "to-err "], ["out", 2, "piped"])], stdio: ["pipe", { fd: 2 }, "pipe"] }],
+  ));
+  assert.equal(r.stdout, 'o1 e1 o2 {"status":0,"signal":null,"error":null,"stdout":"","stderr":""}\n{"status":0,"signal":null,"error":null,"stdout":"","stderr":"piped"}\n');
+  assert.equal(r.stderr, "to-err ");
+  await pod.dispose();
+});
+
 test("spawnSync: a child another process kills is the spawnSync's result, its default action's or its handler's", async () => {
   const { pod, workers } = await boot({ pool: 0 });
   try {
