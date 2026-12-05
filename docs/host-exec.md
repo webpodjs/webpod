@@ -811,6 +811,17 @@ browser's HTTP cache. Host npm's `node_modules` is the same as native npm's: typ
 the sha1 of every file and the lockfile (`packages/host-exec/test/run.mjs --npm`,
 `--ignore-scripts`).
 
+Where a larger cold install's time goes (nuxt's, 469 packages, a registry replica at 40 ms over HTTP/2 with its
+packuments gzipped as the registry's, the test harness's in-memory 9P server; the CPU of the browser's threads from
+`/proc`): native npm 27.3 s (26.2 s of CPU); Chromium 33.0 s (32.9 s of CPU, 23.7 of it the Workers'); WebKit 41.0 s
+(52.7 s: the Workers' 26.3, its main thread, IPC and network process 17.8); Firefox 47.1 s (58.8 s: the Workers'
+42.5). The same tree from a full npm cache: 14.8, 15.8 and 22.3 s. WebKit's host processes do npm's work in the time
+Chromium's do; what it adds is its fetch, outside webpod's code: each chunk of a response (about 14 KB, an HTTP/2
+frame's, compressed or not) goes from its network process over IPC to the page's main thread and on to the Worker
+that reads it, 12 to 16 s of CPU for 638 MB of responses where Chromium takes 4, however the body is read (a stream,
+`arrayBuffer()`, or on the page's main thread); npm 10 fetches every package's full packument (580 MB of JSON for
+nuxt), as it does natively. Firefox runs npm's JavaScript in about 1.6 times Chromium's time.
+
 `vite dev` of the same app (the Linux machine above; medians of 2 runs, 4 for the host in
 Chromium; HMR is the median of 3 edits per run):
 
