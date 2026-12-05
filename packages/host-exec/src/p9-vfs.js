@@ -260,15 +260,19 @@ export class P9Vfs {
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
    */
-  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.named(key); }
+  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.kinds.set(key, new Map()); this.named(key, "dir"); }
   /** A batch's mkdir of `key` begins (makingDone when it finishes): the names made in it meanwhile are kept. */
   makingDir(key) { const m = this.making.get(key); if (m) m.n++; else this.making.set(key, { names: new Set(), n: 1 }); }
   makingDone(key) { const m = this.making.get(key); if (m && !--m.n) this.making.delete(key); }
-  /** `key` now names something (made, linked, renamed to): its directory's listing has it. */
-  named(key) {
+  /**
+   * `key` now names something (made, linked, renamed to): its directory's listing has it; kind: "file" or "dir" when this
+   * client made it so, else its kind is not known.
+   */
+  named(key, kind) {
     const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
     this.listed.get(dir)?.add(name);
-    this.kinds.get(dir)?.delete(name);
+    const kinds = this.kinds.get(dir);
+    if (kinds) { if (kind) kinds.set(name, kind); else kinds.delete(name); }
     this.making.get(dir)?.names.add(name);
   }
   /** `key` names nothing any more; tree: nor anything below it (a directory removed or moved). */
@@ -646,7 +650,7 @@ export class P9Vfs {
       const { gid, umask } = this.creds();
       try { qid = this.rpc(new Enc(T.LCREATE).u32(fid).str(p.name).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done()).qid(); }
       catch (e2) { this.clunk(fid); throw e2; }
-      this.named([...p.dirNames, p.name].join("/"));
+      this.named([...p.dirNames, p.name].join("/"), "file");
     }
     return { fid, qid };
   }
@@ -677,7 +681,7 @@ export class P9Vfs {
         this.post(new Enc(T.LCREATE).u32(cfid).str(names[names.length - 1]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
         this.named(key);
         return () => {
-          if (!this.lerror(clone) && !this.lerror(lcreate)) { this.named(key); this.cstats.absent = (this.cstats.absent ?? 0) + 1; return { fid: cfid, qid: new Dec(lcreate).qid() }; }
+          if (!this.lerror(clone) && !this.lerror(lcreate)) { this.named(key, "file"); this.cstats.absent = (this.cstats.absent ?? 0) + 1; return { fid: cfid, qid: new Dec(lcreate).qid() }; }
           if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid);
           return null;
         };
@@ -746,7 +750,7 @@ export class P9Vfs {
       return { fid, qid };
     }
     this.freeFids.push(fid);
-    if (created) { this.named(key); return { fid: cfid, qid: new Dec(lcreate).qid() }; }
+    if (created) { this.named(key, "file"); return { fid: cfid, qid: new Dec(lcreate).qid() }; }
     if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); }
     // Not there, and not created: the plain errors when the walk stopped at a known directory or file. Another error of
     // the walk (EACCES: a directory it may not search) is the component-by-component path's.
@@ -1097,9 +1101,49 @@ export class P9Vfs {
       this.unnamed(ok, true); this.unnamed(nk, true); this.named(nk);
     }));
   }
+  /**
+   * readlink, from the caches where they know (@pnpm/wasm's WASI, @tybys/wasm-util's, readlinks each path a
+   * path_open follows, 1440 in a pnpm install, nearly all EINVAL or ENOENT, three round trips each): the directory
+   * listing's kind or the lstat's says it is no symlink (EINVAL) or not there (ENOENT); a symlink's target, once read, is
+   * kept with its lstat (dropped with it). Else an lstat (one round trip, kept as stat's) and, for a symlink, its
+   * Treadlink with its walk (readlinkPipelined).
+   */
   readlink(path) {
+    const key = this.gen && this.post ? this.keyOf(path) : null;
+    if (key) {
+      const kind = this.entryType(path);
+      if (kind === null || kind === "file" || kind === "dir") { this.cstats.links = (this.cstats.links ?? 0) + 1; throw this.err(kind === null ? 2 : 22); }
+      const st = this.stat(path, false), e = this.stats.get(key + "\0" + 0);
+      if ((st.mode & S_IFMT) !== S_IFLNK) throw this.err(22);
+      if (e?.st === st && e.target !== undefined) { this.cstats.links = (this.cstats.links ?? 0) + 1; return e.target; }
+      const target = this.readlinkPipelined(key) ?? this.readlinkNames(this.resolve(path, false, false).names);
+      if (e?.st === st && this.stats.get(key + "\0" + 0) === e) e.target = target;
+      return target;
+    }
     const r = this.resolve(path, false, false);
     return this.readlinkNames(r.names);
+  }
+  /** A symlink's target in one round trip (Twalk from the deepest cached directory, Treadlink), or null: a symlink before it. */
+  readlinkPipelined(key) {
+    const names = key.split("/");
+    let from = this.root, base = 0;
+    for (let k = names.length - 1; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
+    const rest = names.slice(base);
+    if (rest.length > MAX_WALK) return null;
+    const fid = this.fid(), e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
+    for (const n of rest) e.str(n);
+    let walk, link;
+    this.post(e.done(), (r) => { walk = r; });
+    this.post(new Enc(T.READLINK).u32(fid).done(), (r) => { link = r; });
+    this.drain();
+    const qids = [];
+    if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
+    if (qids.length < rest.length) { this.freeFids.push(fid); return null; }
+    this.clunk(fid);
+    if (qids.slice(0, -1).some((q) => q.type & QTSYMLINK)) return null;
+    const err = this.lerror(link);
+    if (err) throw err;
+    return new Dec(link).str();
   }
   symlink(target, path) { this.touched(path); const { gid } = this.creds(); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.SYMLINK).u32(dfid).str(name).str(target).u32(gid).done()); this.named([...p.dirNames, name].join("/")); }); }
   link(from, to) { this.touched(from); this.touched(to); this.withFid(from, false, (fid) => this.withParent(to, (dfid, name, p) => { this.rpc(new Enc(T.LINK).u32(dfid).u32(fid).str(name).done()); this.named([...p.dirNames, name].join("/")); })); }
