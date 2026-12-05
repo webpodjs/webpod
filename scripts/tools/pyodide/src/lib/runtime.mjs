@@ -234,9 +234,15 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
       srv.once("error", (error) => ok({ error }));
       srv.listen(port, host, () => ok({ server: srv, port: srv.address().port }));
     }),
-    // (until the server closes: undefined, or a signal comes: its number, whose handler Python runs where it waits,
-    // in serve_forever)
-    closed: (srv) => new Promise((ok) => { srv.once("close", () => ok()); wakers.add(ok); }),
+    closed: (srv) => new Promise((ok) => srv.once("close", () => ok())),
+    sleep: (ms) => new Promise((ok) => setTimeout(ok, ms)),
+    // A wait of Python's (signals.py's wait: time.sleep, a socket's, a child's, a server's) that a signal Python
+    // handles ends (signals() below): [1, the signal's number], whose handler Python runs there; else [0, p's value].
+    interruptible: (p) => new Promise((ok, no) => {
+      const w = (num) => ok([1, num]);
+      wakers.add(w);
+      Promise.resolve(p).then((v) => { wakers.delete(w); ok([0, v ?? null]); }, (e) => { wakers.delete(w); no(e); });
+    }),
   });
   // This package's setup (lib/webpod_py/setup.py: the environment's site-packages, what Pyodide lacks), then CPython's
   // main: -c, -m, the script, stdin, the REPL, as CPython runs them (Pyodide's run_main).
@@ -304,33 +310,38 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
 
 /**
  * node's SIGINT, SIGTERM and SIGHUP for the program: to its handler (signal.signal, a loop's add_signal_handler;
- * SIGINT's default one raises KeyboardInterrupt) through Pyodide's interrupt buffer, which Python reads as it runs and
- * checkInterrupt() runs when it waits (a server's loop, a JSPI sleep); else the end of the process by that signal, as
- * CPython's default action. Returns what removes the listeners.
+ * SIGINT's default one raises KeyboardInterrupt) where Python is: waiting (time.sleep, a socket's, a child's, a
+ * server's: webpod_py/signals.py's wait) it runs it there; running it reads Pyodide's interrupt buffer itself; waiting
+ * for asyncio.run's loop, the handler runs in the loop (signals.py's later); else it runs here. A signal it does not
+ * handle ends the process, as CPython's default action. Returns what removes the listeners.
  */
 const SIGNALS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
 function signals(py, wakers, sig) {
   const interrupt = sig.interrupt;
-  const handled = sig.handled = py.pyimport("webpod_py.signals").handled;
+  const S = py.pyimport("webpod_py.signals");
+  const handled = sig.handled = S.handled, later = S.later;
   const off = () => { for (const [name, fn] of on) process.off(name, fn); };
   const die = (name) => { off(); process.kill(process.pid, name); };
   const on = Object.entries(SIGNALS).map(([name, num]) => [name, () => {
     if (!handled(num)) return die(name);
-    // (Python waiting in a server's loop runs the handler there; running, it reads the buffer itself; else it runs
-    // the handler here)
+    // (host mode's signal word, which the controller wrote as it delivered this signal: 0, Python took it already as
+    // it ran or read stdin)
+    if (sig.word && !Atomics.load(interrupt, 0)) return;
     if (wakers.size) {
       const all = [...wakers];
       wakers.clear();
-      // (host mode's signal word: not taken again by Python)
-      if (sig.word) Atomics.store(interrupt, 0, 0);
+      // (not taken again by Python)
+      Atomics.store(interrupt, 0, 0);
       for (const w of all) w(num);
       return;
     }
-    // (host mode: the controller wrote the signal word already, and Python may have taken it)
     if (!sig.word) interrupt[0] = num;
     setTimeout(() => {
       if (!interrupt[0]) return;
-      try { py.checkInterrupt(); } catch (e) {
+      // (Python runs from here on with it taken)
+      Atomics.store(interrupt, 0, 0);
+      if (later(num)) return;
+      try { S.run(num); } catch (e) {
         if (e?.type !== "KeyboardInterrupt") throw e;
         process.stderr.write("\nKeyboardInterrupt\n");
         // (the REPL goes on: its prompt once what it waits for ends, as CPython's after a KeyboardInterrupt)

@@ -13,6 +13,8 @@ from pyodide.ffi import JsException, run_sync, to_js
 
 import webpod_sock as js
 
+from . import signals
+
 _orig_socket = _socket.socket
 _orig_getaddrinfo = _socket.getaddrinfo
 _orig_select = _select.select
@@ -142,7 +144,7 @@ class socket:
             if self._nodelay:
                 js.noDelay(self._id, True)
             raise BlockingIOError(errno.EINPROGRESS, "Operation now in progress")
-        r = run_sync(js.connect(host, port, _ms(self._timeout)))
+        r = signals.wait(js.connect(host, port, _ms(self._timeout)))
         e = getattr(r, "error", None)
         if e is not None:
             err = _oserror(e)
@@ -198,7 +200,7 @@ class socket:
     def _wait(self, mode):
         if self._timeout == 0.0:
             raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
-        if not run_sync(js.wait(self._id, mode, _ms(self._timeout))):
+        if not signals.wait(js.wait(self._id, mode, _ms(self._timeout))):
             raise TimeoutError("timed out")
 
     def recv(self, n, flags=0):
@@ -434,7 +436,7 @@ def select(rlist, wlist, xlist, timeout=None):
         return _orig_select(rlist, wlist, xlist, timeout)
     others = [x for x in rlist if not _ours(x)], [x for x in wlist if not _ours(x)]
     ids = [[_ours(x)._id, m] for x, m in mine if _ours(x)._id is not None]
-    r = run_sync(js.waitAny(to_js(ids), 0 if any(others) else _ms(timeout)))
+    r = signals.wait(js.waitAny(to_js(ids), 0 if any(others) else _ms(timeout)))
     got = {(int(i), str(m)) for i, m in r.to_py()}
     if any(others) and not got:
         orr, ow, _ = _orig_select(others[0], others[1], [], timeout)
@@ -476,7 +478,7 @@ class poll:
                 ids.append([s._id, "a" if s._listening else "r"])
             if m & _select.POLLOUT:
                 ids.append([s._id, "w"])
-        r = run_sync(js.waitAny(to_js(ids), ms))
+        r = signals.wait(js.waitAny(to_js(ids), ms))
         events = {}
         id_fd = {s._id: fd for fd, s in ((fd, _by_fd[fd]) for fd in mine)}
         for i, m in r.to_py():
