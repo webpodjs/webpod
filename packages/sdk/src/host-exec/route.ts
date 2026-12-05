@@ -64,6 +64,44 @@ function guestNodeOption(args: string[], nodeOptions: string | undefined): strin
   return (nodeOptions ? check(nodeOptionsWords(nodeOptions), true) : null) ?? check(args, false);
 }
 
+/** npm's commands that print a path or a setting, the same on the host with its global switch (npm root -g). */
+const NPM_PRINTS = new Set(["root", "prefix", "bin", "config", "c", "get", "set", "help"]);
+
+/** An npm setting from the environment (npm_config_<key>, in any case, as npm reads it). */
+function npmEnv(env: Record<string, string | undefined> | undefined, key: string): string | undefined {
+  for (const [k, v] of Object.entries(env ?? {})) if (k.toLowerCase() === `npm_config_${key}` && v) return v;
+  return undefined;
+}
+
+/**
+ * Why a package manager's command on its global packages runs in the guest, else null: npm's with its global
+ * switch (-g, --global, --location=global, npm_config_global, npm_config_location), but those that only print a path or
+ * a setting, and npm link (its global folder, without -g too); yarn 1's global (but its bin and dir), link and unlink.
+ * Their folders are the guest's /usr/local, which host processes see as the image's, read-only: an install there failed
+ * with EROFS once npm had written its cache (too late to run it again in the guest), and what the guest installed there
+ * is not in it. `script` is what node runs (npm's bin/npm-cli.js, yarn 1's bin/yarn.js), `args` its arguments; the
+ * command is their first word that is no option.
+ */
+export function globalCommand(script: string, args: string[], env: Record<string, string | undefined> | undefined): string | null {
+  const words = args.filter((a) => !a.startsWith("-"));
+  if (/\/npm\/bin\/npm-cli\.js$/.test(script)) {
+    if (words[0] === "link" || words[0] === "ln") return "npm link: the global packages are the guest's (/usr/local)";
+    let global = /^true$/i.test(npmEnv(env, "global") ?? "") || npmEnv(env, "location") === "global";
+    for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+      const a = args[i]!;
+      if (a === "-g" || a === "--global" || a === "--global=true") global = true;
+      else if (a === "--no-global" || a === "--global=false") global = false;
+      else if (a === "--location" || a.startsWith("--location=")) global = (a === "--location" ? args[i + 1] : a.slice(11)) === "global";
+    }
+    return global && !NPM_PRINTS.has(words[0] ?? "") ? "npm -g: the global packages are the guest's (/usr/local)" : null;
+  }
+  if (/\/bin\/yarn(?:\.js|pkg)$/.test(script)) {
+    if (words[0] === "global" && words[1] !== "bin" && words[1] !== "dir") return "yarn global: the global packages are the guest's (/usr/local)";
+    if (words[0] === "link" || words[0] === "unlink") return "yarn link: the links are the guest's (/usr/local/share/.config/yarn/link)";
+  }
+  return null;
+}
+
 export type TopRoute = { runner: "host"; argv: string[]; cwd: string } | { runner: "guest"; reason: string };
 
 export interface RouteContext {
@@ -95,5 +133,7 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   // node's own options come before the script (or -e / -p); npm's argv has none of node's, NODE_OPTIONS may.
   const option = guestNodeOption(name === "node" ? req.args : [], req.env?.NODE_OPTIONS);
   if (option) return guest(option);
+  const global = prefix.length > 0 ? globalCommand(prefix[0]!, req.args, req.env) : null;
+  if (global) return guest(global);
   return { runner: "host", argv: [ctx.execPath, ...prefix, ...req.args], cwd };
 }

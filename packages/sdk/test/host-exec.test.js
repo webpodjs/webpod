@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
-import { routeTopLevel } from "../dist/host-exec/route.js";
+import { globalCommand, routeTopLevel } from "../dist/host-exec/route.js";
 import { HOST_ASSETS, HOST_CHUNKS } from "../dist/host-exec/protocol.js";
 import { PipeReader, PipeWriter, createPipe } from "../dist/host-exec/pipe.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
@@ -804,6 +804,28 @@ test("docs/host-exec.md: the pod.hostExec example", async () => {
   assert.equal(pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }).runner, "guest");
   assert.equal(events.length, 1);
   await pod.dispose();
+});
+
+test("routeTopLevel: npm's commands on its global packages go to the guest", () => {
+  const ctx = { execPath: "/usr/local/bin/node", commands: { node: [], npm: ["/usr/local/lib/node_modules/npm/bin/npm-cli.js"] }, workspace: "/workspace" };
+  const reason = "npm -g: the global packages are the guest's (/usr/local)";
+  for (const args of [["i", "-g", "x"], ["install", "--global", "x"], ["--location=global", "rm", "x"], ["--location", "global", "update"], ["ls", "--global=true"]]) assert.deepEqual(routeTopLevel({ command: "npm", args }, ctx), { runner: "guest", reason }, args.join(" "));
+  assert.equal(routeTopLevel({ command: "npm", args: ["i", "x"], env: { NPM_CONFIG_GLOBAL: "true" } }, ctx).reason, reason);
+  assert.equal(routeTopLevel({ command: "npm", args: ["i", "x"], env: { npm_config_location: "global" } }, ctx).reason, reason);
+  assert.equal(routeTopLevel({ command: "npm", args: ["link"] }, ctx).reason, "npm link: the global packages are the guest's (/usr/local)");
+  // Local ones, what prints a path or a setting, -g taken back, an argument of a script's.
+  for (const args of [["i", "x"], ["root", "-g"], ["prefix", "-g"], ["config", "get", "prefix", "-g"], ["i", "-g", "--no-global", "x"], ["i", "--location=user", "x"], ["run", "build", "--", "-g"]]) assert.equal(routeTopLevel({ command: "npm", args }, ctx).runner, "host", args.join(" "));
+  assert.equal(routeTopLevel({ command: "npm", args: ["i", "x"], env: { npm_config_global: "false" } }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js", "-g"] }, ctx).runner, "host");
+});
+
+test("globalCommand: yarn 1's global (but bin and dir), link and unlink", () => {
+  const yarn = "/opt/yarn-v1.22.22/bin/yarn.js";
+  for (const s of [yarn, "/opt/yarn-v1.22.22/bin/yarnpkg", "/usr/local/lib/node_modules/yarn/bin/yarn.js"]) assert.equal(globalCommand(s, ["global", "add", "x"], {}), "yarn global: the global packages are the guest's (/usr/local)", s);
+  assert.equal(globalCommand(yarn, ["--silent", "global", "upgrade"], {}), "yarn global: the global packages are the guest's (/usr/local)");
+  for (const args of [["link"], ["unlink", "x"]]) assert.equal(globalCommand(yarn, args, {}), "yarn link: the links are the guest's (/usr/local/share/.config/yarn/link)");
+  for (const args of [["global", "bin"], ["global", "dir"], ["install"], ["add", "x"], ["run", "global"]]) assert.equal(globalCommand(yarn, args, {}), null, args.join(" "));
+  assert.equal(globalCommand("/workspace/a.js", ["i", "-g", "x"], {}), null);
 });
 
 test("routeTopLevel", () => {

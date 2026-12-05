@@ -4,6 +4,7 @@ import { markSignal, outCredit, outTaken } from "./protocol.js";
 import { type PodFs, SIGNAL_NUMBERS } from "../types.js";
 import type { HostExecController, HostWorker } from "./controller.js";
 import { PipeWriter, createPipe } from "./pipe.js";
+import { globalCommand } from "./route.js";
 import type { WorkerToPage } from "./protocol.js";
 
 /**
@@ -194,7 +195,8 @@ class ShimProcess {
    * The Worker's argv: node's path, then the shim's arguments. A script outside the workspace must be in the
    * read-only tree; one the tree has as a link (the image's in /usr/local/bin), or a command of the image's bin
    * directory, is what the guest's link leads to, which the host must have too, else its script there
-   * (hostExec.commands). A string: why it cannot run on the host.
+   * (hostExec.commands). A package manager's command on its global packages is the guest's (globalCommand). A string:
+   * why it cannot run on the host.
    */
   async #argv(): Promise<string[] | string> {
     const c = this.#c;
@@ -203,22 +205,24 @@ class ShimProcess {
     const entry = this.#entry;
     if (entry === null) return argv;
     const i = argIndex(this.#m.argv);
+    const env = Object.fromEntries(this.#m.env);
+    const run = (script: string, as: string[]) => globalCommand(script, this.#m.argv.slice(i + 1), env) ?? as;
     const ws = c._backend().hostSessions?.workspace ?? "/workspace";
     const shared = (p: string) => [ws, ...c._sharePrefixes()].some((d) => inside(p, d));
-    if (shared(entry)) return argv;
+    if (shared(entry)) return run(entry, argv);
     const files = treeEntries(await c._tree().catch(() => undefined));
-    if (files.get(entry) === null) return argv;
+    if (files.get(entry) === null) return run(entry, argv);
     const bin = exec.slice(0, exec.lastIndexOf("/") + 1);
     if (files.has(entry) || entry.startsWith(bin)) {
       // A link of the image's, or a command of its bin directory the tree has not got (an older tree's): the guest's
       // may lead elsewhere by now (corepack enable's yarn), and the guest's node would run that file. As it is
       // when it leads where the tree's does, else that file, the host's too.
       const real = await realEntry(c._backend().fs, entry, (p) => files.get(p) === null || shared(p));
-      if (files.get(real) === null || shared(real)) return real === treeReal(files, entry) ? argv : [...argv.slice(0, i), real, ...argv.slice(i + 1)];
+      if (files.get(real) === null || shared(real)) return run(real, real === treeReal(files, entry) ? argv : [...argv.slice(0, i), real, ...argv.slice(i + 1)]);
       if (files.has(entry)) return `${entry} leads to ${real}, which is not on the host`;
     }
     const prefix = entry.startsWith(bin) ? c._options().commands?.[entry.slice(bin.length)] ?? DEFAULT_COMMANDS[entry.slice(bin.length)] : undefined;
-    if (prefix && prefix.length > 0 && files.has(prefix[0])) return [...argv.slice(0, i), ...prefix, ...argv.slice(i + 1)];
+    if (prefix && prefix.length > 0 && files.has(prefix[0])) return run(prefix[0], [...argv.slice(0, i), ...prefix, ...argv.slice(i + 1)]);
     return `${entry} is not on the host`;
   }
 

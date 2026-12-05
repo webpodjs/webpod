@@ -9,7 +9,7 @@ import { test, expect } from './fixtures';
 //: yarn 1 on the host in a real pod. The images link /usr/local/bin/yarn and yarnpkg to yarn 1's bin/yarn.js, and
 // the release's tree has /opt/yarn-v1.22.22 with those links: the guest's yarn reaches the host through the node shim
 // (the SDK follows the guest's link: corepack enable's leads elsewhere), and makes what native yarn 1 makes (yarn.lock,
-// node_modules) from a registry of the test's own.
+// node_modules) from a registry of the test's own. npm's commands on its global packages start in the guest.
 // The node-fast image and the tree as scripts/stage-tools.sh stages them (images/node-fast, tools/tree.bin: a tree of
 // 0.3.2 or later, with yarn 1) in WEBPOD_E2E_ROOTS, with scripts/stage-pod.sh's engine and Workers. Host processes
 // reach the registry as echo.webpod.test (playwright.config.ts); native yarn 1 (the tree's, extracted) as 127.0.0.1.
@@ -93,7 +93,7 @@ const project = (registryUrl: string) => ({
   '.yarnrc': 'registry "' + registryUrl + '"\n',
 });
 
-test('yarn 1 on the host: the images\' links, the guest\'s own link, an install as native yarn 1\'s', async ({ page }) => {
+test('yarn 1 on the host: the images\' links, the guest\'s own link, an install as native yarn 1\'s; npm -g in the guest', async ({ page }) => {
   test.skip(!process.env.WEBPOD_E2E_POD || !treeFile, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh and scripts/stage-tools.sh');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
   test.skip(!yarnFiles.size, 'the tree has no yarn 1 (a release before 0.3.2)');
@@ -140,6 +140,13 @@ test('yarn 1 on the host: the images\' links, the guest\'s own link, an install 
   // The guest's link elsewhere (as corepack enable makes it: here npm's, a file of the tree): what it leads to.
   runs.relinked = await sh('ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/yarn && yarn --version; ln -sf /opt/yarn-v1.22.22/bin/yarn.js /usr/local/bin/yarn');
   const npmVersion = JSON.parse(treeFiles('/usr/local/lib/node_modules/npm/package.json').get('/usr/local/lib/node_modules/npm/package.json')!.data.toString('utf8')).version;
+  // npm -g: in the guest from its start (a package file: no registry), which has it in its /usr/local then.
+  await page.evaluate(async (tgz) => {
+    const pod = (window as any).__pod;
+    await pod.fs.mkdir('/workspace/pkgs', { recursive: true });
+    await pod.fs.writeFile('/workspace/pkgs/t401-dep-1.0.0.tgz', new Uint8Array(tgz));
+  }, [...tarballs.get('t401-dep')!]);
+  runs.global = await sh('npm i -g --no-audit --no-fund --no-update-notifier ./pkgs/t401-dep-1.0.0.tgz >/dev/null; echo exit=$?; ls /usr/local/lib/node_modules');
   const fallbacks = await page.evaluate(() => (window as any).__fallbacks);
   console.log(JSON.stringify({ runs, fallbacks, nativeHash }));
   expect(runs.version).toEqual({ code: 0, out: '1.22.22\n1.22.22\n/opt/yarn-v1.22.22/bin/yarn.js\n' });
@@ -148,6 +155,7 @@ test('yarn 1 on the host: the images\' links, the guest\'s own link, an install 
   expect(runs.hash).toEqual({ code: 0, out: nativeHash + '\n' });
   expect(runs.run).toEqual({ code: 0, out: 'dep:hi\n' });
   expect(runs.relinked).toEqual({ code: 0, out: npmVersion + '\n' });
-  // (no fallback of the shim's)
-  expect(fallbacks).toEqual([]);
+  expect(runs.global.out).toMatch(/^webpod: node runs in the guest: npm -g: the global packages are the guest's \(\/usr\/local\)\nexit=0\n(?:.*\n)*t401-dep\n/);
+  // (the shim's fallbacks: npm -g's alone)
+  expect(fallbacks.map((e: { reason: string }) => e.reason)).toEqual(["npm -g: the global packages are the guest's (/usr/local)"]);
 });

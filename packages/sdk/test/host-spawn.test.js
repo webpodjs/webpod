@@ -327,6 +327,43 @@ test("a command of the image's bin directory the tree has not got: what the gues
   }
 });
 
+test("npm's and yarn 1's commands on their global packages run in the guest from the start", { skip }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "webpod-tree-")));
+  const npm = join(root, "lib/node_modules/npm/bin/npm-cli.js"), yarn = join(root, "opt/yarn-v1.22.22/bin/yarn.js");
+  for (const f of [npm, yarn]) {
+    mkdirSync(join(f, ".."), { recursive: true });
+    writeFileSync(f, "#!/usr/bin/env node\n");
+    chmodSync(f, 0o755);
+  }
+  mkdirSync(join(root, "bin"));
+  symlinkSync("../lib/node_modules/npm/bin/npm-cli.js", join(root, "bin/npm"));
+  symlinkSync(yarn, join(root, "bin/yarn"));
+  const t = await setup({ tree: treeBin({ [npm]: "", [yarn]: "", [join(root, "bin/npm")]: { link: "../lib/node_modules/npm/bin/npm-cli.js" }, [join(root, "bin/yarn")]: { link: yarn } }) });
+  const host = { ...t.env, MOCK_ACTIONS: JSON.stringify([["out", 1, "host"]]) };
+  try {
+    for (const [cmd, env, reason] of [
+      ["npm i -g cowsay", t.env, "npm -g: the global packages are the guest's (/usr/local)"],
+      ["npm --location=global uninstall cowsay", t.env, "npm -g: the global packages are the guest's (/usr/local)"],
+      ["npm ls", { ...t.env, npm_config_global: "true" }, "npm -g: the global packages are the guest's (/usr/local)"],
+      ["npm link", t.env, "npm link: the global packages are the guest's (/usr/local)"],
+      ["yarn global add cowsay", t.env, "yarn global: the global packages are the guest's (/usr/local)"],
+      ["yarn link", t.env, "yarn link: the links are the guest's (/usr/local/share/.config/yarn/link)"],
+    ]) {
+      const r = await t.sh(`${root}/bin/${cmd}`, { env });
+      assert.deepEqual([r.stdout, r.code], [`guest node: ${root}/bin/${cmd}\n`, 3], cmd);
+      assert.equal(t.fallbacks.at(-1).reason, reason, cmd);
+    }
+    // The rest on the host: local ones, a path printed, -g taken back.
+    for (const cmd of ["npm i cowsay", "npm root -g", "npm i -g --no-global cowsay", "npm i --location=project cowsay", "yarn add cowsay", "yarn global dir"]) {
+      const r = await t.sh(`${root}/bin/${cmd}`, { env: host });
+      assert.deepEqual([r.stdout, r.code], ["host", 0], cmd);
+    }
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("signals: a handler gets them, else the default action kills the process", { skip }, async () => {
   const t = await setup();
   try {

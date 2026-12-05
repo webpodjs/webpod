@@ -184,6 +184,14 @@ every commit.
 
 ### Fixed
 
+- **`npm i -g` runs in the guest**: npm's commands on its global packages (with `-g`, `--global`,
+  `--location=global`, `npm_config_global` or `npm_config_location`, but those that print a path or a setting,
+  `npm root -g`; and `npm link`) and yarn 1's `yarn global`, `yarn link` and `yarn unlink` start in the guest, the
+  shim's and `pod.spawn`'s: their packages are in the guest's `/usr/local`, which host processes see as the image's,
+  read-only. `npm i -g cowsay` failed on the host with EROFS after 4.4 s, once npm had written its cache; in the guest
+  it takes 3 min 51 s (Chromium), and the bins it installs run in the guest's node. `docs/host-exec.md`, Known gaps:
+  what to use instead (`npx`, the project's own install, a tool package).
+
 - **`yarnpkg` in the guest is the image's yarn 1**: the SDK ran the guest's `/usr/local/bin/yarnpkg`, yarn
   1's, as corepack's `yarnpkg.js` on the host (corepack's yarn, which it downloads).
 

@@ -17,7 +17,7 @@ node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 
 | | Host processes |
 |---|---|
-| Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's, corepack's and yarn 1's files and the image's platform files (`/etc/alpine-release`, `/etc/os-release` and OpenSSL's names in `/usr/lib`: below) (`/` lists the mounts too: `workspace`, `root`, `tmp`, `dev`), and `/dev` has `null`, `zero`, `random`, `urandom` and `tty` (the process's terminal, else ENXIO, as without a controlling terminal); a process that writes there (`corepack enable`'s links in `/usr/local/bin`, `npm i -g`) runs in the guest instead when nothing visible happened yet (no output, no file written in a share, no child, no listening socket), else it gets EROFS. With the shares that is only what writes outside `/workspace`, `$HOME` and `/tmp` (npm's cache, vite's, `tsc --incremental`'s and jest's stay on the host); an image without them (`node`) runs a process that first writes to `$HOME` or `/tmp` in the guest too |
+| Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's, corepack's and yarn 1's files and the image's platform files (`/etc/alpine-release`, `/etc/os-release` and OpenSSL's names in `/usr/lib`: below) (`/` lists the mounts too: `workspace`, `root`, `tmp`, `dev`), and `/dev` has `null`, `zero`, `random`, `urandom` and `tty` (the process's terminal, else ENXIO, as without a controlling terminal); a process that writes there (`corepack enable`'s links in `/usr/local/bin`) runs in the guest instead when nothing visible happened yet (no output, no file written in a share, no child, no listening socket), else it gets EROFS (npm's and yarn's commands on their global packages, `npm i -g`, start in the guest: Known gaps). With the shares that is only what writes outside `/workspace`, `$HOME` and `/tmp` (npm's cache, vite's, `tsc --incremental`'s and jest's stay on the host); an image without them (`node`) runs a process that first writes to `$HOME` or `/tmp` in the guest too |
 | Network | sockets go through the pod's net Worker: the guest's routes, deny rules, CORS proxy and relay |
 | Ports | the guest's port space: a host process listening on 5173 holds that port in the guest too (`curl localhost:5173` there reaches it), and previews and `pod.fetch` reach it; a host process's `localhost:<port>` reaches the guest's servers |
 | Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one or of `exec "$@"`, a `#!/bin/sh` script that only `exec`s one with its `"$@"`: yarn berry's `PATH` wrappers) is another host process (with `WEBPOD_NODE=guest` in its environment a guest one, as the shim's), a `fork()` child too, with its IPC channel, and a `worker_threads` thread a Worker of its own; `sh -c` of a script of commands joined by `&&`, `||` and `;`, with assignments, `$VAR`s, `cd`, `export`, `echo` and redirections to files (`packages/host-exec/src/host-sh.js`'s subset: npm scripts such as `tsc -b && vite build`, `NODE_ENV=production webpack`, `echo "Error: no test specified" && exit 1`) is a host process too, which starts each command as a host process's child, as busybox ash, the guest's sh, would (its words, exit codes, messages and signals: "Differences", below), unless more of its commands run in the guest than on the host or its environment has `WEBPOD_HOST_SH=0`; esbuild, rollup, lightningcss and napi-rs addons (rolldown, @tailwindcss/oxide, oxc-*, unrs-resolver, @rspack/binding,...) run as their wasm builds, TypeScript 7's tsc as @typescript/typescript-wasip1-wasm (7.1) or @webpodjs/typescript-wasip1 (7.0); a wasm program (an executable WASI module, or a tool launcher whose command is one: WASI, below) is a wasi process, a Worker without node's lib; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through; a program that is nowhere (not on the host, and none of its `PATH`'s paths in the guest) is ENOENT, as node's spawn reports it |
@@ -226,8 +226,8 @@ a node option host mode does not know (on its command line or in `NODE_OPTIONS`)
 REPL, a script on stdin; `--version`, `--help` and `--completion-bash` print on the host, as node's
 do; `node --test` runs node:test's runner there, its test files as host children), a cwd or a script
 outside what host processes see (a script the read-only tree has as a link, `/usr/local/bin/yarn`, is what the
-guest's link leads to: corepack's shim after `corepack enable`), or a script a fallback table lists, and when
-the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
+guest's link leads to: corepack's shim after `corepack enable`), a script a fallback table lists, npm's and
+yarn's commands on their global packages (Known gaps), and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
 
 **Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`images/node-fast/shares`, its
 `build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and
@@ -588,6 +588,19 @@ The task that closes one updates this list when it is merged:
   not for the graph's modules evaluated after it, which see the import's store where node's see `other`.
 
 - Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
+- npm's and yarn 1's commands on their global packages run in the guest from their start: npm's with its global
+  switch (`-g`, `--global`, `--location=global`; `npm_config_global` or `npm_config_location` in its environment), but
+  those that print a path or a setting (`npm root -g`, `npm prefix -g`, `npm config get prefix -g`), and `npm link`;
+  yarn 1's `yarn global` (but `yarn global bin` and `dir`), `yarn link` and `yarn unlink`; started by the guest (the
+  shim) and by `pod.spawn`. Their packages are in the guest's `/usr/local`, npm's prefix (`lib/node_modules`, their bins
+  linked in `bin`; yarn's in `share/.config/yarn`), on the guest's root disk (its overlay on the pod's data disk), which
+  the page does not share: host processes see the image's there, a read-only copy of its npm, corepack and yarn 1. On
+  the host such an install failed with EROFS once npm had written its cache in `$HOME`, too late to run it again in the
+  guest (`npm i -g cowsay`: exit 226 after 4.4 s), and `npm ls -g` listed the image's packages, not what the guest had
+  installed. In the guest it takes the guest's node's time (Chromium: `npm i -g cowsay`, 41 packages, 3 min 51 s), and
+  so do the bins it installs, whose scripts host processes do not see (`cowsay hi` 12.8 s). A host process's own (an
+  npm script's `npm i -g`) still gets EROFS. Instead: `npx <package>` (from npm's cache in `$HOME`, on the host), the
+  project's own install (`npm i -D <package>`, then `npx <bin>` or a script), or a tool package (Tools (wpm), above).
 - After `corepack enable` in the guest, which links `yarn` and `yarnpkg` in `/usr/local/bin` to corepack's shims, the
   guest's `yarn` (a terminal's, its scripts') is corepack's on the host too (the shim follows the guest's link),
   but a host process that starts `yarn` or `yarnpkg` from `PATH` (an npm script's `yarn build`, a host `sh -c`'s) still
