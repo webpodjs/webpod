@@ -87,6 +87,9 @@ test("a packument goes into npm's cache gzipped and comes out as it was; 304s ke
   const cachePath = mkdtempSync(join(tmpdir(), "npm-patches-cache-"));
   const packument = { "pacote-req-type": "packument" };
   const get = async (fetch, path, o = {}) => (await fetch(base + path, { cachePath, retry: { retries: 0 }, ...o })).text();
+  // (this node is no WebKit host process: on as WEBPOD_NPM_PACKUMENT_GZIP=1 turns it on anywhere)
+  const was = process.env.WEBPOD_NPM_PACKUMENT_GZIP;
+  process.env.WEBPOD_NPM_PACKUMENT_GZIP = "1";
   try {
     // stored gzipped, under its key with " webpod-gzip"
     assert.equal(await get(mfh.patched, "/a", { headers: packument }), doc("a"));
@@ -114,6 +117,8 @@ test("a packument goes into npm's cache gzipped and comes out as it was; 304s ke
     assert.ok(tgz && !tgz.metadata.webpodGzip);
     assert.deepEqual(hits, ["/a", "/a revalidate", "/b", "/c.tgz"]);
   } finally {
+    if (was === undefined) delete process.env.WEBPOD_NPM_PACKUMENT_GZIP;
+    else process.env.WEBPOD_NPM_PACKUMENT_GZIP = was;
     server.close();
     mfh.done();
     rmSync(cachePath, { recursive: true, force: true });
@@ -135,8 +140,29 @@ test("this node's npm takes the patches, and the patched files load", async (t) 
     const req = createRequire(join(dir, "package.json"));
     const key = req(join(copy, "node_modules/make-fetch-happen/lib/cache/key.js"));
     const headers = (h) => ({ url: "https://registry.npmjs.org/nuxt", headers: new Map(Object.entries(h)) });
-    assert.equal(key(headers({ "pacote-req-type": "packument" })), "make-fetch-happen:request-cache:https://registry.npmjs.org/nuxt webpod-gzip");
-    assert.equal(key(headers({})), "make-fetch-happen:request-cache:https://registry.npmjs.org/nuxt");
+    const plain = "make-fetch-happen:request-cache:https://registry.npmjs.org/nuxt", gz = plain + " webpod-gzip";
+    const packument = () => key(headers({ "pacote-req-type": "packument" }));
+    const host = Symbol.for("webpod.host"), was = process.env.WEBPOD_NPM_PACKUMENT_GZIP;
+    try {
+      // by default on WebKit's host processes only
+      delete process.env.WEBPOD_NPM_PACKUMENT_GZIP;
+      assert.equal(packument(), plain);
+      for (const [webkit, want] of [[true, gz], [false, plain]]) {
+        Object.defineProperty(globalThis, host, { value: { webkit }, configurable: true });
+        assert.equal(packument(), want, "webkit " + webkit);
+      }
+      // =1 in any browser, =0 in none
+      process.env.WEBPOD_NPM_PACKUMENT_GZIP = "1";
+      assert.equal(packument(), gz);
+      Object.defineProperty(globalThis, host, { value: { webkit: true }, configurable: true });
+      process.env.WEBPOD_NPM_PACKUMENT_GZIP = "0";
+      assert.equal(packument(), plain);
+      assert.equal(key(headers({})), plain);
+    } finally {
+      delete globalThis[host];
+      if (was === undefined) delete process.env.WEBPOD_NPM_PACKUMENT_GZIP;
+      else process.env.WEBPOD_NPM_PACKUMENT_GZIP = was;
+    }
   } finally {
     rmSync(copy, { recursive: true, force: true });
   }

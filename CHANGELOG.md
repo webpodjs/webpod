@@ -80,11 +80,14 @@ every commit.
 - **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
   the lockfile's licenses and the libc of optional dependencies) and keeps every one in its cache, `$HOME/.npm`, the
   pod's, which counts in the origin's storage quota: nuxt's install wrote 576 MB of them beside 54 MB of tarballs and
-  its 211 MB `node_modules`, and filled WebKit's 1 GB (`docs/design/opfs-quota.md`). They are kept gzipped now (nuxt's:
-  78 MB, its cache 618 MB → 143), under cache keys of their own, which an npm without the change (the guest's) does not
-  read; installs, lockfiles, `--offline`, revalidation and `npm cache verify` are as they were.
-  `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does. npm's tree for host processes carries the change
-  (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`); the guest's npm is as it was.
+  its 211 MB `node_modules`, and filled WebKit's 1 GB (`docs/design/opfs-quota.md`). On WebKit (Safari, iOS, WebKit on
+  Linux), whose quota is the tight one, they are kept gzipped now, at level 1 (nuxt's: 91 MB, its cache 618 MB → 156),
+  under cache keys of their own, which an npm without the change (the guest's) does not read; installs, lockfiles,
+  `--offline`, revalidation and `npm cache verify` are as they were. Not in Chromium and Firefox by default: host
+  processes' gzip is JavaScript, and at level 6 (0.3.1-rc.0 and rc.1, every browser) it made nuxt's install 12.5 s
+  slower on Chromium. `WEBPOD_NPM_PACKUMENT_GZIP=1` keeps them gzipped in any browser, `=0` as npm does. npm's tree
+  for host processes carries the change (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`);
+  the guest's npm is as it was.
 
 - **WebKit: a new file of 16 MiB or more is written through a sync access handle**: 0.3.0 writes a new
   file to `createWritable` in one write of a Blob, a copy of the whole file that WebKit keeps in the page's process
