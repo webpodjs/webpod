@@ -4,8 +4,10 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.3.1 (2026-12-05)
 
+The summary, the highlights and the known issues are `docs/release-notes-0.3.1.md`; from 0.3.0 and back:
+`docs/upgrade-0.3.md`, "Workspace packs (opt-in, after 0.3.0)".
 ### Added
 
 - **Tool packages: pandoc**: `@webpodjs/tool-pandoc` 3.14.0 (`-wp.1`), pandoc 3.14 built from its tag for
