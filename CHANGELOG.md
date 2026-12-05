@@ -39,6 +39,12 @@ every commit.
 
 ### Changed
 
+- **Host processes: pnpm 12's wasm is compiled once a page**: @pnpm/wasm, which runs pnpm 12 on the host, read and compiled its 58 MB pnpm.wasm in every process that ran pnpm: 0.2 s to read it, and 0.1 s in Chromium,
+  0.5 s in WebKit to compile it. Host mode gives it the page's shared Module of that file (by its path, size and mtime),
+  as sharp's own build gets its own: `pnpm --version` took 0.68 s instead of 0.97 in Chromium, 0.81 s instead of
+  1.39 in WebKit, and an install whose store and lockfile have what it needs 1.6 s instead of 1.9 (Chromium), 1.9 s
+  instead of 2.6 (WebKit; a vite project of 14 packages, host-exec's harness). `WEBPOD_COMPAT=0`: as it was.
+
 - **Host processes: sharp's own wasm build is compiled once a page**: sharp 0.33 and later load
   `@img/sharp-wasm32`, whose glue read and compiled its 9–11 MB module in every process that loaded sharp (and on WebKit
   rewrote its waits there). Host mode gives it the page's shared Module of that file (by its path, size and mtime), as it

@@ -24,6 +24,14 @@ impls.process_methods = (ctx, b, ref) => {
   const out = base(ctx, b, ref);
   // For impl-worker.js: an emscripten glue's own Module (host.emGlue), the page's shared one.
   ctx.wasmModuleOf = (path, read, hook) => wasmModuleOf(ctx, path, read, "", hook);
+  // For an ES module compat.js's ESM_COMPAT edits (@pnpm/wasm's runtime): the page's shared Module of the file, or
+  // undefined (it compiles it itself then).
+  globalThis[Symbol.for("webpod.wasm.module")] = (file) => {
+    try {
+      const path = ctx.requireBuiltin("path").resolve(String(file));
+      return wasmModuleOf(ctx, path, () => { const fd = ctx.host.vfs.open(path, 0, 0); try { return ctx.host.vfs.readAll(fd); } finally { ctx.host.vfs.close(fd); } });
+    } catch (e) { ctx.host.trace?.("wasm-module", file + ": " + (e?.message ?? e)); return undefined; }
+  };
   const Module = () => ctx.requireBuiltin("internal/modules/cjs/loader").Module;
   const vfs = ctx.host.vfs;
   const td = new TextDecoder();

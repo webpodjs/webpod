@@ -422,6 +422,24 @@ export const MODULE_COMPAT = [
   { test: /\/yoga-layout-prebuilt\/yoga-layout\/build\/Release\/nbind\.js$/, from: 'var TOTAL_MEMORY = Module["TOTAL_MEMORY"] || 134217728;', to: 'var TOTAL_MEMORY = Module["TOTAL_MEMORY"] || 33554432;' },
 ];
 
+// ES modules loaded with an edit (impl-esm.js textOf), as MODULE_COMPAT's: test on the module's path, from replaced
+// by to. (A module of 64 KB and more is kept rewritten in the rewrite cache, by its file: an edit of one goes with a
+// new ESM_REWRITE_VERSION.) Not with WEBPOD_COMPAT=0.
+// @pnpm/wasm (pnpm 12 in host mode): its runtime reads and compiles its 58 MB pnpm.wasm in every process that
+//     runs pnpm, 0.2 s to read it and 0.1 s (Chromium) to 0.5 s (WebKit) to compile it, a third of a pnpm install's
+// time when the store has what it needs. It gets the page's shared Module of that file instead
+//     (webpod.wasm.module: impl-napi.js wasmModuleOf, by its path, size and mtime), as sharp's own build does (#231).
+export const ESM_COMPAT = [
+  { test: /\/@pnpm\/wasm(?:@[^/]*)?\/dist\/run\.mjs$/, from: "const module = await WebAssembly.compile(await readFile(file))", to: "const module = await (globalThis[Symbol.for(\"webpod.wasm.module\")]?.(file) ?? WebAssembly.compile(await readFile(file)))" },
+];
+
+/** An ES module's source with ESM_COMPAT's edit of it (path: its file's; env: the process's). */
+export function esmCompat(path, text, env) {
+  if (env?.WEBPOD_COMPAT === "0") return text;
+  for (const m of ESM_COMPAT) if (m.test.test(path) && text.includes(m.from)) return text.replace(m.from, m.to);
+  return text;
+}
+
 /** A CommonJS module's source with MODULE_COMPAT's edit of it (filename: its real path; env: the process's). */
 export function moduleCompat(filename, content, env) {
   if (typeof filename !== "string" || env?.WEBPOD_COMPAT === "0") return content;

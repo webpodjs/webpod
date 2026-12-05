@@ -145,7 +145,7 @@ Object.assign(impls, {
       if (evals.has(url)) return evals.get(url);
       const r = hooked() ? hookedLoad(url) : null;
       if (r?.source != null) return TS_FORMATS.has(r.format) ? stripped(url, r.source) : r.source;
-      const path = fileURLToPath(url), src = readText(path);
+      const path = fileURLToPath(url), src = esmCompat(path, readText(path), ctx.host?.env);
       return isTsPath(path) && TS_FORMATS.has(r?.format ?? formatOf(url)) ? stripped(url, src) : src;
     };
     // node --watch's child (WATCH_REPORT_DEPENDENCIES, with an IPC channel): each ES module file it loads, as node's ESM
