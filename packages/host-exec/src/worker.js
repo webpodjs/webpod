@@ -269,8 +269,12 @@ async function boot(m) {
     }
     outSent = (outSent + n) | 0;
   };
+  // fds 0 to 2 that are files: a detached child's stdio of its parent's files, which it opened again (start's files).
+  const fileFds = new Set();
   host.write = (fd, s) => {
     host.effects = true;
+    // (fd 1 or 2 a file: there)
+    if (fileFds.has(fd)) { const b = typeof s === "string" ? te.encode(s) : s; try { host.vfs.writeBehind(fd, b, 0, b.length, -1); } catch {} return; }
     // A copy of its own (a node Buffer's slice() is a view, often of the shared pool): its buffer is transferred.
     const data = typeof s === "string" ? te.encode(s) : copyBytes(s);
     waitOut(data.length);
@@ -462,11 +466,27 @@ async function boot(m) {
   // guest shim's fds) is a TTY (impl-tty.js) instead.
   host.tty = [false, false, false];
   host.winsize = { cols: 0, rows: 0 };
-  host.handleType = (fd) => (fd <= 2 && host.tty[fd] ? "TTY" : fd === 1 || fd === 2 || fdPipes.has(fd) ? "PIPE" : undefined);
+  host.handleType = (fd) => (fd <= 2 && host.tty[fd] ? "TTY" : fileFds.has(fd) ? "FILE" : fd === 1 || fd === 2 || fdPipes.has(fd) ? "PIPE" : undefined);
   // fds 3 and up a parent gave this process (spawn's stdio): each a pipe both ways, as libuv's socketpair: what the
   // owner writes comes in a pipe of its own (fdPipes: fd -> PipeReader), what this process writes goes out as its out
   // messages with that fd, and its end (a socket's shutdown, its close) is the owner's EOF (fd-end).
   const fdPipes = new Map(), fdEnded = new Set();
+  // What one of this process's fds is to a child's stdio (impl-proc.js): "own" (0 to 2, a pipe its parent gave
+  // it), "null" (/dev/null's), "file" (a regular file's); else undefined.
+  host.fdKind = (fd) => {
+    if ((fd >= 0 && fd <= 2) || fdPipes.has(fd)) return "own";
+    if (!host.vfs.fds.has(fd)) return undefined;
+    try {
+      const st = host.vfs.fstat(fd), type = st.mode & 0o170000;
+      return type === 0o020000 && st.rdev === 0x103 ? "null" : type === 0o100000 ? "file" : undefined;
+    } catch { return undefined; }
+  };
+  // What a child wrote to one of this process's fds (its stdio's { fd }): out as this process's own, else into the file at
+  // its offset.
+  host.writeFd = (fd, data) => {
+    if (fd <= 2 || fdPipes.has(fd)) return host.write(fd, data);
+    try { host.vfs.writeBehind(fd, data, 0, data.length, -1); } catch {}
+  };
   host.fdIn = (fd) => fdPipes.get(fd)?.sab ?? null;
   host.fdBlocked = (fd) => { const p = fdPipes.get(fd); return !!p && p.available() === 0 && !p.closed(); };
   host.readFd = (fd, buf) => fdPipes.get(fd)?.read(buf, true) ?? 0;
@@ -557,7 +577,7 @@ async function boot(m) {
   const devFd = (fd) => host.vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
-    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && (a[0] <= 2 || devFd(a[0])))) host.effects = true; return r; };
+    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && ((a[0] <= 2 && !fileFds.has(a[0])) || devFd(a[0])))) host.effects = true; return r; };
   }
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
@@ -823,6 +843,49 @@ async function boot(m) {
     host.trace("spawn-enoent", o.file);
     return true;
   };
+  // A child's stdio of one of this process's files: what the child writes there this
+  // process writes into the file at its offset, through a dup of the fd (the child's, as natively: this process may close
+  // its own meanwhile); its stdin is the file from the offset on, fed to its pipe (feed), the offset where the feed got
+  // to once it ends. A detached node child opens the files again itself (it goes on once this process is gone): at the
+  // offset, O_APPEND as the fd is, one open file for the same fd at two of its fds (files: start's, of: that other fd);
+  // what this process writes there is a fallback's note. A detached guest or wasm child with them is unsupported here
+  // (the process runs in the guest, as before). null: no files; else their dups, the feed, a detached child's files.
+  const FEED_CHUNK = 1 << 16;
+  const fileStdio = (o, r) => {
+    // (and a detached node child's inherit of this process's own fd 0 to 2 that is a file: a detached child's)
+    const direct = !!o.detached && r.kind === "node";
+    const given = [0, 1, 2].filter((k) => o.stdio[k] && typeof o.stdio[k] === "object" && host.fdKind(o.stdio[k].fd) === "file");
+    const at = [0, 1, 2].filter((k) => given.includes(k) || (direct && o.stdio[k] === "inherit" && fileFds.has(k)));
+    if (!at.length) return null;
+    if (o.detached && !direct && r.kind !== "answer") throw unsupported("a detached child's stdio of a file (spawn's stdio) where it runs " + (r.kind === "guest" ? "in the guest (" + (r.reason ?? r.argv[0]) + ")" : "as wasm"));
+    const held = { dups: [], feed: null, files: direct ? [] : null }, from = new Map();
+    for (const k of at) {
+      const fd = given.includes(k) ? o.stdio[k].fd : k;
+      // (one open file at two fds, the same fd's or a dup's: one in the child too)
+      const same = host.vfs.fds.get(fd);
+      if (direct && from.has(same)) held.files.push({ fd: k, of: from.get(same) });
+      else if (direct) {
+        const again = host.vfs.reopen(fd), pos = host.vfs.tell(fd);
+        if (!again || pos === null) throw unsupported("a detached child's stdio of a file that cannot be opened again");
+        held.files.push({ fd: k, path: again.path, flags: again.flags, pos });
+        from.set(same, k);
+      }
+      const dup = host.vfs.dup(fd);
+      held.dups.push(dup);
+      if (k > 0) o.stdio[k] = { fd: dup };
+      else {
+        held.feed = { fd: dup, start: host.vfs.tell(dup) ?? 0, at: null };
+        o.stdio[0] = direct ? "ignore" : "pipe";
+      }
+    }
+    return held;
+  };
+  // Once the child is done: the feed's offset, the dups closed.
+  const dropFiles = (held) => {
+    if (!held) return;
+    if (held.feed && held.feed.at !== null) { try { host.vfs.seek(held.feed.fd, held.feed.at); } catch {} }
+    for (const d of held.dups) { try { host.vfs.close(d); } catch {} }
+  };
   host.spawn = (o, ev) => {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
@@ -836,6 +899,7 @@ async function boot(m) {
     if (ipcFd >= 0 && guest) throw unsupported("an IPC channel (fork, stdio 'ipc') to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
     // Nor fds above 2 (the agent's spawn has stdin, stdout and stderr): the same.
     if (guest && o.stdio.some((x, i) => i > 2 && x !== "ignore" && x !== "ipc" && x != null)) throw unsupported("stdio fds 3 and up (spawn's stdio) to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
+    const held = fileStdio(o, r);
     host.effects = true;
     const pid = newPid();
     let chan = new HostMessageChannel();
@@ -854,6 +918,7 @@ async function boot(m) {
       if (exited) return;
       exited = true;
       for (const r of stdinWaits.splice(0)) r();
+      dropFiles(held);
       children.delete(pid);
       childEnds.delete(pid);
       o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") endOf(fd); });
@@ -881,8 +946,41 @@ async function boot(m) {
       const x = o.stdio[fd];
       if (x === "pipe") { if (!ended.has(fd)) ev.ondata(fd, data, took); else took(data.length); }
       else if (x === "inherit") { host.write(fd, data); took(data.length); }
-      else if (x && typeof x === "object") { host.write(x.fd, data); took(data.length); }
+      else if (x && typeof x === "object") { host.writeFd(x.fd, data); took(data.length); }
       else took(data.length);
+    };
+    // fd 0's writes (the program's, a file's feed) and its end.
+    const toStdin = (copy) => {
+      if (guest) {
+        chan.port1.postMessage({ type: "stdin", data: copy, ...(stdinAcks ? { ack: true } : {}) }, [copy.buffer]);
+        return stdinAcks ? new Promise((r) => stdinWaits.push(r)) : null;
+      }
+      return stdin ? (writes = writes.then(() => stdin.write(copy))) : null;
+    };
+    const endStdin = () => {
+      endedStdin = true;
+      if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close());
+    };
+    // A file's feed (fileStdio's): from its offset on, a chunk at a time, each once there is room for it in a host
+    // child's pipe (one that no longer reads holds no write of this process's), once the controller took the last for a
+    // guest child (its acks; else on a later turn); a rerun's from the offset again (feeds: the current one).
+    let feeds = 0;
+    const feed = () => {
+      const f = held.feed, n = ++feeds;
+      f.at = f.start;
+      (async () => {
+        for (;;) {
+          while (!guest && stdin && stdin.free() < FEED_CHUNK && !exited && n === feeds) await new Promise((r) => hostSetTimeout(r, 10));
+          if (exited || n !== feeds) return;
+          const b = new Uint8Array(FEED_CHUNK);
+          let k = 0;
+          try { k = host.vfs.read(f.fd, b, 0, b.length, f.at); } catch {}
+          if (!k) break;
+          f.at += k;
+          await (toStdin(b.slice(0, k)) ?? new Promise((r) => hostSetTimeout(r, 0)));
+        }
+        if (n === feeds && !exited) { endStdin(); try { host.vfs.seek(f.fd, f.at); } catch {} }
+      })();
     };
     const listen = () => {
       chan.port1.onmessage = ({ data: x }) => {
@@ -917,15 +1015,19 @@ async function boot(m) {
         chan = new HostMessageChannel();
         listen();
         credit = null;
+        // (a detached one's files: this process writes them now, feeds its stdin)
+        if (held?.feed) o.stdio[0] = "pipe";
         hostPost({ type: "spawn", ...spec(o, { kind: "guest", argv: o.args, reason: x.reason }, pid), outAcks: true, port: chan.port2 }, [chan.port2]);
-        if (endedStdin) chan.port1.postMessage({ type: "stdin-end" });
+        if (held?.feed) { endedStdin = false; feed(); }
+        else if (endedStdin) chan.port1.postMessage({ type: "stdin-end" });
         return;
       }
       out(2, te.encode("webpod: " + x.reason + "; this program needs regular node (WEBPOD_NODE=guest)\n"));
       finish(70, null);
     };
     listen();
-    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), ...(extra.length ? { fds: extra.map(({ fd, sab }) => ({ fd, sab })) } : {}), ...(credit ? { outCredit: credit } : { outAcks: true }), stdin: sab, port: chan.port2 }, [chan.port2]);
+    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), ...(extra.length ? { fds: extra.map(({ fd, sab }) => ({ fd, sab })) } : {}), ...(held?.files ? { files: held.files } : {}), ...(credit ? { outCredit: credit } : { outAcks: true }), stdin: sab, port: chan.port2 }, [chan.port2]);
+    if (held?.feed && !held.files) feed();
     // A host child with a handler for the signal (its "signals") takes it there (watch mode's SIGTERM, a server's
     // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
@@ -950,16 +1052,11 @@ async function boot(m) {
         wroteStdin = true;
         const copy = copyBytes(b);
         if (fd > 2) { const p = fdWriters.get(fd); if (p) return (p.chain = p.chain.then(() => p.w.write(copy))); return null; }
-        if (guest) {
-          chan.port1.postMessage({ type: "stdin", data: copy, ...(stdinAcks ? { ack: true } : {}) }, [copy.buffer]);
-          return stdinAcks ? new Promise((r) => stdinWaits.push(r)) : null;
-        }
-        return stdin ? (writes = writes.then(() => stdin.write(copy))) : null;
+        return toStdin(copy);
       },
       end: (fd = 0) => {
         if (fd > 2) { const p = fdWriters.get(fd); if (p) p.chain = p.chain.then(() => p.w.close()); return; }
-        endedStdin = true;
-        if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close());
+        endStdin();
       },
       // This process closed its end of the child's pipe at fd 3 and up: the child's writes there fail with EPIPE.
       closed: (fd) => { if (fd > 2 && fdWriters.has(fd)) chan.port1.postMessage({ type: "fd-closed", fd }); },
@@ -971,10 +1068,12 @@ async function boot(m) {
   const children = new Map(), childEnds = new Map();
   // A child the route answers itself (kind "answer": its stdout, exit 0), on later turns as a child's events come.
   const answered = (o, r, ev) => {
+    const held = fileStdio(o, r);
     host.effects = true;
     const pid = newPid(), out = te.encode(r.stdout ?? "");
     hostSetTimeout(() => {
-      if (out.length && o.stdio[1] === "pipe") ev.ondata(1, out); else if (out.length && o.stdio[1] === "inherit") host.write(1, out); else if (out.length && o.stdio[1]?.fd) host.write(o.stdio[1].fd, out);
+      if (out.length && o.stdio[1] === "pipe") ev.ondata(1, out); else if (out.length && o.stdio[1] === "inherit") host.write(1, out); else if (out.length && o.stdio[1]?.fd) host.writeFd(o.stdio[1].fd, out);
+      dropFiles(held);
       o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") ev.onend(fd); });
       ev.onexit(0, null);
     }, 0);
@@ -988,8 +1087,25 @@ async function boot(m) {
     if (nowhere(o, r)) return { pid: 0, status: null, signal: null, output: null, error: -2 };
     if (r.kind === "answer") {
       const out = te.encode(r.stdout ?? "");
-      if (o.stdio[1] === "inherit" || o.stdio[1]?.fd) host.write(o.stdio[1]?.fd ?? 1, out);
+      if (o.stdio[1] === "inherit" || o.stdio[1]?.fd) host.writeFd(o.stdio[1]?.fd ?? 1, out);
       return { pid: newPid(), status: 0, signal: null, output: [null, o.stdio[1] === "pipe" ? out : null, o.stdio[2] === "pipe" ? new Uint8Array(0) : null], error: undefined };
+    }
+    // stdin one of this process's files: the file from its offset on as the input (spawnSync's own input is not
+    // used then, as node's), the offset at its end (a child's that read it all).
+    if (o.stdio[0]?.fd !== undefined) {
+      const parts = [];
+      for (;;) {
+        const b = new Uint8Array(FEED_CHUNK);
+        let n = 0;
+        try { n = host.vfs.read(o.stdio[0].fd, b, 0, b.length, -1); } catch {}
+        if (!n) break;
+        parts.push(b.subarray(0, n));
+      }
+      const all = new Uint8Array(parts.reduce((t, x) => t + x.length, 0));
+      let at = 0;
+      for (const x of parts) { all.set(x, at); at += x.length; }
+      o.input = all;
+      o.stdio[0] = "pipe";
     }
     const pid = newPid(), ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
@@ -1002,7 +1118,7 @@ async function boot(m) {
     const jl = dv.getUint32(8, true), res = JSON.parse(td.decode(u8.slice(4, 4 + jl)));
     const output = [null, o.stdio[1] === "pipe" ? [] : null, o.stdio[2] === "pipe" ? [] : null];
     let off = 4 + jl;
-    for (const [k, n] of res.segs) { const b = u8.slice(off, off + n); off += n; if (k > 0) output[k].push(b); else host.write(-k, b); }
+    for (const [k, n] of res.segs) { const b = u8.slice(off, off + n); off += n; if (k > 0) output[k].push(b); else host.writeFd(-k, b); }
     const cat = (l) => { if (!l) return null; const b = new Uint8Array(l.reduce((t, x) => t + x.length, 0)); let p = 0; for (const x of l) { b.set(x, p); p += x.length; } return b; };
     return { pid: res.pid, status: res.status, signal: res.signal, output: output.map(cat), error: res.error };
   };
@@ -1265,6 +1381,20 @@ async function boot(m) {
       p.sab = sab;
       fdPipes.set(fd, p);
       host.vfs.fds.set(fd, { v: stdio, inner: fd });
+    }
+    // A detached child's stdio of its parent's files: opened again here, at the parent's
+    // offset (O_APPEND as its fd), before the program starts; one open file for the same fd of the parent's (of). Not a
+    // side effect (a fallback runs it again in the guest). One that cannot be opened again stays the parent's (which
+    // writes the file while it is there).
+    for (const x of Array.isArray(s.files) ? s.files : []) {
+      try {
+        if (x.of !== undefined) { if (fileFds.has(x.of)) { host.vfs.dup(x.of, x.fd); fileFds.add(x.fd); } continue; }
+        const v = open.call(host.vfs, x.path, x.flags, 0o666);
+        if (!(x.flags & 0o2000)) host.vfs.seek(v, x.pos);
+        host.vfs.dup(v, x.fd);
+        host.vfs.close(v);
+        fileFds.add(x.fd);
+      } catch (e) { host.trace("stdio-file", x.fd + " " + x.path + ": " + (e?.code ?? e)); }
     }
     // The Worker's globals that are accessors on its prototypes become the global's own, as a global of its own would
     // be in node: a getter only (self, location, name, ...) an ordinary global the program may replace or delete

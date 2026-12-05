@@ -48,8 +48,25 @@ export interface HostSession extends HostSessionRef {
   close(): void;
 }
 
-/** A child's fd 0, 1 or 2: { fd } its fd 1 or 2 to its parent's other one, out as that one's (spawn's stdio [.., .., 1]). */
+/**
+ * A child's fd 0, 1 or 2: { fd } its fd 1 or 2 to its parent's other one, out as that one's (spawn's stdio [.., .., 1]),
+ * or to one of the parent's files, which the parent writes (a spawnSync child's output at that
+ * fd: written there once it ended).
+ */
 export type Stdio = "pipe" | "inherit" | "ignore" | { fd: number };
+
+/**
+ * A detached child's fd 0, 1 or 2 that is its parent's file: opened again at its start (it goes
+ * on once the parent is gone, which wrote the file otherwise): `path` with `flags` (its access, O_APPEND), at `pos`
+ * unless it appends; or the same open file as its fd `of` (the same fd of the parent's).
+ */
+export interface StdioFile {
+  fd: number;
+  path?: string;
+  flags?: number;
+  pos?: number;
+  of?: number;
+}
 
 export const PROTOCOL = 1;
 
@@ -123,6 +140,8 @@ export interface StartMessage {
   ipc?: number;
   /** A child's fds 3 and up (spawn's stdio): what it writes there goes to `port` as out messages with that fd. */
   fds?: FdPipe[];
+  /** A detached child's fds 0 to 2 that are its parent's files: it opens them again. */
+  files?: StdioFile[];
   /** The guest shim's processes: which of fds 0-2 are terminals, and its size. */
   tty?: [boolean, boolean, boolean];
   size?: { cols: number; rows: number };
@@ -192,6 +211,8 @@ export interface ChildSpec {
   ipc?: number;
   /** node children: fds 3 and up (spawn's stdio), each with the pipe of what comes in on it (see FdPipe). */
   fds?: FdPipe[];
+  /** detached node children: fds 0 to 2 that are the parent's files, which the child opens again (StartMessage.files). */
+  files?: StdioFile[];
   /** wasi children: the module's path. */
   wasm?: string;
   /** wasi children: the memory their tool's manifest declares, and what they are (its reserve's words). */

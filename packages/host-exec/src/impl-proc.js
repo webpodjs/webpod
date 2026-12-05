@@ -217,15 +217,19 @@ Object.assign(impls, {
         const own = (fd) => fd >= 0 && (fd <= 2 || ctx.host.handleType?.(fd) === "PIPE");
         const fdOf = (s) => (s.type === "inherit" || s.type === "fd" ? s.fd : s.type === "wrap" && s.handle?.stdio ? s.handle.fdNo : -1);
         // fd 1 or 2 of the child to another of this process's (an fd number, a stream: [.., .., 1], 2>&1's), as an fd
-        // above 2.
+        // above 2. fd 0 to 2 to one of this process's files (an fd number, a stream on it: a log file's), { fd }:
+        // this process writes what the child writes there, its stdin from it (worker.js host.spawn); /dev/null's is
+        // ignore.
+        const kind = (s) => (s.type === "fd" && s.fd > 2 ? ctx.host.fdKind?.(s.fd) : undefined);
         const stdio = (options.stdio ?? []).map((s, i) => (s.ipc ? "ipc" : s.type === "pipe" || s.type === "overlapped" ? "pipe" : s.type === "ignore" ? "ignore"
           : i > 2 ? (s.type === "inherit" && !own(i) ? "ignore" : own(fdOf(s)) ? { fd: fdOf(s) } : null)
+          : kind(s) === "null" ? "ignore" : kind(s) === "file" ? { fd: s.fd }
           : s.type === "inherit" || fdOf(s) === i ? "inherit"
           : i > 0 && fdOf(s) > 0 && own(fdOf(s)) ? { fd: fdOf(s) }
           : s.type === "fd" && s.fd <= 2 ? "inherit" : null));
         const pipes = (options.stdio ?? []).map((s) => (s.type === "pipe" && !s.ipc ? s.handle : null));
         const ipc = (options.stdio ?? []).find((s) => s.ipc)?.handle ?? null;
-        if (stdio.includes(null)) throw ctx.unsupported?.("child process stdio of this kind (a stream or fd that is not this process's stdio)") ?? new Error("unsupported child stdio");
+        if (stdio.includes(null)) throw ctx.unsupported?.("child process stdio of this kind (a stream or fd that is not this process's stdio, a file or /dev/null)") ?? new Error("unsupported child stdio");
         const child = host().spawn({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env: env(options.envPairs), stdio, detached: !!options.detached }, {
           // (took: what the child is told this process took, once the program has it)
           ondata: (fd, bytes, took) => ctx.loop.callback(() => (pipes[fd] ? pipes[fd].deliver(bytes, took) : took?.(bytes.length))),
@@ -264,10 +268,12 @@ Object.assign(impls, {
       for (const p of options.envPairs ?? []) { const i = p.indexOf("="); if (i > 0) env[p.slice(0, i)] = p.slice(i + 1); }
       if ((options.stdio ?? []).some((s, i) => i > 2 && s.type !== "ignore")) throw ctx.unsupported?.("spawnSync with stdio fds 3 and up") ?? new Error("unsupported child stdio");
       // (fd 1 or 2 of the child to another of this process's, the other one or a pipe its parent gave it: { fd };
-      // another fd, a file's, unsupported, as spawn's)
+      // fd 0 to 2 to one of its files, { fd }, /dev/null's ignore, as spawn's)
       const other = (s, i) => i > 0 && s.type === "fd" && s.fd !== i && (s.fd === 1 || s.fd === 2 || (s.fd > 2 && ctx.host.handleType?.(s.fd) === "PIPE"));
-      const stdio = (options.stdio ?? []).map((s, i) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : s.type !== "fd" || s.fd === i ? "inherit" : other(s, i) ? { fd: s.fd } : s.fd <= 2 ? "inherit" : null));
-      if (stdio.includes(null)) throw ctx.unsupported?.("spawnSync's stdio of an fd that is not this process's stdio (a file's)") ?? new Error("unsupported child stdio");
+      const kind = (s) => (s.type === "fd" && s.fd > 2 ? ctx.host.fdKind?.(s.fd) : undefined);
+      const stdio = (options.stdio ?? []).map((s, i) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : s.type !== "fd" || s.fd === i ? "inherit"
+        : kind(s) === "null" ? "ignore" : kind(s) === "file" ? { fd: s.fd } : other(s, i) ? { fd: s.fd } : s.fd <= 2 ? "inherit" : null));
+      if (stdio.includes(null)) throw ctx.unsupported?.("spawnSync's stdio of an fd that is not this process's stdio, a file or /dev/null (a directory's, another device's)") ?? new Error("unsupported child stdio");
       const input = options.stdio?.[0]?.input;
       const r = ctx.host.spawnSync({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env, stdio, input, timeout: options.timeout, maxBuffer: options.maxBuffer, killSignal: options.killSignal });
       const Buffer = ctx.requireBuiltin("buffer").Buffer;

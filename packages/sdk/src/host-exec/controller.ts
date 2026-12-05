@@ -1707,6 +1707,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
+        ...(spec.files ? { files: spec.files } : {}),
         ...(spec.detached ? { detached: true } : {}),
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
