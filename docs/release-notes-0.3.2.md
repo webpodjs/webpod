@@ -2,7 +2,7 @@
 
 > DRAFT: the GitHub release's
 > summary and its known issues, against 0.3.1; everything is in `CHANGELOG.md`'s "v0.3.2" section
-> (`scripts/release/changelog.mjs`). [TODO] marks what needs the gate's numbers. Pods of 0.3.1 open on 0.3.2 and
+> (`scripts/release/changelog.mjs`). [TODO] marks what waits for rc.3. Pods of 0.3.1 open on 0.3.2 and
 > back (0.3.1 reads packs, which Safari, iOS and Firefox now make by default; going back, host processes' npm finds
 > none of the packuments 0.3.2 kept as zstd, and fetches them again). **To go back to 0.3.0 or earlier, ship
 > `workspace: { packs: false }` first**, also when the app never set it (`docs/upgrade-0.3.md`).
@@ -231,8 +231,7 @@ The other packages are 0.3.1's. `docs/tools.md`.
 - **`npm i -g` runs in the guest**, slowly (`npm i -g cowsay` 3 min 51 s in Chromium), and the bins it installs run
   in the guest's node: `npx`, the project's own install or a tool package are faster (`docs/host-exec.md`, Known gaps).
 - [: unless fixed in 0.3.2] **Firefox: nuxt's dev server in host mode at times serves no first page** after
-  `Ready` (one run in four on 0.3.2-rc.2, without load; 0.3.1 too). A reload of the dev server (`npm run dev` again)
-  gets it.
+  `Ready` (one run in four on 0.3.2-rc.2, without load; 0.3.1 too); starting it again usually does.
 - **`corepack enable` runs in the guest** (about 20 s), as it writes the image's `/usr/local/bin`.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
