@@ -15,7 +15,7 @@
 //   SHELL_RUNNER: the runner's source, node -e SHELL_RUNNER -- <script>: the plan made again there from its environment,
 //     where NODE_<x> is WEBPOD_SH_NODE_<x> (none of node's variables for the runner itself; its commands get them
 //     back). A host process has it as globalThis[Symbol.for("webpod.host")].shell (worker.js): the route's argv is
-//     node -e SHELL_EVAL -- <script>, no source, no environment
+//     node -e SHELL_EVAL -- <script>, no source, no environment (SHELL_EVAL: that source, or in a guest node the guest's sh)
 //
 // The subset: lists (; and newlines) of and-or lists (&& ||) of simple commands. A command: assignments, then words
 // and redirections (> >> < with a file, 2>&1 1>&2, /dev/null); a word: plain characters, '...', "..." (with \$ \" \\
@@ -494,4 +494,14 @@ export const SHELL_RUNNER = [
   ...Object.entries({ RESERVED, OWN, ASH, SPECIAL }).map(([k, v]) => "const " + k + " = new Set(" + JSON.stringify([...v]) + ");"),
   lex.toString(), shellPlan.toString(), shellRunner.toString(), shellMain.toString(), "shellMain();",
 ].join("\n");
-export const SHELL_EVAL = 'eval(globalThis[Symbol.for("webpod.host")].shell)';
+// What the route's node -e runs: the runner's source, its Worker's; in a node that is no host process (the controller
+// runs a host process again in the guest when it falls back) the guest's sh runs the script, in its environment.
+function shellEval() {
+  const host = globalThis[Symbol.for("webpod.host")];
+  if (host && host.shell) return eval(host.shell);
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("NODE_")) env[k.startsWith("WEBPOD_SH_NODE_") ? k.slice(10) : k] = v;
+  const c = require("child_process").spawn("/bin/sh", ["-c", process.argv[process.argv.length - 1]], { stdio: "inherit", env });
+  c.on("close", (code, sig) => (sig ? process.kill(process.pid, sig) : process.exit(code)));
+}
+export const SHELL_EVAL = "(" + shellEval.toString() + ")()";

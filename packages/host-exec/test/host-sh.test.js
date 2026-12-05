@@ -129,6 +129,10 @@ test("the runner: node's variables its commands', a script it has no plan for th
     assert.deepEqual(await sh("node -p process.env.NODE_ENV && node -p 'process.env.NODE_DEBUG + \" \" + process.env.WEBPOD_SH_NODE_ENV'"), [0, null, "preloaded\nproduction\npreloaded\nundefined undefined\n", ""]);
     // (as a host process's runner never is: its route had a plan)
     assert.deepEqual(await sh("echo a | tr a b"), [0, null, "b\n", ""]);
+    // the route's node -e in a node that is no host process (the controller's rerun in the guest): the guest's sh
+    const ev = (script) => run(process.execPath, ["-e", SHELL_EVAL, "--", script], dir, env);
+    assert.deepEqual(await ev("echo $NODE_ENV; exit 3"), [3, null, "production\n", ""]);
+    assert.deepEqual(await ev("kill -TERM $$"), [null, "SIGTERM", "", ""]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
