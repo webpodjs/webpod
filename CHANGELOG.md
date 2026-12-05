@@ -83,7 +83,11 @@ every commit.
 
 - **WebKit: an object of a power of two of 1 MiB or more that a sync access handle creates costs its size**: it is truncated to a byte less before its write, which WebKit charges its size instead of twice (the next power
   of two above its last byte: a 16 MiB file 16 MiB, was 32). iOS 18's objects, which all get a sync access handle, and
-  those on WebKit whose bytes kept changing while `createWritable` wrote them.
+  those on WebKit whose bytes kept changing while `createWritable` wrote them. The candidates rc.0 to rc.2 also wrote
+  every new file of 16 MiB or more through a sync access handle, not in one `Blob` (whose copy WebKit's network process
+  holds a while: 352 MB at its peak for 100 MiB); not 0.3.1's: WebKit charges such a file the next power of two of the
+  quota whatever it is truncated to (180 MiB: 256), which failed electron's install on WebKit's 1 GB. The network
+  process's copy is 0.3.2's to look at again.
 
 ### Fixed
 
