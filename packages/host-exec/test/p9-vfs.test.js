@@ -81,3 +81,22 @@ test("close: the fd's writes on their way reach the server before close returns,
   assert.equal(read(b, d + "/g"), "x");
 });
 
+
+test("read-ahead: a read-only open of what the caches say is no regular file reads nothing ahead", { skip }, () => {
+  const gen = new Int32Array(new SharedArrayBuffer(4)), serve = session(() => {}, () => {});
+  let reads = 0;
+  const count = (msg) => { if (msg[4] === 116) reads++; return serve(msg.slice()).slice(); };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); cb?.(count(msg)); } };
+  const v = new P9Vfs({ call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), gen, msize: 65536 });
+  const d = "/workspace/ahead-kinds";
+  v.mkdir(d);
+  write(v, d + "/f", "x");
+  v.mknod(d + "/fifo", 0o010644, 0);
+  v.mkdir(d + "/sub");
+  const opened = (p) => { const r0 = reads, fd = v.open(p, 0); v.close(fd); return reads - r0; };
+  assert.equal(opened(d + "/f"), 1, "a file: its first bytes with the open");
+  v.stat(d + "/fifo", true);
+  assert.equal(opened(d + "/fifo"), 0, "a FIFO its stat says it is");
+  assert.equal(opened(d + "/sub"), 0, "a directory this client made");
+});
+

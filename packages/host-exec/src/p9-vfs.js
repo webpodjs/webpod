@@ -469,6 +469,18 @@ export class P9Vfs {
     f.ahead = null;
     this.aheads.delete(fd);
   }
+  /**
+   * What the caches say path is not: a regular file (its directory listing's kind, or its stat): a read-only open of it
+   * reads nothing ahead (a directory, a FIFO or a device node, which webpod-fs reads as empty anyway).
+   */
+  knownNotFile(path) {
+    const key = this.keyOf(path);
+    if (key === null) return true;
+    const i = key.lastIndexOf("/"), kind = this.kinds.get(i < 0 ? "" : key.slice(0, i))?.get(key.slice(i + 1));
+    if (kind !== undefined) return kind !== "file";
+    const st = this.stats.get(key + "\0" + 1)?.st;
+    return !!st && (st.mode & S_IFMT) !== S_IFREG;
+  }
   /** WASI's path_open for reading: open(), which reads ahead for every read-only open now. */
   openAhead(path, flags) { return this.open(path, flags); }
   /** An fd's read-ahead while it is current: nobody else changed the tree since, nor this client the file. */
@@ -680,7 +692,7 @@ export class P9Vfs {
     // WASI on node's fs): a Tgetattr and a Tread of up to AHEAD bytes on its fid go with the open's, for the first fstat
     // and the reads within them (keepAhead, read, fstat).
     let ahead = null;
-    if (!after && this.post && this.gen && !(flags & (O.ACCMODE | O.CREAT | O.TRUNC | O.DIRECTORY))) {
+    if (!after && this.post && this.gen && !(flags & (O.ACCMODE | O.CREAT | O.TRUNC | O.DIRECTORY)) && !this.knownNotFile(path)) {
       ahead = { want: Math.min(this.msize - IOHDR, AHEAD), attr: null, data: null, g: this.seenGen, c: this.contentMut, am: this.attrMut };
       after = { send: (fid) => {
         this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { ahead.attr = r; });
