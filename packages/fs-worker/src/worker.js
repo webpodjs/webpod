@@ -853,7 +853,16 @@ async function prefetch(url) {
 /** An Rlerror reply, and its errno (0: none). */
 const isError = (reply) => reply instanceof Uint8Array && reply[4] === 7;
 const errnoOf = (reply) => (isError(reply) && reply.length >= 11 ? new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) : 0);
-const ENOENT = 2, EEXIST = 17, ENOTEMPTY = 39;
+const ENOENT = 2, EIO = 5, EEXIST = 17, ENOTEMPTY = 39;
+/** The Rlerror reply to request `msg` (its tag), errno `errno`. */
+function rlerror(msg, errno) {
+  const r = new Uint8Array(11), v = new DataView(r.buffer);
+  v.setUint32(0, 11, true);
+  r[4] = 7;
+  r.set(msg.subarray(5, 7), 5);
+  v.setUint32(7, errno, true);
+  return r;
+}
 /** By-name requests that make a path: lcreate, symlink, mknod, link, mkdir. */
 const MAKES = new Set([14, 16, 18, 70, 72]);
 /**
@@ -1026,8 +1035,13 @@ function onAttach(m) {
       const making = hosts.size > 0 && batch.some(createsExclusive);
       if (making) guestInFlight++;
       try {
-        // p9FastView answers most requests synchronously; the others (OPFS calls that wait) as promises.
-        const replies = await Promise.all(batch.map((msg) => p9Of(workspace, msg, mem)));
+        // p9FastView answers most requests synchronously; the others (OPFS calls that wait) as promises. One that fails
+        // (a WorkspaceClient's call in flight when the holder goes: EIO) is answered so: an unanswered request, and the
+        // pump gone with it, left the guest's /workspace waiting for good.
+        const replies = await Promise.all(batch.map((msg) => {
+          const reply = p9Of(workspace, msg, mem);
+          return reply instanceof Promise ? reply.catch((e) => rlerror(msg, e?.errno > 0 ? e.errno : EIO)) : reply;
+        }));
         // A replay may just have finished; host sessions see the guest's changes at once.
         if (replays.busy || hosts.size) flushEvents();
         return replies;

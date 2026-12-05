@@ -124,6 +124,11 @@ every commit.
 
 ### Fixed
 
+- **A pod in two tabs: the other tab's guest goes on when the holder closes while it uses `/workspace`**: a 9P request of its guest in flight when the holder went (closed or crashed) fails with EIO, its answer gone
+  with the holder, but the FS Worker did not give the guest that answer: the request stayed unanswered and its 9P
+  device stopped with it, so the guest's `/workspace` waited for good (a dev server or an install in the second tab
+  when the first one was closed). The guest gets the EIO now, and its other requests go on.
+
 - **A chmod or chown in the workspace is a change**: a setattr that changed a file's
   mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
   script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
