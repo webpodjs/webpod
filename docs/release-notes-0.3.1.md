@@ -18,7 +18,7 @@
 - **pandoc as a tool package**: `@webpodjs/tool-pandoc` 3.14.0-wp.1, pandoc with its Lua filters and custom Lua
   writers, on the host (`wpm install pandoc`).
 - **Less of WebKit's storage quota**: the data disk takes half of it, and npm's cache in `$HOME` keeps its packuments
-  gzipped (nuxt's install: 618 MB of cache, 143 now); small files can go into packs (experimental, below).
+  gzipped there (nuxt's install: 618 MB of cache, 156 now); small files can go into packs (experimental, below).
 - **Less memory on WebKit**: the FS Worker no longer makes gigabytes of garbage before it collects (it got another copy
   of the engine's memory with each of its devices): a gatsby build's page process peaked at 4.0 GB instead of 6.7 in
   Linux WebKit, and Safari's and iOS's pods have the same fix.
@@ -63,8 +63,10 @@
   0.3.0 did. It gets no `NODE_EXTRA_CA_CERTS` that is the pod's CA (with it, `@pnpm/wasm` refused to install).
 - **emscripten's pthreads are light threads**: a module Web Worker of the process each (sharp's libvips
   threads), not a host Worker of its own (about 55 MB, 170 ms to start); `WEBPOD_LIGHT_THREADS=0`: none.
-- **npm's packuments gzipped** in host processes' npm cache; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm
-  does. The guest's npm does not read those entries.
+- **npm's packuments gzipped** in host processes' npm cache on WebKit, at level 1: Chromium and Firefox, whose
+  quota is not the tight one, keep them as npm does (host processes' gzip is JavaScript: it made nuxt's install 12.5 s
+  slower). `WEBPOD_NPM_PACKUMENT_GZIP=1` gzips them in any browser, `=0` in none. The guest's npm does not read those
+  entries.
 - **WebKit: a new file of 16 MiB or more is written through a sync access handle**, not in one `Blob` that
   WebKit kept copies of in the page's and its network process (that one at most 60 MB instead of 230 to 290 for
   seven such files); it writes 4 to 5 times as fast, and a file of a power of two of 1 MiB or more is charged its size.

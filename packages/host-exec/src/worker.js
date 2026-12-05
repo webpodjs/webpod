@@ -1058,9 +1058,11 @@ async function boot(m) {
   // from 32768 again after a reload) or by kill(pid, 0).
   Object.defineProperty(globalThis, Symbol.for("webpod.host"), {
     // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
-    //, the browser's.
+    //, the browser's. webkit: the browser is WebKit, whose storage quota is the
+    // tight one (npm's patched cache keeps its packuments gzipped there, scripts/npm-patches.mjs).
     value: Object.freeze({
       caps: Object.freeze({ stdin: true, net: true, spawn: true, threads: true, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
+      webkit: isWebKit,
       wasmModule: (key, compile) => host.wasmModule(key, compile),
       lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),

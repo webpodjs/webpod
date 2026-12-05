@@ -27,9 +27,9 @@ their results and the model (`model.mjs`) in [../testing/results/2026-12-04/t359
    `node_modules` costs 1276 MB on iOS 18 against 211 MB of bytes, its npm cache 1475 MB against 631: **2.75 GB for
    an 841 MB install**; gatsby's `node_modules` (10954 objects past the inline budget) **11.9 GB for 442 MB**.
 4. Proposals, by gain for the effort:
-   - **npm's packuments kept gzipped in the persisted `$HOME`** (every browser): nuxt's npm cache 629 → 154 MiB in a
-     pod (Chromium), and the install that filled WebKit's 1 GB passes (648 MiB), the largest single gain, and a small
-     change (§5.1).
+   - **npm's packuments kept gzipped in the persisted `$HOME`** (every browser; 0.3.1: WebKit only, §5.1): nuxt's npm
+     cache 629 → 154 MiB in a pod (Chromium), and the install that filled WebKit's 1 GB passes (648 MiB), the largest
+     single gain, and a small change (§5.1).
    - **The data disk's chunk files presized** to `4 MiB - 1` (WebKit): a chunk written to its end, as most of ext4's
      are, costs 4 MiB instead of 8 (measured). A few lines in `opfs_chunked.rs` (§5.2).
    - **Small files packed** (iOS 18, and any later SAH write on WebKit): content objects up to 256 KiB appended to
@@ -169,8 +169,12 @@ The model's workspace objects for nuxt are the pod's (1047), and its cache files
 ### 5.1 npm's packuments not kept in `$HOME` as they are (all browsers)
 
 **Chosen (0.3.1, `feat/t359-npm-packuments`): option 4 below, packuments kept gzipped.** What host
-processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`webpod-home`). The options, as first listed and
-as measured:
+processes' npm keeps in `~/.npm/_cacache` is persisted with the pod (`webpod-home`). On WebKit only, at level 1
+(`fix/t359-gzip-webkit`): host processes' gzip is pako, JavaScript, and at level 6 in every browser
+(0.3.1-rc.0 and rc.1) it made nuxt's install 12.5 s slower on Chromium, kit's 3.7 s; Chromium's and
+Firefox's quotas are not the tight ones. Level 1 halves its time; nuxt's packuments take 91 MB instead of 78
+(natively: the cache 156 MB instead of 143). `WEBPOD_NPM_PACKUMENT_GZIP=1` gzips them in any browser, `=0` in none.
+The options, as first listed and as measured:
 
 1. **Packuments not stored**: host processes' npm with make-fetch-happen's `cache: "no-store"` for registry metadata
    requests (tarballs still cached): a patch of npm's files when its read-only tree is made (build-assets.sh's
