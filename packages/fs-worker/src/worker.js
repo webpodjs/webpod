@@ -507,6 +507,7 @@ async function joinTabs(podId, args) {
   takeover.then(
     (ws) => {
       if (workspace !== client) return void ws.close();
+      limitBuffered(ws);
       flushEvents();
       // The calls made since the lock's grant (WorkspaceClient.takeOver) go to ws.
       client.detach("the workspace's holder changed", ws);
