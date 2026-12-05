@@ -39,6 +39,14 @@ every commit.
 
 ### Changed
 
+- **Host processes: zlib's deflate is zlib's own, as wasm**: `zlib.deflate*`, `zlib.gzip*` and their streams
+  (npm's packuments kept gzipped on WebKit, vite build's gzip sizes, compression middleware) ran on pako, zlib's port to
+  JavaScript; they run on zlib 1.3.1's deflate compiled to wasm with its inflate (one module of 60 KB in `host-node.js`,
+  instead of 28 KB), at 2.3 times pako's speed (135 MB/s instead of 58 at level 1, 86 instead of 37 at level 6, in V8).
+  Gzipping nuxt's 600 MB of packuments added 5 s to its npm install instead of 13 in Chromium, 4.5 instead of 11 in
+  WebKit (where 0.3.1 does it: the install took 41.5 s instead of 48.1), 7 instead of 25 in Firefox (host-exec's
+  harness). A build of host-exec without the wasm codecs (no clang for wasm32) still has pako.
+
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
   (while nothing changed the file); `readlink` answers from what the process knows of the path (a directory's listing,
