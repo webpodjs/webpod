@@ -201,8 +201,8 @@ const WRITE_BUFS_KEPT: usize = 4;
 /// Past this many bytes [`write_whole_from`] gives the stream more than one `write()`
 /// ([`spans`]), of this many at least and [`SPAN_MAX`] at most: WebKit's network process holds
 /// a write's Blob whole a while (a new file of 180 MiB in one write took 283 MB more of it
-/// on Safari 27.2, 548 on iOS 26 and 227 on Linux; in writes of 16 MiB 13 and 21, of 45 MiB
-/// 105 to 155 on Linux).
+/// on Safari 27.2 and 548 on iOS 26, in writes of 16 MiB 13 and 21; through the FS Worker on
+/// Linux one of 64 MiB 233, in writes of 16 MiB 138).
 const SPAN_MIN: usize = 16 << 20;
 const SPAN_MAX: usize = 64 << 20;
 
