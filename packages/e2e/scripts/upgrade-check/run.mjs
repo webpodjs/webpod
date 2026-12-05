@@ -32,7 +32,10 @@ const imageId = (d, n) => (existsSync(join(d, `images/${n}/boot/boot.json`)) ? j
 const SAME_ENGINE = engineId(REL.old) === engineId(REL.new);
 const SAME_IMAGE = { base: imageId(REL.old, "base") === imageId(REL.new, "base"), "node-fast": imageId(REL.old, "node-fast") === imageId(REL.new, "node-fast") };
 const NODE_FAST = existsSync(join(REL.old, "images/node-fast/root.erofs")) && existsSync(join(REL.new, "images/node-fast/root.erofs"));
-console.log(`old ${REL.old}, new ${REL.new}: same engine ${SAME_ENGINE}, same base image ${SAME_IMAGE.base}, node-fast ${NODE_FAST ? "same image " + SAME_IMAGE["node-fast"] : "not staged in both"}`);
+// Whether the old release reads packs (0.3.1 on: its FS Worker knows init.workspace.packs): a pod the new one packed
+// opens there; one before refuses it (the guard, EIO). The new one packs by default in Safari, iOS and Firefox.
+const OLD_READS_PACKS = readFileSync(join(REL.old, "fs-worker/worker.js"), "utf8").includes("packsMode");
+console.log(`old ${REL.old}, new ${REL.new}: same engine ${SAME_ENGINE}, same base image ${SAME_IMAGE.base}, node-fast ${NODE_FAST ? "same image " + SAME_IMAGE["node-fast"] : "not staged in both"}, the old release reads packs ${OLD_READS_PACKS}`);
 
 async function serve() {
   const prefixes = {};
@@ -165,9 +168,9 @@ async function phase(label, ctx, b, rec, ephemeral) {
       await check("nf2: dispose", () => dispose(page), is("ok"));
     }
   }
-  // pk, pk2 (docs/design/workspace-packs.md): pods the new release packs small files of (workspace.packs; WebKit only).
-  // The old release refuses pk (the guard: EIO, nothing changed), which the new one opens again with every file; pk2
-  // went back with packs: false first, and the old one opens it. Where the browser charges bytes nothing is packed.
+  // pk, pk2 (docs/design/workspace-packs.md): pods the new release packs small files of (workspace.packs: true, in
+  // every browser). An old release without packs refuses pk (the guard: EIO, nothing changed), which the new one opens
+  // again with every file; one with packs opens it; pk2 went back with packs: false first, and the old one opens it.
   const PK = "mkdir -p /workspace/pk && cd /workspace/pk && for i in $(seq 1 20); do yes \"pk $i\" | head -c 40000 > f$i; done && sync && echo ok";
   const PK_SUM = "cd /workspace/pk && cat f* | sha256sum | cut -c1-64";
   const pkSum = createHash("sha256").update(Buffer.concat(Array.from({ length: 20 }, (_, k) => k + 1).sort((a, b) => String(a).localeCompare(String(b))).map((i) => Buffer.from(`pk ${i}\n`.repeat(40000).slice(0, 40000))))).digest("hex") + "\n";
@@ -182,9 +185,9 @@ async function phase(label, ctx, b, rec, ephemeral) {
     await check("pk2: files after", () => sh(page, PK_SUM), is(pkSum));
     await check("pk2: dispose after", () => dispose(page), is("ok"));
   } else if (label === "C") {
-    const packed = b === "webkit";
-    await check(`pk: boot (${packed ? "refused: the guard, EIO" : "nothing was packed: boots"})`, async () => { const x = await boot(page, { rel, pod: "pk" }); return { error: x.error ?? null, read: x.error ? null : await sh(page, PK_SUM) }; }, (x) => (packed ? /EIO/.test(x.error ?? "") || `not refused: ${JSON.stringify(x).slice(0, 300)}` : x.read === pkSum || JSON.stringify(x).slice(0, 300)));
-    await check("pk: dispose", () => dispose(page), (x) => x === "ok" || packed);
+    const refused = !OLD_READS_PACKS;
+    await check(`pk: boot (${refused ? "refused: the guard, EIO" : "the old release reads packs: every file"})`, async () => { const x = await boot(page, { rel, pod: "pk" }); return { error: x.error ?? null, read: x.error ? null : await sh(page, PK_SUM) }; }, (x) => (refused ? /EIO/.test(x.error ?? "") || `not refused: ${JSON.stringify(x).slice(0, 300)}` : x.read === pkSum || JSON.stringify(x).slice(0, 300)));
+    await check("pk: dispose", () => dispose(page), (x) => x === "ok" || refused);
     await check("pk: the new release opens it again, every file", async () => { const x = await boot(page, { rel: "new", pod: "pk", packs: true }); return x.error ?? (await sh(page, PK_SUM)); }, is(pkSum));
     await check("pk: dispose (new)", () => dispose(page), is("ok"));
     await check("pk2: boot (after packs: false), every file", async () => { const x = await boot(page, { rel, pod: "pk2" }); return x.error ?? (await sh(page, PK_SUM)); }, is(pkSum));
@@ -217,12 +220,12 @@ async function phase(label, ctx, b, rec, ephemeral) {
       await p3.close();
     }
     // mx-pk: the new release holds a pod with packs, the old one joins (served by it), then takes it over when the
-    // holder goes: on WebKit the store has the guard, which the old one's open refuses (EIO); nothing is lost.
-    const n = "mx-pk new holds (packs), old joins", packed = b === "webkit";
+    // holder goes: the store has the guard, which an old release without packs refuses (EIO); nothing is lost.
+    const n = "mx-pk new holds (packs), old joins", refused = !OLD_READS_PACKS;
     const p1 = await ctx.newPage(), p2 = await ctx.newPage();
     await check(`${n}: holder boots, its guest writes`, async () => { const x = await boot(p1, { rel: "new", pod: "mx-pk", data: MX_DATA, packs: true }); return x.error ?? (await sh(p1, PK)); }, is("ok\n"), p1);
     await check(`${n}: the old tab boots, served by the holder`, async () => { const x = await boot(p2, { rel: "old", pod: "mx-pk", conflict: "ephemeral", data: MX_DATA }); return x.error ?? (await sh(p2, PK_SUM)); }, is(pkSum), p2);
-    await check(`${n}: holder closes; the old tab's takeover (recorded: ${packed ? "refused" : "takes it"})`, async () => {
+    await check(`${n}: holder closes; the old tab's takeover (recorded: ${refused ? "refused" : "takes it"})`, async () => {
       await dispose(p1);
       await p1.close();
       await new Promise((r) => setTimeout(r, 8000));
