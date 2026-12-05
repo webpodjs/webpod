@@ -1085,3 +1085,72 @@ fn read_all_of<C: ContentStore>(ws: &mut Workspace<C, MemoryLogFile>, ino: Ino) 
     buf.truncate(n);
     buf
 }
+
+/// A setattr that changes the mode or the owner alone is a change too (host processes drop their cache of the file by
+/// it: a guest's chmod +x, then a host process's spawn of the script); atime alone is not.
+#[test]
+fn setattr_of_mode_or_owner_alone_is_an_event() {
+    let mut ws = fresh();
+    let f = mkfile(&mut ws, ROOT_INO, "f.sh", b"#!/bin/sh\n");
+    let d = block_on(ws.mkdir(ROOT_INO, b"d", 0o755, 0, 0)).unwrap().ino;
+    for (ino, set, dir) in [
+        (
+            f,
+            SetAttr {
+                perm: Some(0o755),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            f,
+            SetAttr {
+                uid: Some(7),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            f,
+            SetAttr {
+                gid: Some(8),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            d,
+            SetAttr {
+                perm: Some(0o700),
+                ..Default::default()
+            },
+            true,
+        ),
+    ] {
+        ws.take_events();
+        block_on(ws.setattr(ino, set)).unwrap();
+        let path = if dir {
+            b"/workspace/d".to_vec()
+        } else {
+            b"/workspace/f.sh".to_vec()
+        };
+        assert_eq!(
+            ws.take_events(),
+            [Event {
+                kind: EventKind::Modify,
+                path,
+                dir
+            }]
+        );
+    }
+    ws.take_events();
+    block_on(ws.setattr(
+        f,
+        SetAttr {
+            atime: Some(TimeSet::Now),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert!(ws.take_events().is_empty());
+}

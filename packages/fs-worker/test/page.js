@@ -327,12 +327,14 @@ async function run() {
   const hx = (r, msgs) => exchange(r, msgs);
   // The workspace's root is root's (0755): the guest gives it to the user, as an image would.
   rep = await p9x([p9(26, p9tag++, u32(0), u32(0x6), u32(0), u32(1000), u32(1000), u64(0), u64(0), u64(0), u64(0), u64(0))]);
+  // (a change of owner: the host's generation moved)
+  const gOwn = Atomics.load(h1.word, 0);
   // Claims root in Tattach: the session stays uid 1000.
   rep = await hx(h1, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0)),
     p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "h.txt", u32(0o102), u32(0o644), u32(0xffffffff)),
     p9(118, 4, u32(1), u64(0), u32(4), enc.encode("host")), p9(120, 5, u32(1))]);
   check("host session creates and writes", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => [m[4], ecode(m)]));
-  check("its own change leaves its generation alone", Atomics.load(h1.word, 0) === 0, Atomics.load(h1.word, 0));
+  check("its own change leaves its generation alone", gOwn > 0 && Atomics.load(h1.word, 0) === gOwn, [gOwn, Atomics.load(h1.word, 0)]);
   check("the page reads the host's file", (await fs.readFile("/workspace/h.txt", "utf8")) === "host");
   // To the guest, the host's changes are the page's: replayed (FsNotify) like them.
   await fs.settle();
@@ -362,6 +364,20 @@ async function run() {
   rep = await hx(h1, [p9(110, 10, u32(0), u32(2), u16(1), "h.txt"), p9(12, 11, u32(2), u32(2)), p9(118, 12, u32(2), u64(4), u32(5), enc.encode(" more")), p9(120, 13, u32(2))]);
   check("one host session's change bumps the others' generation only", Atomics.load(h2.word, 0) > g0 && Atomics.load(h1.word, 0) === g1own,
     [g0, Atomics.load(h2.word, 0), g1own, Atomics.load(h1.word, 0)]);
+  // A mode alone is a change too: host processes drop what they cached of the file by it (a guest's chmod +x, then a
+  // host process's spawn of the script). The guest's chmod bumps both host sessions' generations, a host's the other's.
+  // (the replays of earlier changes settled first: the guest's touch of a replay is a change too, flint)
+  await fs.settle();
+  await replayQ;
+  let gm = [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)];
+  const chmod = (fid, mode) => p9(26, p9tag++, u32(fid), u32(0x1), u32(mode), u32(0), u32(0), u64(0), u64(0), u64(0), u64(0), u64(0));
+  rep = await p9x([p9(110, p9tag++, u32(0), u32(830), u16(1), "fromguest.txt"), chmod(830, 0o755), p9(120, p9tag++, u32(830))]);
+  check("a guest's chmod alone bumps the host sessions' generations before its answer", rep[1][4] === 27 && Atomics.load(h1.word, 0) > gm[0] && Atomics.load(h2.word, 0) > gm[1],
+    { rep: rep.map((m) => [m[4], ecode(m)]), gm, now: [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)] });
+  gm = [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)];
+  rep = await hx(h1, [p9(110, 40, u32(0), u32(40), u16(1), "h.txt"), p9(26, 41, u32(40), u32(0x1), u32(0o664), u32(0), u32(0), u64(0), u64(0), u64(0), u64(0), u64(0)), p9(120, 42, u32(40))]);
+  check("a host session's chmod alone bumps the other's generation only", rep[1][4] === 27 && Atomics.load(h2.word, 0) > gm[1] && Atomics.load(h1.word, 0) === gm[0],
+    { rep: rep.map((m) => [m[4], ecode(m)]), gm, now: [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)] });
   // Permissions: uid 2000 may read h.txt (0644), not write it; root's 0600 file not at all.
   rep = await hx(h2, [p9(110, 2, u32(0), u32(1), u16(1), "h.txt"), p9(12, 3, u32(1), u32(2)), p9(12, 4, u32(1), u32(0)), p9(116, 5, u32(1), u64(0), u32(100)), p9(120, 6, u32(1))]);
   check("host sessions are checked against their identity: read yes, write no", ecode(rep[1]) === 13 && rtext(rep[3]) === "host more", rep.map((m) => [m[4], ecode(m)]));
@@ -667,6 +683,18 @@ async function run() {
   const wcWritable = wsPersistent && /AppleWebKit/.test(wcUa) && !/Chrome\/|Chromium\//.test(wcUa) && typeof FileSystemFileHandle.prototype.createWritable === "function";
   const wcStats = () => workspaceStats(wk);
   const wcUsage = async () => (await navigator.storage.estimate()).usage;
+  // The usage once it stopped moving: read at once, a new file of 16 MiB + 4 KiB showed 33.6 MiB in a gate run (rc.3's,
+  // WebKit with a profile), 16 in every other; why is not known yet.
+  const wcSettled = async () => {
+    let last = await wcUsage();
+    for (let i = 0; i < 20; i++) {
+      await new Promise((res) => setTimeout(res, 150));
+      const u = await wcUsage();
+      if (u === last) return u;
+      last = u;
+    }
+    return last;
+  };
   const NWC = 20, wbytes = 40000, wcBig = (4 << 20) + 300 * 1024;
   const wcFs = createWorkspaceFs((() => { const ch = new MessageChannel(); wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]); return ch.port1; })(), { onPageChanges: () => {} });
   await wcFs.mkdir("/workspace/wc");
@@ -717,9 +745,10 @@ async function run() {
   const wcChanged = Uint8Array.from([...pattern(wbytes, 53).subarray(0, wbytes - 4), ...enc.encode("changed!")]);
   check("a file created that way changes and reads back", rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/wc3.bin"), wcChanged) &&
     sameBytes(await wcFs.readFile("/workspace/wc/wc7.bin"), pattern(wbytes, 57)), rep.map((m) => [m[4], ecode(m)]));
-  // A new object of 16 MiB or more gets a sync access handle there too: written with createWritable, it would be
-  // copied whole into a Blob, which WebKit holds in two of its processes for a while.
-  const wcHuge = (16 << 20) + 4096, hugeData = pattern(wcHuge, 71), hugeBefore = await wcStats();
+  // A new file of 16 MiB or more closed in one go is written with createWritable too, at its size in quota: a sync
+  // access handle costs the next power of two (16 MiB + 4 KiB: 32 MiB; electron's 180 MB binary: 256, past WebKit's
+  // 1 GB in heath's install), which is why 0.3.1 has not got.
+  const wcHuge = (16 << 20) + 4096, hugeData = pattern(wcHuge, 71), hugeBefore = await wcStats(), hugeUsage0 = await wcSettled();
   const hugeWrites = [p9(110, 2000, u32(0), u32(1501), u16(1), "wc"), p9(14, 2001, u32(1501), "huge.bin", u32(0o102), u32(0o644), u32(1000))];
   for (let off = 0, t = 2002; off < wcHuge; off += 60000, t++) {
     const n = Math.min(60000, wcHuge - off);
@@ -733,13 +762,13 @@ async function run() {
     if (!(hugeAfter?.creating > 0)) break;
     await new Promise((res) => setTimeout(res, 20));
   }
-  const hugeMade = { writable: hugeAfter?.writable - hugeBefore?.writable, syncCreated: hugeAfter?.syncCreated - hugeBefore?.syncCreated };
-  check(wsPersistent ? "a new file of 16 MiB or more gets a sync access handle, not createWritable" : "a large new file of a workspace in memory reads back",
+  const hugeMade = { writable: hugeAfter?.writable - hugeBefore?.writable, syncCreated: hugeAfter?.syncCreated - hugeBefore?.syncCreated, again: hugeAfter?.writableAgain - hugeBefore?.writableAgain, gaveUp: hugeAfter?.writableGaveUp - hugeBefore?.writableGaveUp, MiB: +(((await wcSettled()) - hugeUsage0) / (1 << 20)).toFixed(2) };
+  check(wcWritable ? "WebKit: a new file of 16 MiB + 4 KiB is written with createWritable once closed, at its size in quota" : wsPersistent ? "a new file of 16 MiB or more gets its object through a sync access handle" : "a large new file of a workspace in memory reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/huge.bin"), hugeData) &&
-    (wsPersistent ? hugeMade.writable === 0 && hugeMade.syncCreated === 1 : !(hugeMade.writable > 0) && !(hugeMade.syncCreated > 0)), hugeMade);
+    (wcWritable ? hugeMade.writable === 1 && hugeMade.syncCreated === 0 && hugeMade.MiB < 20 : wsPersistent ? hugeMade.writable === 0 && hugeMade.syncCreated === 1 : !(hugeMade.writable > 0) && !(hugeMade.syncCreated > 0)), hugeMade);
   // One of exactly 16 MiB: truncated to a byte less before its write, WebKit charges it 16 MiB, not 32 (the next power
   // of two above its last byte).
-  const pow2 = 16 << 20, pow2Data = pattern(pow2, 72), pow2Usage0 = await wcUsage();
+  const pow2 = 16 << 20, pow2Data = pattern(pow2, 72), pow2Usage0 = await wcSettled();
   const pow2Writes = [p9(110, 3000, u32(0), u32(1502), u16(1), "wc"), p9(14, 3001, u32(1502), "pow2.bin", u32(0o102), u32(0o644), u32(1000))];
   for (let off = 0, t = 3002; off < pow2; off += 60000, t++) {
     const n = Math.min(60000, pow2 - off);
@@ -751,7 +780,7 @@ async function run() {
     if (!((await wcStats())?.creating > 0)) break;
     await new Promise((res) => setTimeout(res, 20));
   }
-  const pow2MiB = +(((await wcUsage()) - pow2Usage0) / (1 << 20)).toFixed(2);
+  const pow2MiB = +(((await wcSettled()) - pow2Usage0) / (1 << 20)).toFixed(2);
   check(wcWritable ? "WebKit: a new file of exactly 16 MiB costs 16 MiB of quota, not 32" : "a new file of exactly 16 MiB reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/pow2.bin"), pow2Data) && (!wcWritable || pow2MiB < 24), { pow2MiB });
   wcFs.close();

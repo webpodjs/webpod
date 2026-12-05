@@ -174,8 +174,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -759,7 +759,8 @@ async function boot(m) {
   // A wasm program on the light WASI runner (wasi-worker.js), where the controller has one (boot's wasi); not
   // with an IPC channel (a WASI program has none).
   const wasi = m.wasi === true;
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed }); };
+  // sh -c's runner on the host (host-sh.js): for a child with no fds but 0 to 2 (the runner's commands get those).
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed, shell: !o.stdio?.some((x, i) => x === "ipc" || (i > 2 && x !== "ignore")) }); };
   // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
   // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
@@ -1058,11 +1059,15 @@ async function boot(m) {
   // from 32768 again after a reload) or by kill(pid, 0).
   Object.defineProperty(globalThis, Symbol.for("webpod.host"), {
     // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
-    //, the browser's.
+    //, the browser's. webkit: the browser is WebKit, whose storage quota is the
+    // tight one (npm's patched cache keeps its packuments gzipped there, scripts/npm-patches.mjs).
     value: Object.freeze({
       caps: Object.freeze({ stdin: true, net: true, spawn: true, threads: true, wasixLite: true, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
+      webkit: isWebKit,
       wasmModule: (key, compile) => host.wasmModule(key, compile),
       lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
+      // sh -c's runner (host-sh.js): the source its route's node -e evaluates
+      shell: SHELL_RUNNER,
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
     }),
     configurable: true,

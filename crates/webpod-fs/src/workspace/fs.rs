@@ -1093,7 +1093,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if shrink_object {
             self.content.truncate(ino, attr.size).await?;
         }
-        if set.size.is_some() || set.mtime.is_some() {
+        // A mode or an owner too (inotify's IN_ATTRIB; node's fs.watch reports it as a change): host processes
+        // drop what they cached of the file by its event (a chmod +x in the guest, then the host's spawn of it).
+        // Not atime alone.
+        if set.size.is_some()
+            || set.mtime.is_some()
+            || set.perm.is_some()
+            || set.uid.is_some()
+            || set.gid.is_some()
+        {
             let path = self.primary_path(ino);
             self.event(EventKind::Modify, path, attr.kind == Kind::Dir);
         }

@@ -202,7 +202,7 @@ export function wasixProcess(o) {
     const file = x.search || x.file.includes("/") ? x.file : "./" + x.file;
     const env = x.env ?? o.env ?? {}, routeEnv = x.search ? { ...env, PATH: x.path } : env;
     let r;
-    try { r = route({ file, args: x.args, env: routeEnv, cwd: x.cwd }, { fs: routeFs, execPath: o.execPath, wasm: { has: () => false }, wasi: true, listed }); }
+    try { r = route({ file, args: x.args, env: routeEnv, cwd: x.cwd }, { fs: routeFs, execPath: o.execPath, wasm: { has: () => false }, wasi: true, listed, shell: !x.fds?.length }); }
     catch (e) { return { errno: ERRNO_OF[e?.code] ?? E.IO }; }
     // (and a guest child the route did not look for, sh -c's shell as named: of a path neither the host nor the guest
     // has, ENOENT, as execve's; CPython's subprocess tries PATH's directories in turn)

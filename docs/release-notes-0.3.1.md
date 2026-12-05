@@ -18,10 +18,12 @@
 - **pandoc as a tool package**: `@webpodjs/tool-pandoc` 3.14.0-wp.1, pandoc with its Lua filters and custom Lua
   writers, on the host (`wpm install pandoc`).
 - **Less of WebKit's storage quota**: the data disk takes half of it, and npm's cache in `$HOME` keeps its packuments
-  gzipped (nuxt's install: 618 MB of cache, 143 now); small files can go into packs (experimental, below).
+  gzipped there (nuxt's install: 618 MB of cache, 156 now); small files can go into packs (experimental, below). In
+  Linux WebKit electron-vite's template now builds on the host, in 5.5 s instead of 110, with the same output: 0.3.0's
+  install left no room for rolldown's wasm build (`ENOSPC` fetching it), and the build ran in the guest's node.
 - **Less memory on WebKit**: the FS Worker no longer makes gigabytes of garbage before it collects (it got another copy
-  of the engine's memory with each of its devices): a gatsby build's page process peaked at 4.0 GB instead of 6.7 in
-  Linux WebKit, and Safari's and iOS's pods have the same fix.
+  of the engine's memory with each of its devices): in Linux WebKit a gatsby build's page process peaked at 5.1 GB at
+  most in 6 runs, where two of 6 reached 7.7 and 8.2 GB before; Safari's and iOS's pods have the same fix.
 - **Host processes on WebKit**: sharp's threads are light threads (a gatsby build's live host Workers: 4 processes and
   2 threads instead of 7 or 8 and 3), its wasm build is compiled once a page, and an idle emscripten thread no longer
   stops the page's garbage collections.
@@ -32,8 +34,9 @@
   memory (a `SharedArrayBuffer`, 1.7 GB with a 512 MB pod) with each of the FS Worker's attaches (the disks, the
   workspace, the host shares) and `restore-memory`, and WebKit counts each copy a Worker gets in its heap, which it
   then lets grow by about as much before it collects: up to 5 GB of garbage. Each Worker gets it once now (the pump
-  Worker of the console, agent and QMP channels too): a gatsby build's page process peaked at 4.0 GB (median of 4
-  runs, at most 4.6) instead of 6.7 (4.75 to 8.44 in 6 runs).
+  Worker of the console, agent and QMP channels too): a gatsby project's install, dev and build, 6 runs each, the
+  page process's build peak 4.7 GB at the median either way, at most 5.1 GB instead of 8.2 (7.7 and 8.2 GB in two
+  runs, the second ended at WebKit's 8 GB).
 - **Login shells**: the `node` and `node-fast` images' `/etc/profile.d/webpod.sh` puts `/root/.webpod/bin`
   and `bin-low` back on the `PATH` that Alpine's `/etc/profile` sets anew. A process started without a `user`
   (`pod.spawn`, `pod.exec`, `PodTerminal`) has root's `HOME`, `USER` and `LOGNAME` unless the image or the call
@@ -63,11 +66,14 @@
   0.3.0 did. It gets no `NODE_EXTRA_CA_CERTS` that is the pod's CA (with it, `@pnpm/wasm` refused to install).
 - **emscripten's pthreads are light threads**: a module Web Worker of the process each (sharp's libvips
   threads), not a host Worker of its own (about 55 MB, 170 ms to start); `WEBPOD_LIGHT_THREADS=0`: none.
-- **npm's packuments gzipped** in host processes' npm cache; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm
-  does. The guest's npm does not read those entries.
-- **WebKit: a new file of 16 MiB or more is written through a sync access handle**, not in one `Blob` that
-  WebKit kept copies of in the page's and its network process (that one at most 60 MB instead of 230 to 290 for
-  seven such files); it writes 4 to 5 times as fast, and a file of a power of two of 1 MiB or more is charged its size.
+- **npm's packuments gzipped** in host processes' npm cache on WebKit, at level 1: Chromium and Firefox, whose
+  quota is not the tight one, keep them as npm does (host processes' gzip is JavaScript: it made nuxt's install 12.5 s
+  slower). `WEBPOD_NPM_PACKUMENT_GZIP=1` gzips them in any browser, `=0` in none. The guest's npm does not read those
+  entries.
+- **WebKit: a file of a power of two of 1 MiB or more that a sync access handle creates is charged its size**, not
+  twice. New files of 16 MiB or more are still written with `createWritable` in one
+  `Blob` (0.3.0's): a sync access handle would have cost the next power of two of the quota for each (electron's
+  180 MB binary: 256 MB, past WebKit's 1 GB in an install); 0.3.2 takes the network process's copies of them up again.
 - **Processes without a `user` have `HOME`, `USER` and `LOGNAME`**: see Fixed; an app that relied on an
   empty `HOME` sees `/root`.
 
@@ -108,10 +114,10 @@ The other packages are 0.3.0's. `docs/tools.md`.
   the page stops answering. Seen with `gatsby build` in host mode, at about 8 GB. `sudo sysctl -w
   vm.max_map_count=1048576` avoids it. Safari (macOS, iOS) is not affected. Details:
 .
-- **WebKit: a big project's build in host mode takes about 4 GB**: `gatsby build` peaks at 3.4 to 4.6 GB of the
-  page's process in Linux WebKit (Chromium: 2.6 GB), mostly the JavaScript heaps of the build's node processes'
-  Workers. WebKit ends a page past 7 GB + 1 GB on machines with up to 16 GB (15 GB + 1 GB above), which 0.3.0's peaks
-  (4.4 to 8.8 GB) reached in about one round in six.
+- **WebKit: a big project's build in host mode takes about 4.7 GB**: `gatsby build` peaks at 4.3 to 5.1 GB of the
+  page's process in Linux WebKit (4.7 at the median of 6 runs; Chromium: 2.6 GB), mostly the JavaScript heaps of the
+  build's node processes' Workers. WebKit ends a page past 7 GB + 1 GB on machines with up to 16 GB (15 GB + 1 GB
+  above), which 0.3.0's peaks (4.4 to 8.8 GB) reached in about one round in six.
 - **A killed wasm program that computes without a call runs on**: WebKit's (Safari's, iOS's) `Worker.terminate()`
   does not stop a wasm loop that calls no import, so it keeps a CPU core until the page is closed; Chromium stops it
   after 2 s. Its parent sees the end at once.
@@ -120,7 +126,9 @@ The other packages are 0.3.0's. `docs/tools.md`.
 - **Storage quotas**: WebKit charges a file written through a sync access handle by its capacity (at least 1 MiB)
   and gives nothing of a deleted file back until the page is closed; iOS 18, without `createWritable`, charges every
   file so. Workspace packs (above) are the opt-in for it. The image chunk cache keeps the room it takes, also when
-  the quota is full (`ENOSPC` after an `rm`).
+  the quota is full (`ENOSPC` after an `rm`). An install can still come close to WebKit's 1 GB (electron-vite's
+  template: 983 to 992 MB after it, in Linux WebKit); a host process whose wasm substitute cannot be fetched then runs
+  in the guest, slower.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
   its WebAssembly mode; **tool packages**: DuckDB runs one thread, PostgreSQL is PGlite (one backend), PHP has no

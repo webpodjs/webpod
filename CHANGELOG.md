@@ -56,6 +56,22 @@ every commit.
   the page's first compile of it no longer spends 0.4 s looking for wasm waits it has none of (where one may be is found
   with indexOf first), and the napi-rs substitutes' and sharp's modules' get that too: rspack's 0.22 s now 0.03 s.
 
+- **Host processes: `sh -c` of npm scripts' glue runs on the host**: a host process's `sh -c` of a script
+  of commands joined by `&&`, `||` and `;`, with assignments, `$VAR`s, `cd`, `export`, `echo` and redirections to files
+  (npm scripts such as `tsc -b && vite build`, `NODE_ENV=production webpack`, `echo "Error: no test specified" && exit 1`,
+  an install script's `prebuild-install || node-gyp rebuild`) ran in the guest's sh, and each node command it started
+  went back to the host through the guest's shim. Such a script now runs as a host process
+  (`packages/host-exec/src/host-sh.js`) that does what the guest's sh, busybox ash 1.37, does with it (its words and
+  variables, `cd`'s `PWD` and `OLDPWD`, exit codes and messages; a command a signal ended is 128 + n with the signal's
+  message, the last one's signal the script's own, as ash's exec of it; Ctrl-C goes to the command that runs) and starts
+  each command as a host process's child. Anything else (pipes, `$()`, globs, `if`, `test`,...) runs in the guest's sh
+  as before, and so does a script most of whose commands run in the guest (`rm -rf dist && mkdir dist`); host-exec's 111
+  cases give the same output, exit code or signal both ways in a pod ( `sh-host-diff`; one differs by
+  host-exec's SIGPIPE, which node ignores and host processes do not). create-vite 9's react-ts `npm run build` took
+  2.86 s instead of 3.49 in Chromium, 3.17 instead of 3.79 in WebKit, 3.42 instead of 4.14 in Firefox (`sh-host-time`);
+  `npm run` of `node -e 0 && node -e 0` 0.48 s instead of 0.63, 0.46 instead of 0.77, 0.57 instead of 0.87.
+  `WEBPOD_HOST_SH=0` in a process's environment: its `sh -c` in the guest.
+
 - **Host processes: sharp's own wasm build is compiled once a page**: sharp 0.33 and later load
   `@img/sharp-wasm32`, whose glue read and compiled its 9–11 MB module in every process that loaded sharp (and on WebKit
   rewrote its waits there). Host mode gives it the page's shared Module of that file (by its path, size and mtime), as it
@@ -89,20 +105,22 @@ every commit.
 - **Host processes' npm keeps its packuments gzipped**: npm 10 fetches each package's full packument (for
   the lockfile's licenses and the libc of optional dependencies) and keeps every one in its cache, `$HOME/.npm`, the
   pod's, which counts in the origin's storage quota: nuxt's install wrote 576 MB of them beside 54 MB of tarballs and
-  its 211 MB `node_modules`, and filled WebKit's 1 GB (`docs/design/opfs-quota.md`). They are kept gzipped now (nuxt's:
-  78 MB, its cache 618 MB → 143), under cache keys of their own, which an npm without the change (the guest's) does not
-  read; installs, lockfiles, `--offline`, revalidation and `npm cache verify` are as they were.
-  `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does. npm's tree for host processes carries the change
-  (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`); the guest's npm is as it was.
+  its 211 MB `node_modules`, and filled WebKit's 1 GB (`docs/design/opfs-quota.md`). On WebKit (Safari, iOS, WebKit on
+  Linux), whose quota is the tight one, they are kept gzipped now, at level 1 (nuxt's: 91 MB, its cache 618 MB → 156),
+  under cache keys of their own, which an npm without the change (the guest's) does not read; installs, lockfiles,
+  `--offline`, revalidation and `npm cache verify` are as they were. Not in Chromium and Firefox by default: host
+  processes' gzip is JavaScript, and at level 6 (0.3.1-rc.0 and rc.1, every browser) it made nuxt's install 12.5 s
+  slower on Chromium. `WEBPOD_NPM_PACKUMENT_GZIP=1` keeps them gzipped in any browser, `=0` as npm does. npm's tree
+  for host processes carries the change (`packages/host-exec/scripts/npm-patches.mjs`, appended by `build-assets.sh`);
+  the guest's npm is as it was.
 
-- **WebKit: a new file of 16 MiB or more is written through a sync access handle**: 0.3.0 writes a new
-  file to `createWritable` in one write of a Blob, a copy of the whole file that WebKit keeps in the page's process
-  and then its network process until it is collected. A file of 16 MiB or more now gets a sync access handle, which
-  WebKit charges the next power of two of the origin's quota while the page lives (at most twice its bytes) and writes
-  4 to 5 times faster. Four files of 24 MiB, two of 48 and one of 100 written by host processes on Linux WebKit: the
-  network process at most 60 MB instead of 230–290, the page's usage meanwhile 446 MiB instead of 504. An object a
-  sync access handle creates whose size is a power of two of 1 MiB or more is truncated to a byte less first, which
-  WebKit charges its size instead of twice (a 16 MiB file: 16 MiB, was 32; iOS 18's objects too).
+- **WebKit: an object of a power of two of 1 MiB or more that a sync access handle creates costs its size**: it is truncated to a byte less before its write, which WebKit charges its size instead of twice (the next power
+  of two above its last byte: a 16 MiB file 16 MiB, was 32). iOS 18's objects, which all get a sync access handle, and
+  those on WebKit whose bytes kept changing while `createWritable` wrote them. The candidates rc.0 to rc.2 also wrote
+  every new file of 16 MiB or more through a sync access handle, not in one `Blob` (whose copy WebKit's network process
+  holds a while: 352 MB at its peak for 100 MiB); not 0.3.1's: WebKit charges such a file the next power of two of the
+  quota whatever it is truncated to (180 MiB: 256), which failed electron's install on WebKit's 1 GB. The network
+  process's copy is 0.3.2's to look at again.
 
 ### Fixed
 
@@ -111,6 +129,12 @@ every commit.
   a trailing slash now means what it does on Linux, the last component a directory (a symlink to one followed; ENOTDIR
   for anything else), `x/.` the directory itself, for node's fs and the WASI programs' path calls alike. Code that tells
   a directory by `existsSync(p + "/")`, and glob libraries, got the wrong answer.
+
+- **A chmod or chown in the workspace is a change**: a setattr that changed a file's
+  mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
+  script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
+  nothing. It is a modify event now, as Linux's `IN_ATTRIB` (node's `fs.watch` reports a change); a change of atime
+  alone still is not.
 
 - **WebKit: a killed wasm tool that computes stops**: WebKit's `Worker.terminate()` (Safari, iOS, WPE)
   does not end a wasm loop that makes no call, nor one whose calls return, so a WASI or WASIX program killed while it
@@ -132,9 +156,9 @@ every commit.
   shares) and with `restore-memory`: up to 5 GB of garbage before it collected (in a gatsby project's install and
   build, no collection from 5 s to 217 s). The SDK now sends the engine's memory to each Worker once (the FS Worker,
   the pump Worker of the console, agent and QMP channels); the FS Worker's later attaches, `snapshot-memory` and
-  `restore-memory` leave it out and it uses the one it has (`docs/host-engine.md` §4). The page process of a pod
-  running a gatsby build peaked at 4.0 GB (median of 4 runs, at most 4.6) where it reached 6.7 (4.75–8.44 in 6 runs,
-  one ended at WebKit's 8 GB).
+  `restore-memory` leave it out and it uses the one it has (`docs/host-engine.md` §4). A gatsby project's install, dev
+  and build, 6 runs each with and without it: the page process's build peak is 4.7 GB at the median either way, and at
+  most 5.1 GB where it reached 7.7 and 8.2 GB in two of them (the second ended at WebKit's 8 GB).
 
 - **Host processes, WebKit: an emscripten build's idle threads no longer stop the page's garbage collections**: sharp's libvips threads (`@img/sharp-wasm32`) idle in their futexes' `memory.atomic.wait32`, which has no
   timeout, and on WebKit a thread blocked there keeps its heap's collection from ending: the page's GC helper threads

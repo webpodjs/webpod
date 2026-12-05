@@ -15,8 +15,13 @@ export const MOUNT = "/usr/local/lib/node_modules/npm";
 // licenses and the libc of optional dependencies), and npm keeps every one in its cache, the pod's $HOME, which counts
 // in the origin's storage quota: nuxt's install wrote 576 MB of packuments. They are kept gzipped (78 MB), under cache
 // keys of their own (an npm without the change, the guest's, does not read them: it fetches and keeps its own), the
-// entries such an npm kept still read; revalidation, --offline and the rest of npm's cache are as they were. WEBPOD_NPM_PACKUMENT_GZIP=0 keeps them as npm does.
-const GZ = "request.headers.get('pacote-req-type') === 'packument' && process.env.WEBPOD_NPM_PACKUMENT_GZIP !== '0'";
+// entries such an npm kept still read; revalidation, --offline and the rest of npm's cache are as they were. On WebKit
+// only (Safari, iOS, WebKit on Linux: the host's globalThis[Symbol.for("webpod.host")].webkit), whose quota is the
+// tight one: host processes' gzip is pako, JavaScript (24 MB/s at level 6, 48 at level 1), and nuxt's 576 MB made its
+// install 12.5 s slower on Chromium. At level 1 nuxt's take 91 MB instead of 78 (natively; its
+// cache 156 MB instead of 143).
+// WEBPOD_NPM_PACKUMENT_GZIP=1 keeps them gzipped in any browser, =0 as npm does.
+const GZ = "request.headers.get('pacote-req-type') === 'packument' && (process.env.WEBPOD_NPM_PACKUMENT_GZIP ? process.env.WEBPOD_NPM_PACKUMENT_GZIP !== '0' : !!globalThis[Symbol.for('webpod.host')]?.webkit)";
 const MFH = "node_modules/make-fetch-happen/lib/cache/";
 export const PATCHES = [
   {
@@ -71,7 +76,7 @@ export const PATCHES = [
           "      delete cacheOpts.integrityEmitter\n" +
           "    }\n",
       },
-      { find: "        tee.pipe(cacheStream)\n", replace: "        ;(gzip ? tee.pipe(zlib.createGzip({ level: 6 })) : tee).pipe(cacheStream)\n" },
+      { find: "        tee.pipe(cacheStream)\n", replace: "        ;(gzip ? tee.pipe(zlib.createGzip({ level: 1 })) : tee).pipe(cacheStream)\n" },
       {
         // respond: gunzipped, at its own size
         find: "      const headers = { ...this.policy.responseHeaders() }\n",
