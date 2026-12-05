@@ -111,7 +111,7 @@ The other packages are 0.3.0's. `docs/tools.md`.
   the page stops answering. Seen with `gatsby build` in host mode, at about 8 GB. `sudo sysctl -w
   vm.max_map_count=1048576` avoids it. Safari (macOS, iOS) is not affected. Details:
 .
-- **WebKit: a big project's build in host mode takes about 5 GB**: `gatsby build` peaks at 4.4 to 5.1 GB of the
+- **WebKit: a big project's build in host mode takes about 4.7 GB**: `gatsby build` peaks at 4.3 to 5.1 GB of the
   page's process in Linux WebKit (4.7 at the median of 6 runs; Chromium: 2.6 GB), mostly the JavaScript heaps of the
   build's node processes' Workers. WebKit ends a page past 7 GB + 1 GB on machines with up to 16 GB (15 GB + 1 GB
   above), which 0.3.0's peaks (4.4 to 8.8 GB) reached in about one round in six.
