@@ -263,8 +263,9 @@ Object.assign(impls, {
       const env = {};
       for (const p of options.envPairs ?? []) { const i = p.indexOf("="); if (i > 0) env[p.slice(0, i)] = p.slice(i + 1); }
       if ((options.stdio ?? []).some((s, i) => i > 2 && s.type !== "ignore")) throw ctx.unsupported?.("spawnSync with stdio fds 3 and up") ?? new Error("unsupported child stdio");
-      // (fd 1 or 2 of the child to the other of this process's: { fd })
-      const stdio = (options.stdio ?? []).map((s, i) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : i > 0 && s.type === "fd" && s.fd !== i && (s.fd === 1 || s.fd === 2) ? { fd: s.fd } : "inherit"));
+      // (fd 1 or 2 of the child to another of this process's, the other one or a pipe its parent gave it: { fd })
+      const other = (s, i) => i > 0 && s.type === "fd" && s.fd !== i && (s.fd === 1 || s.fd === 2 || (s.fd > 2 && ctx.host.handleType?.(s.fd) === "PIPE"));
+      const stdio = (options.stdio ?? []).map((s, i) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : other(s, i) ? { fd: s.fd } : "inherit"));
       const input = options.stdio?.[0]?.input;
       const r = ctx.host.spawnSync({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env, stdio, input, timeout: options.timeout, maxBuffer: options.maxBuffer, killSignal: options.killSignal });
       const Buffer = ctx.requireBuiltin("buffer").Buffer;
