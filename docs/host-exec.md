@@ -590,6 +590,15 @@ The task that closes one updates this list when it is merged:
   responses have them serves it (`ELECTRON_MIRROR=https://cdn.npmmirror.com/binaries/electron/` with
   `ELECTRON_CUSTOM_DIR={{ version }}`), or a CORS proxy or relay route carries github.com and
   release-assets.githubusercontent.com.
+- A registry (or any server) that speaks HTTP/1.1 gets at most 6 connections at once from the browser's `fetch()`,
+  which host processes' and the guest's requests to it go through (the browsers' limit per host for HTTP/1.1, in
+  Chromium, Firefox and WebKit alike), where npm opens up to 15 and pnpm 16: an install's downloads from it queue in
+  the browser. Verdaccio as it is, a private registry behind a server without HTTP/2, any `http://` one (browsers
+  speak HTTP/2 over TLS only) are such; the public npm registry speaks HTTP/2, on which the requests share one
+  connection. Where such a registry's installs matter, serve it over HTTPS with HTTP/2 (a reverse proxy in front of
+  it: nginx's `http2`, Caddy). The network path itself adds a few milliseconds to a request (nuxt's install
+  from a registry 40 ms away over HTTP/2 took 37.6 s in Chromium, 47.5 s in WebKit, 32 to 34 s natively; each
+  response's head 44 to 52 ms in all three).
 - UDP: host processes' `dgram` sockets reach one another on the pod's loopback only (Differences, "UDP"). A
   datagram to any other address fails with `ENETUNREACH` (a browser sends no UDP; the first says so on stderr),
   multicast (`addMembership`) with `ENOSYS`, and the guest's UDP sockets are not reached, nor the other way

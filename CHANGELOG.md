@@ -51,6 +51,14 @@ every commit.
   one still open when the workspace syncs, still gets its object then and the rest of its bytes through a sync access
   handle. `docs/design/opfs-quota.md` §2.
 
+- **The net Worker wakes for less**: its pump made an `AbortController` for each sleep and aborted it to
+  wake, which under load is thousands of times a second (a host process's message, a fetch's chunk): 10% of its busy
+  time in Chromium while host processes downloaded 150 MB/s. A sleep's end is handed over instead
+  (`@webpodjs/abi`'s `waitReadable` option `onSleep`), and the stack's next timer bounds the sleep's own watchdog: 120
+  documents of 20 KB to 8 MB (155 MB) through 16 sockets of a host process took 3% less time in Chromium, 6.5% in
+  WebKit, 8.5% in Firefox (median of 12 runs each, a server on the LAN). An install from a registry over the internet
+  does not see it: there the network path adds a few milliseconds to a request (`docs/host-exec.md`, Known gaps).
+
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
   (while nothing changed the file); `readlink` answers from what the process knows of the path (a directory's listing,

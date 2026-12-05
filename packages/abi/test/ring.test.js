@@ -180,6 +180,27 @@ test("releaseWaits settles the waits a ring's sleeps left, and its sleeps wake",
   }
 });
 
+test("onSleep has the sleep's end: a wake without an AbortSignal; no sleep, no call", async () => {
+  const sab = createRing(256);
+  const p = new RingProducer(sab);
+  const c = new RingConsumer(sab);
+  // It sleeps: onSleep has its end at once, which wakes it well before the watchdog (twice: nothing more).
+  let end = null;
+  const t = performance.now();
+  const sleep = waitReadable(c, { watchdogMs: 60000, onSleep: (e) => (end = e) });
+  assert.equal(typeof end, "function");
+  setTimeout(() => (end(), end()), 10);
+  await sleep;
+  assert.ok(performance.now() - t < 1000);
+  // A message there already: no sleep, no onSleep.
+  assert.ok(p.tryPush(bytes(1)));
+  let called = false;
+  await waitReadable(c, { watchdogMs: 60000, onSleep: () => (called = true) });
+  assert.equal(called, false);
+  assert.deepEqual(c.tryPop(), bytes(1));
+  await settleWaits();
+});
+
 test("rings whose waits were released are not kept: their memory is freed", () => {
   // A pending waitAsync that is never notified kept its ring, and what its reaction holds, for as long as the thread
   // lived: 2000 rings of 4 MiB, each with an aborted sleep, released, then a collection.
