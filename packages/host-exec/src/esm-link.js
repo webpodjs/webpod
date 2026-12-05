@@ -5,6 +5,7 @@
 // emnapi, @tybys/wasm-util and memfs's browser build); rolldown's is one self-contained file. builtins: the URLs of
 // the node builtins the graph may import (a light thread's node:worker_threads, impl-worker.js); any other is an error.
 import { esmScan } from "./acf-scan.js";
+import { esmCompat } from "./compat.js";
 const linked = new Map();
 export function linkModule(ctx, file, readText, readJson, entry = false, stack = [], builtins = null) {
   if (!entry && linked.has(file)) return linked.get(file);
@@ -40,7 +41,8 @@ export function linkModule(ctx, file, readText, readJson, entry = false, stack =
   // The import specifiers' positions from the ES module scan (acf-scan.js esmScan), else node's own acorn (a
   // bundle's text can look like an import statement); a file without a line that starts with import or export has none
   // (rolldown's 1 MB script: no 200 ms parse).
-  let src = readText(file);
+  // (with compat.js's ESM_COMPAT edits, as impl-esm.js has a module: @pnpm/wasm's thread script)
+  let src = esmCompat(file, readText(file), ctx.host?.env);
   const scanned = () => esmScan(src)?.sources.map(([start, end, value]) => ({ start, end, value }));
   const sources = !/^[ \t]*(?:import|export)\b/m.test(src) ? [] : scanned() ?? ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")
     .parse(src, { ecmaVersion: "latest", sourceType: "module" }).body

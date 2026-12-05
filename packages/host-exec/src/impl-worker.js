@@ -146,9 +146,37 @@ const emRun = (m) => {
   const fn = (0, eval)("(function (exports, require, module, __filename, __dirname) {" + em.source + "\\n})\\n//# sourceURL=" + em.url);
   fn.call(module.exports, module.exports, require, module, em.filename, em.filename.slice(0, em.filename.lastIndexOf("/")) || "/");
 };
+// @pnpm/wasm's wasm threads (compat.js ESM_COMPAT): the WASI calls that need nothing of its supervisor's here,
+// without a message to it and back: its clocks (as @tybys/wasm-util has them there: in milliseconds, the monotonic one
+// from the supervisor's timeOrigin), random bytes, and sched_yield as a pause of YIELD_MS (about what its round trip to
+// the supervisor took, so that a thread that yields in a loop still sleeps between two).
+const YIELD_MS = 0.2;
+const wasiLocal = (namespace, memory, timeOrigin, imports) => {
+  if (namespace !== "wasi_snapshot_preview1" || !(memory instanceof WebAssembly.Memory) || typeof timeOrigin !== "number") return {};
+  const pause = new Int32Array(new SharedArrayBuffer(4)), out = {};
+  if (imports.sched_yield) out.sched_yield = () => { Atomics.wait(pause, 0, 0, YIELD_MS); return 0; };
+  if (imports.clock_time_get) out.clock_time_get = (id, _precision, time) => {
+    time = Number(time);
+    if (time === 0) return 28;
+    const view = new DataView(memory.buffer);
+    if (id === 0) { view.setBigUint64(time, BigInt(Date.now()) * BigInt(1e6), true); return 0; }
+    if (id !== 1 && id !== 2 && id !== 3) return 28;
+    const t = (performance.timeOrigin + performance.now() - timeOrigin) / 1e3, s = Math.trunc(t), ms = Math.floor(1e3 * (t - s));
+    view.setBigUint64(time, BigInt(s) * BigInt(1e9) + BigInt(ms) * BigInt(1e6), true);
+    return 0;
+  };
+  if (imports.random_get) out.random_get = (buf, len) => {
+    buf = Number(buf); len = Number(len);
+    if (buf === 0) return 28;
+    const tmp = new Uint8Array(Math.min(len, 65536));
+    for (let o = 0; o < len; o += tmp.length) { const n = Math.min(tmp.length, len - o); crypto.getRandomValues(tmp.subarray(0, n)); new Uint8Array(memory.buffer, buf + o, n).set(tmp.subarray(0, n)); }
+    return 0;
+  };
+  return out;
+};
 self.addEventListener("message", ({ data: m }) => {
   if (m?.__webpodLight !== "load") return deliver(m);
-  globalThis[Symbol.for("webpod.light")] = { parentPort, workerData: m.workerData, threadId: m.threadId };
+  globalThis[Symbol.for("webpod.light")] = { parentPort, workerData: m.workerData, threadId: m.threadId, wasiLocal };
   // With its lock, as a full thread's (worker.js holdThreadLock); not at all if its parent took it first.
   let ran = false;
   const go = () => {
