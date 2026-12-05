@@ -70,7 +70,7 @@ const parentPort = {
   removeAllListeners(type) { if (type === undefined) listeners.clear(); else listeners.delete(type); return parentPort; },
   listenerCount(type) { return listeners.get(type)?.length ?? 0; },
   emit,
-  postMessage(v, transfer) { post({ __webpodLight: "message", v }, Array.isArray(transfer) ? transfer : transfer?.transfer); },
+  postMessage(v, transfer) { const t = Array.isArray(transfer) ? transfer : transfer?.transfer; post({ __webpodLight: "message", v, ...(t?.some((x) => x instanceof MessagePort) ? { ports: true } : {}) }, t); },
   start, ref() {}, unref() {}, hasRef: () => true, close() {},
 };
 // (an emscripten pthread's also to the browser's console: its main thread may be blocked, waiting for it)
@@ -392,10 +392,13 @@ Object.assign(impls, {
         this.#w.onerror = (e) => { e.preventDefault?.(); ctx.loop.callback(() => this.#failed(e.error ?? new Error(e.message ?? "light thread error"))); };
         if (this.#load) this.#w.postMessage(this.#load);
       }
+      // Its messages straight to the Worker's listeners (ctx.passLocal; one with ports through the public port, as
+      // before), also those it posted before a terminate() that come after it, until its exit (as node's: what it sent
+      // first comes first).
       #fromThread(m) {
-        if (this.#done) return;
+        if (this.#done && m?.__webpodLight !== "message") return;
         const t = io().messageTypes;
-        if (m?.__webpodLight === "message") this.#pub?.postMessage(m.v);
+        if (m?.__webpodLight === "message") { if (m.ports) this.#pub?.postMessage(m.v); else if (this.#pub) ctx.passLocal(this.#pub, m.v, [this.#env]); }
         else if (m?.__webpodLight === "online") this.#env.postMessage({ type: t.UP_AND_RUNNING });
         else if (m?.__webpodLight === "out") this.#env.postMessage({ type: t.STDIO_PAYLOAD, stream: m.fd === 2 ? "stderr" : "stdout", chunks: [{ chunk: m.text, encoding: "utf8" }] });
         else if (m?.__webpodLight === "error") this.#failed(Object.assign(new (globalThis[m.error?.name] ?? Error)(m.error?.message ?? "light thread error"), { stack: m.error?.stack }, m.error?.code !== undefined ? { code: m.error.code } : {}));

@@ -695,6 +695,19 @@ Object.assign(impls, {
     // ports), what it had received first), not through this thread's event loop, which a parent blocked right after it
     // posted does not run.
     ctx.tapPort = (p, f) => { const s = S.get(p); s.tap = f; for (const m of s.queue.splice(0)) f(m.data, m.ports); };
+    // A light thread's message to its Worker (impl-worker.js): a copy of its own already (the browser's clone of
+    // it), so to the peer of p as it is, without another clone; in this callback when nothing waits before it there nor
+    // at the peers of `after` (the thread's other ports: what they got first comes first, as it did through the loop).
+    const waits = (x) => { const o = S.get(x)?.peer; return !!o && (S.get(o).posted || S.get(o).queue.length > 0); };
+    ctx.passLocal = (p, data, after = []) => {
+      const s = S.get(p);
+      if (s.closed || !s.peer || S.get(s.peer).closed) return;
+      const peer = S.get(s.peer);
+      if (peer.tap) return peer.tap(data, []);
+      if (peer.started && !peer.posted && !peer.queue.length && !after.some(waits)) return void emit.call(s.peer, data, [], "message");
+      peer.queue.push({ data, ports: [] });
+      flush(s.peer);
+    };
     ctx.remotePort = remotePort;
     ctx.takeHeld = takeHeld;
     ctx.sendHeld = sendHeld;
