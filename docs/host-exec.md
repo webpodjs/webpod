@@ -17,7 +17,7 @@ node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 
 | | Host processes |
 |---|---|
-| Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's and corepack's files and the image's platform files (`/etc/alpine-release`, `/etc/os-release` and OpenSSL's names in `/usr/lib`: below) (`/` lists the mounts too: `workspace`, `root`, `tmp`, `dev`), and `/dev` has `null`, `zero`, `random`, `urandom` and `tty` (the process's terminal, else ENXIO, as without a controlling terminal); a process that writes there (`corepack enable`'s links in `/usr/local/bin`, `npm i -g`) runs in the guest instead when nothing visible happened yet (no output, no file written in a share, no child, no listening socket), else it gets EROFS. With the shares that is only what writes outside `/workspace`, `$HOME` and `/tmp` (npm's cache, vite's, `tsc --incremental`'s and jest's stay on the host); an image without them (`node`) runs a process that first writes to `$HOME` or `/tmp` in the guest too |
+| Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's, corepack's and yarn 1's files and the image's platform files (`/etc/alpine-release`, `/etc/os-release` and OpenSSL's names in `/usr/lib`: below) (`/` lists the mounts too: `workspace`, `root`, `tmp`, `dev`), and `/dev` has `null`, `zero`, `random`, `urandom` and `tty` (the process's terminal, else ENXIO, as without a controlling terminal); a process that writes there (`corepack enable`'s links in `/usr/local/bin`, `npm i -g`) runs in the guest instead when nothing visible happened yet (no output, no file written in a share, no child, no listening socket), else it gets EROFS. With the shares that is only what writes outside `/workspace`, `$HOME` and `/tmp` (npm's cache, vite's, `tsc --incremental`'s and jest's stay on the host); an image without them (`node`) runs a process that first writes to `$HOME` or `/tmp` in the guest too |
 | Network | sockets go through the pod's net Worker: the guest's routes, deny rules, CORS proxy and relay |
 | Ports | the guest's port space: a host process listening on 5173 holds that port in the guest too (`curl localhost:5173` there reaches it), and previews and `pod.fetch` reach it; a host process's `localhost:<port>` reaches the guest's servers |
 | Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one or of `exec "$@"`, a `#!/bin/sh` script that only `exec`s one with its `"$@"`: yarn berry's `PATH` wrappers) is another host process (with `WEBPOD_NODE=guest` in its environment a guest one, as the shim's), a `fork()` child too, with its IPC channel, and a `worker_threads` thread a Worker of its own; `sh -c` of a script of commands joined by `&&`, `||` and `;`, with assignments, `$VAR`s, `cd`, `export`, `echo` and redirections to files (`packages/host-exec/src/host-sh.js`'s subset: npm scripts such as `tsc -b && vite build`, `NODE_ENV=production webpack`, `echo "Error: no test specified" && exit 1`) is a host process too, which starts each command as a host process's child, as busybox ash, the guest's sh, would (its words, exit codes, messages and signals: "Differences", below), unless more of its commands run in the guest than on the host or its environment has `WEBPOD_HOST_SH=0`; esbuild, rollup, lightningcss and napi-rs addons (rolldown, @tailwindcss/oxide, oxc-*, unrs-resolver, @rspack/binding,...) run as their wasm builds, TypeScript 7's tsc as @typescript/typescript-wasip1-wasm (7.1) or @webpodjs/typescript-wasip1 (7.0); a wasm program (an executable WASI module, or a tool launcher whose command is one: WASI, below) is a wasi process, a Worker without node's lib; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through; a program that is nowhere (not on the host, and none of its `PATH`'s paths in the guest) is ENOENT, as node's spawn reports it |
@@ -52,22 +52,24 @@ version's.
 | Release asset | |
 |---|---|
 | `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`: the host process Worker (`dist/worker.js`, with Node's lib in `node-lib.json`), and a wasm program's (`dist/wasi-worker.js`, next to it). Packed, not published to npm: `npm install` the file |
-| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1) (`release.json`'s `npmTree`; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm and yarn run in the guest. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). Its npm keeps the packuments in its cache compressed (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB): as zstd from 0.3.2, in every browser (115 MB; gzip where the page could not fetch `zstd.wasm`), gzipped on WebKit only in 0.3.1 (`docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`scripts/npm-patches.mjs`, appended to the tree by `build-assets.sh`) |
+| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1), and its yarn 1 (`/opt/yarn-v1.22.22`, node:22-alpine's, with the images' `yarn` and `yarnpkg`, links to its `bin/yarn.js`; from 0.3.2: 13 entries, 5.3 MB more) (`release.json`'s `npmTree`; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm run in the guest, and without yarn 1 (a tree before 0.3.2) the image's yarn does. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). Its npm keeps the packuments in its cache compressed (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB): as zstd from 0.3.2, in every browser (115 MB; gzip where the page could not fetch `zstd.wasm`), gzipped on WebKit only in 0.3.1 (`docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`scripts/npm-patches.mjs`, appended to the tree by `build-assets.sh`) |
 | `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
 
 From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
 `packages/host-exec/README.md`), `images/build.sh node-fast` (`ENGINE=<engine dist>` for its boot
-snapshot, `images/README.md`), and the tree packed from the npm and corepack of the image's node (10.9.x, 0.36.x)
+snapshot, `images/README.md`), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x, 0.36.x, 1.22.22)
 by `packages/host-exec/test/npm-tree.mjs` (`scripts/release/build-assets.sh` takes them from the `node` image):
 
 ```sh
-npm pack npm@10.9.9 corepack@0.36.0 && tar -xzf npm-10.9.9.tgz && mkdir -p cp && tar -xzf corepack-0.36.0.tgz -C cp
+npm pack npm@10.9.9 corepack@0.36.0 yarn@1.22.22 && tar -xzf npm-10.9.9.tgz && mkdir -p cp y && tar -xzf corepack-0.36.0.tgz -C cp
+tar -xzf yarn-1.22.22.tgz -C y # the same files as node:22-alpine's /opt/yarn-v1.22.22
 ln -s../lib/node_modules/npm/bin/npm-cli.js npm && ln -s../lib/node_modules/npm/bin/npx-cli.js npx
 ln -s../lib/node_modules/corepack/dist/corepack.js corepack
 ln -s../lib/node_modules/corepack/dist/pnpm.js pnpm && ln -s../lib/node_modules/corepack/dist/pnpx.js pnpx
+ln -s /opt/yarn-v1.22.22/bin/yarn.js yarn && ln -s /opt/yarn-v1.22.22/bin/yarn.js yarnpkg
 node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm cp/package /usr/local/lib/node_modules/corepack \
-  npm /usr/local/bin/npm npx /usr/local/bin/npx corepack /usr/local/bin/corepack pnpm /usr/local/bin/pnpm \
-  pnpx /usr/local/bin/pnpx npm-tree.bin
+  y/package /opt/yarn-v1.22.22 npm /usr/local/bin/npm npx /usr/local/bin/npx corepack /usr/local/bin/corepack \
+  pnpm /usr/local/bin/pnpm pnpx /usr/local/bin/pnpx yarn /usr/local/bin/yarn yarnpkg /usr/local/bin/yarnpkg npm-tree.bin
 ```
 
 ## Turning it on
@@ -214,6 +216,7 @@ guest otherwise. Without `hostExec` it behaves as `node` (`images/README.md`).
 | `/usr/local/sbin/node` | the node shim, first in `PATH`: hands the process to the host (`docs/agent-protocol.md`, "Host mode") |
 | `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest |
 | `/usr/local/bin/node` | node's binary: a script that names it runs in the guest |
+| `/usr/local/bin/yarn`, `yarnpkg` | links to yarn 1's `bin/yarn.js` (`/opt/yarn-v1.22.22`, in the host's tree too), as npm and corepack link a package manager's bin: node:22-alpine links `yarn` to yarn's sh launcher, which forks five times in the guest before its node starts (0.5 to 2.7 s more for a `yarn --version` of 0.6 s on the host); `node` has them too |
 | `/etc/webpod/host-exec.json` | the image's fallback table |
 
 The shim runs the guest's node, in place of itself, when `WEBPOD_NODE=guest` is set
@@ -222,8 +225,9 @@ or a socket above fd 2 (stdio pipes above 2 of a guest parent's spawn, which hos
 a node option host mode does not know (on its command line or in `NODE_OPTIONS`), no script (the
 REPL, a script on stdin; `--version`, `--help` and `--completion-bash` print on the host, as node's
 do; `node --test` runs node:test's runner there, its test files as host children), a cwd or a script
-outside what host processes see, or a script a
-fallback table lists, and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
+outside what host processes see (a script the read-only tree has as a link, `/usr/local/bin/yarn`, is what the
+guest's link leads to: corepack's shim after `corepack enable`), or a script a fallback table lists, and when
+the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
 
 **Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`images/node-fast/shares`, its
 `build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and
@@ -584,6 +588,18 @@ The task that closes one updates this list when it is merged:
   not for the graph's modules evaluated after it, which see the import's store where node's see `other`.
 
 - Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
+- After `corepack enable` in the guest, which links `yarn` and `yarnpkg` in `/usr/local/bin` to corepack's shims, the
+  guest's `yarn` (a terminal's, its scripts') is corepack's on the host too (the shim follows the guest's link),
+  but a host process that starts `yarn` or `yarnpkg` from `PATH` (an npm script's `yarn build`, a host `sh -c`'s) still
+  runs yarn 1: its `/usr/local/bin` is the image's, the read-only tree. yarn's own children (`yarn run`'s scripts) start
+  yarn through yarn's `PATH` wrappers, the same yarn; `corepack yarn` is corepack's everywhere.
+- yarn 1 keeps every optional package of an install in its cache, every platform's (it leaves the others out only
+  when it links node_modules): a SvelteKit app's with vite 8 (rolldown's 16 bindings, about 32 MB each) is 607 MB, a
+  Nuxt app's 1.3 GB, as natively; npm and pnpm fetch this platform's alone. A host process's cache is
+  `$HOME/.cache/yarn`, in the origin's storage: in Linux WebKit (a quota of 1 GB, Playwright's and GNOME Web's) the
+  SvelteKit app's cold install fails with ENOSPC, and the entry it left half written fails the next one (`There should
+  only be one folder in a package cache`: `yarn cache clean`); Chromium's and Firefox's quotas, a share of the
+  disk, had room for it.
 - A program the guest's shell starts with its stdin from a file (`rg x < in.txt`) or a character device other than
   `/dev/null` gets it through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: it
   reads the same bytes, but what takes a regular file's size or seeks it does as with a pipe (`< /dev/null` is no stdin

@@ -85,7 +85,7 @@ match (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`):
 | `webpod-image-<name>-X.Y.Z.tar.zst` | built-in images (`base`, `node`, `node-fast`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine). `node-fast` (from 0.2.0) is `node` for host processes (`docs/host-exec.md`) |
 | `webpodjs-<package>-X.Y.Z.tgz` | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
 | `webpodjs-host-exec-X.Y.Z.tgz` | `@webpodjs/host-exec` (from 0.2.0): the host processes' node Worker, packed only, not on npm |
-| `webpod-npm-tree-X.Y.Z.bin` | npm's read-only tree for host processes (`hostExec.tree`, from 0.2.0): the node image's own npm, and its corepack from 0.3.0 |
+| `webpod-npm-tree-X.Y.Z.bin` | npm's read-only tree for host processes (`hostExec.tree`, from 0.2.0): the node image's own npm, its corepack from 0.3.0, and its yarn 1 from 0.3.2 |
 | `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
 
 ```sh

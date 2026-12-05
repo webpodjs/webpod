@@ -18,6 +18,21 @@ every commit.
 
 ### Changed
 
+- **yarn 1 on the host**: the `node` and `node-fast` images link `/usr/local/bin/yarn` and `yarnpkg` to
+  yarn 1's `bin/yarn.js` (node:22-alpine's `/opt/yarn-v1.22.22`), as npm and corepack link a package manager's bin,
+  where node:22-alpine linked `yarn` to yarn's sh launcher (five forks in the guest before its node), and the release's
+  tree has that yarn 1 with the two links (13 entries, 5.3 MB more): a terminal's `yarn` reaches the host through the
+  node shim, and host processes find it on `PATH`. `yarn --version` took 54 s in the guest's node, 0.6 s on the host (a
+  node-fast pod, Linux Chromium). `yarn install` in a pod, cold (no cache or lockfile) / warm (the cache,
+  `--prefer-offline`): a SvelteKit app's (1,917 entries in node_modules) 27.5-33.3 s / 3.3-3.4 s in Chromium, 52.7-56.3
+  / 8.8-9.0 in Firefox, 16.9 min / 3.7 min with the guest's yarn (Chromium); a Nuxt app's (14,504) 85-94 s / 22-25 s in
+  Chromium, 193-197 / 69-71 in Firefox (natively 6.3 / 0.7-1.1 s and 18.7-21.9 / 5.9-6.6 s); node_modules and yarn.lock
+  native yarn 1's in each. yarn 1 keeps every platform's optional packages in its cache (607 MB and 1.3 GB, natively
+  too), which Linux WebKit's 1 GB quota has no room for (Known gaps). The SDK's shim runs a script the tree has as a
+  link (`/usr/local/bin/*`) as what the guest's link leads to, a readlink in the guest (7 to 12 ms): after `corepack
+  enable` the guest's `yarn` is corepack's on the host too. `build-assets.sh` fails when the node image's yarn link
+  leads nowhere (a node:22-alpine digest with another `YARN_VERSION`).
+
 - **Host processes: three small costs less**: `new URL` of an invalid string without the engine's
   exception (`URL.parse`; npm's hosted-git-info tries one for each dependency's spec: half its time in Chromium); a
   directory's rename or removal drops what host processes cached below it by an index of their keys, not a scan of
@@ -168,6 +183,9 @@ every commit.
   `WEBPOD_HOST_SH=0` in a process's environment: its `sh -c` in the guest.
 
 ### Fixed
+
+- **`yarnpkg` in the guest is the image's yarn 1**: the SDK ran the guest's `/usr/local/bin/yarnpkg`, yarn
+  1's, as corepack's `yarnpkg.js` on the host (corepack's yarn, which it downloads).
 
 - **Host processes: a 9P reply goes to its own request**: a host process's synchronous file call
   could take the reply of a clunk that a cached walk's callback sent while the call waited (the directory cache of a

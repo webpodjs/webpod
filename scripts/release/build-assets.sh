@@ -5,7 +5,8 @@
 #   webpodjs-<package>-<version>.tgz             the npm packages (npm pack), FS/net Worker wasm included,
 #                                                and the private ones (packed, never published: host-exec)
 #   webpod-npm-tree-<version>.bin                npm's read-only tree for host processes (hostExec.tree), the
-#                                                node image's own npm and corepack (with the images step, when it builds node)
+#                                                node image's own npm, corepack and yarn 1 (with the images step, when it
+#                                                builds node)
 #   release.json                                 index: engine build id, images, boot snapshot bindings
 #   SHA256SUMS
 # Usage: scripts/release/build-assets.sh <version> [OUT]
@@ -74,16 +75,22 @@ if has images; then
   done
   # npm's tree for host processes: the node image's npm and corepack, the guest's versions, with
   # their links in /usr/local/bin (corepack enable finds its install directory by them; its pnpm and pnpx shims, which
-  # node and node-fast have, so that the host runs them and `corepack enable pnpm` has nothing to write), and its
-  # wpm.
+  # node and node-fast have, so that the host runs them and `corepack enable pnpm` has nothing to write), its
+  # wpm, and its yarn 1 (node:22-alpine's /opt/yarn-v<YARN_VERSION>) with the images' yarn and yarnpkg, links to
+  # its bin/yarn.js.
   if [ -f "$work/node/root.erofs" ]; then
     fsck.erofs --extract="$work/node-root" --preserve-perms --no-preserve-owner "$work/node/root.erofs" > /dev/null
     r="$work/node-root/usr/local"
+    yarn=$(readlink "$r/bin/yarn" || true)
+    case "$yarn" in /opt/yarn-v*/bin/yarn.js) ;; *) yarn= ;; esac
+    [ -n "$yarn" ] && [ -f "$work/node-root$yarn" ] || { echo "the node image's /usr/local/bin/yarn leads to '$(readlink "$r/bin/yarn")', not to a yarn 1 bin/yarn.js it has (images/<name>/add/usr/local/bin/yarn and yarnpkg: their target names node:22-alpine's YARN_VERSION)" >&2; exit 1; }
+    yarn=${yarn%/bin/yarn.js}
     node packages/host-exec/test/npm-tree.mjs "$r/lib/node_modules/npm" /usr/local/lib/node_modules/npm \
       "$r/lib/node_modules/corepack" /usr/local/lib/node_modules/corepack \
       "$r/lib/node_modules/@webpodjs/wpm" /usr/local/lib/node_modules/@webpodjs/wpm \
+      "$work/node-root$yarn" "$yarn" \
       "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack "$r/bin/wpm" /usr/local/bin/wpm \
-      "$r/bin/pnpm" /usr/local/bin/pnpm "$r/bin/pnpx" /usr/local/bin/pnpx \
+      "$r/bin/pnpm" /usr/local/bin/pnpm "$r/bin/pnpx" /usr/local/bin/pnpx "$r/bin/yarn" /usr/local/bin/yarn "$r/bin/yarnpkg" /usr/local/bin/yarnpkg \
       "$out/webpod-npm-tree-$version.bin"
     # npm's changes for host processes (packages/host-exec/scripts/npm-patches.mjs: packuments kept gzipped in its
     # cache), after npm's own files, which they replace

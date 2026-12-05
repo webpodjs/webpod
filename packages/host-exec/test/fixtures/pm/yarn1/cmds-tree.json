@@ -1,0 +1,102 @@
+[
+ {
+  "name": "version",
+  "args": [
+   "/usr/local/bin/yarn",
+   "--version"
+  ],
+  "nativeArgs": [
+   ".yarn1/bin/yarn.js",
+   "--version"
+  ]
+ },
+ {
+  "name": "yarnpkg",
+  "args": [
+   "/usr/local/bin/yarnpkg",
+   "--version"
+  ],
+  "nativeArgs": [
+   ".yarn1/bin/yarn.js",
+   "--version"
+  ]
+ },
+ {
+  "name": "install",
+  "args": [
+   "/usr/local/bin/yarn",
+   "install",
+   "--non-interactive",
+   "--no-progress"
+  ],
+  "nativeArgs": [
+   ".yarn1/bin/yarn.js",
+   "install",
+   "--non-interactive",
+   "--no-progress"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "tree",
+  "args": [
+   "tree.js"
+  ]
+ },
+ {
+  "name": "add",
+  "args": [
+   "/usr/local/bin/yarn",
+   "add",
+   "is-odd@3.0.1",
+   "--non-interactive",
+   "--no-progress"
+  ],
+  "nativeArgs": [
+   ".yarn1/bin/yarn.js",
+   "add",
+   "is-odd@3.0.1",
+   "--non-interactive",
+   "--no-progress"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "tree-add",
+  "args": [
+   "tree.js"
+  ]
+ },
+ {
+  "name": "run",
+  "args": [
+   "/usr/local/bin/yarn",
+   "run",
+   "--silent",
+   "hello"
+  ],
+  "nativeArgs": [
+   ".yarn1/bin/yarn.js",
+   "run",
+   "--silent",
+   "hello"
+  ]
+ },
+ {
+  "name": "list",
+  "args": [
+   "/usr/local/bin/yarn",
+   "list",
+   "--depth=0",
+   "--json",
+   "--silent"
+  ],
+  "nativeArgs": [
+   ".yarn1/bin/yarn.js",
+   "list",
+   "--depth=0",
+   "--json",
+   "--silent"
+  ]
+ }
+]

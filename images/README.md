@@ -8,7 +8,10 @@
 | `python` | `python:3.12-alpine` | Python 3.12, pip, venv |
 
 Each `<name>/source` pins an OCI image by digest; an optional `<name>/add/` tree is layered on
-top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node` and `node-fast`. Optional files
+top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node` and `node-fast`, and their `yarn` and `yarnpkg`: links to
+yarn 1's `bin/yarn.js` (`/opt/yarn-v1.22.22`), as npm and corepack link a package manager's bin, where node:22-alpine links
+`yarn` to yarn's sh launcher, five forks in the guest before its node starts (the link names the image's
+`YARN_VERSION`: a new digest may need another, and `scripts/release/build-assets.sh` fails when it leads nowhere). Optional files
 beside it: `<name>/env` (`KEY=VALUE` lines over the image's environment, `webpod-build build --env`:
 `node` and `node-fast` put wpm's `/root/.webpod/bin` and `bin-low` in `PATH`, and their
 `add/etc/profile.d/webpod.sh` in a login shell's, which `/etc/profile` sets anew), `<name>/wpm`
@@ -54,6 +57,7 @@ the guest otherwise. With a default pod it behaves as `node`.
 | `/usr/local/sbin/node` | the node shim: a symlink to the agent (`/.webpod/bin/webpod-agent`, its `node` entry, docs/agent-protocol.md "Host mode"), first in `PATH` where `node` has wrapper |
 | `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest (`WEBPOD_NODE=guest`, fallbacks, no host): wrapper, with the same flags, preload and `WEBPOD_NODE_FLAGS` |
 | `/usr/local/bin/node` | the binary, where it is in `node`: `process.execPath` of the guest's node, so its `fork()` stays there |
+| `/usr/local/bin/yarn`, `yarnpkg` | yarn 1's `bin/yarn.js`, as in `node`: the guest's `yarn` is a node script the shim hands to the host, which runs it from the read-only tree |
 | `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`, also for the node children of host processes, `npx vitest`, `npm test`): `**/.next/build/chunks/**` and `**/.next/dev/build/chunks/**` (the node workers a guest next's turbopack starts from `PATH` for its loaders, `pool_entry-*.js` there for `next build` and `next dev`: with `WEBPOD_NODE=guest` they stay in the guest by it, but not when a table sent next there, the project's or the one learned after a fallback; the rest of `.next`, a standalone build's `server.js` too, runs on the host) and `**/node-gyp/**` (native builds). next (with `--webpack` and SWC's wasm build: `docs/host-exec.md`, "Package adjustments"), vitest (both pools: `fork()`'s IPC, and `worker_threads`), jest (its test files in `vm` contexts), nx (the wasm32-wasi build in its own package, with two fixes: `docs/host-exec.md`, "Native addons"), gatsby (lmdb and sharp 0.32 on bindings of host mode's: `docs/host-exec.md`, "Native addons"), pnpm and yarn (a writable `$HOME` and `/tmp`; pnpm's worker pool), oxlint and oxfmt (our wasm32-wasi builds of their bindings, `scripts/oxc-wasip1`) run on the host |
 
 `images/node-fast/shares` declares the host shares `webpod-home` and `webpod-tmp` (`webpod-build build --share`,

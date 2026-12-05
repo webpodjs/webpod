@@ -192,24 +192,33 @@ class ShimProcess {
 
   /**
    * The Worker's argv: node's path, then the shim's arguments. A script outside the workspace must be in the
-   * read-only tree; a command of the image's bin directory (npm, npx: symlinks the tree does not have) is its
-   * script there (hostExec.commands). A string: why it cannot run on the host.
+   * read-only tree; one the tree has as a link (the image's in /usr/local/bin), or a command of the image's bin
+   * directory, is what the guest's link leads to, which the host must have too, else its script there
+   * (hostExec.commands). A string: why it cannot run on the host.
    */
   async #argv(): Promise<string[] | string> {
     const c = this.#c;
     const exec = c._execPath();
     const argv = [exec, ...this.#m.argv.slice(1)];
     const entry = this.#entry;
+    if (entry === null) return argv;
+    const i = argIndex(this.#m.argv);
     const ws = c._backend().hostSessions?.workspace ?? "/workspace";
-    if (entry === null || [ws, ...c._sharePrefixes()].some((d) => inside(entry, d))) return argv;
-    const tree = await c._tree().catch(() => undefined);
-    if (treeHas(tree, entry)) return argv;
+    const shared = (p: string) => [ws, ...c._sharePrefixes()].some((d) => inside(p, d));
+    if (shared(entry)) return argv;
+    const files = treeEntries(await c._tree().catch(() => undefined));
+    if (files.get(entry) === null) return argv;
     const bin = exec.slice(0, exec.lastIndexOf("/") + 1);
-    const prefix = entry.startsWith(bin) ? c._options().commands?.[entry.slice(bin.length)] ?? DEFAULT_COMMANDS[entry.slice(bin.length)] : undefined;
-    if (prefix && prefix.length > 0 && treeHas(tree, prefix[0])) {
-      const i = argIndex(this.#m.argv);
-      return [...argv.slice(0, i), ...prefix, ...argv.slice(i + 1)];
+    if (files.has(entry) || entry.startsWith(bin)) {
+      // A link of the image's, or a command of its bin directory the tree has not got (an older tree's): the guest's
+      // may lead elsewhere by now (corepack enable's yarn), and the guest's node would run that file. As it is
+      // when it leads where the tree's does, else that file, the host's too.
+      const real = await realEntry(c._backend().fs, entry, (p) => files.get(p) === null || shared(p));
+      if (files.get(real) === null || shared(real)) return real === treeReal(files, entry) ? argv : [...argv.slice(0, i), real, ...argv.slice(i + 1)];
+      if (files.has(entry)) return `${entry} leads to ${real}, which is not on the host`;
     }
+    const prefix = entry.startsWith(bin) ? c._options().commands?.[entry.slice(bin.length)] ?? DEFAULT_COMMANDS[entry.slice(bin.length)] : undefined;
+    if (prefix && prefix.length > 0 && files.has(prefix[0])) return [...argv.slice(0, i), ...prefix, ...argv.slice(i + 1)];
     return `${entry} is not on the host`;
   }
 
@@ -382,11 +391,12 @@ class ShimProcess {
 
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const COREPACK = "/usr/local/lib/node_modules/corepack/dist";
-// corepack's shims as corepack enable links them (a node script there is one of corepack's: the image's yarn 1 is sh).
+// corepack's shims as corepack enable links them. Not yarn's: the images link yarn and yarnpkg to yarn 1, which
+// an older tree has not got; a link of corepack's is what the guest's leads to (#argv).
 const DEFAULT_COMMANDS: Record<string, string[]> = {
   npm: [`${NPM}/npm-cli.js`],
   npx: [`${NPM}/npx-cli.js`],
-  ...Object.fromEntries(["corepack", "pnpm", "pnpx", "yarn", "yarnpkg"].map((n) => [n, [`${COREPACK}/${n}.js`]])),
+  ...Object.fromEntries(["corepack", "pnpm", "pnpx"].map((n) => [n, [`${COREPACK}/${n}.js`]])),
 };
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
@@ -425,19 +435,21 @@ function normal(p: string): string {
 }
 
 /**
- * The file a script's symlinks lead to (node_modules/.bin/<name> to its package's bin), as the shim and host processes
- * look scripts up in the tables by their real path. The entry as it is when it cannot be read.
+ * The file a script's symlinks lead to in the guest (node_modules/.bin/<name> to its package's bin), as the shim and
+ * host processes look scripts up in the tables by their real path; up to a path `known` takes as it is. The entry as it
+ * is when it cannot be read.
  */
-async function realEntry(fs: PodFs, entry: string): Promise<string> {
+async function realEntry(fs: PodFs, entry: string, known?: (p: string) => boolean): Promise<string> {
   let p = entry;
-  for (let hops = 0; hops < 16; hops++) {
+  for (let hops = 0; hops < 16 && !known?.(p); hops++) {
+    let target: string;
     try {
-      if ((await fs.lstat(p)).type !== "symlink") return p;
-      const target = await fs.readlink(p);
-      p = normal(target.startsWith("/") ? target : `${p.slice(0, p.lastIndexOf("/"))}/${target}`);
+      // (EINVAL: no link, the file itself)
+      target = await fs.readlink(p);
     } catch {
       return p;
     }
+    p = normal(target.startsWith("/") ? target : `${p.slice(0, p.lastIndexOf("/"))}/${target}`);
   }
   return p;
 }
@@ -453,29 +465,41 @@ function fallbackPattern(entry: string): string {
   return first.startsWith("@") && second ? `${first}/${second}` : first;
 }
 
-/** Paths of the read-only tree (src/ro-tree.js format), parsed once per buffer. */
-const TREES = new WeakMap<object, Set<string>>();
-function treePaths(tree: SharedArrayBuffer | ArrayBuffer | undefined): Set<string> {
-  if (!tree) return new Set();
-  let paths = TREES.get(tree);
-  if (paths) return paths;
-  paths = new Set();
+const S_IFMT = 0o170000;
+const S_IFLNK = 0o120000;
+
+/** The read-only tree's paths (src/ro-tree.js format), each with its link's target or null (a file), parsed once per buffer. */
+const TREES = new WeakMap<object, Map<string, string | null>>();
+function treeEntries(tree: SharedArrayBuffer | ArrayBuffer | undefined): Map<string, string | null> {
+  if (!tree) return new Map();
+  let entries = TREES.get(tree);
+  if (entries) return entries;
+  entries = new Map();
   const dv = new DataView(tree);
   const u8 = new Uint8Array(tree);
   const td = new TextDecoder();
   for (let o = 0; o + 4 <= u8.length; ) {
     const pl = dv.getUint32(o, true);
-    paths.add(td.decode(u8.slice(o + 4, o + 4 + pl)));
+    const path = td.decode(u8.slice(o + 4, o + 4 + pl));
     o += 4 + pl;
+    const mode = dv.getUint32(o, true);
     const dl = dv.getUint32(o + 4, true);
+    entries.set(path, (mode & S_IFMT) === S_IFLNK ? td.decode(u8.slice(o + 8, o + 8 + dl)) : null);
     o += 8 + dl;
   }
-  TREES.set(tree, paths);
-  return paths;
+  TREES.set(tree, entries);
+  return entries;
 }
 
-function treeHas(tree: SharedArrayBuffer | ArrayBuffer | undefined, path: string): boolean {
-  return treePaths(tree).has(path);
+/** Where a path of the tree leads, its links followed as host processes follow them (ro-tree.js: lexically). */
+function treeReal(entries: Map<string, string | null>, path: string): string {
+  let p = path;
+  for (let hops = 0; hops < 16; hops++) {
+    const target = entries.get(p);
+    if (typeof target !== "string") return p;
+    p = normal(target.startsWith("/") ? target : `${p.slice(0, p.lastIndexOf("/"))}/${target}`);
+  }
+  return p;
 }
 
 /**
@@ -484,7 +508,7 @@ function treeHas(tree: SharedArrayBuffer | ArrayBuffer | undefined, path: string
  */
 export function treeRoots(tree: SharedArrayBuffer | ArrayBuffer | undefined, execPath: string): string[] {
   const roots = new Set<string>();
-  for (const p of treePaths(tree)) {
+  for (const p of treeEntries(tree).keys()) {
     if (p === execPath) continue;
     const m = /^(.*?\/node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(p);
     roots.add(m ? m[1] : p.slice(0, p.lastIndexOf("/")) || "/");

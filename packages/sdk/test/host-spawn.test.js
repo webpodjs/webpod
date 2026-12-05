@@ -251,6 +251,82 @@ test("learned: not corepack, whose enable writes the image's bin while its packa
   }
 });
 
+test("the tree's links: the host runs what the guest's link leads to, the image's or another", { skip }, async () => {
+  // The guest's files (this machine's) and the read-only tree at the same paths: yarn 1 and corepack's yarn, and bin/yarn
+  // and bin/yarnpkg, the images' links to yarn 1.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "webpod-tree-")));
+  const yarn1 = join(root, "opt/yarn-v1.22.22/bin/yarn.js"), corepack = join(root, "lib/node_modules/corepack/dist/yarn.js");
+  for (const f of [yarn1, corepack]) {
+    mkdirSync(join(f, ".."), { recursive: true });
+    writeFileSync(f, "#!/usr/bin/env node\n");
+    chmodSync(f, 0o755);
+  }
+  mkdirSync(join(root, "bin"));
+  for (const n of ["yarn", "yarnpkg"]) symlinkSync(yarn1, join(root, "bin", n));
+  const tree = treeBin({ [yarn1]: "", [corepack]: "", [join(root, "bin/yarn")]: { link: yarn1 }, [join(root, "bin/yarnpkg")]: { link: yarn1 } });
+  const t = await setup({ tree });
+  const env = { ...t.env, MOCK_ACTIONS: JSON.stringify([["start"]]) };
+  const argv = async (cmd) => {
+    const r = await t.sh(cmd, { env });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    return JSON.parse(r.stdout).argv;
+  };
+  try {
+    // The image's: as it is (process.argv[1] the link, as natively).
+    assert.deepEqual(await argv(`${root}/bin/yarn --version`), ["/usr/local/bin/node", join(root, "bin/yarn"), "--version"]);
+    assert.deepEqual(await argv(`${root}/bin/yarnpkg --version`), ["/usr/local/bin/node", join(root, "bin/yarnpkg"), "--version"]);
+    // corepack enable's: the file it leads to, which the tree has too.
+    rmSync(join(root, "bin/yarn"));
+    symlinkSync("../lib/node_modules/corepack/dist/yarn.js", join(root, "bin/yarn"));
+    assert.deepEqual(await argv(`${root}/bin/yarn --version`), ["/usr/local/bin/node", corepack, "--version"]);
+    // One into the workspace: that file, which the host sees live.
+    writeFileSync(join(t.ws, "yarn.js"), "#!/usr/bin/env node\n");
+    chmodSync(join(t.ws, "yarn.js"), 0o755);
+    rmSync(join(root, "bin/yarn"));
+    symlinkSync(join(t.ws, "yarn.js"), join(root, "bin/yarn"));
+    assert.deepEqual(await argv(`${root}/bin/yarn x`), ["/usr/local/bin/node", join(t.ws, "yarn.js"), "x"]);
+    // A file of the guest's own where the tree has a link: the guest's node runs it.
+    rmSync(join(root, "bin/yarn"));
+    writeFileSync(join(root, "bin/yarn"), "#!/usr/bin/env node\n");
+    chmodSync(join(root, "bin/yarn"), 0o755);
+    const r = await t.sh(`${root}/bin/yarn --version`, { env });
+    assert.deepEqual([r.stdout, r.code], [`guest node: ${root}/bin/yarn --version\n`, 3]);
+    assert.equal(t.fallbacks.at(-1).reason, `${root}/bin/yarn leads to ${root}/bin/yarn, which is not on the host`);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a command of the image's bin directory the tree has not got: what the guest's link leads to", { skip }, async () => {
+  // An older tree (no yarn, no bin links) with corepack's yarn, and hostExec.execPath's directory as the image's bin
+  // (bin/x.js a file the tree has not got, where the agent lets it through: a directory of the tree's).
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "webpod-tree-")));
+  const corepack = join(root, "lib/node_modules/corepack/dist/yarn.js"), other = join(root, "bin/x.js");
+  for (const f of [corepack, other]) {
+    mkdirSync(join(f, ".."), { recursive: true });
+    writeFileSync(f, "#!/usr/bin/env node\n");
+    chmodSync(f, 0o755);
+  }
+  symlinkSync("../lib/node_modules/corepack/dist/yarn.js", join(root, "bin/yarn"));
+  symlinkSync("x.js", join(root, "bin/yarnpkg"));
+  const exec = join(root, "bin/node");
+  const t = await setup({ tree: treeBin({ [corepack]: "", [join(root, "bin/.keep")]: "" }), hostExec: { execPath: exec } });
+  const env = { ...t.env, MOCK_ACTIONS: JSON.stringify([["start"]]) };
+  try {
+    let r = await t.sh(`${root}/bin/yarn --version`, { env });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).argv, [exec, corepack, "--version"]);
+    // One that leads to what the tree has not got: the guest's node.
+    r = await t.sh(`${root}/bin/yarnpkg --version`, { env });
+    assert.deepEqual([r.stdout, r.code], [`guest node: ${root}/bin/yarnpkg --version\n`, 3]);
+    assert.equal(t.fallbacks.at(-1).reason, `${root}/bin/yarnpkg is not on the host`);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("signals: a handler gets them, else the default action kills the process", { skip }, async () => {
   const t = await setup();
   try {
@@ -410,13 +486,13 @@ test("host mode messages round-trip through the codec", () => {
   assert.throws(() => decodeGuestMsg(new Uint8Array([...spawn, 2])), /truncated/);
 });
 
-/** A read-only tree (host-exec's ro-tree.js format) of empty files. */
+/** A read-only tree (host-exec's ro-tree.js format) of files (their text) and links ({ link: target }). */
 function treeBin(files) {
   const parts = [];
   const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
-  for (const [p, text] of Object.entries(files)) {
-    const pb = Buffer.from(p), db = Buffer.from(text);
-    parts.push(u32(pb.length), pb, u32(0o100644), u32(db.length), db);
+  for (const [p, x] of Object.entries(files)) {
+    const pb = Buffer.from(p), db = Buffer.from(typeof x === "string" ? x : x.link);
+    parts.push(u32(pb.length), pb, u32(typeof x === "string" ? 0o100644 : 0o120777), u32(db.length), db);
   }
   const buf = Buffer.concat(parts);
   const sab = new SharedArrayBuffer(buf.length);
