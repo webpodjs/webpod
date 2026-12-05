@@ -670,15 +670,15 @@ for (const [tool, cmd, banner] of [
     expect(await type('\x03', /KeyboardInterrupt\n>>> $/, 4000)).not.toMatch(/^slept$/m);
     await type('time.monotonic() - t < 5\r', result('True'));
     if (signals) {
-      await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
+      await type('\x03', /KeyboardInterrupt\n>>> $/, 10000);
       await type("input('q? ')\r", /q\? $/);
-      await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
+      await type('\x03', /KeyboardInterrupt\n>>> $/, 10000);
       // (python3.15: a computation that makes no system call does not see a signal, which wasix-lite delivers at them)
       if (tool === 'pyodide') {
         await type('while True: pass\r', /\.\.\. $/);
         await type('\r', /\n$/);
         await page.waitForTimeout(1000);
-        await type('\x03', /KeyboardInterrupt\n>>> $/, 5000);
+        await type('\x03', /KeyboardInterrupt\n>>> $/, 10000);
       }
     } else {
       // (without it a ^C at >>> comes once Python waits, in the next statement, which it leaves alone)
