@@ -1258,9 +1258,10 @@ async function run() {
     // Chunks of the image's pseudo-random half, read nowhere else (the text half repeats every 7 chunks).
     c = (await exchange(r.dev(0), [blk(70, 0, 13 * 128, 4096), blk(71, 0, 21 * 128 + 8, 4096)])).map(completion);
     const st2 = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root;
+    // (Not cached either way: they fail to be, or the cache keeps no new chunk for a while after an ENOSPC.)
     check("a full disk: root image reads are served though its chunk cache cannot keep them", c.every((x) => x.status === 0) &&
       c[0].data.every((b, i) => b === image[13 * 65536 + i]) && c[1].data.every((b, i) => b === image[21 * 65536 + 4096 + i]) &&
-      st2.cacheFailures >= st1.cacheFailures + 2 && st2.fetchedBytes > st1.fetchedBytes, { status: c.map((x) => x.status), st1, st2 });
+      st2.cacheFailures + st2.cacheSkipped >= st1.cacheFailures + st1.cacheSkipped + 2 && st2.fetchedBytes > st1.fetchedBytes, { status: c.map((x) => x.status), st1, st2 });
     const dataBlock = new Uint8Array(4096).fill(0x5a);
     c = (await exchange(r.dev(1), [blk(72, 1, (40 << 20) / 512, 4096, dataBlock), blk(73, 0, 16, 4096)])).map(completion);
     check("a full disk: a data disk write needing a new chunk fails, the device answers on", c.length === 2 && c[0].status === 1 && c[1].status === 0, c.map((x) => x.status));
@@ -1271,6 +1272,60 @@ async function run() {
     rep = await exchange(qs, [p9(120, 54, u32(990)), ...create(55, "disk2.bin")]);
     check("a full disk, then room again: the data disk write and a workspace file work", c.every((x) => x.status === 0) && c[1].data.every((b) => b === 0x5a) &&
       rep.slice(1).every((m) => ecode(m) === 0), { blk: c.map((x) => x.status), p9: rep.map((m) => [m[4], ecode(m)]) });
+
+    // The image chunk cache gives way to the pods' files. Chunks of another image (made here, as an older
+    // release's would be) go first when a write finds the origin full; with untilRemoved the first removal frees the
+    // room, and the write, tried again, succeeds. For a while after any ENOSPC no new chunk is cached.
+    const t390Hex = async (bytes) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const chunksDir = await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-chunks");
+    const cacheHas = (hex) => chunksDir.getDirectoryHandle(hex.slice(0, 2)).then((d) => d.getFileHandle(hex)).then(() => true, () => false);
+    const otherImage = async (n, seed) => {
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        const bytes = pattern(65536, seed + i);
+        const hex = await t390Hex(bytes);
+        const w = await (await (await chunksDir.getDirectoryHandle(hex.slice(0, 2), { create: true })).getFileHandle(hex, { create: true })).createWritable();
+        await w.write(bytes);
+        await w.close();
+        out.push(hex);
+      }
+      return out;
+    };
+    const rootStats = async () => (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root;
+    // (5 s after the ENOSPCs above: a removal that found nothing more to remove is not run again sooner, unless a chunk
+    // was cached since.)
+    await new Promise((res) => setTimeout(res, 5500));
+    const others = await otherImage(12, 200);
+    const ro0 = await rootStats();
+    await wk.request({ type: "test-quota", armed: true, untilRemoved: true }, (m) => m.type === "test-quota");
+    const roomBlock = new Uint8Array(4096).fill(0x6b);
+    c = (await exchange(r.dev(1), [blk(76, 1, (48 << 20) / 512, 4096, roomBlock), blk(77, 0, (48 << 20) / 512, 4096)])).map(completion);
+    const ro1 = await rootStats();
+    const othersLeft = (await Promise.all(others.map(cacheHas))).filter(Boolean).length;
+    check("a full origin: the chunk cache gives way, another image's chunks first, and the data disk's write succeeds when tried again",
+      c.every((x) => x.status === 0) && c[1].data.every((b) => b === 0x6b) && othersLeft === 0 && ro1.cacheFull > ro0.cacheFull &&
+      ro1.cacheEvicted >= ro0.cacheEvicted + others.length, { blk: c.map((x) => x.status), othersLeft, ro0, ro1 });
+    // A chunk of the image's pseudo-random half read nowhere before (out of the cache first: an earlier pod may have
+    // put it there) is served, not cached.
+    const k = 27, kBytes = image.subarray(k * 65536, (k + 1) * 65536), kHex = await t390Hex(kBytes);
+    await chunksDir.getDirectoryHandle(kHex.slice(0, 2)).then((d) => d.removeEntry(kHex)).catch(() => {});
+    c = (await exchange(r.dev(0), [blk(78, 0, k * 128, 4096)])).map(completion);
+    const ro2 = await rootStats();
+    check("after an ENOSPC the chunk cache keeps no new chunk for a while: a read is served, its chunk not cached",
+      c[0].status === 0 && c[0].data.every((b, i) => b === kBytes[i]) && !(await cacheHas(kHex)) && ro2.cacheSkipped > ro1.cacheSkipped, { status: c[0].status, ro1, ro2 });
+    // A workspace file past the inline limit: its object made once the cache has given way (after 5 s: a removal that
+    // found nothing more to remove is not run again sooner, unless a chunk was cached since).
+    await new Promise((res) => setTimeout(res, 5500));
+    const others2 = await otherImage(4, 300);
+    await wk.request({ type: "test-quota", armed: true, untilRemoved: true }, (m) => m.type === "test-quota");
+    rep = await exchange(qs, [p9(120, 60, u32(990)), ...create(61, "room.bin"), p9(116, 65, u32(990), u64(39990), u32(100))]);
+    const ro3 = await rootStats();
+    const left2 = (await Promise.all(others2.map(cacheHas))).filter(Boolean).length;
+    await wk.request({ type: "test-quota", armed: false }, (m) => m.type === "test-quota");
+    const rd3 = rep.at(-1);
+    check("a full origin: a workspace file's object is made once the chunk cache has given way",
+      rep.slice(1).every((m) => ecode(m) === 0) && rd3[4] === 117 && sameBytes(rd3.subarray(11, 11 + new DataView(rd3.buffer, rd3.byteOffset).getUint32(7, true)), big.subarray(39990)) &&
+      left2 === 0 && ro3.cacheEvicted >= ro2.cacheEvicted + others2.length, { p9: rep.map((m) => [m[4], ecode(m)]), left2, ro2, ro3 });
   }
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();

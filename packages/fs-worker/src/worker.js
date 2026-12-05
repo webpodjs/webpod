@@ -50,7 +50,7 @@
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
-import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
+import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setChunkCacheReserve, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
@@ -72,7 +72,11 @@ const ready = init().then((v) => {
   // WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB while the page lives
   //; one written with createWritable at its size. New files (workspace objects, the image's
   // chunk cache, snapshot blobs) are written that way where it exists (Safari 27, iOS 26; not iOS 18).
-  if (isWebKit() && typeof self.FileSystemFileHandle?.prototype?.createWritable === "function") setWritableCreate(true);
+  const writable = isWebKit() && typeof self.FileSystemFileHandle?.prototype?.createWritable === "function";
+  if (writable) setWritableCreate(true);
+  // The image chunk cache keeps a reserve free by the estimate where it tells the disk: not in WebKit where
+  // sync access handles write (iOS 18), whose grants it counts until it measures the disk again.
+  setChunkCacheReserve(!isWebKit() || writable);
   return v;
 });
 let volumes = null;

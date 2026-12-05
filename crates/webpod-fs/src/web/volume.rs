@@ -311,6 +311,8 @@ impl PodVolumes {
             false => AnyChunkCache::None(NoCache),
         };
         steps.mark("cache");
+        // The chunk cache gives way to the pods' files, the other images' chunks first.
+        super::room::set_image((0..manifest.chunk_count()).map(|i| *manifest.hash(i)));
         let fetcher = ImageFetcher::new(&spec.image_url, spec.packed_url.as_deref(), &manifest);
         let root = LazyImage::new(manifest, fetcher, cache, spec.memory_chunks);
 

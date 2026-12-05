@@ -1035,6 +1035,13 @@ impl crate::EngineMemory for JsEngineMemory {
     }
 }
 
+/// Whether the image chunk cache keeps a reserve free by `navigator.storage.estimate()`: only
+/// where it tells what the disk holds (not WebKit's sync access handles' grants).
+#[wasm_bindgen(js_name = setChunkCacheReserve)]
+pub fn set_chunk_cache_reserve(on: bool) {
+    super::room::set_reserve(on);
+}
+
 /// New OPFS files (workspace objects, image chunk cache, snapshot blobs) get their contents through
 /// `createWritable` instead of a sync access handle: WebKit counts every file a sync access handle
 /// wrote as at least 1 MiB of the origin's quota while the page lives. The FS Worker turns
@@ -1243,9 +1250,12 @@ impl BlockVolumes {
     }
 
     /// Base image download counters (FS-010 / FS-011): resolves to `{fetchedBytes,
-    /// transferredBytes, packed, packFallback?, fetchRequests, cacheHits, memoryHits}` (queued
-    /// behind running requests and prefetches). `fetchedBytes` counts image bytes,
-    /// `transferredBytes` what came over the network (less when reading the packed image).
+    /// transferredBytes, packed, packFallback?, fetchRequests, cacheHits, memoryHits, cacheFailures,
+    /// cacheFull, cacheEvictions, cacheEvicted, cacheEvictedBytes, cacheSkipped}` (queued behind
+    /// running requests and prefetches). `fetchedBytes` counts image bytes, `transferredBytes` what
+    /// came over the network (less when reading the packed image); `cacheFull` ... `cacheSkipped`:
+    /// the ENOSPCs the chunk cache gave way for, its removals, the chunks and bytes they removed,
+    /// and the chunks it did not keep meanwhile.
     #[wasm_bindgen(js_name = rootStats)]
     pub fn root_stats(&self) -> Promise {
         let inner = self.inner.clone();
@@ -1289,6 +1299,17 @@ impl BlockVolumes {
                     &"cacheFailures".into(),
                     &JsValue::from(s.cache_failures as f64),
                 );
+            }
+            // What the chunk cache gave up for the pods' files.
+            let room = super::room::stats();
+            for (k, v) in [
+                ("cacheFull", f64::from(room.full)),
+                ("cacheEvictions", f64::from(room.evictions)),
+                ("cacheEvicted", f64::from(room.evicted)),
+                ("cacheEvictedBytes", room.evicted_bytes as f64),
+                ("cacheSkipped", f64::from(room.skipped)),
+            ] {
+                let _ = Reflect::set(&o, &k.into(), &JsValue::from(v));
             }
             Ok(o.into())
         })
@@ -1342,6 +1363,13 @@ impl BlockVolumes {
                 .take()
                 .ok_or_else(|| JsValue::from_str("closed"))?;
             let idx: Vec<usize> = chunks.iter().map(|&c| c as usize).collect();
+            // The boot profile: the chunk cache keeps these when it gives way (an offline boot needs them).
+            let m = srv.device().manifest();
+            super::room::protect(
+                idx.iter()
+                    .filter(|&&i| i < m.chunk_count())
+                    .map(|&i| *m.hash(i)),
+            );
             let r = srv.device().prefetch(&idx).await;
             *inner.root.borrow_mut() = Some(srv);
             r.map(|_| JsValue::UNDEFINED)

@@ -13,13 +13,19 @@ use web_sys::{
 
 use crate::error::Error;
 
+/// ENOSPC: the image chunk cache gives way ([`super::room::full`]).
+pub(crate) fn no_space(m: String) -> Error {
+    super::room::full();
+    Error::NoSpace(m)
+}
+
 /// A JS exception as an [`Error`]: `"<name>: <message>"`, `QuotaExceededError` as
 /// [`Error::NoSpace`].
 pub(crate) fn js_err(v: JsValue) -> Error {
     let named = |name: String, message: String| {
         let m = format!("{name}: {message}");
         if name == "QuotaExceededError" {
-            Error::NoSpace(m)
+            no_space(m)
         } else {
             Error::Io(m)
         }
@@ -124,7 +130,7 @@ pub(crate) async fn origin_full() -> bool {
 pub(crate) async fn no_space_if_full(e: Error) -> Error {
     match e {
         Error::Io(m) if origin_full().await => {
-            Error::NoSpace(format!("{m} (the origin's storage is full)"))
+            no_space(format!("{m} (the origin's storage is full)"))
         }
         e => e,
     }

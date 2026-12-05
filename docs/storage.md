@@ -53,6 +53,14 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
 | `webpod-snapshot-chunks/<hh>/<sha256>` | snapshot chunks (data disk, workspace, RAM, device state), shared by all pods |
 | `webpod-ws/<pod_id>/` (`webpod-home/<pod_id>/`: a host share) | the workspace: its metadata log `meta.a`, `meta.b`, and `blobs/<ino>`, one object per file past the inline limit; with packs (`workspace.packs`, docs/design/workspace-packs.md) the log in `meta2.a`, `meta2.b`, the guard in `meta.*` and small files in `packs/<n>` |
 
+The image chunk cache only saves downloads, and gives way to the pods' files: an `ENOSPC` anywhere in the FS
+Worker stops new chunks for five minutes (another one starts it again) and removes cached ones, least recently cached
+first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its
+image's boot profile (an offline boot needs them), and the write that hit it (the data disk's, a workspace object's or
+the metadata log's) is tried again once. Where `estimate()` tells what the disk holds (Chromium, Firefox, WebKit with
+`createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free. One tab removes at a
+time (Web Lock `webpod:chunks:evict`); a chunk removed is downloaded again when next read, so not offline.
+
 Browsers count an OPFS file at its full length against the quota, whatever was written into it,
 and mkfs.ext4 writes up to the end of the disk: a disk in one sparse file costs its whole size as
 soon as it is formatted (Chromium even refuses writes past about 1 GiB in some profiles). So the data

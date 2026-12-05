@@ -9,9 +9,10 @@ use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemS
 
 use super::chunk_cache::{file, made, make_subdir, subdir};
 use super::js::{
-    await_promise, js_err, no_space_if_full, sleep_ms, storage, storage_stalled, writable_create,
-    write_whole_from,
+    await_promise, js_err, no_space, no_space_if_full, sleep_ms, storage, storage_stalled,
+    writable_create, write_whole_from,
 };
+use super::room;
 use super::{VolumeLock, probe_opfs_sync};
 use crate::error::{Error, Result};
 use crate::workspace::{
@@ -62,7 +63,7 @@ fn write_at(h: &FileSystemSyncAccessHandle, offset: u64, data: &[u8]) -> Result<
             .write_with_u8_array_and_options(&data[done..], &o)
             .map_err(js_err)? as usize;
         if n == 0 {
-            return Err(Error::NoSpace("OPFS write made no progress".into()));
+            return Err(no_space("OPFS write made no progress".into()));
         }
         done += n;
     }
@@ -580,11 +581,21 @@ impl Background {
             };
             let (bg, dir2) = (this.clone(), dir.clone());
             spawn_local(async move {
-                let res = if writable_create() && !sah {
-                    create_writable(&dir2, ino, &bg).await
-                } else {
-                    create_sync(&dir2, ino, &bg).await
+                let create = || async {
+                    if writable_create() && !sah {
+                        create_writable(&dir2, ino, &bg).await
+                    } else {
+                        create_sync(&dir2, ino, &bg).await
+                    }
                 };
+                let mut res = create().await;
+                // A full origin: again once the image chunk cache has given way.
+                if matches!(res, Err(Error::NoSpace(_))) {
+                    let len = bg.borrow().creating.get(&ino).map_or(0, |c| c.data.len());
+                    if room::make_room(len).await {
+                        res = create().await;
+                    }
+                }
                 let mut b = bg.borrow_mut();
                 b.running -= 1;
                 let Some(mut c) = b.creating.remove(&ino) else {
@@ -1120,11 +1131,19 @@ impl ContentStore for OpfsContent {
         if buffered {
             return self.backpressure().await;
         }
-        let written = write_at(
+        let mut written = write_at(
             made(self.handle(ino, true).await?, &ino.to_string())?,
             offset,
             data,
         );
+        // A full origin: again once the image chunk cache has given way.
+        if matches!(written, Err(Error::NoSpace(_))) && room::make_room(data.len()).await {
+            written = write_at(
+                made(self.handle(ino, true).await?, &ino.to_string())?,
+                offset,
+                data,
+            );
+        }
         self.written.insert(ino);
         match written {
             Ok(()) => Ok(()),
@@ -1359,7 +1378,12 @@ impl ContentStore for OpfsContent {
 
     async fn pack_write(&mut self, n: u32, offset: u64, data: &[u8]) -> Result<()> {
         let h = self.packs()?.handle(n).await?;
-        match write_at(&h, offset, data) {
+        let mut r = write_at(&h, offset, data);
+        // A full origin: again once the image chunk cache has given way.
+        if matches!(r, Err(Error::NoSpace(_))) && room::make_room(data.len()).await {
+            r = write_at(&h, offset, data);
+        }
+        match r {
             Ok(()) => Ok(()),
             Err(e) => Err(no_space_if_full(e).await),
         }
@@ -1453,7 +1477,12 @@ impl LogFile for OpfsLogFile {
         Ok(buf)
     }
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        match write_at(&self.h, offset, data) {
+        let mut r = write_at(&self.h, offset, data);
+        // A full origin: again once the image chunk cache has given way.
+        if matches!(r, Err(Error::NoSpace(_))) && room::make_room(data.len()).await {
+            r = write_at(&self.h, offset, data);
+        }
+        match r {
             Ok(()) => Ok(()),
             Err(e) => Err(no_space_if_full(e).await),
         }

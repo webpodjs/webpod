@@ -5,9 +5,17 @@
 // Either way no createWritable stream is granted (QuotaExceededError): WebKit writes new files with
 // one where it has it. With disk, as a full disk does in Chromium: besides the failing
 // writes, no new directory or file is made (NotFoundError, where an existing one opens as before).
+// With untilRemoved, it is disarmed by the first removal of an entry (the room it frees).
 let armed = false;
 let webkit = false;
 let disk = false;
+let untilRemoved = false;
+const removeEntry = FileSystemDirectoryHandle.prototype.removeEntry;
+FileSystemDirectoryHandle.prototype.removeEntry = async function (...args) {
+  const r = await removeEntry.apply(this, args);
+  if (armed && untilRemoved) armed = false;
+  return r;
+};
 for (const [proto, method] of [[FileSystemDirectoryHandle.prototype, "getDirectoryHandle"], [FileSystemDirectoryHandle.prototype, "getFileHandle"]]) {
   const get = proto[method];
   proto[method] = async function (name, options) {
@@ -49,6 +57,7 @@ self.addEventListener("message", (e) => {
     armed = e.data.armed;
     webkit = e.data.webkit === true;
     disk = e.data.disk === true;
+    untilRemoved = e.data.untilRemoved === true;
     self.postMessage({ type: "test-quota", armed });
   } else if (early && !e.__replayed) {
     e.stopImmediatePropagation();

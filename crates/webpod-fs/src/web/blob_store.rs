@@ -313,7 +313,7 @@ impl BlobStore for OpfsSharedChunks {
 }
 
 /// The names of a directory's entries.
-async fn entry_names(d: &FileSystemDirectoryHandle) -> Result<Vec<String>> {
+pub(crate) async fn entry_names(d: &FileSystemDirectoryHandle) -> Result<Vec<String>> {
     let keys: AsyncIterator = d.keys().unchecked_into();
     let mut out = Vec::new();
     loop {

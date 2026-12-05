@@ -5,7 +5,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, made, make_file, make_subdir};
-use super::js::{await_promise, js_err, storage, sync_access_handle};
+use super::js::{await_promise, js_err, no_space, storage, sync_access_handle};
+use super::room;
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
 
@@ -198,7 +199,7 @@ fn write_at(h: &FileSystemSyncAccessHandle, at: u64, mut buf: &[u8]) -> Result<(
             .write_with_u8_array_and_options(buf, &opts)
             .map_err(js_err)? as usize;
         if n == 0 {
-            return Err(Error::NoSpace("OPFS write made no progress".into()));
+            return Err(no_space("OPFS write made no progress".into()));
         }
         buf = &buf[n..];
         at += n as f64;
@@ -226,22 +227,14 @@ impl BlockDevice for OpfsChunkedDevice {
 
     async fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
         self.geometry.check(lba, buf.len())?;
-        let offset = lba * u64::from(self.geometry.block_size);
-        let spans: Vec<_> = self.spans(offset, buf.len()).collect();
-        for (i, inner, pos, n) in spans {
-            // A chunk that cannot be made (a full disk or origin) fails the write: an I/O error of the guest's disk.
-            let h = made(self.handle(i, true).await?, &i.to_string())?;
-            // WebKit charges a file a sync access handle writes by its capacity, which grows to the power of two
-            // above what a write needs: a write that reaches the chunk's end (4 MiB) would make it 8 MiB. Grown to
-            // one byte short of the end first, the file gets 4 MiB, and the write fits. Elsewhere the file
-            // ends there all the same.
-            let end = inner + n as u64;
-            if end == self.chunk && (h.get_size().map_err(js_err)? as u64) < end - 1 {
-                h.truncate_with_f64((end - 1) as f64).map_err(js_err)?;
+        // A full origin: again once the image chunk cache has given way: the guest's disk
+        // fails no write it can make.
+        match self.write_spans(lba, buf).await {
+            Err(Error::NoSpace(_)) if room::make_room(buf.len()).await => {
+                self.write_spans(lba, buf).await
             }
-            write_at(&h, inner, &buf[pos..pos + n])?;
+            r => r,
         }
-        Ok(())
     }
 
     // read_vectored / write_vectored: the default copy-and-merge (one call per chunk span).
@@ -266,6 +259,26 @@ impl BlockDevice for OpfsChunkedDevice {
 }
 
 impl OpfsChunkedDevice {
+    /// [`BlockDevice::write`]'s bytes, chunk by chunk.
+    async fn write_spans(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        let offset = lba * u64::from(self.geometry.block_size);
+        let spans: Vec<_> = self.spans(offset, buf.len()).collect();
+        for (i, inner, pos, n) in spans {
+            // A chunk that cannot be made (a full disk or origin) fails the write: an I/O error of the guest's disk.
+            let h = made(self.handle(i, true).await?, &i.to_string())?;
+            // WebKit charges a file a sync access handle writes by its capacity, which grows to the power of two
+            // above what a write needs: a write that reaches the chunk's end (4 MiB) would make it 8 MiB. Grown to
+            // one byte short of the end first, the file gets 4 MiB, and the write fits. Elsewhere the file
+            // ends there all the same.
+            let end = inner + n as u64;
+            if end == self.chunk && (h.get_size().map_err(js_err)? as u64) < end - 1 {
+                h.truncate_with_f64((end - 1) as f64).map_err(js_err)?;
+            }
+            write_at(&h, inner, &buf[pos..pos + n])?;
+        }
+        Ok(())
+    }
+
     async fn zero_range(&mut self, lba: u64, blocks: u64, exact: bool) -> Result<()> {
         let bs = u64::from(self.geometry.block_size);
         let end = lba

@@ -5,8 +5,8 @@ use web_sys::{
 };
 
 use super::js::{
-    await_promise, js_err, note_stalled, seconds, storage, storage_stalled, storage_timeout_ms,
-    sync_access_handle, within,
+    await_promise, js_err, no_space, note_stalled, seconds, storage, storage_stalled,
+    storage_timeout_ms, sync_access_handle, within,
 };
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
@@ -81,7 +81,7 @@ impl OpfsBlockDevice {
                 .write_with_u8_array_and_options(buf, &opts)
                 .map_err(js_err)? as usize;
             if n == 0 {
-                return Err(Error::NoSpace("OPFS write made no progress".into()));
+                return Err(no_space("OPFS write made no progress".into()));
             }
             buf = &buf[n..];
             at += n as f64;

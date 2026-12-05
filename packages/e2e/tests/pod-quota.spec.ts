@@ -54,5 +54,13 @@ test('a full storage quota in a cross-origin frame is ENOSPC, many small files t
   const again = await sh('dd if=/dev/zero of=/workspace/after bs=65536 count=1 conv=fsync 2>&1 | grep -v records; ls -l /workspace/after | cut -c1-40', 60_000);
   console.log('write after rm:', again);
   expect(again).toMatch(/65536/);
+  // The image chunk cache gives way to the pod's files: for a while after an ENOSPC it keeps no new chunk, so
+  // the guest reading its root image afresh does not take the room the rm freed (0.3.1: it did, and this write
+  // failed), and what it holds goes first when a write finds the origin full.
+  const reread = await sh('sync; echo 3 > /proc/sys/vm/drop_caches; cat $(find /usr /lib -xdev -type f -size +16k 2>/dev/null) | wc -c', 120_000);
+  console.log('root read again:', reread.trim());
+  const more = await sh('dd if=/dev/urandom of=/workspace/after2 bs=1M count=16 conv=fsync 2>&1 | grep -v records; ls -l /workspace/after2 | cut -c1-40; rm -f /workspace/after2', 120_000);
+  console.log('16 MiB after the rm and the reads:', more);
+  expect(more).toMatch(/16777216/);
   await frame.evaluate(() => (window as any).__pod.dispose());
 });

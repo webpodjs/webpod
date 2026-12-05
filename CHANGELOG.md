@@ -136,6 +136,18 @@ every commit.
 
 ### Fixed
 
+- **The image chunk cache gives way to the pods' files**: the root images' chunks
+  it keeps in OPFS (`webpod-chunks`, the origin's) stayed when the quota was full, and room an `rm` freed went to the
+  next chunks a guest read, so writes failed with `ENOSPC` after it too. Now an `ENOSPC` anywhere in the FS Worker
+  stops new chunks for five minutes (another one starts it again) and removes cached ones: least recently cached
+  first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its
+  image's boot profile (an offline boot needs them). The data disk's write, a workspace object's creation or write and
+  the metadata log's write that hit it are tried again once after. Where `estimate()` tells what the disk holds
+  (Chromium, Firefox, WebKit with `createWritable`), no chunk is cached while less than a tenth of the quota (32 to
+  256 MiB) is free. One tab removes at a time (Web Lock `webpod:chunks:evict`); a chunk removed is downloaded again
+  when next read (not offline). The FS Worker's root stats say what it gave up: `cacheFull`, `cacheEvictions`,
+  `cacheEvicted`, `cacheEvictedBytes`, `cacheSkipped`.
+
 - **WebKit: a new file still open when the workspace syncs is charged its size** (hazel; aspen found it): the FS Worker syncs the workspace every second, and a new file it found still open got its object then with
   its bytes so far, the rest through a sync access handle, which WebKit charges the next power of two above the
   file's last byte (16 MiB + 4 KiB written across a sync: 40 MiB of `estimate()`, 16 now). Such a file keeps its

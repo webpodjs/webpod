@@ -12,6 +12,7 @@ mod js;
 mod lock;
 mod opfs;
 mod opfs_chunked;
+mod room;
 mod storage;
 mod volume;
 mod workspace;

@@ -8,13 +8,15 @@ use web_sys::{
 use super::js::{
     await_promise, get, js_err, no_space_if_full, storage, writable_create, write_whole,
 };
+use super::room;
 use crate::error::{Error, Result};
 use crate::image::{ChunkCache, Hash};
 
 /// Content-addressed chunk store in OPFS: one file per chunk at `<root>/<hh>/<hash hex>`.
 /// Shared by every image of the origin, so identical chunks are stored once. Writes need a
 /// dedicated worker (sync access handles); entries are verified by the reader
-/// ([`crate::image::LazyImage`] rehashes), so a torn write is just a cache miss.
+/// ([`crate::image::LazyImage`] rehashes), so a torn write is just a cache miss. It gives way to
+/// the pods' files when the origin is full ([`room`]).
 pub struct OpfsChunkCache {
     root: FileSystemDirectoryHandle,
 }
@@ -25,9 +27,9 @@ impl OpfsChunkCache {
         let top: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
             .await?
             .unchecked_into();
-        Ok(Self {
-            root: make_subdir(&top, dir).await?,
-        })
+        let root = make_subdir(&top, dir).await?;
+        room::register_cache(&root);
+        Ok(Self { root })
     }
 
     fn names(hash: &Hash) -> (String, String) {
@@ -114,12 +116,19 @@ impl ChunkCache for OpfsChunkCache {
         let f = await_promise(fh.get_file()).await?;
         let ab: Function = get(&f, "arrayBuffer")?.unchecked_into();
         let p: Promise = ab.call0(&f).map_err(js_err)?.unchecked_into();
-        Ok(Some(Uint8Array::new(&await_promise(p).await?).to_vec()))
+        let data = Uint8Array::new(&await_promise(p).await?).to_vec();
+        room::touched(hash);
+        Ok(Some(data))
     }
 
     /// A chunk it cannot keep (a full disk or origin) is an error, which the image ignores: the cache only saves a
     /// download.
     async fn put(&mut self, hash: &Hash, data: &[u8]) -> Result<()> {
+        // Not while the pods' files need the room (served all the same, from memory or the network).
+        if !room::caching().await {
+            return Ok(());
+        }
+        room::touched(hash);
         let (shard, name) = Self::names(hash);
         let dir = make_subdir(&self.root, &shard).await?;
         let fh = make_file(&dir, &name).await?;
