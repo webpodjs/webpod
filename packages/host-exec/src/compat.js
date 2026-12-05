@@ -449,10 +449,17 @@ export const ESM_COMPAT = [
   { test: PNPM_WASM_RUN, from: "  const operations = createGuestOperations(", to: "  { const isatty = (await import(\"node:tty\")).isatty, fdstat = wasi.wasiImport.fd_fdstat_get; wasi.wasiImport.fd_fdstat_get = (fd, buf) => { const r = fdstat(fd, buf); if (r === 0 && fd <= 2 && !isatty(fd)) new DataView(memory.buffer).setUint8(buf, 6); return r } }\n  const operations = createGuestOperations(" },
 ];
 
-/** An ES module's source with ESM_COMPAT's edits of it (path: its file's; env: the process's). */
-export function esmCompat(path, text, env) {
+/**
+ * An ES module's source with ESM_COMPAT's edits of it (path: its file's; env: the process's). An edit whose text the
+ * module has not got (another version of the package) is said to trace ("compat-missed": what it went without).
+ */
+export function esmCompat(path, text, env, trace) {
   if (env?.WEBPOD_COMPAT === "0") return text;
-  for (const m of ESM_COMPAT) if (m.test.test(path) && text.includes(m.from)) text = text.replace(m.from, m.to);
+  for (const m of ESM_COMPAT) {
+    if (!m.test.test(path)) continue;
+    if (text.includes(m.from)) text = text.replace(m.from, m.to);
+    else trace?.("compat-missed", path + ": " + m.from.slice(0, 80));
+  }
   return text;
 }
 

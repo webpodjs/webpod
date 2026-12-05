@@ -42,7 +42,7 @@ export function linkModule(ctx, file, readText, readJson, entry = false, stack =
   // bundle's text can look like an import statement); a file without a line that starts with import or export has none
   // (rolldown's 1 MB script: no 200 ms parse).
   // (with compat.js's ESM_COMPAT edits, as impl-esm.js has a module: @pnpm/wasm's thread script)
-  let src = esmCompat(file, readText(file), ctx.host?.env);
+  let src = esmCompat(file, readText(file), ctx.host?.env, ctx.trace);
   const scanned = () => esmScan(src)?.sources.map(([start, end, value]) => ({ start, end, value }));
   const sources = !/^[ \t]*(?:import|export)\b/m.test(src) ? [] : scanned() ?? ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")
     .parse(src, { ecmaVersion: "latest", sourceType: "module" }).body
