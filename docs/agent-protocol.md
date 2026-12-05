@@ -188,11 +188,12 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
   process reads stdin (readStart) and stops granting it after readStop. The agent reads fd 0 only
   within the credit, so data the process never asked for stays for whoever reads next
   (`{ node -e 1; cat; } < file`, keys typed in a terminal). EOF is HostCloseStdin.
-- **Output.** HostOutput goes to the shim's fd 1 or 2, written by a thread per stream; HostOutputAck
-  returns the credit once written (at most 256 KiB unacknowledged per stream, as Output). When the
-  fd has no reader any more (EPIPE: `node x | head -1`) the agent sends HostOutputClosed once; the
-  host then fails the process's later writes to that stream with EPIPE, as in the guest. HostOutput
-  for it is still acknowledged, and dropped.
+- **Output.** HostOutput goes to the shim's fd 1 or 2, written by a thread per stream, or by one
+  thread for both when they are one file (a terminal, `2>&1`), which keeps the order they came in;
+  HostOutputAck returns the credit once written (at most 256 KiB unacknowledged per stream, as
+  Output). When the fd has no reader any more (EPIPE: `node x | head -1`) the agent sends
+  HostOutputClosed once; the host then fails the process's later writes to that stream with EPIPE,
+  as in the guest. HostOutput for it is still acknowledged, and dropped.
 - **Terminal.** HostTty switches fd `fd` to libuv's raw mode or back; the agent restores the settings
   at the end. The shim forwards SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 and SIGCONT as
   HostSignal; on SIGWINCH the agent reads the terminal's size and sends HostResize.

@@ -247,6 +247,9 @@ struct Credit {
     cond: Condvar,
 }
 
+/// A writer thread's queue: what to write, for which stream.
+type Writer = Sender<(OutputStream, Vec<u8>)>;
+
 /// One host-mode process: the shim's connection and fds, the threads carrying its stdio.
 struct HProc {
     id: u32,
@@ -259,7 +262,8 @@ struct HProc {
     /// Written to stop the stdin thread's poll.
     cancel: Mutex<Option<OwnedFd>>,
     cancel_rx: OwnedFd,
-    writers: Mutex<[Option<Sender<Vec<u8>>>; 2]>,
+    /// stdout's and stderr's writer threads (one for both when they are one file).
+    writers: Mutex<[Option<Writer>; 2]>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// Terminal settings before raw mode, per fd, restored at the end.
     saved: Mutex<[Option<libc::termios>; 3]>,
@@ -384,7 +388,7 @@ pub fn handle(msg: HostMsg) {
             if let Some(p) = lookup(id) {
                 let w = p.writers.lock().unwrap();
                 if let Some(tx) = &w[stream as usize - 1] {
-                    tx.send(data).ok();
+                    tx.send((stream, data)).ok();
                 }
             }
         }
@@ -428,22 +432,29 @@ fn start(p: &Arc<HProc>) {
         return;
     }
     let mut threads = p.threads.lock().unwrap();
-    for (i, stream) in [OutputStream::Stdout, OutputStream::Stderr]
-        .into_iter()
-        .enumerate()
-    {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    // A writer for each of stdout and stderr, so that one whose reader stops reading does not hold
+    // up the other; one for both when they are one file (a terminal, `2>&1`), which then has them in
+    // the order the process wrote them (a prompt on stderr after the output before it on stdout).
+    let one = matches!((p.fd(1), p.fd(2)), (Some(a), Some(b)) if sys::same_file(a, b));
+    let mut writers = [None, None];
+    for i in 0..2 {
+        if one && i == 1 {
+            writers[1] = writers[0].clone();
+            break;
+        }
+        let (tx, rx) = mpsc::channel::<(OutputStream, Vec<u8>)>();
         let Some(mut file) = p.dup(i + 1) else {
             continue;
         };
         let id = p.id;
         threads.push(thread::spawn(move || {
-            let mut broken = false;
-            for data in rx {
+            let mut broken = [false; 2];
+            for (stream, data) in rx {
                 // A closed reader (node x | head -1): the host hears it once (its writes then fail
                 // with EPIPE); the rest is dropped, credit still returned.
-                if !broken && file.write_all(&data).is_err() {
-                    broken = true;
+                let b = &mut broken[stream as usize - 1];
+                if !*b && file.write_all(&data).is_err() {
+                    *b = true;
                     send(GuestMsg::HostOutputClosed { id, stream });
                 }
                 send(GuestMsg::HostOutputAck {
@@ -453,8 +464,9 @@ fn start(p: &Arc<HProc>) {
                 });
             }
         }));
-        p.writers.lock().unwrap()[i] = Some(tx);
+        writers[i] = Some(tx);
     }
+    *p.writers.lock().unwrap() = writers;
     if let Some(file) = p.dup(0) {
         let p2 = p.clone();
         threads.push(thread::spawn(move || stdin_loop(&p2, file)));

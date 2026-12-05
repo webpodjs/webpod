@@ -94,6 +94,12 @@ every commit.
 
 ### Fixed
 
+- **A host process's stdout and stderr on one terminal keep their order**: the guest agent wrote a
+  host process's stdout and its stderr to the shim's fds from a thread each, so where both are one file (a terminal,
+  `2>&1`) what the process wrote to one could come before what it had written to the other first: python's `>>>`
+  prompt (stderr) before the result of the line before (stdout), `node x 2>&1 |...`'s lines out of order. One thread
+  writes both then, in the order they came (the engine's initramfs: `crates/webpod-agent`).
+
 - **Host processes: a path with a trailing slash names a directory**: `stat("file/")`, `readlink`, `open`,
   `existsSync`, `readFileSync` and the others took `file/` as `file` (and `lstat("link-to-dir/")` returned the link):
   a trailing slash now means what it does on Linux, the last component a directory (a symlink to one followed; ENOTDIR
