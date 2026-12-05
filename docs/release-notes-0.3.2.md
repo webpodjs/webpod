@@ -219,8 +219,8 @@ The other packages are 0.3.1's. `docs/tools.md`.
   WebPod page is open gives the room back. A WebKit bug.
 - **Storage quotas**: on Safari and iOS `navigator.storage.estimate()` counts a MiB or more for each file written
   since WebKit last measured, GB while the page lives (not what the files hold, nor a limit). In Linux WebKit an
-  install can still come close to the 1 GB (electron-vite's template: 983 to 992 MB after it). [TODO: gatsby's with the
-  release's assets.]
+  install can still come close to the 1 GB: electron-vite's template 983 to 992 MB after it, gatsby's 832 to 880 MB
+  (5 installs of 5 passed, 41 to 47 s).
 - **`rm -rf` of a big `node_modules` in the guest's shell still takes a minute or more** (nuxt's: 77 s in Chromium, 158
   in Firefox): each file is 6 to 10 9P round trips. A host process removes it in seconds (an npm script's `rm`, `node
   -e "require('fs').rmSync('node_modules', { recursive: true })"`).
@@ -230,6 +230,9 @@ The other packages are 0.3.1's. `docs/tools.md`.
   image's yarn 1.
 - **`npm i -g` runs in the guest**, slowly (`npm i -g cowsay` 3 min 51 s in Chromium), and the bins it installs run
   in the guest's node: `npx`, the project's own install or a tool package are faster (`docs/host-exec.md`, Known gaps).
+- [: unless fixed in 0.3.2] **Firefox: nuxt's dev server in host mode at times serves no first page** after
+  `Ready` (one run in four on 0.3.2-rc.2, without load; 0.3.1 too). A reload of the dev server (`npm run dev` again)
+  gets it.
 - **`corepack enable` runs in the guest** (about 20 s), as it writes the image's `/usr/local/bin`.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
