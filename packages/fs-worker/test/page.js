@@ -805,6 +805,77 @@ async function run() {
   const pow2Made = { writes: pow2After?.writableWrites - pow2Before?.writableWrites, again: pow2After?.writableAgain - pow2Before?.writableAgain };
   check(wcWritable ? "WebKit: a new file of exactly 16 MiB costs 16 MiB of quota, not 32, in one write" : "a new file of exactly 16 MiB reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/pow2.bin"), pow2Data) && (!wcWritable || (pow2MiB < 24 && pow2Made.writes === 1 + pow2Made.again)), { pow2MiB, ...pow2Made });
+
+  // A new file that the FS Worker's sync (every second) meets still open gets its object then, with createWritable, and
+  // its bytes stay for a write whole at its close: it was given a sync access handle for its later bytes, which
+  // WebKit charged the next power of two.
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const settledStats = async () => {
+    let s;
+    for (let t = 0; t < 200; t++) {
+      s = await wcStats();
+      if (!(s?.creating > 0)) break;
+      await sleep(20);
+    }
+    return s;
+  };
+  const delta = (a, b) => ({ writable: b?.writable - a?.writable, kept: b?.writableKept - a?.writableKept, again: b?.writableAgain - a?.writableAgain,
+    gaveUp: b?.writableGaveUp - a?.writableGaveUp, syncCreated: b?.syncCreated - a?.syncCreated, writes: b?.writableWrites - a?.writableWrites });
+  const openData = pattern(wcHuge, 73), half = 8 << 20;
+  const openWrites = (from, to, t0) => {
+    const w = [];
+    for (let off = from, t = t0; off < to; off += 60000, t++) {
+      const n = Math.min(60000, to - off);
+      w.push(p9(118, t, u32(1504), u64(off), u32(n), openData.subarray(off, off + n)));
+    }
+    return w;
+  };
+  const openBefore = await wcStats(), openUsage0 = await wcSettled();
+  const openRep = await p9x([p9(110, 6000, u32(0), u32(1504), u16(1), "wc"), p9(14, 6001, u32(1504), "open.bin", u32(0o102), u32(0o644), u32(1000)), ...openWrites(0, half, 6002)]);
+  await sleep(1500);
+  const openMid = await wcStats();
+  openRep.push(...(await p9x([...openWrites(half, wcHuge, 6400), p9(120, 6999, u32(1504))])));
+  const openAfter = await settledStats();
+  const openMade = { ...delta(openBefore, openAfter), keptAtSync: openMid?.writableKept - openBefore?.writableKept, MiB: +(((await wcSettled()) - openUsage0) / (1 << 20)).toFixed(2) };
+  check(wcWritable ? "WebKit: a new file a sync meets open is written with createWritable then, and again whole at its close" : "a new file written across a sync reads back",
+    openRep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/open.bin"), openData) &&
+    (!wcWritable || (openMade.keptAtSync === 1 && openMade.writable === 1 && openMade.again >= 1 && openMade.syncCreated === 0 && openMade.gaveUp === 0 && openMade.MiB < 32)), openMade);
+  // The SDK says which write is a file's last: the page's new file is then taken as closed and gets its object
+  // at once, written whole.
+  const pageData = pattern(20 << 20, 74), pageBefore = await wcStats();
+  await wcFs.writeFile("/workspace/wc/page.bin", pageData, { durable: false });
+  const pageAfter = await settledStats();
+  const pageMade = { ...delta(pageBefore, pageAfter), keptNow: pageAfter?.kept };
+  check(wcWritable ? "WebKit: the page's new file is written with createWritable at its last write" : "a page's new file reads back",
+    sameBytes(await wcFs.readFile("/workspace/wc/page.bin"), pageData) &&
+    (!wcWritable || (pageMade.writable === 1 && pageMade.syncCreated === 0 && pageMade.gaveUp === 0 && pageMade.keptNow === 0)), pageMade);
+  // An SDK before does not say: such a file gets its object at the next sync, which keeps its bytes, and later
+  // syncs write nothing while it does not change.
+  const oldCh = new MessageChannel();
+  wk.w.postMessage({ type: "fs-port", port: oldCh.port2 }, [oldCh.port2]);
+  let oldId = 1;
+  const oldWaits = new Map();
+  oldCh.port1.onmessage = ({ data }) => {
+    const w = oldWaits.get(data?.id);
+    if (w) (oldWaits.delete(data.id), data.ok ? w.resolve(data.value) : w.reject(data.error));
+  };
+  const oldCall = (op, ...args) => new Promise((resolve, reject) => {
+    const id = oldId++;
+    oldWaits.set(id, { resolve, reject });
+    oldCh.port1.postMessage({ id, op, args });
+  });
+  const oldData = pattern((2 << 20) + 5000, 75), oldBefore = await wcStats();
+  await oldCall("write", "/workspace/wc/old-sdk.bin", 0, oldData.slice(0, 1 << 20), true, true, 0o644);
+  await oldCall("write", "/workspace/wc/old-sdk.bin", 1 << 20, oldData.slice(1 << 20), true, false, 0o644);
+  await oldCall("sync");
+  const oldSynced = await settledStats();
+  await oldCall("sync");
+  const oldAgain = await settledStats();
+  const oldMade = { ...delta(oldBefore, oldSynced), keptNow: oldSynced?.kept, writesLater: oldAgain?.writableWrites - oldSynced?.writableWrites };
+  check(wcWritable ? "WebKit: an SDK from an older build: the page's new file is written with createWritable at a sync, once" : "a page's new file from an SDK from an older build reads back",
+    sameBytes(await wcFs.readFile("/workspace/wc/old-sdk.bin"), oldData) &&
+    (!wcWritable || (oldMade.writable === 1 && oldMade.keptNow >= 1 && oldMade.syncCreated === 0 && oldMade.writesLater === 0)), oldMade);
+  oldCh.port1.close();
   wcFs.close();
 
   // Stop, restart: everything persists.
@@ -827,7 +898,8 @@ async function run() {
     check("files created with createWritable (or not) and changed after persist", sameBytes(await fs2.readFile("/workspace/wc/wc3.bin"), wcChanged) &&
       sameBytes(await fs2.readFile("/workspace/wc/wc19.bin"), pattern(wbytes, 69)) && sameBytes(await fs2.readFile("/workspace/wc/big.bin"), pattern(wcBig, 70)) &&
       sameBytes(await fs2.readFile("/workspace/wc/huge.bin"), hugeData) && sameBytes(await fs2.readFile("/workspace/wc/pow2.bin"), pow2Data) &&
-      (await fs2.readdir("/workspace/wc")).length === NWC + 3);
+      sameBytes(await fs2.readFile("/workspace/wc/open.bin"), openData) && sameBytes(await fs2.readFile("/workspace/wc/page.bin"), pageData) &&
+      sameBytes(await fs2.readFile("/workspace/wc/old-sdk.bin"), oldData) && (await fs2.readdir("/workspace/wc")).length === NWC + 6);
   }
   const stats2 = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   c = (await exchange(r.dev(0), [blk(8, 0, 8, 4096)])).map(completion);

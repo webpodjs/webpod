@@ -19,6 +19,9 @@ pub struct WriteOptions {
     pub truncate: bool,
     /// Permission bits for a new file.
     pub mode: u32,
+    /// The file's last write: it is closed after, as at its last 9P fid's clunk (into a
+    /// pack, or its new object written whole), unless something has it open.
+    pub close: bool,
 }
 
 impl Default for WriteOptions {
@@ -27,6 +30,7 @@ impl Default for WriteOptions {
             create: true,
             truncate: true,
             mode: 0o644,
+            close: true,
         }
     }
 }
@@ -96,6 +100,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         if !data.is_empty() {
             self.write(ino, offset, data).await?;
+        }
+        if opts.close {
+            self.written(ino).await?;
         }
         Ok(())
     }
@@ -258,6 +265,7 @@ mod tests {
             create: false,
             truncate: false,
             mode: 0,
+            close: false,
         };
         block_on(w.write_path(b"/workspace/a.txt", 5, b" world", more)).unwrap();
         assert_eq!(

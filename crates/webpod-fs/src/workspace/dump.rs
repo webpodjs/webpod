@@ -98,6 +98,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 content.write(ino, off, &buf[..n]).await?;
                 off += n as u64;
             }
+            // Whole: written as a closed file's, not kept for a close that never comes.
+            content.released(ino).await?;
             content.flush(ino).await?;
         }
         // A new version 1 log, whatever the files held (the guard too); version 2's emptied after.

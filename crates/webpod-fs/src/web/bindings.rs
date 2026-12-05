@@ -588,14 +588,15 @@ impl WorkspaceFs {
             .unwrap_or(0)
     }
 
-    /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
-    /// created, closing, writable, writableAgain, writableGaveUp, writableWrites, syncCreated, full, failures:
-    /// {remove, removeLast, removeLastHandles, removeRetried, open, openLast, openRetried, openLastHandles,
-    /// openLastAtMs, write, writeLast}}` (`writable` ... `syncCreated`: objects created with createWritable,
-    /// written again, given a sync access handle after all, those streams' write() calls, objects created
-    /// through a sync access handle; `full`: out of space since a creation failed; failed OPFS calls: the
-    /// last one's DOMException name; for a removal, the handles this store had on the file before closing
-    /// them), or `undefined` while a request holds the workspace.
+    /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating, kept,
+    /// created, closing, writable, writableAgain, writableGaveUp, writableWrites, writableKept, syncCreated,
+    /// full, failures: {remove, removeLast, removeLastHandles, removeRetried, open, openLast, openRetried,
+    /// openLastHandles, openLastAtMs, write, writeLast}}` (`kept`: objects made whose bytes are held for
+    /// their file's close; `writable` ... `syncCreated`: objects created with createWritable, written again,
+    /// given a sync access handle after all, those streams' write() calls, objects kept after a flush while
+    /// open, objects created through a sync access handle; `full`: out of space since a creation failed;
+    /// failed OPFS calls: the last one's DOMException name; for a removal, the handles this store had on the
+    /// file before closing them), or `undefined` while a request holds the workspace.
     #[wasm_bindgen(js_name = contentStats)]
     pub fn content_stats(&self) -> JsValue {
         let Some(s) = self
@@ -613,12 +614,14 @@ impl WorkspaceFs {
             ("bufferedPeak", s.buffered_peak),
             ("bufferedMax", s.buffered_max),
             ("creating", s.creating),
+            ("kept", s.kept),
             ("created", s.created),
             ("closing", s.closing),
             ("writable", s.writable as usize),
             ("writableAgain", s.writable_again as usize),
             ("writableGaveUp", s.writable_gave_up as usize),
             ("writableWrites", s.writable_writes as usize),
+            ("writableKept", s.writable_kept as usize),
             ("syncCreated", s.sync_created as usize),
         ] {
             let _ = Reflect::set(&o, &k.into(), &JsValue::from(v as f64));
@@ -739,7 +742,9 @@ impl WorkspaceFs {
     }
 
     /// Writes `data` at `offset`; `create` makes a missing file with `mode`, `truncate` empties
-    /// it first. A whole-file write is `write(path, 0, data, true, true, mode)`.
+    /// it first, `last`: the file is written, as closed (an SDK before does not say). A
+    /// whole-file write is `write(path, 0, data, true, true, mode, true)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn write(
         &self,
         path: String,
@@ -748,12 +753,14 @@ impl WorkspaceFs {
         create: bool,
         truncate: bool,
         mode: u32,
+        last: Option<bool>,
     ) -> Promise {
         op!(self, self.page(), |ws| async {
             let o = WriteOptions {
                 create,
                 truncate,
                 mode,
+                close: last.unwrap_or(false),
             };
             ws.write_path(path.as_bytes(), offset as u64, &data, o)
                 .await

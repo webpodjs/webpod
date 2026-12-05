@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use js_sys::{AsyncIterator, Function, Promise, Reflect};
@@ -80,12 +80,18 @@ fn write_at(h: &FileSystemSyncAccessHandle, offset: u64, data: &[u8]) -> Result<
 ///
 /// Where WebKit would count each object written through a sync access handle as 1 MiB
 /// ([`writable_create`]), a new object waits until its file is closed (its last 9P fid clunked,
-/// [`ContentStore::released`]), flushed, or its bytes are needed elsewhere (the buffered bound),
-/// and is then written whole with `createWritable`; later writes to it go through a sync access
-/// handle as before (reads alone cost nothing).
+/// or the page's last write: [`ContentStore::released`]), flushed, or its bytes are needed
+/// elsewhere (the buffered bound), and is then written whole with `createWritable`. One a flush
+/// made while its file was open keeps its bytes here, and is written whole again at its close
+/// when they changed, up to [`WRITABLE_ROUNDS`] flushes that find them changed. Later
+/// writes to a closed one, and to one past the buffered bound, go through a sync access handle as
+/// before (reads alone cost nothing), which WebKit counts the next power of two above the file's
+/// last byte while it is open: it is closed at the file's close.
 pub struct OpfsContent {
     dir: FileSystemDirectoryHandle,
     open: VecDeque<(Ino, FileSystemSyncAccessHandle)>,
+    /// Objects written through a sync access handle since their file was last closed.
+    written: HashSet<Ino>,
     bg: Rc<RefCell<Background>>,
     /// Packs ([`OpfsContent::with_packs`]).
     packs: Option<Packs>,
@@ -161,9 +167,29 @@ struct Creating {
     deferred: bool,
     started: bool,
     removed: bool,
+    /// Its file was closed ([`ContentStore::released`]).
+    released: bool,
+    /// A flush wants it durable while its file is open: written with `createWritable`, its bytes
+    /// stay here for the write at its close (written through a sync access handle after a
+    /// flush, a new file was charged as such, the next power of two).
+    keep: bool,
+    /// So written, `kept` times: its object holds `data` as of `made_version`.
+    made: bool,
+    made_version: u64,
+    kept: u32,
+    /// Changed at more flushes than [`WRITABLE_ROUNDS`] while open (a log): through a sync
+    /// access handle, as before.
+    sah: bool,
     /// The creation failed: the bytes stay here and `flush` reports it.
     error: Option<Error>,
     waiters: Vec<Function>,
+}
+
+impl Creating {
+    /// Kept and its object as it is: nothing to write.
+    fn made_as_is(&self) -> bool {
+        self.made && !self.started && self.error.is_none() && self.version == self.made_version
+    }
 }
 
 struct Background {
@@ -188,6 +214,8 @@ struct Background {
     writable_again: u32,
     writable_gave_up: u32,
     writable_writes: u32,
+    /// Objects whose bytes stayed after a flush wrote them while their file was open.
+    writable_kept: u32,
     /// Objects created through a sync access handle.
     sync_created: u32,
     /// Evicted handles to close (an object reopened meanwhile takes its handle back).
@@ -255,6 +283,7 @@ impl Default for Background {
             writable_again: 0,
             writable_gave_up: 0,
             writable_writes: 0,
+            writable_kept: 0,
             sync_created: 0,
             closing: VecDeque::new(),
             closer: false,
@@ -273,17 +302,21 @@ pub struct ContentStats {
     pub buffered: usize,
     pub buffered_peak: usize,
     pub buffered_max: usize,
-    /// Objects being created (or queued, or whose creation failed).
+    /// Objects being created (or queued, or whose creation failed), and made ones whose bytes
+    /// are held for their file's close.
     pub creating: usize,
+    pub kept: usize,
     /// Handles of created objects not in the LRU yet, and evicted handles not closed yet.
     pub created: usize,
     pub closing: usize,
     /// Objects created with `createWritable` (written again / given a sync access handle after
-    /// all, see [`OpfsContent`]; their streams' `write()` calls) and through a sync access handle.
+    /// all, see [`OpfsContent`]; their streams' `write()` calls; kept after a flush while open)
+    /// and through a sync access handle.
     pub writable: u32,
     pub writable_again: u32,
     pub writable_gave_up: u32,
     pub writable_writes: u32,
+    pub writable_kept: u32,
     pub sync_created: u32,
     /// A creation failed for want of space and none succeeded since.
     pub full: bool,
@@ -351,8 +384,8 @@ async fn open_retrying(
 enum Made {
     /// Through a sync access handle (kept for the next writes), its bytes written.
     Handle(FileSystemSyncAccessHandle),
-    /// Written whole with `createWritable`, no handle open.
-    Written,
+    /// Written whole with `createWritable` as of this version, no handle open.
+    Written(u64),
 }
 
 /// `createWritable` writes of an object whose bytes keep changing meanwhile, before it gets a sync
@@ -433,8 +466,8 @@ async fn create_writable(
             }
         }
     };
-    if writable_rounds(&fh, ino, bg).await? {
-        return Ok(Made::Written);
+    if let Some(version) = writable_rounds(&fh, ino, bg).await? {
+        return Ok(Made::Written(version));
     }
     bg.borrow_mut().writable_gave_up += 1;
     create_sync(dir, ino, bg).await
@@ -442,21 +475,22 @@ async fn create_writable(
 
 /// [`create_writable`]'s writes, each copying the object's bytes a piece at a time (pooled buffers
 /// outside wasm memory) into one Blob, written at once (a large one in a few:
-/// [`write_whole_from`]): true once a write held the
-/// bytes as they are, or the object was removed meanwhile (the caller removes the file); false when
-/// they kept changing for [`WRITABLE_ROUNDS`] writes.
+/// [`write_whole_from`]): the version written once a write held the bytes as they are, or as they
+/// were when it began for a file still open that a flush wants durable (its later bytes wait for
+/// the next flush or its close), or once the object was removed meanwhile (the caller
+/// removes the file); `None` when they kept changing for [`WRITABLE_ROUNDS`] writes.
 async fn writable_rounds(
     fh: &web_sys::FileSystemFileHandle,
     ino: Ino,
     bg: &Rc<RefCell<Background>>,
-) -> Result<bool> {
+) -> Result<Option<u64>> {
     for round in 0..WRITABLE_ROUNDS {
-        let (version, len) = match bg.borrow().creating.get(&ino) {
-            Some(c) if !c.removed => (c.version, c.data.len()),
+        let (version, len, made) = match bg.borrow().creating.get(&ino) {
+            Some(c) if !c.removed => (c.version, c.data.len(), c.made),
             // Removed meanwhile: the caller removes the file.
-            _ => return Ok(true),
+            _ => return Ok(Some(0)),
         };
-        if round > 0 {
+        if round > 0 || made {
             bg.borrow_mut().writable_again += 1;
         }
         // The bytes as they are then: a change meanwhile bumps the version, and the object is
@@ -474,20 +508,22 @@ async fn writable_rounds(
         .await;
         let writes = match written {
             Err(e) => return Err(write_failed(bg, e).await),
-            Ok(None) => return Ok(true),
+            Ok(None) => return Ok(Some(version)),
             Ok(Some(n)) => n,
         };
         let mut b = bg.borrow_mut();
         b.writable_writes += writes;
         if b.creating
             .get(&ino)
-            .is_none_or(|c| c.removed || c.version == version)
+            .is_none_or(|c| c.removed || c.version == version || (c.keep && !c.released))
         {
-            b.writable += 1;
-            return Ok(true);
+            if !made {
+                b.writable += 1;
+            }
+            return Ok(Some(version));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 impl Background {
@@ -526,7 +562,7 @@ impl Background {
     /// Starts queued creations up to [`CREATING_MAX`].
     fn pump(this: &Rc<RefCell<Self>>, dir: &FileSystemDirectoryHandle) {
         loop {
-            let ino = {
+            let (ino, sah) = {
                 let mut b = this.borrow_mut();
                 if b.running >= b.creating_max {
                     return;
@@ -535,14 +571,16 @@ impl Background {
                     return;
                 };
                 b.running += 1;
+                let mut sah = false;
                 if let Some(c) = b.creating.get_mut(&ino) {
                     c.started = true;
+                    sah = c.sah;
                 }
-                ino
+                (ino, sah)
             };
             let (bg, dir2) = (this.clone(), dir.clone());
             spawn_local(async move {
-                let res = if writable_create() {
+                let res = if writable_create() && !sah {
                     create_writable(&dir2, ino, &bg).await
                 } else {
                     create_sync(&dir2, ino, &bg).await
@@ -596,8 +634,34 @@ impl Background {
                         b.buffered -= c.data.len();
                         b.created.push((ino, h));
                     }
+                    // Its file still open, written for a flush: its bytes stay for the write at
+                    // its close, unless they are needed elsewhere.
+                    Ok(Made::Written(version))
+                        if c.keep && !c.released && !b.dropped && b.buffered <= b.buffered_max =>
+                    {
+                        b.full = false;
+                        b.writable_kept += 1;
+                        c.made = true;
+                        c.made_version = version;
+                        c.kept += 1;
+                        c.keep = false;
+                        c.started = false;
+                        c.deferred = true;
+                        b.creating.insert(ino, c);
+                    }
+                    // Written as it was when the write began, for a flush, but not kept: again now.
+                    Ok(Made::Written(version)) if version != c.version && !b.dropped => {
+                        b.full = false;
+                        c.made = true;
+                        c.made_version = version;
+                        c.keep = false;
+                        c.started = false;
+                        c.deferred = false;
+                        b.queue.push_front(ino);
+                        b.creating.insert(ino, c);
+                    }
                     // createWritable wrote these very bytes (create_writable checked).
-                    Ok(Made::Written) => {
+                    Ok(Made::Written(_)) => {
                         b.full = false;
                         b.buffered -= c.data.len();
                     }
@@ -682,6 +746,7 @@ impl OpfsContent {
         Self {
             dir,
             open: VecDeque::new(),
+            written: HashSet::new(),
             bg: Rc::default(),
             packs: None,
         }
@@ -728,13 +793,15 @@ impl OpfsContent {
             buffered: b.buffered,
             buffered_peak: b.buffered_peak,
             buffered_max: b.buffered_max,
-            creating: b.creating.len(),
+            creating: b.creating.values().filter(|c| !c.made_as_is()).count(),
+            kept: b.creating.values().filter(|c| c.made_as_is()).count(),
             created: b.created.len(),
             closing: b.closing.len(),
             writable: b.writable,
             writable_again: b.writable_again,
             writable_gave_up: b.writable_gave_up,
             writable_writes: b.writable_writes,
+            writable_kept: b.writable_kept,
             sync_created: b.sync_created,
             full: b.full,
             failures: b.failures.clone(),
@@ -799,6 +866,28 @@ impl OpfsContent {
         Ok(self.open.back().map(|(_, h)| h))
     }
 
+    /// Flushes and closes `ino`'s sync access handle, if this store has one open.
+    fn close_written(&mut self, ino: Ino) {
+        let found = if let Some(i) = self.open.iter().position(|(n, _)| *n == ino) {
+            let h = self.open.remove(i).map(|(_, h)| h);
+            self.bg.borrow_mut().open_len = self.open.len();
+            h
+        } else {
+            let mut b = self.bg.borrow_mut();
+            if let Some(i) = b.created.iter().position(|(n, _)| *n == ino) {
+                Some(b.created.swap_remove(i).1)
+            } else if let Some(i) = b.closing.iter().position(|(n, _)| *n == ino) {
+                b.closing.remove(i).map(|(_, h)| h)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = found {
+            let _ = h.flush();
+            h.close();
+        }
+    }
+
     fn close_handle(&mut self, ino: Ino) {
         if let Some(i) = self.open.iter().position(|(n, _)| *n == ino) {
             let (_, h) = self.open.remove(i).expect("present");
@@ -826,9 +915,29 @@ impl OpfsContent {
         }
     }
 
+    /// Lets the kept objects' bytes go: those their objects have as they are at once, the
+    /// others once written again (not kept then).
+    fn let_kept_go(&mut self) {
+        let mut b = self.bg.borrow_mut();
+        let as_is: Vec<Ino> = b
+            .creating
+            .iter()
+            .filter(|(_, c)| c.made_as_is())
+            .map(|(i, _)| *i)
+            .collect();
+        for ino in as_is {
+            let c = b.creating.remove(&ino).expect("present");
+            b.buffered -= c.data.len();
+        }
+        for c in b.creating.values_mut() {
+            c.keep = false;
+        }
+    }
+
     /// Waits until at most [`BUFFERED_MAX`] bytes are held for objects being created.
     async fn backpressure(&mut self) -> Result<()> {
         if self.bg.borrow().buffered > self.bg.borrow().buffered_max {
+            self.let_kept_go();
             self.undefer(None);
         }
         loop {
@@ -855,6 +964,7 @@ impl OpfsContent {
 
     /// Waits for every creation in progress (the deferred ones started).
     async fn settle(&mut self) {
+        self.let_kept_go();
         self.undefer(None);
         loop {
             let p = {
@@ -934,7 +1044,31 @@ impl ContentStore for OpfsContent {
     }
 
     async fn released(&mut self, ino: Ino) -> Result<()> {
-        self.undefer(Some(ino));
+        let creating = {
+            let mut b = self.bg.borrow_mut();
+            match b.creating.get_mut(&ino) {
+                // Kept since a flush, not changed since: its object has these bytes.
+                Some(c) if c.made_as_is() => {
+                    let c = b.creating.remove(&ino).expect("present");
+                    b.buffered -= c.data.len();
+                    return Ok(());
+                }
+                Some(c) => {
+                    c.released = true;
+                    c.keep = false;
+                    true
+                }
+                None => false,
+            }
+        };
+        if creating {
+            self.undefer(Some(ino));
+        } else if self.written.remove(&ino) && writable_create() {
+            // Made, and written through a sync access handle since (past the bytes held for
+            // creations, or changed): WebKit counts such a handle's file the next power of two
+            // above its last byte while the handle is open, its size once it is closed.
+            self.close_written(ino);
+        }
         Ok(())
     }
 
@@ -991,6 +1125,7 @@ impl ContentStore for OpfsContent {
             offset,
             data,
         );
+        self.written.insert(ino);
         match written {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -1025,6 +1160,7 @@ impl ContentStore for OpfsContent {
     }
 
     async fn remove(&mut self, ino: Ino) -> Result<()> {
+        self.written.remove(&ino);
         {
             let mut b = self.bg.borrow_mut();
             if let Some(c) = b.creating.get_mut(&ino) {
@@ -1038,7 +1174,7 @@ impl ContentStore for OpfsContent {
                 let c = b.creating.remove(&ino).expect("present");
                 b.buffered -= c.data.len();
                 b.queue.retain(|i| *i != ino);
-                if c.error.is_none() {
+                if c.error.is_none() && !c.made {
                     return Ok(()); // never started: no file
                 }
             }
@@ -1071,36 +1207,62 @@ impl ContentStore for OpfsContent {
     }
 
     async fn flush(&mut self, ino: Ino) -> Result<()> {
-        self.undefer(Some(ino));
-        // A creation that failed is tried again once per flush.
-        let retry = {
-            let mut b = self.bg.borrow_mut();
-            match b.creating.get_mut(&ino) {
-                Some(c) if c.error.is_some() && !c.started => {
-                    c.error = None;
-                    b.queue.push_back(ino);
-                    true
+        loop {
+            {
+                let mut b = self.bg.borrow_mut();
+                if let Some(c) = b.creating.get_mut(&ino) {
+                    if c.made_as_is() {
+                        break;
+                    }
+                    // Its file still open: its bytes stay once written, unless they kept
+                    // changing at its flushes (a log), which a sync access handle takes.
+                    if !c.released {
+                        if c.made && c.kept >= WRITABLE_ROUNDS as u32 {
+                            c.sah = true;
+                        } else {
+                            c.keep = true;
+                        }
+                    }
                 }
-                _ => false,
             }
-        };
-        if retry {
-            Background::pump(&self.bg, &self.dir);
-        }
-        let wait = self.bg.borrow_mut().wait(ino);
-        if let Some(p) = wait {
-            let _ = JsFuture::from(p).await;
-        }
-        if let Some(c) = self.bg.borrow().creating.get(&ino) {
-            match &c.error {
-                Some(Error::NoSpace(m)) => {
-                    return Err(Error::NoSpace(format!(
-                        "creating content object {ino}: {m}"
-                    )));
+            self.undefer(Some(ino));
+            // A creation that failed is tried again once per flush.
+            let retry = {
+                let mut b = self.bg.borrow_mut();
+                match b.creating.get_mut(&ino) {
+                    Some(c) if c.error.is_some() && !c.started => {
+                        c.error = None;
+                        b.queue.push_back(ino);
+                        true
+                    }
+                    _ => false,
                 }
-                Some(e) => return Err(Error::Io(format!("creating content object {ino}: {e}"))),
-                None => {}
+            };
+            if retry {
+                Background::pump(&self.bg, &self.dir);
             }
+            let wait = self.bg.borrow_mut().wait(ino);
+            if let Some(p) = wait {
+                let _ = JsFuture::from(p).await;
+            }
+            if let Some(c) = self.bg.borrow().creating.get(&ino) {
+                match &c.error {
+                    Some(Error::NoSpace(m)) => {
+                        return Err(Error::NoSpace(format!(
+                            "creating content object {ino}: {m}"
+                        )));
+                    }
+                    Some(e) => {
+                        return Err(Error::Io(format!("creating content object {ino}: {e}")));
+                    }
+                    None => {}
+                }
+                // Kept as it was when a write begun before this flush began: again.
+                if c.made && !c.started && c.version != c.made_version {
+                    continue;
+                }
+            }
+            break;
         }
         if let Some((_, h)) = self.open.iter().find(|(n, _)| *n == ino) {
             h.flush().map_err(js_err)?;
@@ -1143,10 +1305,20 @@ impl ContentStore for OpfsContent {
 
     async fn drop_unwritten(&mut self, ino: Ino) -> Result<bool> {
         let mut b = self.bg.borrow_mut();
+        // Kept since a flush: its object goes as one made (the caller's), its bytes now.
+        if b.creating
+            .get(&ino)
+            .is_some_and(|c| c.made && !c.started && c.error.is_none())
+        {
+            let c = b.creating.remove(&ino).expect("present");
+            b.buffered -= c.data.len();
+            b.queue.retain(|i| *i != ino);
+            return Ok(false);
+        }
         let unwritten = b
             .creating
             .get(&ino)
-            .is_some_and(|c| !c.started && c.error.is_none());
+            .is_some_and(|c| !c.started && c.error.is_none() && !c.made);
         if unwritten {
             let c = b.creating.remove(&ino).expect("present");
             b.buffered -= c.data.len();

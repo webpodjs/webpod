@@ -608,23 +608,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     pub async fn unpin(&mut self, ino: Ino) -> R<()> {
         let n = self.node_mut(ino)?;
         n.pins = n.pins.saturating_sub(1);
-        if n.pins == 0
-            && n.attr.nlink > 0
-            && n.attr.kind == Kind::File
-            && n.inline.is_none()
-            && n.packed.is_none()
-        {
-            // Closed: small enough, into a pack (its object goes); else a store holding the new
-            // file's bytes back writes them now (its failure is that of a later fsync / sync,
-            // which wait for the object).
-            if self.packing()
-                && (1..=PACK_MAX).contains(&self.nodes[&ino].attr.size)
-                && self.pack_file(ino).await.is_ok()
-            {
-                return Ok(());
-            }
-            let _ = self.content.released(ino).await;
-            return Ok(());
+        if n.pins == 0 && n.attr.nlink > 0 {
+            return self.closed(ino).await;
         }
         if n.pins == 0 && n.attr.nlink == 0 {
             let inline = n.inline.as_ref().map(|d| d.len() as u64);
@@ -639,6 +624,33 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 None => {}
             }
         }
+        Ok(())
+    }
+
+    /// A file the page has written to its end (PodFs's write with `close`): closed, as at
+    /// its last 9P fid's clunk, unless something has it open.
+    pub async fn written(&mut self, ino: Ino) -> R<()> {
+        if self.node(ino)?.pins == 0 {
+            self.closed(ino).await?;
+        }
+        Ok(())
+    }
+
+    /// `ino`, linked and not open: a file small enough goes into a pack (its object goes), else a
+    /// store holding a new file's bytes back writes them now (its failure is that of a later
+    /// fsync / sync, which wait for the object).
+    async fn closed(&mut self, ino: Ino) -> R<()> {
+        let n = &self.nodes[&ino];
+        if n.attr.kind != Kind::File || n.inline.is_some() || n.packed.is_some() {
+            return Ok(());
+        }
+        if self.packing()
+            && (1..=PACK_MAX).contains(&n.attr.size)
+            && self.pack_file(ino).await.is_ok()
+        {
+            return Ok(());
+        }
+        let _ = self.content.released(ino).await;
         Ok(())
     }
 
