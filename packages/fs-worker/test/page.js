@@ -192,9 +192,10 @@ async function run() {
   const replayed = [];
   let slowAway;
   const slowAwayAt = new Promise((res) => (slowAway = res));
-  // One at a time, in order, as the agent does.
+  // One at a time, in order, as the agent does; none starts while replayHold has not settled.
   let replayQ = Promise.resolve();
-  const replay = (path) => (replayQ = replayQ.then(async () => {
+  let replayHold = Promise.resolve();
+  const replay = (path) => (replayQ = replayQ.then(() => replayHold).then(async () => {
     const parts = path.replace(/^\/workspace\/?/, "").split("/");
     const name = parts.pop();
     const walk = p9(110, p9tag++, u32(0), u32(900), u16(parts.length), ...parts);
@@ -329,12 +330,17 @@ async function run() {
   rep = await p9x([p9(26, p9tag++, u32(0), u32(0x6), u32(0), u32(1000), u32(1000), u64(0), u64(0), u64(0), u64(0), u64(0))]);
   // (a change of owner: the host's generation moved)
   const gOwn = Atomics.load(h1.word, 0);
-  // Claims root in Tattach: the session stays uid 1000.
+  // Claims root in Tattach: the session stays uid 1000. Its create is replayed for the guest (renames, the guest's
+  // changes: they move the host's generation), held until its generation is checked.
+  let releaseReplays;
+  replayHold = new Promise((res) => (releaseReplays = res));
   rep = await hx(h1, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0)),
     p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "h.txt", u32(0o102), u32(0o644), u32(0xffffffff)),
     p9(118, 4, u32(1), u64(0), u32(4), enc.encode("host")), p9(120, 5, u32(1))]);
   check("host session creates and writes", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => [m[4], ecode(m)]));
   check("its own change leaves its generation alone", gOwn > 0 && Atomics.load(h1.word, 0) === gOwn, [gOwn, Atomics.load(h1.word, 0)]);
+  releaseReplays();
+  replayHold = Promise.resolve();
   check("the page reads the host's file", (await fs.readFile("/workspace/h.txt", "utf8")) === "host");
   // To the guest, the host's changes are the page's: replayed (FsNotify) like them.
   await fs.settle();
