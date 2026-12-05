@@ -3,13 +3,15 @@
 // wasi an executable with a wasm build of the same version, on 's WASI runner
 //   guest everything else: the guest runs it (the agent's spawn), stdio / exit / signals passed through
 // Shared by the page Workers (fs: the 9P mount table) and the vm spike (fs: node:fs).
-//   route({ file, args, env, cwd }, { fs, execPath, wasm, wasi?, substitute? }) -> { kind: "node" | "wasi" | "guest" | "answer", argv, file, wasm?, module?, env?, memoryMB?, what?, reason?, stdout? }
+//   route({ file, args, env, cwd }, { fs, execPath, wasm, wasi?, substitute?, shell? }) -> { kind: "node" | "wasi" | "guest" | "answer", argv, file, wasm?, module?, env?, memoryMB?, what?, reason?, stdout? }
 // wasi: the light WASI runner is there (wasi-worker.js): an executable wasm module, or a tool launcher with its
 //         marker (wasiLauncher: resolveTool's plan), is kind "wasi" with module (the .wasm's path), argv (the
 // program's), env (the child's with the command's own) and memoryMB, what (a manifest's memory)
 //   answer: nothing to run, the process prints stdout and exits 0 (an executable substitute asked only its --version,
 //         npm's node-gyp rebuild of a "gypfile": false package)
-// node: also sqlite3's install script, as a host node script that puts the placeholder its loader finds
+// node: also sqlite3's install script, as a host node script that puts the placeholder its loader finds; and
+// sh -c of a script of host-sh.js's subset, its runner (shell: the child has no fds but 0 to 2, which
+//         the runner's commands get)
 //   fs: { kind(path) -> "file" | "dir" | null (follows links, needs x for file), head(path, n) -> Uint8Array | null,
 //         text(path) -> string | null, realpath(path) -> string | null }
 //   wasm: has(name) for the wasm builds the page can run ("esbuild-wasip1@0.25.12")
@@ -17,6 +19,7 @@
 //         available (fetched into the cache); its bin is then run as a host node script
 //   listed: (script) -> reason | null: a node script of the fallback tables ({ "guest": [pattern] }, listedIn) runs in
 //         the guest, as the shim does for the processes the guest starts (docs/agent-protocol.md "Host mode")
+import { SHELL_RUNNER, shellCommands, shellPlan } from "./host-sh.js";
 import { dropEnv, execSubstitute } from "./substitutes.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";
 
@@ -189,7 +192,7 @@ export function wasiLauncher(text, real, { args, env, cwd }, fs) {
   return { module: plan.file, argv: plan.argv, env: { ...own, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
 }
 
-export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed }, depth = 0) {
+export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed, shell }, depth = 0) {
   const guest = (reason) => ({ kind: "guest", file, argv: args, reason });
   if (depth > 4) return guest("nested too deep");
   // The shell itself lives in the guest only: its name is enough. Its arguments after the script are $0, $1...: a simple
@@ -199,9 +202,11 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
     if (npmGypfileFalse(args[2], env, cwd, fs)) return { kind: "answer", file, argv: args, stdout: "", via: "npm's node-gyp rebuild of a gypfile: false package" };
     if (sqlite3Install(args[2], env, cwd, fs)) return { kind: "node", file: execPath, argv: [execPath, "-e", SQLITE3_PLACEHOLDER], via: "sqlite3's install script, its addon host mode's binding" };
     const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
-    if (!words) return guest("shell script");
-    const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed }, depth + 1);
-    return r.kind === "guest" ? guest(r.reason) : { ...r, via: "sh -c" };
+    const o = { fs, execPath, wasm, wasi, substitute, listed, shell };
+    const r = words && route({ file: words[0], args: words, env, cwd }, o, depth + 1);
+    if (r && r.kind !== "guest") return { ...r, via: "sh -c" };
+    // (a builtin as well: echo, cd, ...)
+    return hostShell(file, args[2], env, cwd, o, depth) ?? guest(r ? r.reason : "shell script");
   }
   const path = which(file, env, cwd, fs);
   if (!path) return guest("not found on the host");
@@ -225,7 +230,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
     const text = SHELLS.has(base(sb[0])) && head.length < 256 ? dec.decode(head) : SHELLS.has(base(sb[0])) ? fs.text(path) : null;
     const words = text && text.length < 4096 ? execWrapper(text) : null;
     if (words) {
-      const r = route({ file: words[0], args: [...words, ...args.slice(1)], env, cwd }, { fs, execPath, wasm, wasi, substitute, listed }, depth + 1);
+      const r = route({ file: words[0], args: [...words, ...args.slice(1)], env, cwd }, { fs, execPath, wasm, wasi, substitute, listed, shell }, depth + 1);
       return r.kind === "guest" ? guest(r.reason) : { ...r, via: "exec wrapper" };
     }
     if (base(sb[0]) !== "node") return guest("interpreter " + sb[0]);
@@ -265,6 +270,24 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
     return guest("native executable");
   }
   return guest("not a host program");
+}
+
+// sh -c of a script of host-sh.js's subset: its runner, a host node process (sh only: the guest's sh is busybox
+// ash, whose semantics the runner has). Not when more of its commands run in the guest than on the host: the guest's
+// sh, which starts those there, costs less then (a guest process for each from the host, against one for the script
+// and a round trip to the host for each node command); not with WEBPOD_HOST_SH=0 or WEBPOD_NODE=guest in its
+// environment. The runner's own environment has none of node's variables (NODE_OPTIONS, ...): the plan has its
+// commands' environment.
+function hostShell(file, script, env, cwd, o, depth) {
+  if (!o.shell || base(file) !== "sh" || env.WEBPOD_HOST_SH === "0" || env.WEBPOD_NODE === "guest") return null;
+  const plan = shellPlan(script, env, cwd);
+  if (!plan) return null;
+  let host = 0, inGuest = 0;
+  // (an executable with a substitute counted as the host's: where it runs once fetched)
+  for (const c of shellCommands(plan)) route({ file: c[0], args: c, env, cwd }, { ...o, substitute: o.substitute && (() => ({ dir: "/" })) }, depth + 1).kind === "guest" ? inGuest++ : host++;
+  if (inGuest > host) return null;
+  const own = Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith("NODE_")));
+  return { kind: "node", file: o.execPath, argv: [o.execPath, "-e", SHELL_RUNNER, JSON.stringify(plan)], env: own, via: "sh -c on the host" };
 }
 
 // npm's default install script of a node-gyp package (@npmcli/run-script: a binding.gyp, no install or preinstall

@@ -39,6 +39,22 @@ every commit.
 
 ### Changed
 
+- **Host processes: `sh -c` of npm scripts' glue runs on the host**: a host process's `sh -c` of a script
+  of commands joined by `&&`, `||` and `;`, with assignments, `$VAR`s, `cd`, `export`, `echo` and redirections to files
+  (npm scripts such as `tsc -b && vite build`, `NODE_ENV=production webpack`, `echo "Error: no test specified" && exit 1`,
+  an install script's `prebuild-install || node-gyp rebuild`) ran in the guest's sh, and each node command it started
+  went back to the host through the guest's shim. Such a script now runs as a host process
+  (`packages/host-exec/src/host-sh.js`) that does what the guest's sh, busybox ash 1.37, does with it (its words and
+  variables, `cd`'s `PWD` and `OLDPWD`, exit codes and messages; a command a signal ended is 128 + n with the signal's
+  message, the last one's signal the script's own, as ash's exec of it; Ctrl-C goes to the command that runs) and starts
+  each command as a host process's child. Anything else (pipes, `$()`, globs, `if`, `test`,...) runs in the guest's sh
+  as before, and so does a script most of whose commands run in the guest (`rm -rf dist && mkdir dist`); host-exec's 111
+  cases give the same output, exit code or signal both ways in a pod ( `sh-host-diff`; one differs by
+  host-exec's SIGPIPE, which node ignores and host processes do not). create-vite 9's react-ts `npm run build` took
+  2.86 s instead of 3.49 in Chromium, 3.17 instead of 3.79 in WebKit, 3.42 instead of 4.14 in Firefox (`sh-host-time`);
+  `npm run` of `node -e 0 && node -e 0` 0.48 s instead of 0.63, 0.46 instead of 0.77, 0.57 instead of 0.87.
+  `WEBPOD_HOST_SH=0` in a process's environment: its `sh -c` in the guest.
+
 - **Host processes: sharp's own wasm build is compiled once a page**: sharp 0.33 and later load
   `@img/sharp-wasm32`, whose glue read and compiled its 9–11 MB module in every process that loaded sharp (and on WebKit
   rewrote its waits there). Host mode gives it the page's shared Module of that file (by its path, size and mtime), as it

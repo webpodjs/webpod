@@ -759,7 +759,8 @@ async function boot(m) {
   // A wasm program on the light WASI runner (wasi-worker.js), where the controller has one (boot's wasi); not
   // with an IPC channel (a WASI program has none).
   const wasi = m.wasi === true;
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed }); };
+  // sh -c's runner on the host (host-sh.js): for a child with no fds but 0 to 2 (the runner's commands get those).
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed, shell: !o.stdio?.some((x, i) => x === "ipc" || (i > 2 && x !== "ignore")) }); };
   // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
   // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
