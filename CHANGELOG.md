@@ -100,6 +100,12 @@ every commit.
 
 ### Fixed
 
+- **A chmod or chown in the workspace is a change**: a setattr that changed a file's
+  mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
+  script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
+  nothing. It is a modify event now, as Linux's `IN_ATTRIB` (node's `fs.watch` reports a change); a change of atime
+  alone still is not.
+
 - **WebKit: a killed wasm tool that computes stops**: WebKit's `Worker.terminate()` (Safari, iOS, WPE)
   does not end a wasm loop that makes no call, nor one whose calls return, so a WASI or WASIX program killed while it
   computed (a long jq, sqlite or CPython run, Ctrl-C in a terminal) kept a CPU core until the page was closed (0.3.0's

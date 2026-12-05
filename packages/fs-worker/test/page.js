@@ -327,12 +327,14 @@ async function run() {
   const hx = (r, msgs) => exchange(r, msgs);
   // The workspace's root is root's (0755): the guest gives it to the user, as an image would.
   rep = await p9x([p9(26, p9tag++, u32(0), u32(0x6), u32(0), u32(1000), u32(1000), u64(0), u64(0), u64(0), u64(0), u64(0))]);
+  // (a change of owner: the host's generation moved)
+  const gOwn = Atomics.load(h1.word, 0);
   // Claims root in Tattach: the session stays uid 1000.
   rep = await hx(h1, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0)),
     p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "h.txt", u32(0o102), u32(0o644), u32(0xffffffff)),
     p9(118, 4, u32(1), u64(0), u32(4), enc.encode("host")), p9(120, 5, u32(1))]);
   check("host session creates and writes", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => [m[4], ecode(m)]));
-  check("its own change leaves its generation alone", Atomics.load(h1.word, 0) === 0, Atomics.load(h1.word, 0));
+  check("its own change leaves its generation alone", gOwn > 0 && Atomics.load(h1.word, 0) === gOwn, [gOwn, Atomics.load(h1.word, 0)]);
   check("the page reads the host's file", (await fs.readFile("/workspace/h.txt", "utf8")) === "host");
   // To the guest, the host's changes are the page's: replayed (FsNotify) like them.
   await fs.settle();
@@ -362,6 +364,17 @@ async function run() {
   rep = await hx(h1, [p9(110, 10, u32(0), u32(2), u16(1), "h.txt"), p9(12, 11, u32(2), u32(2)), p9(118, 12, u32(2), u64(4), u32(5), enc.encode(" more")), p9(120, 13, u32(2))]);
   check("one host session's change bumps the others' generation only", Atomics.load(h2.word, 0) > g0 && Atomics.load(h1.word, 0) === g1own,
     [g0, Atomics.load(h2.word, 0), g1own, Atomics.load(h1.word, 0)]);
+  // A mode alone is a change too: host processes drop what they cached of the file by it (a guest's chmod +x, then a
+  // host process's spawn of the script). The guest's chmod bumps both host sessions' generations, a host's the other's.
+  let gm = [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)];
+  const chmod = (fid, mode) => p9(26, p9tag++, u32(fid), u32(0x1), u32(mode), u32(0), u32(0), u64(0), u64(0), u64(0), u64(0), u64(0));
+  rep = await p9x([p9(110, p9tag++, u32(0), u32(830), u16(1), "fromguest.txt"), chmod(830, 0o755), p9(120, p9tag++, u32(830))]);
+  check("a guest's chmod alone bumps the host sessions' generations before its answer", rep[1][4] === 27 && Atomics.load(h1.word, 0) > gm[0] && Atomics.load(h2.word, 0) > gm[1],
+    { rep: rep.map((m) => [m[4], ecode(m)]), gm, now: [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)] });
+  gm = [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)];
+  rep = await hx(h1, [p9(110, 40, u32(0), u32(40), u16(1), "h.txt"), p9(26, 41, u32(40), u32(0x1), u32(0o664), u32(0), u32(0), u64(0), u64(0), u64(0), u64(0), u64(0)), p9(120, 42, u32(40))]);
+  check("a host session's chmod alone bumps the other's generation only", rep[1][4] === 27 && Atomics.load(h2.word, 0) > gm[1] && Atomics.load(h1.word, 0) === gm[0],
+    { rep: rep.map((m) => [m[4], ecode(m)]), gm, now: [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)] });
   // Permissions: uid 2000 may read h.txt (0644), not write it; root's 0600 file not at all.
   rep = await hx(h2, [p9(110, 2, u32(0), u32(1), u16(1), "h.txt"), p9(12, 3, u32(1), u32(2)), p9(12, 4, u32(1), u32(0)), p9(116, 5, u32(1), u64(0), u32(100)), p9(120, 6, u32(1))]);
   check("host sessions are checked against their identity: read yes, write no", ecode(rep[1]) === 13 && rtext(rep[3]) === "host more", rep.map((m) => [m[4], ecode(m)]));
