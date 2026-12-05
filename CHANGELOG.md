@@ -101,6 +101,16 @@ every commit.
   WebKit, 8.5% in Firefox (median of 12 runs each, a server on the LAN). An install from a registry over the internet
   does not see it: there the network path adds a few milliseconds to a request (`docs/host-exec.md`, Known gaps).
 
+- **Host processes: pnpm 12 installs faster**: `@pnpm/wasm`'s wasm threads (light threads) sent every WASI
+  call to their supervisor, the process's main thread, which ran them one after the other and answered (150,000 for
+  nuxt's install from its store, 0.9 ms each). A thread's clock, random bytes and yields are its own now (compat.js's
+  edits of @pnpm/wasm's runtime; one a version of it has not got the text of is said to the trace: `compat-missed`),
+  and every light thread's messages reach its Worker's listeners at once, without a second clone and a turn of the
+  loop. pnpm 12.26.0's install, the median of three, cold / warm, before → after: a SvelteKit app's 11.2 → 9.4 s /
+  5.5 → 5.0 s in Chromium, 13.4 → 11.5 / 6.4 → 5.8 in WebKit, 14.2 → 13.6 / 8.2 → 6.0 in Firefox; a Nuxt app's
+  44.6 → 35.1 / 31.5 → 26.7, 54.2 → 47.3 / 37.6 → 32.7, 64.3 → 56.2 / 43.9 → 40.4 (natively 4.3 / 0.9 s). The same
+  node_modules and lockfile as before.
+
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
   (while nothing changed the file); `readlink` answers from what the process knows of the path (a directory's listing,

@@ -434,16 +434,32 @@ export const MODULE_COMPAT = [
 //     And its WASI (@tybys/wasm-util's) has fds 0 to 2 a terminal always (a character device without seek rights:
 //     wasi-libc's isatty), so pnpm 12 colored what it wrote into a pipe or a file, which its native executable does
 // not: one of them that is no terminal (tty.isatty) is a socket there, as node:wasi has a pipe.
+//     And its wasm threads (light threads, impl-worker.js) sent each WASI call to its supervisor, the process's main
+// thread, which ran it for all of them, one after the other, and answered (150,000 for nuxt's install from its
+//     store, 0.9 ms each, most of it waiting there); a clock, a yield, random bytes are theirs now (impl-worker.js
+//     wasiLocal: the supervisor's timeOrigin in their workerData, their memory to createWasiImports).
 const PNPM_WASM_RUN = /\/@pnpm\/wasm(?:@[^/]*)?\/dist\/run\.mjs$/;
+const PNPM_WASM_WORKER = /\/@pnpm\/wasm(?:@[^/]*)?\/dist\/worker\.mjs$/;
+const PNPM_WASM_WASI = /\/@pnpm\/wasm(?:@[^/]*)?\/dist\/host\/wasi-imports\.mjs$/;
 export const ESM_COMPAT = [
+  { test: PNPM_WASM_RUN, from: "workerData: { atomicControl },", to: "workerData: { atomicControl, timeOrigin: performance.timeOrigin }," },
+  { test: PNPM_WASM_WORKER, from: "createWasiImports(wasmModule, postMessage, 'wasi_snapshot_preview1', checkCancelled)", to: "createWasiImports(wasmModule, postMessage, 'wasi_snapshot_preview1', checkCancelled, wasmMemory, workerData.timeOrigin)" },
+  { test: PNPM_WASM_WASI, from: "export function createWasiImports (module, postMessage, namespace = 'wasi_snapshot_preview1', checkCancelled) {", to: "export function createWasiImports (module, postMessage, namespace = 'wasi_snapshot_preview1', checkCancelled, memory, timeOrigin) {\n  const imports = webpodWasiImports(module, postMessage, namespace, checkCancelled)\n  return Object.assign(imports, globalThis[Symbol.for('webpod.light')]?.wasiLocal?.(namespace, memory, timeOrigin, imports) ?? {})\n}\nfunction webpodWasiImports (module, postMessage, namespace, checkCancelled) {" },
   { test: PNPM_WASM_RUN, from: "const module = await WebAssembly.compile(await readFile(file))", to: "const module = await (globalThis[Symbol.for(\"webpod.wasm.module\")]?.(file) ?? WebAssembly.compile(await readFile(file)))" },
   { test: PNPM_WASM_RUN, from: "  const operations = createGuestOperations(", to: "  { const isatty = (await import(\"node:tty\")).isatty, fdstat = wasi.wasiImport.fd_fdstat_get; wasi.wasiImport.fd_fdstat_get = (fd, buf) => { const r = fdstat(fd, buf); if (r === 0 && fd <= 2 && !isatty(fd)) new DataView(memory.buffer).setUint8(buf, 6); return r } }\n  const operations = createGuestOperations(" },
 ];
 
-/** An ES module's source with ESM_COMPAT's edits of it (path: its file's; env: the process's). */
-export function esmCompat(path, text, env) {
+/**
+ * An ES module's source with ESM_COMPAT's edits of it (path: its file's; env: the process's). An edit whose text the
+ * module has not got (another version of the package) is said to trace ("compat-missed": what it went without).
+ */
+export function esmCompat(path, text, env, trace) {
   if (env?.WEBPOD_COMPAT === "0") return text;
-  for (const m of ESM_COMPAT) if (m.test.test(path) && text.includes(m.from)) text = text.replace(m.from, m.to);
+  for (const m of ESM_COMPAT) {
+    if (!m.test.test(path)) continue;
+    if (text.includes(m.from)) text = text.replace(m.from, m.to);
+    else trace?.("compat-missed", path + ": " + m.from.slice(0, 80));
+  }
   return text;
 }
 

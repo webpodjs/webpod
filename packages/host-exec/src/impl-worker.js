@@ -70,7 +70,7 @@ const parentPort = {
   removeAllListeners(type) { if (type === undefined) listeners.clear(); else listeners.delete(type); return parentPort; },
   listenerCount(type) { return listeners.get(type)?.length ?? 0; },
   emit,
-  postMessage(v, transfer) { post({ __webpodLight: "message", v }, Array.isArray(transfer) ? transfer : transfer?.transfer); },
+  postMessage(v, transfer) { const t = Array.isArray(transfer) ? transfer : transfer?.transfer; post({ __webpodLight: "message", v, ...(t?.some((x) => x instanceof MessagePort) ? { ports: true } : {}) }, t); },
   start, ref() {}, unref() {}, hasRef: () => true, close() {},
 };
 // (an emscripten pthread's also to the browser's console: its main thread may be blocked, waiting for it)
@@ -146,9 +146,37 @@ const emRun = (m) => {
   const fn = (0, eval)("(function (exports, require, module, __filename, __dirname) {" + em.source + "\\n})\\n//# sourceURL=" + em.url);
   fn.call(module.exports, module.exports, require, module, em.filename, em.filename.slice(0, em.filename.lastIndexOf("/")) || "/");
 };
+// @pnpm/wasm's wasm threads (compat.js ESM_COMPAT): the WASI calls that need nothing of its supervisor's here,
+// without a message to it and back: its clocks (as @tybys/wasm-util has them there: in milliseconds, the monotonic one
+// from the supervisor's timeOrigin), random bytes, and sched_yield as a pause of YIELD_MS (about what its round trip to
+// the supervisor took, so that a thread that yields in a loop still sleeps between two).
+const YIELD_MS = 0.2;
+const wasiLocal = (namespace, memory, timeOrigin, imports) => {
+  if (namespace !== "wasi_snapshot_preview1" || !(memory instanceof WebAssembly.Memory) || typeof timeOrigin !== "number") return {};
+  const pause = new Int32Array(new SharedArrayBuffer(4)), out = {};
+  if (imports.sched_yield) out.sched_yield = () => { Atomics.wait(pause, 0, 0, YIELD_MS); return 0; };
+  if (imports.clock_time_get) out.clock_time_get = (id, _precision, time) => {
+    time = Number(time);
+    if (time === 0) return 28;
+    const view = new DataView(memory.buffer);
+    if (id === 0) { view.setBigUint64(time, BigInt(Date.now()) * BigInt(1e6), true); return 0; }
+    if (id !== 1 && id !== 2 && id !== 3) return 28;
+    const t = (performance.timeOrigin + performance.now() - timeOrigin) / 1e3, s = Math.trunc(t), ms = Math.floor(1e3 * (t - s));
+    view.setBigUint64(time, BigInt(s) * BigInt(1e9) + BigInt(ms) * BigInt(1e6), true);
+    return 0;
+  };
+  if (imports.random_get) out.random_get = (buf, len) => {
+    buf = Number(buf); len = Number(len);
+    if (buf === 0) return 28;
+    const tmp = new Uint8Array(Math.min(len, 65536));
+    for (let o = 0; o < len; o += tmp.length) { const n = Math.min(tmp.length, len - o); crypto.getRandomValues(tmp.subarray(0, n)); new Uint8Array(memory.buffer, buf + o, n).set(tmp.subarray(0, n)); }
+    return 0;
+  };
+  return out;
+};
 self.addEventListener("message", ({ data: m }) => {
   if (m?.__webpodLight !== "load") return deliver(m);
-  globalThis[Symbol.for("webpod.light")] = { parentPort, workerData: m.workerData, threadId: m.threadId };
+  globalThis[Symbol.for("webpod.light")] = { parentPort, workerData: m.workerData, threadId: m.threadId, wasiLocal };
   // With its lock, as a full thread's (worker.js holdThreadLock); not at all if its parent took it first.
   let ran = false;
   const go = () => {
@@ -392,10 +420,13 @@ Object.assign(impls, {
         this.#w.onerror = (e) => { e.preventDefault?.(); ctx.loop.callback(() => this.#failed(e.error ?? new Error(e.message ?? "light thread error"))); };
         if (this.#load) this.#w.postMessage(this.#load);
       }
+      // Its messages straight to the Worker's listeners (ctx.passLocal; one with ports through the public port, as
+      // before), also those it posted before a terminate() that come after it, until its exit (as node's: what it sent
+      // first comes first).
       #fromThread(m) {
-        if (this.#done) return;
+        if (this.#done && m?.__webpodLight !== "message") return;
         const t = io().messageTypes;
-        if (m?.__webpodLight === "message") this.#pub?.postMessage(m.v);
+        if (m?.__webpodLight === "message") { if (m.ports) this.#pub?.postMessage(m.v); else if (this.#pub) ctx.passLocal(this.#pub, m.v, [this.#env]); }
         else if (m?.__webpodLight === "online") this.#env.postMessage({ type: t.UP_AND_RUNNING });
         else if (m?.__webpodLight === "out") this.#env.postMessage({ type: t.STDIO_PAYLOAD, stream: m.fd === 2 ? "stderr" : "stdout", chunks: [{ chunk: m.text, encoding: "utf8" }] });
         else if (m?.__webpodLight === "error") this.#failed(Object.assign(new (globalThis[m.error?.name] ?? Error)(m.error?.message ?? "light thread error"), { stack: m.error?.stack }, m.error?.code !== undefined ? { code: m.error.code } : {}));
