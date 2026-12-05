@@ -1639,7 +1639,8 @@ async function removals(opfs) {
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
   const start = async () => {
     const wk = startWorker();
-    const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536 } }, (m) => m.type === "volumes" || m.type === "error");
+    // (objects: WebKit and Firefox pack small files by default)
+    const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, packs: false } }, (m) => m.type === "volumes" || m.type === "error");
     const r = rings();
     const ready = await wk.request({ type: "attach", id: "webpod-ws", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
     const ws = r.dev(0);
