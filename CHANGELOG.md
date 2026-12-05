@@ -8,6 +8,20 @@ every commit.
 
 ### Changed
 
+- **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
+  a file's fd at fds 0 to 2 (`fs.openSync("out.log", "a")`, a stream on it, `/dev/null`'s) made the process fall back
+  to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The
+  parent now writes what the child writes there into the file at the fd's offset, O_APPEND as the fd is (its own writes
+  and other children's at the same fd by turns, also once it closed its fd), feeds a stdin from the file from the offset
+  on and leaves the offset where the child stopped reading (a guest child's: where the feed got to); `/dev/null`'s fd
+  is `"ignore"`. A detached child (node's docs' long-running process: `{ detached: true, stdio: ["ignore", out, err] }`,
+  `unref()`) opens the files again at the parent's offset and goes on writing them once its parent is gone (its fds 0
+  to 2 those files: `process.stdout` a SyncWriteStream); one that runs in the guest or as wasm still makes its parent
+  fall back. A child that is not detached sees a pipe there, a guest child's stdout and stderr into one file keep each
+  its order but not the order between them, and a detached child's writes do not move its parent's offset
+  (`docs/host-exec.md`, "Stdio of files"). In a pod the long-running process's case took 1.7 to 2.0 s on the host, 30
+  to 45 s by the guest's node ( `stdio-file-diff`).
+
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
   (while nothing changed the file); `readlink` answers from what the process knows of the path (a directory's listing,

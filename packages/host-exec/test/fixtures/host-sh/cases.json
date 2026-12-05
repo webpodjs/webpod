@@ -110,5 +110,5 @@
 ["echo \"$A\" -n",[0,null," -n\n",""]],
 ["echo $NOPE_UNSET -n x",[0,null,"x",""]],
 ["echo -n -n x",[0,null,"x",""]],
-["node -e 'process.stdout.write(\"a\"); process.stderr.write(\"b\"); process.stdout.write(\"c\")' 2>&1; node -e 'process.stdout.write(\"d\"); process.stderr.write(\"e\")' 1>&2",[0,null,"abc","de"]]
+[{"s":"node -e 'process.stdout.write(\"a\"); process.stderr.write(\"b\"); process.stdout.write(\"c\")' 2>&1; node -e 'process.stdout.write(\"d\"); process.stderr.write(\"e\")' 1>&2","pod":"the guest's node is the shim's host process: its stdout and stderr come to the guest in two streams, 2>&1 there does not keep the order between them"},[0,null,"abc","de"]]
 ]

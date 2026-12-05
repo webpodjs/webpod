@@ -1707,6 +1707,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
+        ...(spec.files ? { files: spec.files } : {}),
         ...(spec.detached ? { detached: true } : {}),
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
@@ -1894,6 +1895,8 @@ export class HostExecController implements HostExecSide {
     const segs: [number, Uint8Array][] = [];
     const size = [0, 0, 0];
     let error: number | undefined;
+    // (the stdin pipe of the input, where this side made it)
+    let fed: PipeWriter | null = null;
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (code: number | null, signal: string | null) => {
@@ -1902,7 +1905,9 @@ export class HostExecController implements HostExecSide {
       clearTimeout(timer);
       this.#syncKills.delete(m.pid);
       ch.port1.close();
-      writeSync(parent.ctl, { pid: m.pid, status: signal ? null : code, signal, ...(error !== undefined ? { error } : {}), segs: [] }, segs);
+      // (what a host child left of the input in the pipe this side made: a stdin file's offset)
+      const left = fed && runner !== "guest" ? fed.available() : undefined;
+      writeSync(parent.ctl, { pid: m.pid, status: signal ? null : code, signal, ...(error !== undefined ? { error } : {}), segs: [], ...(left !== undefined ? { stdinLeft: left } : {}) }, segs);
       // A node child that exited goes with its Worker and its process slot: no parent reaps it as one does an async
       // child.
       if (runner !== "guest") this.#table.get(m.pid)?.kill("SIGKILL");
@@ -1971,7 +1976,7 @@ export class HostExecController implements HostExecSide {
     } else if (!stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
       // No stdin for "ignore", nor for an inherited none: /dev/null's to a WASI program.
       stdin = createPipe(pow2(Math.max(1 << 16, (m.input?.length ?? 0) + 1)));
-      const w = new PipeWriter(stdin);
+      const w = (fed = new PipeWriter(stdin));
       void (m.input ? w.write(m.input) : Promise.resolve()).then(
         () => w.close(),
         () => w.close(),
