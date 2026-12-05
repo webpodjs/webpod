@@ -6,6 +6,7 @@
 // through lib/webpod_py/runner.py, which prints an uncaught exception as CPython does and gives the exit code.
 import fs from "node:fs";
 import path from "node:path";
+import { isatty } from "node:tty";
 import { pathToFileURL } from "node:url";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -143,7 +144,8 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   const own = a.mode === "m" && { pip: "pip", pip3: "pip", venv: "venv" }[a.target];
   const pyArgs = a.version ? ["-VV"] : [...a.opts, ...a.xopts.flatMap((x) => ["-X", x]), ...(a.mode === "c" ? ["-c", a.target] : a.mode === "m" ? ["-m", ...(own ? ["webpod_py." + own] : HOOKED_MAIN.has(a.target) ? ["webpod_py.runmain", a.target] : [a.target])] : a.mode === "file" ? [a.target] : a.mode === "stdin" ? ["-"] : []), ...a.rest];
   const { loadPyodide } = await import(pathToFileURL(path.join(PYODIDE, "pyodide.mjs")).href);
-  const write = (fd) => ({ write: (b) => { fs.writeSync(fd, b); return b.length; }, isatty: fs.isatty?.(fd) ?? false });
+  // (a terminal is one to Python too: CPython's REPL when there is no script, sys.stdin.isatty(); node:fs has no isatty)
+  const write = (fd) => ({ write: (b) => { fs.writeSync(fd, b); return b.length; }, isatty: isatty(fd) });
   let py;
   try {
     py = await withSharedModule(() => loadPyodide({
@@ -167,7 +169,40 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   }
   py.setStdout(write(1));
   py.setStderr(write(2));
-  py.setStdin({ read: (buf) => { try { return fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === "EAGAIN" || e.code === "EOF") return 0; throw e; } }, isatty: fs.isatty?.(0) ?? false });
+  // Python's signals (signals() below): Pyodide's interrupt buffer. In host mode the process's signal word
+  // (webpod.host.useSignals()), which the controller writes as it delivers a signal: Python takes it as it computes
+  // and as it reads stdin, whose read then ends with EINTR; else one of this runtime's, process.on's handler writes it.
+  // interactive (the REPL, -i, PYTHONINSPECT): a KeyboardInterrupt does not end the process.
+  const word = host?.useSignals?.() ?? null;
+  const sig = { interrupt: word ?? new Int32Array(new SharedArrayBuffer(4)), word: !!word, handled: () => 1, interactive: a.inspect || !!process.env.PYTHONINSPECT || (a.mode === "repl" && isatty(0)) };
+  py.setInterruptBuffer(sig.interrupt);
+  // Without the signal word (0.3.1's host mode, node) a ^C while Python reads a line of the terminal (at >>>, in
+  // input()) reaches process.on only once Python next waits, in the statement it read: one queued before Python first
+  // waits after the read came at the prompt (whose line the terminal dropped) or as the statement computed, which
+  // nothing interrupts there, and does not interrupt the statement's waits (sig.stale, signals() below: what comes in
+  // the first 30 ms of that first wait; 0.3.2's EINTR has the prompt's at the prompt).
+  const prompt = !word && sig.interactive && isatty(0);
+  let fence = false, armed = false;
+  sig.stale = () => fence;
+  // (EAGAIN, a terminal or pipe some other process made non-blocking: Pyodide waits and reads again. EINTR, a signal
+  // while it waited, in the interrupt buffer already: CPython runs its handler then, a KeyboardInterrupt in the REPL's
+  // or input()'s read, as on Linux; one it ignores, a read again; one of the default action: the end of the process)
+  py.setStdin({ read: (buf) => {
+    try {
+      const n = fs.readSync(0, buf, 0, buf.length, null);
+      if (prompt && n > 0 && !armed) {
+        armed = true;
+        // (when Python first waits: node's tasks run then, the queued signal's among them)
+        queueMicrotask(() => { armed = false; fence = true; setTimeout(() => { fence = false; }, 30); });
+      }
+      return n;
+    } catch (e) {
+      if (e.code === "EOF") return 0;
+      // (CPython reads with the GIL released: taken again to ask Python)
+      if (e.code === "EINTR" && SIGNALS[e.signal] && withGil(py, () => sig.handled(SIGNALS[e.signal])) < 0) { process.removeAllListeners(e.signal); process.kill(process.pid, e.signal); }
+      throw e;
+    }
+  }, isatty: isatty(0) });
   // reload.py's request: once Python has ended, this process is its reload supervisor (lib/reload.mjs).
   let reload = null;
   py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version, pid: process.pid, ppid: process.ppid, supervise: (req) => { reload = JSON.parse(req); }, report: (line) => process.send?.(String(line)) });
@@ -216,9 +251,15 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
       srv.once("error", (error) => ok({ error }));
       srv.listen(port, host, () => ok({ server: srv, port: srv.address().port }));
     }),
-    // (until the server closes: undefined, or a signal comes: its number, whose handler Python runs where it waits,
-    // in serve_forever)
-    closed: (srv) => new Promise((ok) => { srv.once("close", () => ok()); wakers.add(ok); }),
+    closed: (srv) => new Promise((ok) => srv.once("close", () => ok())),
+    sleep: (ms) => new Promise((ok) => setTimeout(ok, ms)),
+    // A wait of Python's (signals.py's wait: time.sleep, a socket's, a child's, a server's) that a signal Python
+    // handles ends (signals() below): [1, the signal's number], whose handler Python runs there; else [0, p's value].
+    interruptible: (p) => new Promise((ok, no) => {
+      const w = (num) => ok([1, num]);
+      wakers.add(w);
+      Promise.resolve(p).then((v) => { wakers.delete(w); ok([0, v ?? null]); }, (e) => { wakers.delete(w); no(e); });
+    }),
   });
   // This package's setup (lib/webpod_py/setup.py: the environment's site-packages, what Pyodide lacks), then CPython's
   // main: -c, -m, the script, stdin, the REPL, as CPython runs them (Pyodide's run_main).
@@ -241,14 +282,16 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   const dynlibs = py.pyimport("webpod_py.setup").main(py.toPy({ env, bytecode: !a.opts.includes("-B") && !process.env.PYTHONDONTWRITEBYTECODE, nosite: a.opts.includes("-S"), nousersite: a.opts.includes("-s") || a.opts.includes("-I") || !!process.env.PYTHONNOUSERSITE, environ: Object.fromEntries(["PYTHONINSPECT", "PYTHON_BASIC_REPL", "PYTHONWARNINGS"].map((k) => [k, process.env[k] ?? null])), warn: [...(a.opts.includes("-E") || a.opts.includes("-I") ? [] : (process.env.PYTHONWARNINGS ?? "").split(",").filter(Boolean)), ...a.warn], own: !!own, script, unbuffered: a.opts.includes("-u") || (!a.opts.includes("-E") && !a.opts.includes("-I") && !!process.env.PYTHONUNBUFFERED) })).toJs();
   // Pyodide's shared libraries the installed packages need (scipy's libopenblas: pip.py notes them).
   if (dynlibs.length) await py.loadPackage(dynlibs, quiet);
-  const offSignals = signals(py, wakers);
+  const offSignals = signals(py, wakers, sig);
   // sys.exit or signal.raise_signal in a callback of node's (a server's handler, after the main program's stack
   // switched away): emscripten's exit() thrown there ends the process with its code (128 + n: by signal n, as CPython).
   const onUncaught = (e) => {
+    // (a KeyboardInterrupt in a callback of node's, a loop's drain, while the REPL waited: as CPython's REPL says it)
+    if (sig.interactive && e?.type === "KeyboardInterrupt") { process.stderr.write("\nKeyboardInterrupt\n"); return; }
     const st = e?.status ?? (e?.constructor?.name === "ExitStatus" ? e.status : undefined);
     if (typeof st !== "number") { process.stderr.write(String(e?.stack ?? e) + "\n"); process.exit(1); }
-    const sig = { 129: "SIGHUP", 130: "SIGINT", 143: "SIGTERM" }[st];
-    if (sig) { process.removeAllListeners(sig); process.kill(process.pid, sig); }
+    const by = { 129: "SIGHUP", 130: "SIGINT", 143: "SIGTERM" }[st];
+    if (by) { process.removeAllListeners(by); process.kill(process.pid, by); }
     process.exit(st);
   };
   process.on("uncaughtException", onUncaught);
@@ -283,35 +326,56 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
 }
 
 /**
- * node's SIGINT, SIGTERM and SIGHUP for the program: to its handler (signal.signal, a loop's add_signal_handler;
- * SIGINT's default one raises KeyboardInterrupt) through Pyodide's interrupt buffer, which Python reads as it runs and
- * checkInterrupt() runs when it waits (a server's loop, a JSPI sleep); else the end of the process by that signal, as
- * CPython's default action. Returns what removes the listeners.
+ * f() with Python's GIL held (CPython releases it around a blocking read, whose callbacks are JS here): CPython's
+ * PyGILState_Ensure and _Release as Pyodide exports them (its module's, pinned with its version: see them on an update).
  */
-function signals(py, wakers) {
-  const interrupt = new Int32Array(new SharedArrayBuffer(4));
-  py.setInterruptBuffer(interrupt);
-  const handled = py.pyimport("webpod_py.signals").handled;
-  const nums = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
+function withGil(py, f) {
+  const m = py._module, st = m._PyGILState_Ensure();
+  try { return f(); } finally { m._PyGILState_Release(st); }
+}
+
+/**
+ * node's SIGINT, SIGTERM and SIGHUP for the program: to its handler (signal.signal, a loop's add_signal_handler;
+ * SIGINT's default one raises KeyboardInterrupt) where Python is: waiting (time.sleep, a socket's, a child's, a
+ * server's: webpod_py/signals.py's wait) it runs it there; running it reads Pyodide's interrupt buffer itself; waiting
+ * for asyncio.run's loop, the handler runs in the loop (signals.py's later); else it runs here. A signal it ignores
+ * (SIG_IGN) is nothing; one of the default action ends the process, as CPython's. Returns what removes the listeners.
+ */
+const SIGNALS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
+function signals(py, wakers, sig) {
+  const interrupt = sig.interrupt;
+  const S = py.pyimport("webpod_py.signals");
+  const handled = sig.handled = S.handled, later = S.later;
   const off = () => { for (const [name, fn] of on) process.off(name, fn); };
   const die = (name) => { off(); process.kill(process.pid, name); };
-  const on = Object.entries(nums).map(([name, num]) => [name, () => {
-    if (!handled(num)) return die(name);
-    // (Python waiting in a server's loop runs the handler there; running, it reads the buffer itself; else it runs
-    // the handler here)
+  const on = Object.entries(SIGNALS).map(([name, num]) => [name, () => {
+    // (one the program ignores, SIG_IGN: nothing, as CPython's)
+    const how = handled(num);
+    if (how < 0) return die(name);
+    if (!how) return;
+    if (name === "SIGINT" && sig.stale?.()) return;
+    // (host mode's signal word, which the controller wrote as it delivered this signal: 0, Python took it already as
+    // it ran or read stdin)
+    if (sig.word && !Atomics.load(interrupt, 0)) return;
     if (wakers.size) {
       const all = [...wakers];
       wakers.clear();
+      // (not taken again by Python)
+      Atomics.store(interrupt, 0, 0);
       for (const w of all) w(num);
       return;
     }
-    interrupt[0] = num;
+    if (!sig.word) interrupt[0] = num;
     setTimeout(() => {
       if (!interrupt[0]) return;
-      try { py.checkInterrupt(); } catch (e) {
+      // (Python runs from here on with it taken)
+      Atomics.store(interrupt, 0, 0);
+      if (later(num)) return;
+      try { S.run(num); } catch (e) {
         if (e?.type !== "KeyboardInterrupt") throw e;
         process.stderr.write("\nKeyboardInterrupt\n");
-        die("SIGINT");
+        // (the REPL goes on: its prompt once what it waits for ends, as CPython's after a KeyboardInterrupt)
+        if (!sig.interactive) die("SIGINT");
       }
     }, 20);
   }]);

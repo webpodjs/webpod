@@ -452,6 +452,10 @@ async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
     return out
 
 
+# The loops asyncio.run waits for (run below), the innermost last: where a signal's handler runs (signals.later).
+waiting = []
+
+
 def _make_run(prev):
     def run(main, *, debug=None, loop_factory=None):
         # One loop only, the JS one: a loop_factory (uvicorn's asyncio.SelectorEventLoop, uvloop's) is not honoured;
@@ -468,9 +472,11 @@ def _make_run(prev):
         task.add_done_callback(lambda _: stop.done() or stop.set_result(None))
         outer = loop.__dict__.get("_nl_stop")
         loop._nl_stop = stop
+        waiting.append(loop)
         try:
             loop.run_until_complete(stop)
         finally:
+            waiting.pop()
             loop._nl_stop = outer
             asyncio.events._set_running_loop(None)
         exc = loop.__dict__.pop("_nl_exc", None)

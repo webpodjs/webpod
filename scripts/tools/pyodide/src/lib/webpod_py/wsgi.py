@@ -12,7 +12,7 @@ from urllib.parse import unquote_to_bytes
 import webpod_node
 from pyodide.ffi import create_proxy, run_sync, to_js
 
-from . import ports
+from . import ports, signals
 
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -131,16 +131,11 @@ class Server:
 
     def serve_forever(self):
         """Until the server closes; a signal's handler runs here (KeyboardInterrupt from here, as from a server's
-        select() loop)."""
+        select() loop: signals.wait)."""
         if self._srv is None:
             self.listen()
-        while self._srv.listening:
-            num = run_sync(webpod_node.closed(self._srv))
-            if num:
-                import signal
-                h = signal.getsignal(int(num))
-                if callable(h):
-                    h(int(num), sys._getframe())
+        if self._srv.listening:
+            signals.wait(webpod_node.closed(self._srv))
 
     def close(self):
         if self._srv is not None:

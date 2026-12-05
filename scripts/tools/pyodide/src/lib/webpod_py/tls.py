@@ -9,11 +9,11 @@ import os
 import ssl
 import time
 
-from pyodide.ffi import run_sync, to_js
+from pyodide.ffi import to_js
 
 import webpod_sock as js
 
-from . import sockets
+from . import signals, sockets
 
 _VERIFY = {"UNABLE_TO_VERIFY_LEAF_SIGNATURE": "unable to get local issuer certificate",
            "UNABLE_TO_GET_ISSUER_CERT_LOCALLY": "unable to get local issuer certificate",
@@ -53,7 +53,7 @@ class SSLSocket(sockets.socket):
                 "verify": verify, "checkHostname": bool(ctx.check_hostname and verify), "alpn": st["alpn"], "ca": ca,
                 "nodeRoots": node_roots,
                 "cert": st["cert"] or "", "key": st["key"] or "", "passphrase": st["password"] or ""}
-        r = run_sync(js.startTLS(self._id, to_js(opts, dict_converter=__import__("js").Object.fromEntries)))
+        r = signals.wait(js.startTLS(self._id, to_js(opts, dict_converter=__import__("js").Object.fromEntries)))
         e = getattr(r, "error", None)
         if e is not None:
             code = str(getattr(e, "code", "") or "")

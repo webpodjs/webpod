@@ -632,3 +632,80 @@ test('npm: a registry that fails, answers 503, or is slow', async ({ page }) => 
   expect(runs.slow).toEqual({ code: 0, out: `installed @webpodjs/tool-jq@${meta.version}: jq\n1\n` });
   expect(slowMs).toBeGreaterThan(8000);
 });
+
+//: python on a terminal, typed into a login shell's pty as a user does: CPython's REPL (its banner, >>>, an
+// expression, input()), ^C in it a KeyboardInterrupt out of the statement and its prompt again (while it sleeps; at
+// >>>, in input() and in a computation once host mode gives the program its signal word: webpod.host.useSignals,
+// 0.3.2), ^D back to the shell, which goes on. Pyodide's python (@webpodjs/tool-pyodide) and CPython's python3.15
+// (@webpodjs/tool-cpython, wasix-lite).
+async function terminal(page: Page) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const p = w.__pod.spawn('sh', ['-l'], { cwd: '/workspace', pty: { cols: 120, rows: 40 } });
+    const t = { p, w: p.stdin.getWriter(), out: '' };
+    (async () => { const r = p.stdout.getReader(), d = new TextDecoder(); for (;;) { const x = await r.read(); if (x.done) break; t.out += d.decode(x.value, { stream: true }); } })();
+    w.__tty = t;
+  });
+  const out = () => page.evaluate(() => (window as any).__tty.out as string);
+  // What the terminal shows after typing input, \r\n as \n and without colours (CPython's tracebacks on a terminal
+  // with TERM), once it matches re (within ms).
+  return async (input: string, re: RegExp, ms = 15000) => {
+    const from = (await out()).length;
+    await page.evaluate((s) => (window as any).__tty.w.write(new TextEncoder().encode(s)), input);
+    for (const end = Date.now() + ms; ; ) {
+      const o = (await out()).slice(from).replace(/\r\n/g, '\n').replace(/\x1b\[[0-9;]*m/g, '');
+      if (re.test(o)) return o;
+      if (Date.now() > end) throw new Error('typed ' + JSON.stringify(input) + ': no ' + re + ' in ' + JSON.stringify(o.slice(-1500)));
+      await page.waitForTimeout(100);
+    }
+  };
+}
+
+for (const [tool, cmd, banner] of [
+  ['pyodide', 'python', /Python 3\.14\.\d+ [^\n]*\nType "help", "copyright", "credits" or "license" for more information\.\n>>> $/],
+  // (CPython's warning where it has no termios, WASI: its line REPL then)
+  ['cpython', 'python3.15', /Python 3\.15\.\d+[^\n]*\nType "help", "copyright", "credits" or "license" for more information\.\n(?:warning: can't use pyrepl: No module named 'termios'\n)?>>> $/],
+] as const) {
+  test(`${tool}: ${cmd} on a terminal is CPython's REPL, ^C a KeyboardInterrupt in it`, async ({ page }) => {
+    skipUnless(tool);
+    test.setTimeout(300_000);
+    const { sh, install } = await bootPod(page);
+    await install(tool);
+    // (host mode's signal word: ^C at >>>, in input() and in a computation)
+    const signals = (await sh("node -e \"console.log(typeof globalThis[Symbol.for('webpod.host')]?.useSignals)\"")).out.trim() === 'function';
+    const type = await terminal(page);
+    // A result (stdout) and the prompt after it (stderr), in either order: the guest agent writes a host process's
+    // stdout and its stderr to the terminal from a thread each.
+    const result = (re: string) => new RegExp('\\n(?:' + re + '\\n>>> |>>> ' + re + '\\n)$');
+    await type('cd /workspace && ' + cmd + '\r', banner, 120_000);
+    await type('1+1\r', result('2'));
+    await type("x = input('n? ')\r", /n\? $/);
+    await type('bob\r', /\n>>> $/);
+    await type('x, __import__("sys").stdin.isatty()\r', result("\\('bob', True\\)"));
+    // (the statement ends there, as CPython's: no "slept", the prompt before the sleep would have ended)
+    await type('import time; t = time.monotonic(); time.sleep(6); print("slept")\r', /print\("slept"\)\n$/);
+    await page.waitForTimeout(1000);
+    expect(await type('\x03', /KeyboardInterrupt\n>>> $/, 4000)).not.toMatch(/^slept$/m);
+    await type('time.monotonic() - t < 5\r', result('True'));
+    if (signals) {
+      await type('\x03', /KeyboardInterrupt\n>>> $/, 10000);
+      await type("input('q? ')\r", /q\? $/);
+      await type('\x03', /KeyboardInterrupt\n>>> $/, 10000);
+      // (python3.15: a computation that makes no system call does not see a signal, which wasix-lite delivers at them)
+      if (tool === 'pyodide') {
+        await type('while True: pass\r', /\.\.\. $/);
+        await type('\r', /\n$/);
+        await page.waitForTimeout(1000);
+        await type('\x03', /KeyboardInterrupt\n>>> $/, 10000);
+      }
+    } else {
+      // (without it a ^C at >>> comes once Python waits, in the next statement, which it leaves alone)
+      await type('\x03', /\^C$/);
+      await page.waitForTimeout(500);
+      await type('time.sleep(1); print("next")\r', result('next'));
+    }
+    await type('2*21\r', result('42'));
+    await type('\x04', /\n/);
+    await type('echo ok-$((1+1))\r', /\nok-2\n/);
+  });
+}

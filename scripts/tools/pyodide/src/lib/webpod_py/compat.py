@@ -140,24 +140,47 @@ class _MissingFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         pass
 
 
-def _sleep_keeps_loop():
-    """Pyodide's time.sleep (a JSPI suspension) leaves its WebLoop as the running loop: asyncio.run after it said "cannot
-    be called from a running event loop", Django's ORM SynchronousOnlyOperation. The loop that ran before, after it."""
+def _sleep():
+    """time.sleep through JSPI, as Pyodide's, but a signal Python handles ends it with its handler run there
+    (signals.wait: ^C a KeyboardInterrupt out of it, as out of CPython's); and the loop that ran before runs after it
+    (Pyodide's, an asyncio.sleep, leaves its WebLoop as the running loop: asyncio.run after it said "cannot be called
+    from a running event loop", Django's ORM SynchronousOnlyOperation)."""
     import asyncio.events
     import functools
+    import math
+    import operator
     import time
 
-    sleep = time.sleep
+    import webpod_node
+    from pyodide.ffi import can_run_sync
 
-    @functools.wraps(sleep)
-    def keeping(secs):
+    from . import signals
+
+    sleep0 = time.sleep
+
+    @functools.wraps(sleep0)
+    def sleep(secs):
+        # (CPython's errors for what is not a length of time)
+        if not isinstance(secs, float):
+            secs = operator.index(secs)
+        elif math.isnan(secs):
+            raise ValueError("Invalid value NaN (not a number)")
+        if secs < 0:
+            raise ValueError("sleep length must be non-negative")
+        if not can_run_sync():
+            return sleep0(secs)
         loop = asyncio.events._get_running_loop()
+        end = time.monotonic() + secs
         try:
-            return sleep(secs)
+            # (a timer's longest; sleep(0) too lets node's callbacks run, as Pyodide's)
+            while True:
+                signals.wait(webpod_node.sleep(min(max(end - time.monotonic(), 0) * 1000, 2**31 - 1)))
+                if time.monotonic() >= end:
+                    return
         finally:
             asyncio.events._set_running_loop(loop)
 
-    time.sleep = keeping
+    time.sleep = signals.hidden(sleep)
 
 
 def install():
@@ -172,7 +195,9 @@ def install():
             setattr(os, name, getattr(os, same))
     from . import nodeloop
     nodeloop.install()
-    _sleep_keeps_loop()
+    _sleep()
+    from . import signals
+    signals.install()
     for name, value in (("SO_REUSEADDR", 2), ("SO_REUSEPORT", 15), ("AF_UNIX", 1)):
         if not hasattr(socket, name):
             setattr(socket, name, value)

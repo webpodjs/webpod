@@ -250,7 +250,7 @@ use"). The built-in images name none.
 | `@webpodjs/tool-git` | 2.56.1-wp.2 | `git` | wasm (wasix-lite) | 96 | stdin, spawn | the image's `git` only (exit 127) | 1.7 MB (4.6) |
 | `@webpodjs/tool-curl` | 8.23.0-wp.1 | `curl` | wasm (wasix-lite) | 80 | stdin, net | the image's `curl` only (exit 127) | 1.5 MB (4.3) |
 | `@webpodjs/tool-cpython` | 3.15.2-wp.2 | `python3.15`, `cpython` | wasm (wasix-lite) | 144 | stdin | the image's `python3.15` only (exit 126) | 12.4 MB (21.3) |
-| `@webpodjs/tool-pyodide` | 314.0.8-wp.1 | `python`, `python3`, `python3.14`, `pip`, `pip3`, `pip3.14` | node | 220 | (JSPI, checked by itself) | the guest's node | 6.9 MB (14.4) |
+| `@webpodjs/tool-pyodide` | 314.0.8-wp.2 | `python`, `python3`, `python3.14`, `pip`, `pip3`, `pip3.14` | node | 220 | (JSPI, checked by itself) | the guest's node | 6.9 MB (14.4) |
 | `@webpodjs/tool-postgres` | 19.0.0-wp.1 | `postgres` and `initdb` (800 each), `psql` and `pg_isready` (48 each), `pg_dump` (208) | node | per command | stdin, net | the guest's node | 7.9 MB (19.7) |
 | `@webpodjs/tool-valkey` | 9.1.1-wp.1 | `valkey-server` and `redis-server` (144 each), `valkey-cli` and `redis-cli` (48 each) | node | per command | stdin, net | the guest's node | 1.0 MB (2.9) |
 | `@webpodjs/tool-php` | 8.4.28-wp.1 | `php` (160), `composer` (320) | node | per command | stdin, net | the guest's node | 10.7 MB (30.9) |
@@ -389,6 +389,13 @@ Pyodide 314.0.8, CPython 3.14.2 for emscripten, as a node program: CPython's own
 - **It needs JSPI** (WebAssembly's JavaScript Promise Integration): Chrome 137+, Firefox 153+, Safari 27+. In a
   browser without it `python` and `pip` say so and exit 126. In the guest the image's node 22 runs it with
   `--experimental-wasm-jspi`.
+- **The REPL**: `python` on a terminal is CPython's line REPL (its banner, `>>>`, ^D to leave; not 3.13's PyREPL,
+  which needs a terminal in raw mode). ^C while a statement waits (`time.sleep`, a child process, a socket, a
+  server, `asyncio.run`) is a KeyboardInterrupt out of that wait, as CPython's blocking calls raise it: the statement
+  ends there and the prompt comes (in other waits, Pyodide's own `run_sync` ones such as `pyodide.http.pyfetch`, the
+  KeyboardInterrupt is said and the statement goes on). ^C while it waits for a line (at `>>>`, in `input()`) and in a
+  computation that does not wait (`while True: pass`) needs webpod 0.3.2's host mode, where a signal reaches Python
+  while it reads or computes; before, it shows as `^C` only (and one at `>>>` does not interrupt the next statement).
 - **venv and pip**: `python -m venv` is CPython's; `pip` resolves with Pyodide's micropip and installs into the
   environment it runs in, `--target`, `--prefix`, else `~/.local`: PyPI's pure-Python wheels, Pyodide's builds of
   binary packages (numpy, pydantic-core,...: its lock's, from Pyodide's CDN, sha256-checked), and pure-Python

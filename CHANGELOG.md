@@ -190,6 +190,20 @@ every commit.
   WebKit counted the next power of two while open (Linux, a quota of 1000 MiB: 9 such files of 100 MiB fit, 7 before;
   `docs/design/opfs-quota.md` §2).
 
+- **Tool packages: pyodide's `python` on a terminal is CPython's REPL**: `@webpodjs/tool-pyodide`
+  314.0.8-wp.2. Pyodide's fds 0 to 2 were never terminals (its runtime asked node:fs, which has no isatty), so
+  `python` without a script read its input as a script until ^D, and `sys.stdin.isatty()` was False; it is CPython's
+  line REPL now (`python -i` was, and still is; 3.13's PyREPL needs a terminal in raw mode). A ^C while Python waits
+  (`time.sleep`, a child process, a socket, a server, `asyncio.run`) runs the program's handler there, as CPython's
+  blocking calls do: a KeyboardInterrupt out of the wait (it ended the process before), so the REPL's statement ends
+  there and a script's traceback is CPython's; after a handler that returns, the wait goes on (PEP 475); a signal the
+  program ignores (SIG_IGN) is nothing, where it ended the process. A read of stdin that ends with EINTR at a signal
+  (webpod 0.3.2's host mode) gives Python the signal, as CPython has it: KeyboardInterrupt at `>>>` and in `input()`
+  (before, a ^C at `>>>` is seen once the next statement waits, which it leaves alone). A terminal some other process
+  made non-blocking (EAGAIN) was the end of stdin; Pyodide waits and reads again now. A connection its client closed
+  before Python accepted it (a port's probe) kept a blocking server (`socketserver`) waiting for its end for good: what
+  comes on it is kept from the start now.
+
 - **A chmod or chown in the workspace is a change**: a setattr that changed a file's
   mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
   script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw

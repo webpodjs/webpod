@@ -15,6 +15,8 @@ from pyodide.ffi import JsException, run_sync, to_js
 
 import webpod_procs as js
 
+from . import signals
+
 PIPE, STDOUT, DEVNULL = subprocess.PIPE, subprocess.STDOUT, subprocess.DEVNULL
 _SIGNALS = {getattr(signal, n): n for n in ("SIGINT", "SIGTERM", "SIGKILL", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2") if hasattr(signal, n)}
 _NUMS = {n: s for s, n in _SIGNALS.items()}
@@ -39,7 +41,7 @@ class _PipeIn(io.RawIOBase):
                 data = d.to_bytes()
                 m[:len(data)] = data
                 return len(data)
-            run_sync(js.wait(self._p._id, "e" if self._which == 2 else "r", -1))
+            signals.wait(js.wait(self._p._id, "e" if self._which == 2 else "r", -1))
 
     def fileno(self):
         raise io.UnsupportedOperation("a child's pipe has no file descriptor here")
@@ -193,7 +195,7 @@ class Popen:
     def wait(self, timeout=None):
         if self.returncode is not None:
             return self.returncode
-        if not run_sync(js.wait(self._id, "x", -1 if timeout is None else int(timeout * 1000))):
+        if not signals.wait(js.wait(self._id, "x", -1 if timeout is None else int(timeout * 1000))):
             raise subprocess.TimeoutExpired(self.args, timeout)
         return self._status()
 
@@ -235,9 +237,9 @@ class Popen:
             t = left()
             if t is not None and t <= 0:
                 expired()
-            run_sync(js.waitPipes(self._id, want[1], want[2], -1 if t is None else int(t * 1000)))
+            signals.wait(js.waitPipes(self._id, want[1], want[2], -1 if t is None else int(t * 1000)))
         t = left()
-        if self.returncode is None and not run_sync(js.wait(self._id, "x", -1 if t is None else max(0, int(t * 1000)))):
+        if self.returncode is None and not signals.wait(js.wait(self._id, "x", -1 if t is None else max(0, int(t * 1000)))):
             expired()
         self._status()
         for f in (self.stdout, self.stderr):
