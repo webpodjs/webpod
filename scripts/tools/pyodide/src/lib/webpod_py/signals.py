@@ -1,9 +1,9 @@
-"""Signals as CPython has them. Whether the program handles one itself (signal.signal, a loop's add_signal_handler):
-lib/runtime.mjs asks when node's SIGINT, SIGTERM or SIGHUP comes, and delivers it through Pyodide's interrupt buffer
-if so; else the process ends by it, as CPython's default action does. And Python's waits through JSPI (time.sleep, a
-socket's, a child's, a server's: wait() below), which such a signal ends with its handler run there, as CPython's
-blocking calls end with EINTR and run it: ^C is a KeyboardInterrupt out of the wait; after a handler that returns, the
-wait goes on (PEP 475)."""
+"""Signals as CPython has them. What the program does with one (handled below: its handler, signal.signal's or a
+loop's add_signal_handler's; nothing, SIG_IGN; the default action): lib/runtime.mjs asks when node's SIGINT, SIGTERM or
+SIGHUP comes, delivers it to a handler through Pyodide's interrupt buffer, and for the default action ends the process
+by it, as CPython's does. And Python's waits through JSPI (time.sleep, a socket's, a child's, a server's: wait()
+below), which such a signal ends with its handler run there, as CPython's blocking calls end with EINTR and run it: ^C
+is a KeyboardInterrupt out of the wait; after a handler that returns, the wait goes on (PEP 475)."""
 import signal
 import sys
 import types
@@ -21,11 +21,13 @@ def hidden(f):
 
 
 def handled(num):
+    """What the program does with signal num: 1, its handler runs (signal.signal, a loop's add_signal_handler; SIGINT's
+    default one raises KeyboardInterrupt); 0, nothing (SIG_IGN); -1, the default action, the end of the process."""
     try:
         h = signal.getsignal(num)
     except (ValueError, OSError):
-        return False
-    return callable(h)
+        return -1
+    return 1 if callable(h) else 0 if h == signal.SIG_IGN else -1
 
 
 @hidden

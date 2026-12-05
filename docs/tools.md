@@ -392,9 +392,10 @@ Pyodide 314.0.8, CPython 3.14.2 for emscripten, as a node program: CPython's own
 - **The REPL**: `python` on a terminal is CPython's line REPL (its banner, `>>>`, ^D to leave; not 3.13's PyREPL,
   which needs a terminal in raw mode). ^C while a statement waits (`time.sleep`, a child process, a socket, a
   server, `asyncio.run`) is a KeyboardInterrupt out of that wait, as CPython's blocking calls raise it: the statement
-  ends there and the prompt comes. ^C while it waits for a line (at `>>>`, in `input()`) and in a computation that
-  does not wait (`while True: pass`) needs webpod 0.3.2's host mode, where a signal reaches Python while it reads or
-  computes; before, it shows as `^C` only (and one at `>>>` does not interrupt the next statement).
+  ends there and the prompt comes (in other waits, Pyodide's own `run_sync` ones such as `pyodide.http.pyfetch`, the
+  KeyboardInterrupt is said and the statement goes on). ^C while it waits for a line (at `>>>`, in `input()`) and in a
+  computation that does not wait (`while True: pass`) needs webpod 0.3.2's host mode, where a signal reaches Python
+  while it reads or computes; before, it shows as `^C` only (and one at `>>>` does not interrupt the next statement).
 - **venv and pip**: `python -m venv` is CPython's; `pip` resolves with Pyodide's micropip and installs into the
   environment it runs in, `--target`, `--prefix`, else `~/.local`: PyPI's pure-Python wheels, Pyodide's builds of
   binary packages (numpy, pydantic-core,...: its lock's, from Pyodide's CDN, sha256-checked), and pure-Python

@@ -174,7 +174,7 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   // and as it reads stdin, whose read then ends with EINTR; else one of this runtime's, process.on's handler writes it.
   // interactive (the REPL, -i, PYTHONINSPECT): a KeyboardInterrupt does not end the process.
   const word = host?.useSignals?.() ?? null;
-  const sig = { interrupt: word ?? new Int32Array(new SharedArrayBuffer(4)), word: !!word, handled: () => true, interactive: a.inspect || !!process.env.PYTHONINSPECT || (a.mode === "repl" && isatty(0)) };
+  const sig = { interrupt: word ?? new Int32Array(new SharedArrayBuffer(4)), word: !!word, handled: () => 1, interactive: a.inspect || !!process.env.PYTHONINSPECT || (a.mode === "repl" && isatty(0)) };
   py.setInterruptBuffer(sig.interrupt);
   // Without the signal word (0.3.1's host mode, node) a ^C while Python reads a line of the terminal (at >>>, in
   // input()) reaches process.on only once Python next waits, in the statement it read: one queued before Python first
@@ -186,7 +186,7 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   sig.stale = () => fence;
   // (EAGAIN, a terminal or pipe some other process made non-blocking: Pyodide waits and reads again. EINTR, a signal
   // while it waited, in the interrupt buffer already: CPython runs its handler then, a KeyboardInterrupt in the REPL's
-  // or input()'s read, as on Linux; one the program does not handle: the signal's default action)
+  // or input()'s read, as on Linux; one it ignores, a read again; one of the default action: the end of the process)
   py.setStdin({ read: (buf) => {
     try {
       const n = fs.readSync(0, buf, 0, buf.length, null);
@@ -199,7 +199,7 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
     } catch (e) {
       if (e.code === "EOF") return 0;
       // (CPython reads with the GIL released: taken again to ask Python)
-      if (e.code === "EINTR" && SIGNALS[e.signal] && !withGil(py, () => sig.handled(SIGNALS[e.signal]))) { process.removeAllListeners(e.signal); process.kill(process.pid, e.signal); }
+      if (e.code === "EINTR" && SIGNALS[e.signal] && withGil(py, () => sig.handled(SIGNALS[e.signal])) < 0) { process.removeAllListeners(e.signal); process.kill(process.pid, e.signal); }
       throw e;
     }
   }, isatty: isatty(0) });
@@ -325,7 +325,10 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   return Number(code ?? 0);
 }
 
-/** f() with Python's GIL held (CPython releases it around a blocking read, whose callbacks are JS here). */
+/**
+ * f() with Python's GIL held (CPython releases it around a blocking read, whose callbacks are JS here): CPython's
+ * PyGILState_Ensure and _Release as Pyodide exports them (its module's, pinned with its version: see them on an update).
+ */
 function withGil(py, f) {
   const m = py._module, st = m._PyGILState_Ensure();
   try { return f(); } finally { m._PyGILState_Release(st); }
@@ -335,8 +338,8 @@ function withGil(py, f) {
  * node's SIGINT, SIGTERM and SIGHUP for the program: to its handler (signal.signal, a loop's add_signal_handler;
  * SIGINT's default one raises KeyboardInterrupt) where Python is: waiting (time.sleep, a socket's, a child's, a
  * server's: webpod_py/signals.py's wait) it runs it there; running it reads Pyodide's interrupt buffer itself; waiting
- * for asyncio.run's loop, the handler runs in the loop (signals.py's later); else it runs here. A signal it does not
- * handle ends the process, as CPython's default action. Returns what removes the listeners.
+ * for asyncio.run's loop, the handler runs in the loop (signals.py's later); else it runs here. A signal it ignores
+ * (SIG_IGN) is nothing; one of the default action ends the process, as CPython's. Returns what removes the listeners.
  */
 const SIGNALS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
 function signals(py, wakers, sig) {
@@ -346,7 +349,10 @@ function signals(py, wakers, sig) {
   const off = () => { for (const [name, fn] of on) process.off(name, fn); };
   const die = (name) => { off(); process.kill(process.pid, name); };
   const on = Object.entries(SIGNALS).map(([name, num]) => [name, () => {
-    if (!handled(num)) return die(name);
+    // (one the program ignores, SIG_IGN: nothing, as CPython's)
+    const how = handled(num);
+    if (how < 0) return die(name);
+    if (!how) return;
     if (name === "SIGINT" && sig.stale?.()) return;
     // (host mode's signal word, which the controller wrote as it delivered this signal: 0, Python took it already as
     // it ran or read stdin)
