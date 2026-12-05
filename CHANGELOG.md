@@ -101,7 +101,7 @@ every commit.
   the pump Worker of the console, agent and QMP channels); the FS Worker's later attaches, `snapshot-memory` and
   `restore-memory` leave it out and it uses the one it has (`docs/host-engine.md` §4). A gatsby project's install, dev
   and build, 6 runs each with and without it: the page process's build peak is 4.7 GB at the median either way, and at
-  most 5.1 GB where it reached 8.2 (two runs above 7.7 GB, one ended at WebKit's 8 GB).
+  most 5.1 GB where it reached 7.7 and 8.2 GB in two of them (the second ended at WebKit's 8 GB).
 
 - **Host processes, WebKit: an emscripten build's idle threads no longer stop the page's garbage collections**: sharp's libvips threads (`@img/sharp-wasm32`) idle in their futexes' `memory.atomic.wait32`, which has no
   timeout, and on WebKit a thread blocked there keeps its heap's collection from ending: the page's GC helper threads
