@@ -480,8 +480,9 @@ export class P9Vfs {
   }
   /**
    * What fd's windows have of [at, at + len) from at on, into buf at off: the bytes copied (0: at is not in them). The
-   * next window is taken once the read reaches it (waited for if its reply is not in yet); past half of the last one,
-   * the one after it is sent (AHEAD_NEXT), so that a sequential read finds it there.
+   * next window is taken once the read reaches it (waited for if its reply is not in yet); past half of the last one, a
+   * read of up to AHEAD bytes sends the one after it (AHEAD_NEXT), so that a sequential read of small pieces finds it
+   * there (a bigger read gets what it wants past the windows in one Tread: read).
    */
   fromAhead(fd, f, a, buf, off, len, at) {
     let k = 0;
@@ -500,7 +501,8 @@ export class P9Vfs {
       const n = Math.min(len - k, end - p);
       buf.set(a.bytes.subarray(p - a.off, p - a.off + n), off + k);
       k += n;
-      if (!a.eof && !a.next && p + n > a.off + a.bytes.length / 2) this.aheadNext(f, a, end);
+      // (small reads only: a big one takes the rest of what it wants in one Tread, as before)
+      if (!a.eof && !a.next && len <= AHEAD && p + n > a.off + a.bytes.length / 2) this.aheadNext(f, a, end);
     }
     return k;
   }
