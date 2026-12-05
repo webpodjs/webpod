@@ -57,6 +57,10 @@ function indexedSources(sab) {
 // Signals that do nothing to a node process without a handler for them: SIGCHLD, SIGCONT, SIGURG, SIGWINCH (their
 // default action), SIGPIPE (node ignores it).
 const DEFAULT_IGNORED = new Set([13, 17, 18, 23, 28]);
+// How often a read of stdin that a signal may interrupt looks at the signal word: ^C to EINTR in 50 ms at most.
+const SIGNAL_SLICE_MS = 50;
+// A signal delivered to a handler of a process with a signal word: [0] the signal, [1] one more.
+const markSignal = (word, signum) => { Atomics.store(word, 0, signum); Atomics.add(word, 1, 1); Atomics.notify(word, 1); };
 
 let booting = null;
 self.addEventListener("message", ({ data: m }) => {
@@ -559,9 +563,26 @@ async function boot(m) {
     },
     close(fd) { if (fd > 2) host.closeFd(fd); },
   };
+  // The process's signal word, once its program asked for it (webpod.host.useSignals(); docs/host-exec.md, "The
+  // signal word"): each signal delivered to a handler of its own ends a read of stdin that waits with EINTR, the one
+  // waiting then or the next one (its handler had no turn to run in yet), the error's signal its name (Pyodide's input()
+  // takes ^C so); several before a read, one EINTR. Without it the read goes on, as node's (libuv restarts it). sigSeen:
+  // the deliveries ([1]) an EINTR told of.
+  let sigWord = null, sigSeen = 0;
   const readBlocking = (buf) => {
     if (host.stdinBlocked()) wantStdin(buf.length);
-    return stdinPipe.read(buf, false);
+    if (!sigWord) return stdinPipe.read(buf, false);
+    for (;;) {
+      const k = stdinPipe.read(buf, true);
+      if (k >= 0) return k;
+      const seen = Atomics.load(sigWord, 1);
+      if (seen !== sigSeen) {
+        sigSeen = seen;
+        const n = Atomics.load(sigWord, 0);
+        throw { code: "EINTR", errno: -4, signal: Object.keys(SIGNALS).find((s) => SIGNALS[s] === n) };
+      }
+      stdinPipe.wait(SIGNAL_SLICE_MS);
+    }
   };
   // The browser's (node's bootstrap puts its own on the global); through a private buffer: getRandomValues takes no view
   // of shared memory (a wasm program's).
@@ -813,7 +834,15 @@ async function boot(m) {
   // manifest declares (memoryMB, what: the runner reserves it before the program starts).
   // A host child that inherits this process's stdin while it comes on demand (stdinDemand: the guest shim's) asks for it
   // too, its stdin-want through this process (an asynchronous child's) or the controller (spawnSync's).
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
+  // A child's fds 0 to 2 that are this process's terminal (inherited, or { fd } of its fd 1 or 2 that is one): a terminal
+  // in the child too, with the terminal's size (python3.15's REPL, its launcher's spawnSync child; isTTY in a node
+  // child). Not the guest's children's (the agent's spawn has pipes). null: none.
+  const ttyOf = (o, r) => {
+    if (r.kind === "guest") return null;
+    const t = [0, 1, 2].map((k) => { const x = o.stdio[k], fd = x === "inherit" ? k : x && typeof x === "object" && x.fd <= 2 ? x.fd : -1; return fd >= 0 && !!host.tty[fd]; });
+    return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
+  };
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
   // What arrives before node binds it waits; once either side ended it, writes are dropped.
   const ipcChannel = (post) => {
@@ -904,13 +933,15 @@ async function boot(m) {
     host.effects = true;
     const pid = newPid();
     let chan = new HostMessageChannel();
+    // (a child on this process's terminal: its resizes)
+    if (ttyOf(o, r)) ttyKids.set(pid, () => chan.port1);
     const sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
     // This process's writes to the child's pipes at fds 3 and up, in order per fd; which of them ended.
     const fdWriters = new Map(extra.filter((x) => x.from === undefined).map((x) => [x.fd, { w: new PipeWriter(x.sab), chain: Promise.resolve() }]));
     const ended = new Set();
     const endOf = (fd) => { if (!ended.has(fd)) { ended.add(fd); ev.onend(fd); } };
-    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false, handled = [];
+    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false, handled = [], word = null;
     // A guest child's stdin writes the controller has not written yet.
     let stdinAcks = false;
     const stdinWaits = [];
@@ -923,6 +954,7 @@ async function boot(m) {
       dropFiles(held);
       children.delete(pid);
       childEnds.delete(pid);
+      ttyKids.delete(pid);
       o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") endOf(fd); });
       // The channel closes with the process, after everything it sent (the same port).
       if (ipc) { ipc.receive({ type: "ipc-end" }); ipc.end(); }
@@ -992,12 +1024,14 @@ async function boot(m) {
         else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
         else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
         else if (x.type === "fallback") fellBack(x);
-        else if (x.type === "signals") handled = x.signals;
+        else if (x.type === "signals") { handled = x.signals; if (x.word) word = new Int32Array(x.word); }
         // A guest child's controller says it acknowledges stdin (acks), then each write marked so (stdin-ack).
         else if (x.type === "acks") stdinAcks = true;
         else if (x.type === "stdin-ack") stdinWaits.shift()?.();
         // (the stdin it inherited, read on demand: asked for of this process's owner)
         else if (x.type === "stdin-want") wantStdin(x.bytes);
+        // Its terminal's raw mode, this process's terminal's: asked of this process's owner
+        else if (x.type === "tty") host.setRawMode(x.fd, x.raw);
       };
     };
     // A host child that falls back: its Worker goes; with nothing visible done yet it runs again
@@ -1034,7 +1068,7 @@ async function boot(m) {
     // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
       const signum = typeof sig === "string" ? SIGNALS[sig] : sig;
-      if (!guest && handled.includes(signum)) return void chan.port1.postMessage({ type: "signal", signal: signum });
+      if (!guest && handled.includes(signum)) { if (word) markSignal(word, signum); return void chan.port1.postMessage({ type: "signal", signal: signum }); }
       // (node ignores SIGPIPE: a node child without a handler for it goes on)
       if (!guest && r.kind === "node" && signum === SIGNALS.SIGPIPE) return;
       killed ??= sigName(sig);
@@ -1068,6 +1102,8 @@ async function boot(m) {
   };
   /** pid -> kill of this process's running children (process.kill of their pid); their ends, when another's kill. */
   const children = new Map(), childEnds = new Map();
+  // The children on this process's terminal (ttyOf): pid -> their port, which a resize goes to.
+  const ttyKids = new Map();
   // A child the route answers itself (kind "answer": its stdout, exit 0), on later turns as a child's events come.
   const answered = (o, r, ev) => {
     const held = fileStdio(o, r);
@@ -1193,6 +1229,10 @@ async function boot(m) {
       webkit: isWebKit,
       wasmModule: (key, compile) => host.wasmModule(key, compile),
       lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
+      // The process's signal word: an Int32Array(2) on shared memory, [0]
+      // the last signal delivered to a handler of its own (the program clears it: Pyodide's interrupt buffer), [1] how
+      // many were; from the call on, a read of stdin that waits ends with EINTR when one comes.
+      useSignals: () => host.useSignals(),
       // sh -c's runner (host-sh.js): the source its route's node -e evaluates
       shell: SHELL_RUNNER,
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
@@ -1262,13 +1302,25 @@ async function boot(m) {
   };
   // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
   // (a child's go to its owner, and to the controller too: another process's kill of it then reaches its handler)
-  host.onSignals = (signals) => { sink({ type: "signals", signals }); if (sink !== hostPost) hostPost({ type: "signals", signals }); };
+  // With them its signal word once it has one (useSignals): who delivers it such a signal writes the word first.
+  let handledNow = [];
+  host.onSignals = (signals) => {
+    handledNow = signals;
+    const msg = { type: "signals", signals, ...(sigWord ? { word: sigWord.buffer } : {}) };
+    sink(msg);
+    if (sink !== hostPost) hostPost(msg);
+  };
+  host.useSignals = () => {
+    if (!sigWord) { sigWord = new Int32Array(new SharedArrayBuffer(8)); host.onSignals(handledNow); }
+    return sigWord;
+  };
   // process.kill: a child's pid is its kill (0: the check, alive until reaped); another pid goes to the controller,
   // which answers as kill(2) does, 0 or the errno (its table has the host processes and the guest children, the guest
   // any other pid below the host ones: kill(2) there with this process's uid). The process's own (or its group's) is
   // delivered to a handler, else takes the default action, as the kernel does: npm run re-raises its script's SIGINT
-  // that way (exit 130 after ^C). Ending by a signal stops this Worker's JS here.
-  host.kill = (pid, signum) => {
+  // that way (exit 130 after ^C). Ending by a signal stops this Worker's JS here. marked: its deliverer wrote the signal
+  // word already (an owner's signal).
+  host.kill = (pid, signum, marked = false) => {
     if (pid !== host.pid && pid !== 0 && pid !== -host.pid) {
       if (children.has(pid)) {
         if (signum) children.get(pid)(signum);
@@ -1279,7 +1331,9 @@ async function boot(m) {
       const r = ctlCall({ type: "kill-pid", pid, signal: name, signum });
       return r.errno ? -r.errno : 0;
     }
-    if (!signum || booted.ctx.deliverSignal?.(signum) || DEFAULT_IGNORED.has(signum)) return 0;
+    if (!signum) return 0;
+    if (booted.ctx.deliverSignal?.(signum)) { if (sigWord && !marked) markSignal(sigWord, signum); return 0; }
+    if (DEFAULT_IGNORED.has(signum)) return 0;
     drainAll();
     host.net?.bye?.();
     host.unix.bye();
@@ -1335,6 +1389,7 @@ async function boot(m) {
       else if (c.type === "out-closed") { if (c.fd === 1 || c.fd === 2) host.outClosed[c.fd] = true; }
       else if (c.type === "resize") {
         host.winsize = { cols: c.cols | 0, rows: c.rows | 0 };
+        for (const port of ttyKids.values()) port().postMessage({ type: "resize", cols: c.cols, rows: c.rows });
         booted.ctx.deliverSignal?.(28); // SIGWINCH
       }
     };
@@ -1375,9 +1430,11 @@ async function boot(m) {
       const channel = Number.isInteger(s.ipc) ? ipcChannel((m, t) => s.port.postMessage(m, t)) : null;
       s.port.onmessage = ({ data: x }) => {
         if ((x?.type === "ipc" || x?.type === "ipc-end") && channel) channel.receive(x);
-        else if (x?.type === "signal") host.kill(host.pid, x.signal);
+        else if (x?.type === "signal") host.kill(host.pid, x.signal, true);
         // The owner closed its end of a pipe at fd 3 and up: writes there fail with EPIPE (a socketpair's).
         else if (x?.type === "fd-closed") host.outClosed[x.fd] = true;
+        // Its terminal resized (it is on its owner's): as the controller's resize.
+        else if (x?.type === "resize") control?.(x);
       };
       if (channel) host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }

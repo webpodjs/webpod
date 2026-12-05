@@ -95,7 +95,10 @@ Object.assign(impls, {
       const ctxo = { errno: e.errno, code: e.code, syscall };
       if (path !== undefined) ctxo.path = pathStr(path);
       if (dest !== undefined) ctxo.dest = pathStr(dest);
-      return new (errors().UVException)(ctxo);
+      const err = new (errors().UVException)(ctxo);
+      // (a read of stdin a signal interrupted: which)
+      if (e.signal) err.signal = e.signal;
+      return err;
     };
     const { kUsePromises } = b;
     class FSReqCallback { constructor(bigint) { this.bigint = bigint; } }

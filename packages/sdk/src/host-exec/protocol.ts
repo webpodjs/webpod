@@ -225,6 +225,12 @@ export interface ChildSpec {
   stdinDemand?: boolean;
   /** A WASIX parent's dispositions for it, as its start passes them on. */
   signals?: { sig: number; disp: number }[];
+  /**
+   * Which of its fds 0-2 are its parent's terminal (inherited), and the terminal's size: a terminal in the child too, as
+   * its start passes them on. Its raw mode goes to its parent's owner.
+   */
+  tty?: [boolean, boolean, boolean];
+  size?: { cols: number; rows: number };
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */
@@ -301,8 +307,11 @@ export type WorkerToPage =
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
-  /** The signals the process has handlers for (the others take their default action). */
-  | { type: "signals"; signals: number[] }
+  /**
+   * The signals the process has handlers for (the others take their default action), and its signal word once its
+   * program asked for one (webpod.host.useSignals()): whoever delivers it such a signal writes it first (markSignal).
+   */
+  | { type: "signals"; signals: number[]; word?: SharedArrayBuffer }
   /** setRawMode of terminal fd. */
   | { type: "tty"; fd: number; raw: boolean }
   /** With stdinDemand: a read of fd 0 waits for up to bytes. */
@@ -431,6 +440,17 @@ export function outUntaken(credit: SharedArrayBuffer | undefined): void {
   const i = new Int32Array(credit);
   Atomics.store(i, 1, 1);
   Atomics.notify(i, 0);
+}
+
+/**
+ * A signal delivered to a handler of a process with a signal word, before
+ * it is posted: Int32 [0] the signal (the program clears it), [1] one more (a read of stdin that waits ends with EINTR).
+ */
+export function markSignal(word: Int32Array | undefined, signum: number): void {
+  if (!word) return;
+  Atomics.store(word, 0, signum);
+  Atomics.add(word, 1, 1);
+  Atomics.notify(word, 1);
 }
 
 /**
