@@ -2,8 +2,7 @@
 
 > The GitHub release's summary and its known issues, against 0.3.0: everything is in `CHANGELOG.md`'s "v0.3.1"
 > section (`scripts/release/changelog.mjs`). Pods of 0.3.0 open on 0.3.1 and back, but for one opt-in (workspace
-> packs, below: `docs/upgrade-0.3.md`, "Workspace packs (opt-in, after 0.3.0)"). Draft: to be checked
-> against the release's CHANGELOG before the tag.
+> packs, below: `docs/upgrade-0.3.md`, "Workspace packs (opt-in, after 0.3.0)").
 
 ## Highlights
 
