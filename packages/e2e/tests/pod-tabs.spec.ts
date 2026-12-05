@@ -76,6 +76,38 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
   await c.evaluate(() => (window as any).__pod.dispose());
 });
 
+// The holder goes while the other tab's guest is busy on /workspace: of its requests, the one in flight then
+// fails (EIO), the others go on, with the fids it made and clunked up to then (its own record of them, FidTracker: the
+// holder's last push of its session missed the last moments, EBADF), and the mount answers on (the request in flight
+// used to stop the guest's 9P pump: nothing answered it again). A user's close: no dispose. Three takeovers in a row.
+test('the holder closes while the other tab\'s guest uses /workspace: its guest goes on', async ({ context, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  const pod = `e2e-tabs-busy-${browserName}-${Date.now()}`;
+  const logOf = (p: Page) => p.evaluate(() => (window as any).__log() as string);
+  const within = <T>(ms: number, p: Promise<T>) => Promise.race([p, new Promise<string>((r) => setTimeout(() => r(`no answer in ${ms} ms`), ms))]);
+  let holder = await context.newPage();
+  const t0 = await open(holder, pod);
+  expect(t0.error, t0.log).toBeUndefined();
+  await write(holder, '/workspace/h.txt', 'holder');
+  for (let round = 0; round < 3; round++) {
+    const next = await context.newPage();
+    const t = await open(next, pod);
+    expect(t.error, t.log).toBeUndefined();
+    // (its data disk: in memory while another tab has it; a takeover is the workspace's only)
+    expect(t.storage?.workspace).toBe('shared');
+    await sh(next, 'rm -f /tmp/stop; (while [ ! -e /tmp/stop ]; do cat /workspace/h.txt > /dev/null; ls /workspace > /dev/null; echo x > /workspace/loop.txt; done) > /tmp/loop.log 2>&1 &');
+    await next.waitForTimeout(500);
+    await holder.close();
+    await expect.poll(async () => (await logOf(next)).includes('taken over'), { timeout: 30_000 }).toBe(true);
+    // A dentry its guest looked up before (h.txt), a new file, a listing; then what the loop met: no EBADF.
+    const out = await within(30_000, sh(next, `cat /workspace/h.txt; echo; echo r${round} > /workspace/r.txt; cat /workspace/r.txt; ls /workspace | grep -c loop.txt; touch /tmp/stop; sleep 0.5; grep -c 'Bad file descriptor' /tmp/loop.log`));
+    expect(out, `round ${round}`).toBe(`holder\nr${round}\n1\n0`);
+    holder = next;
+  }
+  await holder.evaluate(() => (window as any).__pod.dispose());
+});
+
 // Host processes of a pod in two tabs: only the tab that holds the workspace serves host sessions, so only its
 // host processes use it. One of them in a SQLite transaction when that tab closes leaves its lock and journal: the
 // next holder's host processes take the lock over (its session is gone, as after a reload) and roll the journal back.

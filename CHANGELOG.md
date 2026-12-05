@@ -129,6 +129,13 @@ every commit.
   device stopped with it, so the guest's `/workspace` waited for good (a dev server or an install in the second tab
   when the first one was closed). The guest gets the EIO now, and its other requests go on.
 
+- **A pod in two tabs: no EBADF in the other tab's guest after a takeover**: the tab that takes the
+  workspace over went on with its guest's 9P session as the holder had last sent it, at most every 300 ms and not
+  after it was closed, so a file its guest had looked up in the last moments was EBADF there, and so was a fid number
+  it had clunked and used again (0.3.1-rc.1's upgrade check; a user's close of the holder tab, mostly). The tab keeps
+  its guest's fids itself now, from the requests it sends and their answers, and takes from the holder's last push
+  only what those do not tell (a listing being read, an xattr transfer); so does a tab that a new holder goes on with.
+
 - **A chmod or chown in the workspace is a change**: a setattr that changed a file's
   mode or owner alone, not its size or times, made no event, so host processes kept what they had of the file (a
   script made executable in the guest stayed EACCES to a running host process's spawn), and the page's watchers saw
