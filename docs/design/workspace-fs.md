@@ -44,9 +44,13 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   CRC-protected transaction, applied entirely or not at all; a torn tail is cut on open. File
   writes update size/mtime in memory only; `fsync`/`sync` flush the content first, then log the
   attributes, so after a crash a file's logged size never exceeds its content (unsynced data
-  may be lost, as on ext4 without `fsync`). Deletion logs `Del` before removing content;
-  content objects without an inode and inodes left unlinked-but-open are garbage-collected on
-  open.
+  may be lost, as on ext4 without `fsync`). Deletion logs `Del` before removing content, which
+  the OPFS store then removes in the background (`removeEntry` took 0.7 ms a file in
+  Chromium and WebKit and 6.9 ms in Firefox, which a guest's `rm -rf` waited for); an object made
+  or opened again for the same inode meanwhile (a packed file written again, a dump restored, an
+  orphan's number given out again after an open) has its removal done or waited for first. Content
+  objects without an inode and inodes left unlinked-but-open are garbage-collected on open (their
+  objects in the background too).
 - **Content**: files up to 4 KiB keep their bytes inline in the inode (logged with it, 64 MiB
   budget); larger ones get one OPFS file per inode, `webpod-ws/<pod>/blobs/<inode>`, with an LRU
   of open sync handles. Inline cut 500 x 1 KiB create+write / read from 3.0 / 0.9 ms to

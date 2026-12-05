@@ -105,6 +105,10 @@ async function run() {
     await packs(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "removals") {
+    await removals(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   const image = new Uint8Array(await (await fetch("/fixture/root.img")).arrayBuffer());
   if (only === "bigquota") {
     await bigQuota(image, await navigator.storage.getDirectory().then(() => true, () => false));
@@ -1343,6 +1347,7 @@ async function run() {
   await hostShares(image, wsPersistent);
   await storageStalls(image, wsPersistent);
   await packs(wsPersistent);
+  await removals(wsPersistent);
   await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
 }
@@ -1621,6 +1626,111 @@ async function packs(opfs) {
   const dir2 = await podDir();
   check("packs: packs: false takes the store back to version 1, every file there", bad === -1 && !dir2["packs/"] && !dir2["meta2.a"] && !dir2["meta2.b"],
     { bad, dir2 });
+  await stop(wk);
+}
+
+// Unlinked files' objects go in the background (removeEntry took 0.7 ms in Chromium and WebKit, 6.9 ms in
+// Firefox, for each file a guest's rm -rf removes): the unlinks do not wait for them, and they go. Those an FS Worker
+// stopped at once left are orphans, removed in the background by the next open, whose new files get the numbers above
+// the highest inode left: such a file's object is its own, not removed (the orphans below go first, the others wait).
+async function removals(opfs) {
+  if (!opfs) return;
+  const pod = `e2e-removals-${Date.now()}`;
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const start = async () => {
+    const wk = startWorker();
+    const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536 } }, (m) => m.type === "volumes" || m.type === "error");
+    const r = rings();
+    const ready = await wk.request({ type: "attach", id: "webpod-ws", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+    const ws = r.dev(0);
+    const hello = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+    return { wk, ws, ok: vol.type === "volumes" && ready.type === "ready" && hello.map((m) => m[4]).join() === "101,105" };
+  };
+  const stop = async (wk) => {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+  };
+  const until = async (wk, f) => {
+    let s;
+    for (let i = 0; i < 1500; i++) {
+      s = await workspaceStats(wk);
+      if (s && f(s)) return s;
+      await sleep(20);
+    }
+    return s;
+  };
+  const blobs = async () => {
+    const d = await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(pod)).getDirectoryHandle("blobs");
+    const names = new Set();
+    for await (const k of d.keys()) names.add(Number(k));
+    return names;
+  };
+  const LOW = 1500, N = 100, size = 40000;
+  const names = (p, n) => Array.from({ length: n }, (_, i) => `${p}${i}`);
+  const data = (i, seed, n = size) => Uint8Array.from({ length: n }, (_, k) => (k * 7 + i * 3 + seed) & 255);
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  // Each in one exchange (walk, create, write, clunk); their inodes: the qids' path.
+  const writeAll = async (ws, files, seed, n = size) => {
+    const inos = [], codes = [];
+    for (const [i, name] of files.entries()) {
+      const rep = await exchange(ws, [p9(110, 10, u32(0), u32(20), u16(0)), p9(14, 11, u32(20), name, u32(0o102), u32(0o644), u32(0)),
+        p9(118, 12, u32(20), u64(0), u32(n), data(i, seed, n)), p9(120, 13, u32(20))]);
+      codes.push(...rep.map(ecode));
+      inos.push(rep[1]?.[4] === 15 ? Number(new DataView(rep[1].buffer, rep[1].byteOffset).getBigUint64(12, true)) : 0);
+    }
+    return { inos, ok: codes.length === 4 * files.length && codes.every((c) => c === 0) };
+  };
+  const unlinkAll = async (ws, files) => {
+    const t0 = performance.now();
+    const rep = await exchange(ws, files.map((name, i) => p9(76, 100 + i, u32(0), name, u32(0))));
+    return { ms: +(performance.now() - t0).toFixed(1), ok: rep.length === files.length && rep.every((m) => m[4] === 77) };
+  };
+  const badRead = async (ws, files, seed) => {
+    for (const [i, name] of files.entries()) {
+      const rep = await exchange(ws, [p9(110, 2, u32(0), u32(50), u16(1), name), p9(12, 3, u32(50), u32(0)), p9(116, 4, u32(50), u64(0), u32(size + 100)), p9(120, 5, u32(50))]);
+      const got = rep[2]?.[4] === 117 ? rep[2].subarray(11, 11 + new DataView(rep[2].buffer, rep[2].byteOffset).getUint32(7, true)) : new Uint8Array(0);
+      if (!sameBytes(got, data(i, seed))) return i;
+    }
+    return -1;
+  };
+  // LOW files, a directory kept, N files above it: all unlinked, and the FS Worker terminated right after.
+  let { wk, ws, ok } = await start();
+  const low = await writeAll(ws, names("l", LOW), 1, 20000);
+  const kept = await exchange(ws, [p9(72, 30, u32(0), "kept", u32(0o755), u32(0))]);
+  const high = await writeAll(ws, names("r", N), 1);
+  await until(wk, (s) => s.creating === 0);
+  const u1 = await unlinkAll(ws, [...names("l", LOW), ...names("r", N)]);
+  wk.w.terminate();
+  await sleep(300);
+  const left = await blobs();
+  const orphans = high.inos.filter((i) => left.has(i));
+  // A new FS Worker: the orphans go, the low ones first; new files get the high ones' numbers meanwhile.
+  let s2;
+  ({ wk, ws, ok: s2 } = await start());
+  const again = await writeAll(ws, names("r", N), 2);
+  const settled2 = await until(wk, (s) => s.creating === 0 && s.removing === 0);
+  const blobs2 = await blobs();
+  await stop(wk);
+  let s3;
+  ({ wk, ws, ok: s3 } = await start());
+  const bad = await badRead(ws, names("r", N), 2);
+  check("removals: the orphans an FS Worker stopped at once left go at the next open; new files given their numbers keep their objects",
+    ok && s2 && s3 && low.ok && kept[0]?.[4] === 73 && high.ok && u1.ok && again.ok && settled2?.removing === 0 &&
+      again.inos.every((i) => blobs2.has(i)) && low.inos.every((i) => !blobs2.has(i)) && bad === -1,
+    { orphans: orphans.length, lowLeft: low.inos.filter((i) => left.has(i)).length, reused: again.inos.filter((i) => orphans.includes(i)).length, bad, settled2 });
+  // N files unlinked at once: the unlinks do not wait for their objects, which go in the background.
+  const before = await blobs();
+  const t0 = performance.now();
+  const u3 = await unlinkAll(ws, names("r", N));
+  const right = await workspaceStats(wk);
+  const drained = await until(wk, (s) => s.removing === 0);
+  const drainMs = +(performance.now() - t0).toFixed(1);
+  const after = await blobs();
+  check("removals: files unlinked at once, their objects removed in the background, all gone",
+    u3.ok && again.inos.every((i) => before.has(i)) && drained?.removing === 0 && again.inos.every((i) => !after.has(i)) && drained.failures.remove === 0,
+    { u3, drained });
+  timings.removals = { files: N, unlinkMs: u3.ms, drainMs, removingAfterUnlinks: right?.removing, orphans: orphans.length };
   await stop(wk);
 }
 

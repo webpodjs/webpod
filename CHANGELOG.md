@@ -8,6 +8,19 @@ every commit.
 
 ### Changed
 
+- **Workspace: an unlinked file's object goes in the background**: the FS Worker's unlink of a file with
+  an OPFS object waited for its `removeEntry`, 0.7 ms in Chromium and WebKit and 6.9 ms in Firefox, for each such
+  file a guest's `rm -rf` or a host process removes. The unlink is logged as before and answered at once, and the
+  objects go after it, two at a time (each takes the Worker's time from the requests: with eight at a time an unlink
+  took 2.0 ms in Firefox): 2000 files of 40 KB unlinked one after the other took 0.19 ms each in Chromium, 0.12 in
+  WebKit, 1.0 in Firefox (the FS Worker's probe). What a stopped FS Worker had not removed yet goes at the next open,
+  as any orphan's object, also in the background now. An object made or opened again for the same inode meanwhile (a
+  packed file written again, a dump restored, a new file given an orphan's number after an open) has its removal done
+  or waited for first; a write that finds the origin full waits for the removals, 5 s at most, before the image chunk
+  cache gives way. The workspace stats count the objects still to remove (`removing`). Most of a
+  `node_modules`' files are inline (16 KiB at most, no object): nuxt's `rm -rf` took about as long, its 9P round
+  trips most of it ("9P: a guest's request to `/workspace` is answered sooner").
+
 - **Host processes: a child's stdio of a file stays on the host**: `spawn` and `spawnSync`'s `stdio` of
   a file's fd at fds 0 to 2 (`fs.openSync("out.log", "a")`, a stream on it, `/dev/null`'s) made the process fall back
   to the guest, or end with 70 once it had opened the file for writing (an open for writing is a side effect). The

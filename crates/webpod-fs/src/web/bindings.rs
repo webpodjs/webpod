@@ -589,12 +589,13 @@ impl WorkspaceFs {
     }
 
     /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating, kept,
-    /// created, closing, writable, writableAgain, writableGaveUp, writableWrites, writableKept, syncCreated,
-    /// full, failures: {remove, removeLast, removeLastHandles, removeRetried, open, openLast, openRetried,
-    /// openLastHandles, openLastAtMs, write, writeLast}}` (`kept`: objects made whose bytes are held for
-    /// their file's close; `writable` ... `syncCreated`: objects created with createWritable, written again,
-    /// given a sync access handle after all, those streams' write() calls, objects kept after a flush while
-    /// open, objects created through a sync access handle; `full`: out of space since a creation failed;
+    /// created, closing, removing, writable, writableAgain, writableGaveUp, writableWrites, writableKept,
+    /// syncCreated, full, failures: {remove, removeLast, removeLastHandles, removeRetried, open, openLast,
+    /// openRetried, openLastHandles, openLastAtMs, write, writeLast}}` (`kept`: objects made whose bytes
+    /// are held for their file's close; `removing`: objects of unlinked files still to be removed;
+    /// `writable` ... `syncCreated`: objects created with createWritable, written again, given a sync
+    /// access handle after all, those streams' write() calls, objects kept after a flush while open,
+    /// objects created through a sync access handle; `full`: out of space since a creation failed;
     /// failed OPFS calls: the last one's DOMException name; for a removal, the handles this store had on the
     /// file before closing them), or `undefined` while a request holds the workspace.
     #[wasm_bindgen(js_name = contentStats)]
@@ -617,6 +618,7 @@ impl WorkspaceFs {
             ("kept", s.kept),
             ("created", s.created),
             ("closing", s.closing),
+            ("removing", s.removing),
             ("writable", s.writable as usize),
             ("writableAgain", s.writable_again as usize),
             ("writableGaveUp", s.writable_gave_up as usize),
