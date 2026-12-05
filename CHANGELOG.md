@@ -288,6 +288,14 @@ every commit.
   its guest's fids itself now, from the requests it sends and their answers, and takes from the holder's last push
   only what those do not tell (a listing being read, an xattr transfer); so does a tab that a new holder goes on with.
 
+- **A pod in two tabs: no EBADF on all of `/workspace` after a takeover**: the tab that takes the
+  workspace over took its guest's fids as the holder's lock was granted, then sent its guest's requests to the holder
+  that had gone until the workspace was open: a fid its guest clunked meanwhile stayed in the new holder's session,
+  and the guest, which gives each new fid the lowest free number, made that one again for every file it then opened
+  (Firefox under load: one run in eight of a test with three takeovers). The requests made while it takes over wait
+  for it now. Such a tab also sets its budgets on the workspace it takes over, as on one it opens (on a constrained
+  device 32 MiB of new files' bytes held in memory rather than 64; in WebKit 4 OPFS objects created at once, not 16).
+
 - **Safari and iOS: no copy of each new file left in the browser's temporary directory** (aspen; otter found it): every `createWritable` stream, which the FS Worker used on WebKit for each new workspace file, image chunk
   and snapshot chunk, leaves a copy of the whole file in the
   browser's temporary directory, which WebKit never removes (macOS clears files unused for three days, iOS when it
