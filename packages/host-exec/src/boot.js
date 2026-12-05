@@ -502,8 +502,8 @@ export function parseNodeOptions(text, info) {
 
 /**
  * Splits a node command line as node's option parser does for what host mode supports:
- * node [options] [-e code | -p code | script] [args]. Unknown options before the script are kept in
- * execArgv (the shim's preflight, design §11.1, has already sent unsupported ones to guest node).
+ * node [options] [-e code | -p code | script] [options after -e or -p's code] [--] [args]. Unknown options before the
+ * script are kept in execArgv (the shim's preflight, design §11.1, has already sent unsupported ones to guest node).
  */
 /** The main script's real path (symlinks resolved, as node runs it: npx's node_modules/.bin links), or null. */
 function mainScript(ctx, arg) {
@@ -536,14 +536,15 @@ export function parseNodeArgv(argv, info) {
       continue;
     }
     if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); setBoolean(options, negated ? "--" + name.slice(5) : name, !negated); continue; }
+    // The code; node's options go on after it (a later -e's code replaces it), then its arguments: from the first word
+    // that is no option, or after --.
     if (a === "-e" || a === "--eval" || a === "-p" || a === "--print") {
       execArgv.push(a, rest[i + 1]);
       options["--eval"] = rest[++i] ?? "";
       options["[has_eval_string]"] = true;
       if (a === "-p" || a === "--print") options["--print"] = true;
       main = "internal/main/eval_string";
-      i++;
-      break;
+      continue;
     }
     if (a === "--") { i++; break; }
     if (!a.startsWith("-") || a === "-") break;
