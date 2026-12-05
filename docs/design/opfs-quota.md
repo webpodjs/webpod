@@ -109,6 +109,18 @@ file, top-level (Linux, Playwright 1.65.1's Chromium and Firefox, WebKit 27.2):
   26.0's `createWritable` costs bytes, iOS 18.6 has none (its "writable" rows: "no createWritable"); nothing given back
   while the page lives, 0 once it is closed. Quota 39322 MiB top-level, 3932 MiB in a frame (a tenth, as Safari's).
   The numbers (iOS 18.6 4.4 times iOS 26.0's) are iOS 18 having no `createWritable`.
+- **`createWritable` with more than one `write()`**: WebKit counts each
+  write the file's size after it (a 100 KiB file in three writes: 260 KiB; a 64 MiB one in four of 16 MiB: 160 MiB)
+  until it measures the origin's files again, which it does before it refuses a request: as many files fit as in one
+  write each (Linux: 15 of 64 MiB in a quota of 1000 MiB, in writes of 4 MiB too), and Safari and iOS, whose quota is
+  tens of GB, raise it themselves (×4, no prompt). Only `estimate()` shows the count, until WebKit measures (Linux) or
+  while the page lives (Safari, iOS). One write of a large Blob costs WebKit's network process a copy of it, which it
+  keeps a while: a new 180 MiB file +283 MB on Safari, +548 on iOS 26 (in writes of 16 MiB +13, +21), +227
+  on Linux through the FS Worker (in its writes of 45 MiB +105 to +155). So the FS Worker writes a new object in
+  one write up to 16 MiB, past it in writes of a quarter of it (16 to 64 MiB) with the rest first: counted at most 2.5
+  times its size up to 256 MiB. On Linux 15 files of 64 MiB fit a quota of 1000 MiB so in three runs out of three,
+  in one write each in one out of three (twice 14: a file counted up to 120 MiB more, not measured again in time).
+  Every stream also leaves a copy of the whole file in the browser's temporary directory however many writes it has.
 
 ## 3. Where an install's quota goes
 

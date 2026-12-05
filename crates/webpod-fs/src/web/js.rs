@@ -198,6 +198,13 @@ const POOLED_MIN: usize = 4 << 10;
 /// Buffers of each size kept for later writes at most (as many as writes go on at once in
 /// WebKit: its `CREATING_MAX`).
 const WRITE_BUFS_KEPT: usize = 4;
+/// Past this many bytes [`write_whole_from`] gives the stream more than one `write()`
+/// ([`spans`]), of this many at least and [`SPAN_MAX`] at most: WebKit's network process holds
+/// a write's Blob whole a while (a new file of 180 MiB in one write took 283 MB more of it
+/// on Safari 27.2, 548 on iOS 26 and 227 on Linux; in writes of 16 MiB 13 and 21, of 45 MiB
+/// 105 to 155 on Linux).
+const SPAN_MIN: usize = 16 << 20;
+const SPAN_MAX: usize = 64 << 20;
 
 thread_local! {
     /// Buffers outside wasm memory for [`write_whole_from`], by size (`POOLED_MIN << i`), kept
@@ -227,6 +234,23 @@ fn pieces(len: usize) -> Vec<(usize, usize)> {
         out.push((off, len - off));
     }
     out
+}
+
+/// The writes `(offset, size)` of a file of `len` bytes past [`SPAN_MIN`]: a quarter of it each
+/// (whole [`WRITE_CHUNK`]s, [`SPAN_MIN`] to [`SPAN_MAX`]), the rest first. WebKit counts each
+/// write the file's size after it, `k * first + span * k * (k - 1) / 2` for `k` writes:
+/// at most 2.5 times the file's size up to 256 MiB (64 MiB in 4 writes: 160 MiB), `(k + 1) / 2`
+/// times past it; with the rest last, a file a byte past a span would count twice its size.
+fn spans(len: usize) -> Vec<(usize, usize)> {
+    let span = len
+        .div_ceil(4)
+        .next_multiple_of(WRITE_CHUNK)
+        .clamp(SPAN_MIN, SPAN_MAX);
+    let n = len.div_ceil(span);
+    let first = len - (n - 1) * span;
+    std::iter::once((0, first))
+        .chain((1..n).map(|i| (first + (i - 1) * span, span)))
+        .collect()
 }
 
 /// Where a buffer of `size` bytes is pooled: a power of two from [`POOLED_MIN`] to [`WRITE_CHUNK`].
@@ -275,16 +299,22 @@ pub(crate) async fn write_whole(fh: &FileSystemFileHandle, data: &[u8]) -> Resul
 /// refuses, and may grow while a write waits. Each piece is a whole buffer: WebKit writes a
 /// view's whole ArrayBuffer, whatever its offset and length, so the buffers are pooled by
 /// size, a power of two (the rest below [`POOLED_MIN`] gets one of its own). They go to the stream
-/// in one write, more than one as a `Blob` of them ([`blob_from`]): WebKit charges a stream the
+/// in one write, more than one as a `Blob` of them ([`blob_from`]): WebKit counts a stream the
 /// file's size after each `write()` against the origin's quota, not its size at `close` (
-/// 100 KiB in three pieces cost 260 KiB, 1 MiB + 300 KiB in five 6.1 MiB; one write, its size).
-/// `copy` returning false gives up: the file is left as it was, and the result is false. A
-/// failure is ENOSPC when the origin is full ([`no_space_if_full`]).
+/// 100 KiB in three pieces counted 260 KiB, 1 MiB + 300 KiB in five 6.1 MiB; one write, its size).
+/// A file past [`SPAN_MIN`] goes in a few writes ([`spans`]), which its network process does not
+/// hold all at once. What they count is the estimate's: WebKit measures the disk before it
+/// refuses a request, and so lets in as many files as in one write each (Linux: 15 of 64 MiB in a
+/// quota of 1000 MiB, in writes of 4 MiB too; Safari and iOS raise their quota of tens of GB
+/// themselves), but `navigator.storage.estimate()` shows the count until then (Linux) or while
+/// the page lives (Safari, iOS: their quota's countdown does not run out).
+/// `copy` returning false gives up: the file is left as it was, and the result is `None`; else
+/// the number of writes. A failure is ENOSPC when the origin is full ([`no_space_if_full`]).
 pub(crate) async fn write_whole_from(
     fh: &FileSystemFileHandle,
     len: usize,
     mut copy: impl FnMut(usize, &Uint8Array) -> bool,
-) -> Result<bool, Error> {
+) -> Result<Option<u32>, Error> {
     match write_from_inner(fh, len, &mut copy).await {
         Ok(done) => Ok(done),
         Err(e) => Err(no_space_if_full(e).await),
@@ -295,7 +325,10 @@ async fn write_from_inner(
     fh: &FileSystemFileHandle,
     len: usize,
     copy: &mut impl FnMut(usize, &Uint8Array) -> bool,
-) -> Result<bool, Error> {
+) -> Result<Option<u32>, Error> {
+    if len > SPAN_MIN {
+        return write_spans(fh, len, copy).await;
+    }
     // What goes to the stream, in one write: one piece's buffer as it is, more pieces as one
     // Blob of them.
     let pieces = pieces(len);
@@ -305,13 +338,13 @@ async fn write_from_inner(
             let buf = take_write_buf(size);
             if !copy(off, &buf) {
                 give_write_buf(buf);
-                return Ok(false);
+                return Ok(None);
             }
             (Some(JsValue::from(buf.clone())), Some(buf))
         }
         _ => match blob_from(&pieces, copy)? {
             Some(blob) => (Some(blob.into()), None),
-            None => return Ok(false),
+            None => return Ok(None),
         },
     };
     let written = write_once(fh, data.as_ref()).await;
@@ -319,40 +352,86 @@ async fn write_from_inner(
     if let Some(buf) = held {
         give_write_buf(buf);
     }
-    written.map(|_| true)
+    written.map(|_| Some(u32::from(data.is_some())))
 }
 
-/// A `FileSystemWritableFileStream` of `fh` that writes `data` (if any) and closes; aborted if the
-/// write fails.
-async fn write_once(fh: &FileSystemFileHandle, data: Option<&JsValue>) -> Result<(), Error> {
+/// A new `FileSystemWritableFileStream` of `fh`, its contents empty until it is closed.
+async fn open_stream(fh: &FileSystemFileHandle) -> Result<JsValue, Error> {
     let create: Function = get(fh, "createWritable")?
         .dyn_into()
         .map_err(|_| Error::Io("createWritable unavailable".into()))?;
     let opts = js_sys::Object::new();
     Reflect::set(&opts, &"keepExistingData".into(), &JsValue::FALSE).map_err(js_err)?;
     let p: Promise = create.call1(fh, &opts).map_err(js_err)?.unchecked_into();
-    let stream = await_promise(p).await?;
-    let call = |name: &str, arg: Option<&JsValue>| -> Result<Promise, Error> {
-        let f: Function = get(&stream, name)?.unchecked_into();
-        let r = match arg {
-            Some(a) => f.call1(&stream, a),
-            None => f.call0(&stream),
-        };
-        Ok(r.map_err(js_err)?.unchecked_into())
+    await_promise(p).await
+}
+
+/// `stream.name(arg)`, awaited.
+async fn stream_call(
+    stream: &JsValue,
+    name: &str,
+    arg: Option<&JsValue>,
+) -> Result<JsValue, Error> {
+    let f: Function = get(stream, name)?.unchecked_into();
+    let r = match arg {
+        Some(a) => f.call1(stream, a),
+        None => f.call0(stream),
     };
+    await_promise(r.map_err(js_err)?.unchecked_into()).await
+}
+
+/// Aborts `stream`: the file is left as it was.
+async fn abort(stream: &JsValue) {
+    let _ = stream_call(stream, "abort", None).await;
+}
+
+/// A `FileSystemWritableFileStream` of `fh` that writes `data` (if any) and closes; aborted if the
+/// write fails.
+async fn write_once(fh: &FileSystemFileHandle, data: Option<&JsValue>) -> Result<(), Error> {
+    let stream = open_stream(fh).await?;
     if let Some(d) = data {
-        let written = match call("write", Some(d)) {
-            Ok(p) => await_promise(p).await.map(|_| ()),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = written {
-            if let Ok(p) = call("abort", None) {
-                let _ = await_promise(p).await;
-            }
+        if let Err(e) = stream_call(&stream, "write", Some(d)).await {
+            abort(&stream).await;
             return Err(e);
         }
     }
-    await_promise(call("close", None)?).await.map(|_| ())
+    stream_call(&stream, "close", None).await.map(|_| ())
+}
+
+/// [`write_whole_from`]'s `len` bytes past [`SPAN_MIN`], in one stream's writes of [`spans`]
+/// (one swap file, as for one write), each a Blob of its [`pieces`] copied when it goes: a change
+/// meanwhile is the caller's to see, as during one write. `None` when `copy` gives up (the
+/// stream aborted, the file as it was), else the number of writes.
+async fn write_spans(
+    fh: &FileSystemFileHandle,
+    len: usize,
+    copy: &mut impl FnMut(usize, &Uint8Array) -> bool,
+) -> Result<Option<u32>, Error> {
+    let stream = open_stream(fh).await?;
+    let spans = spans(len);
+    for &(start, size) in &spans {
+        let pieces: Vec<_> = pieces(size)
+            .into_iter()
+            .map(|(off, n)| (start + off, n))
+            .collect();
+        let blob = match blob_from(&pieces, copy) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                abort(&stream).await;
+                return Ok(None);
+            }
+            Err(e) => {
+                abort(&stream).await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = stream_call(&stream, "write", Some(&blob.into())).await {
+            abort(&stream).await;
+            return Err(e);
+        }
+    }
+    stream_call(&stream, "close", None).await?;
+    Ok(Some(spans.len() as u32))
 }
 
 /// The `pieces` of [`write_whole_from`]'s bytes from `copy` as one `Blob`, each copied into a

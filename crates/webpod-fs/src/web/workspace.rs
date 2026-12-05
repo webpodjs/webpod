@@ -182,10 +182,12 @@ struct Background {
     /// Handles of objects created in the background, not yet taken into the LRU.
     created: Vec<(Ino, FileSystemSyncAccessHandle)>,
     /// Objects created with `createWritable`, those written again because their bytes changed
-    /// meanwhile, and those that kept changing and got a sync access handle after all.
+    /// meanwhile, and those that kept changing and got a sync access handle after all; the
+    /// `write()` calls of those streams (more than one for a large object).
     writable: u32,
     writable_again: u32,
     writable_gave_up: u32,
+    writable_writes: u32,
     /// Objects created through a sync access handle.
     sync_created: u32,
     /// Evicted handles to close (an object reopened meanwhile takes its handle back).
@@ -252,6 +254,7 @@ impl Default for Background {
             writable: 0,
             writable_again: 0,
             writable_gave_up: 0,
+            writable_writes: 0,
             sync_created: 0,
             closing: VecDeque::new(),
             closer: false,
@@ -276,10 +279,11 @@ pub struct ContentStats {
     pub created: usize,
     pub closing: usize,
     /// Objects created with `createWritable` (written again / given a sync access handle after
-    /// all, see [`OpfsContent`]) and through a sync access handle.
+    /// all, see [`OpfsContent`]; their streams' `write()` calls) and through a sync access handle.
     pub writable: u32,
     pub writable_again: u32,
     pub writable_gave_up: u32,
+    pub writable_writes: u32,
     pub sync_created: u32,
     /// A creation failed for want of space and none succeeded since.
     pub full: bool,
@@ -437,7 +441,8 @@ async fn create_writable(
 }
 
 /// [`create_writable`]'s writes, each copying the object's bytes a piece at a time (pooled buffers
-/// outside wasm memory) into one Blob, written at once: true once a write held the
+/// outside wasm memory) into one Blob, written at once (a large one in a few:
+/// [`write_whole_from`]): true once a write held the
 /// bytes as they are, or the object was removed meanwhile (the caller removes the file); false when
 /// they kept changing for [`WRITABLE_ROUNDS`] writes.
 async fn writable_rounds(
@@ -467,12 +472,13 @@ async fn writable_rounds(
             true
         })
         .await;
-        match written {
+        let writes = match written {
             Err(e) => return Err(write_failed(bg, e).await),
-            Ok(false) => return Ok(true),
-            Ok(true) => {}
-        }
+            Ok(None) => return Ok(true),
+            Ok(Some(n)) => n,
+        };
         let mut b = bg.borrow_mut();
+        b.writable_writes += writes;
         if b.creating
             .get(&ino)
             .is_none_or(|c| c.removed || c.version == version)
@@ -728,6 +734,7 @@ impl OpfsContent {
             writable: b.writable,
             writable_again: b.writable_again,
             writable_gave_up: b.writable_gave_up,
+            writable_writes: b.writable_writes,
             sync_created: b.sync_created,
             full: b.full,
             failures: b.failures.clone(),

@@ -39,6 +39,16 @@ every commit.
 
 ### Changed
 
+- **WebKit: a new file past 16 MiB goes to its object in a few writes**: `createWritable` gets it in
+  writes of a quarter of it (16 to 64 MiB, the rest first), not in one `Blob`, whose copy WebKit's network process
+  keeps a while: a 180 MiB file took 227 MB more of it on Linux in one write, 105 to 155 in these (Safari 27.2 +283 MB
+  and iOS 26 +548 in one write, +13 and +21 in writes of 16 MiB's probes). WebKit counts each write the file's
+  size after it until it measures the origin's files again: `navigator.storage.estimate()` shows such a file up to 2.5
+  times its size until then (Linux) or while the page lives (Safari, iOS, whose quota of tens of GB grows by itself),
+  and as many files fit as before (Linux, a quota of 1000 MiB: 15 of 64 MiB, three runs of three; 0.3.1 14 or 15). As
+  many `createWritable` streams as before (the copies WebKit leaves in its temporary directory); the FS Worker's
+  workspace stats count their writes (`writableWrites`). `docs/design/opfs-quota.md` §2.
+
 - **Host processes: fewer round trips for a file's reads, readlinks and closes**: a read-only open brings
   the file's attributes and first 64 KB with it, and a sequential read of small pieces gets the next 256 KB ahead
   (while nothing changed the file); `readlink` answers from what the process knows of the path (a directory's listing,

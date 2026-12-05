@@ -677,7 +677,8 @@ async function run() {
   // WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB while the page lives
   //. Where it has createWritable (Safari 27, iOS 26; not iOS 18), a new object waits for its
   // file's close and is written whole with it, in one write() (WebKit charges a stream
-  // the file's size after each write); a later change goes through a sync access handle.
+  // the file's size after each write), past 16 MiB in a few (its network process holds a
+  // write's Blob whole); a later change goes through a sync access handle.
   // Other browsers (and WebKit without createWritable) create objects with sync access handles.
   const wcUa = navigator.userAgent;
   const wcWritable = wsPersistent && /AppleWebKit/.test(wcUa) && !/Chrome\/|Chromium\//.test(wcUa) && typeof FileSystemFileHandle.prototype.createWritable === "function";
@@ -728,12 +729,13 @@ async function run() {
     await new Promise((res) => setTimeout(res, 20));
   }
   const wcGrownMiB = ((await wcUsage()) - wcUsage0) / (1 << 20);
-  const wcMade = { writable: wcAfter.writable - wcBefore.writable, syncCreated: wcAfter.syncCreated - wcBefore.syncCreated, again: wcAfter.writableAgain - wcBefore.writableAgain, gaveUp: wcAfter.writableGaveUp - wcBefore.writableGaveUp, grownMiB: +wcGrownMiB.toFixed(2) };
+  const wcMade = { writable: wcAfter.writable - wcBefore.writable, syncCreated: wcAfter.syncCreated - wcBefore.syncCreated, again: wcAfter.writableAgain - wcBefore.writableAgain, gaveUp: wcAfter.writableGaveUp - wcBefore.writableGaveUp, writes: wcAfter.writableWrites - wcBefore.writableWrites, grownMiB: +wcGrownMiB.toFixed(2) };
   // A workspace in memory (no OPFS here: Playwright's WebKit without a persistent profile) makes no objects at all.
   const wcName = !wsPersistent ? "new files of a workspace in memory: written, no OPFS objects"
     : wcWritable ? "WebKit: new files are written with createWritable once closed, at their size in quota" : "new files get their objects through sync access handles";
   const wcOk = !wsPersistent ? !(wcMade.writable > 0) && !(wcMade.syncCreated > 0)
-    : wcWritable ? wcMade.writable === NWC + 1 && wcMade.syncCreated === 0 && wcGrownMiB < 1.25 * (NWC * wbytes + wcBig) / (1 << 20) + 2 : wcMade.writable === 0 && wcMade.syncCreated >= NWC + 1;
+    : wcWritable ? wcMade.writable === NWC + 1 && wcMade.syncCreated === 0 && wcMade.writes === NWC + 1 + wcMade.again && wcGrownMiB < 1.25 * (NWC * wbytes + wcBig) / (1 << 20) + 2
+    : wcMade.writable === 0 && wcMade.syncCreated >= NWC + 1;
   check(wcName, rep.every((m) => m[4] !== 7) && wcOk, wcMade);
   // A later change (another open) goes through a sync access handle; reads see it.
   rep = await p9x([
@@ -747,7 +749,8 @@ async function run() {
     sameBytes(await wcFs.readFile("/workspace/wc/wc7.bin"), pattern(wbytes, 57)), rep.map((m) => [m[4], ecode(m)]));
   // A new file of 16 MiB or more closed in one go is written with createWritable too, at its size in quota: a sync
   // access handle costs the next power of two (16 MiB + 4 KiB: 32 MiB; electron's 180 MB binary: 256, past WebKit's
-  // 1 GB in heath's install), which is why 0.3.1 has not got.
+  // 1 GB in heath's install). Past 16 MiB in writes of a quarter of it (16 to 64 MiB), the rest first: the
+  // 4 KiB, then 16 MiB, which WebKit counts 16 MiB + 8 KiB (16 MiB first: 32).
   const wcHuge = (16 << 20) + 4096, hugeData = pattern(wcHuge, 71);
   // name through 9P (fid, its tags from tag0), then its counters' and the usage's change once it is created
   const newHuge = async (name, fid, tag0) => {
@@ -765,7 +768,7 @@ async function run() {
       if (!(after?.creating > 0)) break;
       await new Promise((res) => setTimeout(res, 20));
     }
-    return { rep: r, made: { writable: after?.writable - before?.writable, syncCreated: after?.syncCreated - before?.syncCreated, again: after?.writableAgain - before?.writableAgain, gaveUp: after?.writableGaveUp - before?.writableGaveUp, MiB: +(((await wcSettled()) - usage0) / (1 << 20)).toFixed(2) } };
+    return { rep: r, made: { writable: after?.writable - before?.writable, syncCreated: after?.syncCreated - before?.syncCreated, again: after?.writableAgain - before?.writableAgain, gaveUp: after?.writableGaveUp - before?.writableGaveUp, writes: after?.writableWrites - before?.writableWrites, MiB: +(((await wcSettled()) - usage0) / (1 << 20)).toFixed(2) } };
   };
   let huge = await newHuge("huge.bin", 1501, 2000);
   rep = huge.rep;
@@ -778,13 +781,13 @@ async function run() {
     hugeMade.again2 = huge.made;
     await wcFs.rm("/workspace/wc/huge-again.bin");
   }
-  const hugeOk = (m) => m.writable === 1 && m.syncCreated === 0 && m.MiB < 20;
-  check(wcWritable ? "WebKit: a new file of 16 MiB + 4 KiB is written with createWritable once closed, at its size in quota" : wsPersistent ? "a new file of 16 MiB or more gets its object through a sync access handle" : "a large new file of a workspace in memory reads back",
+  const hugeOk = (m) => m.writable === 1 && m.syncCreated === 0 && m.writes === 2 * (1 + m.again) && m.MiB < 20;
+  check(wcWritable ? "WebKit: a new file of 16 MiB + 4 KiB is written with createWritable once closed, in two writes, at its size in quota" : wsPersistent ? "a new file of 16 MiB or more gets its object through a sync access handle" : "a large new file of a workspace in memory reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/huge.bin"), hugeData) &&
     (wcWritable ? hugeOk(hugeMade) || (hugeMade.again2 !== undefined && hugeOk(hugeMade.again2) && huge.rep.every((m) => m[4] !== 7)) : wsPersistent ? hugeMade.writable === 0 && hugeMade.syncCreated === 1 : !(hugeMade.writable > 0) && !(hugeMade.syncCreated > 0)), hugeMade);
   // One of exactly 16 MiB: truncated to a byte less before its write, WebKit charges it 16 MiB, not 32 (the next power
   // of two above its last byte).
-  const pow2 = 16 << 20, pow2Data = pattern(pow2, 72), pow2Usage0 = await wcSettled();
+  const pow2 = 16 << 20, pow2Data = pattern(pow2, 72), pow2Before = await wcStats(), pow2Usage0 = await wcSettled();
   const pow2Writes = [p9(110, 3000, u32(0), u32(1502), u16(1), "wc"), p9(14, 3001, u32(1502), "pow2.bin", u32(0o102), u32(0o644), u32(1000))];
   for (let off = 0, t = 3002; off < pow2; off += 60000, t++) {
     const n = Math.min(60000, pow2 - off);
@@ -792,13 +795,16 @@ async function run() {
   }
   pow2Writes.push(p9(120, 3999, u32(1502)));
   rep = await p9x(pow2Writes);
+  let pow2After;
   for (let t = 0; t < 200; t++) {
-    if (!((await wcStats())?.creating > 0)) break;
+    pow2After = await wcStats();
+    if (!(pow2After?.creating > 0)) break;
     await new Promise((res) => setTimeout(res, 20));
   }
   const pow2MiB = +(((await wcSettled()) - pow2Usage0) / (1 << 20)).toFixed(2);
-  check(wcWritable ? "WebKit: a new file of exactly 16 MiB costs 16 MiB of quota, not 32" : "a new file of exactly 16 MiB reads back",
-    rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/pow2.bin"), pow2Data) && (!wcWritable || pow2MiB < 24), { pow2MiB });
+  const pow2Made = { writes: pow2After?.writableWrites - pow2Before?.writableWrites, again: pow2After?.writableAgain - pow2Before?.writableAgain };
+  check(wcWritable ? "WebKit: a new file of exactly 16 MiB costs 16 MiB of quota, not 32, in one write" : "a new file of exactly 16 MiB reads back",
+    rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/pow2.bin"), pow2Data) && (!wcWritable || (pow2MiB < 24 && pow2Made.writes === 1 + pow2Made.again)), { pow2MiB, ...pow2Made });
   wcFs.close();
 
   // Stop, restart: everything persists.
