@@ -5,8 +5,10 @@
 // Either way no createWritable stream is granted (QuotaExceededError): WebKit writes new files with
 // one where it has it. With disk, as a full disk does in Chromium: besides the failing
 // writes, no new directory or file is made (NotFoundError, where an existing one opens as before).
-// With untilRemoved, it is disarmed by the first removal of an entry (the room it frees).
+// With untilRemoved, it is disarmed by the first removal of an entry (the room it frees). Each test-quota reply
+// counts the sync access handles and createWritable streams refused since the last one (refused).
 let armed = false;
+let refused = 0;
 let webkit = false;
 let disk = false;
 let untilRemoved = false;
@@ -34,13 +36,19 @@ FileSystemSyncAccessHandle.prototype.write = function (...args) {
 };
 const createSync = FileSystemFileHandle.prototype.createSyncAccessHandle;
 FileSystemFileHandle.prototype.createSyncAccessHandle = function (...args) {
-  if (armed && webkit) return Promise.reject(new DOMException("The object is in an invalid state.", "InvalidStateError"));
+  if (armed && webkit) {
+    refused++;
+    return Promise.reject(new DOMException("The object is in an invalid state.", "InvalidStateError"));
+  }
   return createSync.apply(this, args);
 };
 const createWritable = FileSystemFileHandle.prototype.createWritable;
 if (createWritable) {
   FileSystemFileHandle.prototype.createWritable = function (...args) {
-    if (armed) return Promise.reject(new DOMException("The quota has been exceeded.", "QuotaExceededError"));
+    if (armed) {
+      refused++;
+      return Promise.reject(new DOMException("The quota has been exceeded.", "QuotaExceededError"));
+    }
     return createWritable.apply(this, args);
   };
 }
@@ -58,7 +66,8 @@ self.addEventListener("message", (e) => {
     webkit = e.data.webkit === true;
     disk = e.data.disk === true;
     untilRemoved = e.data.untilRemoved === true;
-    self.postMessage({ type: "test-quota", armed });
+    self.postMessage({ type: "test-quota", armed, refused });
+    refused = 0;
   } else if (early && !e.__replayed) {
     e.stopImmediatePropagation();
     early.push(e);

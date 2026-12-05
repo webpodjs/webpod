@@ -106,6 +106,10 @@ async function run() {
     await packs(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "fullshare") {
+    await fullShare(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "removals") {
     await removals(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -1346,6 +1350,7 @@ async function run() {
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
   await hostShares(image, wsPersistent);
+  await fullShare(wsPersistent);
   await storageStalls(image, wsPersistent);
   await packs(wsPersistent);
   await removals(wsPersistent);
@@ -1508,6 +1513,75 @@ async function hostShares(image, opfs) {
   check("shares: past webpod-tmp's maxBytes a write is ENOSPC; statfs reports its size", codes.join() === "ok,ok,ok,ok,28" && blocks === 64, { codes, blocks });
   await lw.request({ type: "stop" }, (m) => m.type === "stopped");
   lw.w.terminate();
+}
+
+// A full origin and webpod-home: files a host process wrote past the inline limit whose objects cannot be made
+// fail the share's periodic sync. It is warned about once and tried again less and less often (each try makes an object
+// again: a whole file's createWritable in WebKit; it was every second, and so was its warning); with room again it
+// succeeds within 10 s and says so, and the files are kept.
+async function fullShare(opfs) {
+  if (!opfs) return;
+  const pod = `e2e-fullsh-${Date.now()}`;
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const pattern = (n, seed) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 255);
+  const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const rdata = (m) => (m[4] === 117 ? m.subarray(11, 11 + new DataView(m.buffer, m.byteOffset).getUint32(7, true)) : new Uint8Array(0));
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const start = async (url) => {
+    const wk = startWorker(url);
+    await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: false, shares: ["webpod-home"] }, (m) => m.type === "volumes" || m.type === "error");
+    const memory = new SharedArrayBuffer(slot(2));
+    initRing(memory, slot(0), CAP);
+    initRing(memory, slot(1), CAP);
+    const hs = { memory, fromEngine: slot(0), toEngine: slot(1) };
+    await wk.request({ type: "attach", id: "webpod-home", client: "h@full", ...hs }, (m) => m.client === "h@full");
+    await exchange(hs, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+    return { wk, hs };
+  };
+  const quota = (wk, armed) => wk.request({ type: "test-quota", armed, webkit: true }, (m) => m.type === "test-quota");
+  const big = pattern(40000, 11);
+  let { wk, hs } = await start("/test/quota-worker.js");
+  await quota(wk, true);
+  // One after another until one is ENOSPC: those accepted before wait for their objects (WebKit: their close).
+  let accepted = 0, failed = null;
+  for (let i = 0; i < 20 && !failed; i++) {
+    const rep = await exchange(hs, [p9(110, 2, u32(0), u32(10 + i), u16(0)), p9(14, 3, u32(10 + i), `f${i}.bin`, u32(0o102), u32(0o644), u32(0)),
+      p9(118, 4, u32(10 + i), u64(0), u32(big.length), big), p9(120, 5, u32(10 + i))]);
+    if (rep.some((m) => ecode(m) !== 0)) failed = { i, rep: rep.map((m) => [m[4], ecode(m)]) };
+    else accepted++;
+  }
+  // Once the creations under way have failed (refused at the sync's pace only, at most once a second; they take seconds
+  // when the chunk cache has much to look through), the sync's tries are counted: each makes an object again.
+  for (let calm = 0, n = 0; calm < 2 && n < 30; n++) {
+    await sleep(1000);
+    calm = (await quota(wk, true)).refused <= 1 ? calm + 1 : 0;
+  }
+  await sleep(8000);
+  const during = await quota(wk, false);
+  const tRoom = performance.now();
+  const warnings = wk.logs.filter((l) => l.level === "warn" && /^webpod-home sync: /.test(l.text)).map((l) => l.text);
+  check("webpod-home on a full origin: its periodic sync fails, is warned about once, tried again less often",
+    warnings.length >= 1 && warnings.length <= 2 && during.refused >= 1 && during.refused <= 4, { accepted, failed, warnings, refused: during.refused });
+  let again = null;
+  for (let i = 0; i < 150 && !again; i++) {
+    again = wk.logs.find((l) => l.level === "info" && l.text === "webpod-home sync: ok again");
+    if (!again) await sleep(100);
+  }
+  const waited = Math.round(performance.now() - tRoom);
+  check("webpod-home with room again: its sync succeeds within 10 s and says so", again && waited <= 12000, { waited });
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  ({ wk, hs } = await start());
+  const back = [];
+  for (let i = 0; i < accepted; i++) {
+    const rep = await exchange(hs, [p9(110, 2, u32(0), u32(10 + i), u16(1), `f${i}.bin`), p9(12, 3, u32(10 + i), u32(0)), p9(116, 4, u32(10 + i), u64(0), u32(big.length)), p9(120, 5, u32(10 + i))]);
+    back.push(sameBytes(rdata(rep[2]), big));
+  }
+  check("webpod-home: the files accepted while the origin was full are kept once it synced", accepted >= 1 && back.every(Boolean), { accepted, back });
+  timings.fullShare = { accepted, warnings: warnings.length, refused: during.refused, okAgainMs: waited };
+  await exchange(hs, Array.from({ length: accepted + 1 }, (_, i) => p9(76, 6 + i, u32(0), `f${i}.bin`, u32(0))));
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
 }
 
 // Packs (workspace.packs, docs/design/workspace-packs.md): closed small files go into packs, by default in Firefox and
