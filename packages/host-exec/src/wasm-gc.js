@@ -7,7 +7,9 @@
 // where JSC lets the thread take its collection to the end. What it returns is the instruction's: 1 (not equal) at
 // once, 2 (timed out) once its own timeout is used up (each slice takes its part of it), 0 (woken); a wake-up between two
 // slices is seen by the value it changed (Rust's std changes it before it wakes), which a later slice finds not equal:
-// 0 then, as waitGC's "ok".
+// 0 then, as waitGC's "ok". A wait whose timeout runs out calls sched_yield too before it returns 2, as waitGC lets a
+// collection go on after a short wait that timed out: a short timed wait is one slice, and a program may
+// wait so in a loop.
 // gcWaits(bytes): the rewritten module's bytes (its custom section MARK says so), or null (no wait, no sched_yield
 // import of wasi's type, () -> i32, a 64-bit memory, or an instruction this reader does not know: the module is kept as
 // it is). gcYield(module, imports): the imports with sched_yield allocating, for a module rewritten so.
@@ -106,7 +108,7 @@ function sliced(wide, memarg, L, yieldFn, drop) {
     // woken or not equal: that, but 0 for a later slice's not equal
     ...tee(L.R), 0x41, 0x02, 0x47, 0x04, 0x40, ...get(L.R), ...get(L.F), 0x71, 0x04, 0x7f, 0x41, 0x00, 0x05, ...get(L.R), 0x0b, 0x0c, 0x02, 0x0b,
     ...get(L.T), 0x42, 0x00, 0x59, 0x04, 0x40, // a timeout of its own: what is left of it
-    ...get(L.T), ...get(L.S), 0x7d, ...tee(L.T), 0x50, 0x04, 0x40, 0x41, 0x02, 0x0c, 0x03, 0x0b,
+    ...get(L.T), ...get(L.S), 0x7d, ...tee(L.T), 0x50, 0x04, 0x40, 0x10, ...uleb(yieldFn), ...(drop ? [0x1a] : []), 0x41, 0x02, 0x0c, 0x03, 0x0b,
     0x0b,
     0x41, 0x01, ...set(L.F),
     0x10, ...uleb(yieldFn), ...(drop ? [0x1a] : []), // sched_yield (the hook)

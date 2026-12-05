@@ -134,6 +134,15 @@ for (const [i, e] of exp.entries()) { assert.equal(out[i], "plain " + e); assert
 assert.ok(out.some((l) => l.endsWith("sched_yield true")));
 assert.equal(out.at(-2), "plain changed, no notify: 2");
 assert.equal(out.at(-1), "rewritten changed, no notify: 0");
+// A timeout that runs out: sched_yield once more before the 2, in its last slice too (a short timed wait is
+// one slice: in a loop of those no collection of the thread's heap ended), and not when not equal or woken.
+const yieldsOf = (f) => { yields = 0; const r = f(); return [r, yields]; };
+i32[0] = 5; i64[2] = 11n;
+assert.deepEqual(yieldsOf(() => R.wait32(0, 5, 20_000_000n)), [2, 1], "short timeout: one sched_yield");
+assert.deepEqual(yieldsOf(() => R.wait32(0, 5, 0n)), [2, 1], "timeout 0: one sched_yield");
+assert.deepEqual(yieldsOf(() => R.wait64(16, 11n, 150_000_000n)), [2, 2], "two slices: two");
+assert.deepEqual(yieldsOf(() => R.wait32(0, 4, 20_000_000n)), [1, 0], "not equal: none");
+assert.deepEqual(yieldsOf(() => P.wait32(0, 5, 20_000_000n)), [2, 0], "plain: none");
 
 // An emscripten module's: no wasi, another import between two slices (impl-worker.js emHook: the glue's empty
 // _emscripten_check_blocking_allowed), () -> void or () -> i32; MARK names it, gcYield wraps that one.
@@ -157,6 +166,8 @@ for (const [name, bytes, ret] of [["void hook", emR, undefined], ["i32 hook", em
   i32[0] = 5;
   [r, ms] = timed(() => E.wait32(0, 5, 250_000_000n));
   emOut.push(name + " timeout 250 ms: " + r + " " + (ms >= 245 && ms < 1000) + ", not-equal " + E.wait32(0, 4, -1n) + ", nested " + E.nested(0, 4, -1n));
+  hooks = 0;
+  assert.deepEqual([E.wait32(0, 5, 20_000_000n), hooks], [2, 1], name + ": a short timeout's hook");
 }
 console.log(emOut.join("\n"));
 assert.deepEqual(emOut, ["void hook woken after 350 ms: 0 true hook true", "void hook timeout 250 ms: 2 true, not-equal 1, nested 1007", "i32 hook woken after 350 ms: 0 true hook true", "i32 hook timeout 250 ms: 2 true, not-equal 1, nested 1007"]);

@@ -28,20 +28,32 @@ const used = (i) => (Atomics.load(i, 0) - Atomics.load(i, 1)) >>> 0;
 // condition variable's Atomics.wait, and five substitutes in one process stopped every time. A notify between
 // two slices finds no waiter (it returns 0): one that leaves the value as it was wakes the wait only at the next notify
 // or its timeout. Libraries change the value before they notify (emnapi, synckit, sync-message-port).
-const SLICE_MS = 100;
+// A wait of SLICE_MS or less is one slice, and a program may wait so in a loop: @pnpm/wasm's threads wait 100 ms at a
+// time for their supervisor's answers, so their collections did not end either, and the supervisor's instantiation of
+// zlib's wasm (the update check's gzip) waited 50 s for its own. So a short wait that timed out lets a
+// collection go on too, at most every SHORT_GC_MS.
+const SLICE_MS = 100, SHORT_GC_MS = 50;
 const ua = globalThis.navigator?.userAgent ?? "";
 export const isWebKit = /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);
 // The realm's, taken when the module loads: on WebKit a host process's Atomics.wait is waitGC itself (worker.js), and a
 // program may replace performance.
 const realWait = Atomics.wait, now = performance.now.bind(performance);
 const litter = new Array(8);
-let litterAt = 0;
+let litterAt = 0, shortGCAt = -Infinity;
 /** Lets a garbage collection of this thread's heap that waits for the thread go on (WebKit; see waitGC). */
 export const letGCRun = () => { litter[litterAt++ & 7] = new ArrayBuffer(4096); };
-/** Atomics.wait; on WebKit in slices with letGCRun between them, "ok" when the value changed between two slices. */
+/**
+ * Atomics.wait; on WebKit in slices with letGCRun between them, "ok" when the value changed between two slices, and
+ * letGCRun after a short one that timed out (at most every SHORT_GC_MS).
+ */
 export function waitGC(ta, index, value, ms = Infinity) {
   if (Number.isNaN(ms)) ms = Infinity;
-  if (!isWebKit || !(ms > SLICE_MS)) return realWait(ta, index, value, ms);
+  if (!isWebKit) return realWait(ta, index, value, ms);
+  if (!(ms > SLICE_MS)) {
+    const r = realWait(ta, index, value, ms);
+    if (r === "timed-out") { const t = now(); if (t - shortGCAt >= SHORT_GC_MS) { shortGCAt = t; letGCRun(); } }
+    return r;
+  }
   const end = now() + ms;
   let r = realWait(ta, index, value, SLICE_MS);
   for (let left; r === "timed-out" && (left = end - now()) > 0; ) {
