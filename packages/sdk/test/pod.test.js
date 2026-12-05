@@ -84,6 +84,15 @@ test("spawn: interactive stdin and pty", async () => {
   assert.equal(await text(p.stderr), "");
 });
 
+test("spawn: a pty's TERM, unless env has one", async () => {
+  const pod = await boot();
+  const env = (o) => text(pod.spawn("env", [], o).stdout);
+  assert.match(await env({ pty: true }), /^TERM=xterm-256color$/m);
+  assert.match(await env({ pty: { cols: 100, rows: 30 }, env: { A: "1" } }), /^TERM=xterm-256color$/m);
+  assert.match(await env({ pty: true, env: { TERM: "dumb" } }), /^TERM=dumb$/m);
+  assert.doesNotMatch(await env({}), /^TERM=/m);
+});
+
 test("fs round trip", async () => {
   const pod = await boot();
   await pod.fs.mkdir("/a/b", { recursive: true });

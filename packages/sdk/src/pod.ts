@@ -405,7 +405,9 @@ export class Pod {
     this.#check();
     const limit = options.outputBuffer === undefined ? this.#outputBuffer : bytesOption("outputBuffer", options.outputBuffer);
     const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
-    const req = { command, args, cwd: options.cwd, env: options.env, pty, user: options.user };
+    // A terminal's TERM, as a terminal emulator gives it (xterm.js's): unless the caller's env has one.
+    const env = pty && !(options.env && "TERM" in options.env) ? { TERM: "xterm-256color", ...options.env } : options.env;
+    const req = { command, args, cwd: options.cwd, env, pty, user: options.user };
     const host = this.#hostExec.spawn(req);
     const proc: BackendProcess = host ?? this.#backend.spawn(req);
     const runner = host ? "host" : (this.#hostExec.runnerOf?.(req) ?? "guest");

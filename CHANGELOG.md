@@ -153,6 +153,9 @@ every commit.
   wasix-lite tool's launcher passes the signals it gets to its command and ends as it does: Ctrl-C in python3.15's REPL
   is a KeyboardInterrupt (it ended the launcher, and python with it).
 
+- **SDK: a pty's `TERM`**: `pod.spawn` with `pty` sets `TERM=xterm-256color` unless `env` has one (there
+  was none in the guest's terminal, nor in the host processes its shell starts).
+
 - **Host processes: four differences from node fixed**: `node -p code -- x` had `--` in
   `process.argv` (node's options after `-e` / `-p`'s code were taken for its arguments); SIGPIPE ended a node process
   (its own `process.kill(process.pid, "SIGPIPE")`, its parent's or another process's kill), which node ignores, and the
