@@ -549,7 +549,10 @@ the same `Int32Array(2)` on a `SharedArrayBuffer` at each call:
 - From the first call on, each such delivery ends a read of stdin that waits (`fs.readSync(0,...)`, `/dev/tty`'s) with
   an error of `code` `"EINTR"` (`errno` -4, `syscall` `"read"`, `signal` the signal's name): the read that waits
   when it comes (within 50 ms), else the next one that would wait (the program had no turn to take it in yet); several
-  before a read are one `EINTR`, and a read that finds data returns it. The handler runs after, in the event loop.
+  before a read are one `EINTR`, and a read that finds data returns it. The handler runs after, in the event loop (as
+  node's, not if the loop has nothing else left then). One the program took meanwhile (Python in a computation) still
+  ends the next such read: a program reads again after an `EINTR` that left it nothing to handle, as CPython does
+  (PEP 475).
 - A signal the process has no handler for takes its default action, as before, and is not written; nor is a resize
   (SIGWINCH). Without the call nothing changes: a read that waits goes on, as node's.
 
