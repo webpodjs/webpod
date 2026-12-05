@@ -142,9 +142,9 @@ every commit.
   shares) and with `restore-memory`: up to 5 GB of garbage before it collected (in a gatsby project's install and
   build, no collection from 5 s to 217 s). The SDK now sends the engine's memory to each Worker once (the FS Worker,
   the pump Worker of the console, agent and QMP channels); the FS Worker's later attaches, `snapshot-memory` and
-  `restore-memory` leave it out and it uses the one it has (`docs/host-engine.md` §4). The page process of a pod
-  running a gatsby build peaked at 4.0 GB (median of 4 runs, at most 4.6) where it reached 6.7 (4.75–8.44 in 6 runs,
-  one ended at WebKit's 8 GB).
+  `restore-memory` leave it out and it uses the one it has (`docs/host-engine.md` §4). A gatsby project's install, dev
+  and build, 6 runs each with and without it: the page process's build peak is 4.7 GB at the median either way, and at
+  most 5.1 GB where it reached 7.7 and 8.2 GB in two of them (the second ended at WebKit's 8 GB).
 
 - **Host processes, WebKit: an emscripten build's idle threads no longer stop the page's garbage collections**: sharp's libvips threads (`@img/sharp-wasm32`) idle in their futexes' `memory.atomic.wait32`, which has no
   timeout, and on WebKit a thread blocked there keeps its heap's collection from ending: the page's GC helper threads
