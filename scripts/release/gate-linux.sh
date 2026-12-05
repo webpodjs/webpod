@@ -31,6 +31,8 @@
 #   bsnap        the published boot snapshot case: base's snapshot made again with --data 256 (webpod-build snapshot,
 #                native qemu-system-x86_64), pod-boot.spec's case in Chromium and Firefox
 #   upgrade      packages/e2e/scripts/upgrade-check: GATE_OLD's release (its assets), then this one, then GATE_OLD's
+# p9 packages/e2e/scripts/p9-timing.mjs: a base pod of GATE_OLD's release and one of this one, the guest's
+# metadata steps on /workspace, in the browsers: this one's at most 0.85 of GATE_OLD's in each
 #   sandbox      preview-sandbox.spec: deploy/webpodsandbox-top built with its versions and this one, served by wrangler
 #                dev; each version's relay with its SDK, and a vite dev server's HMR through this one
 #   smoke        scripts/release/smoke.sh, the quick start (SMOKE_PREVIEW=app: the preview on the app's origin)
@@ -41,14 +43,15 @@
 # qemu-system-x86_64; versions, toolbuild, tools-npm, upgrade, sandbox and smoke need the network.
 # <out>/status.tsv: item, result (pass, fail, skip), what it counted, its log; <out>/summary.md: the table. An e2e item's
 # WebKit run also says the most memory mappings a web process had, against vm.max_map_count (WebKit's page stops
-# for good at that limit, a large heap's GC retrying an madvise that fails).
+# for good at that limit, a large heap's GC retrying an madvise that fails), and how many copies of new files
+# (FileSystemWritableStream-*, createWritable's) it left in the item's TMPDIR.
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 assets=$(cd "${1:?usage: gate-linux.sh <assets dir> <out dir> [item...]}" && pwd)
 mkdir -p "${2:?usage: gate-linux.sh <assets dir> <out dir> [item...]}"
 out=$(cd "$2" && pwd)
 shift 2
-items=${*:-sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade sandbox smoke}
+items=${*:-sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade p9 sandbox smoke}
 browsers=${GATE_BROWSERS:-chromium firefox webkit}
 version=$(node -p "require('$assets/release.json').version")
 target=${CARGO_TARGET_DIR:-$here/target}
@@ -86,6 +89,14 @@ stage_assets() {
   ln -sfn "$stage/images/base" "$out/roots/full/images/base"
   ln -sfn "$stage/images/node-fast" "$out/roots/nf/images/base"
   staged=1
+}
+# GATE_OLD's assets in <out>/upgrade-old (stage.sh), once per out dir (upgrade-old/.assets: which assets)
+stage_old() {
+  [ "$(cat "$out/upgrade-old/.assets" 2>/dev/null)" = "$GATE_OLD $(sha256sum "$GATE_OLD/SHA256SUMS" | cut -d' ' -f1)" ] && return 0
+  log "staging GATE_OLD in $out/upgrade-old"
+  rm -rf "$out/upgrade-old"
+  sh "$e2e/scripts/upgrade-check/stage.sh" "$GATE_OLD" "$out/upgrade-old" > "$out/stage-old.log" 2>&1 || return 1
+  echo "$GATE_OLD $(sha256sum "$GATE_OLD/SHA256SUMS" | cut -d' ' -f1)" > "$out/upgrade-old/.assets"
 }
 # The e2e server serves /host-exec from the checkout: the assets' host-exec while an e2e item runs.
 swapped=
@@ -256,6 +267,10 @@ maps_watch() {
   done
 }
 
+# copies: the copies of new files WebKit's createWritable left in TMPDIR (Linux WebKit, whose quota is under 2 GiB,
+# still writes new files so), "<files> <MB>"
+copies() { find "$TMPDIR" -maxdepth 1 -name 'FileSystemWritableStream*' -type f -printf '%s\n' 2>/dev/null | awk '{ n++; s += $1 } END { printf "%d %d\n", n, s / 1048576 }'; }
+
 # e2e_run <item> <roots> [env...] -- <playwright args>: each browser, --workers=1, its traces in <item>/results-<browser>
 e2e_run() {
   name=$1 roots=$2; shift 2
@@ -270,13 +285,14 @@ e2e_run() {
   ok=1; detail=
   : > "$l/failed.txt"
   for b in $browsers; do
-    [ "$b" = webkit ] && { rm -f "$l/webkit-maps.txt"; maps_watch "$l/webkit-maps.txt" & watcher=$!; }
+    [ "$b" = webkit ] && { rm -f "$l/webkit-maps.txt"; maps_watch "$l/webkit-maps.txt" & watcher=$!; copies0=$(copies); }
     # shellcheck disable=SC2086
     env WEBPOD_E2E_POD=1 WEBPOD_E2E_ROOTS="$roots" WEBPOD_E2E_SDK="$stage/sdk" $envs sh -c 'cd "$1" && shift && npx playwright test "$@"' _ "$e2e" "$@" --project="$b" --workers=1 --output="$l/results-$b" > "$l/$b.log" 2>&1 || ok=
     detail="$detail$b: $(counts "$l/$b.log")"
     if [ -n "${watcher:-}" ]; then
       kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; watcher=
       detail="$detail, a web process's most mappings $(cat "$l/webkit-maps.txt" 2>/dev/null || echo "?") (vm.max_map_count $max_maps)"
+      c=$(copies); detail="$detail, $(( ${c%% *} - ${copies0%% *} )) createWritable copies left in TMPDIR (${c#* } MB in all)"
     fi
     detail="$detail; "
     failures "$l/$b.log" >> "$l/failed.txt"
@@ -417,12 +433,25 @@ item_upgrade() {
   [ -n "${GATE_OLD:-}" ] || { record upgrade skip "GATE_OLD (the release before: its assets) not set" ""; return; }
   stage_assets || { record upgrade fail "staging failed" "$out/stage.log"; return; }
   l=$out/upgrade; mkdir -p "$l"
-  sh "$e2e/scripts/upgrade-check/stage.sh" "$GATE_OLD" "$out/upgrade-old" > "$l/stage.log" 2>&1 || { record upgrade fail "staging GATE_OLD failed" "$l/stage.log"; return; }
+  stage_old || { record upgrade fail "staging GATE_OLD failed" "$out/stage-old.log"; return; }
   b=$(busy 4173)
   [ -z "$b" ] || { record upgrade fail "port 4173 in use" ""; return; }
   (cd "$e2e" && node scripts/upgrade-check/run.mjs --old "$out/upgrade-old" --new "$stage" --out "$l/results" --browsers "$(echo $browsers | tr ' ' ,)") > "$l/run.log" 2>&1 \
     && record upgrade pass "$(head -1 "$l/run.log" | sed 's#.*: same#same#'); $(tail -1 "$l/run.log")" "$l" \
     || record upgrade fail "$(head -1 "$l/run.log" | sed 's#.*: same#same#'); $(tail -1 "$l/run.log")" "$l"
+}
+
+item_p9() {
+  [ -n "${GATE_OLD:-}" ] || { record p9 skip "GATE_OLD (the release before: its assets) not set" ""; return; }
+  [ -f "$e2e/scripts/p9-timing.mjs" ] || { record p9 skip "the tree has no p9-timing.mjs" ""; return; }
+  stage_assets || { record p9 fail "staging failed" "$out/stage.log"; return; }
+  stage_old || { record p9 fail "staging GATE_OLD failed" "$out/stage-old.log"; return; }
+  l=$out/p9; mkdir -p "$l"
+  b=$(busy 4179)
+  [ -z "$b" ] || { record p9 fail "port 4179 in use" ""; return; }
+  (cd "$e2e" && node scripts/p9-timing.mjs --old "$out/upgrade-old" --new "$stage" --browsers "$(echo $browsers | tr ' ' ,)" --out "$l/results.json") > "$l/run.log" 2>&1 \
+    && record p9 pass "$(grep -E '^[a-z]+: ' "$l/run.log" | tr '\n' ';' | sed 's/;$//; s/;/; /g')" "$l" \
+    || record p9 fail "$(grep -E '^[a-z]+: ' "$l/run.log" | tr '\n' ';' | sed 's/;$//; s/;/; /g')" "$l"
 }
 
 item_sandbox() {
@@ -459,7 +488,7 @@ for i in $items; do
   export TMPDIR="$out/tmp/$i"
   rm -rf "$TMPDIR" && mkdir -p "$TMPDIR"
   case $i in
-    sums|versions|tree|harness|fsw|e2e|nodefast|toolbuild|loop|bsnap|upgrade|sandbox|smoke) "item_$i" ;;
+    sums|versions|tree|harness|fsw|e2e|nodefast|toolbuild|loop|bsnap|upgrade|p9|sandbox|smoke) "item_$i" ;;
     tools-local) item_tools_local ;;
     tools-npm) item_tools_npm ;;
     *) echo "unknown item $i" >&2 ;;
@@ -473,7 +502,7 @@ use_checkout_host_exec
   echo "| Item | Result | | Log |"
   echo "|---|---|---|---|"
   # in the order of the items' list
-  for i in sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade sandbox smoke; do
+  for i in sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade p9 sandbox smoke; do
     grep "^$i	" "$status" | while IFS='	' read -r item res detail lg; do printf '| %s | **%s** | %s | %s |\n' "$item" "$res" "$detail" "${lg:+\`$lg\`}"; done
   done
 } > "$out/summary.md"
