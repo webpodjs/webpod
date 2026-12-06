@@ -142,7 +142,16 @@ export function p9Link(tx, rx, o) {
   return { call, post, drain, whenDrained, pending: () => posted.length };
 }
 
-const split = (p) => p.split("/").filter((c) => c && c !== ".");
+// p's components but empty ones and "." (as p.split("/").filter(...), one array and no closure per path)
+const split = (p) => {
+  const out = [];
+  for (let s = 0, i = 0; i <= p.length; i++) {
+    if (i < p.length && p.charCodeAt(i) !== 47) continue;
+    if (i > s && !(i === s + 1 && p.charCodeAt(s) === 46)) out.push(p.slice(s, i));
+    s = i + 1;
+  }
+  return out;
+};
 const timeOf = (sec, nsec) => sec * 1000 + nsec / 1e6;
 
 export class P9Vfs {
@@ -202,6 +211,9 @@ export class P9Vfs {
     // what a tree's change drops (touched(path, true): a rename, a directory removed, each of rm -rf's), without a look
     // at every entry. Names whose entries went otherwise stay until then, or flush().
     this.below = new Map();
+    // The keys of listed and kinds (directories) by their directory's key, likewise: what unnamed(key, true) drops below
+    // a directory renamed or removed.
+    this.dirKeys = new Map();
     // Read-ahead windows: this client's changes of a file's contents by its inode (writes, truncates; the windows
     // of its other fds are dropped), and the fds with a window, oldest first, within AHEAD_BUDGET bytes.
     this.inoMut = new Map(); this.contentMut = 0; this.aheads = new Map(); this.aheadBytes = 0;
@@ -341,7 +353,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.below.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /** A fid the directory cache lets go: clunked, or once no call holds it. */
   dropDir(fid) { if (this.holds.has(fid)) this.dropped.add(fid); else this.clunk(fid); }
   hold(fid) { this.holds.set(fid, (this.holds.get(fid) ?? 0) + 1); }
@@ -355,7 +367,7 @@ export class P9Vfs {
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
    */
-  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.kinds.set(key, new Map()); this.named(key, "dir"); }
+  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.kinds.set(key, new Map()); this.noteDirKey(key); this.named(key, "dir"); }
   /** A batch's mkdir of `key` begins (makingDone when it finishes): the names made in it meanwhile are kept. */
   makingDir(key) { const m = this.making.get(key); if (m) m.n++; else this.making.set(key, { names: new Set(), n: 1 }); }
   makingDone(key) { const m = this.making.get(key); if (m && !--m.n) this.making.delete(key); }
@@ -375,12 +387,19 @@ export class P9Vfs {
     const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
     this.listed.get(dir)?.delete(name);
     this.kinds.get(dir)?.delete(name);
-    if (tree) for (const k of [...this.kinds.keys()]) if (k === key || k.startsWith(key + "/")) { this.kinds.delete(k); this.listed.delete(k); }
     this.making.get(dir)?.names.delete(name);
-    if (tree) {
-      for (const k of [...this.listed.keys()]) if (k === key || k.startsWith(key + "/")) this.listed.delete(k);
-      for (const [k, m] of this.making) if (k === key || k.startsWith(key + "/")) m.names.clear();
+    if (!tree) return;
+    this.kinds.delete(key); this.listed.delete(key);
+    if (key !== "") {
+      this.dirKeys.get(dir)?.delete(key);
+      for (const todo = [key]; todo.length; ) {
+        const k = todo.pop(), names = this.dirKeys.get(k);
+        if (!names) continue;
+        this.dirKeys.delete(k);
+        for (const n of names) { this.kinds.delete(n); this.listed.delete(n); todo.push(n); }
+      }
     }
+    if (this.making.size) for (const [k, m] of this.making) if (k === key || k.startsWith(key + "/")) m.names.clear();
   }
   /**
    * Not there, for sure: its directory was made here, or read whole (listingOf), and nothing made it since (call
@@ -402,6 +421,7 @@ export class P9Vfs {
     this.noteKey(key);
     if (this.dirs.size > this.maxDirs) { const [k, d] = this.dirs.entries().next().value; this.dirs.delete(k); this.dropDir(d.fid); }
   }
+  untouch(k) { this.stats.delete(k + "\0" + 1); this.stats.delete(k + "\0" + 0); this.dirMut.set(k, (this.dirMut.get(k) ?? 0) + 1); }
   /** Drops the stat entries of path (and its parent's: mtime, nlink); tree: also everything below. */
   touched(path, tree = false) {
     this.mut = (this.mut ?? 0) + 1;
@@ -410,7 +430,7 @@ export class P9Vfs {
     const key = this.keyOf(path);
     if (key === null) return;
     const parentKey = key.slice(0, Math.max(0, key.lastIndexOf("/")));
-    for (const k of [key, parentKey]) { this.stats.delete(k + "\0" + 1); this.stats.delete(k + "\0" + 0); this.dirMut.set(k, (this.dirMut.get(k) ?? 0) + 1); }
+    this.untouch(key); this.untouch(parentKey);
     if (tree) {
       this.mutTree++;
       const drop = (k) => {
@@ -427,6 +447,17 @@ export class P9Vfs {
         this.below.delete(k);
         for (const n of names) { this.stats.delete(n + "\0" + 1); this.stats.delete(n + "\0" + 0); drop(n); todo.push(n); }
       }
+    }
+  }
+  /** Notes key (a directory of listed and kinds) in dirKeys, with its directories up to the first one there. */
+  noteDirKey(key) {
+    for (let k = key; k !== ""; ) {
+      const i = k.lastIndexOf("/"), dir = i < 0 ? "" : k.slice(0, i);
+      let names = this.dirKeys.get(dir);
+      if (!names) this.dirKeys.set(dir, (names = new Set()));
+      else if (names.has(k)) return;
+      names.add(k);
+      k = dir;
     }
   }
   /** Notes key (an entry of stats, listings or dirs) in below, with its directories up to the first one there. */
@@ -466,15 +497,16 @@ export class P9Vfs {
    * slow: the one-phase mkdir -p, (path) => first made), readdir (path), rename (from, to). Results and errors are those
    * of the one-phase calls.
    */
-  begin(op, ...a) {
-    if (op === "stat") return this.statBegin(...a);
-    if (op === "open") return this.openBegin(...a);
-    if (op === "close") return this.closeBegin(...a);
-    if (op === "fstat") return this.fstatBegin(...a);
-    if (op === "mkdir") return this.mkdirBegin(...a);
-    if (op === "mkdirp") return this.mkdirpBegin(...a);
-    if (op === "readdir") return this.readdirBegin(...a);
-    if (op === "rename") return this.renameBegin(...a);
+  begin(op, a0, a1, a2) {
+    if (op === "stat") return this.statBegin(a0, a1);
+    if (op === "open") return this.openBegin(a0, a1, a2);
+    if (op === "close") return this.closeBegin(a0);
+    if (op === "fstat") return this.fstatBegin(a0);
+    if (op === "mkdir") return this.mkdirBegin(a0, a1);
+    if (op === "mkdirp") return this.mkdirpBegin(a0, a1, a2);
+    if (op === "readdir") return this.readdirBegin(a0);
+    if (op === "rename") return this.renameBegin(a0, a1);
+    const a = Array.prototype.slice.call(arguments, 1);
     return () => this[op](...a);
   }
   statBegin(path, follow, list = false) {
@@ -754,6 +786,7 @@ export class P9Vfs {
     const names = new Set(entries.map((e) => e[0]));
     this.listed.set(dir, names);
     this.kinds.set(dir, new Map(entries.filter((e) => e[1] === "file" || e[1] === "dir")));
+    this.noteDirKey(dir);
     this.cstats.listings = (this.cstats.listings ?? 0) + 1;
     return names;
   }
@@ -1426,7 +1459,10 @@ const fail = (code, errno) => { throw { code, errno: -errno }; };
 export class MountVfs {
   /** stdio: the vfs that owns fds 0-2 (the process's inherited stdio). */
   constructor(mounts, stdio) { this.mounts = [...mounts].sort((a, b) => b.prefix.length - a.prefix.length); this.fds = new Map(); this.nextFd = 100; if (stdio) for (let i = 0; i < 3; i++) this.fds.set(i, { v: stdio, inner: i }); }
-  find(path) { for (const m of this.mounts) if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; throw { code: "ENOENT", errno: -2 }; }
+  find(path) {
+    for (let i = 0; i < this.mounts.length; i++) { const m = this.mounts[i]; if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; }
+    throw { code: "ENOENT", errno: -2 };
+  }
   on(path, f) { path = clean(path); for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = clean(e.path); } } throw { code: "ELOOP", errno: -40 }; }
   fd(fd) { const f = this.fds.get(fd); if (!f) throw { code: "EBADF", errno: -9 }; return f; }
   stat(p, follow, list) { const t = trail(clean(p)); return t ? this.dirOf(t) : this.on(p, (v, p) => v.stat(p, follow, list)); }
@@ -1447,36 +1483,54 @@ export class MountVfs {
     if ((flags & O.ACCMODE) !== O.RDONLY) fail("EISDIR", 21);
     return open(t.base, flags & ~O.NOFOLLOW, mode);
   }
-  /** P9Vfs.begin across the mounts: a P9Escape (at begin or at finish) restarts the call one-phase. */
-  begin(op, ...a) {
-    if (op === "stat" || op === "open" || op === "mkdir" || op === "mkdirp" || op === "readdir") a[0] = clean(a[0]);
-    else if (op === "rename") { a[0] = clean(a[0]); a[1] = clean(a[1]); }
+  /**
+   * P9Vfs.begin across the mounts: a P9Escape (at begin or at finish) restarts the call one-phase. (Its arguments, three
+   * at most, as P9Vfs.begin's, and one closure for the finish: a rest array and four closures per call were most of
+   * what an fs call allocated here.)
+   */
+  begin(op, a0, a1, a2) {
+    if (op === "stat" || op === "open" || op === "mkdir" || op === "mkdirp" || op === "readdir") a0 = clean(a0);
+    else if (op === "rename") { a0 = clean(a0); a1 = clean(a1); }
     // (a trailing slash: one-phase, its checks first)
-    if ((op === "stat" || op === "open" || op === "mkdir" || op === "readdir" || op === "rename") && (trail(a[0]) || (op === "rename" && trail(a[1])))) return () => this[op](...a);
-    const two = (path, mk, retry) => {
+    if ((op === "stat" || op === "open" || op === "mkdir" || op === "readdir" || op === "rename") && (trail(a0) || (op === "rename" && trail(a1)))) return () => this.once(op, a0, a1, a2);
+    if (op === "stat" || op === "open" || op === "mkdir" || op === "mkdirp" || op === "readdir") {
       let fin;
-      try { const v = this.find(path).vfs; fin = mk(v, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; return () => retry(e.path); }
-      return () => { try { return fin(); } catch (e) { if (e instanceof P9Escape) return retry(e.path); throw e; } };
-    };
-    if (op === "stat") return two(a[0], (v, p) => (v.begin ? v.begin("stat", p, a[1]) : () => v.stat(p, a[1])), (p) => this.stat(p, a[1]));
-    if (op === "open") {
-      const reg = (v, inner) => { const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; };
-      return two(a[0], (v, p) => { const fin = v.begin ? v.begin("open", p, a[1], a[2]) : () => v.open(p, a[1], a[2]); return () => reg(v, fin()); }, (p) => this.open(p, a[1], a[2]));
+      try { fin = this.beginAt(this.find(a0).vfs, op, a0, a1, a2); } catch (e) { if (!(e instanceof P9Escape)) throw e; const p = e.path; return () => this.once(op, p, a1, a2); }
+      return () => { try { return fin(); } catch (e) { if (e instanceof P9Escape) return this.once(op, e.path, a1, a2); throw e; } };
     }
-    if (op === "mkdir") return two(a[0], (v, p) => (v.begin ? v.begin("mkdir", p, a[1]) : () => v.mkdir(p, a[1])), (p) => this.mkdir(p, a[1]));
-    if (op === "mkdirp") return two(a[0], (v, p) => (v.begin ? v.begin("mkdirp", p, a[1], a[2]) : () => a[2](p)), (p) => a[2](p));
-    if (op === "readdir") return two(a[0], (v, p) => { const fin = v.begin ? v.begin("readdir", p) : () => v.readdir(p); return () => this.withMounts(p, fin()); }, (p) => this.readdir(p));
     if (op === "rename") {
-      const va = this.find(a[0]).vfs;
-      if (va !== this.find(a[1]).vfs || !va.begin) return () => this.rename(a[0], a[1]);
-      return va.begin("rename", a[0], a[1]);
+      const va = this.find(a0).vfs;
+      if (va !== this.find(a1).vfs || !va.begin) return () => this.rename(a0, a1);
+      return va.begin("rename", a0, a1);
     }
     if (op === "close" || op === "fstat") {
-      const f = this.fd(a[0]);
-      if (op === "close") { this.fds.delete(a[0]); if (f.refs > 1) { f.refs--; return () => {}; } }
+      const f = this.fd(a0);
+      if (op === "close") { this.fds.delete(a0); if (f.refs > 1) { f.refs--; return () => {}; } }
       return f.v.begin ? f.v.begin(op, f.inner) : () => f.v[op](f.inner);
     }
+    const a = Array.prototype.slice.call(arguments, 1);
     return () => this[op](...a);
+  }
+  /** begin's stat, open, mkdir, mkdirp or readdir on the mount v: its finish. */
+  beginAt(v, op, p, a1, a2) {
+    if (op === "stat") return v.begin ? v.begin("stat", p, a1) : () => v.stat(p, a1);
+    if (op === "open") {
+      const fin = v.begin ? v.begin("open", p, a1, a2) : () => v.open(p, a1, a2);
+      return () => { const inner = fin(), fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; };
+    }
+    if (op === "mkdir") return v.begin ? v.begin("mkdir", p, a1) : () => v.mkdir(p, a1);
+    if (op === "mkdirp") return v.begin ? v.begin("mkdirp", p, a1, a2) : () => a2(p);
+    const fin = v.begin ? v.begin("readdir", p) : () => v.readdir(p);
+    return () => this.withMounts(p, fin());
+  }
+  /** begin's op in one phase (a trailing slash, an escape): stat, open, mkdir, mkdirp (its slow one), readdir, rename. */
+  once(op, p, a1, a2) {
+    if (op === "stat") return this.stat(p, a1);
+    if (op === "open") return this.open(p, a1, a2);
+    if (op === "mkdir") return this.mkdir(p, a1);
+    if (op === "mkdirp") return a2(p);
+    if (op === "readdir") return this.readdir(p);
+    return this.rename(p, a1);
   }
   drain() { for (const m of this.mounts) m.vfs.drain?.(); }
   /** cb once every mount's posted requests have their replies (P9Vfs.whenDrained); mounts without posting have none. */
@@ -1516,10 +1570,10 @@ export class MountVfs {
   seek(fd, pos) { const f = this.fd(fd); f.v.seek?.(f.inner, pos); }
   reopen(fd) { const f = this.fd(fd); return f.v.reopen ? f.v.reopen(f.inner) : null; }
   fstat(fd) { const f = this.fd(fd); return f.v.fstat(f.inner); }
-  read(fd, ...a) { const f = this.fd(fd); return f.v.read(f.inner, ...a); }
+  read(fd, buf, off, len, pos) { const f = this.fd(fd); return f.v.read(f.inner, buf, off, len, pos); }
   readAll(fd) { const f = this.fd(fd); return f.v.readAll(f.inner); }
-  write(fd, ...a) { const f = this.fd(fd); return f.v.write(f.inner, ...a); }
-  writeBehind(fd, ...a) { const f = this.fd(fd); return (f.v.writeBehind ?? f.v.write).call(f.v, f.inner, ...a); }
+  write(fd, buf, off, len, pos) { const f = this.fd(fd); return f.v.write(f.inner, buf, off, len, pos); }
+  writeBehind(fd, buf, off, len, pos) { const f = this.fd(fd); return (f.v.writeBehind ?? f.v.write).call(f.v, f.inner, buf, off, len, pos); }
   fchmod(fd, m) { const f = this.fd(fd); return f.v.fchmod(f.inner, m); }
   fchown(fd, u, g) { const f = this.fd(fd); return f.v.fchown(f.inner, u, g); }
   futimes(fd, a, m) { const f = this.fd(fd); return f.v.futimes(f.inner, a, m); }

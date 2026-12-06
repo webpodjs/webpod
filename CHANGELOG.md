@@ -30,6 +30,18 @@ every commit.
   100 ms (as on WebKit since, now on every engine for an addon with threads), from a slot the thread fills beside
   its message.
 
+### Changed
+
+- **Host processes: fewer short-lived objects on npm's thread**: a directory renamed or removed (each of
+  cacache's renames of a file into place) dropped what host-exec's 9P client knew below it by a look at every key it
+  had, an iterator step and an object each: in the last 22 s of a cold npm install of nuxt in Firefox, 45% of what npm's
+  thread allocated. Those keys are indexed by their directory now. And a 9P reply, an fs call (its two phases, a stat's
+  array, a batch's finishes), a codec chunk and a hash block allocate less: no rest array spread after another
+  argument (SpiderMonkey's baseline iterates it, an object per element), one closure for a two-phase call's finish. What
+  host-exec allocates itself on npm's thread in a warm install is a third less (12.6% of the thread's in all), and a
+  warm install of nuxt in the harness 4 to 6% faster in each browser (Linux, 4 runs: Firefox 29.8 to 28.2 s, Chromium
+  19.3 to 18.1, WebKit 21.6 to 20.8; GC of npm's heap: Firefox's nursery 1102 to 1016 ms, Chromium's 685 to 613).
+
 ## v0.3.2 (2026-12-06)
 
 The summary, the highlights and the known issues are `docs/release-notes-0.3.2.md`; going back to 0.3.0 or earlier:

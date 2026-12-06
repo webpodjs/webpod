@@ -42,7 +42,7 @@ class MD5 extends MD {
   words() { return this.h; }
   compress(dv, off) {
     const x = this.x; for (let i = 0; i < 16; i++) x[i] = dv.getUint32(off + i * 4, true);
-    let [a, b, c, d] = this.h;
+    const h0 = this.h; let a = h0[0], b = h0[1], c = h0[2], d = h0[3];
     for (let i = 0; i < 64; i++) {
       let f, g; const r = i >> 4;
       if (r === 0) { f = (b & c) | (~b & d); g = i; } else if (r === 1) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; } else if (r === 2) { f = b ^ c ^ d; g = (3 * i + 5) & 15; } else { f = c ^ (b | ~d); g = (7 * i) & 15; }
@@ -58,7 +58,7 @@ class SHA1 extends MD {
   compress(dv, off) {
     const w = this.w; for (let i = 0; i < 16; i++) w[i] = dv.getInt32(off + i * 4);
     for (let i = 16; i < 80; i++) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    let [a, b, c, d, e] = this.h;
+    const h0 = this.h; let a = h0[0], b = h0[1], c = h0[2], d = h0[3], e = h0[4];
     for (let i = 0; i < 80; i++) {
       const f = i < 20 ? (b & c) | (~b & d) : i < 40 ? b ^ c ^ d : i < 60 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d;
       const k = i < 20 ? 0x5a827999 : i < 40 ? 0x6ed9eba1 : i < 60 ? 0x8f1bbcdc : 0xca62c1d6;
@@ -75,7 +75,7 @@ class SHA256 extends MD {
   compress(dv, off) {
     const w = this.w; for (let i = 0; i < 16; i++) w[i] = dv.getInt32(off + i * 4);
     for (let i = 16; i < 64; i++) { const a = w[i - 15], b = w[i - 2]; w[i] = (((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3)) + w[i - 7] + (((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10)) + w[i - 16] | 0; }
-    let [a, b, c, d, e, f, g, h] = this.h;
+    const h0 = this.h; let a = h0[0], b = h0[1], c = h0[2], d = h0[3], e = h0[4], f = h0[5], g = h0[6], h = h0[7];
     for (let i = 0; i < 64; i++) {
       const t1 = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + ((e & f) ^ (~e & g)) + K256[i] + w[i]) | 0;
       const t2 = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
@@ -280,7 +280,7 @@ class GHash {
   block(b, o) {
     const y = this.y;
     for (let i = 0; i < 4; i++) y[i] = (y[i] ^ ((b[o + 4 * i] << 24) | (b[o + 4 * i + 1] << 16) | (b[o + 4 * i + 2] << 8) | b[o + 4 * i + 3])) >>> 0;
-    let z0 = 0, z1 = 0, z2 = 0, z3 = 0, [v0, v1, v2, v3] = this.h;
+    const h0 = this.h; let z0 = 0, z1 = 0, z2 = 0, z3 = 0, v0 = h0[0], v1 = h0[1], v2 = h0[2], v3 = h0[3];
     for (let i = 0; i < 128; i++) {
       if ((y[i >>> 5] >>> (31 - (i & 31))) & 1) { z0 ^= v0; z1 ^= v1; z2 ^= v2; z3 ^= v3; }
       const lsb = v3 & 1;

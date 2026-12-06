@@ -10,6 +10,8 @@ const hostOrigin = hostPerformance.timeOrigin;
 const hostQueueMicrotask = globalThis.queueMicrotask;
 // The realm timer of scheduleTimer, to be set in the next turn (a realm timer's id is a positive number).
 const ARMING = -1;
+// call()'s arguments when there are none, and a callback that does nothing.
+const NO_ARGS = Object.freeze([]), NOOP = () => {};
 export class Loop {
   constructor(ctx) {
     this.ctx = ctx; this.start = hostNow(); this.refs = 0; this.timerRef = false; this.timer = null; this.timerDue = 0;
@@ -30,7 +32,7 @@ export class Loop {
    * not run nextTicks in the middle of that JS. JS in a microtask runs outside any callback, where such a call would
    * be the outermost: what a binding hands over there comes from a microtask of its own (net-client.js's resume()).
    */
-  callback(fn, ...args) { return this.call(fn, args); }
+  callback(fn) { return this.call(fn, arguments.length > 1 ? Array.prototype.slice.call(arguments, 1) : NO_ARGS); }
   /**
    * callback(fn, ...args); when fn threw (an uncaught exception, handled) and again() says so, fn again at once, before
    * the tick queue: node's RunTimers and CheckImmediate go on with the round so.
@@ -44,7 +46,7 @@ export class Loop {
     // InternalCallbackScope; a binding's request or handle sets its own around its callback.
     if (!outer) this.ctx.acfFrame?.set(undefined);
     for (;;) {
-      try { r = fn(...args); break; } catch (e) { this.ctx.fatal(e, false); }
+      try { r = args.length ? Reflect.apply(fn, undefined, args) : fn(); break; } catch (e) { this.ctx.fatal(e, false); }
       if (this.exiting || !again?.()) break;
       if (!outer) this.ctx.acfFrame?.set(undefined);
     }
@@ -63,7 +65,7 @@ export class Loop {
     if (this.timer === ARMING) this.timer = this.ctx.host.setTimeout(() => this.fire(), Math.max(0, this.timerDue - this.now()));
     // Between two callbacks of a round, the ticks the microtasks queued run after all of them, then their own
     // microtasks, before the round goes on (node's processTicksAndRejections).
-    if (this.resume !== null && (this.ctx.tickInfo?.[0] || this.ctx.tickInfo?.[1])) { this.callback(() => {}); return; }
+    if (this.resume !== null && (this.ctx.tickInfo?.[0] || this.ctx.tickInfo?.[1])) { this.call(NOOP, NO_ARGS); return; }
     if (this.resume === "timers") {
       this.resume = null;
       this.runTimers(this.timersNow);
@@ -73,7 +75,7 @@ export class Loop {
     if (info && (info[0] > 0 || resumed) && this.ctx.processImmediate) {
       this.resume = null;
       this.phase = "check";
-      this.call(this.ctx.processImmediate, [], () => info[2] === 1);
+      this.call(this.ctx.processImmediate, NO_ARGS, () => info[2] === 1);
       this.phase = null;
       if (this.resume !== null) return;
     }

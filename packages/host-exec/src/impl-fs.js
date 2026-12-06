@@ -132,17 +132,18 @@ Object.assign(impls, {
       const items = batch.splice(0);
       const bs = (ctx.host.batchSizes ??= {}); const bk = items.length > 8 ? "9+" : String(items.length); bs[bk] = (bs[bk] ?? 0) + 1;
       ctx.host.fsOp = "batch";
-      const fins = items.map((it) => { try { return { fin: it.begin() }; } catch (e) { return { e }; } });
+      // (each one's finish, or what its begin threw, on the item)
+      for (let i = 0; i < items.length; i++) { const it = items[i]; try { it.fin = it.begin(); } catch (e) { it.e = e; } }
       ctx.host.fsOp = undefined;
       // Once their replies are in: at once (vfs.drain) or on a later turn (vfs.whenDrained), as libuv's thread
       // pool completes them while the loop goes on.
-      if (vfs.whenDrained) vfs.whenDrained(() => finish(items, fins)); else { vfs.drain?.(); finish(items, fins); }
+      if (vfs.whenDrained) vfs.whenDrained(() => finish(items)); else { vfs.drain?.(); finish(items); }
     };
-    const finish = (items, fins) => {
+    const finish = (items) => {
       if (ctx.loop.exiting) return;
-      items.forEach((it, i) => {
+      items.forEach((it) => {
         let result, error;
-        try { if (fins[i].e) throw fins[i].e; result = it.then(fins[i].fin()); } catch (e) { error = uvErr(e, it.syscall, it.path, it.dest); }
+        try { if (it.e) throw it.e; result = it.then(it.fin()); } catch (e) { error = uvErr(e, it.syscall, it.path, it.dest); }
         ctx.loop.refs--;
         // A settled promise is a callback too: the loop must look again once its reactions ran (they may have been
         // the last work; without this the process stays alive with nothing to wait for, as prettier with two files).
@@ -150,19 +151,24 @@ Object.assign(impls, {
         else ctx.loop.callback(() => (error ? it.req.oncomplete(error) : it.req.oncomplete(null, result)));
       });
     };
-    const batched = (req, syscall, path, dest, begin, then = (x) => x) => {
+    const same = (x) => x;
+    const batched = (req, syscall, path, dest, begin, then = same) => {
       if (req === undefined || !vfs.begin) return call(req, syscall, path, dest, () => { const fin = begin(); vfs.drain?.(); return then(fin()); });
       ctx.loop.ref();
       if (!batch.length) (ctx.host.deferIdle ?? ctx.host.defer)(flush);
       ctx.host.diagOps?.push("batch " + syscall + " " + (path === undefined ? "" : pathStr(path)));
-      const it = { req, syscall, path, dest, begin, then };
+      const it = { req, syscall, path, dest, begin, then, fin: null, e: undefined };
       batch.push(it);
       if (req === kUsePromises) return new Promise((resolve, reject) => Object.assign(it, { resolve, reject }));
     };
+    // node's stat array: dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, then the times as [sec, nsec]
+    // (straight from st, through one array of this binding's:, an array of each and a closure per stat before)
+    const sv = new Float64Array(18);
+    const nsAt = (i, ms) => { sv[i] = Math.floor(ms / 1000); sv[i + 1] = Math.round((ms % 1000) * 1e6); };
     const statFill = (st, bigint, out = bigint ? b.bigintStatValues : b.statValues, offset = 0) => {
-      const ns = (ms) => [Math.floor(ms / 1000), Math.round((ms % 1000) * 1e6)];
-      const v = [st.dev, st.mode, st.nlink, st.uid, st.gid, st.rdev, st.blksize, st.ino, st.size, st.blocks, ...ns(st.atimeMs), ...ns(st.mtimeMs), ...ns(st.ctimeMs), ...ns(st.birthtimeMs ?? st.ctimeMs)];
-      for (let i = 0; i < 18; i++) out[offset + i] = bigint ? BigInt(Math.trunc(v[i])) : v[i];
+      sv[0] = st.dev; sv[1] = st.mode; sv[2] = st.nlink; sv[3] = st.uid; sv[4] = st.gid; sv[5] = st.rdev; sv[6] = st.blksize; sv[7] = st.ino; sv[8] = st.size; sv[9] = st.blocks;
+      nsAt(10, st.atimeMs); nsAt(12, st.mtimeMs); nsAt(14, st.ctimeMs); nsAt(16, st.birthtimeMs ?? st.ctimeMs);
+      for (let i = 0; i < 18; i++) out[offset + i] = bigint ? BigInt(Math.trunc(sv[i])) : sv[i];
       return out;
     };
     // Sync calls return the shared stat array (as node); an async result is delivered later, after other
