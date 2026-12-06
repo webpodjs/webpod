@@ -950,15 +950,22 @@ Firefox 159: spawn → first render 4.95, 5.66 s on the host
 about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry
 requests and the 9P round trips are not slower), hence its `npm install`.
 
-Playwright's Firefox is a Nightly build: it captures async stacks for every page, where a release
-does so only for a page the devtools debug (`javascript.options.asyncstack_capture_debuggee_only`;
-Firefox 161.0.1 here: a chain of 50 awaits 2,000 times took 36–54 ms, 156–168 ms with that option
-off; Playwright's 159: 192–207 ms, 40–48 ms with `javascript.options.asyncstack` false).
-numbers were measured with them on, and the bench runs Firefox with them off since
-(`BENCH_FIREFOX_ASYNCSTACK=1`: on). In a host process they cost a lot of the awaits themselves
-(`packages/host-exec/test/: 560–570 awaits per ms with them, 2,400–2,600 without;
-Chromium 20,000–22,000, Playwright's WebKit 15,000–18,000, native node 15,000), but little of what
-the tools do., the machine above, Firefox 159, medians of 4 runs (`vite dev`) and of 2
+Playwright's Firefox, its own build (Juggler's), captures async stacks for every page and Worker,
+where Mozilla's builds, release and Nightly alike, do so only for a page the devtools debug
+(`javascript.options.asyncstack_capture_debuggee_only`, true in each; Firefox 161.0.1 here: a chain
+of 50 awaits 2,000 times took 36–54 ms, 156–168 ms with that option off; Playwright's 159: 192–207
+ms, 40–48 ms with `javascript.options.asyncstack` false; 200,000 awaits in a Worker: 9 ms in
+161.0.1, 6–7 ms in Nightly 164.0a1, 92–101 ms in Playwright's 159, launched by Playwright or not).
+ numbers were measured with them on, and the bench runs Firefox with them off since
+(`BENCH_FIREFOX_ASYNCSTACK=1`: on); the host-exec harness and the e2e tests run Playwright's
+Firefox as it is, which overstates Firefox's cost. In a host process they cost a lot of the awaits
+themselves (`packages/host-exec/test/: 560–570 awaits per ms with them, 2,400–2,600
+without; Chromium 20,000–22,000, Playwright's WebKit 15,000–18,000, native node 15,000), and a part
+of what the tools do: a warm `npm install` of a Nuxt app (482 packages, from npm's cache, the
+harness's project page, 4 runs) took 21.3–23.2 s in Firefox 161.0.1, 26.6–28.4 s in
+Playwright's 159 and 15.5–17.1 s in Chromium 159, each launched without Playwright; through
+Playwright 26.4–29.9 s in its Firefox and 17.5–19.2 s in Chromium (the DevTools protocol attached:
+Chromium's `new Error` is slower then)., the machine above, Firefox 159, medians of 4 runs (`vite dev`) and of 2
 (the rest), async stacks on / off; the guest's node is the same either way:
 
 | | host, in the page | host, in an execution origin |
