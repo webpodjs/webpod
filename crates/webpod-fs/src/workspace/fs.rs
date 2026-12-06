@@ -152,8 +152,10 @@ pub struct Workspace<C, L> {
     pack_gone: bool,
     /// The pack whose files a sync moves out a step at a time ([`Workspace::compact_step`]).
     compacting: Option<u32>,
-    /// The next sync looks for a pack mostly garbage (after an open, or a pack's removal).
+    /// The next periodic sync looks for a pack mostly garbage (after an open, or a pack's
+    /// removal), and whether the last sync saw a packed file go (none starts then).
     pack_check: bool,
+    pack_churn: bool,
     /// A compaction failed (a full origin): none more until the next open.
     compact_off: bool,
     dirty: BTreeSet<Ino>,
@@ -477,6 +479,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             pack_gone: false,
             compacting: None,
             pack_check: false,
+            pack_churn: false,
             compact_off: false,
             dirty: BTreeSet::new(),
             events: Vec::new(),
@@ -492,7 +495,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             } else {
                 ws.collect_packs().await
             };
-            // (the last pack too: the first sync compacts it a step at a time)
+            // (the last pack too: the first periodic syncs compact it a step at a time)
             ws.pack_check = true;
         }
         // A file that may go into a pack at its close gets no object before it.
@@ -1361,14 +1364,26 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if std::mem::take(&mut self.pack_gone) {
             self.remove_dead_packs().await;
             self.pack_check = true;
+            self.pack_churn = true;
         }
-        if std::mem::take(&mut self.pack_check) || self.compacting.is_some() {
+        Ok(())
+    }
+
+    /// [`Workspace::sync`] as the FS Worker makes it every second, then a step of a pack's
+    /// compaction ([`Workspace::compact_step`]) when one is going on or may be due, unless that
+    /// sync saw a packed file go: a guest's `rm -rf` may be removing the files a step would move.
+    /// Not at a close or a page's hide, whose sync no later one follows to log the step.
+    pub async fn periodic_sync(&mut self) -> R<()> {
+        self.sync().await?;
+        if !std::mem::take(&mut self.pack_churn) && (self.pack_check || self.compacting.is_some()) {
+            self.pack_check = false;
             self.compact_step().await;
         }
         Ok(())
     }
 
-    /// A step of a pack's compaction, at the end of a sync (docs/design/workspace-packs.md §2.1).
+    /// A step of a pack's compaction, after a periodic sync ([`Workspace::periodic_sync`];
+    /// docs/design/workspace-packs.md §2.1).
     /// A pack whose garbage (its length in storage past its header and its files' extents) is more
     /// than its files take, and at least a sixteenth of [`PACK_SIZE`], has its files moved into
     /// the pack appended to, a sixteenth of [`PACK_SIZE`] at most at each sync, one file at least
@@ -1378,10 +1393,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// pack flushed first. The pack goes once none is left in it, at the sync after the one that
     /// logged the last of them ([`Workspace::remove_dead_packs`]); until then the log has them
     /// where they were. Skipped while the origin has no room for the step's extents (twice their
-    /// size: WebKit charges a sync access handle's file the next power of two above its last byte),
-    /// and for the rest of the session after a move that failed. Until the pack appended to
-    /// kept its garbage while a file was left in it, at an open too: after a guest's `rm -rf` of
-    /// nuxt's `node_modules`, 62.5 MiB of packs, the last files another project's (11.7 now).
+    /// size, or more where their pack passes a power of two: WebKit charges a sync access handle's
+    /// file the next one above its last byte), and for the rest of the session after a move that
+    /// failed. Until the pack appended to kept its garbage while a file was left in it, at
+    /// an open too: after a guest's `rm -rf` of nuxt's `node_modules`, 62.5 MiB of packs, the
+    /// last files another project's (11.7 now).
     async fn compact_step(&mut self) {
         if self.compact_off || self.log.version() != V2 || !self.content.has_packs() {
             self.compacting = None;
@@ -1436,7 +1452,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             bytes += e.len as u64;
             step.push((ino, e));
         }
-        if !self.content.room_for(2 * bytes).await {
+        // Room: twice the step, or what the pack it goes into costs more when it passes a power of
+        // two (WebKit charges a sync access handle's file the next one above its last byte).
+        let at = match self.pack {
+            Some((p, at)) if p != n => at,
+            _ => 0,
+        };
+        let end = (at + bytes).min(self.pack_size);
+        let need = (2 * bytes).max(end.next_power_of_two() - at.max(1).next_power_of_two());
+        if !self.content.room_for(need).await {
             self.compacting = None;
             return;
         }

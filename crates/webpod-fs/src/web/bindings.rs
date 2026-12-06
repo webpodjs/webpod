@@ -850,10 +850,22 @@ impl WorkspaceFs {
         })
     }
 
-    /// Flushes contents and metadata (call periodically and before closing).
+    /// Flushes contents and metadata (before closing, at a page's hide).
     pub fn sync(&self) -> Promise {
         op!(self, self.page(), |ws| async {
             ws.sync()
+                .await
+                .map(|_| JsValue::UNDEFINED)
+                .map_err(|e| js_error(e, "sync"))
+        })
+    }
+
+    /// [`WorkspaceFs::sync`] every second, with a step of a pack's compaction when one is due
+    /// (`Workspace::periodic_sync`).
+    #[wasm_bindgen(js_name = periodicSync)]
+    pub fn periodic_sync(&self) -> Promise {
+        op!(self, self.page(), |ws| async {
+            ws.periodic_sync()
                 .await
                 .map(|_| JsValue::UNDEFINED)
                 .map_err(|e| js_error(e, "sync"))

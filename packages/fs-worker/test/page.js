@@ -1817,8 +1817,8 @@ async function packs(opfs) {
 }
 
 // A pack mostly garbage is compacted in the session, the one appended to too: A's files, then B's, go into
-// one pack; once A's are unlinked, B's move into a new one at the syncs after (8 MiB at most at each), and the old
-// one goes once the log has them there. Until then a pack with a file left in it kept all its garbage: after a
+// one pack; once A's are unlinked, B's move into a new one at the periodic syncs after (4 MiB at most at each), and
+// the old one goes once the log has them there. Until then a pack with a file left in it kept all its garbage: after a
 // guest's rm -rf of nuxt's node_modules, a 64 MiB pack whose last files were another project's.
 async function lastPack(opfs) {
   if (!opfs) return;

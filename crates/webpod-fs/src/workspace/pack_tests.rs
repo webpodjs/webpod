@@ -497,6 +497,11 @@ fn unlink(ws: &mut Ws, name: &str) {
     block_on(ws.unlink(ROOT_INO, name.as_bytes(), false)).unwrap();
 }
 
+/// The FS Worker's sync of every second.
+fn tick(ws: &mut Ws) {
+    block_on(ws.periodic_sync()).unwrap();
+}
+
 /// 1 MiB packs (opts): `b` files of 120 KiB, then `a` more, all in pack 1 (up to 8 fit).
 fn b_then_a(ws: &mut Ws, b: usize, a: usize) -> Vec<Vec<u8>> {
     let bs: Vec<Vec<u8>> = (0..b).map(|i| bytes(120 << 10, i as u8)).collect();
@@ -518,21 +523,24 @@ fn the_pack_appended_to_mostly_garbage_is_compacted_a_step_at_each_sync() {
     for i in 0..6 {
         unlink(&mut ws, &format!("a{i}"));
     }
-    // 720 KiB of garbage, 240 KiB of files: sealed, and its first file (a step is 128 KiB) moves
-    // into pack 2; the log still has it in pack 1, which stays.
-    block_on(ws.sync()).unwrap();
+    // The sync that logs the unlinks starts nothing (packed files went: an rm -rf may go on).
+    tick(&mut ws);
+    assert_eq!(pack_numbers(&ws), [1]);
+    // 720 KiB of garbage, 240 KiB of files: sealed, and its first file (a step is 64 KiB, one
+    // file at least) moves into pack 2; the log still has it in pack 1, which stays.
+    tick(&mut ws);
     assert_eq!(pack_numbers(&ws), [1, 2]);
     let crashed = close_clone(&ws);
     // The second moves at the next sync, which logs the first; the one after logs it, and pack 1
     // goes.
-    block_on(ws.sync()).unwrap();
+    tick(&mut ws);
     assert_eq!(pack_numbers(&ws), [1, 2]);
-    block_on(ws.sync()).unwrap();
+    tick(&mut ws);
     assert_eq!(pack_numbers(&ws), [2]);
     // New files go into pack 2.
     let new = bytes(3 * INLINE_MAX as usize, 99);
     put(&mut ws, "new", &new);
-    block_on(ws.sync()).unwrap();
+    tick(&mut ws);
     assert_eq!(pack_numbers(&ws), [2]);
     for crash in [false, true] {
         ws = open(close(ws, crash), PackMode::On);
@@ -550,7 +558,7 @@ fn the_pack_appended_to_mostly_garbage_is_compacted_a_step_at_each_sync() {
         assert_eq!(&read(&mut ws, &format!("b{i}")), d, "b{i}");
     }
     for _ in 0..3 {
-        block_on(ws.sync()).unwrap();
+        tick(&mut ws);
     }
     assert_eq!(pack_numbers(&ws), [3]);
     let mut ws = open(close(ws, true), PackMode::On);
@@ -574,6 +582,27 @@ fn close_clone(ws: &Ws) -> Store {
 }
 
 #[test]
+fn a_compaction_waits_for_a_periodic_sync_that_saw_no_packed_file_go() {
+    let mut ws = open(new_store(), PackMode::On);
+    b_then_a(&mut ws, 2, 6);
+    // One of a's goes before each periodic sync (an rm -rf meanwhile): no step, also once most of
+    // the pack is garbage.
+    for i in 0..6 {
+        unlink(&mut ws, &format!("a{i}"));
+        tick(&mut ws);
+        assert_eq!(pack_numbers(&ws), [1], "after a{i}");
+    }
+    // A close's or a page hide's sync makes none either: no later sync would log it.
+    for _ in 0..3 {
+        block_on(ws.sync()).unwrap();
+    }
+    assert_eq!(pack_numbers(&ws), [1]);
+    // The next periodic one starts it.
+    tick(&mut ws);
+    assert_eq!(pack_numbers(&ws), [1, 2]);
+}
+
+#[test]
 fn a_pack_with_little_garbage_is_left_as_it_is() {
     // More files than garbage: nothing moves.
     let mut ws = open(new_store(), PackMode::On);
@@ -582,7 +611,7 @@ fn a_pack_with_little_garbage_is_left_as_it_is() {
         unlink(&mut ws, &format!("a{i}"));
     }
     for _ in 0..3 {
-        block_on(ws.sync()).unwrap();
+        tick(&mut ws);
     }
     assert_eq!(pack_numbers(&ws), [1]);
     // Garbage more than the files but under a sixteenth of a pack (64 KiB): nothing moves.
@@ -595,7 +624,7 @@ fn a_pack_with_little_garbage_is_left_as_it_is() {
     unlink(&mut ws, "x");
     unlink(&mut ws, "y");
     for _ in 0..3 {
-        block_on(ws.sync()).unwrap();
+        tick(&mut ws);
     }
     assert_eq!(pack_numbers(&ws), [1]);
     put(&mut ws, "next", &small);
@@ -619,7 +648,7 @@ fn the_last_pack_mostly_garbage_past_its_last_file_is_compacted_after_an_open() 
         "the last pack, as before at an open"
     );
     for _ in 0..3 {
-        block_on(ws.sync()).unwrap();
+        tick(&mut ws);
     }
     assert_eq!(pack_numbers(&ws), [2]);
     for crash in [false, true] {
@@ -643,9 +672,10 @@ fn a_full_pack_mostly_garbage_is_compacted_in_the_session_too() {
     for i in 0..6 {
         unlink(&mut ws, &format!("f{i}"));
     }
-    // f6 and f7 move into pack 2, one at each sync; pack 1 goes at the sync after.
-    for _ in 0..3 {
-        block_on(ws.sync()).unwrap();
+    // The unlinks' sync, then f6 and f7 move into pack 2, one at each sync; pack 1 goes at the
+    // sync after.
+    for _ in 0..4 {
+        tick(&mut ws);
     }
     assert_eq!(pack_numbers(&ws), [2]);
     for crash in [false, true] {
@@ -665,17 +695,18 @@ fn no_compaction_without_room_for_it() {
         unlink(&mut ws, &format!("a{i}"));
     }
     for _ in 0..3 {
-        block_on(ws.sync()).unwrap();
+        tick(&mut ws);
     }
     // Nothing moved, the pack not sealed: the next file is appended to it.
     assert_eq!(pack_numbers(&ws), [1]);
     put(&mut ws, "next", &bytes(20 << 10, 7));
     assert_eq!(pack_numbers(&ws), [1]);
-    // With room, the next file that goes starts it.
+    // With room, the next file that goes starts it: the unlink's sync, then a step for each of
+    // the three files, then pack 1 goes.
     ws.content_mut().room = None;
     unlink(&mut ws, "a5");
-    for _ in 0..4 {
-        block_on(ws.sync()).unwrap();
+    for _ in 0..5 {
+        tick(&mut ws);
     }
     assert_eq!(pack_numbers(&ws), [2]);
     let mut ws = open(close(ws, true), PackMode::On);

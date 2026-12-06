@@ -209,7 +209,8 @@ let constrainedHint;
 const SYNC_RETRY_MAX_MS = 10000;
 
 /**
- * A store's periodic sync, every second (the workspace's, each share's): `sync()` of what `store()` returns. One at a
+ * A store's periodic sync, every second (the workspace's, each share's): `periodicSync()` of what `store()` returns,
+ * a sync and a step of a pack's compaction when one is due (a close's and a page hide's are `sync()`). One at a
  * time: a sync that takes longer than the period (a full origin, a slow disk) must not queue more of them ahead of the
  * guest's requests. After a failure the next ones wait longer, 2 s, 4 s, 8 s, then 10 s, until one succeeds: on
  * a full origin each makes the object it could not make again, a whole file's createWritable in WebKit (webpod-home's,
@@ -222,7 +223,7 @@ function periodicSync(name, store) {
     const s = store();
     if (!s || busy || performance.now() < next) return;
     busy = true;
-    s.sync().then(
+    s.periodicSync().then(
       () => {
         if (failure.text) log("info", `${name} sync: ok again`);
         failure = { text: "", at: 0 };
