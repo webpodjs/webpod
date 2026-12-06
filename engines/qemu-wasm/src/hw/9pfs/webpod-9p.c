@@ -80,9 +80,14 @@ typedef struct Webpod9p {
     uint16_t missed[256];       /* how many of its last waits missed (of 256, an average of 8) */
     uint8_t skipped[256];       /* kicks of a slow type not waited for, since the last that was */
     uint8_t kick_type;          /* 9P type of the first request a kick pushed */
-    uint8_t late_type;          /* (spin-stats) a kick whose reply was not waited for, or not */
-    double late_at;             /* long enough: since when (how much later it came: this */
-    double late_window;         /* device's thread), how long it was waited for (ms) */
+    /*
+     * (spin-stats) a kick whose reply was not waited for, or not long enough: its type, since when
+     * and how long it was waited for (ms); this device's thread takes how much later the reply
+     * came. Written by the vCPU and read without a lock: for the statistics only.
+     */
+    uint8_t late_type;
+    double late_at;
+    double late_window;
     uint32_t late_pending;
     double stats_at;
     struct { uint64_t hits, misses, skips, after[6]; double hit_ms, miss_ms, late_ms; } spin[256];
@@ -283,7 +288,8 @@ static bool wp9p_spin(Webpod9p *s, uint32_t us)
                 uint32_t head = __atomic_load_n(wp_ring_word(&s->rsp, WP_RING_HEAD),
                                                 __ATOMIC_SEQ_CST);
 
-                if (wp_ring_consumer_prepare_wait(&s->rsp)) {
+                /* (this device's thread may be asleep on the flag too: set, not cleared) */
+                if (wp_ring_consumer_announce_wait(&s->rsp)) {
                     emscripten_futex_wait(wp_ring_word(&s->rsp, WP_RING_HEAD), head, until - now);
                 }
                 now = emscripten_get_now();

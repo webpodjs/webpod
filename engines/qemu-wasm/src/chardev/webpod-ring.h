@@ -184,4 +184,16 @@ static inline bool wp_ring_consumer_prepare_wait(WpRing *r)
     return true;
 }
 
+/*
+ * Consumer: as wp_ring_consumer_prepare_wait(), for a thread that waits a moment beside the ring's
+ * own consumer, which may be asleep on the head word: sets the flag and never clears it (cleared
+ * when a message arrived, the producer could skip the wake-up the other one sleeps for; left set,
+ * it costs the producer's next push a wake-up). False means a message arrived.
+ */
+static inline bool wp_ring_consumer_announce_wait(WpRing *r)
+{
+    __atomic_store_n(wp_ring_word(r, WP_RING_CONSUMER_WAITING), 1, __ATOMIC_SEQ_CST);
+    return !wp_ring_has_messages(r);
+}
+
 #endif
