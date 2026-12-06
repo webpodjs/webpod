@@ -124,6 +124,54 @@ test("a tree's change drops every cached entry below it, and nothing else (touch
   assert.equal(read(v, d + "/a/b/c/z"), "1");
 });
 
+//: a directory renamed or removed drops what listed, kinds and making know below it (unnamed's index of their keys,
+// dirKeys; it looked at every key before), and nothing of its siblings', a name with the same prefix's (a, ab) too.
+test("rename and rmdir of a directory: listed, kinds and making below it go, nothing else's (unnamed's index)", { skip }, () => {
+  const { a: v } = lazyClients(), d = "/workspace/unnamed", k = "unnamed";
+  const deep = Array.from({ length: 24 }, (_, i) => "n" + i);
+  v.mkdir(d);
+  for (const p of ["a", "a/x", "a/x/y", "ab", "ab/x", "a-b", "b", "b/x", "c"]) v.mkdir(d + "/" + p);
+  for (let i = 0; i < deep.length; i++) v.mkdir(d + "/a/" + deep.slice(0, i + 1).join("/"));
+  const known = (key) => v.listed.has(k + "/" + key) && v.kinds.has(k + "/" + key);
+  const gone = (key) => !v.listed.has(k + "/" + key) && !v.kinds.has(k + "/" + key);
+  const kept = ["ab", "ab/x", "a-b", "b", "b/x", "c"];
+  for (const key of ["a", "a/x", "a/x/y", "a/" + deep.join("/"), ...kept]) assert.ok(known(key), key);
+  // (a batch's mkdir in flight below a, and below ab: the names made in them meanwhile)
+  v.makingDir(k + "/a/x/m"); v.named(k + "/a/x/m/q"); v.makingDir(k + "/ab/m"); v.named(k + "/ab/m/q");
+  v.rename(d + "/a", d + "/z");
+  for (const key of ["a", "a/x", "a/x/y", "a/" + deep.slice(0, 12).join("/"), "a/" + deep.join("/")]) assert.ok(gone(key), key);
+  for (const key of kept) assert.ok(known(key), key);
+  assert.equal(v.making.get(k + "/a/x/m").names.size, 0);
+  assert.deepEqual([...v.making.get(k + "/ab/m").names], ["q"]);
+  // rmdir, and a batch's rename (renameBegin)
+  v.mkdir(d + "/b/x/w");
+  v.rmdir(d + "/b/x/w");
+  assert.ok(gone("b/x/w") && known("b/x") && known("b"));
+  const fin = v.begin("rename", d + "/ab", d + "/y");
+  v.drain();
+  fin();
+  for (const key of ["ab", "ab/x"]) assert.ok(gone(key), key);
+  for (const key of ["a-b", "b", "b/x", "c"]) assert.ok(known(key), key);
+  assert.equal(v.making.get(k + "/ab/m").names.size, 0);
+  // (every key listed has is in the index, under its directories from the root's)
+  const reach = new Set();
+  for (const todo = [""]; todo.length; ) for (const n of v.dirKeys.get(todo.pop()) ?? []) { reach.add(n); todo.push(n); }
+  for (const key of v.listed.keys()) if (key) assert.ok(reach.has(key), key);
+});
+
+test("a directory renamed away and another renamed to its name: what is below the name is there", { skip }, () => {
+  const { a: v } = lazyClients(), d = "/workspace/unnamed2";
+  for (const p of [d, d + "/a", d + "/a/sub"]) v.mkdir(p);
+  v.rename(d + "/a", d + "/c");
+  for (const p of [d + "/b", d + "/b/sub"]) v.mkdir(p);
+  write(v, d + "/b/sub/f", "x");
+  v.rename(d + "/b", d + "/a");
+  // (a/sub was made here, empty: had it stayed listed, the stat would be ENOENT without a request)
+  assert.equal(v.stat(d + "/a/sub/f", true).isDir, false);
+  assert.equal(read(v, d + "/a/sub/f"), "x");
+  assert.equal(v.stat(d + "/c/sub", true).isDir, true);
+});
+
 // The transport: each reply to its request in the order they were sent, a call's too. Rings of a fake
 // server that answers one request at each pop, in order.
 const fakeRings = (serve) => {

@@ -202,6 +202,9 @@ export class P9Vfs {
     // what a tree's change drops (touched(path, true): a rename, a directory removed, each of rm -rf's), without a look
     // at every entry. Names whose entries went otherwise stay until then, or flush().
     this.below = new Map();
+    // The keys of listed and kinds (directories) by their directory's key, likewise: what unnamed(key, true) drops below
+    // a directory renamed or removed.
+    this.dirKeys = new Map();
     // Read-ahead windows: this client's changes of a file's contents by its inode (writes, truncates; the windows
     // of its other fds are dropped), and the fds with a window, oldest first, within AHEAD_BUDGET bytes.
     this.inoMut = new Map(); this.contentMut = 0; this.aheads = new Map(); this.aheadBytes = 0;
@@ -341,7 +344,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.below.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /** A fid the directory cache lets go: clunked, or once no call holds it. */
   dropDir(fid) { if (this.holds.has(fid)) this.dropped.add(fid); else this.clunk(fid); }
   hold(fid) { this.holds.set(fid, (this.holds.get(fid) ?? 0) + 1); }
@@ -355,7 +358,7 @@ export class P9Vfs {
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
    */
-  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.kinds.set(key, new Map()); this.named(key, "dir"); }
+  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.kinds.set(key, new Map()); this.noteDirKey(key); this.named(key, "dir"); }
   /** A batch's mkdir of `key` begins (makingDone when it finishes): the names made in it meanwhile are kept. */
   makingDir(key) { const m = this.making.get(key); if (m) m.n++; else this.making.set(key, { names: new Set(), n: 1 }); }
   makingDone(key) { const m = this.making.get(key); if (m && !--m.n) this.making.delete(key); }
@@ -375,12 +378,19 @@ export class P9Vfs {
     const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
     this.listed.get(dir)?.delete(name);
     this.kinds.get(dir)?.delete(name);
-    if (tree) for (const k of [...this.kinds.keys()]) if (k === key || k.startsWith(key + "/")) { this.kinds.delete(k); this.listed.delete(k); }
     this.making.get(dir)?.names.delete(name);
-    if (tree) {
-      for (const k of [...this.listed.keys()]) if (k === key || k.startsWith(key + "/")) this.listed.delete(k);
-      for (const [k, m] of this.making) if (k === key || k.startsWith(key + "/")) m.names.clear();
+    if (!tree) return;
+    this.kinds.delete(key); this.listed.delete(key);
+    if (key !== "") {
+      this.dirKeys.get(dir)?.delete(key);
+      for (const todo = [key]; todo.length; ) {
+        const k = todo.pop(), names = this.dirKeys.get(k);
+        if (!names) continue;
+        this.dirKeys.delete(k);
+        for (const n of names) { this.kinds.delete(n); this.listed.delete(n); todo.push(n); }
+      }
     }
+    if (this.making.size) for (const [k, m] of this.making) if (k === key || k.startsWith(key + "/")) m.names.clear();
   }
   /**
    * Not there, for sure: its directory was made here, or read whole (listingOf), and nothing made it since (call
@@ -427,6 +437,17 @@ export class P9Vfs {
         this.below.delete(k);
         for (const n of names) { this.stats.delete(n + "\0" + 1); this.stats.delete(n + "\0" + 0); drop(n); todo.push(n); }
       }
+    }
+  }
+  /** Notes key (a directory of listed and kinds) in dirKeys, with its directories up to the first one there. */
+  noteDirKey(key) {
+    for (let k = key; k !== ""; ) {
+      const i = k.lastIndexOf("/"), dir = i < 0 ? "" : k.slice(0, i);
+      let names = this.dirKeys.get(dir);
+      if (!names) this.dirKeys.set(dir, (names = new Set()));
+      else if (names.has(k)) return;
+      names.add(k);
+      k = dir;
     }
   }
   /** Notes key (an entry of stats, listings or dirs) in below, with its directories up to the first one there. */
@@ -754,6 +775,7 @@ export class P9Vfs {
     const names = new Set(entries.map((e) => e[0]));
     this.listed.set(dir, names);
     this.kinds.set(dir, new Map(entries.filter((e) => e[1] === "file" || e[1] === "dir")));
+    this.noteDirKey(dir);
     this.cstats.listings = (this.cstats.listings ?? 0) + 1;
     return names;
   }
