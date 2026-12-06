@@ -6,6 +6,13 @@ every commit.
 
 ## Unreleased
 
+### Fixed
+
+- **A project's own yarn 1 on the host**: a yarn 1 release that a project keeps as its `yarn-path`
+  (`yarn policies set-version`'s `.yarn/releases/yarn-1.22.19.cjs`), which the image's yarn 1 hands its commands to,
+  got no cache folder in 0.3.2: it skipped yarn's cache for root, which host processes cannot write, with two warnings
+  for `/tmp/.yarn-cache-0`. It gets `$HOME/.cache/yarn` now, as the image's yarn 1 does, when its name has its version.
+
 ## v0.3.2 (2026-12-06)
 
 The summary, the highlights and the known issues are `docs/release-notes-0.3.2.md`; going back to 0.3.0 or earlier:
