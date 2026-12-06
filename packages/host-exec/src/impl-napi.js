@@ -990,7 +990,9 @@ function napiRsThreads(ctx, threadScript) {
   // the waits of its wasm call between two slices of 100 ms and when a timed one runs out (wasm-gc.js), while this
   // thread waits there and reads no message. A thread's spawn waits for this thread; one asked for while this
   // thread was in a sync call of the addon that waited, in turn, for that thread waited for good, and this thread with
-  // it: rolldown's in Vite 8's dev server (nuxt dev in Firefox stopped at "Building server", deaf to SIGTERM).
+  // it: rolldown's in Vite 8's dev server (nuxt dev in Firefox stopped at "Building server", deaf to SIGTERM). A module
+  // that imports no wasi sched_yield (() -> i32) is not rewritten (wasm-gc.js), nor any with WEBPOD_WASM_GC=0: their
+  // threads' spawns wait for this thread's event loop, as before.
   const threads = {
     Worker, fsProxy, manager: null,
     serve() {
