@@ -55,6 +55,23 @@ version 1, and nothing else:
   pack to be written again) removes the packs no file points into any more, once the log it flushed says so, the one
   appended to too (the next file packed starts a new one):, where a guest's `rm -rf` of nuxt's `node_modules`
   left 148 MiB of packs until the next open, against 31 MiB of metadata log without packs.
+- **A pack mostly garbage, the one appended to too** (until then that one kept its garbage while a file was
+  left in it, at an open too: 62.5 MiB of packs after that `rm -rf` in Linux WebKit with packs on, the pack's last
+  files another project's, 11.7 MiB now): one whose garbage (its length in storage past its header and its files'
+  extents) is more than its files take, and at least a sixteenth of `PACK_SIZE` (4 MiB), is compacted in the
+  session, by the FS Worker's sync of every second (`Workspace::periodic_sync`; not a close's nor a page hide's,
+  which no later sync follows to log a step). The pack appended to is sealed first, new files going into a new one.
+  A sync moves 4 MiB of its files at most (one file at least) into the pack appended to, the next sync logs them
+  after that pack's flush, and the pack goes once no file is left in it, at the sync after the one that logged the
+  last of them (as above). Until then the log has every file where it was: a crash leaves the new extents
+  unreferenced, or the old pack without a file, and the open removes either. The first syncs after an open look at
+  every pack, the last one too; one pack at a time; none starts at a sync that saw a packed file go (an `rm -rf` may
+  be removing the files a step would move). Not while the origin has no room for twice a step, or what the pack it
+  goes into costs more when it passes a power of two (`estimate()`, where it tells: WebKit charges a sync access
+  handle's file the next power of two above its last byte), nor after a move that failed, until the next open. The
+  format is the same: 0.3.1 and 0.3.2 open such a store as their own. 32 MiB of files moved in 8 to 9 s, a 9P
+  request waiting 50 ms at most meanwhile in Linux WebKit and Firefox, 81 in Chromium (in one sync: 74, 215 and
+  757 ms).
 - **Where:** by default in WebKit where new files go through sync access handles (a quota of 2 GiB or more: Safari,
   iOS 26; iOS 18, without `createWritable`), where the quota is per SAH file, and in Firefox, which makes an OPFS file
   slowly. Not in WebKit with a smaller

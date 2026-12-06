@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import { test, expect, type Page } from './fixtures';
 
 // A pod open in two tabs (docs/design/workspace-fs.md §4): the second gets an in-memory data disk
@@ -22,13 +23,17 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.setTimeout(300_000);
   const pod = `e2e-tabs-${browserName}-${Date.now()}`;
+  // (none in either tab: a second tab's FS Worker threw at its sync of every second's review)
+  const errors: string[] = [];
   const a = await context.newPage();
+  a.on('pageerror', (e) => errors.push('a: ' + e.message));
   const ta = await open(a, pod);
   expect(ta.error, ta.log).toBeUndefined();
   expect(ta.storage).toEqual({ data: '', workspace: '' });
   await write(a, '/workspace/a.txt', 'from page a');
 
   const b = await context.newPage();
+  b.on('pageerror', (e) => errors.push('b: ' + e.message));
   const tb = await open(b, pod);
   expect(tb.error, tb.log).toBeUndefined();
   expect(tb.storage).toEqual({ data: 'locked', workspace: 'shared' });
@@ -63,6 +68,7 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
   // Its cwd and open file (fids from before the takeover) still work.
   expect(await sh(b, 'p=$(pgrep -x sleep); readlink /proc/$p/cwd; cat /proc/$p/fd/3; ls /proc/$p/cwd')).toBe('/workspace/d\nfrom guest b\nb.txt');
   expect(await read(b, '/workspace/c.txt')).toBe('after\n');
+  expect(errors).toEqual([]);
   await b.evaluate(() => (window as any).__pod.dispose());
   await b.close();
 
@@ -73,6 +79,40 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
   expect(tc.storage?.workspace).toBe('');
   expect(await read(c, '/workspace/c.txt')).toBe('after\n');
   expect(await sh(c, 'cat /workspace/d/b.txt')).toBe('from guest b');
+  await c.evaluate(() => (window as any).__pod.dispose());
+});
+
+// A tab that took the workspace over keeps it durable by its sync of every second ( review: a second tab's timer
+// called periodicSync, which its stand-in for the holder's workspace had not, threw, and stopped for good, also once
+// the tab held the workspace: a guest's file was in the log without its contents after a crash). The crash: the
+// renderers killed, no page hide. Chromium's renderer processes.
+test('a tab that took the workspace over syncs it every second: its guest\'s write survives a crash', async ({ context, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'chromium', 'kills the renderer processes (Chromium\'s)');
+  test.setTimeout(300_000);
+  const pod = `e2e-tabs-crash-${browserName}-${Date.now()}`;
+  const a = await context.newPage();
+  const ta = await open(a, pod);
+  expect(ta.error, ta.log).toBeUndefined();
+  const b = await context.newPage();
+  const errors: string[] = [];
+  b.on('pageerror', (e) => errors.push(e.message));
+  const tb = await open(b, pod);
+  expect(tb.error, tb.log).toBeUndefined();
+  expect(tb.storage?.workspace).toBe('shared');
+  await b.waitForTimeout(3000);
+  await a.close();
+  await expect.poll(async () => (await b.evaluate(() => (window as any).__log() as string)).includes('taken over'), { timeout: 30_000 }).toBe(true);
+  expect(await sh(b, 'echo from-guest-b > /workspace/g.txt; cat /workspace/g.txt')).toBe('from-guest-b');
+  await b.waitForTimeout(4000); // its syncs of every second
+  expect(errors).toEqual([]);
+  const crashed = new Promise((resolve) => b.once('crash', resolve));
+  execSync("pkill -9 -f -- '--type=rendere[r]' || true");
+  await crashed;
+  const c = await context.newPage();
+  const tc = await open(c, pod);
+  expect(tc.error, tc.log).toBeUndefined();
+  expect(await read(c, '/workspace/g.txt')).toBe('from-guest-b\n');
   await c.evaluate(() => (window as any).__pod.dispose());
 });
 

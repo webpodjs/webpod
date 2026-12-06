@@ -1313,3 +1313,139 @@ fn setattr_of_mode_or_owner_alone_is_an_event() {
     .unwrap();
     assert!(ws.take_events().is_empty());
 }
+
+// ---- a log whose snapshot lost most of its nodes ----
+
+/// 400 files of 12 KiB (inline, in the log) in /d, the log compacted (its snapshot holds them all),
+/// then 300 of them unlinked and the log flushed: `(ws, the files kept)`.
+fn most_of_a_snapshot_unlinked() -> (Ws, Vec<(String, Vec<u8>)>) {
+    let mut ws = fresh();
+    let d = block_on(ws.mkdir(ROOT_INO, b"d", 0o755, 1000, 1000))
+        .unwrap()
+        .ino;
+    let mut kept = Vec::new();
+    for i in 0..400 {
+        let data = vec![(i % 251) as u8; 12 << 10];
+        mkfile(&mut ws, d, &format!("f{i}"), &data);
+        if i % 4 == 0 {
+            kept.push((format!("f{i}"), data));
+        }
+    }
+    block_on(ws.compact()).unwrap();
+    for i in (0..400).filter(|i| i % 4 != 0) {
+        block_on(ws.unlink(d, format!("f{i}").as_bytes(), false)).unwrap();
+    }
+    let f0 = ws.lookup(d, b"f0").unwrap().ino;
+    block_on(ws.fsync(f0)).unwrap();
+    (ws, kept)
+}
+
+fn log_lens(ws: &mut Ws) -> [usize; 2] {
+    ws.log_files_mut().each_ref().map(|f| f.data.len())
+}
+
+fn kept_there(ws: &mut Ws, kept: &[(String, Vec<u8>)]) {
+    let d = ws.lookup(ROOT_INO, b"d").unwrap().ino;
+    assert_eq!(names(ws, d).len(), kept.len());
+    for (name, data) in kept {
+        let ino = ws.lookup(d, name.as_bytes()).unwrap().ino;
+        assert_eq!(&read_all(ws, ino), data, "{name}");
+    }
+}
+
+#[test]
+fn a_log_whose_snapshot_lost_most_of_its_nodes_is_compacted() {
+    let (mut ws, kept) = most_of_a_snapshot_unlinked();
+    let before = log_lens(&mut ws).into_iter().max().unwrap();
+    assert!(before > 4 << 20, "{before}");
+    // The unlinks' records are far less than the snapshot: before no compaction.
+    block_on(ws.sync()).unwrap();
+    let after = log_lens(&mut ws);
+    assert!(
+        after.iter().all(|&n| n < before / 3),
+        "{after:?} of {before}"
+    );
+    for crash in [false, true] {
+        ws = reopen(ws, crash);
+        kept_there(&mut ws, &kept);
+    }
+}
+
+#[test]
+fn a_crash_in_that_compaction_opens_either_log() {
+    let (mut ws, kept) = most_of_a_snapshot_unlinked();
+    // What is durable before the sync, and after its compaction.
+    let durable = |ws: &mut Ws| {
+        ws.log_files_mut().each_ref().map(|f| MemoryLogFile {
+            data: f.durable.clone(),
+            durable: f.durable.clone(),
+        })
+    };
+    let before = durable(&mut ws);
+    block_on(ws.sync()).unwrap();
+    let after = durable(&mut ws);
+    // The compaction wrote the other file and emptied the one it had.
+    let new = (0..2)
+        .find(|&i| !after[i].data.is_empty() && after[i].data != before[i].data)
+        .expect("a compacted file");
+    assert!(after[1 - new].data.is_empty());
+    let content = ws.content_mut().clone();
+    // Torn in its snapshot (before its flush): the old log, its unlinks with it. Whole, the old one
+    // not emptied yet: the new one, a later generation.
+    let half = after[new].data.len() / 2;
+    for torn in [true, false] {
+        let mut logs = before.clone();
+        let data = if torn {
+            after[new].data[..half].to_vec()
+        } else {
+            after[new].data.clone()
+        };
+        logs[new] = MemoryLogFile {
+            data: data.clone(),
+            durable: data,
+        };
+        let mut ws = block_on(Workspace::open(content.clone(), logs, opts())).unwrap();
+        kept_there(&mut ws, &kept);
+    }
+}
+
+#[test]
+fn that_compaction_without_room_leaves_the_log_as_it_was() {
+    let full = std::rc::Rc::new(Cell::new(false));
+    let refused = std::rc::Rc::new(Cell::new(0));
+    let logs = [0, 1].map(|_| NoRoomLog {
+        full: full.clone(),
+        refused: refused.clone(),
+        ..Default::default()
+    });
+    let mut ws = block_on(Workspace::open(MemoryContent::default(), logs, opts())).unwrap();
+    for i in 0..400 {
+        let a = block_on(ws.create(
+            ROOT_INO,
+            format!("f{i}").as_bytes(),
+            Kind::File,
+            0o644,
+            0,
+            0,
+            0,
+        ))
+        .unwrap();
+        block_on(ws.write(a.ino, 0, &[i as u8; 12 << 10])).unwrap();
+    }
+    block_on(ws.compact()).unwrap();
+    for i in 1..400 {
+        block_on(ws.unlink(ROOT_INO, format!("f{i}").as_bytes(), false)).unwrap();
+    }
+    full.set(true);
+    block_on(ws.sync()).unwrap();
+    assert_eq!(refused.get(), 1);
+    // The old log, durable, with the unlinks.
+    let durable = ws.log_files_mut().each_ref().map(|f| MemoryLogFile {
+        data: f.inner.durable.clone(),
+        durable: f.inner.durable.clone(),
+    });
+    let mut crashed = block_on(Workspace::open(ws.content_mut().clone(), durable, opts())).unwrap();
+    assert_eq!(names(&crashed, ROOT_INO), ["f0"]);
+    let f0 = crashed.lookup(ROOT_INO, b"f0").unwrap().ino;
+    assert_eq!(read_all(&mut crashed, f0), vec![0u8; 12 << 10]);
+}

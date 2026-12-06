@@ -8,6 +8,15 @@ every commit.
 
 ### Fixed
 
+- **Packs: a pack mostly garbage is compacted while the pod runs, the last one too**: the pack small
+  files went into last kept the bytes of every file removed from it while another file was left in it, at the next
+  open too: after a guest's `rm -rf` of nuxt's `node_modules`, with another project's files packed after them,
+  62.5 MiB of packs in Linux WebKit with packs on, 11.7 now. A pack whose garbage is more than its files take, 4 MiB
+  at least, has its files moved into a new pack, 4 MiB at each sync (a 9P request waits 50 to 80 ms at most
+  meanwhile), and goes; not while the origin has no room for it. The metadata log is compacted too once the store has
+  fewer than half the nodes of its snapshot: it kept nuxt's 31 MiB snapshot, 64 MiB of WebKit's quota. `webpod-ws`
+  after that `rm -rf`: 174 MiB on 0.3.2, 76 now (85 without packs).
+
 - **A project's own yarn 1 on the host**: a yarn 1 release that a project keeps as its `yarn-path`
   (`yarn policies set-version`'s `.yarn/releases/yarn-1.22.19.cjs`), which the image's yarn 1 hands its commands to,
   got no cache folder in 0.3.2: it skipped yarn's cache for root, which host processes cannot write, with two warnings

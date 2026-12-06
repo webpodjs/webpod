@@ -106,6 +106,10 @@ async function run() {
     await packs(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "lastpack") {
+    await lastPack(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "fullshare") {
     await fullShare(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -1358,6 +1362,7 @@ async function run() {
   await fullLog(wsPersistent);
   await storageStalls(image, wsPersistent);
   await packs(wsPersistent);
+  await lastPack(wsPersistent);
   await removals(wsPersistent);
   await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
@@ -1809,6 +1814,96 @@ async function packs(opfs) {
       { dirA, dirB, dirC, bad, codes: codes.filter(Boolean) });
     await stop(wk);
   }
+}
+
+// A pack mostly garbage is compacted in the session, the one appended to too: A's files, then B's, go into
+// one pack; once A's are unlinked, B's move into a new one at the periodic syncs after (4 MiB at most at each), and
+// the old one goes once the log has them there. Until then a pack with a file left in it kept all its garbage: after a
+// guest's rm -rf of nuxt's node_modules, a 64 MiB pack whose last files were another project's.
+async function lastPack(opfs) {
+  if (!opfs) return;
+  const pod = `e2e-lastpack-${Date.now()}`;
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const start = async () => {
+    const wk = startWorker();
+    const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, packs: true } }, (m) => m.type === "volumes" || m.type === "error");
+    const r = rings();
+    const ready = await wk.request({ type: "attach", id: "webpod-ws", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+    const ws = r.dev(0);
+    const hello = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+    return { wk, ws, ok: vol.type === "volumes" && ready.type === "ready" && hello.map((m) => m[4]).join() === "101,105" };
+  };
+  const stop = async (wk) => {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+  };
+  const A = Number(new URLSearchParams(location.search).get("a") ?? 200), B = Number(new URLSearchParams(location.search).get("b") ?? 50), size = 40000;
+  const data = (name) => Uint8Array.from({ length: size }, (_, k) => (k * 7 + name.length * 13 + name.charCodeAt(name.length - 1)) & 255);
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const names = (p, n) => Array.from({ length: n }, (_, i) => p + i);
+  // Ten files at a time, each walked, created, written whole and closed.
+  const writeFiles = async (ws, list) => {
+    const codes = [];
+    for (let i = 0; i < list.length; i += 10) {
+      const msgs = list.slice(i, i + 10).flatMap((name, k) => [p9(110, 40 * k + 1, u32(0), u32(100 + k), u16(0)),
+        p9(14, 40 * k + 2, u32(100 + k), name, u32(0o102), u32(0o644), u32(0)), p9(118, 40 * k + 3, u32(100 + k), u64(0), u32(size), data(name)), p9(120, 40 * k + 4, u32(100 + k))]);
+      codes.push(...(await exchange(ws, msgs)).map(ecode));
+    }
+    return codes;
+  };
+  const unlinkFiles = async (ws, list) => {
+    const codes = [];
+    for (let i = 0; i < list.length; i += 20) codes.push(...(await exchange(ws, list.slice(i, i + 20).map((name, k) => p9(76, 200 + k, u32(0), name, u32(0))))).map(ecode));
+    return codes;
+  };
+  const readFile = async (ws, name) => {
+    const rep = await exchange(ws, [p9(110, 2, u32(0), u32(50), u16(1), name), p9(12, 3, u32(50), u32(0)), p9(116, 4, u32(50), u64(0), u32(size + 100)), p9(120, 5, u32(50))]);
+    return rep[2][4] === 117 ? rep[2].subarray(11, 11 + new DataView(rep[2].buffer, rep[2].byteOffset).getUint32(7, true)) : new Uint8Array(0);
+  };
+  const packFiles = async () => {
+    const d = await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(pod)).getDirectoryHandle("packs");
+    const out = {};
+    for await (const [k, h] of d.entries()) out[k] = (await h.getFile()).size;
+    return out;
+  };
+  const mib = (n) => +(n / (1 << 20)).toFixed(2);
+  let { wk, ws, ok } = await start();
+  const a = names("a", A), b = names("b", B);
+  let codes = [...(await writeFiles(ws, a)), ...(await writeFiles(ws, b))];
+  await sleep(1500);
+  const before = await packFiles();
+  codes.push(...(await unlinkFiles(ws, a)));
+  // Until a single pack is left, not pack 1: a getattr of one of B's files every 10 ms meanwhile, how long each took.
+  const t0 = performance.now();
+  let after = before, slowest = 0, n = 0;
+  for (let i = 0; i < 1500; i++) {
+    const t = performance.now();
+    await exchange(ws, [p9(110, 6, u32(0), u32(60), u16(1), b[i % B]), p9(24, 7, u32(60), u64(0x7ff)), p9(120, 8, u32(60))]);
+    slowest = Math.max(slowest, performance.now() - t);
+    n++;
+    if (i % 10 === 9) {
+      after = await packFiles();
+      if (Object.keys(after).length === 1 && !("1" in after)) break;
+    }
+    await sleep(10);
+  }
+  const compactedMs = Math.round(performance.now() - t0);
+  // A new file goes into the new pack.
+  codes.push(...(await writeFiles(ws, ["c0"])));
+  await sleep(1500);
+  const last = await packFiles();
+  await stop(wk);
+  ({ wk, ws } = await start());
+  let bad = -1;
+  for (const [i, name] of [...b, "c0"].entries()) if (!sameBytes(await readFile(ws, name), data(name))) { bad = i; break; }
+  await stop(wk);
+  const total = (o) => Object.values(o).reduce((x, y) => x + y, 0);
+  timings.lastPack = { files: [A, B], beforeMiB: mib(total(before)), afterMiB: mib(total(after)), compactedMs, getattrs: n, slowestGetattrMs: Math.round(slowest) };
+  const one = Object.keys(last).length === 1 && !("1" in last);
+  check("packs: a pack mostly garbage, the one appended to, is compacted in the session: its files move into a new one, which new files go into, and it goes",
+    ok && codes.every((c) => c === 0) && bad === -1 && Object.keys(before).length === 1 && one && total(last) < total(before) / 2,
+    { before, after, last, bad, codes: codes.filter(Boolean), ...timings.lastPack });
 }
 
 // Unlinked files' objects go in the background (removeEntry took 0.7 ms in Chromium and WebKit, 6.9 ms in

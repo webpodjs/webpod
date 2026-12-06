@@ -1,5 +1,6 @@
 // End-to-end test of the FS Worker in real browsers (Playwright), the page acting as the engine.
-//   node test/browser.mjs [chromium|firefox|webkit]      (ONLY=packs: the packs part alone)
+//   node test/browser.mjs [chromium|firefox|webkit]      (ONLY=packs: the packs part alone; ONLY=lastpack
+// LASTPACK=<a>,<b>: with a and b files of 40000 bytes)
 // Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -124,7 +125,8 @@ try {
   page.on("console", (m) => console.error("[page]", m.text()));
   page.on("pageerror", (e) => console.error("[pageerror]", e.message));
   // ONLY=packs: that part alone (page.js)
-  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html${process.env.ONLY ? "?only=" + process.env.ONLY : ""}`);
+  const [la, lb] = (process.env.LASTPACK ?? "").split(",");
+  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html${process.env.ONLY ? "?only=" + process.env.ONLY : ""}${lb ? "&a=" + la + "&b=" + lb : ""}`);
   const result = await page.evaluate(() => window.result);
   for (const c of result.checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}${c.ok || c.detail === undefined ? "" : " " + JSON.stringify(c.detail)}`);
   if (result.error) console.log("ERROR", result.error);

@@ -148,6 +148,21 @@ pub(crate) async fn origin_full() -> bool {
     }
 }
 
+/// Whether the origin has room for `bytes` more by `navigator.storage.estimate()`, [`FULL_MARGIN`]
+/// to spare; true when it cannot tell, or the estimate is not what the files hold ([`large_quota`]:
+/// tens of GB there).
+pub(crate) async fn room_for(bytes: u64) -> bool {
+    if large_quota() {
+        return true;
+    }
+    match super::storage::storage_estimate().await {
+        Ok((usage, quota)) => {
+            quota == 0 || usage.saturating_add(bytes).saturating_add(FULL_MARGIN) <= quota
+        }
+        Err(_) => true,
+    }
+}
+
 /// `e`, as ENOSPC when the origin is full: WebKit's full origin fails OPFS calls with other names
 /// than `QuotaExceededError`.
 pub(crate) async fn no_space_if_full(e: Error) -> Error {
