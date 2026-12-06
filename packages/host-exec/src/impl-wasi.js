@@ -41,6 +41,7 @@ Object.assign(impls, {
         args, env: envObj, cwd: ctx.host.cwd, fs, preopens: pre,
         stdio: inFd === 0 ? wasiStdio({ stdin: ctx.host.stdinPipe(), want: ctx.host.wantStdin, write, ...types }) : { read: (buf) => vfs.read(inFd, buf, 0, buf.length, -1), write, ...types },
         sleep: (n) => (ctx.host.waitGC ?? Atomics.wait)(wait, 0, 0, Number(n) / 1e6),
+        onYield: () => { for (const f of ctx.host.wasmYields ?? []) f(); },
       });
       Object.assign(this, w.imports.wasi_snapshot_preview1);
       this._setMemory = (memory) => w.setMemory(memory);
