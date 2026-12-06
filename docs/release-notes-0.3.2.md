@@ -1,10 +1,9 @@
 # WebPod 0.3.2: release notes
 
-> DRAFT: the GitHub release's
-> summary and its known issues, against 0.3.1; everything is in `CHANGELOG.md`'s "v0.3.2" section
-> (`scripts/release/changelog.mjs`). Pods of 0.3.1 open on 0.3.2 and
-> back (0.3.1 reads packs, which Safari, iOS and Firefox now make by default; going back, host processes' npm finds
-> none of the packuments 0.3.2 kept as zstd, and fetches them again). **To go back to 0.3.0 or earlier, ship
+> DRAFT: the GitHub release's summary and its known issues,
+> against 0.3.1; everything is in `CHANGELOG.md`'s "v0.3.2" section (`scripts/release/changelog.mjs`). Pods of 0.3.1
+> open on 0.3.2 and back (0.3.1 reads packs, which Safari, iOS and Firefox now make by default; going back, host
+> processes' npm finds none of the packuments 0.3.2 kept as zstd, and fetches them again). **To go back to 0.3.0 or earlier, ship
 > `workspace: { packs: false }` first**, also when the app never set it (`docs/upgrade-0.3.md`).
 
 ## Highlights
