@@ -53,7 +53,7 @@ static void webpod_announce_ram(Notifier *notifier, void *data)
 #endif
 
 WebpodStats webpod_stats = {
-    .threshold = 1500, .version = 6, .jit_max_modules = 15000,
+    .threshold = 1500, .version = 7, .jit_max_modules = 15000,
     .region_max = WEBPOD_TB_REGIONS_DEFAULT,
 };
 

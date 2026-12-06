@@ -75,6 +75,10 @@ type DeviceSpec = {
   indirectMin?: number, // blk: smallest indirect request in bytes (engine default 64 KiB)
   vnet_hdr?: false, mac?: string, // net
   msize?: number, // 9p: virtio-9p, mount tag = id ("webpod-ws"), PDUs passed through
+  spinUs?: number, spinMaxUs?: number, // 9p: the vCPU's wait for a reply after a kick, from spinUs to spinMaxUs
+                                        // by the replies of the request's 9P type (QEMU-Wasm's spin-us, default
+                                        // 200, 0: none; spin-max-us, default 500, 0: spinUs always)
+  spinStats?: boolean, // 9p: the waits by 9P type in the engine's log every 5 s
 }
 ```
 

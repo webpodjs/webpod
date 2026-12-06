@@ -1,11 +1,11 @@
 /*
  * webpod engine statistics, in shared memory so the host can read them at any time without going
  * through QMP (the main loop may be starved). Announced once as
- * Module.onWebpodChannel({ kind: "stats", offset }). Layout v6 (little-endian):
+ * Module.onWebpodChannel({ kind: "stats", offset }). Layout v7 (little-endian):
  *
  * 0 f64 instantiate_ms time spent instantiating TB wasm modules
  *    8 i32 threshold          TCI executions before a TB is compiled (WEBPOD_JIT_THRESHOLD)
- *   12 u32 version            6
+ *   12 u32 version            7
  *   16 u64 tci_execs          TB executions in the TCI interpreter
  *   24 u64 wasm_execs         calls into TB wasm modules (one call runs every TB of a region
  *                             until it leaves the region)
@@ -42,6 +42,11 @@
  *  184 u64 jit_evicted        TB modules evicted from the JIT (instance limit or executable memory)
  *  192 u64 jit_rewarms        evicted TBs that ran again (back to TCI for half the threshold)
  *  200 u64 jit_second_chances entries kept by an eviction sweep because they ran since the last one
+ *  208 u64 p9_spin_hits       9p kicks whose reply the vCPU waited for and got (hw/9pfs/webpod-9p.c)
+ *  216 u64 p9_spin_misses     9p kicks whose reply did not come within the wait
+ *  224 u64 p9_spin_skips      9p kicks not waited for (their type's replies are slower than spin-max-us)
+ * 232 f64 p9_spin_ms time the vCPU waited for 9p replies
+ * 240 f64 p9_spin_missed_ms of which in waits that missed their reply
  *
  * Counters are updated without atomics: approximate under MTTCG.
  *
@@ -83,6 +88,11 @@ typedef struct WebpodStats {
     uint64_t jit_evicted;
     uint64_t jit_rewarms;
     uint64_t jit_second_chances;
+    uint64_t p9_spin_hits;
+    uint64_t p9_spin_misses;
+    uint64_t p9_spin_skips;
+    double p9_spin_ms;
+    double p9_spin_missed_ms;
 } WebpodStats;
 
 /* Defined in system/webpod-ram.c; weak so code linked into tools without it still builds. */

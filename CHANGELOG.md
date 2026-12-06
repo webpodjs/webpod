@@ -6,6 +6,21 @@ every commit.
 
 ## Unreleased
 
+### Changed
+
+- **9P: in Firefox the guest waits long enough for most replies**: after the guest's kick the engine's
+  9P device waited 200 µs for the reply, where Firefox's FS Worker answers in 200 to 700 µs: it missed
+  lcreate's and unlinkat's replies nearly all and read's half, each then through QEMU's main loop. The wait now
+  follows the replies of the request's 9P type, 4 times their average latency up to 500 µs, asleep on the reply ring
+  after its first 200 µs (spinning through it took a loaded page's FS Worker its CPU); a type whose replies average
+  less than 100 µs (Chromium's and WebKit's most) is waited for 200 µs as before, and one whose waits of 500 µs mostly
+  miss once in 16 kicks. In Firefox (Linux, 4 cores, a pod's one vCPU) a tree of 4,400 files took 6 % less to make,
+  14 % less to `find` and 7 % less to `rm -rf`, 20,000 reads of one byte 24 % less; in Chromium and WebKit as long as
+  before or a little less. The guest's network while its 9P is busy is as fast as before (waits of 4 times the average
+  for every type made Chromium's 4 to 8 % slower, waits of up to 1 ms Firefox's 9 %). The device's properties
+  `spin-max-us` (0: 200 µs always) and `spin-stats` (the waits by 9P type in the engine's log every 5 s) are the boot
+  message's 9p device's `spinMaxUs` and `spinStats`; the engine's stats count the waits (`p9_spin_*`, layout v7).
+
 ### Fixed
 
 - **Packs: a pack mostly garbage is compacted while the pod runs, the last one too**: the pack small
