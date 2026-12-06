@@ -212,9 +212,17 @@ every commit.
 
 - **yarn 1's `yarn install` on a terminal**: on a terminal an install asks yarnpkg.com for yarn's
   latest version, which sends no CORS headers: the net Worker answered 502, and yarn, after four tries, threw from the
-  request's callback, exit 1 about 12 s in (the guest's yarn in 0.3.1 too). The `node` and `node-fast` images set
-  `YARN_DISABLE_SELF_UPDATE_CHECK=true` in their environment, and a host process's yarn 1 gets it unless the check is
-  configured (the variable, `--disable-self-update-check`); 1.22.22 is yarn 1's last release.
+  request's callback, exit 1 about 12 s in (the guest's yarn in 0.3.1 too). The `node` and `node-fast` images turn
+  the check off in yarn 1's own settings, `/usr/local/etc/yarnrc` (`disable-self-update-check true`), which the
+  release's tree has too, for host processes' yarn 1 (yarn 1 reads `<prefix>/etc/yarnrc`, the prefix node's); 1.22.22
+  is yarn 1's last release. Not in the environment: yarn 2 and later, which yarn 1 hands a project's commands to (its
+  `yarnPath`), fail on a `YARN_` variable that is none of their settings (`Usage Error: Unrecognized or legacy
+  configuration settings found`), as they did on 0.3.2-rc.2's `YARN_DISABLE_SELF_UPDATE_CHECK=true`.
+
+- **yarn 2 and later through yarn 1 on the host**: a host process's yarn 1 got
+  `YARN_PREFERRED_CACHE_FOLDER` (its cache) also when it hands its command to a project's `yarnPath`
+  (`.yarnrc.yml`'s `yarnPath`, `.yarnrc`'s `yarn-path`), and yarn 4 failed on it (Usage Error); with that is the
+  guest's `yarn` in such a project. It gets nothing then.
 
 - **`yarnpkg` in the guest is the image's yarn 1**: the SDK ran the guest's `/usr/local/bin/yarnpkg`, yarn
   1's, as corepack's `yarnpkg.js` on the host (corepack's yarn, which it downloads).

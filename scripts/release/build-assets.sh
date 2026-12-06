@@ -77,7 +77,7 @@ if has images; then
   # their links in /usr/local/bin (corepack enable finds its install directory by them; its pnpm and pnpx shims, which
   # node and node-fast have, so that the host runs them and `corepack enable pnpm` has nothing to write), its
   # wpm, and its yarn 1 (node:22-alpine's /opt/yarn-v<YARN_VERSION>) with the images' yarn and yarnpkg, links to
-  # its bin/yarn.js.
+  # its bin/yarn.js, and their /usr/local/etc/yarnrc (yarn 1's settings: no check of its latest version).
   if [ -f "$work/node/root.erofs" ]; then
     fsck.erofs --extract="$work/node-root" --preserve-perms --no-preserve-owner "$work/node/root.erofs" > /dev/null
     r="$work/node-root/usr/local"
@@ -85,10 +85,11 @@ if has images; then
     case "$yarn" in /opt/yarn-v*/bin/yarn.js) ;; *) yarn= ;; esac
     [ -n "$yarn" ] && [ -f "$work/node-root$yarn" ] || { echo "the node image's /usr/local/bin/yarn leads to '$(readlink "$r/bin/yarn")', not to a yarn 1 bin/yarn.js it has (images/<name>/add/usr/local/bin/yarn and yarnpkg: their target names node:22-alpine's YARN_VERSION)" >&2; exit 1; }
     yarn=${yarn%/bin/yarn.js}
+    [ -f "$work/node-root/usr/local/etc/yarnrc" ] || { echo "the node image has no /usr/local/etc/yarnrc (images/<name>/add/usr/local/etc/yarnrc)" >&2; exit 1; }
     node packages/host-exec/test/npm-tree.mjs "$r/lib/node_modules/npm" /usr/local/lib/node_modules/npm \
       "$r/lib/node_modules/corepack" /usr/local/lib/node_modules/corepack \
       "$r/lib/node_modules/@webpodjs/wpm" /usr/local/lib/node_modules/@webpodjs/wpm \
-      "$work/node-root$yarn" "$yarn" \
+      "$work/node-root$yarn" "$yarn" "$work/node-root/usr/local/etc/yarnrc" /usr/local/etc/yarnrc \
       "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack "$r/bin/wpm" /usr/local/bin/wpm \
       "$r/bin/pnpm" /usr/local/bin/pnpm "$r/bin/pnpx" /usr/local/bin/pnpx "$r/bin/yarn" /usr/local/bin/yarn "$r/bin/yarnpkg" /usr/local/bin/yarnpkg \
       "$out/webpod-npm-tree-$version.bin"

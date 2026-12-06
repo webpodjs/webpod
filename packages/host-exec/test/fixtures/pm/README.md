@@ -28,7 +28,8 @@ node $F/setup.mjs yarn1 /tmp/pm-yarn1 && node test/run.mjs --project /tmp/pm-yar
   # folder warnings, a writable cache
 node $F/setup.mjs yarn1 /tmp/pm-yarn1 && node test/run.mjs --project /tmp/pm-yarn1 $F/yarn1/cmds-tree.json --with-npm
   # the same yarn 1 from the read-only tree, as the images have it (--with-npm puts.yarn1 at /opt/yarn-v<version>,
-  # /usr/local/bin/yarn and yarnpkg links to its bin/yarn.js): its node_modules and yarn.lock as native yarn 1's (tree.js)
+  # /usr/local/bin/yarn and yarnpkg links to its bin/yarn.js, and the images' /usr/local/etc/yarnrc): its node_modules
+  # and yarn.lock as native yarn 1's (tree.js)
 ```
 
 corepack's cache is `COREPACK_HOME=/workspace/home/.cache/node/corepack` (the harness's `$HOME`) on both sides: remove it

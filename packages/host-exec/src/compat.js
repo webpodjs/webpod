@@ -36,10 +36,13 @@
 //     which the read-only tree has not got writable for host processes: yarn skipped it with two warnings and took
 //     /tmp/.yarn-cache-0. Unless yarn's cache folder is configured (YARN_CACHE_FOLDER, XDG_CACHE_HOME, the command line;
 //     a .yarnrc's cache-folder wins anyway), it gets YARN_PREFERRED_CACHE_FOLDER=$HOME/.cache/yarn, any other user's.
-//     And on a terminal an install asks yarnpkg.com for yarn's latest version, which sends no CORS headers: the page's
-//     fetch failed (the net Worker's 502) and yarn, after four tries, threw from the request's callback, exit 1 after
-// about 12 s. Unless the check is configured (YARN_DISABLE_SELF_UPDATE_CHECK, the command
-//     line), it gets YARN_DISABLE_SELF_UPDATE_CHECK=true (1.22.22 is yarn 1's last release).
+//     Not when it hands its command to a yarnPath (a .yarnrc.yml's yarnPath, a .yarnrc's yarn-path; in the cwd's
+//     directories or $HOME, and YARN_IGNORE_PATH unset): that yarn runs with yarn 1's environment, and yarn 2 and later
+//     fail on a YARN_ variable that is none of their settings (Usage Error: Unrecognized or legacy configuration
+// settings found: preferredCacheFolder; heath's). Its check of yarn's latest version on a terminal
+// (yarnpkg.com sends no CORS headers: yarn threw, exit 1 about 12 s into an install) is off in the images'
+//     /usr/local/etc/yarnrc, which the tree has too: yarn 1 reads <prefix>/etc/yarnrc, the prefix node's (/usr/local),
+//     and yarn 2 and later do not.
 import { CACHE } from "./substitutes.js";
 // prisma-engine.js is a chunk, loaded when first used (lazy.js).
 import { lazy } from "./lazy.js";
@@ -361,12 +364,19 @@ export const PACKAGE_COMPAT = [
   {
     name: "yarn 1",
     test: (script) => /\/bin\/yarn\.js$/.test(script),
-    apply({ script, args, env, vfs, builtin }) {
+    apply({ script, args, cwd, env, vfs, builtin }) {
       let pj = null;
       try { pj = JSON.parse(vfs.text(script.slice(0, -"/bin/yarn.js".length) + "/package.json")); } catch {}
       if (pj?.name !== "yarn" || !/^1\./.test(pj.version ?? "")) return args;
+      // (YARN_IGNORE_PATH as yarn 1 reads it: unset, "", "false" and "0" are false)
+      if (!env.YARN_IGNORE_PATH || /^(?:false|0)$/i.test(env.YARN_IGNORE_PATH)) {
+        const dirs = [];
+        for (let d = cwd.replace(/\/$/, ""); ; d = d.slice(0, d.lastIndexOf("/"))) { dirs.push(d); if (!d) break; }
+        if (env.HOME) dirs.push(env.HOME.replace(/\/$/, ""));
+        const has = (file, re) => { try { return re.test(vfs.text(file)); } catch { return false; } };
+        if (dirs.some((d) => has(d + "/.yarnrc.yml", /^\s*yarnPath\s*:\s*\S/m) || has(d + "/.yarnrc", /^\s*"?yarn-path"?\s+\S/m))) return args;
+      }
       const set = (k) => Object.keys(env).some((e) => e.toLowerCase() === k);
-      if (!set("yarn_disable_self_update_check") && !args.some((a) => /^--disable-self-update-check(?:=|$)/.test(a))) env.YARN_DISABLE_SELF_UPDATE_CHECK = "true";
       // yarn's own configuration of its cache (rc files too) comes first; preferred-cache-folder only goes before the
       // defaults it tries.
       if (set("yarn_cache_folder") || set("yarn_preferred_cache_folder") || set("xdg_cache_home") || args.some((a) => /^--(?:preferred-)?cache-folder(?:=|$)/.test(a))) return args;

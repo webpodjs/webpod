@@ -260,10 +260,11 @@ if (projectMode) {
       pairs.push(link, "/usr/local/bin/" + b);
     }
     //... and yarn 1 as the images have it, when the project has one (test/fixtures/pm/setup.mjs's.yarn1, yarn's
-    // npm package): at /opt/yarn-v<version>, yarn and yarnpkg in /usr/local/bin links to its bin/yarn.js
+    // npm package): at /opt/yarn-v<version>, yarn and yarnpkg in /usr/local/bin links to its bin/yarn.js, and the images'
+    // /usr/local/etc/yarnrc
     if (existsSync(join(dir, ".yarn1/bin/yarn.js"))) {
       const at = "/opt/yarn-v" + JSON.parse(readFileSync(join(dir, ".yarn1/package.json"), "utf8")).version;
-      pairs.push(join(dir, ".yarn1"), at);
+      pairs.push(join(dir, ".yarn1"), at, join(root, "../../images/node/add/usr/local/etc/yarnrc"), "/usr/local/etc/yarnrc");
       for (const b of ["yarn", "yarnpkg"]) {
         const link = join(fixtureDir, "yarn1-" + b);
         rmSync(link, { force: true });

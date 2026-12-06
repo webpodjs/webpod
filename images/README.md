@@ -11,11 +11,11 @@ Each `<name>/source` pins an OCI image by digest; an optional `<name>/add/` tree
 top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node` and `node-fast`, and their `yarn` and
 `yarnpkg`: links to yarn 1's `bin/yarn.js` (`/opt/yarn-v1.22.22`), as npm and corepack link a package manager's
 bin, where node:22-alpine links `yarn` to yarn's sh launcher, five forks in the guest before its node starts (the link names the image's `YARN_VERSION`: a new digest may need another, and `scripts/release/build-assets.sh`
-fails when it leads nowhere). Optional files
+fails when it leads nowhere), and `/usr/local/etc/yarnrc`: yarn 1's own settings, no check of its latest version
+on a terminal (it threw, yarnpkg.com sending no CORS headers; not `YARN_DISABLE_SELF_UPDATE_CHECK` in `env`,
+which yarn 2 and later, a project's `yarnPath`, fail on). Optional files
 beside it: `<name>/env` (`KEY=VALUE` lines over the image's environment, `webpod-build build --env`:
-`node` and `node-fast` put wpm's `/root/.webpod/bin` and `bin-low` in `PATH`, and
-`YARN_DISABLE_SELF_UPDATE_CHECK=true` (yarn 1's check on a terminal threw, yarnpkg.com sending no CORS
-headers), and their
+`node` and `node-fast` put wpm's `/root/.webpod/bin` and `bin-low` in `PATH`, and their
 `add/etc/profile.d/webpod.sh` in a login shell's, which `/etc/profile` sets anew), `<name>/wpm`
 (the image carries wpm: `packages/host-exec/dist/wpm` at
 `/usr/local/lib/node_modules/@webpodjs/wpm`, built first with `npm run build -w @webpodjs/host-exec`)
