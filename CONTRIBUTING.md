@@ -1,31 +1,28 @@
-# Contributing
+# Contributing to webpod
 
-## Branches
+Thank you for your interest in contributing to **webpod**!
 
-- `main`: releases and milestones. Only the main project manager merges `develop` into `main`.
-- `develop`: integration branch. Group managers review and merge feature branches here.
-- `feat/<area>-<desc>`, `fix/<desc>`: one branch per agent and topic, cut from `develop`.
-- `exp/<topic>`: experiments (webpod). Adopted results go through a `feat/` branch.
+## Workflow
 
-Merges use merge commits: no squash, no history rewriting on shared branches.
+1. Fork the repository and create a branch from `main` using a descriptive prefix such as `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `perf/<topic>`, or `chore/<topic>`.
+2. Keep pull requests focused and include tests for new behavior or bug fixes.
+3. Follow the licensing boundary: `webpod` host crates and packages are Apache-2.0, while `engines/qemu-wasm` is GPL-2.0 and kept strictly decoupled via `webpod-abi`.
 
-## Commits
+## Local Checks
 
-Every commit ends with the trailer:
-
-```
-Co-authored-by: mirrorange <orange@icedeer.net>
-```
-
-## Checks
+Before opening a pull request, run the workspace checks:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 npm install && npm run build
+npm test
 ```
 
-`npm run build` includes `@webpodjs/host-exec`, which needs Node's source of its pinned version: downloaded once
-(about 50 MB, sha256 checked) into `~/.cache/webpod/node-src/`. Offline, that package is skipped with a warning
-that says how to provide the source by hand (`NODE_SRC=...`); see packages/host-exec/README.md "Build".
+`npm run build` includes `@webpodjs/host-exec`, which downloads the pinned Node.js source tarball once (about 50 MB, SHA-256 verified) into `~/.cache/webpod/node-src/`. When building offline, you can pass `NODE_SRC=/path/to/node-src` or let that package skip with a warning (see [docs/development.md](docs/development.md) for details).
+
+## Documentation
+
+- User-facing guides: `docs/guide.md` (English) and `docs/guide.zh-CN.md` (Chinese).
+- Developer documentation: `docs/development.md` (English) and `docs/development.zh-CN.md` (Chinese).

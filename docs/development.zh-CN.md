@@ -1,0 +1,149 @@
+# webpod 开发文档
+
+[English](development.md) | [简体中文](development.zh-CN.md)
+
+本文档面向希望从源码构建 `webpod`、参与 Rust 运行时或 TypeScript SDK 开发、构建自定义容器镜像或打包 WebAssembly CLI 工具的开发者。
+
+---
+
+## 1. 系统架构概览
+
+`webpod` 通过精简的共享内存 ABI（`crates/webpod-abi`）将 GPL 许可的 CPU 仿真引擎与 Apache-2.0 许可的宿主运行时解耦。所有重负载 I/O 均在独立 Web Worker 中执行，Worker 之间通过 `SharedArrayBuffer` 上的无锁 SPSC 环形队列通信：
+
+```
+主线程（@webpodjs/sdk、@webpodjs/react）
+  ├── Engine Worker（engines/qemu-wasm，GPL-2.0）
+  │     └── x86-64 Linux Guest + 容器内 webpod-agent（virtio-serial / vsock）
+  ├── FS Worker（crates/webpod-fs-wasm + packages/fs-worker）
+  │     └── EROFS 按块懒加载缓存、OPFS/IDB 数据盘、9P /workspace 服务、快照
+  ├── Net Worker（crates/webpod-net-wasm + packages/net-worker）
+  │     └── smoltcp TCP/IP 协议栈、Fake-IP DNS、TLS 拦截、fetch/CORS/中继路由
+  ├── Host Exec Workers（packages/host-exec，可选独立执行源）
+  │     └── 在浏览器原生 JS/Wasm 引擎上直接执行 Node.js 与 WASI/WASIX 工具
+  └── Preview Service Worker
+        └── 将预览 iframe 的 HTTP 请求路由至容器或宿主进程监听的 TCP 端口
+```
+
+更多底层协议与设计文档位于 `docs/`：
+- [共享内存 ABI 与环形队列](abi.md)
+- [宿主 ↔ 引擎通信协议](host-engine.md)
+- [容器内 Agent 协议](agent-protocol.md)
+- [存储与快照机制](storage.md)（以及 `docs/design/` 下的工作区文件系统、打包、快照与 OPFS 配额设计）
+- [Host Exec 内部实现](host-exec.md) 与 [WASIX-lite 设计](design/wasix-lite.md)
+- [L4 中继协议](relay-protocol.md) 与 [CORS 代理协议](cors-proxy-protocol.md)
+
+---
+
+## 2. 仓库目录说明
+
+### Rust Workspace（`crates/`）
+
+- `webpod-abi`：引擎与宿主之间的共享内存环形队列和设备通道 ABI。
+- `webpod-virtio`：virtio-blk、virtio-net、virtio-9p、virtio-console 后端实现。
+- `webpod-fs` / `webpod-fs-wasm`：EROFS 分块读取、OPFS/IDB 块存储、9P 工作区服务、快照管理及其 `wasm-bindgen` 封装。
+- `webpod-net` / `webpod-net-wasm`：基于 `smoltcp` 的 TCP/IP 栈、DNS 转发与 Fake-IP、TLS 拦截、HTTP/WebSocket 出口及其 `wasm-bindgen` 封装。
+- `webpod-host`：宿主侧编排库。
+- `webpod-agent` / `webpod-agent-proto`：静态 musl 编译的容器内 Agent（进程管理、PTY、文件同步、inotify 重放、host-exec shim）及其帧协议。
+- `webpod-relay` / `webpod-relay-proto`：自托管 L4 TCP/UDP 中继服务端与协议定义。
+- `webpod-cors-proxy`：参考 HTTP CORS 代理二进制程序。
+- `webpod-build`：将 OCI 容器镜像转换为分块 EROFS webpod 镜像的命令行工具。
+
+### TypeScript Monorepo（`packages/`）
+
+- `@webpodjs/abi`：TypeScript 版共享内存环形队列实现。
+- `@webpodjs/sdk`：核心 `Pod` API、执行源桥接、预览 Service Worker、`wpm` 客户端。
+- `@webpodjs/fs-worker` / `@webpodjs/net-worker`：封装 Rust Wasm 产物的 Web Worker 入口。
+- `@webpodjs/host-exec`：宿主 Node.js 运行时、WASI/WASIX 执行器及生态兼容层。
+- `@webpodjs/vite-plugin`：Vite 开发/预览中间件（COOP/COEP 响应头、静态资源托管、`virtual:webpod`）。
+- `@webpodjs/react`：React 组件套件（`PodProvider`、`PodTerminal`、`PodPreview`、`PodFileTree`）。
+- `packages/e2e`：基于 Playwright 的端到端测试套件。
+
+### 其他目录
+
+- `engines/qemu-wasm`：QEMU-Wasm 构建脚本、补丁与引擎 Worker（GPL-2.0）。
+- `edge/cloudflare`：基于 Cloudflare Workers + Durable Objects 的边缘 L4 中继。
+- `images/`：`base`、`node`、`node-fast`、`python` 内置镜像定义与构建脚本（`images/build.sh`）。
+- `scripts/`：发布打包脚本（`scripts/release/`）、Wasm 工具构建配方（`scripts/tools/`）及编译器构建脚本（`scripts/oxc-wasip1/`、`scripts/typescript-wasip1/`）。
+- `examples/`：`mini-ide` 与 `agent-sandbox` 完整示例。
+
+---
+
+## 3. 开发环境依赖
+
+| 工具 | 用途 |
+|---|---|
+| Rust（`1.85+`，edition 2024，见 `rust-toolchain.toml`） | 编译 `crates/` 下所有 Rust 项目 |
+| `wasm32-unknown-unknown` 目标 + `wasm-bindgen-cli` | 构建 `fs-worker` 与 `net-worker` 的 Wasm 产物 |
+| 支持 `wasm32` 目标的 `clang` | 编译 `net-worker` 及可选的 `host-exec` Wasm 编解码器 |
+| Node.js `22+` 与 npm | 构建 TypeScript 工作区与运行单元测试/E2E 测试 |
+| `mkfs.erofs >= 1.7` 与 Docker/Podman | 构建容器镜像（`images/build.sh`） |
+| Emscripten SDK（emsdk） | 仅在需要从源码重新编译 `engines/qemu-wasm` 时需要 |
+
+---
+
+## 4. 从源码构建
+
+### 构建 Rust Crates 与 Wasm Workers
+
+```sh
+# 运行所有 Rust 单元测试
+cargo test --workspace
+
+# 构建 FS Worker 与 Net Worker 的 Wasm 包
+sh packages/fs-worker/build.sh
+sh packages/net-worker/build.sh
+```
+
+### 构建 TypeScript 包
+
+```sh
+npm install
+npm run build
+```
+
+> **关于 `@webpodjs/host-exec`**：构建该包需要下载固定版本的 Node.js 源码压缩包（约 50 MB，带 SHA-256 校验，仅首次下载并缓存至 `~/.cache/webpod/node-src/`）。离线环境下可通过环境变量 `NODE_SRC=/path/to/node-src` 手动指定，或允许构建跳过该包。详见 `packages/host-exec/README.md`。
+
+### 构建内置镜像
+
+```sh
+images/build.sh base
+images/build.sh node
+images/build.sh node-fast
+images/build.sh python
+```
+
+镜像产物会输出到 `dist/images/<name>/`。使用 `webpod-build` 转换任意自定义 OCI 镜像的方法请参阅 `images/README.md`。
+
+### 构建 QEMU-Wasm 引擎（可选）
+
+日常开发可直接解压对应版本的预编译引擎压缩包 `webpod-engine-qemu-wasm-<version>.tar.zst`。如需从源码编译引擎（包含精简 Linux 内核、内置 `webpod-agent` 的 initramfs 及 QEMU-Wasm 补丁），请参考 `engines/qemu-wasm/README.md`。
+
+---
+
+## 5. 测试与代码检查
+
+### 格式检查、静态分析与单元测试
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+npm test
+```
+
+### Host-Exec 与端到端测试
+
+- **Host-Exec 测试**：`packages/host-exec` 包含覆盖 Node.js API、网络及 WASI/WASIX 行为的单元测试与浏览器测试，详见 `packages/host-exec/README.md`。
+- **浏览器 E2E 测试**：`packages/e2e` 使用 Playwright 在 Chromium、Firefox 和 WebKit 上运行端到端测试，详见 `packages/e2e/README.md`。
+
+---
+
+## 6. 构建 Wasm 命令行工具包
+
+`scripts/tools/` 目录维护了 `@webpodjs/tool-*` 系列工具包（`git`、`ripgrep`、`jq`、`sqlite`、`coreutils`、`curl`、`cpython`、`pyodide`、`postgres`、`valkey`、`php`、`duckdb`、`pandoc`）的可复现构建配方。每个配方均从上游源码编译至 `wasm32-wasip1` 或 `wasix-lite`，附带开源许可与源码清单，并与原生二进制进行一致性验证。详见 `scripts/tools/README.md`。
+
+---
+
+## 7. 版本发布
+
+所有 npm 包、仿真引擎与内置镜像共享统一版本号，发布与打包流程由 `scripts/release/` 管理，详见 [docs/release.md](release.md)。

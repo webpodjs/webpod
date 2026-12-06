@@ -1,0 +1,149 @@
+# webpod Developer Guide
+
+[English](development.md) | [简体中文](development.zh-CN.md)
+
+This guide is for contributors and developers building `webpod` from source, extending its Rust runtime or TypeScript SDK, creating custom images, or packaging WebAssembly CLI tools.
+
+---
+
+## 1. Architecture Overview
+
+`webpod` separates the GPL CPU emulation engine from the Apache-2.0 host runtime behind a minimal shared-memory ABI (`crates/webpod-abi`). Heavy I/O runs off the main thread in dedicated Web Workers communicating over lock-free SPSC ring buffers in `SharedArrayBuffer`:
+
+```
+Main Thread (@webpodjs/sdk, @webpodjs/react)
+  ├── Engine Worker (engines/qemu-wasm, GPL-2.0)
+  │     └── x86-64 Linux guest + webpod-agent (virtio-serial / vsock)
+  ├── FS Worker (crates/webpod-fs-wasm + packages/fs-worker)
+  │     └── EROFS lazy chunk cache, OPFS/IDB data disk, 9P /workspace, snapshots
+  ├── Net Worker (crates/webpod-net-wasm + packages/net-worker)
+  │     └── smoltcp TCP/IP stack, fake-IP DNS, TLS MITM, fetch/CORS/relay router
+  ├── Host Exec Workers (packages/host-exec, optional execution origin)
+  │     └── Native browser JS/Wasm execution for Node.js & WASI/WASIX tools
+  └── Preview Service Worker
+        └── Routes preview iframe HTTP requests into guest/host TCP ports
+```
+
+Key design documents in `docs/`:
+- [ABI & Ring Buffers](abi.md)
+- [Host ↔ Engine Protocol](host-engine.md)
+- [Guest Agent Protocol](agent-protocol.md)
+- [Storage & Snapshots](storage.md) (plus `docs/design/workspace-fs.md`, `docs/design/workspace-packs.md`, `docs/design/snapshot.md`, `docs/design/opfs-quota.md`)
+- [Host Exec Internals](host-exec.md) & [WASIX-lite Design](design/wasix-lite.md)
+- [Relay Protocol](relay-protocol.md) & [CORS Proxy Protocol](cors-proxy-protocol.md)
+
+---
+
+## 2. Repository Structure
+
+### Rust Workspace (`crates/`)
+
+- `webpod-abi`: Shared-memory ring buffer & virtio/channel ABI definitions.
+- `webpod-virtio`: virtio-blk, virtio-net, virtio-9p, virtio-console backends.
+- `webpod-fs` / `webpod-fs-wasm`: Chunked EROFS reader, OPFS/IDB block store, 9P workspace server, snapshot manager, and its `wasm-bindgen` wrapper.
+- `webpod-net` / `webpod-net-wasm`: `smoltcp` TCP/IP stack, DNS forwarder/fake-IP, TLS interception, HTTP/WS egress, and its `wasm-bindgen` wrapper.
+- `webpod-host`: Host-side orchestration crate.
+- `webpod-agent` / `webpod-agent-proto`: Static musl in-guest agent (process spawning, PTY, file sync, inotify replay, host-exec shim) and its framed wire protocol.
+- `webpod-relay` / `webpod-relay-proto`: Self-hosted L4 TCP/UDP relay server and protocol.
+- `webpod-cors-proxy`: Reference HTTP CORS proxy binary.
+- `webpod-build`: CLI for converting OCI container images into chunked EROFS webpod images.
+
+### TypeScript Monorepo (`packages/`)
+
+- `@webpodjs/abi`: TypeScript implementation of the shared-memory ring buffer.
+- `@webpodjs/sdk`: Core `Pod` API, execution origin bridge, preview worker, `wpm` client.
+- `@webpodjs/fs-worker` / `@webpodjs/net-worker`: Web Worker entrypoints wrapping the Rust Wasm builds.
+- `@webpodjs/host-exec`: Host Node.js runtime, WASI/WASIX runner, and compatibility layer.
+- `@webpodjs/vite-plugin`: Vite dev/preview middleware (COOP/COEP headers, asset serving, `virtual:webpod`).
+- `@webpodjs/react`: React components (`PodProvider`, `PodTerminal`, `PodPreview`, `PodFileTree`).
+- `packages/e2e`: Playwright end-to-end test suite.
+
+### Other Directories
+
+- `engines/qemu-wasm`: QEMU-Wasm build scripts, patches, and engine Worker (GPL-2.0).
+- `edge/cloudflare`: Cloudflare Workers + Durable Objects L4 relay.
+- `images/`: Definitions and build script (`images/build.sh`) for `base`, `node`, `node-fast`, and `python`.
+- `scripts/`: Release packaging (`scripts/release/`), Wasm CLI tool recipes (`scripts/tools/`), and compiler builds (`scripts/oxc-wasip1/`, `scripts/typescript-wasip1/`).
+- `examples/`: `mini-ide` and `agent-sandbox`.
+
+---
+
+## 3. Toolchain Prerequisites
+
+| Tool | Purpose |
+|---|---|
+| Rust (`1.85+`, edition 2024; see `rust-toolchain.toml`) | Building all crates in `crates/` |
+| `wasm32-unknown-unknown` target + `wasm-bindgen-cli` | Building `fs-worker` and `net-worker` Wasm modules |
+| `clang` with `wasm32` target support | Building `net-worker` (C/ring/TLS) and optional `host-exec` Wasm codecs |
+| Node.js `22+` & npm | Building TypeScript workspaces and running unit/E2E tests |
+| `mkfs.erofs >= 1.7` & Docker/Podman | Building container images (`images/build.sh`) |
+| Emscripten SDK (emsdk) | Only needed when rebuilding `engines/qemu-wasm` |
+
+---
+
+## 4. Building from Source
+
+### Rust Crates & Wasm Workers
+
+```sh
+# Check and test all Rust crates
+cargo test --workspace
+
+# Build the FS and Net Worker Wasm bundles
+sh packages/fs-worker/build.sh
+sh packages/net-worker/build.sh
+```
+
+### TypeScript Packages
+
+```sh
+npm install
+npm run build
+```
+
+> **Note on `@webpodjs/host-exec`**: Building `host-exec` requires the pinned Node.js source archive (downloaded once into `~/.cache/webpod/node-src/`, ~50 MB, SHA-256 verified). In offline environments, set `NODE_SRC=/path/to/node-src` or allow the build to skip `@webpodjs/host-exec` with a warning. See `packages/host-exec/README.md` for details.
+
+### Building Images
+
+```sh
+images/build.sh base
+images/build.sh node
+images/build.sh node-fast
+images/build.sh python
+```
+
+Output artifacts are placed under `dist/images/<name>/`. See `images/README.md` for custom OCI image builds using `webpod-build`.
+
+### Building the QEMU-Wasm Engine (Optional)
+
+Most contributors can unpack a prebuilt `webpod-engine-qemu-wasm-<version>.tar.zst` release asset. To build the engine from source (including the Linux kernel, initramfs with `webpod-agent`, and QEMU-Wasm patches), follow `engines/qemu-wasm/README.md`.
+
+---
+
+## 5. Testing & Quality Checks
+
+### Formatting, Linting & Unit Tests
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+npm test
+```
+
+### Running Host-Exec & End-to-End Tests
+
+- **Host-exec suite**: `packages/host-exec` includes unit and browser tests covering Node.js APIs, networking, and WASI/WASIX execution. See `packages/host-exec/README.md`.
+- **Browser E2E suite**: `packages/e2e` runs Playwright tests across Chromium, Firefox, and WebKit against built engine/image assets. See `packages/e2e/README.md`.
+
+---
+
+## 6. Building Wasm CLI Tool Packages
+
+The `scripts/tools/` directory contains reproducible build recipes for `@webpodjs/tool-*` packages (`git`, `ripgrep`, `jq`, `sqlite`, `coreutils`, `curl`, `cpython`, `pyodide`, `postgres`, `valkey`, `php`, `duckdb`, `pandoc`). Each recipe compiles upstream sources to `wasm32-wasip1` or `wasix-lite`, packages licenses and source manifests, and verifies behavior against a native build. See `scripts/tools/README.md`.
+
+---
+
+## 7. Releases
+
+All packages, the engine, and built-in images share a single version number managed by the scripts in `scripts/release/`. See [docs/release.md](release.md) for the release checklist and asset packaging steps.

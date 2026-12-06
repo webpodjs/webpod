@@ -1,34 +1,129 @@
 # webpod
 
-Linux containers in the browser, written in Rust. An open-source, high-compatibility alternative to
-container2wasm and WebContainers.
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-Start with [docs/quickstart.md](docs/quickstart.md) (a pod in a Vite app) and
-[docs/deploy.md](docs/deploy.md); [docs/host-exec.md](docs/host-exec.md) runs node and npm on the
-browser's own engine (experimental), and [docs/tools.md](docs/tools.md) installs command-line tools
-built for WebAssembly (git, ripgrep, jq, SQLite, Python, PostgreSQL,...). See
-[] for the background and architecture, and
-[CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
+**Open-source Linux containers in the browser, built with Rust and TypeScript.**
 
-## Layout
+`webpod` runs unmodified x86-64 Linux container images directly inside a browser tab. It combines a pluggable WebAssembly CPU emulation engine with a Rust-powered host runtime (networking, OPFS/IndexedDB storage, lazy EROFS images, snapshots, and a shared `/workspace`), plus an optional high-speed host execution layer for Node.js and WebAssembly CLI tools.
 
-| Path | Content |
+## Highlights
+
+- **Real Linux containers in the browser**: Boot Alpine, Node.js, Python, or custom OCI images (`webpod-build`) with full process, PTY, signal, and filesystem semantics via an in-guest Rust agent.
+- **Fast Node.js & CLI tools (`hostExec` & `wpm`)**: Run `node`, `npm`, `pnpm`, `yarn`, and WebAssembly CLI tools (`git`, `ripgrep`, `jq`, `sqlite3`, Python/Pyodide, PostgreSQL, Valkey, PHP, DuckDB, `pandoc`) directly on the browser's JavaScript/Wasm engine while sharing the pod's filesystem, network, and ports.
+- **Persistent storage & fast boots**: Lazy HTTP Range loading for EROFS root images, chunked OPFS/IndexedDB data disks, live shared `/workspace` with cross-tab coordination, and boot/memory snapshots for multi-second warm starts.
+- **Complete browser networking & live previews**: Rust (`smoltcp`) TCP/IP stack in a Web Worker with transparent HTTP(S) via `fetch()`, WebSockets, per-pod CA, optional CORS proxy and L4 relay (self-hosted or Cloudflare), and isolated iframe previews (`pod.net.expose`).
+- **Developer-ready SDK**: `@webpodjs/sdk`, `@webpodjs/vite-plugin`, and `@webpodjs/react` (`PodProvider`, `PodTerminal`, `PodPreview`, `PodFileTree`).
+
+## Quick Start
+
+### 1. Install packages and assets
+
+Download the prebuilt engine and `node-fast` (or `node`) image from a release, or build them from source (see [Developer Guide](docs/development.md)):
+
+```sh
+npm install @webpodjs/sdk @webpodjs/vite-plugin @webpodjs/react @webpodjs/fs-worker @webpodjs/net-worker @xterm/xterm
+```
+
+### 2. Configure Vite
+
+`webpod` requires Cross-Origin Isolation (`COOP`/`COEP`) for `SharedArrayBuffer`. `@webpodjs/vite-plugin` configures the required headers and serves the engine and image assets automatically:
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import webpod from "@webpodjs/vite-plugin";
+
+export default defineConfig({
+  plugins: [
+    react(),
+    webpod({
+      engine: "/path/to/engine-dist",
+      images: { node: "/path/to/images/node" },
+    }),
+  ],
+});
+```
+
+### 3. Boot a pod
+
+```jsx
+// src/App.jsx
+import "@xterm/xterm/css/xterm.css";
+import { bootPod, preview } from "virtual:webpod";
+import { PodPreview, PodProvider, PodTerminal } from "@webpodjs/react";
+
+const server =
+  "require('http').createServer((req, res) => res.end('Hello from webpod!')).listen(3000)";
+
+export default function App() {
+  return (
+    <PodProvider
+      boot={async () => {
+        const pod = await bootPod({ image: "node", id: "quickstart" });
+        pod.spawn("node", ["-e", server]);
+        return pod;
+      }}
+      preview={preview}
+      fallback={<p>Booting pod…</p>}
+    >
+      <div style={{ height: 320 }}>
+        <PodTerminal />
+      </div>
+      <div style={{ height: 240 }}>
+        <PodPreview port={3000} />
+      </div>
+    </PodProvider>
+  );
+}
+```
+
+Or use the SDK directly without React:
+
+```js
+import { bootPod, preview } from "virtual:webpod";
+
+const pod = await bootPod({ image: "node" });
+const { stdout } = await pod.exec("node", ["-e", "console.log(6 * 7)"]);
+console.log(stdout); // "42\n"
+
+await pod.fs.writeFile("/workspace/hello.txt", "Hello, webpod!");
+const previewUrl = await pod.net.expose(3000, preview);
+```
+
+## Documentation
+
+| Document | English | 简体中文 |
+|---|---|---|
+| **User Guide** | [docs/guide.md](docs/guide.md) | [docs/guide.zh-CN.md](docs/guide.zh-CN.md) |
+| **Developer Guide** | [docs/development.md](docs/development.md) | [docs/development.zh-CN.md](docs/development.zh-CN.md) |
+| **Quick Start** | [docs/quickstart.md](docs/quickstart.md) | — |
+| **Deployment & Isolation** | [docs/deploy.md](docs/deploy.md) | — |
+| **Host Execution (Fast Node.js)** | [docs/host-exec.md](docs/host-exec.md) | — |
+| **WebAssembly CLI Tools (`wpm`)** | [docs/tools.md](docs/tools.md) | — |
+| **Storage & Snapshots** | [docs/storage.md](docs/storage.md) | — |
+| **Contributing** | [CONTRIBUTING.md](CONTRIBUTING.md) | — |
+
+## Repository Layout
+
+| Path | Description |
 |---|---|
-| `crates/webpod-abi` | Engine <-> host ABI |
+| `crates/webpod-abi` | Engine ↔ host shared-memory ABI and lock-free ring buffers |
 | `crates/webpod-virtio` | virtio device backends |
-| `crates/webpod-net` | Browser network stack and egress routing |
-| `crates/webpod-fs` | OPFS / IndexedDB storage, lazy images, snapshots |
-| `crates/webpod-host` | wasm-bindgen entry, Worker orchestration |
-| `crates/webpod-agent` | In-guest agent |
-| `crates/webpod-relay-proto`, `crates/webpod-relay` | Relay protocol and self-hosted relay |
-| `crates/webpod-cors-proxy` | Reference CORS proxy |
-| `crates/webpod-build` | OCI -> webpod image CLI |
-| `engines/qemu-wasm` | GPL emulation engine, distributed separately |
-| `packages/` | TypeScript packages: `@webpodjs/sdk`, `@webpodjs/vite-plugin`, `@webpodjs/react`, the FS and net Workers |
-| `examples/` | Example apps (mini IDE, agent sandbox) |
-| `images/` | Built-in image definitions |
-| `bench/` | Benchmarks |
+| `crates/webpod-net`, `crates/webpod-net-wasm` | Browser TCP/IP stack (`smoltcp`), DNS, TLS MITM, and egress routing |
+| `crates/webpod-fs`, `crates/webpod-fs-wasm` | OPFS/IndexedDB storage, lazy EROFS images, workspace 9P server, snapshots |
+| `crates/webpod-host` | `wasm-bindgen` entry and Worker orchestration |
+| `crates/webpod-agent`, `crates/webpod-agent-proto` | In-guest agent and framed control protocol |
+| `crates/webpod-relay`, `crates/webpod-relay-proto` | Self-hosted L4 relay and multiplexing protocol |
+| `crates/webpod-cors-proxy` | Reference CORS proxy implementation |
+| `crates/webpod-build` | CLI to convert OCI images into chunked webpod images |
+| `engines/qemu-wasm` | Pluggable QEMU-Wasm emulation engine (GPL-2.0, distributed separately) |
+| `packages/` | TypeScript packages: `@webpodjs/sdk`, `@webpodjs/vite-plugin`, `@webpodjs/react`, `@webpodjs/host-exec`, `@webpodjs/abi`, FS & Net Workers |
+| `edge/cloudflare` | Cloudflare Workers / Durable Objects L4 relay |
+| `images/` | Built-in container image definitions (`base`, `node`, `node-fast`, `python`) |
+| `examples/` | Complete example apps (`mini-ide`, `agent-sandbox`) |
 
 ## License
 
-Apache-2.0, except `engines/qemu-wasm` (GPL-2.0, distributed separately).
+- All `webpod` host runtime crates, TypeScript packages, tools, and documentation are licensed under **Apache-2.0** (see [LICENSE](LICENSE)).
+- `engines/qemu-wasm` is licensed under **GPL-2.0** and distributed separately across the ABI boundary.
