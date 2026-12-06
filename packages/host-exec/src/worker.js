@@ -1212,6 +1212,10 @@ async function boot(m) {
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
   // A substitute's wasm with its waits sliced, on WebKit (wasm-gc.js; null: as it is).
   host.gcWaits = isWebKit ? gcWaits : null;
+  // The same on every engine (impl-napi.js: a napi-rs substitute's with threads), and what the process's wasi
+  // sched_yield calls (impl-wasi.js; their thread spawns, napiRsThreads' serve).
+  host.sliceWaits = gcWaits;
+  host.wasmYields = new Set();
   // (the bindings' engine checks: a socket's data copied on WebKit only, impl-net.js)
   host.webkit = isWebKit;
 

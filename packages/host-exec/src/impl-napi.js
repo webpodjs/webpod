@@ -288,10 +288,11 @@ impls.process_methods = (ctx, b, ref) => {
 // A compiled WebAssembly.Module for a file, shared by the processes of the page (ctx.host.wasmModule: the
 // controller keeps the Modules it is given and hands them to the processes it starts), keyed by path, size
 // and mtime. Without it, every process compiles the 13-16 MB addons again.
-function wasmModuleOf(ctx, path, read, tag = "", hook = null) {
+function wasmModuleOf(ctx, path, read, tag = "", hook = null, sliced = false) {
   // On WebKit with its waits sliced (worker.js host.gcWaits; WEBPOD_WASM_GC=0: as it is), hook: the import called
-  // between two slices if not wasi's sched_yield (an emscripten module's, impl-worker.js emHook).
-  const gc = ctx.host.env.WEBPOD_WASM_GC !== "0" ? ctx.host.gcWaits : null;
+  // between two slices if not wasi's sched_yield (an emscripten module's, impl-worker.js emHook). sliced: on every engine
+  // (a napi-rs substitute's with threads: its main thread serves their thread spawns between two slices).
+  const gc = ctx.host.env.WEBPOD_WASM_GC !== "0" ? ctx.host.gcWaits ?? (sliced ? ctx.host.sliceWaits : null) : null;
   const compile = () => {
     const bytes = read(), sliced = gc?.(bytes, hook);
     // A rewrite this engine does not take (a wasm-gc.js bug): the module as it is, as without the rewrite.
@@ -604,7 +605,7 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
     src = src.replace(init, (m, head, body, end) => head + " for (const n of Object.keys(__napiInstance.exports).filter((n) => n.startsWith(\"__napi_register__\")).sort((a, b) => a.slice(a.lastIndexOf(\"_\") + 1) - b.slice(b.lastIndexOf(\"_\") + 1))) __napiInstance.exports[n]();" + "\n".repeat(body.split("\n").length - 1) + end);
     src += "\nObject.assign(module.exports, __napiModule.exports);\n";
   }
-  const moduleOf = (p, read) => (fix?.wasm ? wasmModuleOf(ctx, p, () => fix.wasm(read()), fix.tag) : wasmModuleOf(ctx, p, read));
+  const moduleOf = (p, read) => (fix?.wasm ? wasmModuleOf(ctx, p, () => fix.wasm(read()), fix.tag, null, !nodeThreads) : wasmModuleOf(ctx, p, read, "", null, !nodeThreads));
   const threadsReq = /require\((["'])node:worker_threads\1\)/, wasiReq = /require\((["'])node:wasi\1\)/;
   const hook = /worker\.onmessage = \(\{ data \}\) => \{\s*__wasmCreateOnMessageForFsProxy\(__nodeFs\)\(data\);?\s*\};?/;
   if (!threadsReq.test(src)) throw unexpected("no node:worker_threads");
@@ -629,8 +630,9 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   // createFsProxy(import_lib); oxc-parser's and @astrojs/compiler-binding's threads have no file system).
   const fsProxy = /\bfs = createFsProxy\(([\w$]+)\)/g;
   if ((threadScript.match(fsProxy)?.length ?? 0) > 1) throw unexpected("more than one fs = createFsProxy(...) in its thread script");
-  threadScript = threadScript.replace(fsProxy, (m, memfs) => "fs = (" + threadFsProxy + ")(" + memfs + ")");
+  threadScript = threadScript.replace(fsProxy, (m, memfs) => "fs = (" + threadFsProxy + ")(" + memfs + ")") + SPAWN_SLOT;
   const threads = napiRsThreads(ctx, threadScript);
+  ctx.host.wasmYields?.add(threads.serve);
   threads.wasi = wasi;
   globalThis[key] = threads;
   threads.module = moduleOf;
@@ -642,6 +644,8 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
     src = src.replaceAll("__nodeFs.readFileSync(__wasmFilePath)", "__webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath))");
     // Threads loaded ahead (NAPI_THREADS_AHEAD), in the pool of its thread manager (emnapi's), once the addon is loaded.
     if (ahead) src += "\n;try { __webpod_threads.preload(typeof __getWasiThreadManager === \"function\" ? __getWasiThreadManager() : __napiModule.PThread); } catch {}\n";
+    // Its thread manager (emnapi's), whose threadSpawn napiRsThreads' serve calls.
+    if (!nodeThreads) src += "\n;try { __webpod_threads.manager = typeof __getWasiThreadManager === \"function\" ? __getWasiThreadManager() : __napiModule.PThread; } catch {}\n";
     src = "const __webpod_threads = globalThis[Symbol.for(\"webpod.napi-rs.threads\")];" + src;
     const exports = compilePatched(ctx, Module, path, src);
     // The loader stamps its target on the exports; the package's own loader stamps the native one it asked for.
@@ -837,9 +841,35 @@ function napiRsNodeWorker(ctx) {
   };
 }
 
+// Appended to a thread's script: its thread spawns (emnapi's spawn-thread message to the process's main thread, which
+// makes or takes a Worker for the new thread while this thread waits in Atomics.wait for its tid) also in its slot of
+// shared memory, which the main thread made with the thread and sent with its first message (napiRsThreads): [0] the
+// pending spawn's number (0: none), [1] its startArg, [2] its errorOrTid (the result's address). The main thread takes
+// it from there (napiRsThreads' serve) while it waits in the addon's wasm and reads no message; the message, which
+// carries the number, then finds it taken.
+const SPAWN_SLOT = `
+;{
+  let slot = null, spawns = 0;
+  const post = globalThis.postMessage;
+  addEventListener("message", (e) => { const s = e.data && e.data.__webpodSpawnSlot; if (s) slot = new Uint32Array(s); });
+  globalThis.postMessage = function (m, transfer) {
+    const x = m && m.__emnapi__;
+    if (slot && x && x.type === "spawn-thread" && x.payload) {
+      m.__webpodSpawn = ++spawns;
+      Atomics.store(slot, 1, x.payload.startArg >>> 0);
+      Atomics.store(slot, 2, x.payload.errorOrTid >>> 0);
+      Atomics.store(slot, 0, spawns);
+    }
+    return post.call(globalThis, m, transfer);
+  };
+}
+`;
+
 // What the napi-rs loader takes from node:worker_threads: Worker, with node's event API over a Web Worker.
 function napiRsThreads(ctx, threadScript) {
   let nextId = 0;
+  // The threads, each with its spawn slot (SPAWN_SLOT).
+  const slotted = new Set();
   class Worker {
     constructor() {
       this.threadId = ++nextId;
@@ -847,6 +877,8 @@ function napiRsThreads(ctx, threadScript) {
       this.refd = false;
       this.load = threadLoad(ctx);
       this.w = ctx.host.threadWorker(threadScript);
+      this.spawnSlot = new Uint32Array(new SharedArrayBuffer(12));
+      slotted.add(this);
       const dbg = ctx.host.env.WEBPOD_NAPI_DEBUG ? (...a) => ctx.host.write(2, "[napi thread " + this.threadId + "] " + a.join(" ") + "\n") : null;
       this.dbg = dbg;
       dbg?.("created");
@@ -854,6 +886,9 @@ function napiRsThreads(ctx, threadScript) {
       this.w.onmessage = (e) => {
         this.dbg?.("message", JSON.stringify(e.data?.__emnapi__?.type ?? (e.data?.__fs__ ? "fs " + e.data.__fs__.type : Object.keys(e.data ?? {}))));
         if (e.data && e.data.__fs__) { this.__webpodFsProxy?.(e); return; }
+        // A thread spawn that serve made already (this thread waited in wasm then): its message is dropped.
+        const spawn = e.data?.__webpodSpawn;
+        if (spawn && Atomics.compareExchange(this.spawnSlot, 0, spawn, 0) !== spawn) return;
         ctx.loop.callback(() => { this.emit("message", e.data); this.load.got(e.data); });
       };
       this.w.onerror = (e) => { e.preventDefault?.(); ctx.loop.callback(() => { this.emit("error", e.error ?? new Error(e.message ?? "worker error")); this.load.done(); }); };
@@ -865,12 +900,18 @@ function napiRsThreads(ctx, threadScript) {
     off(type, f) { const l = this.listeners.get(type); if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } return this; }
     removeListener(type, f) { return this.off(type, f); }
     emit(type, ...a) { for (const f of [...(this.listeners.get(type) ?? [])]) f(...a); }
-    postMessage(m, transfer) { this.dbg?.("post", JSON.stringify(m?.__emnapi__?.type ?? Object.keys(m ?? {}))); this.load.sent(m); this.w.postMessage(m, transfer); }
+    postMessage(m, transfer) {
+      this.dbg?.("post", JSON.stringify(m?.__emnapi__?.type ?? Object.keys(m ?? {})));
+      this.load.sent(m);
+      // (its spawn slot with the first: emnapi's load)
+      if (!this.slotSent && m && typeof m === "object") { this.slotSent = true; m.__webpodSpawnSlot = this.spawnSlot.buffer; }
+      this.w.postMessage(m, transfer);
+    }
     // A pool thread does not keep the process alive (node: unref'd workers); a busy one is waited for by the
     // addon's own promise / threadsafe-function refs.
     ref() { if (!this.refd) { this.refd = true; ctx.loop.ref(); } }
     unref() { if (this.refd) { this.refd = false; ctx.loop.unref(); } }
-    terminate() { this.unref(); this.load.done(); this.w.terminate(); ctx.loop.later?.(() => this.emit("exit", 1)); return Promise.resolve(1); }
+    terminate() { slotted.delete(this); this.unref(); this.load.done(); this.w.terminate(); ctx.loop.later?.(() => this.emit("exit", 1)); return Promise.resolve(1); }
   }
   // The threads' file system calls (threadFsProxy's), served by this process's fs module. A result goes back in the
   // thread's buffer, as @napi-rs/wasm-runtime's createOnMessage writes it (status, type, size, then the payload: JSON
@@ -944,7 +985,26 @@ function napiRsThreads(ctx, threadScript) {
       answer(sab, ...r);
     };
   };
-  return { Worker, fsProxy };
+  // The thread spawns the threads asked for in their slots, made now by the addon's thread manager (emnapi's threadSpawn,
+  // as their messages' handler would; manager: set by the loader, loadNapiRs): from the addon's wasi sched_yield, which
+  // the waits of its wasm call between two slices of 100 ms and when a timed one runs out (wasm-gc.js), while this
+  // thread waits there and reads no message. A thread's spawn waits for this thread; one asked for while this
+  // thread was in a sync call of the addon that waited, in turn, for that thread waited for good, and this thread with
+  // it: rolldown's in Vite 8's dev server (nuxt dev in Firefox stopped at "Building server", deaf to SIGTERM).
+  const threads = {
+    Worker, fsProxy, manager: null,
+    serve() {
+      const spawn = threads.manager?.threadSpawn;
+      if (typeof spawn !== "function") return;
+      for (const t of slotted) {
+        const s = t.spawnSlot, n = Atomics.load(s, 0);
+        if (n === 0 || Atomics.compareExchange(s, 0, n, 0) !== n) continue;
+        spawn(Atomics.load(s, 1), Atomics.load(s, 2));
+        ctx.host.trace?.("napi-rs", "thread " + t.threadId + "'s thread spawn made in a wasm wait");
+      }
+    },
+  };
+  return threads;
 }
 
 // The thread script's fs (its WASI's): @napi-rs/wasm-runtime's createFsProxy(memfs), whose results the thread revives

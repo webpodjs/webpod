@@ -59,6 +59,7 @@ function join(dir, p) {
  *   of one that is a file (as o.fs.fstat's; null: none) }. wait is optional (stdin then always counts as readable); pipe
  * is "unknown" by default (wasmtime's: p1 has no FIFO; node's uvwasi says "socket").
  * @param {(ns: bigint) => void} [o.sleep] blocks the thread (Atomics.wait in a Worker)
+ * @param {() => void} [o.onYield] called by sched_yield (impl-wasi.js: a napi-rs substitute's thread spawns)
  * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" alone, and
  * o.cwd as $PWD: p1 has no current directory, wasi-libc starts at "/"; with "." preopened too it takes an absolute path
  * for one below "." (both are "" to it))
@@ -395,7 +396,7 @@ export function createWasi(o) {
     proc_raise: (sig) => (o.hooks?.raise ? o.hooks.raise(sig) : E.NOSYS),
     // Through a private buffer: getRandomValues rejects views of shared memory (wasi-threads).
     random_get: (p, n) => { for (let i = 0; i < n; i += 65536) { const b = new Uint8Array(Math.min(n - i, 65536)); webCrypto.getRandomValues(b); u8().set(b, p + i); } },
-    sched_yield: () => {},
+    sched_yield: () => { o.onYield?.(); },
     sock_accept: (...a) => (o.hooks?.sock_accept ? o.hooks.sock_accept(...a) : E.NOSYS),
     sock_recv: (...a) => (o.hooks?.sock_recv ? o.hooks.sock_recv(...a) : E.NOSYS),
     sock_send: (...a) => (o.hooks?.sock_send ? o.hooks.sock_send(...a) : E.NOSYS),
