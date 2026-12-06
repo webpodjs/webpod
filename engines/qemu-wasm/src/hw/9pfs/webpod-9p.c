@@ -20,14 +20,16 @@
  * their reply took, twice the wait for one that did not), and a wait of 4 times that, for their
  * tail, from spin-us (default 200 µs, 0: no wait at all) to spin-max-us (default 500 µs: with
  * 1 ms, the BQL the wait holds cost the guest's network 9 % of its throughput in Firefox while its
- * 9P was busy); a type whose waits of spin-max-us mostly miss is waited for once in 16 kicks only,
- * until they get their replies again (a type with a slow one now and then is waited for on). The
- * FS Worker answers most requests in 50-150 µs in Chromium and WebKit, but in 200-700 µs in
- * Firefox, where a wait of 200 µs missed lcreate's and unlinkat's replies nearly all and read's
- * half, each then through the main loop; with waits of up to 500 µs 1-2 % of its getattr's and
- * read's miss, and its lcreate's and unlinkat's (0.5-1 ms) are waited for once in 16 kicks.
- * spin-max-us=0: a wait of spin-us for every request. spin-stats=1 logs the waits by 9P
- * type every 5 s (their counts, times and how much later the replies they missed came).
+ * 9P was busy); a type whose replies average less than half of spin-us is waited for spin-us,
+ * which they mostly get (with 4 times theirs, Chromium's guest network lost 4-8 % while its 9P was
+ * busy), and one whose waits of spin-max-us mostly miss once in 16 kicks only, until they get
+ * their replies again (a type with a slow one now and then is waited for on). The FS Worker
+ * answers most requests in 50-150 µs in Chromium and WebKit, but in 200-700 µs in Firefox,
+ * where a wait of 200 µs missed lcreate's and unlinkat's replies nearly all and read's half, each
+ * then through the main loop; with waits of up to 500 µs 1-2 % of its getattr's and read's miss,
+ * and its lcreate's and unlinkat's (0.5-1 ms) are waited for once in 16 kicks. spin-max-us=0: a
+ * wait of spin-us for every request. spin-stats=1 logs the waits by 9P type every 5 s
+ * (their counts, times and how much later the replies they missed came).
  *
  * Snapshots: requests in flight live in the host's FS Worker and in this device, neither of which
  * a snapshot can carry. While the VM is stopped the device takes no new request from the
@@ -338,10 +340,10 @@ static uint32_t wp9p_spin_window(Webpod9p *s)
 {
     uint32_t w = 4 * s->est_us[s->kick_type];
 
-    if (!s->spin_max_us || s->spin_max_us <= s->spin_us) {
-        return s->spin_us;
+    if (!s->spin_max_us || s->spin_max_us <= s->spin_us || w < 2 * s->spin_us) {
+        return s->spin_us; /* (also a type whose replies average less than half of spin-us) */
     }
-    w = w < s->spin_us ? s->spin_us : w > s->spin_max_us ? s->spin_max_us : w;
+    w = w > s->spin_max_us ? s->spin_max_us : w;
     if (w == s->spin_max_us && s->missed[s->kick_type] > 128) {
         /*
          * A slow type: most of its waits of spin-max-us missed. Waited for once in 16 kicks, which

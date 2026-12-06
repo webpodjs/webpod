@@ -190,13 +190,15 @@ meanwhile: through the main loop a request took 0.85 to 1.6 ms from the guest. H
 it waits follows the replies of the request's 9P type: 4 times their average latency,
 from `spin-us` (a device property, default 200 µs, 0: not at all) to `spin-max-us` (default
 500 µs, 0: `spin-us` always), spinning for `spin-us` at most and asleep on the reply ring after
-that; a type whose waits of `spin-max-us` mostly miss is waited for once in 16 kicks. Firefox's
-FS Worker answers in 200 to 700 µs, where a wait of 200 µs missed lcreate's and unlinkat's
-replies nearly all (the guest's tree rm -rf 8 % faster with these waits, dd bs=1 22 %; with
-waits of 1 ms its network lost 9 % while its 9P was busy); Chromium and WebKit answer most in 50
-to 150 µs and wait as before. `spin-stats=1` logs the waits by 9P type every 5 s; the stats
-count them (`p9_spin_*`). The boot message's 9p device takes them as `spinUs`, `spinMaxUs`,
-`spinStats` (`host/qemu-args.js`). Its vmstate is that of QEMU's `virtio-9p` (same name), which
+that; a type whose replies average less than half of `spin-us` is waited for `spin-us`, and one
+whose waits of `spin-max-us` mostly miss once in 16 kicks. Firefox's FS Worker answers in 200 to
+700 µs, where a wait of 200 µs missed lcreate's and unlinkat's replies nearly all (with these
+waits the guest made and removed a tree of files 6 to 7 % faster, dd bs=1 24 %; with waits of
+1 ms its network lost 9 % while its 9P was busy); Chromium and WebKit answer most in 50 to
+150 µs and wait as before (with 4 times that, Chromium's network lost 4 to 8 % while its 9P was
+busy). `spin-stats=1` logs the waits by 9P type every 5 s; the stats count them (`p9_spin_*`).
+The boot message's 9p device takes them as `spinUs`, `spinMaxUs`, `spinStats`
+(`host/qemu-args.js`). Its vmstate is that of QEMU's `virtio-9p` (same name), which
 `webpod-build snapshot` uses natively in its place. Requests in flight cannot be saved: while
 the VM is stopped the device takes no new request from the virtqueue but completes those in
 flight, counted in the stats as `p9_inflight`; after `stop` a host waits for 0 before saving
