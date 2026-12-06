@@ -920,7 +920,9 @@ require()'s functions:
 | fixture `napi/oxc` (`run.cjs`: oxlint twice, oxfmt twice) | 7525, 4869 | 8809, 4828 | 8583, 4245 | 294–358 |
 
 The wasm bindings are not what takes the time: their Module is compiled once for the page (Chromium: 21 ms for oxlint's
-12.5 MB) and posted to the threads, and on wasm their rayon pool has one thread (`--threads` does not change that). What
+12.5 MB) and posted to the threads, and on wasm their rayon pool has one thread (`--threads` does not change that).
+(Once for the page: by the first process that needs it; processes started before it had it compile their own, as a
+Module reaches another Worker in a message only, packages/host-exec/README.md.) What
 is left is mostly the threads' start (3 at once for oxlint, 5 for oxfmt, which compete for the cores and the 9P server)
 and the process's own. `oxlint --version` starts its two threads ahead too and gains nothing from them.
 

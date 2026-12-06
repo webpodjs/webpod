@@ -512,7 +512,10 @@ parent posts to a light thread goes in its `postMessage` call, not through its e
 the glue calls there and a light thread has not is the thread's ERR_WEBPOD_HOST_UNSUPPORTED error (also in the
 browser's console). `WEBPOD_LIGHT_THREADS=0`: none. The glue's own read and compile of its wasm (`instantiateSync`'s)
 is host mode's: the page's shared Module of that file, by its path, size and mtime, as the substitutes' are (a second
-process neither reads nor compiles it), on WebKit with its waits sliced (`src/wasm-gc.js`).
+process neither reads nor compiles it), on WebKit with its waits sliced (`src/wasm-gc.js`). Processes started together,
+before one of them had it, compile it each: a Module reaches another Worker in a message only, and the glue compiles
+it synchronously (three of sharp 0.35's at once in WebKit, `require('sharp')` about 500 ms each; one after
+another 292, then 156 and 171).
 
 - What goes on the realm port (a transfer list, a SharedArrayBuffer or a view of one, a message over 16 MiB) is not
   there for `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
