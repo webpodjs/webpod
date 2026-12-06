@@ -1,10 +1,10 @@
 # WebPod 0.3.2: release notes
 
-> DRAFT: the GitHub release's summary and its known issues,
-> against 0.3.1; everything is in `CHANGELOG.md`'s "v0.3.2" section (`scripts/release/changelog.mjs`). Pods of 0.3.1
-> open on 0.3.2 and back (0.3.1 reads packs, which Safari, iOS and Firefox now make by default; going back, host
-> processes' npm finds none of the packuments 0.3.2 kept as zstd, and fetches them again). **To go back to 0.3.0 or
-> earlier, ship `workspace: { packs: false }` first**, also when the app never set it (`docs/upgrade-0.3.md`).
+> The GitHub release's summary and its known issues, against 0.3.1: everything is in `CHANGELOG.md`'s "v0.3.2"
+> section (`scripts/release/changelog.mjs`). Pods of 0.3.1 open on 0.3.2 and back (0.3.1 reads packs, which Safari,
+> iOS and Firefox now make by default; going back, host processes' npm finds none of the packuments 0.3.2 kept as
+> zstd, and fetches them again). **To go back to 0.3.0 or earlier, ship `workspace: { packs: false }` first**, also
+> when the app never set it (`docs/upgrade-0.3.md`).
 
 ## Highlights
 
@@ -25,10 +25,13 @@
 - **Faster host processes**: npm scripts' `sh -c` glue (`tsc -b && vite build`, `NODE_ENV=production webpack`) runs on
   the host (create-vite's react-ts build 2.86 s instead of 3.49 in Chromium, 3.17 instead of 3.79 in WebKit); reads,
   readlinks and closes take fewer round trips; pnpm 12's wasm is compiled once a page (`pnpm --version` 0.81 s instead
-  of 1.39 in WebKit), and its threads no longer ask the process's main thread for clocks and random bytes. In a pod,
-  pnpm 12's cold install (an empty store) is 12 to 30 % faster than on 0.3.1, a warm one (the store full) 21 to 39 %,
-  Firefox gaining the most; 0.3.1's WebKit stalled once in each project's cold installs (65.7 s, 113.4 s: the update
-  check's wait, fixed below), 0.3.2 in none (medians of three, the release candidate against 0.3.1):
+  of 1.39 in WebKit), and its threads no longer ask the process's main thread for clocks and random bytes. Across the
+  team's compatibility suite, its matrix (240 commands) and L3 (create, install, dev and build of 53 projects)
+  took ×0.70 to ×0.75 and ×0.73 to ×0.80 of 0.3.1's time on 0.3.2's candidates in Chromium, WebKit and Firefox (sums
+  over what passed on both, one run each). In a pod, pnpm 12's cold install (an empty store) is 12 to 30 % faster
+  than on 0.3.1, a warm one (the store full) 21 to 39 %, Firefox gaining the most; 0.3.1's WebKit stalled once in each
+  project's cold installs (65.7 s, 113.4 s: the update check's wait, fixed below), 0.3.2 in none (medians of three,
+  the release candidate against 0.3.1):
 
   | pnpm 12 install, cold / warm (s) | 0.3.2 | 0.3.1 |
   |---|---|---|
