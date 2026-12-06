@@ -6,6 +6,25 @@ every commit.
 
 ## Unreleased
 
+### Fixed
+
+- **A project's own yarn 1 on the host**: a yarn 1 release that a project keeps as its `yarn-path`
+  (`yarn policies set-version`'s `.yarn/releases/yarn-1.22.19.cjs`), which the image's yarn 1 hands its commands to,
+  got no cache folder in 0.3.2: it skipped yarn's cache for root, which host processes cannot write, with two warnings
+  for `/tmp/.yarn-cache-0`. It gets `$HOME/.cache/yarn` now, as the image's yarn 1 does, when its name has its version.
+
+- **Host processes: Vite 8's dev server no longer stops for good in Firefox**: a napi-rs substitute's
+  thread (rolldown's) that starts a thread asks its process's main thread, which makes the Worker, and waits for it; one
+  that asked while the main thread was in a sync call of the addon that waited in turn for that thread left both
+  waiting: `nuxt dev` stopped at "Building server" and did not take SIGTERM (Firefox under load, about one dev server in
+  150; the known issue of 0.3.2). The main thread now makes it in its waits in the addon's wasm, between two slices of
+  100 ms (as on WebKit since, now on every engine for an addon with threads), from a slot the thread fills beside
+  its message.
+
+## v0.3.2 (2026-12-06)
+
+The summary, the highlights and the known issues are `docs/release-notes-0.3.2.md`; going back to 0.3.0 or earlier:
+`docs/upgrade-0.3.md`, "Workspace packs (0.3.1 opt-in, by default in Safari, iOS and Firefox after it)".
 ### Added
 
 - **Host processes: the signal word**: `globalThis[Symbol.for("webpod.host")].useSignals()` gives a host
