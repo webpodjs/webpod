@@ -4,8 +4,10 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.3.2 (2026-12-06)
 
+The summary, the highlights and the known issues are `docs/release-notes-0.3.2.md`; going back to 0.3.0 or earlier:
+`docs/upgrade-0.3.md`, "Workspace packs (0.3.1 opt-in, by default in Safari, iOS and Firefox after it)".
 ### Added
 
 - **Host processes: the signal word**: `globalThis[Symbol.for("webpod.host")].useSignals()` gives a host
