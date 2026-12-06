@@ -429,6 +429,8 @@ export class WorkspaceClient {
   readlink = (path) => this.#call("readlink", [path]);
   /** The holder syncs the workspace (a durable write, a flush when the page goes away). */
   sync = () => this.#call("sync", []);
+  /** The FS Worker's sync of every second: nothing to do here, the holder's own timer syncs it. */
+  periodicSync = () => Promise.resolve();
   #held = () => Promise.reject(toError({ code: "EBUSY", errno: 16, message: "the workspace is held by another tab of this pod" }));
   snapshot = () => this.#held();
   snapshotWithSession = () => this.#held();
