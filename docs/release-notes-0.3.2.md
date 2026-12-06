@@ -109,9 +109,13 @@
   the addon waited for good: nuxt's dev server in Firefox under load showed no first page or no edit, or stopped (7
   rounds in 33 with two busy cores; none in 24 now).
 - **yarn 1's `yarn install` on a terminal**: it asks yarnpkg.com for yarn's latest version, which sends no CORS
-  headers, and threw after its retries, exit 1 about 12 s in (0.3.1's guest yarn too). The images set
-  `YARN_DISABLE_SELF_UPDATE_CHECK=true`, and a host process's yarn 1 gets it unless the check is configured.
+  headers, and threw after its retries, exit 1 about 12 s in (0.3.1's guest yarn too). The images turn the check off
+  in yarn 1's own settings, `/usr/local/etc/yarnrc`, which the release's tree has too, for host processes' yarn 1.
   `yarnpkg` in the guest is the image's yarn 1 (it ran corepack's).
+- **yarn 2 and later through a host process's yarn 1**: yarn 1 on the host got its cache folder
+  (`YARN_PREFERRED_CACHE_FOLDER`) also when it hands a project's command to its `yarnPath`, and yarn 4 stopped with
+  `Usage Error: Unrecognized or legacy configuration settings found`, as yarn 2 and later do on a `YARN_` variable
+  that is none of their settings. It gets nothing then.
 - **WebKit: a full origin can be cleaned up from the pod**: an `rm` there failed with ENOSPC (an unlink is a
   record in the store's metadata log, which WebKit charges the power of two above its last byte: `rm -rf` of what a
   host process wrote in `$HOME` stopped at its 21st file in a 100 MB frame of another site), and after a reload the
