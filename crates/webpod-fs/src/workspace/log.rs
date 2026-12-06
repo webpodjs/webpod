@@ -287,6 +287,11 @@ impl<L: LogFile> LogPair<L> {
     pub fn files_mut(&mut self) -> &mut [L; 2] {
         &mut self.files
     }
+
+    #[cfg(test)]
+    pub(crate) fn files(&self) -> &[L; 2] {
+        &self.files
+    }
 }
 
 /// A whole log file: the header and `snapshot` as its first record.

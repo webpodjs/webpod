@@ -10,7 +10,7 @@ use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemS
 use super::VolumeLock;
 use super::chunk_cache::{file, made, make_subdir, subdir};
 use super::js::{
-    await_promise, js_err, log_reserve, no_space, no_space_if_full, sleep_ms, storage,
+    await_promise, js_err, log_reserve, no_space, no_space_if_full, room_for, sleep_ms, storage,
     storage_stalled, within, writable_create, write_whole_from,
 };
 use super::opfs::{OpfsProbe, probe_opfs};
@@ -1645,6 +1645,15 @@ impl ContentStore for OpfsContent {
             }
         }
     }
+
+    async fn pack_len(&mut self, n: u32) -> Result<u64> {
+        let h = self.packs()?.handle(n).await?;
+        Ok(h.get_size().map_err(js_err)? as u64)
+    }
+
+    async fn room_for(&mut self, bytes: u64) -> bool {
+        room_for(bytes).await
+    }
 }
 
 /// One half of the metadata log, an OPFS file held open with a sync access handle. In WebKit
@@ -1914,6 +1923,12 @@ impl ContentStore for AnyContent {
     }
     async fn pack_list(&mut self) -> Result<Vec<u32>> {
         either!(self, c => c.pack_list().await, Opfs, Memory, AnyContent)
+    }
+    async fn pack_len(&mut self, n: u32) -> Result<u64> {
+        either!(self, c => c.pack_len(n).await, Opfs, Memory, AnyContent)
+    }
+    async fn room_for(&mut self, bytes: u64) -> bool {
+        either!(self, c => c.room_for(bytes).await, Opfs, Memory, AnyContent)
     }
 }
 

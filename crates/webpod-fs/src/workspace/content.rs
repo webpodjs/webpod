@@ -64,6 +64,15 @@ pub trait ContentStore {
     async fn pack_list(&mut self) -> Result<Vec<u32>> {
         Ok(Vec::new())
     }
+    /// Pack `n`'s length in storage (its last byte, garbage included).
+    async fn pack_len(&mut self, _n: u32) -> Result<u64> {
+        Err(no_packs())
+    }
+    /// Whether the origin has room for `bytes` more (a compaction's new pack, before its old one
+    /// goes); true when the store cannot tell.
+    async fn room_for(&mut self, _bytes: u64) -> bool {
+        true
+    }
 }
 
 fn no_packs() -> Error {
@@ -82,6 +91,9 @@ pub struct MemoryContent {
     /// Packs ([`MemoryContent::with_packs`]), by number.
     pub packs: HashMap<u32, Vec<u8>>,
     keeps_packs: bool,
+    /// The bytes [`ContentStore::room_for`] says there is room for (`None`: any; tests of a full
+    /// origin).
+    pub room: Option<u64>,
 }
 
 impl MemoryContent {
@@ -209,5 +221,13 @@ impl ContentStore for MemoryContent {
         let mut v: Vec<u32> = self.packs.keys().copied().collect();
         v.sort_unstable();
         Ok(v)
+    }
+
+    async fn pack_len(&mut self, n: u32) -> Result<u64> {
+        Ok(self.packs.get(&n).map_or(0, |p| p.len() as u64))
+    }
+
+    async fn room_for(&mut self, bytes: u64) -> bool {
+        self.room.is_none_or(|r| bytes <= r)
     }
 }

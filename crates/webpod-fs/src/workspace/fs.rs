@@ -150,6 +150,12 @@ pub struct Workspace<C, L> {
     /// A packed file went (unlinked, or out of its pack to be written again) since the last
     /// sync: the next one removes the packs no file points into ([`Workspace::remove_dead_packs`]).
     pack_gone: bool,
+    /// The pack whose files a sync moves out a step at a time ([`Workspace::compact_step`]).
+    compacting: Option<u32>,
+    /// The next sync looks for a pack mostly garbage (after an open, or a pack's removal).
+    pack_check: bool,
+    /// A compaction failed (a full origin): none more until the next open.
+    compact_off: bool,
     dirty: BTreeSet<Ino>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
@@ -469,6 +475,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             pack_size: opts.pack_size,
             stale: BTreeSet::new(),
             pack_gone: false,
+            compacting: None,
+            pack_check: false,
+            compact_off: false,
             dirty: BTreeSet::new(),
             events: Vec::new(),
             opts,
@@ -483,6 +492,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             } else {
                 ws.collect_packs().await
             };
+            // (the last pack too: the first sync compacts it a step at a time)
+            ws.pack_check = true;
         }
         // A file that may go into a pack at its close gets no object before it.
         if ws.packing() {
@@ -1349,8 +1360,117 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         if std::mem::take(&mut self.pack_gone) {
             self.remove_dead_packs().await;
+            self.pack_check = true;
+        }
+        if std::mem::take(&mut self.pack_check) || self.compacting.is_some() {
+            self.compact_step().await;
         }
         Ok(())
+    }
+
+    /// A step of a pack's compaction, at the end of a sync (docs/design/workspace-packs.md §2.1).
+    /// A pack whose garbage (its length in storage past its header and its files' extents) is more
+    /// than its files take, and at least a sixteenth of [`PACK_SIZE`], has its files moved into
+    /// the pack appended to, a sixteenth of [`PACK_SIZE`] at most at each sync, one file at least
+    /// (a 9P request waited 50 ms at most for a step of 4 MiB in Linux WebKit and Firefox, 81 in
+    /// Chromium; 74, 215 and 757 ms for 32 MiB at once). The pack appended to itself is sealed
+    /// first, its files going into a new one. A moved file is dirty: the next sync logs it, its new
+    /// pack flushed first. The pack goes once none is left in it, at the sync after the one that
+    /// logged the last of them ([`Workspace::remove_dead_packs`]); until then the log has them
+    /// where they were. Skipped while the origin has no room for the step's extents (twice their
+    /// size: WebKit charges a sync access handle's file the next power of two above its last byte),
+    /// and for the rest of the session after a move that failed. Until the pack appended to
+    /// kept its garbage while a file was left in it, at an open too: after a guest's `rm -rf` of
+    /// nuxt's `node_modules`, 62.5 MiB of packs, the last files another project's (11.7 now).
+    async fn compact_step(&mut self) {
+        if self.compact_off || self.log.version() != V2 || !self.content.has_packs() {
+            self.compacting = None;
+            return;
+        }
+        let mut live: BTreeMap<u32, Vec<(Ino, Extent)>> = BTreeMap::new();
+        for n in self.nodes.values() {
+            if let Some(e) = n.packed {
+                live.entry(e.pack).or_default().push((n.attr.ino, e));
+            }
+        }
+        let taken = |v: &[(Ino, Extent)]| {
+            v.iter()
+                .map(|(_, e)| (EXTENT_HEADER + e.len as u64).next_multiple_of(8))
+                .sum::<u64>()
+        };
+        let n = match self.compacting.filter(|n| live.contains_key(n)) {
+            Some(n) => n,
+            None => {
+                let mut best: Option<(u32, u64)> = None;
+                for (&n, v) in &live {
+                    let Ok(len) = self.content.pack_len(n).await else {
+                        continue;
+                    };
+                    let len = match self.pack {
+                        Some((p, at)) if p == n => len.max(at),
+                        _ => len,
+                    };
+                    let used = taken(v);
+                    let garbage = len.saturating_sub(PACK_HEADER + used);
+                    if garbage > used
+                        && garbage >= self.pack_size / 16
+                        && best.is_none_or(|(_, g)| garbage > g)
+                    {
+                        best = Some((n, garbage));
+                    }
+                }
+                let Some((n, _)) = best else {
+                    self.compacting = None;
+                    return;
+                };
+                n
+            }
+        };
+        let mut files = live.remove(&n).expect("a pack with files");
+        files.sort_unstable_by_key(|(_, e)| e.off);
+        let (mut step, mut bytes) = (Vec::new(), 0u64);
+        for &(ino, e) in &files {
+            if !step.is_empty() && bytes + e.len as u64 > self.pack_size / 16 {
+                break;
+            }
+            bytes += e.len as u64;
+            step.push((ino, e));
+        }
+        if !self.content.room_for(2 * bytes).await {
+            self.compacting = None;
+            return;
+        }
+        if self.pack.is_some_and(|(p, _)| p == n) {
+            self.pack = None;
+        }
+        self.compacting = Some(n);
+        let last = step.len() == files.len();
+        for (ino, e) in step {
+            match self.move_extent(ino, e).await {
+                Ok(to) => {
+                    self.node_mut(ino).expect("a node with files").packed = Some(to);
+                    self.dirty.insert(ino);
+                }
+                Err(_) => {
+                    self.compact_off = true;
+                    self.compacting = None;
+                    return;
+                }
+            }
+        }
+        if last {
+            self.compacting = None;
+            self.pack_gone = true;
+        }
+    }
+
+    /// `ino`'s extent `e` appended to the pack appended to (or a new one): where it is now.
+    async fn move_extent(&mut self, ino: Ino, e: Extent) -> R<Extent> {
+        let mut data = vec![0u8; e.len as usize];
+        let got = self.content.pack_read(e.pack, e.off, &mut data).await?;
+        let k = got.min(data.len());
+        data[k..].fill(0);
+        self.append_extent(ino, &data).await
     }
 
     /// Once a sync has logged that packed files went: the packs no file points into go, the one
@@ -1580,7 +1700,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
 
     /// At open, at version 2: packs no file points into go; one less than half used by files
     /// has their contents appended to the pack appended to (or a new one), logged, and then
-    /// goes. Appends continue in the last pack that has files, past its last one.
+    /// goes. Appends continue in the last pack that has files, past its last one; that one, if
+    /// mostly garbage, is compacted by the first syncs ([`Workspace::compact_step`]).
     async fn collect_packs(&mut self) -> R<()> {
         let mut live: BTreeMap<u32, Vec<(Ino, Extent)>> = BTreeMap::new();
         for n in self.nodes.values() {
@@ -1646,6 +1767,19 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             (true, Some(v1)) => (self.content, v1, Some(active), self.opts),
             (_, alt) => (self.content, active, alt, self.opts),
         }
+    }
+
+    /// What [`Workspace::into_parts_v2`] would give for a store at version 2, the workspace going
+    /// on: its content store, version 1's log files and version 2's.
+    #[cfg(test)]
+    pub(crate) fn store_clone(&self) -> (C, [L; 2], [L; 2])
+    where
+        C: Clone,
+        L: Clone,
+    {
+        assert_eq!(self.log.version(), V2);
+        let v1 = self.alt.clone().expect("version 1's files");
+        (self.content.clone(), v1, self.log.files().clone())
     }
 
     /// Regular files whose contents live in the content store: `(inode, size)`, by inode. With
