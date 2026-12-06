@@ -231,8 +231,8 @@ The other packages are 0.3.1's. `docs/tools.md`.
   in the guest's node: `npx`, the project's own install or a tool package are faster (`docs/host-exec.md`, Known gaps).
 - **Firefox: a dev server on Vite 8 in host mode (nuxt's) at times stops** after `Ready`, no first page coming (one
   run in four on 0.3.2-rc.2, without load; 0.3.1 too): when one of rolldown's wasm threads starts a thread, it waits
-  for the process's main thread, which waits in rolldown for that thread. Stop the process (Ctrl-C) and start it
-  again. A fix is for 0.3.3.
+  for the process's main thread, which waits in rolldown for that thread; the process then takes no signal either.
+  Reload the page (the pod and its files stay) and start the dev server again. A fix is for 0.3.3.
 - **`corepack enable` runs in the guest** (about 20 s), as it writes the image's `/usr/local/bin`.
 - **Turbopack does not run on the host** (webpack does); **SolidStart's first page on Firefox** answers 503 while
   nitro starts; **host processes**: no UDP beyond the pod's loopback, no TLS over a stream that is not a socket, nx in
