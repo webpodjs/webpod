@@ -23,7 +23,8 @@ export async function startRelay() {
     let err = '';
     p.stderr.on('data', (d) => {
       err += d;
-      const m = /listening on (ws:\/\/\S+)/.exec(err);
+      // (the whole line: stderr can come in pieces, and a URL cut at "ws://127" is another host)
+      const m = /listening on (ws:\/\/\S+)\n/.exec(err);
       if (m) resolve(m[1]);
     });
     p.on('exit', (code) => reject(new Error('webpod-relay exited ' + code + ': ' + err)));
