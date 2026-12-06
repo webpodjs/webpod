@@ -1346,7 +1346,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         // Durable first: a compaction (into the other file) that fails, as on a full origin where
         // that file has no room (WebKit), leaves them logged, and is tried again later.
         self.log.flush().await?;
-        if self.log.wants_compaction() {
+        if self.log.wants_compaction() || self.log.shrunk(self.nodes.len()) {
             let snap = snapshot(&self.nodes);
             if self.log.compact(&snap).await.is_err() {
                 self.log.defer_compaction();
@@ -1648,7 +1648,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         let v1 = std::mem::replace(
             &mut self.log,
-            LogPair::created(v2, V2, FEATURE_PACKS, created),
+            LogPair::created(v2, V2, FEATURE_PACKS, created, &snap),
         );
         self.alt = Some(v1.into_files());
         Ok(())
@@ -1681,7 +1681,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         };
         let v2 = std::mem::replace(
             &mut self.log,
-            LogPair::created(v1, super::log::V1, 0, created),
+            LogPair::created(v1, super::log::V1, 0, created, &snap),
         );
         let mut v2 = v2.into_files();
         for f in v2.iter_mut() {

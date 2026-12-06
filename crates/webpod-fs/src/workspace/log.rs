@@ -112,8 +112,9 @@ pub(crate) struct LogPair<L> {
     active: usize,
     generation: u64,
     len: u64,
-    /// Length of the active file right after its snapshot.
+    /// Length of the active file right after its snapshot, and the nodes in that snapshot.
     snapshot_len: u64,
+    snapshot_nodes: usize,
     /// Written in the header by compaction: [`V1`] or [`V2`], and version 2's features.
     version: u32,
     features: u64,
@@ -160,6 +161,7 @@ impl<L: LogFile> LogPair<L> {
                     generation: p.generation,
                     len: p.len,
                     snapshot_len: p.snapshot_len,
+                    snapshot_nodes: p.txns.first().map_or(0, |s| nodes_in(s)),
                     version: p.version,
                     features: p.features,
                     guarded,
@@ -174,6 +176,7 @@ impl<L: LogFile> LogPair<L> {
                     generation: 0,
                     len: 0,
                     snapshot_len: 0,
+                    snapshot_nodes: 0,
                     version: V1,
                     features: 0,
                     guarded: false,
@@ -203,14 +206,15 @@ impl<L: LogFile> LogPair<L> {
         Ok(data.len() as u64)
     }
 
-    /// The pair [`LogPair::init`] wrote, `len` its first file's length.
-    pub fn created(files: [L; 2], version: u32, features: u64, len: u64) -> Self {
+    /// The pair [`LogPair::init`] wrote, `len` its first file's length, `snapshot` what it wrote.
+    pub fn created(files: [L; 2], version: u32, features: u64, len: u64, snapshot: &[Op]) -> Self {
         Self {
             files,
             active: 0,
             generation: 1,
             len,
             snapshot_len: len,
+            snapshot_nodes: nodes_in(snapshot),
             version,
             features,
             guarded: false,
@@ -253,6 +257,15 @@ impl<L: LogFile> LogPair<L> {
         growth > (4 << 20) && growth > self.snapshot_len && self.len >= self.compact_after
     }
 
+    /// Whether the store has fewer than half the nodes of the log's snapshot (`nodes` now), the
+    /// log past 4 MiB: a compaction gives back most of it. The growth [`LogPair::wants_compaction`]
+    /// waits for need not come: after a guest's `rm -rf` of nuxt's `node_modules` the log kept the
+    /// 31 MiB snapshot of its 13,600 files (64 MiB of quota on WebKit, with the room kept after the
+    /// records), the unlinks' records 1 to 2 MiB.
+    pub fn shrunk(&self, nodes: usize) -> bool {
+        self.len > (4 << 20) && nodes * 2 < self.snapshot_nodes && self.len >= self.compact_after
+    }
+
     /// A compaction failed (a full origin, where the other file has no room): not tried
     /// again before the log has grown an eighth more.
     pub fn defer_compaction(&mut self) {
@@ -275,6 +288,7 @@ impl<L: LogFile> LogPair<L> {
         let old = self.active;
         (self.active, self.generation, self.len, self.snapshot_len) =
             (next, generation, data.len() as u64, data.len() as u64);
+        self.snapshot_nodes = nodes_in(snapshot);
         self.compact_after = 0;
         self.files[old].truncate(0).await?;
         self.files[old].flush().await
@@ -292,6 +306,14 @@ impl<L: LogFile> LogPair<L> {
     pub(crate) fn files(&self) -> &[L; 2] {
         &self.files
     }
+}
+
+/// The nodes a snapshot has (one `Put` each).
+fn nodes_in(snapshot: &[Op]) -> usize {
+    snapshot
+        .iter()
+        .filter(|op| matches!(op, Op::Put(_)))
+        .count()
 }
 
 /// A whole log file: the header and `snapshot` as its first record.
