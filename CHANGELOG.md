@@ -15,10 +15,11 @@ every commit.
   ring after its first 200 µs (spinning through it took a loaded page's FS Worker its CPU); a type whose waits of
   500 µs mostly miss is waited for once in 16 kicks. In Firefox (Linux, 4 cores, a pod's one vCPU) a tree of 4,400
   files took 7 % less to make, 11 % less to `find` and 8 % less to `rm -rf`, 20,000 reads of one byte 22 % less; in
-  Chromium and WebKit, whose FS Worker answers most in 50 to 150 µs, as long as before. The guest's network is as fast
-  as before while its 9P is busy (with waits of up to 1 ms it was 9 % slower in Firefox). The device's properties
-  `spin-max-us` (0: 200 µs always) and `spin-stats` (the waits by 9P type in the engine's log every 5 s) are the boot
-  message's 9p device's `spinMaxUs` and `spinStats`; the engine's stats count the waits (`p9_spin_*`, layout v7).
+  Chromium and WebKit, whose FS Worker answers most in 50 to 150 µs, as long as before. While its 9P is busy the
+  guest's network is as fast as before in Firefox and WebKit, 3 % slower in Chromium (waits of up to 1 ms made
+  Firefox's 9 % slower). The device's properties `spin-max-us` (0: 200 µs always) and `spin-stats` (the waits by 9P
+  type in the engine's log every 5 s) are the boot message's 9p device's `spinMaxUs` and `spinStats`; the
+  engine's stats count the waits (`p9_spin_*`, layout v7).
 
 ### Fixed
 
