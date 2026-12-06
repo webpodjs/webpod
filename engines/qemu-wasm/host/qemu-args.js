@@ -159,8 +159,14 @@ export function buildArgs(m, { native = null } = {}) {
       let cap = d.capacity ?? 2 << 20;
       while (cap / 2 - 4 < msize + 64) cap *= 2;
       chardevs.set(id, d);
+      // (spinUs, spinMaxUs, spinStats: the device's spin-us, spin-max-us and spin-stats; its defaults without them)
+      const spin = [["spin-us", d.spinUs], ["spin-max-us", d.spinMaxUs], ["spin-stats", d.spinStats === undefined ? undefined : d.spinStats ? 1 : 0]]
+        .filter(([, v]) => v !== undefined).map(([k, v]) => {
+          if (!Number.isInteger(v) || v < 0 || v > 1e6) throw new Error(`bad 9p ${k} ${v}`);
+          return `,${k}=${v}`;
+        }).join("");
       args.push("-device",
-        `virtio-9p-webpod-pci,${dev},bus=pci.0,addr=${hex(addr++)},mount_tag=${tag},channel=${id},ring-size=${cap}`);
+        `virtio-9p-webpod-pci,${dev},bus=pci.0,addr=${hex(addr++)},mount_tag=${tag},channel=${id},ring-size=${cap}${spin}`);
     } else if (d.class === "net") {
       if (d.vnet_hdr) throw new Error(`net device ${d.id}: vnet_hdr is not supported in ABI v1`);
       const mtu = d.mtu ?? 65520;

@@ -234,9 +234,10 @@ const STATS_FIELDS = [
   ["p9Inflight", "u32", 136], ["regionMax", "i32", 144], ["regionFails", "u32", 148],
   ["regions", "u64", 152], ["regionTbs", "u64", 160], ["regionGotoTb", "u64", 168],
   ["regionDirect", "u64", 176], ["jitEvicted", "u64", 184], ["jitRewarms", "u64", 192],
-  ["jitSecondChances", "u64", 200],
+  ["jitSecondChances", "u64", 200], ["p9SpinHits", "u64", 208], ["p9SpinMisses", "u64", 216],
+  ["p9SpinSkips", "u64", 224], ["p9SpinMs", "f64", 232], ["p9SpinMissedMs", "f64", 240],
 ];
-const STATS_SIZE = 208;
+const STATS_SIZE = 248;
 const STATS_WATCHDOG_TICKS = 124;
 const STATS_MAIN_LOOP_ITERS = 48;
 const STATS_MAIN_LOOP_PHASE = 104;

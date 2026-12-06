@@ -10,13 +10,24 @@
  * announced through Module.onWebpodChannel({ id, rx, tx, capacity, kind: "9p" }); rx carries
  * replies, tx requests.
  *
- *   -device virtio-9p-webpod-pci,...,spin-us=N
+ *   -device virtio-9p-webpod-pci,...,spin-us=N,spin-max-us=M,spin-stats=1
  *
- * After the guest's kick the vCPU waits up to spin-us microseconds (default 200, 0: not at all)
- * for the host's reply and completes it there, before it returns to the guest: the host answers
- * most requests (those its metadata answers) in well under that, and a reply that comes back
- * through this device's thread, a bottom half on the main loop and the guest's interrupt took
- * 0.85-1.6 ms a request from the guest.
+ * After the guest's kick the vCPU waits a moment for the host's reply and completes it there,
+ * before it returns to the guest: a reply that comes back through this device's thread, a bottom
+ * half on the main loop and the guest's interrupt took 0.85-1.6 ms a request from the guest (
+ * a guest's rm -rf of 13,601 entries, 109-243 s). How long it waits follows the replies of the
+ * request's 9P type: an estimate of their latency (wp9p_learn: what the waits that got
+ * their reply took, twice the wait for one that did not), and a wait of 4 times that, for their
+ * tail, from spin-us (default 200 µs, 0: no wait at all) to spin-max-us (default 500 µs: with
+ * 1 ms, the BQL the wait holds cost the guest's network 9 % of its throughput in Firefox while its
+ * 9P was busy); a type whose waits of spin-max-us mostly miss is waited for once in 16 kicks only,
+ * until they get their replies again (a type with a slow one now and then is waited for on). The
+ * FS Worker answers most requests in 50-150 µs in Chromium and WebKit, but in 200-700 µs in
+ * Firefox, where a wait of 200 µs missed lcreate's and unlinkat's replies nearly all and read's
+ * half, each then through the main loop; with waits of up to 500 µs 1-2 % of its getattr's and
+ * read's miss, and its lcreate's and unlinkat's (0.5-1 ms) are waited for once in 16 kicks.
+ * spin-max-us=0: a wait of spin-us for every request. spin-stats=1 logs the waits by 9P
+ * type every 5 s (their counts, times and how much later the replies they missed came).
  *
  * Snapshots: requests in flight live in the host's FS Worker and in this device, neither of which
  * a snapshot can carry. While the VM is stopped the device takes no new request from the
@@ -63,6 +74,18 @@ typedef struct Webpod9p {
     char *channel;
     uint32_t ring_size;
     uint32_t spin_us;
+    uint32_t spin_max_us;
+    uint32_t spin_stats;
+    uint32_t est_us[256];       /* reply latency by 9P type (wp9p_learn), 0: none seen yet */
+    uint16_t missed[256];       /* how many of its last waits missed (of 256, an average of 8) */
+    uint8_t skipped[256];       /* kicks of a slow type not waited for, since the last that was */
+    uint8_t kick_type;          /* 9P type of the first request a kick pushed */
+    uint8_t late_type;          /* (spin-stats) a kick whose reply was not waited for, or not */
+    double late_at;             /* long enough: since when (how much later it came: this */
+    double late_window;         /* device's thread), how long it was waited for (ms) */
+    uint32_t late_pending;
+    double stats_at;
+    struct { uint64_t hits, misses, skips, after[6]; double hit_ms, miss_ms, late_ms; } spin[256];
     void *mem;
     WpRing req, rsp;
     uint8_t *buf;
@@ -119,6 +142,9 @@ static bool wp9p_send(Webpod9p *s, VirtQueueElement *elem)
     }
     iov_to_buf(elem->out_sg, elem->out_num, 0, s->buf, len);
     tag = lduw_le_p(s->buf + 5);
+    if (!s->kick_type) {
+        s->kick_type = s->buf[4];
+    }
     ret = wp_ring_push(&s->req, s->buf, len, &notify);
     if (ret == -1) {
         WEBPOD_STAT_INC(p9_ring_full);
@@ -201,31 +227,151 @@ static bool wp9p_take_replies(Webpod9p *s)
     return completed;
 }
 
-/* Whether a reply came within spin-us. */
-static bool wp9p_spin(Webpod9p *s)
+/*
+ * A reply of a 9P type that came after us microseconds: the type's estimate, an average of 8
+ * (a latency past twice spin-max-us counts as that: one slow reply does not stop the waits).
+ * Under the BQL (the vCPU's kicks).
+ */
+static void wp9p_learn(Webpod9p *s, uint8_t type, double us)
 {
-    double until = emscripten_get_now() + s->spin_us / 1000.0;
+    uint32_t cap = 2 * s->spin_max_us, e = s->est_us[type];
+    uint32_t x = us < 1 ? 1 : us > cap ? cap : (uint32_t)us;
 
-    for (unsigned i = 1;; i++) {
-        if (wp_ring_has_messages(&s->rsp)) {
-            return true;
-        }
-        if ((i & 63) == 0 && emscripten_get_now() > until) {
-            return false;
+    s->est_us[type] = e ? (7 * e + x) / 8 : x;
+}
+
+/* Logs the waits by 9P type every 5 s (spin-stats). */
+static void wp9p_spin_report(Webpod9p *s, double now)
+{
+    if (!s->spin_stats || now - s->stats_at < 5000) {
+        return;
+    }
+    s->stats_at = now;
+    for (unsigned t = 0; t < 256; t++) {
+        typeof(s->spin[0]) *x = &s->spin[t];
+        if (x->hits || x->misses || x->skips) {
+            info_report("webpod 9p spin %s: type %u estimate %u us hits %llu (%.1f ms) misses %llu "
+                        "(%.1f ms spun, %.1f ms more to the reply; after <0.5 <1 <2 <5 <20 >=20 ms:"
+                        " %llu %llu %llu %llu %llu %llu) skips %llu",
+                        s->channel, t, s->est_us[t], (unsigned long long)x->hits, x->hit_ms,
+                        (unsigned long long)x->misses, x->miss_ms, x->late_ms,
+                        (unsigned long long)x->after[0], (unsigned long long)x->after[1],
+                        (unsigned long long)x->after[2], (unsigned long long)x->after[3],
+                        (unsigned long long)x->after[4], (unsigned long long)x->after[5],
+                        (unsigned long long)x->skips);
         }
     }
+}
+
+/*
+ * Whether a reply came within us microseconds: spinning for spin-us at most, then asleep on the
+ * reply ring's head, which the host's push wakes (spinning through 1 ms, a page with its
+ * cores busy lost to the spin the CPU its FS Worker needed for the reply, Chromium's guest rm -rf
+ * and dd bs=1 24 and 27 % slower).
+ */
+static bool wp9p_spin(Webpod9p *s, uint32_t us)
+{
+    double t0 = emscripten_get_now(), now;
+    double until = t0 + us / 1000.0, hot = t0 + MIN(us, s->spin_us) / 1000.0;
+    uint8_t type = s->kick_type;
+    bool hit;
+
+    for (unsigned i = 1;; i++) {
+        if (!(hit = wp_ring_has_messages(&s->rsp)) && (i & 63) == 0 &&
+            (now = emscripten_get_now()) > hot) {
+            while (now < until) {
+                uint32_t head = __atomic_load_n(wp_ring_word(&s->rsp, WP_RING_HEAD),
+                                                __ATOMIC_SEQ_CST);
+
+                if (wp_ring_consumer_prepare_wait(&s->rsp)) {
+                    emscripten_futex_wait(wp_ring_word(&s->rsp, WP_RING_HEAD), head, until - now);
+                }
+                now = emscripten_get_now();
+                if ((hit = wp_ring_has_messages(&s->rsp))) {
+                    break;
+                }
+            }
+        }
+        if (hit) {
+            now = emscripten_get_now();
+            wp9p_learn(s, type, (now - t0) * 1000);
+            s->missed[type] = s->missed[type] * 7 / 8;
+            s->spin[type].hits++;
+            s->spin[type].hit_ms += now - t0;
+            WEBPOD_STAT_INC(p9_spin_hits);
+            break;
+        }
+        if ((i & 63) == 0 && (now = emscripten_get_now()) > until) {
+            /* more than the wait: twice it, for the next one */
+            wp9p_learn(s, type, 2.0 * us);
+            s->missed[type] = (s->missed[type] * 7 + 256) / 8;
+            if (s->spin_stats) {
+                s->late_type = type;
+                s->late_at = t0;
+                s->late_window = now - t0;
+                __atomic_store_n(&s->late_pending, 1, __ATOMIC_SEQ_CST);
+            }
+            s->spin[type].misses++;
+            s->spin[type].miss_ms += now - t0;
+            WEBPOD_STAT_INC(p9_spin_misses);
+            if (&webpod_stats) {
+                webpod_stats.p9_spin_missed_ms += now - t0;
+            }
+            break;
+        }
+    }
+    if (&webpod_stats) {
+        webpod_stats.p9_spin_ms += now - t0;
+    }
+    wp9p_spin_report(s, now);
+    return hit;
+}
+
+/* How long to wait for this kick's reply (see the top), 0: not at all. */
+static uint32_t wp9p_spin_window(Webpod9p *s)
+{
+    uint32_t w = 4 * s->est_us[s->kick_type];
+
+    if (!s->spin_max_us || s->spin_max_us <= s->spin_us) {
+        return s->spin_us;
+    }
+    w = w < s->spin_us ? s->spin_us : w > s->spin_max_us ? s->spin_max_us : w;
+    if (w == s->spin_max_us && s->missed[s->kick_type] > 128) {
+        /*
+         * A slow type: most of its waits of spin-max-us missed. Waited for once in 16 kicks, which
+         * tells when its replies come sooner again.
+         */
+        if (++s->skipped[s->kick_type] % 16 == 0) {
+            return s->spin_max_us;
+        }
+        if (s->spin_stats) {
+            s->late_type = s->kick_type;
+            s->late_at = emscripten_get_now();
+            s->late_window = 0;
+            __atomic_store_n(&s->late_pending, 1, __ATOMIC_SEQ_CST);
+        }
+        s->spin[s->kick_type].skips++;
+        WEBPOD_STAT_INC(p9_spin_skips);
+        return 0;
+    }
+    return w;
 }
 
 static void wp9p_handle_output(VirtIODevice *vdev, VirtQueue *vq)
 {
     Webpod9p *s = WEBPOD_9P(vdev);
+    uint32_t us;
 
+    s->kick_type = 0;
     wp9p_kick(s);
+    if (!s->spin_us || !s->inflight || s->corrupt || !(us = wp9p_spin_window(s))) {
+        return;
+    }
     /*
      * The reply, completed before the vCPU returns to the guest (see the top). The bottom half
      * this device's thread schedules for it finds the ring empty then; both run under the BQL.
      */
-    if (s->spin_us && s->inflight && !s->corrupt && wp9p_spin(s)) {
+    if (wp9p_spin(s, us)) {
         if (wp9p_take_replies(s)) {
             virtio_notify(vdev, s->vq);
         }
@@ -263,6 +409,15 @@ static void *wp9p_thread(void *opaque)
             continue;
         }
         if (wp_ring_has_messages(&s->rsp)) {
+            /* (spin-stats) a kick's reply not waited for, or not long enough: how much later */
+            if (__atomic_exchange_n(&s->late_pending, 0, __ATOMIC_SEQ_CST)) {
+                double late = emscripten_get_now() - s->late_at - s->late_window;
+                typeof(s->spin[0]) *x = &s->spin[s->late_type];
+
+                x->late_ms += late > 0 ? late : 0;
+                x->after[late < 0.5 ? 0 : late < 1 ? 1 : late < 2 ? 2 : late < 5 ? 3 :
+                         late < 20 ? 4 : 5]++;
+            }
             __atomic_store_n(&s->scheduled, 1, __ATOMIC_SEQ_CST);
             qemu_bh_schedule(s->bh);
             continue;
@@ -414,6 +569,8 @@ static Property wp9p_properties[] = {
     DEFINE_PROP_STRING("channel", Webpod9p, channel),
     DEFINE_PROP_UINT32("ring-size", Webpod9p, ring_size, 2 << 20),
     DEFINE_PROP_UINT32("spin-us", Webpod9p, spin_us, 200),
+    DEFINE_PROP_UINT32("spin-max-us", Webpod9p, spin_max_us, 500),
+    DEFINE_PROP_UINT32("spin-stats", Webpod9p, spin_stats, 0),
     DEFINE_PROP_END_OF_LIST(),
 };
 

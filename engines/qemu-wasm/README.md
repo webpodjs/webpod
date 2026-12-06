@@ -185,13 +185,22 @@ remaining engine start variance is allocating the initial wasm memory. Boot to s
 by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`). The guest does not mount it at boot:
 the host has the agent mount it after Hello or Resume (`trans=virtio,version=9p2000.L,msize=<msize>,`
 `cache=none,access=client,posixacl`), so that boot snapshots hold no 9P state. After the guest's kick
-the vCPU waits up to `spin-us` (a device property, default 200 µs, 0: not at all) for the reply and
-completes it before it returns to the guest, holding the BQL meanwhile: through the main loop a
-request took 0.85 to 1.6 ms from the guest. Its vmstate is that of QEMU's `virtio-9p` (same
-name), which `webpod-build snapshot` uses natively in its place. Requests in
-flight cannot be saved: while the VM is stopped the device takes no new request from the
-virtqueue but completes those in flight, counted in the stats as `p9_inflight`; after `stop` a host
-waits for 0 before saving (saving earlier fails with "requests in flight"). Block devices take `blockSize`
+the vCPU waits for the reply and completes it before it returns to the guest, holding the BQL
+meanwhile: through the main loop a request took 0.85 to 1.6 ms from the guest. How long
+it waits follows the replies of the request's 9P type: 4 times their average latency,
+from `spin-us` (a device property, default 200 µs, 0: not at all) to `spin-max-us` (default
+500 µs, 0: `spin-us` always), spinning for `spin-us` at most and asleep on the reply ring after
+that; a type whose waits of `spin-max-us` mostly miss is waited for once in 16 kicks. Firefox's
+FS Worker answers in 200 to 700 µs, where a wait of 200 µs missed lcreate's and unlinkat's
+replies nearly all (the guest's tree rm -rf 8 % faster with these waits, dd bs=1 22 %; with
+waits of 1 ms its network lost 9 % while its 9P was busy); Chromium and WebKit answer most in 50
+to 150 µs and wait as before. `spin-stats=1` logs the waits by 9P type every 5 s; the stats
+count them (`p9_spin_*`). The boot message's 9p device takes them as `spinUs`, `spinMaxUs`,
+`spinStats` (`host/qemu-args.js`). Its vmstate is that of QEMU's `virtio-9p` (same name), which
+`webpod-build snapshot` uses natively in its place. Requests in flight cannot be saved: while
+the VM is stopped the device takes no new request from the virtqueue but completes those in
+flight, counted in the stats as `p9_inflight`; after `stop` a host waits for 0 before saving
+(saving earlier fails with "requests in flight"). Block devices take `blockSize`
 (default 4096, the BlkServer block size) as logical/physical block size, and `indirect: true`
 (when the host supports it, e.g. the FS Worker's `volumes`; `indirectMin`, default 64 KiB) to send
 large reads and writes as segment lists pointing into guest RAM (`docs/design/blk-indirect.md`;
