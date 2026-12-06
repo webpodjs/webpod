@@ -543,12 +543,13 @@ async function boot(m) {
   const devFd = (fd) => host.vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
-    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && ((a[0] <= 2 && !fileFds.has(a[0])) || devFd(a[0])))) host.effects = true; return r; };
+    // (apply with arguments: no rest array)
+    host.vfs[k] = function (fd) { const r = f.apply(this, arguments); if (!(k === "write" && ((fd <= 2 && !fileFds.has(fd)) || devFd(fd)))) host.effects = true; return r; };
   }
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
   host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags) && !devFd(fd)) host.effects = true; return fd; };
-  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1]) && !/^\/dev\/[^/]+$/.test(a[0])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
+  host.vfs.begin = function (op, a0, a1) { if ((op === "open" && writing(a1) && !/^\/dev\/[^/]+$/.test(a0)) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.apply(this, arguments); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's

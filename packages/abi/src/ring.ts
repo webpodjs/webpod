@@ -181,6 +181,10 @@ export class RingConsumer {
   #tail: number;
   /** Last head read from shared memory; reloaded only when it shows the ring empty. */
   #seenHead: number;
+  /** #locate()'s answer: the message's offset in data, its length, and the tail after it. */
+  #start = 0;
+  #len = 0;
+  #next = 0;
 
   constructor(buffer: SharedArrayBuffer, byteOffset = 0) {
     this.#r = new RingView(buffer, byteOffset);
@@ -202,6 +206,29 @@ export class RingConsumer {
    * Records are validated either way, so a corrupt peer can never cause an out-of-bounds access.
    */
   peek(): RingMessage | null {
+    if (!this.#locate()) return null;
+    const r = this.#r, start = this.#start, next = this.#next;
+    const expected = this.#tail;
+    return {
+      bytes: r.data.subarray(start, start + this.#len),
+      release: () => {
+        if (this.#tail !== expected) throw new RingError("corrupt", "message released twice or out of order");
+        return this.#release(next);
+      },
+    };
+  }
+
+  /** Pops (copies and releases) the next message, or null when empty. Wakes a waiting producer. */
+  tryPop(): Uint8Array | null {
+    // peek()'s work without its message object and release closure (one of each per 9P reply)
+    if (!this.#locate()) return null;
+    const copy = this.#r.data.slice(this.#start, this.#start + this.#len);
+    this.#release(this.#next);
+    return copy;
+  }
+
+  /** The next message's place (#start, #len, #next: the tail after it), validated; false when empty. */
+  #locate(): boolean {
     const r = this.#r;
     const cap = r.capacity;
     let tail = this.#tail;
@@ -209,7 +236,7 @@ export class RingConsumer {
     if (avail === 0) {
       this.#seenHead = r.head();
       avail = (this.#seenHead - tail) >>> 0;
-      if (avail === 0) return null;
+      if (avail === 0) return false;
     }
     if (avail > cap || avail % 4 !== 0) throw new RingError("corrupt", "ring corrupted by peer");
     let len = r.view.getUint32(r.off(tail), true);
@@ -223,32 +250,23 @@ export class RingConsumer {
     if (len > cap / 2 - 4) throw new RingError("corrupt", "ring corrupted by peer");
     const record = 4 + padded(len);
     if (record > avail || r.off(tail) + record > cap) throw new RingError("corrupt", "ring corrupted by peer");
-    const start = r.off(tail) + 4;
-    const next = (tail + record) >>> 0;
-    const expected = this.#tail;
-    return {
-      bytes: r.data.subarray(start, start + len),
-      release: () => {
-        if (this.#tail !== expected) throw new RingError("corrupt", "message released twice or out of order");
-        this.#tail = next;
-        Atomics.store(r.words, TAIL, next | 0);
-        // Plain load first: the exchange (a write to the flag line both sides use) only when set.
-        if (Atomics.load(r.words, PRODUCER_WAITING) === 0 || Atomics.exchange(r.words, PRODUCER_WAITING, 0) === 0) {
-          return false;
-        }
-        Atomics.notify(r.words, TAIL);
-        return true;
-      },
-    };
+    this.#start = r.off(tail) + 4;
+    this.#len = len;
+    this.#next = (tail + record) >>> 0;
+    return true;
   }
 
-  /** Pops (copies and releases) the next message, or null when empty. Wakes a waiting producer. */
-  tryPop(): Uint8Array | null {
-    const m = this.peek();
-    if (!m) return null;
-    const copy = m.bytes.slice();
-    m.release();
-    return copy;
+  /** Consumes up to `next` and wakes a waiting producer (returns whether it did). */
+  #release(next: number): boolean {
+    const r = this.#r;
+    this.#tail = next;
+    Atomics.store(r.words, TAIL, next | 0);
+    // Plain load first: the exchange (a write to the flag line both sides use) only when set.
+    if (Atomics.load(r.words, PRODUCER_WAITING) === 0 || Atomics.exchange(r.words, PRODUCER_WAITING, 0) === 0) {
+      return false;
+    }
+    Atomics.notify(r.words, TAIL);
+    return true;
   }
 
   /** Alias of `tryPop` (webpod_abi naming). */

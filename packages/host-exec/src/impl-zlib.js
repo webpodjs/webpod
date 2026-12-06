@@ -17,18 +17,27 @@ const WINDOW = 65536;
 const windows = new WeakMap();
 function windowsOf(x) {
   let w = windows.get(x);
-  if (!w) windows.set(x, (w = { inPtr: x.malloc(WINDOW), outPtr: x.malloc(WINDOW), owner: null, buffer: null, offset: 0, len: 0 }));
+  if (!w) windows.set(x, (w = { inPtr: x.malloc(WINDOW), outPtr: x.malloc(WINDOW), owner: null, buffer: null, offset: 0, len: 0, n: 0 }));
   return w;
 }
-// The window's pointer to input's bytes from `used` on, and how many (WINDOW at most): copied there unless they are
-// already (node hands the rest of the same input back while the output fills chunk by chunk).
-function windowIn(w, owner, mem, input, used, again) {
+// The window's pointer to input's bytes from `used` on, and in w.n how many (WINDOW at most): copied there unless they are
+// already (node hands the rest of the same input back while the output fills chunk by chunk). owner: the stream.
+function windowIn(w, owner, input, used, again) {
   const at = input.byteOffset + used;
-  if (again && w.owner === owner && w.buffer === input.buffer && at >= w.offset && at < w.offset + w.len) return [w.inPtr + (at - w.offset), Math.min(w.offset + w.len - at, input.length - used)];
+  if (again && w.owner === owner && w.buffer === input.buffer && at >= w.offset && at < w.offset + w.len) { w.n = Math.min(w.offset + w.len - at, input.length - used); return w.inPtr + (at - w.offset); }
   const n = Math.min(WINDOW, input.length - used);
-  mem().set(input.subarray(used, used + n), w.inPtr);
-  Object.assign(w, { owner, buffer: input.buffer, offset: at, len: n });
-  return [w.inPtr, n];
+  owner.mem().set(input.subarray(used, used + n), w.inPtr);
+  w.owner = owner; w.buffer = input.buffer; w.offset = at; w.len = n; w.n = n;
+  return w.inPtr;
+}
+// A wasm module's memory as bytes (m) and a DataView (d), made again only when it grew (a new view of each at
+// every call was most of what a chunk allocated).
+const viewsOf = new WeakMap();
+function memOf(x) {
+  const b = x.memory.buffer;
+  let v = viewsOf.get(x);
+  if (!v || v.b !== b) viewsOf.set(x, (v = { b, m: new Uint8Array(b), d: new DataView(b) }));
+  return v;
 }
 
 // One inflate z_stream in the wasm module's memory (wasm32: z_stream is 56 bytes, uLong 4). At its end (Z_STREAM_END)
@@ -55,8 +64,8 @@ class WasmInflate {
   }
   // (its end: the state goes)
   release() { if (this.s) { this.x.inflateEnd(this.s); this.x.free(this.s); this.s = 0; } }
-  mem() { return new Uint8Array(this.x.memory.buffer); }
-  dv() { return new DataView(this.x.memory.buffer); }
+  mem() { return memOf(this.x).m; }
+  dv() { return memOf(this.x).d; }
   get msg() { const p = this.s ? this.dv().getUint32(this.s + 24, true) : 0; if (!p) return ""; const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
   // Inflates input into out (both Uint8Array views), through the windows, as one call of zlib's on all of them would:
   // zlib's code, availIn and availOut after. The calls go on while one stopped at a window's end only (its input
@@ -71,7 +80,7 @@ class WasmInflate {
     const tail = !!t && t.buffer === input.buffer && t.end === input.byteOffset + input.length && input.length <= t.left;
     let used = 0, made = 0, err;
     for (;;) {
-      const [p, n] = windowIn(w, this, () => this.mem(), input, used, tail || used > 0), room = Math.min(WINDOW, out.length - made);
+      const p = windowIn(w, this, input, used, tail || used > 0), n = w.n, room = Math.min(WINDOW, out.length - made);
       let d = this.dv();
       d.setUint32(s, p, true); d.setUint32(s + 4, n, true);
       d.setUint32(s + 12, w.outPtr, true); d.setUint32(s + 16, room, true);
@@ -139,8 +148,8 @@ class WasmDeflate {
     x.free(v);
     if (this.initErr === 0) this.setDictionary();
   }
-  mem() { return new Uint8Array(this.x.memory.buffer); }
-  dv() { return new DataView(this.x.memory.buffer); }
+  mem() { return memOf(this.x).m; }
+  dv() { return memOf(this.x).d; }
   get msg() { const p = this.s ? this.dv().getUint32(this.s + 24, true) : 0; if (!p) return ""; const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
   // (node_zlib.cc's SetDictionary: its error is not reported)
   setDictionary() {
@@ -205,8 +214,8 @@ const ZSTD_ERRORS = { 1: "GENERIC", 10: "prefix_unknown", 12: "version_unsupport
  */
 class CodecStream {
   constructor(x, kind) { this.x = x; this.kind = kind; this.enc = kind === "brotli-enc" || kind === "zstd-c"; this.win = windowsOf(x); this.scratch = x.malloc(32); this.error = null; this.last = 1; this.inPtr = 0; this.inCap = 0; this.lastIn = null; }
-  mem() { return new Uint8Array(this.x.memory.buffer); }
-  dv() { return new DataView(this.x.memory.buffer); }
+  mem() { return memOf(this.x).m; }
+  dv() { return memOf(this.x).d; }
   cstr(p) { const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
   init(params, pledged, dict) {
     const x = this.x, k = this.kind;
@@ -242,7 +251,7 @@ class CodecStream {
     this.flush = flush;
     let used = 0, made = 0;
     for (;;) {
-      const [p, n] = this.enc ? [at + used, input.length - used] : windowIn(w, this, () => this.mem(), input, used, tail || used > 0), room = Math.min(WINDOW, output.length - made);
+      const p = this.enc ? at + used : windowIn(w, this, input, used, tail || used > 0), n = this.enc ? input.length - used : w.n, room = Math.min(WINDOW, output.length - made);
       let leftIn, leftOut, end = false;
       if (k.startsWith("brotli")) {
         const d = this.dv();
