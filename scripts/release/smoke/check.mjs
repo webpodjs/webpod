@@ -16,7 +16,8 @@ try {
   console.log(JSON.stringify(r));
   if (r.node !== "42\n") throw new Error(`node printed ${JSON.stringify(r.node)}`);
   if (r.bootedFrom !== "snapshot") throw new Error(`booted ${r.bootedFrom}, expected the boot snapshot`);
-  const frame = page.frameLocator("iframe");
+  // The preview's frame; with the relay (SMOKE_PREVIEW=relay) the page also has the relay's hidden one.
+  const frame = page.frameLocator("iframe:not([hidden])");
   await frame.locator("body").getByText("hello from the pod").waitFor({ timeout: 120_000 });
   console.log("smoke test passed");
 } finally {
