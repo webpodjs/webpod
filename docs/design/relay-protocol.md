@@ -1,16 +1,16 @@
-# webpod relay protocol v1 (draft)
+# webpod relay protocol v1
 
-Status: draft for review. Implemented by `crates/webpod-relay-proto` (codec, no I/O), `crates/webpod-relay` (self-hosted, tokio) and the Cloudflare relay (Worker + Durable Object). The browser side is a `Relay` route in webpod-net: the gateway terminates the guest's TCP (and, later, UDP) and carries the byte streams, not IP packets, over one WebSocket.
+Status: **v1**, implemented by `crates/webpod-relay-proto` (codec, no I/O), `crates/webpod-relay` (self-hosted, tokio) and the Cloudflare relay (Worker + Durable Object, `edge/cloudflare`). The browser side is a `Relay` route in webpod-net (`crates/webpod-net/src/web/relay.rs`): the gateway terminates the guest's TCP and UDP and carries the byte streams, not IP packets, over one WebSocket.
 
 Why L4 and not L2 (c2w-net style Ethernet over WebSocket): the relay needs no TCP/IP stack (cheap on Cloudflare, where CPU time is billed), the browser already terminates TCP in smoltcp, overhead per byte is a few header bytes instead of Ethernet+IP+TCP, and destination policy (SSRF) is enforced on names and ports the relay understands.
 
 ## 1. Transport
 
 - One WebSocket per pod: `wss://<relay>/v1/connect`, subprotocol `webpod-relay.v1`. Binary messages only; each message carries exactly one frame (§2). Text messages are a protocol error.
-- WebTransport may be added later as an alternative transport with the same frames; WebSocket is mandatory (iOS has no WebTransport).
+- WebSocket is the only transport. WebTransport could carry the same frames as an alternative, but WebSocket stays mandatory (iOS has no WebTransport).
 - The browser cannot set headers on a WebSocket, so authentication happens in the first frame (`HELLO`), not in the URL (URLs end up in logs).
 - Keepalive: either side sends `PING` every 20 s when idle; a side that hears nothing for 60 s closes the connection. WebSocket ping/pong may be used in addition.
-- When the WebSocket closes, every stream on it is gone (equivalent to `RST`). The client reconnects with backoff and a fresh token; open guest connections are reset (NET-414).
+- When the WebSocket closes, every stream on it is gone (equivalent to `RST`). The client reconnects with backoff and a fresh token; open guest connections are reset.
 
 ## 2. Frames
 
@@ -22,12 +22,12 @@ All integers are big-endian.
 +--------+--------+-----------------------------------+------------------+
 ```
 
-`flags` is reserved (send 0, ignore on receipt). `stream` is 0 for session frames. Streams are opened by the client with odd ids (1, 3, 5,...), never reused within a session; even ids are reserved for relay-initiated streams (inbound port forwarding, later).
+`flags` is reserved (send 0, ignore on receipt). `stream` is 0 for session frames. Streams are opened by the client with odd ids (1, 3, 5,...), never reused within a session; even ids are reserved for relay-initiated streams (inbound port forwarding, not implemented).
 
 | type | name | dir | stream | payload |
 |---|---|---|---|---|
 | 0x01 | `HELLO` | C→R | 0 | `version u16`, `token_len u16`, `token` (UTF-8 JWT) |
-| 0x02 | `WELCOME` | R→C | 0 | `version u16`, `window u32` (initial per-stream window, both directions), `max_streams u16`, `features u32` (bit 0: UDP, bit 1: inbound) |
+| 0x02 | `WELCOME` | R→C | 0 | `version u16`, `window u32` (initial per-stream window, both directions), `max_streams u16`, `features u32` (bit 0: UDP, bit 1: inbound, reserved) |
 | 0x03 | `GOAWAY` | R→C | 0 | `code u16`, `reason` UTF-8. No new `OPEN`; existing streams continue. Also sent before closing on auth failure. |
 | 0x08 | `PING` | both | 0 | `nonce u64` |
 | 0x09 | `PONG` | both | 0 | the same `nonce u64` |
@@ -75,7 +75,7 @@ The browser maps codes 1/2/3/5/8 to TCP resets of the guest connection (after a 
 
 - Algorithms: `HS256` (shared secret) or `EdDSA` (Ed25519 public key configured on the relay).
 - Required claims: `aud` = `"webpod-relay"`, `exp` (the relay rejects tokens valid for more than its configured maximum, default 1 h), `sub` (tenant id, used for quotas and logs).
-- Optional claims: `nbf`; `allow`: list of destination patterns (`"*.github.com:22"`, `"10.0.0.0/8:*"` is still subject to the private-range policy unless the operator enables it); `streams`: max concurrent streams; `bps`: rate limit in bytes per second (both directions); `bytes`: total byte budget for the session; `udp`: `false` to forbid UDP.
+- Optional claims: `nbf`; `allow`: list of destination patterns (`"*.github.com:22"`, `"10.0.0.0/8:*"` is still subject to the private-range policy unless the operator enables it); `streams`: max concurrent streams; `bps`: rate limit in bytes per second (each direction); `bytes`: total byte budget for the session; `udp`: `false` to forbid UDP.
 - The relay answers `WELCOME` or `GOAWAY` (code 11) and closes. No frame other than `HELLO` is accepted before `WELCOME`; `HELLO` must arrive within 10 s.
 
 ### Issuing tokens
@@ -97,7 +97,7 @@ export function relayToken(userId, secret, { ttl = 600, allow } = {}) {
 
 For EdDSA the backend signs with an Ed25519 private key and the relay only holds the public key (`--ed25519-public-key`), which is preferable when the relay runs outside your trust boundary. `webpod-relay token` issues HS256 tokens for development.
 
-The SDK takes either a fixed `token` or a `getToken()` callback. With a callback it fetches a new token before the current one expires (it reads `exp`), and again after `GOAWAY` 11 (relay) or 401 (CORS proxy), then reconnects.
+The SDK's `network.relay` takes either a fixed `token` or a `getToken()` callback, which is called for every (re)connection, including after `GOAWAY` 11 (an expired token). The CORS proxy (`network.corsProxy`) takes a fixed `token`.
 
 ## 5. Destination policy (SSRF)
 
@@ -132,6 +132,6 @@ Audit log: one JSON line per stream when it ends: time, tenant, session, stream 
 | TCP | yes | yes (`cloudflare:sockets` `connect()`; port 25 and Cloudflare IPs blocked by the platform) |
 | UDP | yes | no (`OPEN` proto 2 → `RST` 10) |
 | DNS | system resolver | DoH (`cloudflare-dns.com`) |
-| inbound (later) | port forwarding | no |
+| inbound | not implemented (feature bit 1 reserved) | no |
 | scaling | one process | one Durable Object per session (`newUniqueId`), so sessions spread over the network; WebSocket Hibernation API (auth state in the socket attachment) lets idle sessions without open streams be evicted |
 | code | `crates/webpod-relay` | `edge/cloudflare` (JavaScript, tested in workerd via Miniflare) |

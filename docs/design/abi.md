@@ -1,10 +1,10 @@
-# webpod engine <-> host ABI (draft v1)
+# webpod engine <-> host ABI v1
 
-Status: **v1**. Implemented in `crates/webpod-abi`.
+Status: **v1**, implemented. Rust: `crates/webpod-abi`; TypeScript: `packages/abi`; C (QEMU-Wasm): `engines/qemu-wasm/src/chardev/webpod-ring.h`. QEMU-Wasm uses channel mode; virtqueue mode is implemented in `webpod-abi` (`SplitQueue`, `msg`) but no engine uses it yet.
 
 ## Goals
 
-- The emulation engine (QEMU-Wasm first, a Rust JIT later) and the Rust device backends (`webpod-virtio`, `webpod-net`, `webpod-fs`) are separate Wasm modules, usually in separate Workers, built from separate source trees (GPL engine, Apache-2.0 host). They share nothing but `SharedArrayBuffer` regions and this specification.
+- The emulation engine (QEMU-Wasm today; the ABI leaves room for others, such as a Rust JIT) and the Rust device backends (`webpod-virtio`, `webpod-net`, `webpod-fs`) are separate Wasm modules, usually in separate Workers, built from separate source trees (GPL engine, Apache-2.0 host). They share nothing but `SharedArrayBuffer` regions and this specification.
 - The data plane never goes through `postMessage`: payloads move through lock-free rings in shared memory and peers are woken with `Atomics.notify` only when they actually sleep. `postMessage` is used for setup (handing over the `SharedArrayBuffer`s and the device table) and lifecycle only.
 - Every layout is specified in bytes, little-endian, so the C (QEMU) and TypeScript sides can be written without Rust.
 
@@ -15,7 +15,7 @@ Status: **v1**. Implemented in `crates/webpod-abi`.
 | Who runs the virtio transport and queues | the engine (e.g. QEMU's own `virtio-net-pci`, `virtio-serial`) | the host (`webpod_abi::virtqueue::SplitQueue`) |
 | What crosses the boundary | device payloads: Ethernet frames, console bytes, block requests | guest RAM access, queue configuration, doorbells, interrupts |
 | Engine work | a small backend per device class (QEMU netdev / chardev / block driver) that reads and writes rings | expose RAM + forward MMIO/PCI queue registers and kicks |
-| Used by | **QEMU-Wasm, phase 1** | Rust JIT engine; QEMU later if vhost-style offload pays off |
+| Used by | **QEMU-Wasm** | no engine yet (a Rust JIT engine; QEMU if vhost-style offload pays off) |
 
 Device backends are written against payload-level interfaces (a frame source/sink, a byte stream, a block request queue). In channel mode those are fed directly by rings; in virtqueue mode a generic adapter in `webpod-virtio` pops chains from `SplitQueue` and feeds the same interfaces. So `webpod-net` only ever sees Ethernet frames and never depends on which mode the engine uses.
 
@@ -57,11 +57,13 @@ In Rust: `Ring::init` / `Ring::attach`, `Producer::try_push` / `try_reserve` + `
 | net | engine -> host, host -> engine | one Ethernet frame, no virtio-net header |
 | console | engine -> host, host -> engine | a chunk of bytes; messages carry no framing meaning |
 | block | engine -> host requests, host -> engine completions | see below (data inline) |
-| agent | engine -> host, host -> engine | byte stream of the agent protocol (`docs/design/agent-protocol.md`), arbitrary chunks; framing belongs to the protocol, ring message boundaries carry no meaning. QEMU: `virtserialport name=org.webpod.agent` on a `webpod` chardev; guest path `/dev/virtio-ports/org.webpod.agent` |
+| agent | engine -> host, host -> engine | byte stream of the agent protocol ([agent-protocol.md](agent-protocol.md)), arbitrary chunks; framing belongs to the protocol, ring message boundaries carry no meaning. QEMU: `virtserialport name=org.webpod.agent` on a `webpod` chardev; guest path `/dev/virtio-ports/org.webpod.agent` |
+| qmp | engine -> host, host -> engine | byte stream of the QEMU monitor protocol (`-mon mode=control` on a `webpod` chardev), arbitrary chunks |
+| 9p | engine -> host requests, host -> engine replies | one 9P2000.L message per ring message, unchanged (`size[4] type[1] tag[2] ...`); replies are matched by tag and may come in any order. QEMU: `-device virtio-9p-webpod-pci,mount_tag=TAG,channel=ID` (`engines/qemu-wasm/src/hw/9pfs/webpod-9p.c`); the host's server is webpod-fs `WorkspaceFs` ([workspace-fs.md](workspace-fs.md)) |
 
 ### Block requests (channel mode)
 
-Data travels inline in ring messages (MVP decision; to measure against a separate shared data buffer). Little-endian.
+Data travels inline in ring messages by default; large requests may instead pass their data by descriptor (below). Little-endian.
 
 Request (engine -> host): 24-byte header, then data for OUT only.
 
@@ -86,7 +88,7 @@ Completion (host -> engine): 12-byte header, then data.
 | 8 | u32 `len` | data bytes that follow: request `len` for a successful IN, 20 for GET_ID, else 0 |
 | 12 | data | |
 
-A request's data must fit one message (`capacity / 2 - 4 - 24`); with the default 1 MiB ring the engine uses `max_transfer = 256 KiB`. Extension (opt-in; host side implemented, engine pending): data by descriptor into guest RAM for large IN/OUT, `docs/design/blk-indirect.md`. The host validates every header (unknown `op` -> UNSUPP; misaligned, out-of-range or oversized `len` -> IOERR) and never panics. The codec lives in `webpod_abi::blk`.
+A request's data must fit one message (`capacity / 2 - 4 - 24`); with the default 1 MiB ring the engine uses `max_transfer = 256 KiB`. Extension (opt-in, implemented on both sides): data by descriptor into guest RAM for large IN/OUT, [blk-indirect.md](blk-indirect.md). The host validates every header (unknown `op` -> UNSUPP; misaligned, out-of-range or oversized `len` -> IOERR) and never panics. The codec lives in `webpod_abi::blk`.
 
 ### QEMU-Wasm implementation
 
@@ -94,7 +96,7 @@ A request's data must fit one message (`capacity / 2 - 4 - 24`); with the defaul
 
 `engines/qemu-wasm/src/block/webpod.c` is a block protocol driver (`-drive format=raw,file.driver=webpod,file.channel=ID,file.size=BYTES[,file.ring-size=1M]`) behind `virtio-blk-pci,serial=...`. Each request coroutine pushes one request (ids allocated per device, up to 256 KiB of data, `max_transfer`), yields, and is woken by the completion bottom half, which matches completions by id (out of order is fine). It announces `{ kind: "blk", rx: completions, tx: requests }`. Discard and write-zeroes map to DISCARD and WRITE_ZEROES.
 
-`engines/qemu-wasm/src/net/webpod.c` is a netdev (`-netdev webpod,id=N,channel=ID[,ring-size=1M]`, QAPI `NetdevWebpodOptions`) behind `virtio-net-pci`: one Ethernet frame per message, no virtio-net header (`vnet_hdr: false`). Guest frames are pushed as they are sent; when the ring is full the frame stays in QEMU's queue and a 1 ms timer retries. Host frames are delivered with `qemu_send_packet_async`; while the NIC cannot take more the bottom half pauses until the sent callback. It announces `{ kind: "net", rx: to the guest, tx: from the guest }`. The engine Worker (`engines/qemu-wasm/host/engine-worker.js`) maps the announcements to the device table (`docs/design/host-engine.md`).
+`engines/qemu-wasm/src/net/webpod.c` is a netdev (`-netdev webpod,id=N,channel=ID[,ring-size=1M]`, QAPI `NetdevWebpodOptions`) behind `virtio-net-pci`: one Ethernet frame per message, no virtio-net header (`vnet_hdr: false`). Guest frames are pushed as they are sent; when the ring is full the frame stays in QEMU's queue and a 1 ms timer retries. Host frames are delivered with `qemu_send_packet_async`; while the NIC cannot take more the bottom half pauses until the sent callback. It announces `{ kind: "net", rx: to the guest, tx: from the guest }`. The engine Worker (`engines/qemu-wasm/host/engine-worker.js`) maps the announcements to the device table ([host-engine.md](host-engine.md)).
 
 ## Virtqueue mode
 
@@ -104,17 +106,18 @@ A request's data must fit one message (`capacity / 2 - 4 - 24`); with the defaul
 
 ## Setup (control plane)
 
-At boot the host creates one `SharedArrayBuffer` per ring (or one buffer with several 64-byte aligned regions), formats it, and sends the engine Worker a device table over `postMessage`: `[{ slot, class: "net" | "console" |..., mode: "channel" | "virtqueue", rx, tx, vnet_hdr: false }]`. `vnet_hdr` is reserved for net devices: v1 frames carry no virtio-net header and the field must be false; setting it later enables checksum/TSO offload metadata in front of each frame. The exact message shape belongs to `webpod-host` and will be fixed with the first end-to-end boot.
+At boot the host sends the engine Worker a device table over `postMessage` (`{ slot, class, id, capacity, ... }` per device). An engine that can only address its own linear memory, as QEMU-Wasm, allocates and formats the rings there (a `SharedArrayBuffer` in the pthreads build) and answers with their byte offsets; the host and the device Workers attach to the same buffer at those offsets. `vnet_hdr` is reserved for net devices: v1 frames carry no virtio-net header and the field must be false; setting it later enables checksum/TSO offload metadata in front of each frame. The exact messages are specified in [host-engine.md](host-engine.md).
 
 ## Defaults
 
 | Ring | Capacity |
 |---|---|
 | net (each direction), block (each direction) | 1 MiB |
-| console (each direction), doorbells/interrupts | 64 KiB |
+| console, agent, qmp (each direction), doorbells/interrupts | 64 KiB |
+| 9p (each direction) | 4 MiB (at least enough for `msize`: a message of `msize` must fit `capacity / 2 - 4`) |
 
-## Decisions (review of v1 draft)
+## Decisions
 
-1. Block data inline in ring messages for MVP; measures against a separate buffer.
+1. Block data inline in ring messages by default; large IN/OUT may go by descriptor ([blk-indirect.md](blk-indirect.md)).
 2. Net frames carry no virtio-net header in v1; `vnet_hdr` is reserved in the device table.
 3. Capacity defaults as above.

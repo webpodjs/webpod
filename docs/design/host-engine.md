@@ -1,6 +1,6 @@
 # webpod-host: engine Worker interface and host topology
 
-Status: **v1, agreed between and (kite, host)**. Complements docs/design/abi.md (ring layout, payloads). Implemented host side in `packages/sdk/src/host/` (`PodHost`, `createEngineBackend`), exercised by a mock engine in `packages/sdk/test/fixtures/mock-engine.mjs`.
+Status: **v1**, implemented. Complements [abi.md](abi.md) (ring layout, payloads). Host side in `packages/sdk/src/host/` (`PodHost`, `createEngineBackend`), exercised by a mock engine in `packages/sdk/test/fixtures/mock-engine.mjs`; engine side in `engines/qemu-wasm/host/engine-worker.js`.
 
 ## 1. Topology
 
@@ -8,11 +8,11 @@ Status: **v1, agreed between and (kite, host)**. Complements docs/design/abi.md 
 page (SDK) Pod.boot({ engine }) -> createEngineBackend -> PodHost
  ├─ engine Worker QEMU-Wasm; owns the rings, in its own wasm memory
  ├─ net Worker webpod-net + egress + inbound bridge device: net
- ├─ fs Worker webpod-fs PodVolumes + BlkServer (ada) devices: blk x2
- └─ main thread agent channel -> createAgentBackend, console channel -> pod.console
+ ├─ fs Worker webpod-fs PodVolumes + BlkServer devices: blk x2, 9p (workspace)
+ └─ pump Worker byte channels: agent -> createAgentBackend, console -> pod.console, qmp
 ```
 
-QEMU (emscripten C) can only address its own linear memory, so **the engine allocates and formats every ring inside its wasm memory** (a `SharedArrayBuffer` in the pthreads build) and reports byte offsets. The host and the device Workers attach to the same buffer at those offsets (`new RingProducer(memory, offset)` / `new RingConsumer(memory, offset)`). Rust backends do not address that memory: their TS pump pops a message and copies it into Rust (one copy per message).
+QEMU (emscripten C) can only address its own linear memory, so **the engine allocates and formats every ring inside its wasm memory** (a `SharedArrayBuffer` in the pthreads build) and reports byte offsets. The host and the device Workers attach to the same buffer at those offsets (`new RingProducer(memory, offset)` / `new RingConsumer(memory, offset)`). Rust backends do not address that memory: their TS pump pops a message and copies it into Rust (one copy per message). The byte channels (console, agent, QMP) are pumped by a module Worker of their own (`packages/sdk/src/host/pump-worker.ts`), not the page's main thread, whose timers are throttled while the page is hidden.
 
 ## 2. Engine manifest
 
@@ -26,7 +26,7 @@ Published next to the engine build; URLs relative to the manifest:
   "assets": { "wasm": "qemu-system-x86_64.wasm", "kernel": "bzImage", "initrd": "initramfs.cpio.zst" } }
 ```
 
-The host resolves `assets` to absolute URLs and passes them through untouched.
+The host resolves `assets` to absolute URLs and passes them through untouched. Optional `build` and `kernel` objects identify the engine build and guest kernel; memory snapshots are bound to them. The QEMU-Wasm build emits a flat asset map instead (`{ js, wasm, worker, data, dataLoader, qemuArgs, build, kernel }`), which the host normalizes to the form above with `engine-worker.js` as the Worker. `qemuArgs` names a module exporting `buildArgs(boot)`, which turns the boot message into QEMU arguments.
 
 ## 3. Messages
 
@@ -64,7 +64,7 @@ type DeviceSpec = {
   blockSize?: number, // blk: guest logical/physical block size (default 4096); the
                                         // FS Worker rejects requests not aligned to it
   indirect?: boolean, // blk: large IN/OUT may pass data by descriptor into guest
-                                        // RAM (docs/design/blk-indirect.md); PodHost sets it when the
+                                        // RAM (blk-indirect.md); PodHost sets it when the
                                         // FS Worker's volumes reply says so
   indirectMin?: number, // blk: smallest indirect request in bytes (engine default 64 KiB)
   vnet_hdr?: false, mac?: string, // net
@@ -93,6 +93,8 @@ Engine -> host:
                                         // while a size is unknown), at most every 250 ms, done once all are in
 { type: "phase", name: "main" } // optional: QEMU's main called (runtime up, threads loaded); the
                                         // host's timeline has it as "engine main"
+{ type: "stats", offset: number } // optional: where the engine's statistics are in `memory`
+                                        // (QEMU-Wasm: src/include/qemu/webpod-stats.h)
 { type: "started" } // guest running
 { type: "exit", code: number }
 { type: "error", message: string }
@@ -102,7 +104,7 @@ Engine -> host:
 
 `toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure. It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s) of visible time from the boot message, or, from an engine that reports `progress`, from the end of its download: the download itself fails only when it makes no progress for `downloadStallMs` (`engine.downloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. Its error says the boot's last step (`(its last step: engine main, at 4.2 s)`: stuck in QEMU before its chardevs; `downloaded`: in the runtime's start, its threads). The FS Worker's downloads (`download`, §4) time the same way what waits on them: a boot snapshot's import (`fetch-boot-snapshot`) fails when they make no progress for `downloadStallMs`, and the agent's hello (`engine.bootTimeoutMs`, default 120 s: a cold boot reads the image as it goes) waits on past its deadline until they do. `channels` never waits for RAM: block devices issue requests before machine init (which announces RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram` message) only before taking or filling a memory snapshot.
 
-## 3b. Memory snapshots (route (c), docs/design/snapshot.md)
+## 3b. Memory snapshots (route (c), [snapshot.md](snapshot.md))
 
 Guest RAM is a shared block in the engine's memory and migration runs with `x-ignore-shared`, so the QEMU migration stream carries device/CPU state only. `EngineBackend.snapshotMemory(name)`: drop the guest's page cache (agent) → QMP `migrate-set-capabilities` x-ignore-shared, `stop`, `migrate file:/tmp/webpod-snapshot.state`, poll `query-migrate` → engine `fs` read of the state file → FS Worker `snapshot-memory` (RAM straight from `memory` + device state + disks + binding) → `cont`.
 
@@ -133,7 +135,7 @@ The host creates them and hands over the rings; each Worker pumps its own rings.
   ephemeral?: { data: "" | "locked" | "memory" | "stalled", workspace: "" | "locked" | "no-opfs" | "shared" | "stalled" } }
 { type: "ready", serial?, id? } // attach done (blk by serial, 9p by id)
 { type: "step", text } // what the Worker is doing (fs: "init: volumes",...): a "no reply" names it
-{ type: "storage-stalled", what, ms, advice } // fs: a storage call pending long (docs/design/storage.md)
+{ type: "storage-stalled", what, ms, advice } // fs: a storage call pending long (storage.md)
 { type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)
 { type: "relay-token-request", id } // net: the relay needs a token (network.relay.getToken)
 { type: "stopped" } // after stop (flushed); the host then terminates it
@@ -153,4 +155,4 @@ The device Worker consumes `fromEngine` (frames / block requests) and produces i
 ## 6. Modes
 
 - **iso**: as above.
-- **noiso**: no `SharedArrayBuffer` at all, so `PodHost.start` fails with `UNSUPPORTED` for now. Plan: a single-threaded engine build with the host backends co-located in the engine Worker, pumped from a QEMU main-loop hook; to be designed after iso boots.
+- **noiso**: no `SharedArrayBuffer` at all. Not implemented: `PodHost.start` fails with `UNSUPPORTED`. A possible design is a single-threaded engine build with the host backends co-located in the engine Worker, pumped from a QEMU main-loop hook.

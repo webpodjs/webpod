@@ -1,19 +1,19 @@
 # wasix-lite: processes, pipes, sockets and threads for WASI programs on the host
 
-Status: design, not implemented. R3 §4 item 6 and R3-B §5. Base: develop 66409e0, with light WASI Worker (`claude/t244-wasi-worker`, being redone on develop) taken as the runner it extends.
+Status: implemented in host-exec since 0.3.0 (`packages/host-exec/src/wasix-lite.js`, `wasix-proc.js`, `wasix-sock.js`, `wasix-net.js`, `wasi-worker.js`): steps 1 to 4 of §7 (process basics, processes, sockets, threads); `webpod.host.caps` says `wasixLite`, `spawn`, `net` and `threads`. Step 5 (`epoll_*`, `fd_event`) is not implemented: those imports answer ENOSYS. The C library, `libwebpod-wasix`, is in [webpod-tools](https://github.com/webpodjs/webpod-tools) (`scripts/tools/common/webpod-wasix-*.c`). The sections below are the design, with "As built" notes where the implementation settled details.
 
-wasix-lite is the part of WASIX (`wasix_32v1`, Wasmer's extension of WASI preview 1) that maps onto what host mode already has: the spawn route and the controller for child processes, the net Worker for sockets, Web Workers on a shared memory for threads. It has no `fork` and no `exec`. It is what git's hooks, editors, pagers, credential helpers and remotes, CPython's `subprocess` and `socket`, and tools such as curl and make need, and what a WASI preview 1 program cannot do today.
+wasix-lite is the part of WASIX (`wasix_32v1`, Wasmer's extension of WASI preview 1) that maps onto what host mode already has: the spawn route and the controller for child processes, the net Worker for sockets, Web Workers on a shared memory for threads. It has no `fork` and no `exec`. It is what git's hooks, editors, pagers, credential helpers and remotes, CPython's `subprocess` and `socket`, and tools such as curl and make need, and what a WASI preview 1 program cannot do.
 
 ## 0. Decisions
 
 1. **ABI: `wasix_32v1` names and signatures, a subset.** The functions are wasix-libc's (`api_wasix.h`, generated from `wasix_v1.witx`, at wasix-org/wasix-libc 2025b44a), so a binary built for the subset also runs on Wasmer, and a wasix-libc binary runs here as far as it stays inside it. Every other `wasix_32v1` import is linked to a stub that answers ENOSYS (`stack_checkpoint`/`stack_restore`, which `fork` needs, trap), so a module loads and fails where it uses them, as a program does with a system call the kernel lacks. No new import module of ours.
 2. **Binaries: wasi-sdk 34 and wasi-libc as today, plus `libwebpod-wasix.a`** (webpod-tools' scripts/tools/common, next to webpod-posix): `posix_spawn`, `waitpid`, `pipe`, `dup`/`dup2`, `fcntl`'s fd flags, `kill`, `getpid`, `sigaction`, sockets and `getaddrinfo` on the subset's imports, replacing wasi-libc's ENOTSUP stubs (wasi-libc's `pipe`, `dup` and `dup2` link today and fail). One toolchain, one libc; a package imports what it calls and no more. wasix-libc stays a reference and a second source, not the build (§3).
-3. **Runtime: in host-exec, on light WASI Worker.** A module that imports `wasix_32v1` runs split in two: the light Worker becomes the process (an event loop: the controller, its children's ports, net-client, signals) and the wasm runs on a thread Worker of its own, which blocks in `Atomics.wait` (pipe.js's `waitGC` on WebKit) while the process side does the work and writes the answer into shared memory. A WASI preview 1 module without `wasix_32v1` imports runs on the light Worker's own thread, as has it.
+3. **Runtime: in host-exec, on the light WASI Worker.** A module that imports `wasix_32v1` runs split in two: the light Worker becomes the process (an event loop: the controller, its children's ports, net-client, signals) and the wasm runs on a thread Worker of its own, which blocks in `Atomics.wait` (pipe.js's `waitGC` on WebKit) while the process side does the work and writes the answer into shared memory. A WASI preview 1 module without `wasix_32v1` imports runs on the light Worker's own thread, as before.
 4. **No fork, no exec, no asyncify, no JSPI.** `proc_fork` would copy the instance's memory and needs asyncify'd binaries; JSPI is not in WebKit. Blocking calls block a thread, as host-exec's 9P and `spawnSync` already do.
 5. **The same routes and rules as a host node process** (§5): a wasm program gets nothing a `node` child of the same process could not do.
 6. **Order** (§7): file descriptors, pipes and the process basics; `proc_spawn` and `proc_join` over the spawn route; git (its `start_command` on `posix_spawn`, a JS remote helper for https); sockets; threads; CPython.
 
-## 1. What there is (develop 66409e0)
+## 1. What it builds on
 
 | Piece | What it does | What wasix-lite takes from it |
 |---|---|---|
@@ -24,7 +24,7 @@ wasix-lite is the part of WASIX (`wasix_32v1`, Wasmer's extension of WASI previe
 | `spawn-route.js` | a child of a host process goes to `node`, `wasi`, `guest` or `answer` | `proc_spawn`'s routing, unchanged |
 | `worker.js` `host.spawn` | a child over a MessagePort: stdin a SAB pipe (node children) or `stdin` messages (guest children), output as `out` messages with credit, `exit`, `kill`; `kill-pid` and `listen` through `ctl` | the same messages from the process side |
 | `net-client.js`, `udp-socket.js`, `unix-socket.js` | a host process's TCP, UDP and unix sockets: the net Worker's host connections (routes, deny rules, CORS proxy, relay), listens held in the guest by the agent | sockets, from the process side |
-| `tools/run.cjs`, `webpod.host` | wpm's runner: `abi: "wasix-lite"` exits 126 today (`caps.wasixLite` is false); `needs` against `caps` | the route sends a wasix-lite plan to the light Worker (§4.6) |
+| `tools/run.cjs`, `webpod.host` | wpm's runner: `abi: "wasix-lite"` exited 126 before wasix-lite (`caps.wasixLite` was false); `needs` against `caps` | the route sends a wasix-lite plan to the light Worker (§4.6) |
 | webpod-tools' `scripts/tools/common/webpod-posix*.c` | what wasi-libc lacks, answered as a system that cannot (`system()` ENOSYS; fork, exec, kill fail) | `libwebpod-wasix.a` replaces those answers where the subset can (§3) |
 
 ## 2. The subset
@@ -40,7 +40,7 @@ Signatures are `api_wasix.h`'s. "Process side" is the light Worker's JS (§4.1);
 | `fd_dup(fd)`, `fd_dup2(fd, min, cloexec)` | a new fd on the same open file description (§4.2): `fd_dup`'s the lowest free one, `fd_dup2`'s the lowest from `min` on (F_DUPFD's, Wasmer's) | `fd_renumber` stays preview 1's (`from` goes; Wasmer keeps it): libwebpod-wasix's `dup2(old, new)` closes `new`, then `fd_dup2(old, new, 0)` |
 | `fd_fdflags_get/set` | FD_CLOEXEC on the fd (wasix-libc's `fcntl(F_SETFD)`) | |
 | `fd_pipe(*r, *w)` | a SAB pipe (pipe.js), its two ends in the fd table: the first reads what the second writes, as Wasmer's (its header calls them both ways) | 64 KB, a Linux pipe's |
-| `poll_oneoff` (preview 1) | widened: pipes and sockets as well as stdin and clocks, read and write readiness | `epoll_*`: later, on the same readiness |
+| `poll_oneoff` (preview 1) | widened: pipes and sockets as well as stdin and clocks, read and write readiness | `epoll_*`: not implemented (ENOSYS) |
 | `tty_get/tty_set` | cols and rows from start's size and resize; `echo` / `line_buffered` set raw mode as `setRawMode` does (HostTty for the shim's processes) | width and height 0 |
 | `proc_signals_sizes_get`, `proc_signals_get` | the dispositions the parent passed (`proc_spawn`'s, ignored signals of a guest parent) | wasix-libc's start needs them |
 | `callback_signal(name)` | the export the process side calls for a signal (wasix-libc: `__wasm_signal`) | delivered at a call's return or in a wait (§4.4) |
@@ -100,11 +100,11 @@ Not done yet, for: `pthread_exit` (libwebpod-wasix can take over wasi-libc's pth
 
 ### 2.5 Not in it
 
-`proc_fork`, `proc_fork_env`, `proc_exec*`, `proc_snapshot` (ENOSYS), `stack_checkpoint`, `stack_restore` (a trap: only asyncify'd `fork` reaches them), `port_*` (a virtual network card), `sock_pair` (ENOTSUP; `fd_pipe` is the pair), `sock_send_file`, multicast, `fd_event` (later, with epoll), `dl*`, `closure_*`, `call_dynamic`, `reflect_signature`, `context_*`, `clock_time_set` (EPERM). A program that forks gets an error where it forks: git without the spawn patch, CPython's `subprocess` without `posix_spawn` (§6).
+`proc_fork`, `proc_fork_env`, `proc_exec*`, `proc_snapshot` (ENOSYS), `stack_checkpoint`, `stack_restore` (a trap: only asyncify'd `fork` reaches them), `port_*` (a virtual network card), `sock_pair` (ENOTSUP; `fd_pipe` is the pair), `sock_send_file`, multicast, `fd_event` (not implemented, as epoll), `dl*`, `closure_*`, `call_dynamic`, `reflect_signature`, `context_*`, `clock_time_set` (EPERM). A program that forks gets an error where it forks: git without the spawn patch, CPython's `subprocess` without `posix_spawn` (§6).
 
 ## 3. Where the binaries come from
 
-| | wasi-sdk 34 + wasi-libc + libwebpod-wasix (proposed) | wasix-libc (Wasmer's) |
+| | wasi-sdk 34 + wasi-libc + libwebpod-wasix (chosen) | wasix-libc (Wasmer's) |
 |---|---|---|
 | Toolchain | ours (webpod-tools' scripts/tools, sha256-pinned), as every package now | a second sysroot built from wasix-libc's tag with wasi-sdk's clang |
 | Imports | preview 1 and the wasix-lite functions the program calls | wasix-libc's start needs `proc_signals_*` and `callback_signal`; it is built with `THREAD_MODEL=posix` (atomics, an imported shared memory) |
@@ -127,16 +127,16 @@ controller (page) <-protocol 1-> light Worker: the process (event loop) <-port, 
                                       the word, the reply and doorbell buffers createWasi + wasix-lite
 ```
 
-- The controller starts a light Worker for a route of kind `wasi`. If `WebAssembly.Module.imports` names `wasix_32v1`, the light Worker asks the controller for its thread (`wasix-thread`): another `wasi-worker.js` Worker the controller boots as a thread of the process, as a `worker_threads` thread (the process's pid, 9P sessions of its own: a P9Vfs and its fids live in one Worker), starts with a port and ends with the process. On the port the light Worker sends it the Module, the stdin pipe, start's argv, env, cwd, ids and tty, the output's credit and the process's word (below); else it runs the module itself, as does.
+- The controller starts a light Worker for a route of kind `wasi`. If `WebAssembly.Module.imports` names `wasix_32v1`, the light Worker asks the controller for its thread (`wasix-thread`): another `wasi-worker.js` Worker the controller boots as a thread of the process, as a `worker_threads` thread (the process's pid, 9P sessions of its own: a P9Vfs and its fids live in one Worker), starts with a port and ends with the process. On the port the light Worker sends it the Module, the stdin pipe, start's argv, env, cwd, ids and tty, the output's credit and the process's word (below); else it runs the module itself, as before.
 - A call the wasm thread cannot answer alone (spawn, join, a socket, a signal, a child's pipe that needs a pump) is `postMessage` to the process side, then `Atomics.wait` on the thread's slot of the channel buffer, which the process side fills (result, errno, data) and notifies. The process side never waits: what it waits for (a connection, a child's exit) answers when its event comes. This is worker.js's `ctlCall` turned around. Stage 1 has no such call: what the process side has for the thread then is the word's (§4.4). Stage 2's are spawn, join and signal: the slot is `chan`, a SharedArrayBuffer the process side writes the answer's JSON into, then the call's id; a join a signal interrupts (EINTR) is given up (`call-cancel`), and an answer that came meanwhile is put back, so the next join gets that child.
-- Bulk data does not go through the channel: pipes and sockets are SAB rings (pipe.js) the wasm thread reads and writes itself; the process side fills and drains them from its events. A ring the process side must drain (a guest child's stdin, a socket's send ring) gets a doorbell `postMessage` from the wasm thread after a write: WebKit loses cross-Worker `Atomics.waitAsync` wake-ups (engine-webkit.md), a message it does not.
+- Bulk data does not go through the channel: pipes and sockets are SAB rings (pipe.js) the wasm thread reads and writes itself; the process side fills and drains them from its events. A ring the process side must drain (a guest child's stdin, a socket's send ring) gets a doorbell `postMessage` from the wasm thread after a write: WebKit loses cross-Worker `Atomics.waitAsync` wake-ups, a message it does not.
 - Output to the owner (fd 1 and 2 when they are the process's own): `out` messages from the thread on its port, which the process side passes on; the thread waits on credit itself, as a process does.
 
 ### 4.2 The fd table
 
-createWasi's table becomes a table of open file descriptions with reference counts: stdio (the process's own), file and directory (9P handles), pipe end, socket, and later epoll. `fd_dup` and `fd_dup2` share an entry, `fd_renumber` moves one, `fd_close` drops a reference, FD_CLOEXEC is per fd. A `dup2` onto 0, 1 or 2 replaces the process's stdio for the program (what `2>&1` in a library does). `fd_fdstat_get` reports a pipe as a socket (uvwasi's, as ), a socket as `socket_stream` or `socket_dgram`.
+createWasi's table becomes a table of open file descriptions with reference counts: stdio (the process's own), file and directory (9P handles), pipe end, socket (epoll is not implemented). `fd_dup` and `fd_dup2` share an entry, `fd_renumber` moves one, `fd_close` drops a reference, FD_CLOEXEC is per fd. A `dup2` onto 0, 1 or 2 replaces the process's stdio for the program (what `2>&1` in a library does). `fd_fdstat_get` reports a pipe as a socket (as uvwasi does), a socket as `socket_stream` or `socket_dgram`.
 
-With threads (stage 4) the table and the 9P sessions move to the process side and every fd call is a round trip there: fds are the process's, not a thread's, and a P9Vfs and its fids live in one Worker. Single-threaded programs (git, sqlite, coreutils) keep direct path.
+With threads (stage 4) the table and the 9P sessions move to the process side and every fd call is a round trip there: fds are the process's, not a thread's, and a P9Vfs and its fids live in one Worker. Single-threaded programs (git, sqlite, coreutils) keep the direct path.
 
 As built: the process side has the fd table (createWasi with `o.async`), its 9P sessions, the sockets (wasix-sock.js and wasix-net.js both there) and the children. A thread's call is a message with the call's arguments (pointers into the shared memory, which the process side reads and writes itself), answered in that thread's `chan` (a slot per depth: a signal handler that makes calls in a wait). The process side never waits: a call that would (a pipe's or socket's read or write, stdin, `poll_oneoff`, the owner's credit, a join, a resolve) is a generator that yields what it waits for, and is resumed once that is ready (looked at after every call and event of the process side, else by a timer from 1 to 16 ms) or its time is up. A signal the thread's program handled in such a wait (without SA_RESTART) cancels the call: the process side answers EINTR, or what the call did before the cancel came, so nothing it read is lost. A blocking write to a pipe writes all of it, as on Linux. `poll_oneoff` of clocks alone stays the thread's (a sleep). A file of the program's is opened in the process side's sessions, as before in the thread's.
 
@@ -165,7 +165,7 @@ As built: a pipe's description has holders, an Int32Array on a SharedArrayBuffer
 
 ### 4.5 The light Worker without wasix
 
-A preview 1 module keeps single Worker. The cost of the second Worker (its start, the Module shared) is paid only by modules that import `wasix_32v1`.
+A preview 1 module keeps a single Worker. The cost of the second Worker (its start, the Module shared) is paid only by modules that import `wasix_32v1`.
 
 ### 4.6 Routing and the manifest
 
@@ -184,7 +184,7 @@ A preview 1 module keeps single Worker. The cost of the second Worker (its start
 
 ## 6. Acceptance
 
-**git first.** What `tool-git`'s notes list as failing today, with the guest's git as the reference:
+**git first.** What `tool-git`'s notes listed as failing before wasix-lite, with the guest's git as the reference. As built, the remotes are the helper (`lib/remote-http.cjs` in webpod-tools' git package: git's remote helper protocol over node's http and https), git is built without threads, and git:// uses libwebpod-wasix's sockets:
 
 1. libwebpod-wasix in git's build; git's `start_command` and `finish_command` on `posix_spawn` and `waitpid` (a `__wasi__` branch of run-command.c, next to the Windows one that spawns too: dup2 file actions for `in`, `out`, `err`, CHDIR for `dir`, the child's environment); `wasi.patch`'s "runs in its process instead" parts go.
 2. Hooks: pre-commit and commit-msg as shell scripts (the guest's `sh`, through the route), husky's; exit codes and output as native. `!` aliases, `git stash`, `git gc` (pack-objects, repack as children), credential helpers (`store`; `cache` talks to its daemon over a unix socket: stage 3), git's shell-script commands (the guest's `sh`, through the route).
@@ -195,9 +195,11 @@ A preview 1 module keeps single Worker. The cost of the second Worker (its start
 
 Each stage has harness cases (`packages/host-exec/test`) built from a C test program with wasi-sdk 34 and libwebpod-wasix (the `wprobe` fixture's way), compared with the same program built natively: fd and pipe behavior, spawn with each kind of child and each stdio, join and signals, sockets against the harness's net Worker, threads with futexes; on Chromium, Firefox and WebKit.
 
-## 7. Who does what, in order
+## 7. Steps
 
-| Step | (host-exec, SDK) | (webpod-tools' scripts/tools) |
+Steps 1 to 4 are implemented; step 5 is not.
+
+| Step | host-exec, SDK | webpod-tools' scripts/tools |
 |---|---|---|
 | 1 | createWasi's open file descriptions (dup, dup2, CLOEXEC, pipes, poll on pipes); getcwd/chdir, proc_id, tty, the signal imports; ENOSYS stubs for the rest; the light Worker's wasix mode with the thread Worker and channel (§4.1) | libwebpod-wasix's fd and process-identity part (pipe, dup*, fcntl, getpid, sigaction, kill to self); the C test program |
 | 2 | proc_spawn3 / proc_spawn2, proc_join, proc_signal on the process side; the child stdio table of §4.3 (rings filled from out messages with credit, doorbells for a guest child's stdin); SDK controller: a light Worker's spawn, reap and kill-pid taken as a node Worker's (protocol 1) | posix_spawn, waitpid, system, popen; git's start_command on them; hooks and aliases in git's test.json |

@@ -1,6 +1,6 @@
-# webpod CORS proxy protocol v1 (draft)
+# webpod CORS proxy protocol v1
 
-Status: draft for review. Implemented by `crates/webpod-cors-proxy` (Rust binary and a Cloudflare Worker) and used by webpod-net's `CorsProxy` route.
+Status: **v1**, implemented by `crates/webpod-cors-proxy` (self-hosted Rust binary) and the Cloudflare Worker in `edge/cloudflare` (`src/cors.js`), and used by webpod-net's `CorsProxy` route (the net Worker's `corsProxy` option and `via: "cors-proxy"` routes, [net-worker README](../../packages/net-worker/README.md)).
 
 The CORS proxy lets the browser egress reach HTTP(S) servers that do not send CORS headers (apt, pip and npm registries, most APIs) and restores what `fetch()` hides: forbidden request headers (`Cookie`, `User-Agent`, `Referer`, `Origin`...), `Set-Cookie` and every other response header, and 3xx responses with their `Location`. It is still HTTP: it does not replace the L4 relay for raw TCP.
 
@@ -57,8 +57,8 @@ When the exchange could not be completed the proxy answers a non-200 status with
 | 431 | `request-headers-too-large` | `X-Webpod-Request-Headers` over 32 KiB |
 | 401 | `unauthorized` | token missing, invalid or expired |
 | 403 | `denied` | destination policy (private ranges, blocked ports, not allowed) |
-| 413 | `too-large` | request body over the configured limit |
-| 429 | `rate-limited` | quota exceeded |
+| 413 | `too-large` | request body over the configured limit (reserved: the current proxies end the upstream request instead) |
+| 429 | `rate-limited` | quota exceeded (reserved: not sent by the current proxies) |
 | 502 | `upstream` | DNS failure, connection refused or reset, TLS failure |
 | 502 | `response-headers-too-large` | the target's response headers exceed 32 KiB once encoded |
 | 504 | `timeout` | upstream timed out |
@@ -72,8 +72,8 @@ webpod-net turns these into the same 502/504 + `X-Webpod-Error` responses as dir
 
 ## 4. Security
 
-Same rules as the relay (docs/design/relay-protocol.md §4–6, including token issuance by the application backend): optional bearer token (JWT, `aud` = `"webpod-cors-proxy"`), destination policy applied after DNS resolution to the address actually connected (private, loopback, link-local and metadata ranges denied), redirects followed only to allowed destinations, request body size limit, per-tenant rate limits, audit log without payloads. An open proxy without a token is only acceptable on localhost for development.
+Same rules as the relay ([relay-protocol.md](relay-protocol.md) §4–6, including token issuance by the application backend): optional bearer token (JWT, `aud` = `"webpod-cors-proxy"`), destination policy applied after DNS resolution to the address actually connected (private, loopback, link-local and metadata ranges denied), redirects followed only to allowed destinations, request body size limit (`--max-body`, default 256 MiB), audit log without payloads. Per-tenant rate limits are left to the deployment. An open proxy without a token is only acceptable on localhost for development.
 
 ## 5. Degraded mode: cors-anywhere style proxies
 
-A `CorsProxy` route whose base URL does not speak this protocol (configured as `style: "prefix"`) is used as `<base><target url>`: only CORS is solved; forbidden headers, `Set-Cookie`, 3xx and encodings behave as with direct `fetch()`.
+A `CorsProxy` route whose base URL does not speak this protocol (listed in webpod-net's `WebEgressConfig::prefix_proxies`; the net Worker does not expose this) is used as `<base><target url>`: only CORS is solved; forbidden headers, `Set-Cookie`, 3xx and encodings behave as with direct `fetch()`.
