@@ -110,7 +110,7 @@ const pod = await bootPod({
 ```
 
 - `Pod.boot({ tools })` and `bootPod({ tools })` register them once the pod is up (`pod.tools.register`, which is `wpm install --lazy`). An image can name tools too (its build.json's `tools`, "An image's tools"), which `bootPod` passes unless its own `tools` replaces them. `wpm install --json <spec>` prints entries of this form; `npm view @webpodjs/tool-jq dist.integrity` prints the integrity.
-- The first run waits for the download, without a word about it (jq's is 0.5 MB, DuckDB's 11 MB: "Packages"). Without the network it exits 69: `jq: @webpodjs/tool-jq@1.8.2-wp.1 is not downloaded yet, and downloading it failed (it needs the network):...`. An app that must work offline downloads them while it can: `await pod.tools.install(tools)`.
+- The first run waits for the download, without a word about it (jq's is 0.5 MB, DuckDB's 11 MB: "Packages"). Without the network it exits 69: `jq: @webpodjs/tool-jq@1.8.2-wp.1 is not downloaded yet, and downloading it failed (it needs the network): ...`. An app that must work offline downloads them while it can: `await pod.tools.install(tools)`.
 - A registered command goes before the image's programs, unless its entry's `low` lists it (`ToolLock.low`: coreutils' commands, which come after the image's, as `wpm install --json coreutils` prints its entry).
 - A version that a project pins with its integrity is downloaded on its first run in the same way.
 - Nothing else installs itself: a command no package registered is not a tool's (the shell says `not found`, or the image's program runs).
