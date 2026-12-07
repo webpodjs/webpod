@@ -21,9 +21,11 @@ If you use `@webpodjs/vite-plugin`, these headers are added automatically during
 
 ### Supported Browsers
 
-- **Chromium** (Chrome / Edge): Full support (OPFS sync handles, JSPI, fast host execution).
-- **Firefox**: Full support (OPFS, JSPI, workspace packs enabled by default).
-- **Safari / WebKit (macOS & iOS)**: Supported with OPFS/IndexedDB fallback and workspace packs enabled by default. Pure guest emulation runs noticeably slower on WebKit; enable `hostExec` (`node-fast`) for Node.js workloads.
+- **Chromium** (Chrome / Edge): Full support (OPFS sync access handles, JSPI, host execution).
+- **Firefox**: Full support (OPFS; JSPI from Firefox 153; workspace packs enabled by default).
+- **Safari / WebKit (macOS & iOS)**: Supported, with workspace packs enabled by default on Safari and iOS. The guest's emulation runs noticeably slower on WebKit; use host execution (`node-fast` with `hostExec`) for Node.js workloads. WebKit's storage quotas behave differently: see [docs/deploy.md](deploy.md), "Storage".
+
+Pods keep their disks and caches in the origin's OPFS (IndexedDB where OPFS does not work).
 
 ---
 
@@ -33,9 +35,11 @@ A `webpod` deployment consists of three parts that must share the **same release
 
 1. **npm packages**: `@webpodjs/sdk`, `@webpodjs/fs-worker`, `@webpodjs/net-worker`, and optionally `@webpodjs/vite-plugin`, `@webpodjs/react`, `@webpodjs/host-exec`.
 2. **Emulation engine**: `webpod-engine-qemu-wasm-<version>.tar.zst` (GPL-2.0, distributed separately).
-3. **Container images**: Built-in images (`base`, `node`, `node-fast`, `python`) or custom images created with `webpod-build`.
+3. **Container images**: Built-in images (`base`, `node`, `node-fast`, `python`, released by [webpod-images](https://github.com/webpodjs/webpod-images) with the same version) or custom images created with `webpod-build`.
 
-> **Tip**: Keep the engine and images on the same release version. Each built-in image includes a boot snapshot bound to that release's engine build, enabling warm boots in a few seconds instead of a ~20 s cold Linux boot.
+> **Tip**: Keep the engine and images on the same release version. A released image includes a boot snapshot bound to that release's engine build, so a pod's first boot resumes in a few seconds instead of a ~20 s cold Linux boot; with another engine build it boots cold.
+
+Where to download them: [docs/quickstart.md](quickstart.md) and [docs/deploy.md](deploy.md), "Release assets".
 
 ---
 
@@ -66,26 +70,38 @@ import { bootPod, preview } from "virtual:webpod";
 
 const pod = await bootPod({
   image: "node-fast",
-  id: "my-workspace",
-});
-```
-
-### With `@webpodjs/sdk` Directly
-
-```ts
-import { Pod } from "@webpodjs/sdk";
-
-const pod = await Pod.boot({
-  id: "my-workspace",
-  engine: {
-    url: "/engine/engine-worker.js",
-    manifestUrl: "/engine/engine-manifest.json",
-  },
-  image: "/images/node-fast/image-manifest.json",
-  memoryMB: 1024,
+  id: "my-workspace", // the pod's persistent storage: the same id after a reload is the same pod
   hostExec: { node: true },
 });
 ```
+
+`bootPod` wires the engine, the FS and net Workers, the image and (with `hostExec`) the execution origin for you.
+
+### With `@webpodjs/sdk` Directly
+
+Without the plugin, serve the engine, the Workers and the image yourself and pass them to `Pod.boot`:
+
+```ts
+import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";
+
+const pod = await Pod.boot({
+  persist: "my-workspace",
+  memory: "1GiB",
+  engine: {
+    manifestUrl: "/webpod/engine/engine-manifest.json",
+    fs: () =>
+      fsWorker("/webpod/fs-worker/worker.js", {
+        podId: "my-workspace",
+        imageUrl: "/webpod/images/node/root.erofs",
+        manifestUrl: "/webpod/images/node/root.erofs.wpim",
+        workspace: {},
+      }),
+    net: netWorker("/webpod/net-worker/worker.js"),
+  },
+});
+```
+
+The engine options (boot snapshots, logs, timeouts), host execution and execution origins are described in [packages/sdk/README.md](../packages/sdk/README.md) and [docs/deploy.md](deploy.md).
 
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
@@ -101,10 +117,10 @@ const res = await pod.exec("node", ["-e", "console.log(process.version)"], {
   env: { NODE_ENV: "development" },
 });
 
-console.log(res.exitCode, res.stdout, res.stderr);
+console.log(res.code, res.stdout, res.stderr);
 ```
 
-`pod.exec` buffers up to `maxBuffer` (default 16 MiB) per stream. Pass `{ truncate: "tail" }` if you only want the trailing output of verbose commands.
+`pod.exec` buffers up to `maxBuffer` (default 16 MiB) per stream; past it the process is killed and `exec` rejects with `ENOBUFS`. Pass `{ truncate: "tail" }` if you only want the trailing output of verbose commands.
 
 ### Streaming Processes & PTY (`pod.spawn`)
 
@@ -119,11 +135,13 @@ const reader = proc.stdout.getReader();
 const writer = proc.stdin.getWriter();
 
 // Resize terminal or send signals
-proc.resize?.(100, 30);
-proc.kill("SIGINT");
+await proc.resize({ cols: 100, rows: 30 });
+await proc.kill("SIGINT");
 
-const { exitCode, signal } = await proc.exit;
+const { code, signal } = await proc.exit;
 ```
+
+A stream nothing reads keeps only its last `outputBuffer` bytes (1 MiB by default); read the output while the process runs, or use `pod.exec`.
 
 ---
 
@@ -133,8 +151,8 @@ A pod provides three storage layers:
 
 | Mount | Backing Store | Behavior |
 |---|---|---|
-| `/` (root image) | Read-only EROFS chunks | Lazily fetched via HTTP Range and cached in OPFS |
-| `/data` (overlay upper) | OPFS / IndexedDB block disk | Persistent across reloads; isolated per pod `id` |
+| `/` (root image) | Read-only EROFS image, with the data disk as its overlay's upper layer | The image is fetched lazily in chunks (HTTP Range) and cached in OPFS; writes anywhere in `/` go to the data disk |
+| `/data` (data disk) | ext4 block disk in OPFS chunks | Persistent across reloads; one per pod `id` |
 | `/workspace` | Shared 9P volume (OPFS) | Directly readable/writable from both the page (`pod.fs`) and guest/host processes, with live change notifications and multi-tab sharing |
 
 ### File Operations
@@ -146,17 +164,27 @@ const content = await pod.fs.readFile("/workspace/src/index.js", "utf8");
 const entries = await pod.fs.readdir("/workspace/src");
 ```
 
-For bulk writes (e.g., importing a template), pass `{ durable: false }` and call `await pod.fs.sync()` once at the end, or use `pod.fs.importTar()` / `pod.fs.exportTar()`.
+For bulk writes (e.g., importing a template), pass `{ durable: false }` and call `await pod.fs.sync()` once at the end, or use the SDK's `importTar` / `exportTar`:
+
+```ts
+import { exportTar, importTar } from "@webpodjs/sdk";
+
+const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
+await importTar(other.fs, tar, "/workspace");
+```
 
 ### Snapshots
 
 ```ts
-// Save a snapshot of memory + disk state
-const snap = await pod.snapshot("after-install");
+// Snapshot the data disk and /workspace
+await pod.snapshot("after-install");
+await pod.snapshots.list(); // also delete(name), export(name), import(file, name?)
 
-// Restore later or export/import across sessions
-await pod.restore(snap.id);
+// Restore: boot the pod again with it
+const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { restore: "after-install" } });
 ```
+
+A snapshot is bound to the image it was taken on: a restore on another image is refused.
 
 See [docs/design/storage.md](design/storage.md) for quota management, workspace packs, and IndexedDB fallback behavior.
 
@@ -176,14 +204,14 @@ const pod = await bootPod({
   network: {
     corsProxy: "https://cors.example.com",
     relay: {
-      url: "wss://relay.example.com",
-      token: "<jwt>",
+      url: "wss://relay.example.com/v1/connect",
+      getToken: () => myBackend.relayToken(), // or a fixed token
     },
   },
 });
 ```
 
-For untrusted workloads, restrict egress with `mode: "none"` and explicit allowlist routes (see [docs/deploy.md](deploy.md)).
+For untrusted workloads, restrict egress with `mode: "none"` and explicit allowlist routes (see [docs/deploy.md](deploy.md), "Guest networking").
 
 ### Inbound Previews (`pod.net.expose` & `pod.fetch`)
 
@@ -197,15 +225,15 @@ const url = await pod.net.expose(5173, preview);
 const resp = await pod.fetch("http://localhost:5173/api/health");
 ```
 
-By default, previews run on an isolated preview origin so guest-served pages cannot access your app's DOM, cookies, or OPFS storage.
+By default, previews run on an isolated preview origin, one per preview, so guest-served pages cannot access your app's DOM, cookies, or OPFS storage, and client-side routers see the paths the guest serves (see [docs/deploy.md](deploy.md), "Previews and isolation").
 
 ---
 
 ## 7. Fast Node.js (`hostExec`) & Wasm CLI Tools (`wpm`)
 
-### Host Execution Mode
+### Host Execution Mode (experimental)
 
-Pure x86-64 CPU emulation is great for compatibility, but Node.js package installs and bundlers are much faster on the browser's native JS engine. Using the `node-fast` image with `hostExec: { node: true }`:
+The guest's x86-64 emulation is great for compatibility, but Node.js package installs and bundlers are much faster on the browser's own JavaScript engine. Using the `node-fast` image with `hostExec: { node: true }`:
 
 - `node`, `npm`, `npx`, `pnpm`, `yarn`, `corepack`, and major bundlers/frameworks (Vite, Next.js, Angular, Astro, Nuxt, SvelteKit, Gatsby, Jest, Vitest, Prisma, TypeScript) run in dedicated host Web Workers inside an isolated execution origin.
 - Native addons with WebAssembly substitutes (`esbuild`, `rollup`, `rolldown`, `lightningcss`, `@swc/core`, `better-sqlite3`, `sqlite3`, `sharp`, `oxlint`, `oxfmt`, etc.) load automatically.
@@ -215,7 +243,7 @@ See [docs/host-exec.md](host-exec.md) for options, security isolation, and known
 
 ### Installing WebAssembly CLI Tools (`wpm`)
 
-Built-in Node images include `wpm`, a lightweight package manager for WebAssembly CLI tools that run at near-native speed:
+The `node` and `node-fast` images include `wpm`, a small package manager for command-line tools built for WebAssembly (`@webpodjs/tool-<name>` on npm). With host execution they run on the browser's own WebAssembly engine instead of the emulated CPU:
 
 ```sh
 # Inside the pod shell:
@@ -227,7 +255,7 @@ wpm install valkey      # Valkey/Redis server + CLI
 wpm install php duckdb curl pandoc
 ```
 
-You can also install tools programmatically via `pod.tools.install("git")` or pin versions per project in `.webpod/tools.json`. See [docs/tools.md](tools.md).
+You can also install tools programmatically via `pod.tools.install("git")`, register them at boot with `bootPod({ tools })` (downloaded on first use), or pin versions per project in `.webpod/tools.json`. See [docs/tools.md](tools.md).
 
 ---
 
@@ -236,9 +264,9 @@ You can also install tools programmatically via `pod.tools.install("git")` or pi
 `@webpodjs/react` provides ready-made UI primitives:
 
 - `<PodProvider boot={...} preview={...}>`: Manages pod lifecycle and context.
-- `<PodTerminal />`: Interactive xterm.js terminal attached to a shell PTY.
-- `<PodPreview port={3000} />`: Sandboxed iframe preview with loading and retry UI.
-- `<PodFileTree />`: Live file explorer bound to `/workspace`.
-- `usePod()` / `useProcess()`: Hooks for interacting with the active pod.
+- `<PodTerminal />`: Interactive xterm.js terminal running a command (`sh` by default) on a PTY; import `@xterm/xterm/css/xterm.css` once.
+- `<PodPreview port={3000} />`: Sandboxed iframe preview that waits until the port accepts connections.
+- `<PodFileTree root="/workspace" />`: Live file explorer of a directory.
+- `usePod()` / `useProcess()`: Hooks for the active pod and for a process's output and exit.
 
 Check out `mini-ide` and `agent-sandbox` in [webpod-examples](https://github.com/webpodjs/webpod-examples) for complete working applications.

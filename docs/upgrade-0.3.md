@@ -1,13 +1,15 @@
 # Upgrading to 0.3
 
-What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The release's notes (`CHANGELOG.md`, "v0.3.0") have everything; this page is the part that asks something of the app.
+[English](upgrade-0.3.md) | [简体中文](upgrade-0.3.zh-CN.md)
+
+What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The release notes ([0.3.0](release-notes/0.3.0.md), and the [GitHub release](https://github.com/webpodjs/webpod/releases/tag/v0.3.0)) have everything; this page is the part that asks something of the app.
 
 ## Before you start
 
 - **One version for everything**, as before: `@webpodjs/sdk`, `fs-worker`, `net-worker`, `host-exec`, `abi`, `react`, `vite-plugin`, the engine and the images of a release go together (`docs/contributing/release.md`).
 - **Existing pods keep their files**: the workspace, the data disk and the host shares (`$HOME`) are 0.2.x's on 0.3.0. Such a pod boots cold, as every boot of a pod after its first did on 0.2.x (an image's boot snapshot is for a pod's first boot only). The `node` and `node-fast` images' new `PATH` (`/root/.webpod/bin` first, `bin-low` last: "Tools" below) comes with the image, not the data disk: it holds for an existing pod too, and `wpm` works there.
 - **Disk snapshots** (`pod.snapshots`, `init.restore`) are bound to the image they were taken on. 0.3.0's `node` and `node-fast` are other images than 0.2.x's (their `PATH`), so a snapshot of a pod of theirs is refused: `Pod.boot` rejects with `EIO: init: snapshot <name> was taken on another image`, without booting cold. Catch it and boot without `init.restore`, or restore it with the release that took it. `base` and `python` are the same images in both, and their snapshots restore either way.
-- **Memory snapshots** (`pod.backend.snapshotMemory`) are bound to the engine's build, as from one release to the next: 0.2.x's do not resume on 0.3.0, nor 0.3.0's on 0.2.x. The pod boots cold instead, its disks as the snapshot had them (`init.restore`), with a warning (`snapshot <name> not resumed (EIO: restore-memory: snapshot <name> does not match this machine: engine:... !=...)`); with `snapshotFallback: false` the boot fails instead.
+- **Memory snapshots** (`pod.backend.snapshotMemory`) are bound to the engine's build, as from one release to the next: 0.2.x's do not resume on 0.3.0, nor 0.3.0's on 0.2.x. The pod boots cold instead, its disks as the snapshot had them (`init.restore`), with a warning (`snapshot <name> not resumed (EIO: restore-memory: snapshot <name> does not match this machine: engine: ... != ...)`); with `snapshotFallback: false` the boot fails instead.
 - **The preview origin** (webpodjs/webpod-sandbox) serves each SDK version under `/v<version>/`; the default relay (`Pod.defaultPreviewRelay`) follows the SDK. A preview origin of your own needs 0.3.0's `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js` (below).
 - **`/workspace/.webpod/`** holds host mode's caches (`cache/acf`, `cache/npm-wasm`) and a project's `tools.json`: leave the caches out of what you export or commit (`exportTar` copies them like any directory), and commit `tools.json`. The tools themselves are in `$HOME/.webpod` (`docs/tools.md`).
 
@@ -18,7 +20,7 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
   ```ts
   await pod.net.expose(3000, { startRetry: false }); // or { startRetry: 60 }
   <PodPreview port={3000} options={{ startRetry: false }} />
-  <PodProvider boot={bootPod} preview={{...preview, startRetry: 30 }}>
+  <PodProvider boot={bootPod} preview={{ ...preview, startRetry: 30 }}>
   ```
 
 ## Process output
@@ -38,7 +40,7 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
 
 ## Tools (wpm, `pod.tools`)
 
-New in 0.3.0: command-line tools built for WebAssembly as npm packages (`@webpodjs/tool-<name>`: git, ripgrep, jq, sqlite, coreutils, CPython, PostgreSQL, PHP, DuckDB,...), installed with `wpm install <name>` in the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/tools.json`.
+New in 0.3.0: command-line tools built for WebAssembly as npm packages (`@webpodjs/tool-<name>`: git, ripgrep, jq, sqlite, coreutils, CPython, PostgreSQL, PHP, DuckDB, ...), installed with `wpm install <name>` in the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/tools.json`.
 
 - The `node` and `node-fast` images' `PATH` (and host processes' default) has `/root/.webpod/bin` before the image's programs: an installed tool of the same name as one of the image's (`git`, `sqlite3`) is the one that runs. A manifest's `"shadow": false` commands go to `/root/.webpod/bin-low`, after them.
 - A tool runs on the host when host mode can give it what its manifest `needs`, else in the guest.
@@ -48,7 +50,7 @@ New in 0.3.0: command-line tools built for WebAssembly as npm packages (`@webpod
 
 ## Agent restarts
 
-- A pod goes on when its guest agent restarts: `pod.on("agent-restart",...)` tells the app, the commands that were running end with `AGENT_RESTARTED` (as calls that waited for the agent), and later calls work again. An app that treated any agent error as the end of the pod can retry those commands instead; `final` in the event says the pod does not go on (4 restarts within a minute).
+- A pod goes on when its guest agent restarts: `pod.on("agent-restart", ...)` tells the app, the commands that were running end with `AGENT_RESTARTED` (as calls that waited for the agent), and later calls work again. An app that treated any agent error as the end of the pod can retry those commands instead; `final` in the event says the pod does not go on (4 restarts within a minute).
 
 ## Nothing to change, but worth knowing
 
@@ -60,9 +62,9 @@ New in 0.3.0: command-line tools built for WebAssembly as npm packages (`@webpod
 - The host processes of 0.2.6 and earlier have a race on their stdin: a child that reads its stdin synchronously (`fs.readSync(0)`, `node:wasi`, a WASI program) and whose stdin ends right after its last write (`child.stdin.end(data)`) can, rarely, wait for good; the pipes of 0.2.7 and 0.3.0 see that end within 100 ms. And a host process reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF before the writer's last bytes when they came in just as it looked; 0.2.7 and 0.3.0 read them first.
 - The host processes of 0.2.6 and earlier could get a file operation wrong while another process changed the same tree: a `rename()` from one directory to another then failed with `ENOENT` or `EBADF`, or, where the target directory had a file of the source's name, reported success having renamed that file, not the source; an `open()` with `O_CREAT` but not `O_EXCL` could fail with `EEXIST`. Two npm installs at once in one pod failed so (`EEXIST` and `ENOENT` renaming in `~/.npm/_cacache`). Those of 0.2.7 and 0.3.0 do them right.
 
-## Workspace packs (0.3.1 opt-in, by default in Safari, iOS and Firefox after it)
+## Workspace packs (opt-in in 0.3.1, by default in Safari, iOS and Firefox from 0.3.2)
 
-`workspace: { packs }` (`CHANGELOG.md`, `docs/design/workspace-packs.md`): a small file (past the inline limit, at most 256 KiB) a guest or host process closes goes into a pack, which costs the origin's quota its bytes, not the 1 MiB WebKit charges each object without `createWritable` (iOS 18), and which Firefox makes faster than a file of its own. 0.3.1 packed with `packs: true` and in WebKit only. After it, unset means packs in Firefox and in WebKit where new files go through sync access handles (Safari, iOS: a quota of 2 GiB or more, or no `createWritable`), and none in WebKit with a smaller quota (Linux) or in Chromium; `true` packs in every browser, `false` in none.
+`workspace: { packs }` ([0.3.1](release-notes/0.3.1.md) and [0.3.2](release-notes/0.3.2.md)'s release notes, `docs/design/workspace-packs.md`): a small file (past the inline limit, at most 256 KiB) a guest or host process closes goes into a pack, which costs the origin's quota its bytes, not the 1 MiB WebKit charges each object without `createWritable` (iOS 18), and which Firefox makes faster than a file of its own. 0.3.1 packed with `packs: true` and in WebKit only. From 0.3.2, unset means packs in Firefox and in WebKit where new files go through sync access handles (Safari, iOS: a quota of 2 GiB or more, or no `createWritable`), and none in WebKit with a smaller quota (Linux) or in Chromium; `true` packs in every browser, `false` in none.
 
 - **A pod with a packed file has a new format** that 0.3.0 and earlier refuse: `Pod.boot` rejects with `EIO: init: EIO: <pod>`, and nothing in the pod's OPFS changes; 0.3.1 and later open it as it is.
 - **To go back to 0.3.0, ship `workspace: { packs: false }` first**, also when the app never set `packs` (Safari, iOS and Firefox pack by default): at a pod's next open it writes the packed files back into files of their own and the store back to the format 0.3.0 reads (on iOS 18 each costs its 1 MiB again). When it cannot (a full origin), the FS Worker warns and the pod still needs a release with packs. Where packs are off by default no new pack is made, but files already packed stay so. `exportTar` and snapshots are the same in both formats.
@@ -70,7 +72,7 @@ New in 0.3.0: command-line tools built for WebAssembly as npm packages (`@webpod
 
 ## Going back to 0.2.6 or 0.2.7
 
-What 0.3.0 wrote opens on 0.2.6 and 0.2.7 (their FS Worker is the same): the workspace, the data disk and `$HOME` (checked from 0.2.6 to 0.3.0's candidates and back in Chromium, Firefox and WebKit:, "upgrade"; from 0.2.4). The tools `wpm` installed stay in `$HOME/.webpod`, off 0.2.x's `PATH`; `/workspace/.webpod/cache` stays too, which 0.2.x does not use. 0.3.0's memory snapshots, and its disk snapshots of `node` and `node-fast` pods, are refused there as above.
+What 0.3.0 wrote opens on 0.2.6 and 0.2.7 (their FS Worker is the same): the workspace, the data disk and `$HOME` (checked in Chromium, Firefox and WebKit, from 0.2.6 to 0.3.0 and back, and from 0.2.4 to 0.3.0). The tools `wpm` installed stay in `$HOME/.webpod`, off 0.2.x's `PATH`; `/workspace/.webpod/cache` stays too, which 0.2.x does not use. 0.3.0's memory snapshots, and its disk snapshots of `node` and `node-fast` pods, are refused there as above.
 
 ## Checklist
 
@@ -80,4 +82,4 @@ What 0.3.0 wrote opens on 0.2.6 and 0.2.7 (their FS Worker is the same): the wor
 4. Read a process's output while it runs, or use `pod.exec` / `outputBuffer`.
 5. Add `@next/swc-wasm-nodejs` to a next project that runs in fast mode.
 6. Keep `/workspace/.webpod/cache/` out of exports and repositories; commit a project's `.webpod/tools.json`.
-7. Before any return to 0.3.0, ship `workspace: { packs: false }` (Safari, iOS and Firefox pack by default after 0.3.1).
+7. Before any return to 0.3.0, ship `workspace: { packs: false }` (Safari, iOS and Firefox pack by default from 0.3.2).
