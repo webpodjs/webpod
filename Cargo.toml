@@ -11,7 +11,6 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 webpod-abi = { path = "crates/webpod-abi" }
-webpod-virtio = { path = "crates/webpod-virtio" }
 webpod-net = { path = "crates/webpod-net" }
 webpod-fs = { path = "crates/webpod-fs" }
 webpod-relay-proto = { path = "crates/webpod-relay-proto" }
