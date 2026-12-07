@@ -1,8 +1,6 @@
 # Package redirect fixtures
 
-Projects with a package host mode loads as another package of the same version (src/substitutes.js REDIRECT,
-src/boot.js redirectPackages): sass-embedded as sass. Each runs with run.mjs --npm --build, its dist/ compared with a
-native run's (sha1), where sass-embedded runs its native compiler.
+Projects with a package host mode loads as another package of the same version (src/substitutes.js REDIRECT, src/boot.js redirectPackages): sass-embedded as sass. Each runs with run.mjs --npm --build, its dist/ compared with a native run's (sha1), where sass-embedded runs its native compiler.
 
 ```sh
 cd packages/host-exec

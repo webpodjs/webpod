@@ -1,8 +1,6 @@
 # @webpodjs/abi
 
-TypeScript implementation of the webpod ring ABI (docs/design/abi.md), byte-compatible with
-`crates/webpod-abi` and the engine's C side. Used by the engine Worker, the host's device Workers
-and the SDK (which copies `src/ring.ts` at build time so its `dist/` stays dependency-free).
+TypeScript implementation of the webpod ring ABI (docs/design/abi.md), byte-compatible with `crates/webpod-abi` and the engine's C side. Used by the engine Worker, the host's device Workers and the SDK (which copies `src/ring.ts` at build time so its `dist/` stays dependency-free).
 
 ```ts
 import { Ring, RingProducer, RingConsumer, waitForMessage } from "@webpodjs/abi";

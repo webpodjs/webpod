@@ -1,10 +1,6 @@
 # Package-manager fixtures
 
-Package managers in host mode: each fixture's commands (`cmds.json`) run with run.mjs --project, natively first in the
-fixture's directory, then in host mode in each browser, their stdout compared (an install's exit code only: its timings
-and caches differ). They need the registry. setup.mjs makes a fresh copy (the native run changes it), with yarn's
-release (from `@yarnpkg/cli-dist`) added, and prints the run.mjs command line. corepack's commands run it from the
-read-only tree, as in a pod (`--with-npm`: this node's npm and corepack, with their bin links).
+Package managers in host mode: each fixture's commands (`cmds.json`) run with run.mjs --project, natively first in the fixture's directory, then in host mode in each browser, their stdout compared (an install's exit code only: its timings and caches differ). They need the registry. setup.mjs makes a fresh copy (the native run changes it), with yarn's release (from `@yarnpkg/cli-dist`) added, and prints the run.mjs command line. corepack's commands run it from the read-only tree, as in a pod (`--with-npm`: this node's npm and corepack, with their bin links).
 
 ```sh
 cd packages/host-exec
@@ -32,14 +28,9 @@ node $F/setup.mjs yarn1 /tmp/pm-yarn1 && node test/run.mjs --project /tmp/pm-yar
   # and yarn.lock as native yarn 1's (tree.js)
 ```
 
-corepack's cache is `COREPACK_HOME=/workspace/home/.cache/node/corepack` (the harness's `$HOME`) on both sides: remove it
-natively for a cold run. Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one
-browser.
+corepack's cache is `COREPACK_HOME=/workspace/home/.cache/node/corepack` (the harness's `$HOME`) on both sides: remove it natively for a cold run. Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one browser.
 
-The harness has no guest: what runs in one there (sh for npm's and pnpm's default script shell, pnpm 12's native binary,
-turbo) exits 127, so it is tested in a pod (the node-fast image), with `WEBPOD_NODE_TRACE=1` for the runners and
-`WEBPOD_NODE=guest` (or native node) for the control run (nx itself runs on the host, its own wasm32-wasi build:
-here its targets are npm's scripts, through sh; test/fixtures/napi/nx has nx's commands for the harness):
+The harness has no guest: what runs in one there (sh for npm's and pnpm's default script shell, pnpm 12's native binary, turbo) exits 127, so it is tested in a pod (the node-fast image), with `WEBPOD_NODE_TRACE=1` for the runners and `WEBPOD_NODE=guest` (or native node) for the control run (nx itself runs on the host, its own wasm32-wasi build: here its targets are npm's scripts, through sh; test/fixtures/napi/nx has nx's commands for the harness):
 
 ```sh
 # copies made with setup.mjs (turbo and nx have no setup: copy them), each in /workspace/<name>; COREPACK_ENABLE_DOWNLOAD_PROMPT=0
