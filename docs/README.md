@@ -41,4 +41,4 @@ How webpod works inside, and the protocols between its parts. English only.
 - [Memory and boot snapshots](design/snapshot.md)
 - [L4 relay protocol](design/relay-protocol.md)
 - [CORS proxy protocol](design/cors-proxy-protocol.md)
-- [wasix-lite (design, not implemented)](design/wasix-lite.md)
+- [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)
