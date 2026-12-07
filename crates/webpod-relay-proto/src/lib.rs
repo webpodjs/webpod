@@ -1,6 +1,6 @@
 //! L4 multiplexing relay protocol (OPEN / DATA / FIN / RST / WINDOW) shared by browser, edge and self-hosted relays.
 //!
-//! Wire format and semantics: docs/relay-protocol.md. This crate is I/O free: [`Frame`] encodes to
+//! Wire format and semantics: docs/design/relay-protocol.md. This crate is I/O free: [`Frame`] encodes to
 //! and decodes from one WebSocket binary message; [`policy`] implements the destination policy
 //! (SSRF protection) that every relay applies after DNS resolution.
 

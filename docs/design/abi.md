@@ -89,7 +89,7 @@ does not assume a threading model).
 | net | engine -> host, host -> engine | one Ethernet frame, no virtio-net header |
 | console | engine -> host, host -> engine | a chunk of bytes; messages carry no framing meaning |
 | block | engine -> host requests, host -> engine completions | see below (data inline) |
-| agent | engine -> host, host -> engine | byte stream of the agent protocol (`docs/agent-protocol.md`), arbitrary chunks; framing belongs to the protocol, ring message boundaries carry no meaning. QEMU: `virtserialport name=org.webpod.agent` on a `webpod` chardev; guest path `/dev/virtio-ports/org.webpod.agent` |
+| agent | engine -> host, host -> engine | byte stream of the agent protocol (`docs/design/agent-protocol.md`), arbitrary chunks; framing belongs to the protocol, ring message boundaries carry no meaning. QEMU: `virtserialport name=org.webpod.agent` on a `webpod` chardev; guest path `/dev/virtio-ports/org.webpod.agent` |
 
 ### Block requests (channel mode)
 
@@ -150,7 +150,7 @@ frame stays in QEMU's queue and a 1 ms timer retries. Host frames are delivered 
 `qemu_send_packet_async`; while the NIC cannot take more the bottom half pauses until the sent
 callback. It announces `{ kind: "net", rx: to the guest, tx: from the guest }`. The engine Worker
 (`engines/qemu-wasm/host/engine-worker.js`) maps the announcements to the device table
-(`docs/host-engine.md`).
+(`docs/design/host-engine.md`).
 
 ## Virtqueue mode
 

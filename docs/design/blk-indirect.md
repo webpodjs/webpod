@@ -4,7 +4,7 @@ Status: host side implemented (`webpod_abi::blk::decode_request_indirect`, `BlkS
 with an `EngineMemory`, FS Worker `setEngineMemory` + `indirect: true` in its `volumes` reply, fs-worker
 e2e), engine side (`file.indirect` / `file.indirect-min` in `block/webpod.c`) and PodHost forwarding
 (the FS Worker's `indirect` / `indirectMin` go into the blk device spec) implemented. Extends
-"Block requests (channel mode)" of `docs/abi.md` compatibly: nothing changes unless both sides opt
+"Block requests (channel mode)" of `docs/design/abi.md` compatibly: nothing changes unless both sides opt
 in.
 
 ## Why
@@ -85,7 +85,7 @@ data. The host writes only where the engine pointed, and the engine points only 
 
 ## Negotiation and compatibility
 
-- Host -> engine: the device spec (`docs/host-engine.md`) gets `indirect?: boolean` for `blk`;
+- Host -> engine: the device spec (`docs/design/host-engine.md`) gets `indirect?: boolean` for `blk`;
   PodHost sets it when the FS Worker supports it (an FS Worker capability in its `volumes` reply,
   e.g. `{ serial, sizeBytes, readOnly, indirect: true }`).
 - Engine -> host: `buildArgs` ignores the field on engines without support, so the flag is never

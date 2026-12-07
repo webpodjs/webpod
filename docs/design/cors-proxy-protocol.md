@@ -102,7 +102,7 @@ with the proxy's message.
 
 ## 4. Security
 
-Same rules as the relay (docs/relay-protocol.md §4–6, including token issuance by the
+Same rules as the relay (docs/design/relay-protocol.md §4–6, including token issuance by the
 application backend): optional bearer token (JWT, `aud` = `"webpod-cors-proxy"`), destination policy applied after DNS resolution to the address actually
 connected (private, loopback, link-local and metadata ranges denied), redirects followed only to
 allowed destinations, request body size limit, per-tenant rate limits, audit log without payloads.

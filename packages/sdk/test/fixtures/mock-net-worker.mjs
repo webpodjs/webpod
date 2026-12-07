@@ -1,4 +1,4 @@
-// Mock Net Worker (docs/host-engine.md §4): sends a frame through the engine and expects it back;
+// Mock Net Worker (docs/design/host-engine.md §4): sends a frame through the engine and expects it back;
 // answers page connections on transferred MessagePorts.
 import { parentPort, workerData } from "node:worker_threads";
 import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.js";

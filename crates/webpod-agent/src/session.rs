@@ -109,7 +109,7 @@ impl Out {
     }
 }
 
-/// Where a session's streams start (docs/agent-protocol.md, "Framing").
+/// Where a session's streams start (docs/design/agent-protocol.md, "Framing").
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Start {
     /// The boot's first: both streams start at a frame.
@@ -244,13 +244,13 @@ fn skip_to_rejoin<R: Read>(reader: &mut R, session: u64, out: &Out) -> io::Resul
     }
 }
 
-/// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
+/// Words after the version in Hello's agent string name optional behaviour (docs/design/agent-protocol.md).
 const FEATURES: &str =
     "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin";
 
 /// The session's Hello: `session=<hex>` for the host's Rejoin; `resumed` when it answers a Resume.
 fn hello(session: u64, resumed: bool) -> GuestMsg {
-    // The kernel's pid_max: the host numbers its own processes above it (docs/agent-protocol.md).
+    // The kernel's pid_max: the host numbers its own processes above it (docs/design/agent-protocol.md).
     let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())

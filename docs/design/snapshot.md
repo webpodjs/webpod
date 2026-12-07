@@ -2,7 +2,7 @@
 
 Status: route (c) chosen (section 1); host side, build-time boot snapshots and their import are
 implemented, engine side by lark, PodHost orchestration by kite. Disk snapshots:
-`docs/storage.md`, "Snapshots". This note covers RAM + device state, which is what turns the
+`docs/design/storage.md`, "Snapshots". This note covers RAM + device state, which is what turns the
 ~10 s cold boot into a resume.
 
 ## Goal
@@ -75,7 +75,7 @@ in `docs/design/snapshot-binding-vectors.json` (inputs: engine manifest, the hos
 the engine's QEMU arguments for it; outputs: the layout and every value below).
 
 Inputs: `manifest` is `engine-manifest.json`, `boot` the boot message the host sends the engine
-(`docs/host-engine.md`: `memory`, `cpus`, `kernelCmdline`, `devices`), `args` the QEMU arguments
+(`docs/design/host-engine.md`: `memory`, `cpus`, `kernelCmdline`, `devices`), `args` the QEMU arguments
 the engine builds for it (`buildArgs(boot)` of the engine's `qemu-args.js`; the host can import
 that module, it has no side effects in a page).
 
@@ -191,7 +191,7 @@ the host's firmware.
    the distinct non-zero chunks the store lacks over HTTP Range, verifies each chunk against its
    manifest hash and the device state against `boot.json`'s sha256, and records the binding as
    the snapshot's metadata (`kind: "boot"`). From the packed files (`ram.img.wpz` /
-   `data.img.wpz`, `docs/storage.md`; `webpod_fs::snapshot::import_packed`) the missing chunks
+   `data.img.wpz`, `docs/design/storage.md`; `webpod_fs::snapshot::import_packed`) the missing chunks
    are read as their pack ranges, which are back to back for a fresh import (zero chunks take no
    room in a pack): requests of up to 1 MiB, 4 at a time, the next one asked for as each comes
    in. Without a pack, from the raw files (`import_volume`: index-consecutive chunks per
@@ -240,7 +240,7 @@ Restoring a disk no longer writes its zero chunks: `BlockDevice::write_zeroes` c
 device first (OPFS truncates the file, IndexedDB deletes a key range, memory fills), so only the
 snapshot's non-zero chunks are written (data disk restore: 1.76 s -> 0.60 s in Chromium).
 
-Boot snapshot chunks are stored once per origin (`webpod-snapshot-chunks`, docs/storage.md
+Boot snapshot chunks are stored once per origin (`webpod-snapshot-chunks`, docs/design/storage.md
 "Snapshots"): another pod of the same image downloads only `boot.json`, the manifests and the
 device state (node image: 0.4 MB instead of 27.4 MB), and its import reads the RAM back from
 storage (decompressed and verified, as a download is: 0.7 s in Chromium, 1.1 s in WebKit for

@@ -1,6 +1,6 @@
 # webpod-host: engine Worker interface and host topology
 
-Status: **v1, agreed between and (kite, host)**. Complements docs/abi.md
+Status: **v1, agreed between and (kite, host)**. Complements docs/design/abi.md
 (ring layout, payloads). Implemented host side in `packages/sdk/src/host/` (`PodHost`,
 `createEngineBackend`), exercised by a mock engine in `packages/sdk/test/fixtures/mock-engine.mjs`.
 
@@ -168,7 +168,7 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
   ephemeral?: { data: "" | "locked" | "memory" | "stalled", workspace: "" | "locked" | "no-opfs" | "shared" | "stalled" } }
 { type: "ready", serial?, id? } // attach done (blk by serial, 9p by id)
 { type: "step", text } // what the Worker is doing (fs: "init: volumes",...): a "no reply" names it
-{ type: "storage-stalled", what, ms, advice } // fs: a storage call pending long (docs/storage.md)
+{ type: "storage-stalled", what, ms, advice } // fs: a storage call pending long (docs/design/storage.md)
 { type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)
 { type: "relay-token-request", id } // net: the relay needs a token (network.relay.getToken)
 { type: "stopped" } // after stop (flushed); the host then terminates it

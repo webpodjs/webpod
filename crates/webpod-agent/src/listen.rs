@@ -1,4 +1,4 @@
-//! Host listeners (\`host-listen\`, docs/agent-protocol.md "Host listen"): a host process listening
+//! Host listeners (\`host-listen\`, docs/design/agent-protocol.md "Host listen"): a host process listening
 //! on a port has the agent hold the same address and port in the guest, so the guest's own programs see
 //! it taken (EADDRINUSE both ways), and forward every connection the guest makes to it to the gateway
 //! on that port, where the net Worker hands it to the host process: \`curl localhost:5173\` in the guest

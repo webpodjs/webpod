@@ -1,6 +1,6 @@
 name: Publish
 # Publishes a release's npm packages: the tarballs of its GitHub release (release.yml), checked against its SHA256SUMS.
-# By hand, once the version's sites serve it (docs/release.md: webpodexec.top, webpodsandbox.top). Needs the NPM_TOKEN
+# By hand, once the version's sites serve it (docs/contributing/release.md: webpodexec.top, webpodsandbox.top). Needs the NPM_TOKEN
 # secret; dry run unless publish is set.
 on:
   workflow_dispatch:

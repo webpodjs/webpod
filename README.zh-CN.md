@@ -18,7 +18,7 @@
 
 ### 1. 安装依赖与资源
 
-从发布页面下载对应版本的引擎与镜像（如 `node` 或 `node-fast`），或参考 [开发者文档](docs/development.zh-CN.md) 从源码构建：
+从发布页面下载对应版本的引擎与镜像（如 `node` 或 `node-fast`），或参考 [开发者文档](docs/contributing/development.zh-CN.md) 从源码构建：
 
 ```sh
 npm install @webpodjs/sdk @webpodjs/vite-plugin @webpodjs/react @webpodjs/fs-worker @webpodjs/net-worker @xterm/xterm
@@ -96,12 +96,12 @@ const previewUrl = await pod.net.expose(3000, preview);
 | 文档 | 简体中文 | English |
 |---|---|---|
 | **使用文档（用户指南）** | [docs/guide.zh-CN.md](docs/guide.zh-CN.md) | [docs/guide.md](docs/guide.md) |
-| **开发文档（架构与构建）** | [docs/development.zh-CN.md](docs/development.zh-CN.md) | [docs/development.md](docs/development.md) |
+| **开发文档（架构与构建）** | [docs/contributing/development.zh-CN.md](docs/contributing/development.zh-CN.md) | [docs/contributing/development.md](docs/contributing/development.md) |
 | **快速入门** | — | [docs/quickstart.md](docs/quickstart.md) |
 | **部署与安全隔离** | — | [docs/deploy.md](docs/deploy.md) |
 | **宿主执行模式（Host Exec）** | — | [docs/host-exec.md](docs/host-exec.md) |
 | **WebAssembly 命令行工具（`wpm`）** | — | [docs/tools.md](docs/tools.md) |
-| **存储与快照机制** | — | [docs/storage.md](docs/storage.md) |
+| **存储与快照机制** | — | [docs/design/storage.md](docs/design/storage.md) |
 | **贡献指南** | — | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 ## 仓库目录结构

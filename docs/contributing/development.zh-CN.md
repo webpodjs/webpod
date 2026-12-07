@@ -25,12 +25,12 @@
 ```
 
 更多底层协议与设计文档位于 `docs/`：
-- [共享内存 ABI 与环形队列](abi.md)
-- [宿主 ↔ 引擎通信协议](host-engine.md)
-- [容器内 Agent 协议](agent-protocol.md)
-- [存储与快照机制](storage.md)（以及 `docs/design/` 下的工作区文件系统、打包、快照与 OPFS 配额设计）
-- [Host Exec 内部实现](host-exec.md) 与 [WASIX-lite 设计](design/wasix-lite.md)
-- [L4 中继协议](relay-protocol.md) 与 [CORS 代理协议](cors-proxy-protocol.md)
+- [共享内存 ABI 与环形队列](../design/abi.md)
+- [宿主 ↔ 引擎通信协议](../design/host-engine.md)
+- [容器内 Agent 协议](../design/agent-protocol.md)
+- [存储与快照机制](../design/storage.md)（以及 `docs/design/` 下的工作区文件系统、打包、快照与 OPFS 配额设计）
+- [Host Exec 内部实现](../host-exec.md) 与 [WASIX-lite 设计](../design/wasix-lite.md)
+- [L4 中继协议](../design/relay-protocol.md) 与 [CORS 代理协议](../design/cors-proxy-protocol.md)
 
 ---
 
@@ -146,4 +146,4 @@ npm test
 
 ## 7. 版本发布
 
-所有 npm 包、仿真引擎与内置镜像共享统一版本号，发布与打包流程由 `scripts/release/` 管理，详见 [docs/release.md](release.md)。
+所有 npm 包、仿真引擎与内置镜像共享统一版本号，发布与打包流程由 `scripts/release/` 管理，详见 [docs/contributing/release.md](release.md)。

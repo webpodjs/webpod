@@ -1,6 +1,6 @@
 # webpod-cors-proxy
 
-Reference implementation of the [webpod CORS proxy protocol](../../docs/cors-proxy-protocol.md)
+Reference implementation of the [webpod CORS proxy protocol](../../docs/design/cors-proxy-protocol.md)
 for webpod's `CorsProxy` egress route: reaches HTTP(S) servers without CORS headers (package
 registries, APIs) and restores what `fetch()` hides (forbidden request headers, `Set-Cookie`,
 3xx with `Location`, the original encoding).

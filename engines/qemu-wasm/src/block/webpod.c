@@ -1,6 +1,6 @@
 /*
  * webpod block driver: a protocol driver whose requests travel over a pair of webpod SPSC rings
- * in shared memory (docs/abi.md, channel mode, "Block requests"). The host serves them, for
+ * in shared memory (docs/design/abi.md, channel mode, "Block requests"). The host serves them, for
  * example with webpod_fs::BlkServer on OPFS.
  *
  *   -drive if=none,id=D,format=raw,file.driver=webpod,file.channel=ID,file.size=BYTES

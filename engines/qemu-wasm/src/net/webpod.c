@@ -1,6 +1,6 @@
 /*
  * webpod netdev: Ethernet frames over a pair of webpod SPSC rings in shared memory
- * (docs/abi.md, channel mode: one frame per message, no virtio-net header).
+ * (docs/design/abi.md, channel mode: one frame per message, no virtio-net header).
  *
  *   -netdev webpod,id=N,channel=ID[,ring-size=1048576] -device virtio-net-pci,netdev=N
  *

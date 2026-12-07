@@ -158,7 +158,7 @@ const snap = await pod.snapshot("after-install");
 await pod.restore(snap.id);
 ```
 
-更多关于配额管理、工作区小文件打包与 IndexedDB 回退的细节，请参阅 [docs/storage.md](storage.md)。
+更多关于配额管理、工作区小文件打包与 IndexedDB 回退的细节，请参阅 [docs/design/storage.md](design/storage.md)。
 
 ---
 
@@ -227,7 +227,7 @@ wpm install valkey      # Valkey/Redis 服务与 CLI
 wpm install php duckdb curl pandoc
 ```
 
-也可以通过 SDK 的 `pod.tools.install("git")` 以编程方式安装，或在项目 `.webpod/tools.json` 中锁定工具版本。详见 [docs/tools.md](docs/tools.md)。
+也可以通过 SDK 的 `pod.tools.install("git")` 以编程方式安装，或在项目 `.webpod/tools.json` 中锁定工具版本。详见 [docs/tools.md](tools.md)。
 
 ---
 

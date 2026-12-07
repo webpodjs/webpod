@@ -25,12 +25,12 @@ Main Thread (@webpodjs/sdk, @webpodjs/react)
 ```
 
 Key design documents in `docs/`:
-- [ABI & Ring Buffers](abi.md)
-- [Host ↔ Engine Protocol](host-engine.md)
-- [Guest Agent Protocol](agent-protocol.md)
-- [Storage & Snapshots](storage.md) (plus `docs/design/workspace-fs.md`, `docs/design/workspace-packs.md`, `docs/design/snapshot.md`, `docs/design/opfs-quota.md`)
-- [Host Exec Internals](host-exec.md) & [WASIX-lite Design](design/wasix-lite.md)
-- [Relay Protocol](relay-protocol.md) & [CORS Proxy Protocol](cors-proxy-protocol.md)
+- [ABI & Ring Buffers](../design/abi.md)
+- [Host ↔ Engine Protocol](../design/host-engine.md)
+- [Guest Agent Protocol](../design/agent-protocol.md)
+- [Storage & Snapshots](../design/storage.md) (plus `docs/design/workspace-fs.md`, `docs/design/workspace-packs.md`, `docs/design/snapshot.md`, `docs/design/opfs-quota.md`)
+- [Host Exec Internals](../host-exec.md) & [WASIX-lite Design](../design/wasix-lite.md)
+- [Relay Protocol](../design/relay-protocol.md) & [CORS Proxy Protocol](../design/cors-proxy-protocol.md)
 
 ---
 
@@ -146,4 +146,4 @@ The [webpod-tools](https://github.com/webpodjs/webpod-tools) repository's `scrip
 
 ## 7. Releases
 
-All packages, the engine, and built-in images share a single version number managed by the scripts in `scripts/release/`. See [docs/release.md](release.md) for the release checklist and asset packaging steps.
+All packages, the engine, and built-in images share a single version number managed by the scripts in `scripts/release/`. See [docs/contributing/release.md](release.md) for the release checklist and asset packaging steps.

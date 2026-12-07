@@ -1,4 +1,4 @@
-// webpod CORS proxy protocol (docs/cors-proxy-protocol.md) as a Worker route.
+// webpod CORS proxy protocol (docs/design/cors-proxy-protocol.md) as a Worker route.
 
 import { verifyJwt } from "./auth.js";
 import { isIp, isNonPublic, resolvePublic } from "./policy.js";
@@ -105,7 +105,7 @@ export async function handleCors(request, env) {
   h.set("X-Webpod-Response-Headers", encoded);
   if (follow && resp.redirected) h.set("X-Webpod-Final-Url", resp.url);
   // The Workers runtime decodes gzip/br/deflate response bodies: tell the client so it drops the
-  // stale Content-Encoding / Content-Length (docs/cors-proxy-protocol.md §2).
+  // stale Content-Encoding / Content-Length (docs/design/cors-proxy-protocol.md §2).
   if (resp.headers.has("content-encoding")) h.set("X-Webpod-Body-Decoded", "1");
   h.set("Content-Type", "application/octet-stream");
   h.set("Cache-Control", "no-store");

@@ -175,7 +175,7 @@ that sends WebSockets aimed at the preview origin (absolute paths such as Vite's
 ## Agent backend
 
 `createAgentBackend({ transport: { readable, writable }, mounts? })` speaks the guest agent protocol
-(docs/agent-protocol.md) over any byte stream, e.g. the `org.webpod.agent` channel webpod-host
+(docs/design/agent-protocol.md) over any byte stream, e.g. the `org.webpod.agent` channel webpod-host
 exposes, and returns a `PodBackend` for `Pod.boot({ backend })`. Output is acknowledged only as it is
 read, so a slow consumer backpressures the guest process (`pod.spawn`'s streams read it as "Output" says); stdin writes
 wait for agent credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
@@ -237,7 +237,7 @@ protocol and host processes copy them); a stream of views of your own needs `chu
 ## Engine (webpod-host)
 
 `Pod.boot({ engine: { manifestUrl } })` starts the engine Worker named by the manifest, attaches the
-console and agent rings it allocates in its own memory (docs/host-engine.md), and connects to the
+console and agent rings it allocates in its own memory (docs/design/host-engine.md), and connects to the
 guest agent; `pod.console` exposes the guest console as byte streams. Requires cross-origin
 isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Workers; the
 lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
@@ -299,7 +299,7 @@ const pod = await Pod.boot({
   engine: { manifestUrl, net: netWorker("/net-worker/worker.js") },
   network: {
     mode: "browser", // or "none": no egress unless a route allows it
-    corsProxy: "https://cors.example/", // or { url, token } (docs/cors-proxy-protocol.md)
+    corsProxy: "https://cors.example/", // or { url, token } (docs/design/cors-proxy-protocol.md)
     relay: { url: "wss://relay.example/v1/connect", getToken: () => myBackend.relayToken() },
     dns: { upstream: "9.9.9.9:53" }, // the default with a relay: SRV, TXT,... through it; false: none
     routes: [{ host: "*.pypi.org", via: "cors-proxy" }, { host: "10.0.0.0/8", via: "deny" }],
@@ -309,7 +309,7 @@ const pod = await Pod.boot({
 
 The pod CA (certificate only) comes from the net Worker and becomes the agent's default
 `caCertificate`, so guest tools trust intercepted HTTPS. `getToken` runs in the page; the Worker
-asks for a token per relay connection (docs/relay-protocol.md, "Issuing tokens").
+asks for a token per relay connection (docs/design/relay-protocol.md, "Issuing tokens").
 
 Pods of one page on the same LAN reach each other by name (NET-506):
 

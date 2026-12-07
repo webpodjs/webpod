@@ -46,7 +46,7 @@ export interface WebpodPluginOptions {
    * with the secret in `secretEnv` (default `WEBPOD_RELAY_SECRET`, >= 32 bytes; the relay runs with
    * `--secret-env` on the same variable), and `virtual:webpod` exports `devRelay` (`{ url, getToken }`)
    * for `bootPod({ network: { relay: devRelay } })`. In a build and in `vite preview` `devRelay` is
-   * null: there your backend issues tokens (docs/relay-protocol.md, "Issuing tokens").
+   * null: there your backend issues tokens (docs/design/relay-protocol.md, "Issuing tokens").
    */
   devRelay?: DevRelayOptions;
   /**
@@ -131,7 +131,7 @@ export interface DevRelayOptions {
   ttl?: number;
 }
 
-/** An HS256 relay token (docs/relay-protocol.md). */
+/** An HS256 relay token (docs/design/relay-protocol.md). */
 export function relayToken(secret: string, { sub = "dev", allow, ttl = 600 }: { sub?: string; allow?: string[]; ttl?: number } = {}): string {
   const now = Math.floor(Date.now() / 1000);
   const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");

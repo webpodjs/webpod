@@ -106,7 +106,7 @@ Point `@webpodjs/vite-plugin` at the directories (`webpod({ engine: "webpod/engi
 page's headers (same origin, or CORS plus `Cross-Origin-Resource-Policy: cross-origin`), images
 with CORS and Range. Use the engine and the images of one version: a boot snapshot only resumes on
 the engine build it was made with (`images.json` names it); with another engine the first boot is
-a cold one. `docs/release.md` describes how a release is made.
+a cold one. `docs/contributing/release.md` describes how a release is made.
 
 ## Guest networking
 
@@ -130,7 +130,7 @@ rely on it alone.
 
 For servers without CORS (package registries, git hosts, most APIs) deploy the CORS proxy; for raw
 TCP and UDP (databases, SSH, git over SSH, DNS to a chosen server) the L4 relay. Both take tokens
-issued by your backend for a user it has authenticated (`docs/relay-protocol.md`, "Issuing tokens"),
+issued by your backend for a user it has authenticated (`docs/design/relay-protocol.md`, "Issuing tokens"),
 so only your app's users can use them.
 
 | Deployment | How |
@@ -140,7 +140,7 @@ so only your app's users can use them.
 | Self-hosted CORS proxy | `webpod-cors-proxy --listen 0.0.0.0:8791 --secret-env WEBPOD_CORS_SECRET --allow-origin https://app.example` (`crates/webpod-cors-proxy`) |
 
 Both refuse private, loopback, link-local and metadata addresses after DNS resolution (SSRF;
-`docs/relay-protocol.md` §5). `--allow-private` lifts that for a development machine only; a
+`docs/design/relay-protocol.md` §5). `--allow-private` lifts that for a development machine only; a
 token's `allow` claim narrows what one user may reach.
 
 ```js
@@ -178,7 +178,7 @@ asks `network.dns.upstream` (default `9.9.9.9:53`, Quad9) for them over DNS over
 relay and caches the answers (their TTL, at most 5 minutes; no data at most 1 minute). A and AAAA
 records stay the pod's own (fake IPs), taken out of the answers. The relay's destination policy must
 allow the upstream on port 53 (`webpod-relay` and the Cloudflare relay do by default; a token's
-`allow` list must include it, `docs/relay-protocol.md` §5); if it refuses, the queries fail at once
+`allow` list must include it, `docs/design/relay-protocol.md` §5); if it refuses, the queries fail at once
 (SERVFAIL; ESERVFAIL in host processes, with the reason under `WEBPOD_NODE_TRACE=1`). It follows the
 routes, as the TCP connection to the upstream it is: a rule that denies it (`{ host: "9.9.9.9", via:
 "deny" }`, a `*` one), or `mode: "none"` without a route that sends it to the relay, turns it off.
@@ -430,7 +430,7 @@ host processes then have a writable `$HOME` and `/tmp`, which the guest mounts t
   to the pod's localhost is plaintext only to such a server; to any other server there (a proxy, a
   tunnel) it is refused (`docs/host-exec.md`, "Security").
 - The default execution origin of a version answers only once that version is deployed
-  (`docs/release.md`): before, a boot fails with `ENGINE_UNAVAILABLE` (the frame did not answer).
+  (`docs/contributing/release.md`): before, a boot fails with `ENGINE_UNAVAILABLE` (the frame did not answer).
 
 ### Hosting it
 
@@ -525,7 +525,7 @@ left is an `exit 1` without a message. A new page starts from what the files hol
 Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work).
 The data disk is stored in chunks, so the quota used follows what the guest wrote, not
 `dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB,
-`docs/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
+`docs/design/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
 does not evict it.
 
 iOS pays once per page load when the first pod opens its volumes: WebKit's first sync access

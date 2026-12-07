@@ -3,7 +3,7 @@ import { hiddenNote, visibleTimeout } from "../timers.js";
 import { type ByteChannel, PumpChannels, type PumpWorker, type RingByteChannel, ringByteChannel } from "./channel.js";
 import { QmpClient } from "./qmp.js";
 
-/** Published next to an engine build (docs/host-engine.md). */
+/** Published next to an engine build (docs/design/host-engine.md). */
 export interface EngineManifest {
   abi: number;
   engine: string;
@@ -23,7 +23,7 @@ export interface EngineManifest {
   kernel?: Record<string, unknown> | string;
 }
 
-/** The boot message PodHost sent the engine (docs/host-engine.md), without its assets. */
+/** The boot message PodHost sent the engine (docs/design/host-engine.md), without its assets. */
 export interface BootMessage {
   memory: string;
   cpus: number;
@@ -276,7 +276,7 @@ function bootClock(bootMs: number, stallMs: number, step: () => string) {
 /** PodHost.stop() waits at most this long for the devices to detach after the engine stopped. */
 const DETACH_TIMEOUT_MS = 5000;
 
-/** Starts an engine Worker and attaches the host ends of its device rings (docs/host-engine.md). */
+/** Starts an engine Worker and attaches the host ends of its device rings (docs/design/host-engine.md). */
 export class PodHost {
   /** Boot milestones (manifest, worker, channels, started, attached; the backend adds console and agent events). */
   readonly timeline: BootEvent[];

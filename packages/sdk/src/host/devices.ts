@@ -42,7 +42,7 @@ type Reply = { type: string; [k: string]: unknown };
 
 const mb = (n: number) => (n / 1e6).toFixed(1);
 
-/** A host-side device Worker speaking docs/host-engine.md §4 (attach / ready / stop). */
+/** A host-side device Worker speaking docs/design/host-engine.md §4 (attach / ready / stop). */
 export class DeviceWorker {
   readonly #worker: DeviceWorkerLike;
   readonly #waiters = new Set<{ type: string; client?: unknown; match: (m: Reply) => boolean; resolve: (m: Reply) => void; reject: (e: unknown) => void }>();
@@ -106,7 +106,7 @@ export class DeviceWorker {
 
   /**
    * The `memory` field of a message to this Worker that works on the engine's memory: `{ memory }` the first time,
-   * `{}` once the Worker has it (it keeps the last one it got: docs/host-engine.md §4). Each one a Worker gets is
+   * `{}` once the Worker has it (it keeps the last one it got: docs/design/host-engine.md §4). Each one a Worker gets is
    * another `SharedArrayBuffer` object there, which JavaScriptCore counts at its whole size (1.7 GB with a 512 MB pod)
    * in the Worker's heap: with one per attach the FS Worker made gigabytes of garbage before it collected.
    */

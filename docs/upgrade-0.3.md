@@ -6,7 +6,7 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
 ## Before you start
 
 - **One version for everything**, as before: `@webpodjs/sdk`, `fs-worker`, `net-worker`, `host-exec`,
-  `abi`, `react`, `vite-plugin`, the engine and the images of a release go together (`docs/release.md`).
+  `abi`, `react`, `vite-plugin`, the engine and the images of a release go together (`docs/contributing/release.md`).
 - **Existing pods keep their files**: the workspace, the data disk and the host shares (`$HOME`) are 0.2.x's on
   0.3.0. Such a pod boots cold, as every boot of a pod after its first did on 0.2.x (an image's boot snapshot is for
   a pod's first boot only). The `node` and `node-fast` images' new `PATH` (`/root/.webpod/bin` first,

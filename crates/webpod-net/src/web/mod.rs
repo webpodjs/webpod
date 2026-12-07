@@ -85,7 +85,7 @@ pub struct WebEgressConfig {
     /// Relays by name, for `Route::Relay(name)`.
     pub relays: Vec<(String, RelayConfig)>,
     /// `Route::CorsProxy` bases that are cors-anywhere style prefixes (`<base><url>`) rather than
-    /// webpod CORS proxies (docs/cors-proxy-protocol.md).
+    /// webpod CORS proxies (docs/design/cors-proxy-protocol.md).
     pub prefix_proxies: Vec<String>,
     /// Bearer tokens for webpod CORS proxies, by base URL.
     pub cors_proxy_tokens: Vec<(String, String)>,

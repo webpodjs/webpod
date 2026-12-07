@@ -1,6 +1,6 @@
 //! Device side of a virtio 1.x split virtqueue over [`GuestMemory`].
 //!
-//! Used by engines that expose guest RAM and queue doorbells (see `docs/abi.md`, "virtqueue
+//! Used by engines that expose guest RAM and queue doorbells (see `docs/design/abi.md`, "virtqueue
 //! mode"): the engine forwards the guest's queue configuration and kicks, and the host-side
 //! device backend pops descriptor chains, processes them and pushes used elements back. All data
 //! read from the guest is validated; a malformed queue yields [`QueueError`] instead of a panic.

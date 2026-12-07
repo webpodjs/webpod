@@ -216,7 +216,7 @@ guest otherwise. Without `hostExec` it behaves as `node` (`webpod-images/README.
 
 | Path | |
 |---|---|
-| `/usr/local/sbin/node` | the node shim, first in `PATH`: hands the process to the host (`docs/agent-protocol.md`, "Host mode") |
+| `/usr/local/sbin/node` | the node shim, first in `PATH`: hands the process to the host (`docs/design/agent-protocol.md`, "Host mode") |
 | `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest |
 | `/usr/local/bin/node` | node's binary: a script that names it runs in the guest |
 | `/usr/local/bin/yarn`, `yarnpkg` | links to yarn 1's `bin/yarn.js` (`/opt/yarn-v1.22.22`, in the host's tree too), as npm and corepack link a package manager's bin: node:22-alpine links `yarn` to yarn's sh launcher, which forks five times in the guest before its node starts (0.5 to 2.7 s more for a `yarn --version` of 0.6 s on the host); `node` has them too |
@@ -503,7 +503,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
   forwarder, which would pass it on to the network) it is refused.
 - **Deploy the execution origin first.** `webpodexec.top` serves each SDK version under its own
   path; your own execution origin is deployed before the app whose SDK or build names it
-  (`docs/deploy.md`, "Hosting it"; `docs/release.md`): until then its pods fail to boot with
+  (`docs/deploy.md`, "Hosting it"; `docs/contributing/release.md`): until then its pods fail to boot with
   `ENGINE_UNAVAILABLE`.
 
 ## Differences from node in the guest

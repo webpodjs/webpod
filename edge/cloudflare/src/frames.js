@@ -1,4 +1,4 @@
-// webpod relay protocol v1 frames (docs/relay-protocol.md), mirroring crates/webpod-relay-proto.
+// webpod relay protocol v1 frames (docs/design/relay-protocol.md), mirroring crates/webpod-relay-proto.
 
 export const VERSION = 1;
 export const SUBPROTOCOL = "webpod-relay.v1";

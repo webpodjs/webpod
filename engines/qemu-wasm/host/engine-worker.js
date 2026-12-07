@@ -1,4 +1,4 @@
-// webpod engine Worker for QEMU-Wasm. Implements the host <-> engine protocol (docs/host-engine.md):
+// webpod engine Worker for QEMU-Wasm. Implements the host <-> engine protocol (docs/design/host-engine.md):
 //
 //   host -> engine  { type: "boot", memory, cpus, kernelCmdline?, devices: [...], assets: {...},
 //                     incoming?: true,    (start paused, waiting for migrate-incoming over QMP)
@@ -46,7 +46,7 @@
 // Rings live in QEMU's own wasm memory: each "webpod" chardev (chardev/char-webpod.c) and block
 // device (block/webpod.c) allocates its pair on open and announces it through
 // Module.onWebpodChannel. Classes: console (virtconsole), agent (virtserialport), blk
-// (virtio-blk-pci, serial from the device, request format in docs/abi.md "Block requests"), net
+// (virtio-blk-pci, serial from the device, request format in docs/design/abi.md "Block requests"), net
 // (virtio-net-pci on a webpod netdev, net/webpod.c; one Ethernet frame per message), qmp (QEMU
 // Machine Protocol, JSON lines, on a webpod chardev), 9p (virtio-9p with raw 9P2000.L messages on
 // the rings, hw/9pfs/webpod-9p.c; mounted by the guest at mountPoint, default /workspace). The host attaches to them

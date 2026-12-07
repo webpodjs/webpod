@@ -36,7 +36,7 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
                                                            └─ DataDevice (data)
 ```
 
-- Channel-mode request format: `docs/abi.md`, "Block requests"; codec `webpod_abi::blk`.
+- Channel-mode request format: `docs/design/abi.md`, "Block requests"; codec `webpod_abi::blk`.
 - `BlockDevice::submit` merges contiguous requests into one backend call. On OPFS this matters:
   each `FileSystemSyncAccessHandle` call costs ~0.5 ms in Chromium (1024 x 4 KiB writes: 494 ms
   one by one, 14.5 ms merged).

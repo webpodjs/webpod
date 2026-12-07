@@ -6,7 +6,7 @@ import { Ring, RingConsumer, RingError, RingProducer, createRing, initRing, rele
 
 const bytes = (...v) => new Uint8Array(v);
 
-test("layout matches docs/abi.md byte for byte", () => {
+test("layout matches docs/design/abi.md byte for byte", () => {
   const sab = createRing(64);
   const u8 = new Uint8Array(sab);
   const dv = new DataView(sab);

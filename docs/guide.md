@@ -158,7 +158,7 @@ const snap = await pod.snapshot("after-install");
 await pod.restore(snap.id);
 ```
 
-See [docs/storage.md](storage.md) for quota management, workspace packs, and IndexedDB fallback behavior.
+See [docs/design/storage.md](design/storage.md) for quota management, workspace packs, and IndexedDB fallback behavior.
 
 ---
 
@@ -227,7 +227,7 @@ wpm install valkey      # Valkey/Redis server + CLI
 wpm install php duckdb curl pandoc
 ```
 
-You can also install tools programmatically via `pod.tools.install("git")` or pin versions per project in `.webpod/tools.json`. See [docs/tools.md](docs/tools.md).
+You can also install tools programmatically via `pod.tools.install("git")` or pin versions per project in `.webpod/tools.json`. See [docs/tools.md](tools.md).
 
 ---
 

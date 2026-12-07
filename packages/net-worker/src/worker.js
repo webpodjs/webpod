@@ -1,4 +1,4 @@
-// webpod net Worker (docs/host-engine.md §4): the guest NIC's gateway. Consumes Ethernet frames
+// webpod net Worker (docs/design/host-engine.md §4): the guest NIC's gateway. Consumes Ethernet frames
 // from the engine (fromEngine ring), runs webpod-net's NetStack (DHCP, DNS, transparent HTTP(S)
 // proxy with TLS interception, browser fetch / WebSocket egress, CORS proxy, relays) and produces
 // frames for the guest (toEngine ring). Page connections (previews, pod.fetch, pod.net.connect)

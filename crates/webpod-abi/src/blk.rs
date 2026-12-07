@@ -1,4 +1,4 @@
-//! Block requests and completions in channel mode (see `docs/abi.md`, "Block requests").
+//! Block requests and completions in channel mode (see `docs/design/abi.md`, "Block requests").
 //!
 //! The engine sends [`REQ_HEADER_SIZE`]-byte request headers (followed by the data for writes)
 //! and the host answers with [`COMPLETION_HEADER_SIZE`]-byte completion headers (followed by the

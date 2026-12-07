@@ -1,4 +1,4 @@
-// Mock FS Worker (docs/host-engine.md §4): serves GET_ID on each attached disk.
+// Mock FS Worker (docs/design/host-engine.md §4): serves GET_ID on each attached disk.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
 import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.js";
@@ -7,7 +7,7 @@ const post = (m) => parentPort.postMessage(m);
 let stopped = false;
 let prefetched = null;
 const snaps = new Map();
-// The engine's memory comes with the first message that needs it (docs/host-engine.md §4): kept, and said.
+// The engine's memory comes with the first message that needs it (docs/design/host-engine.md §4): kept, and said.
 let engineMemory = null;
 let memories = 0;
 const memoryOf = (msg) => msg.memory ?? engineMemory;

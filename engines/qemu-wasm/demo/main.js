@@ -1,10 +1,10 @@
 // Boots the QEMU-Wasm engine Worker with the webpod guest and attaches its devices through webpod
-// rings (docs/abi.md, channel mode; docs/host-engine.md).
+// rings (docs/design/abi.md, channel mode; docs/design/host-engine.md).
 //
 // Query parameters: mem=512M, smp=1 (>1 enables MTTCG), agent=1 (add the org.webpod.agent port and
-// count the bytes the guest agent sends; see docs/agent-protocol.md), disk=64M (attach an in-memory
+// count the bytes the guest agent sends; see docs/design/agent-protocol.md), disk=64M (attach an in-memory
 // virtio-blk disk with serial webpod-data, served by blk-mem.js), root=URL (an EROFS image used as
-// the read-only root disk webpod-root; the guest then boots into the pod root, docs/storage.md),
+// the read-only root disk webpod-root; the guest then boots into the pod root, docs/design/storage.md),
 // net=1 (a virtio-net device answered by net-echo.js: ARP and ping for 10.0.2.2), qmp=1 (QMP
 // monitor; window.__qmp({ execute, arguments }) returns the response; window.__snapshot() and
 // window.__restore(snapshot) exercise the snapshot route of docs/design/snapshot.md), fs=1 (with

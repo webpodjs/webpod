@@ -2,7 +2,7 @@
 # webpod initramfs /init.
 #
 # With a root disk (virtio-blk serial webpod-root, EROFS) it builds the pod root as in
-# docs/storage.md and switches to it:
+# docs/design/storage.md and switches to it:
 #   lower  = webpod-root (EROFS, read-only)
 #   /data  = webpod-data (ext4; formatted on first boot), else a tmpfs (nothing persists)
 #   root   = overlay(lower, /data/upper, /data/work)

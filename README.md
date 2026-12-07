@@ -18,7 +18,7 @@
 
 ### 1. Install packages and assets
 
-Download the prebuilt engine and `node-fast` (or `node`) image from a release, or build them from source (see [Developer Guide](docs/development.md)):
+Download the prebuilt engine and `node-fast` (or `node`) image from a release, or build them from source (see [Developer Guide](docs/contributing/development.md)):
 
 ```sh
 npm install @webpodjs/sdk @webpodjs/vite-plugin @webpodjs/react @webpodjs/fs-worker @webpodjs/net-worker @xterm/xterm
@@ -96,12 +96,12 @@ const previewUrl = await pod.net.expose(3000, preview);
 | Document | English | 简体中文 |
 |---|---|---|
 | **User Guide** | [docs/guide.md](docs/guide.md) | [docs/guide.zh-CN.md](docs/guide.zh-CN.md) |
-| **Developer Guide** | [docs/development.md](docs/development.md) | [docs/development.zh-CN.md](docs/development.zh-CN.md) |
+| **Developer Guide** | [docs/contributing/development.md](docs/contributing/development.md) | [docs/contributing/development.zh-CN.md](docs/contributing/development.zh-CN.md) |
 | **Quick Start** | [docs/quickstart.md](docs/quickstart.md) | — |
 | **Deployment & Isolation** | [docs/deploy.md](docs/deploy.md) | — |
 | **Host Execution (Fast Node.js)** | [docs/host-exec.md](docs/host-exec.md) | — |
 | **WebAssembly CLI Tools (`wpm`)** | [docs/tools.md](docs/tools.md) | — |
-| **Storage & Snapshots** | [docs/storage.md](docs/storage.md) | — |
+| **Storage & Snapshots** | [docs/design/storage.md](docs/design/storage.md) | — |
 | **Contributing** | [CONTRIBUTING.md](CONTRIBUTING.md) | — |
 
 ## Repository Layout
