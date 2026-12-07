@@ -103,7 +103,12 @@ pub fn reseed(unix_ms: u64, entropy: &[u8]) -> io::Result<()> {
     };
     // SAFETY: valid timespec.
     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } < 0 {
-        return Err(io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        // Without CAP_SYS_TIME (an agent that is not the guest's root, as in tests on a host) the
+        // clock is left as it is.
+        if e.raw_os_error() != Some(libc::EPERM) {
+            return Err(e);
+        }
     }
     if entropy.is_empty() {
         return Ok(());

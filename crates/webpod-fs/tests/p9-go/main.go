@@ -1,5 +1,5 @@
 // Exercises the webpod 9P2000.L server with an independent client implementation
-// (github.com/hugelgupf/p9). Run via./run.sh.
+// (github.com/hugelgupf/p9). Run via ./run.sh.
 package main
 
 import (

@@ -48,7 +48,7 @@ embedding a name gets its own, empty worker.
 ```sh
 cd deploy/webpodsandbox-top && npm install
 npx wrangler login # or CLOUDFLARE_API_TOKEN
-sh deploy.sh 0.1.3../../packages/sdk/dist # build.sh, then wrangler deploy
+sh deploy.sh 0.1.3 ../../packages/sdk/dist          # build.sh, then wrangler deploy
 ```
 
 A deploy replaces the whole set of static assets, so `build.sh` rebuilds every version listed in
@@ -86,7 +86,7 @@ were deployed with.
 
 ```sh
 npm test # host names, paths, 404, 405, _headers
-sh deploy.sh 0.0.0../../packages/sdk/dist --local # dist/public, with the dev SDK as v0.0.0
+sh deploy.sh 0.0.0 ../../packages/sdk/dist --local  # dist/public, with the dev SDK as v0.0.0
 npx wrangler dev --var DOMAIN:localhost --port 8787 \
   --local-upstream 0123456789abcdef0123456789abcdef.localhost:8787
 ```

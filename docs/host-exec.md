@@ -64,9 +64,9 @@ the `node` image):
 ```sh
 npm pack npm@10.9.9 corepack@0.36.0 yarn@1.22.22 && tar -xzf npm-10.9.9.tgz && mkdir -p cp y
 tar -xzf corepack-0.36.0.tgz -C cp && tar -xzf yarn-1.22.22.tgz -C y # y: node:22-alpine's /opt/yarn-v1.22.22
-ln -s../lib/node_modules/npm/bin/npm-cli.js npm && ln -s../lib/node_modules/npm/bin/npx-cli.js npx
-ln -s../lib/node_modules/corepack/dist/corepack.js corepack
-ln -s../lib/node_modules/corepack/dist/pnpm.js pnpm && ln -s../lib/node_modules/corepack/dist/pnpx.js pnpx
+ln -s ../lib/node_modules/npm/bin/npm-cli.js npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js npx
+ln -s ../lib/node_modules/corepack/dist/corepack.js corepack
+ln -s ../lib/node_modules/corepack/dist/pnpm.js pnpm && ln -s ../lib/node_modules/corepack/dist/pnpx.js pnpx
 ln -s /opt/yarn-v1.22.22/bin/yarn.js yarn && ln -s /opt/yarn-v1.22.22/bin/yarn.js yarnpkg
 node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm cp/package /usr/local/lib/node_modules/corepack \
   y/package /opt/yarn-v1.22.22 npm /usr/local/bin/npm npx /usr/local/bin/npx corepack /usr/local/bin/corepack \
@@ -354,7 +354,7 @@ ends as it does.
 ```sh
 wpm install git # @webpodjs/tool-git: what.webpod/tools.json pins, else its latest version
 wpm install git@2.52.0-wp.1 rg # a version (or a dist-tag); @scope/name and npm:<name> as they are
-wpm install./tool.tgz # a tarball
+wpm install ./tool.tgz # a tarball
 wpm install # what the nearest.webpod/tools.json pins
 wpm install --save jq # and pin it there
 wpm install coreutils --commands sha256sum,sort # only these commands get launchers
@@ -587,7 +587,7 @@ The task that closes one updates this list when it is merged:
   The modules the engine evaluates after the cycle's first module ran and before its last (they run from stubs too)
   share its error: where one of them throws, `require()` of another the graph did not get to throws that error, where
   node's evaluates it (`import()` of it does).
-- AsyncLocalStorage: each module of an `import()`'s graph starts in the import's context (`als.run(store, =>
+- AsyncLocalStorage: each module of an `import()`'s graph starts in the import's context (`als.run(store, () =>
   import(url))`): a module whose top level calls `als.enterWith(other)` has that store for itself and what it calls,
   not for the graph's modules evaluated after it, which see the import's store where node's see `other`.
 

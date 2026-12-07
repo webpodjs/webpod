@@ -1364,10 +1364,10 @@ The summary, the highlights and the known issues are `docs/release-notes-0.3.0.m
   realm's modules that import a module `require()` loaded (or a cycle's) read its exports through a facade that each
   assignment to one updates; a `for (x of...)` or `for (x in...)` of an exported `x`, an assignment in parentheses
   (`(x) = 1`) or in a parameter's or a pattern's default did not, and they kept the old value. And `export default
-  (function {})` (an expression in parentheses) in such a module did not compile.
+  (function () {})` (an expression in parentheses) in such a module did not compile.
 
 - **Host processes: an `import()`'s modules run in its AsyncLocalStorage context**:
-  `als.run('M', => import('./p.mjs'))`: `p`'s top level, its static dependencies' and a CommonJS module's it imports
+  `als.run('M', () => import('./p.mjs'))`: `p`'s top level, its static dependencies' and a CommonJS module's it imports
   saw no store (node: `'M'`); they run in the context of the import that runs them now: the first that loads them, or
   the next after one whose graph failed to link (an export not found). A module's top-level `als.enterWith()` is not
   the store of the modules its graph runs after it (`docs/host-exec.md`, "Known gaps").

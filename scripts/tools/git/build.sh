@@ -7,7 +7,7 @@ src=$WORK/git
 unpack https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz fd0c0495427dc9ac445fdced8e36bb5eb6f233a14da5db3c6dfd8dcfa7f85761 git-2.56.1.tar.gz "$src"
 zlib=$WORK/zlib
 unpack https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 zlib-1.3.2.tar.gz "$zlib"
-(cd "$zlib" && CC="$WASI_CC" AR="$WASI_AR" RANLIB="$WASI_RANLIB" CFLAGS="$WASI_CFLAGS"./configure --static > configure.log 2>&1 && make -j"$(nproc)" libz.a > make.log 2>&1) || { tail -30 "$zlib/configure.log" "$zlib/make.log"; exit 1; }
+(cd "$zlib" && CC="$WASI_CC" AR="$WASI_AR" RANLIB="$WASI_RANLIB" CFLAGS="$WASI_CFLAGS" ./configure --static > configure.log 2>&1 && make -j"$(nproc)" libz.a > make.log 2>&1) || { tail -30 "$zlib/configure.log" "$zlib/make.log"; exit 1; }
 here=$TOOLS/git
 patch -s -d "$src" -p1 < "$here/wasi.patch"
 # (_GNU_SOURCE: the force-included declarations come before git's own feature macros)
@@ -79,11 +79,11 @@ source_offer
 if [ -n "$NATIVE" ]; then
   nzlib=$WORK/zlib-native
   unpack https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 zlib-1.3.2.tar.gz "$nzlib"
-  (cd "$nzlib" &&./configure --static > configure.log 2>&1 && make -j"$(nproc)" libz.a > make.log 2>&1) || exit 1
+  (cd "$nzlib" && ./configure --static > configure.log 2>&1 && make -j"$(nproc)" libz.a > make.log 2>&1) || exit 1
   # curl for git's git-remote-http: http only (the tests' server is on 127.0.0.1), static, nothing else it can leave out
   ncurl=$WORK/curl-native
   unpack https://curl.se/download/curl-8.23.0.tar.gz e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49 curl-8.23.0.tar.gz "$ncurl"
-  (cd "$ncurl" &&./configure --prefix="$ncurl/inst" --disable-shared --enable-static --without-ssl --without-zlib --without-brotli --without-zstd --without-libpsl --without-nghttp2 --without-libidn2 --without-librtmp --without-libssh2 --disable-ldap --disable-ldaps --disable-rtsp --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp --disable-gopher --disable-mqtt --disable-ftp --disable-file --disable-manual --disable-docs --disable-ntlm > configure.log 2>&1 && make -j"$(nproc)" > make.log 2>&1 && make install > install.log 2>&1) || { tail -30 "$ncurl/configure.log" "$ncurl/make.log"; exit 1; }
+  (cd "$ncurl" && ./configure --prefix="$ncurl/inst" --disable-shared --enable-static --without-ssl --without-zlib --without-brotli --without-zstd --without-libpsl --without-nghttp2 --without-libidn2 --without-librtmp --without-libssh2 --disable-ldap --disable-ldaps --disable-rtsp --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp --disable-gopher --disable-mqtt --disable-ftp --disable-file --disable-manual --disable-docs --disable-ntlm > configure.log 2>&1 && make -j"$(nproc)" > make.log 2>&1 && make install > install.log 2>&1) || { tail -30 "$ncurl/configure.log" "$ncurl/make.log"; exit 1; }
   nsrc=$WORK/git-native
   unpack https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz fd0c0495427dc9ac445fdced8e36bb5eb6f233a14da5db3c6dfd8dcfa7f85761 git-2.56.1.tar.gz "$nsrc"
   nfeatures="$(echo "$features" | sed 's/NO_CURL=1 //') CURLDIR=$ncurl/inst CURL_CONFIG=$ncurl/inst/bin/curl-config"
@@ -95,5 +95,5 @@ if [ -n "$NATIVE" ]; then
   make -C "$nsrc/templates" $features template_instdir="$NATIVE/share/git-core/templates" install > "$nsrc/templates.log" 2>&1 || exit 1
   # (the tests run native/<command>, git finds its prefix through the link; its own commands, git in its exec path)
   ln -s bin/git "$NATIVE/git"
-  ln -s../../bin/git "$NATIVE/libexec/git-core/git"
+  ln -s ../../bin/git "$NATIVE/libexec/git-core/git"
 fi

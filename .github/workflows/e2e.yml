@@ -136,17 +136,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: wasm-bindgen-cli (the version in Cargo.lock)
-        run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: probe-*
-          path: probe
-      - run: node packages/e2e/scripts/summarize.mjs probe
- Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+        run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
       - uses: actions/setup-node@v4
         with:
           node-version: 22

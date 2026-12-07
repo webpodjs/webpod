@@ -54,7 +54,7 @@ const pod = await Pod.boot({
   engine: { manifestUrl, net: netWorker("/net-worker/worker.js"), fs },
   network: {
     corsProxy: { url: "https://cors.example/", token },
-    relay: { url: "wss://relay.example/v1/connect", getToken: => fetch("/api/relay-token").then((r) => r.text()) },
+    relay: { url: "wss://relay.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
     routes: [
       { host: "*.pypi.org", via: "cors-proxy" },
       { host: "db.internal", ports: 5432, via: "relay" },

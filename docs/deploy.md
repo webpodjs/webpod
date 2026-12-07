@@ -32,7 +32,7 @@ Check in the console: `crossOriginIsolated === true`.
 ```
 dist/index.html, dist/assets/... the app
 dist/webpod-sw.js preview service worker (pod.net.expose), scope: the app
-dist/webpod/engine/ engine build (engine-manifest.json,.wasm,.data,...)
+dist/webpod/engine/                   engine build (engine-manifest.json, .wasm, .data, ...)
 dist/webpod/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
 dist/webpod/images/<name>/ pod images, unless copy: { images: false }
 ```
@@ -110,7 +110,7 @@ Out of the box the guest's HTTP(S) goes through the browser's `fetch()` (HTTPS i
 the pod CA, which the agent installs in the guest's trust stores, so `curl`, npm, pip and git need
 no flags) and WebSocket upgrades through the browser's `WebSocket`. That only reaches servers that
 allow the app's origin (CORS). Requests carry the browser's `User-Agent`, not the guest tool's
-(`curl`, `pip`,...): Chromium never sends a page-set one, and in Firefox and Safari it would make
+(`curl`, `pip`, ...): Chromium never sends a page-set one, and in Firefox and Safari it would make
 every request need a preflight; the CORS proxy route passes the guest's on. Everything is
 configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference:
 `packages/net-worker/README.md`).
@@ -144,7 +144,7 @@ await bootPod({
   image: "node",
   network: {
     corsProxy: { url: "https://edge.example", token }, // the client adds /v1/fetch
-    relay: { url: "wss://edge.example/v1/connect", getToken: => fetch("/api/relay-token").then((r) => r.text()) },
+    relay: { url: "wss://edge.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
     routes: [
       { host: "npm.example.com", via: "cors-proxy" }, // a private registry (Authorization)
       { host: "github.com", protocol: "tls", via: "relay" }, // HTTPS tunnelled end to end (git)
@@ -158,7 +158,7 @@ npm and pip work without a proxy for public packages: by default the npm and PyP
 (`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`) go through
 `fetch()` with `stripHeaders: "non-safelisted"`, which sends only CORS-safelisted request headers.
 These registries answer simple requests with `Access-Control-Allow-Origin: *` but refuse the
-preflights that the package managers' own headers (`npm-session`, `Cache-Control`,...) would
+preflights that the package managers' own headers (`npm-session`, `Cache-Control`, ...) would
 trigger. Every other header is dropped, `Authorization` included: for private packages or `npm
 publish` route the registry through the CORS proxy (`{ host: "registry.npmjs.org", via:
 "cors-proxy" }`; your routes come first). Other origins that refuse preflights can get the same
@@ -529,6 +529,6 @@ handle operations after a page load take 0.3–0.55 s on the iOS 18.6 and 26.0 s
 the number of files in the origin's OPFS (none, or hundreds), but in the origin's very first page
 load; Safari on a Mac pays a few milliseconds, Playwright's WebKit
 on Linux about a second, also with 0 or 1000 files. Pass `engine.fs` as a factory
-(`fs: => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
+(`fs: () => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
 awaited before `Pod.boot`: the engine then starts while the FS Worker opens the volumes, and a boot
 snapshot is imported while the engine starts.

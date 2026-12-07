@@ -93,7 +93,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // import as it arrives, which a later import does not
                                          // download again)
 // info = { name, created (ms), volumes: { data, workspace?, p9?, ram?, devstate? } (manifest ids),
-// meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline,... } }
+//          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage
                                          // (the SDK sends it on pagehide / hidden)
 { type: "stop" }
@@ -157,7 +157,7 @@ the server grants every `Tlock`, so a guest's and a host process's locks do not 
 ## Test
 
 ```sh
-npm run build -w @webpodjs/sdk &&./build.sh
+npm run build -w @webpodjs/sdk && ./build.sh
 node test/browser.mjs chromium # also firefox, webkit (needs playwright)
 ```
 
