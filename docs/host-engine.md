@@ -131,7 +131,7 @@ drop the guest's page cache (agent) → QMP `migrate-set-capabilities` x-ignore-
 `migrate file:/tmp/webpod-snapshot.state`, poll `query-migrate` → engine `fs` read of the state file
 → FS Worker `snapshot-memory` (RAM straight from `memory` + device state + disks + binding) → `cont`.
 
-`Pod.boot({ engine: { snapshot: name, fs: => fsWorker(url, {...spec, restore: name }) } })`:
+`Pod.boot({ engine: { snapshot: name, fs: () => fsWorker(url, {...spec, restore: name }) } })`:
 `boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place,
 checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image) → engine `fs` write
 of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's

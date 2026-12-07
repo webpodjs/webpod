@@ -144,7 +144,7 @@ await bootPod({
   image: "node",
   network: {
     corsProxy: { url: "https://edge.example", token }, // the client adds /v1/fetch
-    relay: { url: "wss://edge.example/v1/connect", getToken: => fetch("/api/relay-token").then((r) => r.text()) },
+    relay: { url: "wss://edge.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
     routes: [
       { host: "npm.example.com", via: "cors-proxy" }, // a private registry (Authorization)
       { host: "github.com", protocol: "tls", via: "relay" }, // HTTPS tunnelled end to end (git)
@@ -529,6 +529,6 @@ handle operations after a page load take 0.3–0.55 s on the iOS 18.6 and 26.0 s
 the number of files in the origin's OPFS (none, or hundreds), but in the origin's very first page
 load; Safari on a Mac pays a few milliseconds, Playwright's WebKit
 on Linux about a second, also with 0 or 1000 files. Pass `engine.fs` as a factory
-(`fs: => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
+(`fs: () => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
 awaited before `Pod.boot`: the engine then starts while the FS Worker opens the volumes, and a boot
 snapshot is imported while the engine starts.

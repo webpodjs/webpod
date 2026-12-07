@@ -300,7 +300,7 @@ const pod = await Pod.boot({
   network: {
     mode: "browser", // or "none": no egress unless a route allows it
     corsProxy: "https://cors.example/", // or { url, token } (docs/cors-proxy-protocol.md)
-    relay: { url: "wss://relay.example/v1/connect", getToken: => myBackend.relayToken() },
+    relay: { url: "wss://relay.example/v1/connect", getToken: () => myBackend.relayToken() },
     dns: { upstream: "9.9.9.9:53" }, // the default with a relay: SRV, TXT,... through it; false: none
     routes: [{ host: "*.pypi.org", via: "cors-proxy" }, { host: "10.0.0.0/8", via: "deny" }],
   },
@@ -330,7 +330,7 @@ addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / expor
 `fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
 
 A published boot snapshot (`<image>/boot/`, `webpod-build snapshot`) makes even a pod's first boot
-warm: `engine: { bootSnapshot: "/images/base/boot/", fs: => fsWorker(url, spec) }`. When the FS
+warm: `engine: { bootSnapshot: "/images/base/boot/", fs: () => fsWorker(url, spec) }`. When the FS
 Worker reports a data disk never written, the SDK imports the snapshot (only the chunks it lacks),
 restores the data disk from it and resumes; any failure boots cold with a fresh FS Worker. Memory,
 vCPUs and the kernel command line left to their defaults come from its `boot.json` on every boot of
