@@ -102,7 +102,7 @@ assert.equal(thrown.spin(), 99, "(a poll that throws: caught by the program's ca
 
 // Typed function references' instructions in a loop (wasm 3.0's numbers: 0xd4 ref.as_non_null, no immediate; 0xd5
 // br_on_null, a label), ref.as_non_null right before an i32.const 16 (a 0x10, call's opcode, which a reader that takes
-// a byte after ref.as_non_null reads as a call: skip did, aspen's case):
+// a byte after ref.as_non_null reads as a call: skip did):
 //   (func (export "nn") (param funcref) (result i32) (block (loop local.get 0 br_on_null 1 ref.as_non_null
 //     i32.const 16 i32.const 0 i32.add drop drop br 1)) i32.const 7)
 const refs = wasm(section(1, vec([[0x60, 1, FUNCREF, 1, I32]])), section(3, vec([[0]])), exportsOf([["nn", 0, 0]]),

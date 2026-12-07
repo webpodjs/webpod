@@ -492,7 +492,7 @@ export interface FsWorkerAttachment {
   readonly hostShares: { id: string; mountPoint: string }[];
   /** The data disk was never written (and no restore was asked for): this pod's first boot. */
   readonly dataFresh: boolean;
-  /** Hands the FS Worker a port for page-side file access (ada's workspace RPC). */
+  /** Hands the FS Worker a port for page-side file access (workspace RPC). */
   openPort(port: MessagePort): void;
   /**
    * Another 9P session of the shared workspace, for one host process (`hostExec`): its own fids,

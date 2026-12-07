@@ -51,7 +51,7 @@ parentPort.on("message", async (msg) => {
       await tx.pushAsync(out);
     }
   } else if (msg.type === "fs-port") {
-    // Stand-in for ada's workspace RPC: {id, op, args} -> {id, result}; pushes page-change events.
+    // Stand-in for workspace RPC: {id, op, args} -> {id, result}; pushes page-change events.
     msg.port.on("message", (m) => {
       if (m.op === "stat") msg.port.postMessage({ id: m.id, result: { type: "file", size: 42, mode: 0o644, mtime: 0, path: m.args[0] } });
     });

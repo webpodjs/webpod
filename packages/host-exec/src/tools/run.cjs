@@ -15,7 +15,7 @@ const fsView = {
 };
 const die = (code, message) => { process.stderr.write(message + "\n"); process.exit(code); };
 
-// The next executable named command on PATH that is not a tool launcher (otter: a wasm build must not
+// The next executable named command on PATH that is not a tool launcher (a wasm build must not
 // stand in for the image's native program in the guest).
 function nativeOf(command, bin) {
   for (const dir of (process.env.PATH ?? "").split(":")) {
@@ -110,7 +110,7 @@ module.exports = function run(launcher, command) {
   if (plan.abi === "node") {
     process.argv = [process.argv[0], ...plan.argv];
     // Not caught: an error of its top level is the program's, as node's (and ERR_WEBPOD_HOST_UNSUPPORTED falls back to
-    // the guest, boot.js; sparrow).
+    // the guest, boot.js).
     if (/\.mjs$/.test(plan.file)) import(require("url").pathToFileURL(plan.file).href);
     else require(plan.file);
     return;

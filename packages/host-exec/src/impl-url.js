@@ -1,4 +1,4 @@
-// internalBinding('url'): node's URL class keeps ada's url_components; we compute them from the
+// internalBinding('url'): node's URL class keeps our url_components; we compute them from the
 // realm's native WHATWG URL (captured before node's bootstrap replaces globalThis.URL).
 import { impls } from "./impls.js";
 const NativeURL = globalThis.URL;

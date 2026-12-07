@@ -212,7 +212,7 @@ test("p9Link: a mkdir's cached walk, the tree changed meanwhile, then a call: th
   // a's mkdir caches the new directory with a walk it posts (cacheMade); b changes the tree before a takes its reply
   a.mkdir(d + "/made");
   write(b, d + "/g", "b again");
-  // a's next call (another mkdir's walk to its parent, heath's walkNames): the walk's reply, whose callback clunks its
+  // a's next call (another mkdir's walk to its parent): the walk's reply, whose callback clunks its
   // fid (the tree changed), then the call's own
   a.mkdir(d + "/made2");
   assert.equal(read(a, d + "/f"), "from b");

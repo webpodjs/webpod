@@ -394,7 +394,7 @@ async function run() {
     [g0, Atomics.load(h2.word, 0), g1own, Atomics.load(h1.word, 0)]);
   // A mode alone is a change too: host processes drop what they cached of the file by it (a guest's chmod +x, then a
   // host process's spawn of the script). The guest's chmod bumps both host sessions' generations, a host's the other's.
-  // (the replays of earlier changes settled first: the guest's touch of a replay is a change too, flint)
+  // (the replays of earlier changes settled first: the guest's touch of a replay is a change too)
   await fs.settle();
   await replayQ;
   let gm = [Atomics.load(h1.word, 0), Atomics.load(h2.word, 0)];
@@ -777,7 +777,7 @@ async function run() {
     sameBytes(await wcFs.readFile("/workspace/wc/wc7.bin"), pattern(wbytes, 57)), rep.map((m) => [m[4], ecode(m)]));
   // A new file of 16 MiB or more closed in one go is written with createWritable too, at its size in quota: a sync
   // access handle costs the next power of two (16 MiB + 4 KiB: 32 MiB; electron's 180 MB binary: 256, past WebKit's
-  // 1 GB in heath's install). Past 16 MiB in writes of a quarter of it (16 to 64 MiB), the rest first: the
+  // 1 GB in install). Past 16 MiB in writes of a quarter of it (16 to 64 MiB), the rest first: the
   // 4 KiB, then 16 MiB, which WebKit counts 16 MiB + 8 KiB (16 MiB first: 32).
   const wcHuge = (16 << 20) + 4096, hugeData = pattern(wcHuge, 71);
   // name through 9P (fid, its tags from tag0), then its counters' and the usage's change once it is created
@@ -1713,7 +1713,7 @@ async function packs(opfs) {
     }
     return names;
   };
-  // One request at a time, 5 ms apart, as a guest's come (aspen's review: in one exchange the close came before a
+  // One request at a time, 5 ms apart, as a guest's come (in one exchange the close came before a
   // background creation began).
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
   const each = async (ws, msgs) => {

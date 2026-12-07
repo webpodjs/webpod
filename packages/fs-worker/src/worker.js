@@ -223,7 +223,6 @@ function periodicSync(name, store) {
     const s = store();
     if (!s || busy || performance.now() < next) return;
     busy = true;
-    // (a call that throws, a store without the method, fails as a sync: busy goes back, hazel's review of)
     Promise.resolve().then(() => s.periodicSync()).then(
       () => {
         if (failure.text) log("info", `${name} sync: ok again`);

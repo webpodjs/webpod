@@ -39,7 +39,7 @@
 //     Not when it hands its command to a yarnPath (a .yarnrc.yml's yarnPath, a .yarnrc's yarn-path; in the cwd's
 //     directories or $HOME, and YARN_IGNORE_PATH unset): that yarn runs with yarn 1's environment, and yarn 2 and later
 //     fail on a YARN_ variable that is none of their settings (Usage Error: Unrecognized or legacy configuration
-// settings found: preferredCacheFolder; heath's). A yarnPath that is yarn 1, a release the project keeps, its
+// settings found: preferredCacheFolder). A yarnPath that is yarn 1, a release the project keeps, its
 // version in its name (yarn policies set-version's.yarn/releases/yarn-1.22.19.cjs), gets it itself:
 //     yarn 1 starts it with YARN_IGNORE_PATH=1. Its check of yarn's latest version on a terminal
 // (yarnpkg.com sends no CORS headers: yarn threw, exit 1 about 12 s into an install) is off in the images'

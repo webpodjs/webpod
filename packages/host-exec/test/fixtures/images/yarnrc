@@ -2,5 +2,5 @@
 # It does not ask yarnpkg.com for its latest version on a terminal: yarnpkg.com sends no CORS headers, so the
 # pod's fetch failed and yarn threw after its retries (exit 1 about 12 s into an install); 1.22.22 is its last. Not
 # YARN_DISABLE_SELF_UPDATE_CHECK in the environment: yarn 2 and later fail on it (Usage Error: Unrecognized or legacy
-# configuration settings found: disableSelfUpdateCheck; heath's).
+# configuration settings found: disableSelfUpdateCheck).
 disable-self-update-check true

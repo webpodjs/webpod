@@ -440,7 +440,7 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   assert.equal(fs.shares[0].mountPoint, mountPoint);
   assert.deepEqual(fs.shares[0].localPaths, ["node_modules"]);
   assert.deepEqual(fs.ephemeral, { data: "", workspace: "no-opfs" });
-  // Minimal stand-in for ada's createWorkspaceFs(port): RPC for stat, events to onPageChanges.
+  // Minimal stand-in for createWorkspaceFs(port): RPC for stat, events to onPageChanges.
   const createWorkspaceFs = (port, { onPageChanges }) => {
     let next = 1;
     const pending = new Map();

@@ -124,7 +124,7 @@ const devices = [
   ...(disk ? [{ slot: 2, class: "blk", id: "data", serial: "webpod-data", sizeBytes: diskSize, readOnly: params.get("diskro") === "1" }] : []),
 ];
 
-/** A new engine Worker that fetched and compiled the engine ahead of boot (kite #624). */
+/** A new engine Worker that fetched and compiled the engine ahead of boot. */
 window.__prepare = async () => {
   const worker = new Worker(new URL("./engine-worker.js", location.href), { type: "module" });
   await new Promise((resolve, reject) => {

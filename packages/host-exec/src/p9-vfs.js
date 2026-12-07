@@ -66,7 +66,7 @@ export class P9Escape { constructor(path) { this.path = path; } }
  * meanwhile (cacheMade's clunk once the tree changed, a directory the cache drops) comes after the call's request and
  * its reply after the call's. (Before, call() drained the posted replies and then took the next one as its own: a
  * clunk a callback posted in that drain took the call's reply, the call got the Rclunk, and a walk read past it, as
- * docusaurus's dev server died at an edit, heath.)
+ * docusaurus's dev server died at an edit.)
  *   tx, rx: the request ring's producer and the reply ring's consumer (@webpodjs/abi's).
  *   o: { st (stats: calls, posts, bytesOut, types, callTypes, waits, waitMs, async), spinMs, defer(f) (a later turn),
  *        diag(text), where() (more for a diag), letGCRun(), waitGC(ta, i, v, ms), wait(ta, i, v, ms) (for the request
