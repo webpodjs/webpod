@@ -1,16 +1,40 @@
 # Making a release
 
-All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpodjs/*@X.Y.Z` and the engine (this repository's GitHub release), and the built-in images with their boot snapshots, bound to that release's engine (`docs/design/snapshot.md` §2), are [webpodjs/webpod-images](https://github.com/webpodjs/webpod-images)' release `vX.Y.Z`, built from this one. The sites a release needs are repositories of their own, deployed by Cloudflare Workers Builds: [webpodjs/webpod-exec](https://github.com/webpodjs/webpod-exec) (webpodexec.top, the execution origin) and [webpodjs/webpod-sandbox](https://github.com/webpodjs/webpod-sandbox) (webpodsandbox.top, the preview origins); the demo, webpod.top, is [webpodjs/webpod-examples](https://github.com/webpodjs/webpod-examples)'.
+[English](release.md) | [简体中文](release.zh-CN.md)
 
-1. Cut `release/X.Y.Z` from `develop`; work for later releases goes on into `develop`. A patch release's branch starts from the previous release's tag instead.
-2. Release candidates come from the release branch (`scripts/release/build-assets.sh X.Y.Z-rc.N`, then webpod-images' `release.sh X.Y.Z-rc.N` with that engine, below) and go through the gate (`scripts/release/gate-linux.sh` on the two together: Linux e2e in the three browsers, real devices, the compatibility suite). A fix is a branch from `release/X.Y.Z`, merged there and then the release branch into `develop`; a change of the engine (`engine-worker.js` too) needs a new rc, since the boot snapshots are bound to it.
-3. The release: on the release branch, `chore(release): vX.Y.Z` turns `CHANGELOG.md`'s `## Unreleased` into `## vX.Y.Z (date)` with a summary; merge the branch into `main` (`--no-ff`) and tag `main`: `git tag -a vX.Y.Z && git push origin main vX.Y.Z` (`-rc.N` for a pre-release: npm dist-tag `next`, GitHub pre-release); merge the branch back into `develop` (its own entries under a new `## Unreleased`).
-4. `.github/workflows/release.yml` runs on the tag (when Actions can run; otherwise the same scripts run locally, below): `scripts/release/build-assets.sh <version> dist/release` (engine with Docker, FS/net Worker wasm, `scripts/release/version.mjs` (versions and the packages' references to each other), `npm pack` of every package, `release.json`, `SHA256SUMS`), `scripts/release/changelog.mjs <tag>` (the release notes: the tag's section of `CHANGELOG.md`, or without one the `feat`, `fix`, `perf` commit subjects since the previous tag), `npm publish --dry-run`, and the GitHub release with the assets and the notes.
-5. The preview origins: once the release is out, `webpod-sandbox`'s `sh build.sh X.Y.Z <the release's SDK dist>` and `CLOUDFLARE_ENV=production sh deploy.sh`, then commit its `versions` (Workers Builds deploys every later push; webpod-sandbox's README). The images' smoke test below shows the preview on them.
-6. The images: tag webpod-images' `main` `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z` there). Its `release.yml` checks out this tag, builds the images with boot snapshots for this release's engine and npm's tree for host processes, runs `scripts/release/smoke.sh` against the two releases (`docs/quickstart.md` in a fresh Vite + React app installing the tarballs, built and previewed; headless Chromium boots the node pod from its boot snapshot, runs node and sees the preview: for a release on the SDK's default preview origin `https://{id}.webpodsandbox.top/vX.Y.Z/`, deployed in step 5; for a release candidate, whose relay is never deployed, on the app's own origin; `SMOKE_PREVIEW=relay` or `app` to choose), and makes its release.
-7. The execution origin: add `X.Y.Z` to webpod-exec's `versions` and push; Workers Builds rebuilds webpodexec.top from the releases and uploads the new version's images to R2 (webpod-exec's README). Every version stays listed: its `deploy.sh` refuses a list that lacks a published version (`check-versions.mjs`: every SDK version on npm from the oldest one listed on), which the site would otherwise stop serving.
-8. npm: `.github/workflows/publish.yml` by hand (version, publish) publishes the release's tarballs, only now: an SDK published before its execution origin `https://webpodexec.top/webpod/vX.Y.Z/` is up fails every pod with `hostExec.node` and no `executionOrigin` (`ENGINE_UNAVAILABLE`, the frame does not answer), safely but for everyone. It needs the `NPM_TOKEN` secret.
-9. The demo: move webpod-examples' `@webpodjs/*` dependencies to `X.Y.Z` and push; Workers Builds rebuilds webpod.top (its `site/README.md`).
+This page is for maintainers. Contributors only need [CONTRIBUTING.md](../../CONTRIBUTING.md).
+
+## Versions and repositories
+
+All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpodjs/*@X.Y.Z` and the engine (this repository's GitHub release). The built-in images with their boot snapshots, which are bound to that release's engine (`docs/design/snapshot.md` §2), are the release `vX.Y.Z` of [webpodjs/webpod-images](https://github.com/webpodjs/webpod-images), built from this one.
+
+The sites a release needs are repositories of their own, deployed by Cloudflare Workers Builds:
+
+| Repository | Site |
+|---|---|
+| [webpodjs/webpod-exec](https://github.com/webpodjs/webpod-exec) | webpodexec.top, the execution origin |
+| [webpodjs/webpod-sandbox](https://github.com/webpodjs/webpod-sandbox) | webpodsandbox.top, the preview origins |
+| [webpodjs/webpod-examples](https://github.com/webpodjs/webpod-examples) | webpod.top, the demo |
+
+## Branches
+
+`main` is the only long-lived branch. Every change, release preparation included, is a pull request into `main` from a topic branch (`feat/...`, `fix/...`, `docs/...`; see CONTRIBUTING.md), and releases are tags on `main`.
+
+A patch release for an older line, once `main` has moved on to the next minor version, comes from a branch `release/X.Y` cut from the line's latest tag: the fixes are merged into `main` first and cherry-picked onto `release/X.Y`, which is tagged as below.
+
+## Steps
+
+1. **Release notes.** Open a pull request that adds `docs/release-notes/X.Y.Z.md` and `docs/release-notes/X.Y.Z.zh-CN.md`: highlights, what an app has to change (link to the upgrade guide when there is one) and known issues, against the previous release. Merge it into `main`.
+2. **Release candidate (optional).** For a release with engine or storage changes, tag `vX.Y.Z-rc.N` on `main` (step 3 below, with the `-rc.N` suffix: a GitHub pre-release, npm dist-tag `next`) and tag webpod-images the same. Run the gate on the two releases' assets: `scripts/release/gate-linux.sh <assets dir> <out dir>` (checksums, the sites' versions, the tree's own tests, the browser harnesses and the e2e suites in the three browsers; the script's header lists the items). A fix goes into `main` as usual and takes a new rc; so does any change of the engine (`engine-worker.js` too), since the boot snapshots are bound to it.
+3. **Tag.** `git tag -a vX.Y.Z -m vX.Y.Z <commit> && git push origin vX.Y.Z`.
+4. **This repository's release.** `.github/workflows/release.yml` runs on the tag (when Actions cannot run, the same scripts run locally, below): `scripts/release/build-assets.sh <version> dist/release` (the engine with Docker, the FS and net Worker wasm, `scripts/release/version.mjs` for the versions and the packages' references to each other, `npm pack` of every package, `release.json`, `SHA256SUMS`), `scripts/release/changelog.mjs <tag>` (the `feat`, `fix` and `perf` commit subjects since the previous tag, and the list of assets), `npm publish --dry-run`, and the GitHub release with the assets and those notes. Then put the summary of `docs/release-notes/X.Y.Z.md` at the top of the GitHub release's notes, with a link to the file.
+5. **Preview origins.** Once the release is out, in webpod-sandbox: `sh build.sh X.Y.Z <the release's SDK dist>` and `CLOUDFLARE_ENV=production sh deploy.sh`, then commit its `versions` (Workers Builds deploys every later push; webpod-sandbox's README). The images' smoke test below checks the preview on them.
+6. **Images.** Tag webpod-images' `main` `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z` there). Its `release.yml` checks out this repository's tag, builds the images with boot snapshots for this release's engine and npm's tree for host processes, runs `scripts/release/smoke.sh` against the two releases and makes its release. The smoke test follows `docs/quickstart.md` in a fresh Vite + React app that installs the tarballs, builds and previews it; headless Chromium boots the node pod from its boot snapshot, runs node and opens the preview: for a release on the SDK's default preview origin `https://{id}.webpodsandbox.top/vX.Y.Z/` (deployed in step 5), for a release candidate, whose preview origin is never deployed, on the app's own origin (`SMOKE_PREVIEW=relay` or `app` chooses).
+7. **Execution origin.** Add `X.Y.Z` to webpod-exec's `versions` and push; Workers Builds rebuilds webpodexec.top from the releases and uploads the new version's images to R2 (webpod-exec's README). Every version stays listed: its `deploy.sh` refuses a list that lacks a published version (`check-versions.mjs`: every SDK version on npm from the oldest one listed on), which the site would otherwise stop serving.
+8. **npm.** Run `.github/workflows/publish.yml` by hand (version, publish), which publishes the release's tarballs, and only now: an SDK published before its execution origin `https://webpodexec.top/webpod/vX.Y.Z/` is up fails every pod with `hostExec.node` and no `executionOrigin` (`ENGINE_UNAVAILABLE`: the frame does not answer). It needs the `NPM_TOKEN` secret.
+9. **Demo.** Move webpod-examples' `@webpodjs/*` dependencies to `X.Y.Z` and push; Workers Builds rebuilds webpod.top (its `site/README.md`).
+
+## Without a tag, and locally
 
 `workflow_dispatch` of release.yml (version) and of webpod-images' release.yml (version) build and test the same without a tag or a GitHub release; the assets are workflow artifacts.
 

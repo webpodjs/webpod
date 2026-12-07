@@ -24,12 +24,12 @@ Main Thread (@webpodjs/sdk, @webpodjs/react)
         └── Routes preview iframe HTTP requests into guest/host TCP ports
 ```
 
-Key design documents in `docs/`:
+Key design documents in `docs/design/`:
 - [ABI & Ring Buffers](../design/abi.md)
 - [Host ↔ Engine Protocol](../design/host-engine.md)
 - [Guest Agent Protocol](../design/agent-protocol.md)
 - [Storage & Snapshots](../design/storage.md) (plus `docs/design/workspace-fs.md`, `docs/design/workspace-packs.md`, `docs/design/snapshot.md`, `docs/design/opfs-quota.md`)
-- [Host Exec Internals](../host-exec.md) & [WASIX-lite Design](../design/wasix-lite.md)
+- [Host Processes](../host-exec.md) & [WASIX-lite Design](../design/wasix-lite.md)
 - [Relay Protocol](../design/relay-protocol.md) & [CORS Proxy Protocol](../design/cors-proxy-protocol.md)
 
 ---
@@ -134,7 +134,7 @@ npm test
 ### Running Host-Exec & End-to-End Tests
 
 - **Host-exec suite**: `packages/host-exec` includes unit and browser tests covering Node.js APIs, networking, and WASI/WASIX execution. See `packages/host-exec/README.md`.
-- **Browser E2E suite**: `packages/e2e` runs Playwright tests across Chromium, Firefox, and WebKit against built engine/image assets. See `packages/e2e/README.md`.
+- **Browser E2E suite**: `packages/e2e` runs Playwright tests across Chromium, Firefox, and WebKit against built engine/image assets (`npm run e2e -w packages/e2e`, or `e2e:chromium`, `e2e:firefox`, `e2e:webkit`; configuration in `packages/e2e/playwright.config.ts`).
 
 ---
 
@@ -146,4 +146,4 @@ The [webpod-tools](https://github.com/webpodjs/webpod-tools) repository's `scrip
 
 ## 7. Releases
 
-All packages, the engine, and built-in images share a single version number managed by the scripts in `scripts/release/`. See [docs/contributing/release.md](release.md) for the release checklist and asset packaging steps.
+All packages, the engine, and built-in images share a single version number managed by the scripts in `scripts/release/`. See [release.md](release.md) for the branch model, the release checklist and asset packaging steps.
