@@ -1,83 +1,36 @@
 # Memory and boot snapshots
 
-Status: route (c) chosen (section 1); host side, build-time boot snapshots and their import are
-implemented, engine side by lark, PodHost orchestration by kite. Disk snapshots:
-`docs/design/storage.md`, "Snapshots". This note covers RAM + device state, which is what turns the
-~10 s cold boot into a resume.
+Status: route (c) chosen (section 1); host side, build-time boot snapshots and their import are implemented, engine side by lark, PodHost orchestration by kite. Disk snapshots: `docs/design/storage.md`, "Snapshots". This note covers RAM + device state, which is what turns the ~10 s cold boot into a resume.
 
 ## Goal
 
-`Pod.boot()` resumes a machine that was saved "booted, agent ready" instead of booting Linux.
-Target: < 1 s from `boot()` to a usable agent on a warm cache, a few seconds on a cold one. The
-same mechanism gives `pod.snapshot({ memory: true })` for user snapshots of a running pod.
+`Pod.boot()` resumes a machine that was saved "booted, agent ready" instead of booting Linux. Target: < 1 s from `boot()` to a usable agent on a warm cache, a few seconds on a cold one. The same mechanism gives `pod.snapshot({ memory: true })` for user snapshots of a running pod.
 
 ## 1. Chosen route (c): shared guest RAM read and written by the host
 
-Decided with lark and delta. Guest RAM is one contiguous region of the engine's
-wasm memory (the `pc.ram` RAMBlock in the SharedArrayBuffer). With
-`-object memory-backend-ram,share=on` and the `x-ignore-shared` migration capability the
-migration stream skips RAM (a ~3 line engine patch relaxes 8.2's named-file check under
-emscripten), so:
+Decided with lark and delta. Guest RAM is one contiguous region of the engine's wasm memory (the `pc.ram` RAMBlock in the SharedArrayBuffer). With `-object memory-backend-ram,share=on` and the `x-ignore-shared` migration capability the migration stream skips RAM (a ~3 line engine patch relaxes 8.2's named-file check under emscripten), so:
 
-- **Save**: QMP `stop` -> the host reads RAM straight from the SAB in fixed-size chunks, skips
-  zero chunks, stores the rest in the content-addressed store (manifest as for disks) -> QMP
-  `migrate file:/tmp/dev.state` (device + CPU state only) -> the host reads that file from MEMFS
-  -> `cont`.
-- **Restore**: engine started with `-incoming defer` -> the host writes every non-zero chunk into
-  the RAM region of the SAB (no stream) -> device state into MEMFS -> QMP
-  `migrate-incoming file:...` -> run. Chunks may arrive while others download, but all must be
-  in place before `migrate-incoming` (no userfault).
-- Engine side: a `qmp` device class (ring chardev + `-mon mode=control`), `{ramOffset,
-  ramSize}` published with the channels, the ignore-shared patch. Host side (ada): RAM capture
-  and fill, header binding checks. Agent/SDK (kite): section 3, `Pod.boot({ snapshot })`.
-- Validated with native QEMU 8.2: boot with the
-  `webpod-root` EROFS image and an ext4 data disk, `drop_caches`, save, resume in a fresh QEMU
-  in 0.47 s with guest and disk state intact. Device + CPU state is 461 KB (127 KB zstd). Non-zero
-  RAM is 40 MB of 256 MB, 24 MB with `init_on_free=1` (6.4 MB zstd -3), so boot snapshots use
-  `init_on_free=1` and `drop_caches` before saving.
+- **Save**: QMP `stop` -> the host reads RAM straight from the SAB in fixed-size chunks, skips zero chunks, stores the rest in the content-addressed store (manifest as for disks) -> QMP `migrate file:/tmp/dev.state` (device + CPU state only) -> the host reads that file from MEMFS -> `cont`.
+- **Restore**: engine started with `-incoming defer` -> the host writes every non-zero chunk into the RAM region of the SAB (no stream) -> device state into MEMFS -> QMP `migrate-incoming file:...` -> run. Chunks may arrive while others download, but all must be in place before `migrate-incoming` (no userfault).
+- Engine side: a `qmp` device class (ring chardev + `-mon mode=control`), `{ramOffset, ramSize}` published with the channels, the ignore-shared patch. Host side (ada): RAM capture and fill, header binding checks. Agent/SDK (kite): section 3, `Pod.boot({ snapshot })`.
+- Validated with native QEMU 8.2: boot with the `webpod-root` EROFS image and an ext4 data disk, `drop_caches`, save, resume in a fresh QEMU in 0.47 s with guest and disk state intact. Device + CPU state is 461 KB (127 KB zstd). Non-zero RAM is 40 MB of 256 MB, 24 MB with `init_on_free=1` (6.4 MB zstd -3), so boot snapshots use `init_on_free=1` and `drop_caches` before saving.
 
-- Host side implemented (`webpod_fs::snapshot::{snapshot_ram, restore_ram, check_binding}`,
-  FS Worker `snapshot-memory` / `memory-snapshot-check` / `restore-memory`): chunks are stored
-  lz4-compressed (2.6x on guest RAM; `ruzstd` was as large and 6-8x slower). With the real
-  256 MiB RAM image of the native run (29.8 MB non-zero in 256 KiB chunks), filling RAM from the
-  local snapshot store takes 325 ms (Chromium, OPFS), 483 ms (Firefox, OPFS), 413 ms (WebKit,
-  IndexedDB); saving 0.8 / 1.9 / 0.75 s.
+- Host side implemented (`webpod_fs::snapshot::{snapshot_ram, restore_ram, check_binding}`, FS Worker `snapshot-memory` / `memory-snapshot-check` / `restore-memory`): chunks are stored lz4-compressed (2.6x on guest RAM; `ruzstd` was as large and 6-8x slower). With the real 256 MiB RAM image of the native run (29.8 MB non-zero in 256 KiB chunks), filling RAM from the local snapshot store takes 325 ms (Chromium, OPFS), 483 ms (Firefox, OPFS), 413 ms (WebKit, IndexedDB); saving 0.8 / 1.9 / 0.75 s.
 
 Routes (a) and (b) below are kept as the record of the alternatives.
 
 ## 1b. Alternative: QEMU migration to a file, `mapped-ram` layout
 
-- Use QEMU's file migration (`migrate file:/snap`, `-incoming file:/snap`, QEMU >= 8.2) with the
-  `mapped-ram` capability (QEMU >= 9.0): every RAM page lives at a fixed offset of the file
-  (RAM block offset + page offset), zero pages are not written (the file is sparse), device state
-  follows the RAM. That layout is exactly what the chunk store wants: chunks of the file are
-  stable across saves (a page always lands in the same chunk), zero regions cost nothing, and
-  the same `Manifest` + `LazyImage` machinery distributes it from a CDN.
-- Under emscripten the file is a file of the engine's virtual FS. Saving: QEMU writes it (MEMFS
-  or a custom FS node), then the engine Worker hands its bytes to the host (transfer or ring),
-  which chunks it. Restoring: the engine reads the file through a custom emscripten FS node whose
-  reads are served by the host from the chunk store (no second full copy), or, first version,
-  the host materialises the file in MEMFS before `-incoming`.
-- No postcopy: it needs userfaultfd, which does not exist here. Restore is a precopy-style full
-  load, but only of the pages that were non-zero when saved (tens of MB for "agent ready", out
-  of a 512 MiB guest), streamed while QEMU reads.
-- Compression: RAM compresses 3-4x. Chunks are stored zstd-compressed (in OPFS and on the CDN);
-  the manifest hashes the uncompressed chunk. Decompression in the FS/engine Worker.
+- Use QEMU's file migration (`migrate file:/snap`, `-incoming file:/snap`, QEMU >= 8.2) with the `mapped-ram` capability (QEMU >= 9.0): every RAM page lives at a fixed offset of the file (RAM block offset + page offset), zero pages are not written (the file is sparse), device state follows the RAM. That layout is exactly what the chunk store wants: chunks of the file are stable across saves (a page always lands in the same chunk), zero regions cost nothing, and the same `Manifest` + `LazyImage` machinery distributes it from a CDN.
+- Under emscripten the file is a file of the engine's virtual FS. Saving: QEMU writes it (MEMFS or a custom FS node), then the engine Worker hands its bytes to the host (transfer or ring), which chunks it. Restoring: the engine reads the file through a custom emscripten FS node whose reads are served by the host from the chunk store (no second full copy), or, first version, the host materialises the file in MEMFS before `-incoming`.
+- No postcopy: it needs userfaultfd, which does not exist here. Restore is a precopy-style full load, but only of the pages that were non-zero when saved (tens of MB for "agent ready", out of a 512 MiB guest), streamed while QEMU reads.
+- Compression: RAM compresses 3-4x. Chunks are stored zstd-compressed (in OPFS and on the CDN); the manifest hashes the uncompressed chunk. Decompression in the FS/engine Worker.
 
 ## 2. What a snapshot is bound to
 
-A memory snapshot is only valid on exactly the same virtual machine. Its metadata records, and
-`memory-snapshot-check` / `restore-memory` compare against what the host is about to boot, these
-binding keys (`webpod_fs::snapshot::BINDING_KEYS`). **This section is the specification**: PodHost
-(`snapshotBinding()` in `packages/sdk/src/host/binding.ts`) and `webpod-build snapshot`
-(`crates/webpod-build/src/binding.rs`) both implement it and are tested against the shared vectors
-in `docs/design/snapshot-binding-vectors.json` (inputs: engine manifest, the host's boot message,
-the engine's QEMU arguments for it; outputs: the layout and every value below).
+A memory snapshot is only valid on exactly the same virtual machine. Its metadata records, and `memory-snapshot-check` / `restore-memory` compare against what the host is about to boot, these binding keys (`webpod_fs::snapshot::BINDING_KEYS`). **This section is the specification**: PodHost (`snapshotBinding()` in `packages/sdk/src/host/binding.ts`) and `webpod-build snapshot` (`crates/webpod-build/src/binding.rs`) both implement it and are tested against the shared vectors in `docs/design/snapshot-binding-vectors.json` (inputs: engine manifest, the host's boot message, the engine's QEMU arguments for it; outputs: the layout and every value below).
 
-Inputs: `manifest` is `engine-manifest.json`, `boot` the boot message the host sends the engine
-(`docs/design/host-engine.md`: `memory`, `cpus`, `kernelCmdline`, `devices`), `args` the QEMU arguments
-the engine builds for it (`buildArgs(boot)` of the engine's `qemu-args.js`; the host can import
-that module, it has no side effects in a page).
+Inputs: `manifest` is `engine-manifest.json`, `boot` the boot message the host sends the engine (`docs/design/host-engine.md`: `memory`, `cpus`, `kernelCmdline`, `devices`), `args` the QEMU arguments the engine builds for it (`buildArgs(boot)` of the engine's `qemu-args.js`; the host can import that module, it has no side effects in a page).
 
 | key | value | why |
 |---|---|---|
@@ -91,17 +44,9 @@ that module, it has no side effects in a page).
 | `cpu` | the `-cpu` value of `args` (today `qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt`); only when `args` has `-cpu`: engines before 0.1.2 have neither, and a key both sides lack matches | the CPUID the guest kernel and programs chose their code paths by |
 | `image` | root image manifest id (added by the FS Worker) | the guest page cache holds root disk blocks |
 
-All values are printable ASCII without spaces, at most 256 bytes. The FS Worker normalizes what it
-is given the same way (any other character becomes `+`), both when it saves a snapshot and when it
-compares, so a caller passing a raw command line still matches.
+All values are printable ASCII without spaces, at most 256 bytes. The FS Worker normalizes what it is given the same way (any other character becomes `+`), both when it saves a snapshot and when it compares, so a caller passing a raw command line still matches.
 
-The device layout is one line per device of the host's device table (`boot.devices`), in table
-order, joined by `\n` (no trailing newline): `console`; `agent name=<name>`;
-`blk serial=<serial> ro=<0|1> bs=<blockSize, default 4096>`; `9p tag=<id>`;
-`net mac=<mac> mtu=<mtu, default 65520>`. QMP devices, slots, ids, sizes and ring capacities are
-left out (the root image is bound by `image`; the data disk only has to be at least as large as the
-snapshot's). PodHost's default table (console, agent, qmp, `webpod-root`, `webpod-data`, then the
-workspace share and the NIC when present) gives:
+The device layout is one line per device of the host's device table (`boot.devices`), in table order, joined by `\n` (no trailing newline): `console`; `agent name=<name>`; `blk serial=<serial> ro=<0|1> bs=<blockSize, default 4096>`; `9p tag=<id>`; `net mac=<mac> mtu=<mtu, default 65520>`. QMP devices, slots, ids, sizes and ring capacities are left out (the root image is bound by `image`; the data disk only has to be at least as large as the snapshot's). PodHost's default table (console, agent, qmp, `webpod-root`, `webpod-data`, then the workspace share and the NIC when present) gives:
 
 ```
 console
@@ -112,9 +57,7 @@ blk serial=webpod-data ro=0 bs=4096
 net mac=52:54:00:12:34:56 mtu=65520
 ```
 
-Any mismatch, or any failure while loading, falls back to a cold boot (and the SDK reports why).
-The data disk snapshot taken with a memory snapshot is restored with it; for boot snapshots it is
-the ext4 the initramfs formatted during the snapshot boot.
+Any mismatch, or any failure while loading, falls back to a cold boot (and the SDK reports why). The data disk snapshot taken with a memory snapshot is restored with it; for boot snapshots it is the ext4 the initramfs formatted during the snapshot boot.
 
 ## 3. State outside QEMU
 
@@ -130,11 +73,7 @@ the ext4 the initramfs formatted during the snapshot boot.
 
 ## 4. Boot snapshots at build time
 
-`webpod-build snapshot <image> --engine <engine dist>` (`crates/webpod-build/src/snapshot.rs`)
-makes the snapshot with native QEMU 8.2 on **the engine's own command line**: it runs the engine's
-`buildArgs` (`qemu-args.js`, else `engine-args.js` or `engine-worker.js` with a `self` shim) under
-node for the pod's default device table (section 2, plus a `qmp` device and, unless `--no-net`,
-the NIC), then swaps only the backends:
+`webpod-build snapshot <image> --engine <engine dist>` (`crates/webpod-build/src/snapshot.rs`) makes the snapshot with native QEMU 8.2 on **the engine's own command line**: it runs the engine's `buildArgs` (`qemu-args.js`, else `engine-args.js` or `engine-worker.js` with a `self` shim) under node for the pod's default device table (section 2, plus a `qmp` device and, unless `--no-net`, the NIC), then swaps only the backends:
 
 | engine argument | native |
 |---|---|
@@ -145,22 +84,9 @@ the NIC), then swaps only the backends:
 | `-device virtio-9p-webpod-pci,...` | `-fsdev local` on an empty read-only directory + `-device virtio-9p-pci` with the same id, bus, addr and `mount_tag` (identical vmstate: the wasm device's vmsd is named `virtio-9p`) |
 | `-netdev webpod,id=N,...` | `-netdev hubport,hubid=0,id=N`: a port on an otherwise empty hub. Not the user network, whose `slirp` vmstate section the wasm engine cannot load; the guest has no DHCP lease when the snapshot is taken (udhcpc keeps asking), and gets one from the net Worker within about a second of the resume |
 
-The guest does not mount the 9p share at boot: the host has the agent mount it after `Hello`
-(cold boot) or `Resume` (snapshot), so the snapshot holds no 9P state (and QEMU's virtio-9p, which
-blocks migration while its export is mounted, can take it).
+The guest does not mount the 9p share at boot: the host has the agent mount it after `Hello` (cold boot) or `Resume` (snapshot), so the snapshot holds no 9P state (and QEMU's virtio-9p, which blocks migration while its export is mounted, can take it).
 
-Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the PCI layout and
-the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM
-blocks) are the engine's own files. It then waits for "agent ready" (the agent's `Hello`), runs
-`sync` and `drop_caches` on the console (or, with `--warmup CMD`, runs CMD and keeps the page
-cache it filled: `webpod-images/<name>/warmup`), copies up and reads the CA bundles the agent appends the
-pod CA to right after a resume (in the snapshot: the CA install after a resume takes ~0.3 s instead
-of ~0.5 s), stops, saves the device/CPU state with
-`x-ignore-shared`, copies the RAM file sparsely and checks the snapshot by resuming it once in a
-fresh native QEMU, where it also sends the agent a `Resume` and waits for its new `Hello`, as
-PodHost does. The agent's port stays connected from boot to save (and from start to check): the
-guest must see the host side open, as the browser engine's ring always is. A snapshot taken after
-the host side closed resumes with an agent that never answers. Output in `<image>/boot/`:
+Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the PCI layout and the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM blocks) are the engine's own files. It then waits for "agent ready" (the agent's `Hello`), runs `sync` and `drop_caches` on the console (or, with `--warmup CMD`, runs CMD and keeps the page cache it filled: `webpod-images/<name>/warmup`), copies up and reads the CA bundles the agent appends the pod CA to right after a resume (in the snapshot: the CA install after a resume takes ~0.3 s instead of ~0.5 s), stops, saves the device/CPU state with `x-ignore-shared`, copies the RAM file sparsely and checks the snapshot by resuming it once in a fresh native QEMU, where it also sends the agent a `Resume` and waits for its new `Hello`, as PodHost does. The agent's port stays connected from boot to save (and from start to check): the guest must see the host side open, as the browser engine's ring always is. A snapshot taken after the host side closed resumes with an agent that never answers. Output in `<image>/boot/`:
 
 | file | content |
 |---|---|
@@ -169,64 +95,24 @@ the host side closed resumes with an agent that never answers. Output in `<image
 | `data.img` + `data.img.wpim` | the data disk as left by the snapshot boot (ext4 formatted by the initramfs) |
 | `devstate.bin` | device + CPU state (the migration stream without RAM) |
 
-Base image, 256 MiB, `init_on_free=1`, engine 41bb831: agent ready after 2.7 s, 9 s for the whole
-command; 25.7 MB of non-zero RAM, 3.9 MB of data disk, 507 KB of device state.
+Base image, 256 MiB, `init_on_free=1`, engine 41bb831: agent ready after 2.7 s, 9 s for the whole command; 25.7 MB of non-zero RAM, 3.9 MB of data disk, 507 KB of device state.
 
-**Resumes in the wasm engine** (QEMU 8.2.0; native is 8.2.2): with lark's demo page as the host
-(`-incoming defer`, fill RAM, device state into MEMFS, `migrate-incoming`), the guest continues
-where it was saved: files written before the snapshot are there, the overlay root is mounted, the
-shell answers and the agent sends its `Hello` again. Restore took 0.92 s in Chromium (engine start
-0.24 s, RAM fill 0.57 s) and 1.6 s in Firefox (engine start 1.05 s). In WebKit the migration
-completes and the tty echoes, but the guest is too slow to answer within 30 s (the WebKit engine
-speed issue). The previous native layout did not resume: it lacked `virtio-rng-pci`, put the
-disks before `virtio-serial-pci` (different PCI addresses), named the RAM backend `ram0` and used
-the host's firmware.
+**Resumes in the wasm engine** (QEMU 8.2.0; native is 8.2.2): with lark's demo page as the host (`-incoming defer`, fill RAM, device state into MEMFS, `migrate-incoming`), the guest continues where it was saved: files written before the snapshot are there, the overlay root is mounted, the shell answers and the agent sends its `Hello` again. Restore took 0.92 s in Chromium (engine start 0.24 s, RAM fill 0.57 s) and 1.6 s in Firefox (engine start 1.05 s). In WebKit the migration completes and the tty echoes, but the guest is too slow to answer within 30 s (the WebKit engine speed issue). The previous native layout did not resume: it lacked `virtio-rng-pci`, put the disks before `virtio-serial-pci` (different PCI addresses), named the RAM backend `ram0` and used the host's firmware.
 
 ## 5. Distribution and resume path
 
 `<image>/boot/` is published next to the image. On a pod's first boot:
 
-1. FS Worker `fetch-boot-snapshot { url, name }` imports it into the pod's snapshot store
-   (`SnapshotStore.importBoot`): it fetches `boot.json` and the two manifests, downloads only
-   the distinct non-zero chunks the store lacks over HTTP Range, verifies each chunk against its
-   manifest hash and the device state against `boot.json`'s sha256, and records the binding as
-   the snapshot's metadata (`kind: "boot"`). From the packed files (`ram.img.wpz` /
-   `data.img.wpz`, `docs/design/storage.md`; `webpod_fs::snapshot::import_packed`) the missing chunks
-   are read as their pack ranges, which are back to back for a fresh import (zero chunks take no
-   room in a pack): requests of up to 1 MiB, 4 at a time, the next one asked for as each comes
-   in. Without a pack, from the raw files (`import_volume`: index-consecutive chunks per
-   request). The RAM's chunks stay in memory for `prefetch-memory` and are stored only after the
-   resume (`persistRam`, a few at a time, from 3 s after `restore-memory`, or before anything
-   reads RAM chunks from the store): writing ~100 MB of chunks to OPFS was most of an import. An
-   import that has taken 5 s (a slow network: the writes wait for nothing there) stores each
-   range's RAM chunks as it arrives instead, so that one cut short (the page closed, a stalled
-   download) leaves them to the next one, which downloads only the rest. A second import
-   downloads only `boot.json`, the manifests and the device state. The SDK's request is a
-   download: it fails when the FS Worker's downloads make no progress for
-   `engine.downloadStallMs` (default 30 s), not after a request's 30 s (27 MB at 0.45 MB/s took
-   60 s, and the pod booted cold).
+1. FS Worker `fetch-boot-snapshot { url, name }` imports it into the pod's snapshot store (`SnapshotStore.importBoot`): it fetches `boot.json` and the two manifests, downloads only the distinct non-zero chunks the store lacks over HTTP Range, verifies each chunk against its manifest hash and the device state against `boot.json`'s sha256, and records the binding as the snapshot's metadata (`kind: "boot"`). From the packed files (`ram.img.wpz` / `data.img.wpz`, `docs/design/storage.md`; `webpod_fs::snapshot::import_packed`) the missing chunks are read as their pack ranges, which are back to back for a fresh import (zero chunks take no room in a pack): requests of up to 1 MiB, 4 at a time, the next one asked for as each comes in. Without a pack, from the raw files (`import_volume`: index-consecutive chunks per request). The RAM's chunks stay in memory for `prefetch-memory` and are stored only after the resume (`persistRam`, a few at a time, from 3 s after `restore-memory`, or before anything reads RAM chunks from the store): writing ~100 MB of chunks to OPFS was most of an import. An import that has taken 5 s (a slow network: the writes wait for nothing there) stores each range's RAM chunks as it arrives instead, so that one cut short (the page closed, a stalled download) leaves them to the next one, which downloads only the rest. A second import downloads only `boot.json`, the manifests and the device state. The SDK's request is a download: it fails when the FS Worker's downloads make no progress for `engine.downloadStallMs` (default 30 s), not after a request's 30 s (27 MB at 0.45 MB/s took 60 s, and the pod booted cold).
 2. `memory-snapshot-check` against the engine's actual binding; any mismatch -> cold boot.
-3. FS Worker `restore { name }` (or `init.restore`) before the engine attaches: the data disk
-   gets the snapshot's ext4 (the pod's data disk must be at least as large).
-4. Engine started with `-incoming defer`; the host attaches the devices first (QEMU reads the
-   disks before machine init is done, and announces the RAM only then); `restore-memory` fills
-   the RAM and returns the device state; the host writes it into the engine's MEMFS and runs
-   `migrate-incoming`, then `cont`.
+3. FS Worker `restore { name }` (or `init.restore`) before the engine attaches: the data disk gets the snapshot's ext4 (the pod's data disk must be at least as large).
+4. Engine started with `-incoming defer`; the host attaches the devices first (QEMU reads the disks before machine init is done, and announces the RAM only then); `restore-memory` fills the RAM and returns the device state; the host writes it into the engine's MEMFS and runs `migrate-incoming`, then `cont`.
 5. The agent reconnects; the host sends `Reseed` (clock + entropy) and `Mount` (`/workspace`).
 6. On any error: cold boot, `pod.bootMode = "cold"` with the reason.
 
-SDK: `Pod.boot({ engine: { bootSnapshot: "<image>/boot/", fs: factory } })` does 1-5 when the FS
-Worker's `volumes` reply says `dataFresh` (the data disk was never written): the pod's first boot.
-It reads `boot.json` first and takes memory, vCPUs and `kernelCmdline` from its `boot` message
-when the caller left them to their defaults (on every boot, so the machine keeps matching); the
-binding check is restore-memory's. A failure anywhere cold boots with a fresh FS Worker.
+SDK: `Pod.boot({ engine: { bootSnapshot: "<image>/boot/", fs: factory } })` does 1-5 when the FS Worker's `volumes` reply says `dataFresh` (the data disk was never written): the pod's first boot. It reads `boot.json` first and takes memory, vCPUs and `kernelCmdline` from its `boot` message when the caller left them to their defaults (on every boot, so the machine keeps matching); the binding check is restore-memory's. A failure anywhere cold boots with a fresh FS Worker.
 
-The node image's warmed boot snapshot (26 MB packed, 89 MB of RAM), fs-worker e2e
-(`BOOT_DIR=...`): import 3.0 / 6.8 s (Chromium / Firefox) before the pack ranges and deferred
-RAM storage, 1.3 / 1.7 s after (WebKit 1.7 s); with 50 ms per request (`LATENCY_MS=50`), 57 -> 21
-requests to the server, 5.4 -> 3.8 s before the deferral. restore-memory without a separate
-prefetch: 1.3 s -> 0.07 s. A new mini-ide pod is ready 3.2-3.5 s after the page loads in
-Chromium (was 6.8-7.5 s) and 4.3-4.4 s in Firefox.
+The node image's warmed boot snapshot (26 MB packed, 89 MB of RAM), fs-worker e2e (`BOOT_DIR=...`): import 3.0 / 6.8 s (Chromium / Firefox) before the pack ranges and deferred RAM storage, 1.3 / 1.7 s after (WebKit 1.7 s); with 50 ms per request (`LATENCY_MS=50`), 57 -> 21 requests to the server, 5.4 -> 3.8 s before the deferral. restore-memory without a separate prefetch: 1.3 s -> 0.07 s. A new mini-ide pod is ready 3.2-3.5 s after the page loads in Chromium (was 6.8-7.5 s) and 4.3-4.4 s in Firefox.
 
 Earlier, the base image's boot snapshot served locally (fs-worker e2e, `BOOT_DIR=...`):
 
@@ -236,41 +122,20 @@ Earlier, the base image's boot snapshot served locally (fs-worker e2e, `BOOT_DIR
 | data disk restore (worker start + 256 MiB disk) | 0.60 s | 0.45 s | 0.14 s |
 | RAM fill (256 MiB, 25.6 MB non-zero) | 0.46 s | 0.54 s | 0.43 s |
 
-Restoring a disk no longer writes its zero chunks: `BlockDevice::write_zeroes` clears the whole
-device first (OPFS truncates the file, IndexedDB deletes a key range, memory fills), so only the
-snapshot's non-zero chunks are written (data disk restore: 1.76 s -> 0.60 s in Chromium).
+Restoring a disk no longer writes its zero chunks: `BlockDevice::write_zeroes` clears the whole device first (OPFS truncates the file, IndexedDB deletes a key range, memory fills), so only the snapshot's non-zero chunks are written (data disk restore: 1.76 s -> 0.60 s in Chromium).
 
-Boot snapshot chunks are stored once per origin (`webpod-snapshot-chunks`, docs/design/storage.md
-"Snapshots"): another pod of the same image downloads only `boot.json`, the manifests and the
-device state (node image: 0.4 MB instead of 27.4 MB), and its import reads the RAM back from
-storage (decompressed and verified, as a download is: 0.7 s in Chromium, 1.1 s in WebKit for
-104 MB) while it imports the rest.
+Boot snapshot chunks are stored once per origin (`webpod-snapshot-chunks`, docs/design/storage.md "Snapshots"): another pod of the same image downloads only `boot.json`, the manifests and the device state (node image: 0.4 MB instead of 27.4 MB), and its import reads the RAM back from storage (decompressed and verified, as a download is: 0.7 s in Chromium, 1.1 s in WebKit for 104 MB) while it imports the rest.
 
 ## 6. Open questions
 
-1. Does file migration + `mapped-ram` work in the emscripten build (pthreads, MTTCG)? Which of
-   our devices lack vmstate (ring chardev/netdev/blk, 9p transport)?
-2. Can a custom emscripten FS node back the incoming file (reads served by the host), or is
-   MEMFS materialisation required for a first version?
-3. Is the wasm-built guest RAM a single `SharedArrayBuffer` region we could fill directly
-   (zero-copy restore) instead of going through the migration stream?
+1. Does file migration + `mapped-ram` work in the emscripten build (pthreads, MTTCG)? Which of our devices lack vmstate (ring chardev/netdev/blk, 9p transport)?
+2. Can a custom emscripten FS node back the incoming file (reads served by the host), or is MEMFS materialisation required for a first version?
+3. Is the wasm-built guest RAM a single `SharedArrayBuffer` region we could fill directly (zero-copy restore) instead of going through the migration stream?
 4. Can the native build of the same QEMU produce snapshots the wasm build loads?
 5. **QEMU version**: the pinned ktock/qemu-wasm is QEMU 8.2; `mapped-ram` arrived in 9.0. Options:
-   - (a) Backport the `mapped-ram` series (migration/ram.c, file channel, savevm; about 30
-     patches, a few thousand lines with conflicts in ram.c) into the engine fork. Most faithful,
-     but a maintenance burden until the fork moves to >= 9.0.
-   - (b) **Proposed first**: keep 8.2's plain file migration and post-process on the host. Save
-     with the VM stopped (stop-and-copy: every page appears once), parse the stream (header,
-     config section, the RAM section's page records `addr|flags` with ZERO / PAGE / CONTINUE,
-     then device sections), store RAM pages at fixed offsets per RAM block (sparse, zero pages
-     dropped) and the device sections as one blob. On restore the host synthesises a valid
-     incoming stream while QEMU reads: header, RAM block list, one PAGE record per non-zero page
-     (destination RAM starts zeroed, so zero pages need not be sent), the device sections
-     verbatim, EOF. No QEMU change; about 500 lines on the host, tied to 8.2's stream format
-     (covered by the build id binding and a round-trip test).
+   - (a) Backport the `mapped-ram` series (migration/ram.c, file channel, savevm; about 30 patches, a few thousand lines with conflicts in ram.c) into the engine fork. Most faithful, but a maintenance burden until the fork moves to >= 9.0.
+   - (b) **Proposed first**: keep 8.2's plain file migration and post-process on the host. Save with the VM stopped (stop-and-copy: every page appears once), parse the stream (header, config section, the RAM section's page records `addr|flags` with ZERO / PAGE / CONTINUE, then device sections), store RAM pages at fixed offsets per RAM block (sparse, zero pages dropped) and the device sections as one blob. On restore the host synthesises a valid incoming stream while QEMU reads: header, RAM block list, one PAGE record per non-zero page (destination RAM starts zeroed, so zero pages need not be sent), the device sections verbatim, EOF. No QEMU change; about 500 lines on the host, tied to 8.2's stream format (covered by the build id binding and a round-trip test).
 
 ## 7. Measurements to take first
 
-Size of a "agent ready" snapshot (non-zero RAM pages) for base/node/python images, compressed
-size, resume time split into download / decompress / QEMU load / device reconnect, on the three
-browsers.
+Size of a "agent ready" snapshot (non-zero RAM pages) for base/node/python images, compressed size, resume time split into download / decompress / QEMU load / device reconnect, on the three browsers.

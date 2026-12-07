@@ -1,53 +1,21 @@
 # Guest agent protocol
 
-`webpod-agent` runs inside the Linux guest and gives the host process-level control
-(spawn, stdio streams, signals, exit status, PTY size), replacing "type into the serial console
-and scrape the output" (c2w R3/R4). The wire format lives in `crates/webpod-agent-proto`
-(std only, no dependencies, builds for `wasm32-unknown-unknown`) so webpod-host uses the same code.
+`webpod-agent` runs inside the Linux guest and gives the host process-level control (spawn, stdio streams, signals, exit status, PTY size), replacing "type into the serial console and scrape the output" (c2w R3/R4). The wire format lives in `crates/webpod-agent-proto` (std only, no dependencies, builds for `wasm32-unknown-unknown`) so webpod-host uses the same code.
 
 ## Transport
 
-The protocol needs one reliable, ordered byte stream per guest. The agent finds it in this order
-(`webpod-agent` with no arguments):
+The protocol needs one reliable, ordered byte stream per guest. The agent finds it in this order (`webpod-agent` with no arguments):
 
-1. **virtio-console port** `/dev/virtio-ports/org.webpod.agent`. This is the phase-one path on
-   QEMU-Wasm: a `virtserialport` named `org.webpod.agent` whose chardev backend is a webpod-abi
-   ring pair in channel mode. Ring payloads are arbitrary chunks of the byte stream; framing comes
-   from this protocol, not from ring message boundaries.
+1. **virtio-console port** `/dev/virtio-ports/org.webpod.agent`. This is the phase-one path on QEMU-Wasm: a `virtserialport` named `org.webpod.agent` whose chardev backend is a webpod-abi ring pair in channel mode. Ring payloads are arbitrary chunks of the byte stream; framing comes from this protocol, not from ring message boundaries.
 2. **vsock**, connecting to the host (CID 2) on port 1024.
 
-Explicit options: `--device PATH`, `--vsock-connect CID:PORT`, `--vsock-listen PORT`, and
-`--stdio` (native tests). Except with `--stdio`, the agent reconnects after the host goes away;
-on disconnect (and at a Resume) it SIGKILLs the processes it started, each with its process group
-(what a shell started too). An agent process that dies (killed, out of memory) cannot: pod-init
-starts another a second later, which first ends the process groups the last one left running and
-thaws the file systems it froze (Freeze), as recorded in `/run/webpod/agent` (root only;
-`WEBPOD_AGENT_STATE`, which `--stdio` uses only when set).
+Explicit options: `--device PATH`, `--vsock-connect CID:PORT`, `--vsock-listen PORT`, and `--stdio` (native tests). Except with `--stdio`, the agent reconnects after the host goes away; on disconnect (and at a Resume) it SIGKILLs the processes it started, each with its process group (what a shell started too). An agent process that dies (killed, out of memory) cannot: pod-init starts another a second later, which first ends the process groups the last one left running and thaws the file systems it froze (Freeze), as recorded in `/run/webpod/agent` (root only; `WEBPOD_AGENT_STATE`, which `--stdio` uses only when set).
 
 ## Framing
 
-`u32 LE length` + body; body = one tag byte + fields. Integers little-endian; strings and byte
-strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data chunks at most 64 KiB.
-The agent skips a frame above that, or one that does not decode (an unknown tag, a short body), reading
-its body by the length and answering Error (`skipped...`): the session and its processes go on, and
-what the frame asked for is not answered. A zero length ends the session (the stream is broken). A
-Hello after the first (but the one answering a Resume, which ends with `resumed`) is a new session of the
-agent: the processes of the last are gone. The SDK fails what waits for them with `AGENT_RESTARTED` and
-goes on with the new session (agents with `rejoin`; `pod.on("agent-restart")`), or ends the connection
-(older agents).
+`u32 LE length` + body; body = one tag byte + fields. Integers little-endian; strings and byte strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data chunks at most 64 KiB. The agent skips a frame above that, or one that does not decode (an unknown tag, a short body), reading its body by the length and answering Error (`skipped...`): the session and its processes go on, and what the frame asked for is not answered. A zero length ends the session (the stream is broken). A Hello after the first (but the one answering a Resume, which ends with `resumed`) is a new session of the agent: the processes of the last are gone. The SDK fails what waits for them with `AGENT_RESTARTED` and goes on with the new session (agents with `rejoin`; `pod.on("agent-restart")`), or ends the connection (older agents).
 
-**Sessions after the first** (`rejoin`, `resync`). Each Hello names its session (`session=<16 hex
-digits>`, random), and the host answers it with **Rejoin** `{ version, session }` instead of Hello. The
-boot's first session reads its input from the start. A later one (the last session ended, or the agent
-process died and pod-init started another) may begin in the middle of what the host sent the last: it
-drops its input up to the Rejoin that names it (13 bytes: length 11, tag 0x21, the version, the session)
-and logs how many bytes it dropped. What the host sent before that Rejoin is not done; the host fails
-it with the old session. An agent process that starts after one that died (`agent.pid` in
-`/run/webpod/agent` names a process that is gone) writes MAX_FRAME + 8 zero bytes before its Hello:
-they complete a frame the last one may have cut short, and the zero-length frames after it tell the
-host to look for the Hello. A host takes a zero-length frame from an agent with `resync` for that only
-when zeros run from it to the agent's Hello (MAX_FRAME + 16 at most), and a frame that does not decode
-for a frame cut short only when such a run follows it; anything else is a broken stream.
+**Sessions after the first** (`rejoin`, `resync`). Each Hello names its session (`session=<16 hex digits>`, random), and the host answers it with **Rejoin** `{ version, session }` instead of Hello. The boot's first session reads its input from the start. A later one (the last session ended, or the agent process died and pod-init started another) may begin in the middle of what the host sent the last: it drops its input up to the Rejoin that names it (13 bytes: length 11, tag 0x21, the version, the session) and logs how many bytes it dropped. What the host sent before that Rejoin is not done; the host fails it with the old session. An agent process that starts after one that died (`agent.pid` in `/run/webpod/agent` names a process that is gone) writes MAX_FRAME + 8 zero bytes before its Hello: they complete a frame the last one may have cut short, and the zero-length frames after it tell the host to look for the Hello. A host takes a zero-length frame from an agent with `resync` for that only when zeros run from it to the agent's Hello (MAX_FRAME + 16 at most), and a frame that does not decode for a frame cut short only when such a run follows it; anything else is a broken stream.
 
 | Tag | Host -> guest | Fields |
 |---|---|---|
@@ -111,164 +79,47 @@ for a frame cut short only when such a run follows it; anything else is a broken
 
 ## Semantics
 
-- The guest sends Hello on connect, the host answers with Hello. Version mismatch -> Error.
-  Hello's `agent` string is the agent's name and version, then words naming optional behaviour:
-  `ca-gate` — a Spawn received while an InstallCa is still in its fast path waits for it (and
-  so do the messages after it), so a host may hand the Pod out before CaInstalled and the first
-  process still trusts the CA. `fs-replay` — FsReplay is understood. `fs-sync` — the Fs op Sync is
-  understood. `mount-bind` — Mount takes fstype `bind`. `host-exec` — host mode (below): the host
-  may send HostExecInfo and the other host-mode messages; a host never sends them otherwise.
-  `host-listen` — HostListen and HostUnlisten are understood (below). `pid-max=N` — the guest
-  kernel's pid_max (/proc/sys/kernel/pid_max): the host numbers the processes the guest does not
-  (host mode's children) above it and above 32768, the most this guest's kernel can have, so that a
-  host pid is never a guest one. `kill` — Kill is understood (below). `rejoin` — Hello names its
-  session (`session=<hex>`), answered with Rejoin; a session after the boot's first drops its input up
-  to it ("Framing"). `resync` — an agent process after one that died writes the zero preamble before
-  its Hello. `resume-hello` — the Hello answering a Resume ends with `resumed`.
+- The guest sends Hello on connect, the host answers with Hello. Version mismatch -> Error. Hello's `agent` string is the agent's name and version, then words naming optional behaviour: `ca-gate` — a Spawn received while an InstallCa is still in its fast path waits for it (and so do the messages after it), so a host may hand the Pod out before CaInstalled and the first process still trusts the CA. `fs-replay` — FsReplay is understood. `fs-sync` — the Fs op Sync is understood. `mount-bind` — Mount takes fstype `bind`. `host-exec` — host mode (below): the host may send HostExecInfo and the other host-mode messages; a host never sends them otherwise. `host-listen` — HostListen and HostUnlisten are understood (below). `pid-max=N` — the guest kernel's pid_max (/proc/sys/kernel/pid_max): the host numbers the processes the guest does not (host mode's children) above it and above 32768, the most this guest's kernel can have, so that a host pid is never a guest one. `kill` — Kill is understood (below). `rejoin` — Hello names its session (`session=<hex>`), answered with Rejoin; a session after the boot's first drops its input up to it ("Framing"). `resync` — an agent process after one that died writes the zero preamble before its Hello. `resume-hello` — the Hello answering a Resume ends with `resumed`.
 - Process ids are chosen by the host and unique within a connection.
-- Without `pty`, a spawned process is a process group of its own (its pid is the group's id): a Kill
-  of -pid reaches what it starts too, and its `kill 0` does not reach the agent.
-- **Kill** `{ req, pid, signal, uid }` (`kill`): kill(2) in the guest, `signal` (0: only the check) to
-  `pid`, a process group when below -1, with the permission user `uid` has (the agent makes the
-  call in a child that takes that uid; 0: the agent's own). Answered by **Killed** `{ req, errno }`:
-  0, or kill(2)'s errno (ESRCH 3, EPERM 1, EINVAL 22). Host mode signals the group of a host
-  process's guest child with it, and the guest's pids a host process signals (process.kill, with
-  the process's uid).
-- With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
-  the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
-  EOT (a PTY cannot be half-closed).
-- **Flow control**: per process and stream, at most 256 KiB of Output may be unacknowledged by
-  OutputAck; the agent stops reading the child's pipe until credit returns, so a slow page
-  backpressures the guest process instead of buffering without bound. Symmetrically the host keeps
-  at most 256 KiB of Stdin unacknowledged by StdinAck.
+- Without `pty`, a spawned process is a process group of its own (its pid is the group's id): a Kill of -pid reaches what it starts too, and its `kill 0` does not reach the agent.
+- **Kill** `{ req, pid, signal, uid }` (`kill`): kill(2) in the guest, `signal` (0: only the check) to `pid`, a process group when below -1, with the permission user `uid` has (the agent makes the call in a child that takes that uid; 0: the agent's own). Answered by **Killed** `{ req, errno }`: 0, or kill(2)'s errno (ESRCH 3, EPERM 1, EINVAL 22). Host mode signals the group of a host process's guest child with it, and the guest's pids a host process signals (process.kill, with the process's uid).
+- With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends EOT (a PTY cannot be half-closed).
+- **Flow control**: per process and stream, at most 256 KiB of Output may be unacknowledged by OutputAck; the agent stops reading the child's pipe until credit returns, so a slow page backpressures the guest process instead of buffering without bound. Symmetrically the host keeps at most 256 KiB of Stdin unacknowledged by StdinAck.
 - Exited is sent after all Output of that process.
 
 ## Host mode (`host-exec`)
 
-The guest's `node` can run in the page instead: in images with
-host mode (`node-fast`: `/usr/local/sbin/node`, first in `PATH`, webpod-images/README.md) `node` is this binary, which
-acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node is `/usr/libexec/webpod/node`
-(`WEBPOD_GUEST_NODE`).
+The guest's `node` can run in the page instead: in images with host mode (`node-fast`: `/usr/local/sbin/node`, first in `PATH`, webpod-images/README.md) `node` is this binary, which acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node is `/usr/libexec/webpod/node` (`WEBPOD_GUEST_NODE`).
 
-- **Negotiation.** The agent names `host-exec` in Hello. A host that can run node in the page sends
-  HostExecInfo: its `runners` (`node`; `node --test` and `node --watch` when it runs node:test's
-  runner and watch mode; `stdio` when it takes HostSpawn's `stdio`, which an older host
-  fails as trailing bytes), and the path prefixes its processes see (`mounts`, minus `excludes`,
-  e.g. a workspace's local paths kept on the data disk). It may send it again when that changes. Until
-  the agent has one with `node` (and again after a Resume, or when the host goes), every shim runs the
-  guest's node.
-- **Shim.** It runs the guest's node (`execv`, argv, env and stdin untouched) when `WEBPOD_NODE=guest`,
-  `NODE_CHANNEL_FD` is set, a socket is open above fd 2 (a guest parent's stdio pipes above 2: the agent takes
-  fds 0 to 2 only), a node option of argv or `NODE_OPTIONS` is not one host mode runs with
-  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--check`, `-i`, unknown ones,...;
-   `--no-maglev`, `--no-sparkplug`, `--invocation-count-for-*` are accepted and ignored by the host;
-  node:test's runner, `--test` with the `--test-*` options it passes on to its children, and watch mode,
-  `--watch` with `--watch-path` and `--watch-preserve-output`, run on the host;
-  `--version`/`-v`, `--help`/`-h` and `--completion-bash` on the command line are printed by the host as node
-  prints them; the SDK's `pod.spawn` and a host process's children check the same list), there is no script
-  and no `-e`/`-p`, `--test` nor one of those (REPL, script on stdin), or the entry is in a fallback table
-  (`/etc/webpod/host-exec.json`, `/workspace/.webpod/host-exec.json`,
-  `$HOME/.cache/webpod/host-exec-fallback.json`: `{ "guest": [pattern] }`, a pattern with `/` a glob on
-  the entry's real path, one without a package or file name). Otherwise it connects to
-  `/run/webpod/hostexec.sock` (`WEBPOD_HOSTEXEC_SOCK`; mode 0666, the agent takes the caller's identity
-  from SO_PEERCRED) and hands over argv, env, cwd, the resolved entry and its fds 0/1/2 (SCM_RIGHTS).
-- **Agent.** It answers a shim with Fallback at once when there is no host, no HostExecInfo with
-  `node`, an option of argv or `NODE_OPTIONS` is node:test's (`--test*`, `--experimental-test*`) or
-  watch mode's (`--watch*`) and the runners have no `node --test` or `node --watch` (a host from
-  before ran them as plain node), the cwd or the entry is not under `mounts` (or is under
-  `excludes`), or HostSpawn would be larger than a frame. Otherwise it sends HostSpawn with an id of
-  its own (pid, ppid, uid, gid, groups and umask of the shim, which fds are terminals and their size,
-  and to a host with the runner `stdio` what fds 0 to 2 are: 1 a terminal, 2 `/dev/null`, 3 another
-  character device, 4 a pipe, 5 a socket, 6 a regular file, 7 a directory, 0 something else). An fd 0
-  that is `/dev/null` is no stdin to the host (a read ends at once, a WASI program finds `/dev/null`:
-  `rg x < /dev/null` searches the cwd); the others come through HostStdin as it is read.
-- **Start or fall back.** The host answers HostStarted, or HostFallback (only before HostStarted): the
-  shim then runs the guest's node, which finds stdin as it was.
-- **Stdin on demand.** The stdin credit starts at 0: the host grants it with HostStdinAck while the
-  process reads stdin (readStart) and stops granting it after readStop. The agent reads fd 0 only
-  within the credit, so data the process never asked for stays for whoever reads next
-  (`{ node -e 1; cat; } < file`, keys typed in a terminal). EOF is HostCloseStdin.
-- **Output.** HostOutput goes to the shim's fd 1 or 2, written by a thread per stream, or by one
-  thread for both when they are one file (a terminal, `2>&1`), which keeps the order they came in;
-  HostOutputAck returns the credit once written (at most 256 KiB unacknowledged per stream, as
-  Output). When the fd has no reader any more (EPIPE: `node x | head -1`) the agent sends
-  HostOutputClosed once; the host then fails the process's later writes to that stream with EPIPE,
-  as in the guest. HostOutput for it is still acknowledged, and dropped.
-- **Terminal.** HostTty switches fd `fd` to libuv's raw mode or back; the agent restores the settings
-  at the end. The shim forwards SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 and SIGCONT as
-  HostSignal; on SIGWINCH the agent reads the terminal's size and sends HostResize.
-- **End.** HostExited comes after all HostOutput. The agent closes its copies of the shim's fds,
-  then the shim exits with the code, or kills itself with the signal (its parent sees WIFSIGNALED).
-  A shim that goes away (killed) gets its host process a HostSignal SIGKILL. When the host goes or a
-  Resume replaces it, a process not started yet runs in the guest's node, a started one ends as by
-  SIGHUP; so does a shim whose agent went away after the start.
-- **Known difference.** Ctrl-Z (SIGTSTP) stops the shim, not the host process. To do later: the shim
-  takes SIGTSTP, sends HostSignal SIGTSTP and stops itself (SIGSTOP), forwards SIGCONT; the host
-  pauses the process's Worker between two turns of its event loop.
+- **Negotiation.** The agent names `host-exec` in Hello. A host that can run node in the page sends HostExecInfo: its `runners` (`node`; `node --test` and `node --watch` when it runs node:test's runner and watch mode; `stdio` when it takes HostSpawn's `stdio`, which an older host fails as trailing bytes), and the path prefixes its processes see (`mounts`, minus `excludes`, e.g. a workspace's local paths kept on the data disk). It may send it again when that changes. Until the agent has one with `node` (and again after a Resume, or when the host goes), every shim runs the guest's node.
+- **Shim.** It runs the guest's node (`execv`, argv, env and stdin untouched) when `WEBPOD_NODE=guest`, `NODE_CHANNEL_FD` is set, a socket is open above fd 2 (a guest parent's stdio pipes above 2: the agent takes fds 0 to 2 only), a node option of argv or `NODE_OPTIONS` is not one host mode runs with (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--check`, `-i`, unknown ones,...; `--no-maglev`, `--no-sparkplug`, `--invocation-count-for-*` are accepted and ignored by the host; node:test's runner, `--test` with the `--test-*` options it passes on to its children, and watch mode, `--watch` with `--watch-path` and `--watch-preserve-output`, run on the host; `--version`/`-v`, `--help`/`-h` and `--completion-bash` on the command line are printed by the host as node prints them; the SDK's `pod.spawn` and a host process's children check the same list), there is no script and no `-e`/`-p`, `--test` nor one of those (REPL, script on stdin), or the entry is in a fallback table (`/etc/webpod/host-exec.json`, `/workspace/.webpod/host-exec.json`, `$HOME/.cache/webpod/host-exec-fallback.json`: `{ "guest": [pattern] }`, a pattern with `/` a glob on the entry's real path, one without a package or file name). Otherwise it connects to `/run/webpod/hostexec.sock` (`WEBPOD_HOSTEXEC_SOCK`; mode 0666, the agent takes the caller's identity from SO_PEERCRED) and hands over argv, env, cwd, the resolved entry and its fds 0/1/2 (SCM_RIGHTS).
+- **Agent.** It answers a shim with Fallback at once when there is no host, no HostExecInfo with `node`, an option of argv or `NODE_OPTIONS` is node:test's (`--test*`, `--experimental-test*`) or watch mode's (`--watch*`) and the runners have no `node --test` or `node --watch` (a host from before ran them as plain node), the cwd or the entry is not under `mounts` (or is under `excludes`), or HostSpawn would be larger than a frame. Otherwise it sends HostSpawn with an id of its own (pid, ppid, uid, gid, groups and umask of the shim, which fds are terminals and their size, and to a host with the runner `stdio` what fds 0 to 2 are: 1 a terminal, 2 `/dev/null`, 3 another character device, 4 a pipe, 5 a socket, 6 a regular file, 7 a directory, 0 something else). An fd 0 that is `/dev/null` is no stdin to the host (a read ends at once, a WASI program finds `/dev/null`: `rg x < /dev/null` searches the cwd); the others come through HostStdin as it is read.
+- **Start or fall back.** The host answers HostStarted, or HostFallback (only before HostStarted): the shim then runs the guest's node, which finds stdin as it was.
+- **Stdin on demand.** The stdin credit starts at 0: the host grants it with HostStdinAck while the process reads stdin (readStart) and stops granting it after readStop. The agent reads fd 0 only within the credit, so data the process never asked for stays for whoever reads next (`{ node -e 1; cat; } < file`, keys typed in a terminal). EOF is HostCloseStdin.
+- **Output.** HostOutput goes to the shim's fd 1 or 2, written by a thread per stream, or by one thread for both when they are one file (a terminal, `2>&1`), which keeps the order they came in; HostOutputAck returns the credit once written (at most 256 KiB unacknowledged per stream, as Output). When the fd has no reader any more (EPIPE: `node x | head -1`) the agent sends HostOutputClosed once; the host then fails the process's later writes to that stream with EPIPE, as in the guest. HostOutput for it is still acknowledged, and dropped.
+- **Terminal.** HostTty switches fd `fd` to libuv's raw mode or back; the agent restores the settings at the end. The shim forwards SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 and SIGCONT as HostSignal; on SIGWINCH the agent reads the terminal's size and sends HostResize.
+- **End.** HostExited comes after all HostOutput. The agent closes its copies of the shim's fds, then the shim exits with the code, or kills itself with the signal (its parent sees WIFSIGNALED). A shim that goes away (killed) gets its host process a HostSignal SIGKILL. When the host goes or a Resume replaces it, a process not started yet runs in the guest's node, a started one ends as by SIGHUP; so does a shim whose agent went away after the start.
+- **Known difference.** Ctrl-Z (SIGTSTP) stops the shim, not the host process. To do later: the shim takes SIGTSTP, sends HostSignal SIGTSTP and stops itself (SIGSTOP), forwards SIGCONT; the host pauses the process's Worker between two turns of its event loop.
 
 ## Host listen (`host-listen`)
 
-A host process (host mode, or any process the host runs in the page) that listens on a port has the agent
-hold the same port in the guest, so both sides see one port space, and forward the guest's connections to it.
+A host process (host mode, or any process the host runs in the page) that listens on a port has the agent hold the same port in the guest, so both sides see one port space, and forward the guest's connections to it.
 
-- **HostListen** `{ req, addr, port, uid }`: the agent binds and listens on `addr:port` (an IP literal;
-  SO_REUSEADDR as node does; `::` takes IPv4 too unless the guest's `bindv6only` says otherwise, and on a guest
-  kernel without IPv6, the default one, `::` and `::1` are bound as `0.0.0.0` and `127.0.0.1`; port 0: the
-  guest's kernel picks) and answers **HostListening** `{ req, errno, port }` with the port held. A port the
-  guest's programs hold already is EADDRINUSE (98); then the host's listen fails the same way. Once held, a
-  guest program binding it gets EADDRINUSE from the guest's kernel. `uid` is the host process's identity: a
-  port below `/proc/sys/net/ipv4/ip_unprivileged_port_start` is EACCES (13) unless `uid` is 0 (the agent
-  binds as root). An address that is not an IP literal is EINVAL.
-- **Forwarding.** Each connection the agent accepts on it is connected to the default gateway
-  (`/proc/net/route`; `WEBPOD_GATEWAY` in tests) on the same port, and bytes are copied both ways (a
-  thread per direction; EOF is passed on as a half-close, an error resets both). Without a default route
-  yet (the guest's DHCP lease, which boot does not wait for and a resumed snapshot gets within a second or
-  so) it waits for one up to 10 s, then resets the connection; agents before reset it at once. The net
-  Worker hands a guest connection to the gateway on a port a host process listens on to that process
-  (packages/net-worker/README.md "Host sockets"). So `curl localhost:5173` in the guest reaches vite on the
-  host. The page's connections (pod.fetch, previews, pod.net.connect) do not pass through the guest: the
-  net Worker hands them to the host process directly.
-- **HostUnlisten** `{ req }` (no answer): closes that listener; connections forwarded already go on, as
-  with node's `server.close()`. Messages are handled in order, so listen → close → listen on one port (vite
-  8 probes its port that way) needs no wait.
-- **Order on the host.** For a fixed port the host registers it on the net Worker before HostListen (and
-  releases it again on an error), so a guest connection right after the listen is not reset; for port 0 it
-  needs the guest's pick first.
+- **HostListen** `{ req, addr, port, uid }`: the agent binds and listens on `addr:port` (an IP literal; SO_REUSEADDR as node does; `::` takes IPv4 too unless the guest's `bindv6only` says otherwise, and on a guest kernel without IPv6, the default one, `::` and `::1` are bound as `0.0.0.0` and `127.0.0.1`; port 0: the guest's kernel picks) and answers **HostListening** `{ req, errno, port }` with the port held. A port the guest's programs hold already is EADDRINUSE (98); then the host's listen fails the same way. Once held, a guest program binding it gets EADDRINUSE from the guest's kernel. `uid` is the host process's identity: a port below `/proc/sys/net/ipv4/ip_unprivileged_port_start` is EACCES (13) unless `uid` is 0 (the agent binds as root). An address that is not an IP literal is EINVAL.
+- **Forwarding.** Each connection the agent accepts on it is connected to the default gateway (`/proc/net/route`; `WEBPOD_GATEWAY` in tests) on the same port, and bytes are copied both ways (a thread per direction; EOF is passed on as a half-close, an error resets both). Without a default route yet (the guest's DHCP lease, which boot does not wait for and a resumed snapshot gets within a second or so) it waits for one up to 10 s, then resets the connection; agents before reset it at once. The net Worker hands a guest connection to the gateway on a port a host process listens on to that process (packages/net-worker/README.md "Host sockets"). So `curl localhost:5173` in the guest reaches vite on the host. The page's connections (pod.fetch, previews, pod.net.connect) do not pass through the guest: the net Worker hands them to the host process directly.
+- **HostUnlisten** `{ req }` (no answer): closes that listener; connections forwarded already go on, as with node's `server.close()`. Messages are handled in order, so listen → close → listen on one port (vite 8 probes its port that way) needs no wait.
+- **Order on the host.** For a fixed port the host registers it on the net Worker before HostListen (and releases it again on an error), so a guest connection right after the listen is not reset; for port 0 it needs the guest's pick first.
 - When the host goes or a Resume replaces it, every listener and forwarded connection is closed.
-- Without `host-listen` (an older agent) the host's listen only registers on the net Worker: the guest
-  neither sees the port taken nor reaches it.
-- **HostConnect** `{ req, port }`, the other way: a host process connects to the pod's localhost and no host
-  process listens there (the net Worker joins those itself), so it is the guest's. The agent connects to
-  `127.0.0.1:port` in the guest (a server bound to the guest's loopback is reached as from the guest), then
-  offers that connection on a one-time listener (`0.0.0.0`, a port the kernel picks) and answers
-  **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111); before
-  the guest's lease it waits for its default route up to 10 s first (ENETUNREACH 101 without one). The
-  net Worker dials it from the gateway; the first connection whose source is the default gateway is joined to
-  the guest's (another pod of the page LAN may reach the address too), then the listener closes. Nobody
-  within 10 s: the offer and the connection end. A Resume or the host's going ends them as the listeners.
-  HostConnect and HostListen both come with `host-listen`, from 0.1.4 on (development agents with HostListen
-  only end the session on the unknown tag; there is no compatibility for those).
+- Without `host-listen` (an older agent) the host's listen only registers on the net Worker: the guest neither sees the port taken nor reaches it.
+- **HostConnect** `{ req, port }`, the other way: a host process connects to the pod's localhost and no host process listens there (the net Worker joins those itself), so it is the guest's. The agent connects to `127.0.0.1:port` in the guest (a server bound to the guest's loopback is reached as from the guest), then offers that connection on a one-time listener (`0.0.0.0`, a port the kernel picks) and answers **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111); before the guest's lease it waits for its default route up to 10 s first (ENETUNREACH 101 without one). The net Worker dials it from the gateway; the first connection whose source is the default gateway is joined to the guest's (another pod of the page LAN may reach the address too), then the listener closes. Nobody within 10 s: the offer and the connection end. A Resume or the host's going ends them as the listeners. HostConnect and HostListen both come with `host-listen`, from 0.1.4 on (development agents with HostListen only end the session on the unknown tag; there is no compatibility for those).
 
 ## Image defaults
 
-`/etc/webpod/image.json` (written by webpod-build from the OCI config) sets what every spawn
-starts from: `{ "env": ["K=V",...], "workingDir": "/app", "user": "1000:1000" | "node",... }`.
-With the file present the agent clears its own environment and applies, in order: the image env
-(plus a default `PATH` if it has none), the CA variables, the request's env. The cwd defaults to
-`workingDir` (else `/`). The user (request `user`, else the image's) is resolved like a container
-runtime does — `uid[:gid]` or `name[:group]` against the guest's `/etc/passwd` and `/etc/group`,
-supplementary groups from `/etc/group`, `HOME`/`USER`/`LOGNAME` from the passwd entry — and
-applied with setgroups/setgid/setuid before exec. An unknown user fails the spawn with EINVAL.
-With no user the process is the agent's (root), and its passwd entry gives the `HOME`, `USER` and
-`LOGNAME` that the image env does not set (as a container runtime: before such a spawn, a
-terminal's shell, had no `HOME`).
+`/etc/webpod/image.json` (written by webpod-build from the OCI config) sets what every spawn starts from: `{ "env": ["K=V",...], "workingDir": "/app", "user": "1000:1000" | "node",... }`. With the file present the agent clears its own environment and applies, in order: the image env (plus a default `PATH` if it has none), the CA variables, the request's env. The cwd defaults to `workingDir` (else `/`). The user (request `user`, else the image's) is resolved like a container runtime does — `uid[:gid]` or `name[:group]` against the guest's `/etc/passwd` and `/etc/group`, supplementary groups from `/etc/group`, `HOME`/`USER`/`LOGNAME` from the passwd entry — and applied with setgroups/setgid/setuid before exec. An unknown user fails the spawn with EINVAL. With no user the process is the agent's (root), and its passwd entry gives the `HOME`, `USER` and `LOGNAME` that the image env does not set (as a container runtime: before such a spawn, a terminal's shell, had no `HOME`).
 
 ## File system
 
-Host requests carry a host-chosen `req` id; each gets exactly one FsResult, possibly out of
-order (the agent runs requests concurrently). Paths must be absolute. Errors carry the Linux
-errno. Reads and writes are positional chunks of at most 512 KiB, so files of any size stream
-without per-file state in the guest.
+Host requests carry a host-chosen `req` id; each gets exactly one FsResult, possibly out of order (the agent runs requests concurrently). Paths must be absolute. Errors carry the Linux errno. Reads and writes are positional chunks of at most 512 KiB, so files of any size stream without per-file state in the guest.
 
 | op | Fields | Reply |
 |---|---|---|
@@ -286,99 +137,36 @@ without per-file state in the guest.
 | 11 Unwatch | watch u32 | Unit |
 | 12 Sync | path (empty: every file system) | Unit — `fsync` of the file and its directory, or `sync` (`fs-sync`) |
 
-FsResult kinds: 0 error (errno i32, message str), 1 Unit, 2 Stat (type u8: 1 file 2 dir
-3 symlink 4 other, mode u32, size u64, mtime_ms i64), 3 Entries [(name str, type u8)], 4 Path str,
-5 Data bytes.
+FsResult kinds: 0 error (errno i32, message str), 1 Unit, 2 Stat (type u8: 1 file 2 dir 3 symlink 4 other, mode u32, size u64, mtime_ms i64), 3 Entries [(name str, type u8)], 4 Path str, 5 Data bytes.
 
-FsNotify reports changes the host made behind the guest (shared workspace written by the page);
-the agent replays each through the guest VFS so inotify watchers (vite, nodemon, chokidar,
-watchdog, inotifywait) fire: modify -> `utimensat` with the current times (IN_ATTRIB, nothing
-changes); create of a file -> rename to `<path>.~wp`, link back, unlink `<path>.~wp`
-(IN_MOVED_FROM, IN_CREATE; a version written meanwhile stays); create of an empty directory ->
-rmdir + mkdir with its mode and owner (IN_CREATE|IN_ISDIR), of one with entries -> `utimensat`;
-delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE; not once another process opened
-that file to write or wrote to it). Batches are replayed in order, one at a time
-(docs/design/workspace-fs.md §3). The host should suppress the echo of these on its side.
-FsReplay is the same, answered with Result once its batch is done; a batch is skipped while no
-process in the guest has an inotify mark on that file system (the webpod kernel's
-`/proc/fs/fsnotify_watched`, read for each batch; with another kernel `/proc/*/fdinfo`, read again
-after 50 ms when there was none, 200 ms when there was one): a watcher that starts later reads the
-tree as it then is. A skipped batch is answered 50 ms after the previous skipped one at the
-soonest, so that a host writing many files sends a few batches a second. While something watches
-it, only the changes an inotify watch can see are replayed: in a directory with a watch, and a
-modify of a file with one (the watches' inodes from every inotify fd's fdinfo, read once a batch);
-a directory the batch made in a watched one gets up to 250 ms to be watched too (a recursive
-watcher adds a watch when it reads the create) before its entries count as unwatched. With a
-fanotify fd in the guest, or no inotify watch on that file system (dnotify), every change is
-replayed. A batch that replayed nothing is answered as a skipped one.
+FsNotify reports changes the host made behind the guest (shared workspace written by the page); the agent replays each through the guest VFS so inotify watchers (vite, nodemon, chokidar, watchdog, inotifywait) fire: modify -> `utimensat` with the current times (IN_ATTRIB, nothing changes); create of a file -> rename to `<path>.~wp`, link back, unlink `<path>.~wp` (IN_MOVED_FROM, IN_CREATE; a version written meanwhile stays); create of an empty directory -> rmdir + mkdir with its mode and owner (IN_CREATE|IN_ISDIR), of one with entries -> `utimensat`; delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE; not once another process opened that file to write or wrote to it). Batches are replayed in order, one at a time (docs/design/workspace-fs.md §3). The host should suppress the echo of these on its side. FsReplay is the same, answered with Result once its batch is done; a batch is skipped while no process in the guest has an inotify mark on that file system (the webpod kernel's `/proc/fs/fsnotify_watched`, read for each batch; with another kernel `/proc/*/fdinfo`, read again after 50 ms when there was none, 200 ms when there was one): a watcher that starts later reads the tree as it then is. A skipped batch is answered 50 ms after the previous skipped one at the soonest, so that a host writing many files sends a few batches a second. While something watches it, only the changes an inotify watch can see are replayed: in a directory with a watch, and a modify of a file with one (the watches' inodes from every inotify fd's fdinfo, read once a batch); a directory the batch made in a watched one gets up to 250 ms to be watched too (a recursive watcher adds a watch when it reads the create) before its entries count as unwatched. With a fanotify fd in the guest, or no inotify watch on that file system (dnotify), every change is replayed. A batch that replayed nothing is answered as a skipped one.
 
-Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
-until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a
-create in the same batch are dropped. `overflow` means events were lost: rescan.
+Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a create in the same batch are dropped. `overflow` means events were lost: rescan.
 
 ## Pod CA (TLS interception)
 
-InstallCa carries the Pod root CA **certificate** (webpod-net `PodCa::cert_pem()`); the agent
-refuses anything containing a private key. Installation is additive (system roots are never
-replaced), idempotent, and split in two so boot is not held up by the distribution tools:
+InstallCa carries the Pod root CA **certificate** (webpod-net `PodCa::cert_pem()`); the agent refuses anything containing a private key. Installation is additive (system roots are never replaced), idempotent, and split in two so boot is not held up by the distribution tools:
 
 **Fast path → CaInstalled** (plain file operations, ~15 ms natively):
-- writes `/etc/webpod/pod-ca.pem` (the CA alone) and a persistent anchor named after the CA's
-  fingerprint (`/usr/local/share/ca-certificates/webpod-pod-ca-<fp>.crt`,
-  `/etc/pki/ca-trust/source/anchors/webpod-pod-ca-<fp>.pem`), removing anchors of earlier CAs;
-- removes a previously installed, different Pod CA from all stores, then appends the CA to every
-  system bundle present (Debian/Alpine/Arch, RHEL, openSUSE paths; creates
-  `/etc/ssl/certs/ca-certificates.crt` if there is none) and to Python certifi bundles (system,
-  `/usr/local`, `/root/.local`, conda, pip's vendored copy);
-- sets, for every later spawn and in `/etc/profile.d/webpod-ca.sh`: `SSL_CERT_FILE`, `SSL_CERT_DIR`,
-  `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `DENO_CERT`,
-  `AWS_CA_BUNDLE`, `CARGO_HTTP_CAINFO` (the bundle) and `NODE_EXTRA_CA_CERTS` (the CA alone).
+- writes `/etc/webpod/pod-ca.pem` (the CA alone) and a persistent anchor named after the CA's fingerprint (`/usr/local/share/ca-certificates/webpod-pod-ca-<fp>.crt`, `/etc/pki/ca-trust/source/anchors/webpod-pod-ca-<fp>.pem`), removing anchors of earlier CAs;
+- removes a previously installed, different Pod CA from all stores, then appends the CA to every system bundle present (Debian/Alpine/Arch, RHEL, openSUSE paths; creates `/etc/ssl/certs/ca-certificates.crt` if there is none) and to Python certifi bundles (system, `/usr/local`, `/root/.local`, conda, pip's vendored copy);
+- sets, for every later spawn and in `/etc/profile.d/webpod-ca.sh`: `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `DENO_CERT`, `AWS_CA_BUNDLE`, `CARGO_HTTP_CAINFO` (the bundle) and `NODE_EXTRA_CA_CERTS` (the CA alone).
 
 curl, wget, node, requests/pip, git and OpenSSL-based tools trust the CA from this point.
 
-If `/etc/webpod/certs` was made from the current bundle (an earlier boot with the same CA and an
-unchanged bundle), `SSL_CERT_FILE` already names `/etc/webpod/pod-ca.pem` and `SSL_CERT_DIR`
-`/etc/webpod/certs` (see the index step below).
+If `/etc/webpod/certs` was made from the current bundle (an earlier boot with the same CA and an unchanged bundle), `SSL_CERT_FILE` already names `/etc/webpod/pod-ca.pem` and `SSL_CERT_DIR` `/etc/webpod/certs` (see the index step below).
 
-**Slow path → CaSettled** (background): `update-ca-certificates` / `update-ca-trust extract`,
-re-append to bundles they rebuilt, and per JDK replace the `webpod-pod-ca` alias
-(`keytool -importcert -cacerts`, JDK 8 keystore fallback) and drop stale `debian:webpod-pod-ca-*`
-entries. On success `/etc/webpod/ca-settled.pem` records the CA, so the next boot with the same
-CA sends CaSettled immediately. Java may not trust the CA before CaSettled.
+**Slow path → CaSettled** (background): `update-ca-certificates` / `update-ca-trust extract`, re-append to bundles they rebuilt, and per JDK replace the `webpod-pod-ca` alias (`keytool -importcert -cacerts`, JDK 8 keystore fallback) and drop stale `debian:webpod-pod-ca-*` entries. On success `/etc/webpod/ca-settled.pem` records the CA, so the next boot with the same CA sends CaSettled immediately. Java may not trust the CA before CaSettled.
 
-**Index, before CaSettled** (background, whenever the bundle changed since the last index): the
-bundle is split into `/etc/webpod/certs/<subject hash>.<n>` (OpenSSL's `openssl rehash` names,
-Pod CA included; `.source` records the bundle it came from), then `SSL_CERT_FILE` is set to the Pod
-CA alone and `SSL_CERT_DIR` to that directory for later spawns and in the profile. OpenSSL clients
-that use the default paths (Alpine's wget through `ssl_client`, Python's `ssl`, `openssl`) then
-load one certificate at start-up and look up public roots on demand (relayed TLS that is not
-intercepted) instead of parsing the whole bundle: under TCG that is ~1.7 s of each start (wget https
-2.4 s → 0.95 s). Variables that only take a bundle file (`CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
-`GIT_SSL_CAINFO`,...) keep the full bundle. Natively the slow path
-takes 1–2.5 s on Debian with a JDK; images that bake the agent should not need any other step.
+**Index, before CaSettled** (background, whenever the bundle changed since the last index): the bundle is split into `/etc/webpod/certs/<subject hash>.<n>` (OpenSSL's `openssl rehash` names, Pod CA included; `.source` records the bundle it came from), then `SSL_CERT_FILE` is set to the Pod CA alone and `SSL_CERT_DIR` to that directory for later spawns and in the profile. OpenSSL clients that use the default paths (Alpine's wget through `ssl_client`, Python's `ssl`, `openssl`) then load one certificate at start-up and look up public roots on demand (relayed TLS that is not intercepted) instead of parsing the whole bundle: under TCG that is ~1.7 s of each start (wget https 2.4 s → 0.95 s). Variables that only take a bundle file (`CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`,...) keep the full bundle. Natively the slow path takes 1–2.5 s on Debian with a JDK; images that bake the agent should not need any other step.
 
-Verified natively against a locally signed server, including a CA rotation on the same rootfs:
-curl, wget, node fetch, requests, urllib, git and Java HttpClient trust the current CA only, and
-`openssl s_client` still verifies a public chain.
+Verified natively against a locally signed server, including a CA rotation on the same rootfs: curl, wget, node fetch, requests, urllib, git and Java HttpClient trust the current CA only, and `openssl s_client` still verifies a public chain.
 
 ## Snapshots and maintenance
 
-- **Freeze** `sync()`s, then `FIFREEZE`s each path's file system (the ext4 data disk under the
-  overlay: `/data`), so a disk snapshot taken by the FS Worker is consistent; guest writes block
-  meanwhile. Already-frozen file systems count as success; on any other error the ones frozen by
-  this request are thawed again. The agent thaws by itself after `timeout_ms` (a lost host must
-  not leave the guest frozen). **Thaw** (`FITHAW`) is idempotent. The SDK's `pod.snapshot()` is
-  Freeze → FS Worker snapshot → Thaw (in `finally`).
-- **Reseed** after restoring a memory snapshot: sets `CLOCK_REALTIME` and feeds `entropy` to the
-  kernel RNG (`RNDADDENTROPY`, credited; written to `/dev/urandom` without credit if that is
-  refused). Mandatory, otherwise every Pod restored from the same snapshot shares its RNG state.
-- **Mount** is `mount(2)` (target created if missing), e.g. the 9p workspace after a restore:
-  `Mount { source: "webpod-ws", target: "/workspace", fstype: "9p",
-  options: "trans=virtio,version=9p2000.L,msize=1048576,cache=none" }`. Skipped when `source` is
-  mounted on `target` with that type already. Fstype `bind` (`mount-bind`) bind mounts the
-  directory `source` on `target` unless something is mounted on `target` already; both are made if
-  missing, a new `source` owned like `target`'s parent: a shared folder's local paths
-  (`node_modules` kept on the data disk) in one round trip.
+- **Freeze** `sync()`s, then `FIFREEZE`s each path's file system (the ext4 data disk under the overlay: `/data`), so a disk snapshot taken by the FS Worker is consistent; guest writes block meanwhile. Already-frozen file systems count as success; on any other error the ones frozen by this request are thawed again. The agent thaws by itself after `timeout_ms` (a lost host must not leave the guest frozen). **Thaw** (`FITHAW`) is idempotent. The SDK's `pod.snapshot()` is Freeze → FS Worker snapshot → Thaw (in `finally`).
+- **Reseed** after restoring a memory snapshot: sets `CLOCK_REALTIME` and feeds `entropy` to the kernel RNG (`RNDADDENTROPY`, credited; written to `/dev/urandom` without credit if that is refused). Mandatory, otherwise every Pod restored from the same snapshot shares its RNG state.
+- **Mount** is `mount(2)` (target created if missing), e.g. the 9p workspace after a restore: `Mount { source: "webpod-ws", target: "/workspace", fstype: "9p", options: "trans=virtio,version=9p2000.L,msize=1048576,cache=none" }`. Skipped when `source` is mounted on `target` with that type already. Fstype `bind` (`mount-bind`) bind mounts the directory `source` on `target` unless something is mounted on `target` already; both are made if missing, a new `source` owned like `target`'s parent: a shared folder's local paths (`node_modules` kept on the data disk) in one round trip.
 
 ## Building
 

@@ -1,8 +1,6 @@
 # webpod-host: engine Worker interface and host topology
 
-Status: **v1, agreed between and (kite, host)**. Complements docs/design/abi.md
-(ring layout, payloads). Implemented host side in `packages/sdk/src/host/` (`PodHost`,
-`createEngineBackend`), exercised by a mock engine in `packages/sdk/test/fixtures/mock-engine.mjs`.
+Status: **v1, agreed between and (kite, host)**. Complements docs/design/abi.md (ring layout, payloads). Implemented host side in `packages/sdk/src/host/` (`PodHost`, `createEngineBackend`), exercised by a mock engine in `packages/sdk/test/fixtures/mock-engine.mjs`.
 
 ## 1. Topology
 
@@ -14,11 +12,7 @@ page (SDK) Pod.boot({ engine }) -> createEngineBackend -> PodHost
  └─ main thread agent channel -> createAgentBackend, console channel -> pod.console
 ```
 
-QEMU (emscripten C) can only address its own linear memory, so **the engine allocates and formats
-every ring inside its wasm memory** (a `SharedArrayBuffer` in the pthreads build) and reports byte
-offsets. The host and the device Workers attach to the same buffer at those offsets
-(`new RingProducer(memory, offset)` / `new RingConsumer(memory, offset)`). Rust backends do not
-address that memory: their TS pump pops a message and copies it into Rust (one copy per message).
+QEMU (emscripten C) can only address its own linear memory, so **the engine allocates and formats every ring inside its wasm memory** (a `SharedArrayBuffer` in the pthreads build) and reports byte offsets. The host and the device Workers attach to the same buffer at those offsets (`new RingProducer(memory, offset)` / `new RingConsumer(memory, offset)`). Rust backends do not address that memory: their TS pump pops a message and copies it into Rust (one copy per message).
 
 ## 2. Engine manifest
 
@@ -106,46 +100,17 @@ Engine -> host:
 { type: "fs-result", id, data?, error? } // answer to "fs"
 ```
 
-`toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host
-attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure.
-It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s) of visible time
-from the boot message, or, from an engine that reports `progress`, from the end of its download:
-the download itself fails only when it makes no progress for `downloadStallMs`
-(`engine.downloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no
-progress for 30 s`. Its error says the
-boot's last step (`(its last step: engine main, at 4.2 s)`: stuck in QEMU before its chardevs;
-`downloaded`: in the runtime's start, its threads). The FS Worker's
-downloads (`download`, §4) time the same way what waits on them: a boot snapshot's import
-(`fetch-boot-snapshot`) fails when they make no progress for `downloadStallMs`, and the agent's
-hello (`engine.bootTimeoutMs`, default 120 s: a cold boot reads the image as it goes) waits on
-past its deadline until they do.
-`channels` never waits for RAM: block devices issue requests before machine init (which announces
-RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram`
-message) only before taking or filling a memory snapshot.
+`toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure. It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s) of visible time from the boot message, or, from an engine that reports `progress`, from the end of its download: the download itself fails only when it makes no progress for `downloadStallMs` (`engine.downloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. Its error says the boot's last step (`(its last step: engine main, at 4.2 s)`: stuck in QEMU before its chardevs; `downloaded`: in the runtime's start, its threads). The FS Worker's downloads (`download`, §4) time the same way what waits on them: a boot snapshot's import (`fetch-boot-snapshot`) fails when they make no progress for `downloadStallMs`, and the agent's hello (`engine.bootTimeoutMs`, default 120 s: a cold boot reads the image as it goes) waits on past its deadline until they do. `channels` never waits for RAM: block devices issue requests before machine init (which announces RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram` message) only before taking or filling a memory snapshot.
 
 ## 3b. Memory snapshots (route (c), docs/design/snapshot.md)
 
-Guest RAM is a shared block in the engine's memory and migration runs with `x-ignore-shared`, so
-the QEMU migration stream carries device/CPU state only. `EngineBackend.snapshotMemory(name)`:
-drop the guest's page cache (agent) → QMP `migrate-set-capabilities` x-ignore-shared, `stop`,
-`migrate file:/tmp/webpod-snapshot.state`, poll `query-migrate` → engine `fs` read of the state file
-→ FS Worker `snapshot-memory` (RAM straight from `memory` + device state + disks + binding) → `cont`.
+Guest RAM is a shared block in the engine's memory and migration runs with `x-ignore-shared`, so the QEMU migration stream carries device/CPU state only. `EngineBackend.snapshotMemory(name)`: drop the guest's page cache (agent) → QMP `migrate-set-capabilities` x-ignore-shared, `stop`, `migrate file:/tmp/webpod-snapshot.state`, poll `query-migrate` → engine `fs` read of the state file → FS Worker `snapshot-memory` (RAM straight from `memory` + device state + disks + binding) → `cont`.
 
-`Pod.boot({ engine: { snapshot: name, fs: () => fsWorker(url, {...spec, restore: name }) } })`:
-`boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place,
-checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image) → engine `fs` write
-of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's
-agent drops the old session and says hello again; the host skips bytes up to that hello) →
-`Reseed` (clock, RNG). Any failure stops that engine and cold boots with a fresh FS Worker from
-the factory (unless `snapshotFallback: false`). The boot timeline gets `ram`, `ram restored`,
-`device state written`, `migrate-incoming`, `resumed`.
+`Pod.boot({ engine: { snapshot: name, fs: () => fsWorker(url, {...spec, restore: name }) } })`: `boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place, checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image) → engine `fs` write of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's agent drops the old session and says hello again; the host skips bytes up to that hello) → `Reseed` (clock, RNG). Any failure stops that engine and cold boots with a fresh FS Worker from the factory (unless `snapshotFallback: false`). The boot timeline gets `ram`, `ram restored`, `device state written`, `migrate-incoming`, `resumed`.
 
 ## 4. Device Workers
 
-The host creates them and hands over the rings; each Worker pumps its own rings. SDK helpers:
-`netWorker(url, { mac, network, caKey, init })` and `await fsWorker(url, volumeSpec)`
-(`packages/sdk/src/host/devices.ts`), passed as `Pod.boot({ engine: { net, fs, createWorkspaceFs } })`.
-The net Worker is `packages/net-worker` (README there: network options, CA, relay tokens).
+The host creates them and hands over the rings; each Worker pumps its own rings. SDK helpers: `netWorker(url, { mac, network, caKey, init })` and `await fsWorker(url, volumeSpec)` (`packages/sdk/src/host/devices.ts`), passed as `Pod.boot({ engine: { net, fs, createWorkspaceFs } })`. The net Worker is `packages/net-worker` (README there: network options, CA, relay tokens).
 
 ```ts
 // host -> device Worker
@@ -176,36 +141,16 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
 { type: "log", level, text } | { type: "error", message }
 ```
 
-Every `SharedArrayBuffer` a Worker gets in a message is another object there, of the memory's whole
-length: WebKit counts each one in that Worker's heap (its extra memory, 1.7 GB with a 512 MB pod),
-and lets the heap grow by about that much before its next collection. The FS Worker got the engine's
-memory with each of its attaches (the disks, the workspace, the host shares) and restore-memory,
-and made up to 5 GB of garbage before it collected; the pump Worker (console, agent, QMP)
-with each of its opens. So the engine's memory goes to each Worker once.
+Every `SharedArrayBuffer` a Worker gets in a message is another object there, of the memory's whole length: WebKit counts each one in that Worker's heap (its extra memory, 1.7 GB with a 512 MB pod), and lets the heap grow by about that much before its next collection. The FS Worker got the engine's memory with each of its attaches (the disks, the workspace, the host shares) and restore-memory, and made up to 5 GB of garbage before it collected; the pump Worker (console, agent, QMP) with each of its opens. So the engine's memory goes to each Worker once.
 
-The device Worker consumes `fromEngine` (frames / block requests) and produces into `toEngine`
-(frames / completions). The FS Worker serves both disks (`webpod-root` read-only EROFS,
-`webpod-data` ext4); their sizes come from `volumes`, so it is initialised before `boot`.
-`EngineBackend.net` (`pod.backend.net.openPort(port)`) forwards page connections to the net Worker.
-`Pod.boot({ network })` reaches the net Worker through `net.configure(network, persist)` before it
-attaches (the persistent volume name keys the CA), and the agent's `caCertificate` defaults to the
-net Worker's `ca` answer, so the guest trusts TLS interception without extra wiring.
-With a 9p share the backend opens an `fs-port`, mounts `createWorkspaceFs(port)` at the workspace
-mount point in `pod.fs`, and forwards its page-change events to the agent's FsNotify replay.
-`EngineBackend.storage` carries `ephemeral`.
+The device Worker consumes `fromEngine` (frames / block requests) and produces into `toEngine` (frames / completions). The FS Worker serves both disks (`webpod-root` read-only EROFS, `webpod-data` ext4); their sizes come from `volumes`, so it is initialised before `boot`. `EngineBackend.net` (`pod.backend.net.openPort(port)`) forwards page connections to the net Worker. `Pod.boot({ network })` reaches the net Worker through `net.configure(network, persist)` before it attaches (the persistent volume name keys the CA), and the agent's `caCertificate` defaults to the net Worker's `ca` answer, so the guest trusts TLS interception without extra wiring. With a 9p share the backend opens an `fs-port`, mounts `createWorkspaceFs(port)` at the workspace mount point in `pod.fs`, and forwards its page-change events to the agent's FsNotify replay. `EngineBackend.storage` carries `ephemeral`.
 
 ## 5. Pumps and wake-ups
 
-- Engine notifies on the `fromEngine` head word; the host side notifies on the `toEngine` head
-  word; waiting producers are woken on `tail` via the `producer_waiting` flag (abi.md).
-- Every host-side pump that must stay responsive uses `Atomics.waitAsync` raced against a
-  watchdog timer (default 50 ms) and drains the ring in one batch, because WebKit can lose
-  waitAsync wake-ups. A dedicated thread that never needs its event loop may use
-  `Atomics.wait`.
+- Engine notifies on the `fromEngine` head word; the host side notifies on the `toEngine` head word; waiting producers are woken on `tail` via the `producer_waiting` flag (abi.md).
+- Every host-side pump that must stay responsive uses `Atomics.waitAsync` raced against a watchdog timer (default 50 ms) and drains the ring in one batch, because WebKit can lose waitAsync wake-ups. A dedicated thread that never needs its event loop may use `Atomics.wait`.
 
 ## 6. Modes
 
 - **iso**: as above.
-- **noiso**: no `SharedArrayBuffer` at all, so `PodHost.start` fails with `UNSUPPORTED` for now.
-  Plan: a single-threaded engine build with the host backends co-located in the engine Worker,
-  pumped from a QEMU main-loop hook; to be designed after iso boots.
+- **noiso**: no `SharedArrayBuffer` at all, so `PodHost.start` fails with `UNSUPPORTED` for now. Plan: a single-threaded engine build with the host backends co-located in the engine Worker, pumped from a QEMU main-loop hook; to be designed after iso boots.

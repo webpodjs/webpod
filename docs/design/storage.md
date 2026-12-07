@@ -1,7 +1,6 @@
 # webpod storage
 
-Status: implemented in `crates/webpod-fs`. Browser parts live in `webpod_fs::web` and
-run in the FS Worker.
+Status: implemented in `crates/webpod-fs`. Browser parts live in `webpod_fs::web` and run in the FS Worker.
 
 ## Disks seen by the guest
 
@@ -14,19 +13,13 @@ Each pod gets two virtio-blk disks:
 
 Guest init (initramfs) contract:
 
-1. Find the disks by serial (`/dev/disk/by-id/virtio-webpod-root`, `...-webpod-data`), not by
-   probe order.
+1. Find the disks by serial (`/dev/disk/by-id/virtio-webpod-root`, `...-webpod-data`), not by probe order.
 2. `mount -t erofs -o ro <root> /lower`.
-3. If `<data>` has no ext4 superblock (fresh pod: the device reads as zeros), run
-   `mkfs.ext4 -q -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 <data>`. The data disk is
-   sparse on the host; untouched blocks cost nothing.
+3. If `<data>` has no ext4 superblock (fresh pod: the device reads as zeros), run `mkfs.ext4 -q -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 <data>`. The data disk is sparse on the host; untouched blocks cost nothing.
 4. `mount -t ext4 -o noatime,discard <data> /data`; `mkdir -p /data/upper /data/work`.
-5. `mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/upper,workdir=/data/work /newroot`
-   and switch root. Writes anywhere in the root filesystem now persist (FS-001, FS-002) and do
-   not use guest RAM.
+5. `mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/upper,workdir=/data/work /newroot` and switch root. Writes anywhere in the root filesystem now persist (FS-001, FS-002) and do not use guest RAM.
 
-`discard` on the data disk lets the host truncate the OPFS file after deletions at its tail.
-WRITE_ZEROES and DISCARD are supported by `BlkServer`.
+`discard` on the data disk lets the host truncate the OPFS file after deletions at its tail. WRITE_ZEROES and DISCARD are supported by `BlkServer`.
 
 ## Host side
 
@@ -37,9 +30,7 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
 ```
 
 - Channel-mode request format: `docs/design/abi.md`, "Block requests"; codec `webpod_abi::blk`.
-- `BlockDevice::submit` merges contiguous requests into one backend call. On OPFS this matters:
-  each `FileSystemSyncAccessHandle` call costs ~0.5 ms in Chromium (1024 x 4 KiB writes: 494 ms
-  one by one, 14.5 ms merged).
+- `BlockDevice::submit` merges contiguous requests into one backend call. On OPFS this matters: each `FileSystemSyncAccessHandle` call costs ~0.5 ms in Chromium (1024 x 4 KiB writes: 494 ms one by one, 14.5 ms merged).
 - `web::PodVolumes::open(&VolumeSpec)` opens both disks for a pod id.
 
 ### OPFS layout (per origin)
@@ -53,94 +44,41 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
 | `webpod-snapshot-chunks/<hh>/<sha256>` | snapshot chunks (data disk, workspace, RAM, device state), shared by all pods |
 | `webpod-ws/<pod_id>/` (`webpod-home/<pod_id>/`: a host share) | the workspace: its metadata log `meta.a`, `meta.b`, and `blobs/<ino>`, one object per file past the inline limit; with packs (`workspace.packs`, docs/design/workspace-packs.md) the log in `meta2.a`, `meta2.b`, the guard in `meta.*` and small files in `packs/<n>` |
 
-The image chunk cache only saves downloads, and gives way to the pods' files: an `ENOSPC` anywhere in the FS
-Worker stops new chunks for five minutes (another one starts it again) and removes cached ones, least recently cached
-first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its
-image's boot profile (an offline boot needs them), and the write that hit it (the data disk's, a workspace object's or
-the metadata log's) is tried again once. Where `estimate()` tells what the disk holds (Chromium, Firefox, WebKit with
-a small quota and `createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free.
-One tab removes at a time (Web Lock `webpod:chunks:evict`), another tab's write waiting for it (10 s at most) before it
-tries again; a chunk removed is downloaded again when next read, so not offline.
+The image chunk cache only saves downloads, and gives way to the pods' files: an `ENOSPC` anywhere in the FS Worker stops new chunks for five minutes (another one starts it again) and removes cached ones, least recently cached first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its image's boot profile (an offline boot needs them), and the write that hit it (the data disk's, a workspace object's or the metadata log's) is tried again once. Where `estimate()` tells what the disk holds (Chromium, Firefox, WebKit with a small quota and `createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free. One tab removes at a time (Web Lock `webpod:chunks:evict`), another tab's write waiting for it (10 s at most) before it tries again; a chunk removed is downloaded again when next read, so not offline.
 
-Browsers count an OPFS file at its full length against the quota, whatever was written into it,
-and mkfs.ext4 writes up to the end of the disk: a disk in one sparse file costs its whole size as
-soon as it is formatted (Chromium even refuses writes past about 1 GiB in some profiles). So the data
-disk is one file per 4 MiB chunk (`web::OpfsChunkedDevice`): chunks never written do not exist and
-read as zeros, a discard or write-zeroes covering a chunk deletes its file, one reaching a chunk
-file's end truncates it, and the quota used follows what the guest wrote (a freshly formatted
-2 GiB ext4 disk: about 20 MiB for the whole origin). Up to 64 sync access handles stay open, least
-recently used closed first.
+Browsers count an OPFS file at its full length against the quota, whatever was written into it, and mkfs.ext4 writes up to the end of the disk: a disk in one sparse file costs its whole size as soon as it is formatted (Chromium even refuses writes past about 1 GiB in some profiles). So the data disk is one file per 4 MiB chunk (`web::OpfsChunkedDevice`): chunks never written do not exist and read as zeros, a discard or write-zeroes covering a chunk deletes its file, one reaching a chunk file's end truncates it, and the quota used follows what the guest wrote (a freshly formatted 2 GiB ext4 disk: about 20 MiB for the whole origin). Up to 64 sync access handles stay open, least recently used closed first.
 
-Without OPFS sync handles (`web::opfs_sync_supported()` false) the data disk goes to IndexedDB
-database `webpod-pod-<pod_id>` (64 KiB sparse chunks) and base image chunks are not cached
-persistently (in-memory LRU only).
+Without OPFS sync handles (`web::opfs_sync_supported()` false) the data disk goes to IndexedDB database `webpod-pod-<pod_id>` (64 KiB sparse chunks) and base image chunks are not cached persistently (in-memory LRU only).
 
 ### Multiple tabs (FS-050)
 
-`PodVolumes::open` takes the Web Lock `webpod:pod:<pod_id>` (exclusive, `ifAvailable`). If
-another tab or worker holds it, `OnConflict::Fail` returns an error and `OnConflict::Ephemeral`
-opens the pod with an in-memory data disk (`PodVolumes::ephemeral == true`); the SDK should say
-that changes will not be saved. OPFS sync handles are exclusive anyway, so a second writer can
-never corrupt the volume. The shared `/workspace` is different: the tab holding it serves it to
-the pod's other tabs (docs/design/workspace-fs.md §4).
+`PodVolumes::open` takes the Web Lock `webpod:pod:<pod_id>` (exclusive, `ifAvailable`). If another tab or worker holds it, `OnConflict::Fail` returns an error and `OnConflict::Ephemeral` opens the pod with an in-memory data disk (`PodVolumes::ephemeral == true`); the SDK should say that changes will not be saved. OPFS sync handles are exclusive anyway, so a second writer can never corrupt the volume. The shared `/workspace` is different: the tab holding it serves it to the pod's other tabs (docs/design/workspace-fs.md §4).
 
 ### Storage that does not answer
 
-WebKit's storage of a site left inconsistent (its website data deleted in part, as Safari's settings
-can do for one site) may never settle some calls: OPFS, IndexedDB, Web Locks. The FS Worker tracks its
-calls (`packages/fs-worker/src/storage-watch.js`). In its init, the OPFS probe and the pod's lock give
-up after `storageTimeoutMs` (10 s; `web::storage_stalled()` then says what did not answer), any other
-call of an init step after 15 s; what the step opens then is in memory, and so is what opens after
-it: the data disk (`SparseMemoryDevice`: only what is written, a 2 GiB disk too), the workspace and
-the host shares (`ephemeral` `"stalled"`), without snapshots. A warning names the call and says to
-clear the site's data. A call that stops answering after init is reported at 20 s (a warning,
-`storage-stalled`: the SDK fails a boot in progress with it). The net Worker gives the pod CA's load
-from OPFS 10 s too, then makes one for this boot.
+WebKit's storage of a site left inconsistent (its website data deleted in part, as Safari's settings can do for one site) may never settle some calls: OPFS, IndexedDB, Web Locks. The FS Worker tracks its calls (`packages/fs-worker/src/storage-watch.js`). In its init, the OPFS probe and the pod's lock give up after `storageTimeoutMs` (10 s; `web::storage_stalled()` then says what did not answer), any other call of an init step after 15 s; what the step opens then is in memory, and so is what opens after it: the data disk (`SparseMemoryDevice`: only what is written, a 2 GiB disk too), the workspace and the host shares (`ephemeral` `"stalled"`), without snapshots. A warning names the call and says to clear the site's data. A call that stops answering after init is reported at 20 s (a warning, `storage-stalled`: the SDK fails a boot in progress with it). The net Worker gives the pod CA's load from OPFS 10 s too, then makes one for this boot.
 
 ### Persistence and quota (FS-005)
 
-`web::persist()` (window only: call it from the page), `web::persisted()`,
-`web::storage_estimate()` -> `(usage, quota)`.
+`web::persist()` (window only: call it from the page), `web::persisted()`, `web::storage_estimate()` -> `(usage, quota)`.
 
 ### Export / import
 
-`copy_device(src, dst, chunk)` copies a volume sparsely (all-zero chunks are skipped), e.g. data
-disk -> in-memory image -> blob download, and back into a fresh pod. File-level export (tar,
-FS-004) needs the guest and belongs to the agent.
+`copy_device(src, dst, chunk)` copies a volume sparsely (all-zero chunks are skipped), e.g. data disk -> in-memory image -> blob download, and back into a fresh pod. File-level export (tar, FS-004) needs the guest and belongs to the agent.
 
 ## Base images
 
-An image is a block image blob plus a manifest (`<blob>.wpim`, format in
-`crates/webpod-fs/src/image/manifest.rs`): a SHA-256 per fixed-size chunk, zero chunks marked.
-Build the manifest with:
+An image is a block image blob plus a manifest (`<blob>.wpim`, format in `crates/webpod-fs/src/image/manifest.rs`): a SHA-256 per fixed-size chunk, zero chunks marked. Build the manifest with:
 
 ```sh
 cargo run -p webpod-build -- manifest rootfs.erofs --chunk-size 262144
 ```
 
-Host both files on any static server or CDN with Range support and CORS. A first boot downloads
-only the chunks the guest reads, in runs of up to 4 MiB; each chunk is verified before use and
-cached by hash, so a second boot downloads nothing (FS-010, FS-011) and images that share chunks
-share cache entries. The cache only saves downloads: a chunk it cannot read or keep (a full origin,
-or a full disk, where OPFS refuses a new directory or file with NotFoundError) is fetched and served
-all the same (`rootStats().cacheFailures` counts them). What has to be kept fails instead when there
-is no room: a data disk write (EIO to the guest's block device), a workspace file or a snapshot
-(ENOSPC when the origin's estimate says it is full, else EIO).
+Host both files on any static server or CDN with Range support and CORS. A first boot downloads only the chunks the guest reads, in runs of up to 4 MiB; each chunk is verified before use and cached by hash, so a second boot downloads nothing (FS-010, FS-011) and images that share chunks share cache entries. The cache only saves downloads: a chunk it cannot read or keep (a full origin, or a full disk, where OPFS refuses a new directory or file with NotFoundError) is fetched and served all the same (`rootStats().cacheFailures` counts them). What has to be kept fails instead when there is no room: a data disk write (EIO to the guest's block device), a workspace file or a snapshot (ENOSPC when the origin's estimate says it is full, else EIO).
 
 ### Packed images (transport compression)
 
-`webpod-build build` (and `snapshot`, `pack`) also writes `<blob>.wpz`: the blob's distinct
-non-zero chunks, each raw-deflate compressed on its own (stored as is when that saves less than
-1/8), behind an index (format in `crates/webpod-fs/src/image/packed.rs`: per chunk its offset,
-stored length and codec; repeated chunks share one copy). The manifest, the image id and the chunk
-cache are those of the uncompressed image: the FS Worker reads `<blob>.wpz` when it is published
-(`init.packedUrl`, default `<imageUrl>.wpz`; `false` to never), fetching the index with the
-first read and runs of consecutive stored chunks in one range request, inflates the chunks
-(`miniz_oxide`) and `LazyImage` verifies their hashes as before. Without a pack, or with one
-that does not match the manifest, it reads the blob (`stats`: `packed`, `packFallback`,
-`transferredBytes` next to `fetchedBytes`). EROFS itself stays uncompressed: decompression in
-the guest costs CPU on every boot (+2.2-3.0 s for a cold `node -e 1`), the
-transport compression costs it once in the FS Worker, natively fast, before the chunk is cached.
+`webpod-build build` (and `snapshot`, `pack`) also writes `<blob>.wpz`: the blob's distinct non-zero chunks, each raw-deflate compressed on its own (stored as is when that saves less than 1/8), behind an index (format in `crates/webpod-fs/src/image/packed.rs`: per chunk its offset, stored length and codec; repeated chunks share one copy). The manifest, the image id and the chunk cache are those of the uncompressed image: the FS Worker reads `<blob>.wpz` when it is published (`init.packedUrl`, default `<imageUrl>.wpz`; `false` to never), fetching the index with the first read and runs of consecutive stored chunks in one range request, inflates the chunks (`miniz_oxide`) and `LazyImage` verifies their hashes as before. Without a pack, or with one that does not match the manifest, it reads the blob (`stats`: `packed`, `packFallback`, `transferredBytes` next to `fetchedBytes`). EROFS itself stays uncompressed: decompression in the guest costs CPU on every boot (+2.2-3.0 s for a cold `node -e 1`), the transport compression costs it once in the FS Worker, natively fast, before the chunk is cached.
 
 | image | blob (unique chunks) | `.wpz` (deflate level 6) |
 |---|---|---|
@@ -152,66 +90,25 @@ transport compression costs it once in the FS Worker, natively fast, before the 
 
 ### Snapshots
 
-`webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's
-snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`) with the chunks in
-`webpod-snapshot-chunks/<hh>/<sha256>`, or IndexedDB database `webpod-snapshots-<pod>` (`index`,
-`manifests/<id>`, `chunks/<sha256>`) where OPFS does not work:
+`webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`) with the chunks in `webpod-snapshot-chunks/<hh>/<sha256>`, or IndexedDB database `webpod-snapshots-<pod>` (`index`, `manifests/<id>`, `chunks/<sha256>`) where OPFS does not work:
 
-- **data**: the data disk, cut into 256 KiB chunks (the WPIM manifest format of base images).
-  The FS Worker wraps the disk in `Tracked`, so a snapshot rereads only the chunks written since
-  the previous snapshot or restore; chunks already stored are shared between snapshots.
-- **workspace**: a dump of the `/workspace` inode store (metadata record + file contents),
-  chunked the same way.
+- **data**: the data disk, cut into 256 KiB chunks (the WPIM manifest format of base images). The FS Worker wraps the disk in `Tracked`, so a snapshot rereads only the chunks written since the previous snapshot or restore; chunks already stored are shared between snapshots.
+- **workspace**: a dump of the `/workspace` inode store (metadata record + file contents), chunked the same way.
 
-Each volume is crash-consistent: its request queue is paused while it is copied (ext4's journal
-recovers the data disk like after a power cut; the agent can additionally freeze `/data`).
-Restore discards and rewrites the volumes and is only allowed before the engine attaches
-(`init.restore` or the `restore` message). Snapshots record the root image's manifest id and a
-restore refuses one taken on another image unless forced, because the data disk holds the
-overlay's upper layer. Deleting a snapshot frees chunks no other snapshot uses. Export writes one
-tar (`webpod-snapshot` record, manifests, distinct chunks) and returns a `File` (OPFS) or an
-in-memory `Blob` (IndexedDB); import verifies
-every manifest id and chunk hash before indexing. Messages: `packages/fs-worker/README.md`.
+Each volume is crash-consistent: its request queue is paused while it is copied (ext4's journal recovers the data disk like after a power cut; the agent can additionally freeze `/data`). Restore discards and rewrites the volumes and is only allowed before the engine attaches (`init.restore` or the `restore` message). Snapshots record the root image's manifest id and a restore refuses one taken on another image unless forced, because the data disk holds the overlay's upper layer. Deleting a snapshot frees chunks no other snapshot uses. Export writes one tar (`webpod-snapshot` record, manifests, distinct chunks) and returns a `File` (OPFS) or an in-memory `Blob` (IndexedDB); import verifies every manifest id and chunk hash before indexing. Messages: `packages/fs-worker/README.md`.
 
-With OPFS, the pods of an origin store each chunk once: a second
-pod booting from the same boot snapshot downloads only `boot.json`, the manifests and the device
-state, and reads its RAM back from the store while the rest is imported (node image: 0.4 MB
-instead of 27.4 MB, 40 MB more storage instead of 81 MB; with 40 ms and 100 Mbit/s per request,
-its boot takes 1.8 s instead of 4.5-4.9 s in Chromium, 2.4 s instead of 3.2 s in WebKit; served
-locally, about the same). A chunk is written whole or not at all where `createWritable` is used
-(an empty file reads as absent); without it (iOS 18, and Safari and iOS since 0.3.2, whose streams
-each leave a copy of the file in the browser's temporary directory) it is one sync access
-handle write, emptied if it fails, and a write cut short can leave part of one.
-Every read verifies the chunk and deletes a corrupt one; a boot snapshot's import reads back the
-chunks the store had (RAM and data disk) and downloads the corrupt ones again, and
-`import-snapshot` writes them again. The pod's own `chunks/` of earlier versions stay readable and
-move to the shared store with the pod's next snapshot.
+With OPFS, the pods of an origin store each chunk once: a second pod booting from the same boot snapshot downloads only `boot.json`, the manifests and the device state, and reads its RAM back from the store while the rest is imported (node image: 0.4 MB instead of 27.4 MB, 40 MB more storage instead of 81 MB; with 40 ms and 100 Mbit/s per request, its boot takes 1.8 s instead of 4.5-4.9 s in Chromium, 2.4 s instead of 3.2 s in WebKit; served locally, about the same). A chunk is written whole or not at all where `createWritable` is used (an empty file reads as absent); without it (iOS 18, and Safari and iOS since 0.3.2, whose streams each leave a copy of the file in the browser's temporary directory) it is one sync access handle write, emptied if it fails, and a write cut short can leave part of one. Every read verifies the chunk and deletes a corrupt one; a boot snapshot's import reads back the chunks the store had (RAM and data disk) and downloads the corrupt ones again, and `import-snapshot` writes them again. The pod's own `chunks/` of earlier versions stay readable and move to the shared store with the pod's next snapshot.
 
-A pod's snapshot deletion frees nothing in the shared store at once: a sweep
-(`SnapshotStore.gcShared`) deletes the chunks no pod's snapshot references, reading every pod's
-`index` and manifests (it deletes nothing if one cannot be read). It holds the Web Lock
-`webpod:snapshot-chunks` exclusively; whatever stores chunks and then the snapshot that refers to
-them holds it shared, so the sweep never sees chunks whose snapshot is not written yet. The FS
-Worker sweeps after `delete-snapshot`, a minute after `init` (`init.sweepChunksMs`) if no other
-pod holds the lock, and on `sweep-snapshot-chunks`; in the background it waits for its devices to
-be quiet before each pod and each 64 chunks, and stops when the pod stops or anything waits for the
-lock (a snapshot or import goes first; a later sweep finishes).
+A pod's snapshot deletion frees nothing in the shared store at once: a sweep (`SnapshotStore.gcShared`) deletes the chunks no pod's snapshot references, reading every pod's `index` and manifests (it deletes nothing if one cannot be read). It holds the Web Lock `webpod:snapshot-chunks` exclusively; whatever stores chunks and then the snapshot that refers to them holds it shared, so the sweep never sees chunks whose snapshot is not written yet. The FS Worker sweeps after `delete-snapshot`, a minute after `init` (`init.sweepChunksMs`) if no other pod holds the lock, and on `sweep-snapshot-chunks`; in the background it waits for its devices to be quiet before each pod and each 64 chunks, and stops when the pod stops or anything waits for the lock (a snapshot or import goes first; a later sweep finishes).
 
 ### Boot prefetch
 
-A cold boot reads its chunks one guest request at a time. A *boot profile* lets the FS Worker
-download them ahead of the guest instead:
+A cold boot reads its chunks one guest request at a time. A *boot profile* lets the FS Worker download them ahead of the guest instead:
 
-1. Boot once and ask the FS Worker for its trace (`{ type: "trace" }` -> `{ manifest, chunks }`):
-   the root image's manifest id and the chunk indices guest reads first touched, in order.
-2. `webpod-build prefetch root.erofs trace1.json [trace2.json...]` merges traces (order of first
-   use across all of them) into `root.erofs.prefetch.json`, checking they were recorded against
-   this exact image.
-3. Publish it next to the image. On `init` the FS Worker fetches `<imageUrl>.prefetch.json`
-   (or `init.prefetch`; `false` disables) and, if the manifest id matches, prefetches the chunks
-   in the background in batches of 8, so guest reads are never queued behind a long download.
+1. Boot once and ask the FS Worker for its trace (`{ type: "trace" }` -> `{ manifest, chunks }`): the root image's manifest id and the chunk indices guest reads first touched, in order.
+2. `webpod-build prefetch root.erofs trace1.json [trace2.json...]` merges traces (order of first use across all of them) into `root.erofs.prefetch.json`, checking they were recorded against this exact image.
+3. Publish it next to the image. On `init` the FS Worker fetches `<imageUrl>.prefetch.json` (or `init.prefetch`; `false` disables) and, if the manifest id matches, prefetches the chunks in the background in batches of 8, so guest reads are never queued behind a long download.
 
 ## Testing
 
- has browser self-tests for every backend, the lazy image, and pod volumes, plus a
-throughput benchmark. See its README.
+ has browser self-tests for every backend, the lazy image, and pod volumes, plus a throughput benchmark. See its README.

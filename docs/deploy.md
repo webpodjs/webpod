@@ -1,7 +1,6 @@
 # Deploying a webpod app
 
-A webpod app is static files: the page, the engine and Worker builds, pod images. What a host has
-to provide is a few headers and Range requests.
+A webpod app is static files: the page, the engine and Worker builds, pod images. What a host has to provide is a few headers and Range requests.
 
 ## Headers
 
@@ -12,10 +11,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-Use `require-corp`, not `credentialless`: Safari has no `credentialless`. Every subresource then
-needs to be same-origin, or CORS, or carry `Cross-Origin-Resource-Policy: cross-origin`; Workers
-and their scripts inherit the policy, so serve them with the same two headers. `vite dev` and
-`vite preview` already send them with `@webpodjs/vite-plugin`.
+Use `require-corp`, not `credentialless`: Safari has no `credentialless`. Every subresource then needs to be same-origin, or CORS, or carry `Cross-Origin-Resource-Policy: cross-origin`; Workers and their scripts inherit the policy, so serve them with the same two headers. `vite dev` and `vite preview` already send them with `@webpodjs/vite-plugin`.
 
 | Host | How |
 |---|---|
@@ -37,18 +33,11 @@ dist/webpod/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
 dist/webpod/images/<name>/ pod images, unless copy: { images: false }
 ```
 
-The service worker must stay at the app's root (its scope has to contain the page). `.wasm`
-must be served as `application/wasm` (streaming compilation).
+The service worker must stay at the app's root (its scope has to contain the page). `.wasm` must be served as `application/wasm` (streaming compilation).
 
 ## Images
 
-An image is `root.erofs` (the disk), `root.erofs.wpim` (its chunk manifest), optionally
-`root.erofs.wpz` (the same chunks deflate-compressed, about a third of the size, read instead when
-present), `root.erofs.prefetch.json` (boot profile) and `boot/` (a boot snapshot). The FS Worker
-reads the disk lazily with HTTP Range requests, verifies every chunk against the manifest and caches
-it in OPFS, so the host needs Range support (all static hosts and object stores have it) and
-nothing else. Images are large (node: 175 MB, 60 MB packed): host them once on a CDN rather than
-in every build, with CORS for the app's origin:
+An image is `root.erofs` (the disk), `root.erofs.wpim` (its chunk manifest), optionally `root.erofs.wpz` (the same chunks deflate-compressed, about a third of the size, read instead when present), `root.erofs.prefetch.json` (boot profile) and `boot/` (a boot snapshot). The FS Worker reads the disk lazily with HTTP Range requests, verifies every chunk against the manifest and caches it in OPFS, so the host needs Range support (all static hosts and object stores have it) and nothing else. Images are large (node: 175 MB, 60 MB packed): host them once on a CDN rather than in every build, with CORS for the app's origin:
 
 ```
 Access-Control-Allow-Origin: https://app.example
@@ -64,22 +53,11 @@ await bootPod({
 });
 ```
 
-Files are content-addressed through the manifest: cache them forever and publish a new image under
-a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) go next to the image
-in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img`
-as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the
-engine build: make them again with each new engine, and pass their URL with the image's
-(`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`). An image whose `build.json` has
-`shares` (`node-fast`: `["webpod-home", "webpod-tmp"]`, host processes' `$HOME` and `/tmp`) took its
-boot snapshot with those 9P devices: give them to its FS Worker (`init.shares`; `bootPod` does it), or
-the snapshot does not resume (the SDK says so in the log) and the pod boots cold.
+Files are content-addressed through the manifest: cache them forever and publish a new image under a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) go next to the image in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img` as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the engine build: make them again with each new engine, and pass their URL with the image's (`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`). An image whose `build.json` has `shares` (`node-fast`: `["webpod-home", "webpod-tmp"]`, host processes' `$HOME` and `/tmp`) took its boot snapshot with those 9P devices: give them to its FS Worker (`init.shares`; `bootPod` does it), or the snapshot does not resume (the SDK says so in the log) and the pod boots cold.
 
 ## Release assets
 
-Each release carries everything prebuilt, made for each other, in two GitHub releases with the tag `vX.Y.Z`:
-webpodjs/webpod's (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`) and
-[webpodjs/webpod-images](https://github.com/webpodjs/webpod-images)' (its `release.sh`), built from the first, whose
-engine its boot snapshots are bound to. Up to 0.3.2 webpodjs/webpod's release had the images too.
+Each release carries everything prebuilt, made for each other, in two GitHub releases with the tag `vX.Y.Z`: webpodjs/webpod's (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`) and [webpodjs/webpod-images](https://github.com/webpodjs/webpod-images)' (its `release.sh`), built from the first, whose engine its boot snapshots are bound to. Up to 0.3.2 webpodjs/webpod's release had the images too.
 
 | Asset | Release | What |
 |---|---|---|
@@ -101,37 +79,17 @@ tar --zstd -xf webpod-engine-qemu-wasm-$v.tar.zst -C webpod/engine
 tar --zstd -xf webpod-image-node-$v.tar.zst -C webpod/images/node
 ```
 
-Point `@webpodjs/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node:
-"webpod/images/node" } })`), or upload them to a CDN as described above: the engine with the
-page's headers (same origin, or CORS plus `Cross-Origin-Resource-Policy: cross-origin`), images
-with CORS and Range. Use the engine and the images of one version: a boot snapshot only resumes on
-the engine build it was made with (`images.json` names it); with another engine the first boot is
-a cold one. `docs/contributing/release.md` describes how a release is made.
+Point `@webpodjs/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node: "webpod/images/node" } })`), or upload them to a CDN as described above: the engine with the page's headers (same origin, or CORS plus `Cross-Origin-Resource-Policy: cross-origin`), images with CORS and Range. Use the engine and the images of one version: a boot snapshot only resumes on the engine build it was made with (`images.json` names it); with another engine the first boot is a cold one. `docs/contributing/release.md` describes how a release is made.
 
 ## Guest networking
 
-Out of the box the guest's HTTP(S) goes through the browser's `fetch()` (HTTPS is intercepted with
-the pod CA, which the agent installs in the guest's trust stores, so `curl`, npm, pip and git need
-no flags) and WebSocket upgrades through the browser's `WebSocket`. That only reaches servers that
-allow the app's origin (CORS). Requests carry the browser's `User-Agent`, not the guest tool's
-(`curl`, `pip`, ...): Chromium never sends a page-set one, and in Firefox and Safari it would make
-every request need a preflight; the CORS proxy route passes the guest's on. Everything is
-configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference:
-`packages/net-worker/README.md`).
+Out of the box the guest's HTTP(S) goes through the browser's `fetch()` (HTTPS is intercepted with the pod CA, which the agent installs in the guest's trust stores, so `curl`, npm, pip and git need no flags) and WebSocket upgrades through the browser's `WebSocket`. That only reaches servers that allow the app's origin (CORS). Requests carry the browser's `User-Agent`, not the guest tool's (`curl`, `pip`, ...): Chromium never sends a page-set one, and in Firefox and Safari it would make every request need a preflight; the CORS proxy route passes the guest's on. Everything is configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference: `packages/net-worker/README.md`).
 
-These requests come from the app's page, so they can also reach the app's own origin (same-origin:
-responses are readable without CORS; cookies are never sent), `localhost` and the user's local
-network, and they carry the app's `Origin`. WebSockets are not limited by CORS at all. There is no
-built-in filter yet: a pod that runs untrusted code should use `mode: "none"` with one route per
-host it may reach (webpod-examples' `agent-sandbox`), and services that trust the app's `Origin` should not
-rely on it alone.
+These requests come from the app's page, so they can also reach the app's own origin (same-origin: responses are readable without CORS; cookies are never sent), `localhost` and the user's local network, and they carry the app's `Origin`. WebSockets are not limited by CORS at all. There is no built-in filter yet: a pod that runs untrusted code should use `mode: "none"` with one route per host it may reach (webpod-examples' `agent-sandbox`), and services that trust the app's `Origin` should not rely on it alone.
 
 ### CORS proxy and relay
 
-For servers without CORS (package registries, git hosts, most APIs) deploy the CORS proxy; for raw
-TCP and UDP (databases, SSH, git over SSH, DNS to a chosen server) the L4 relay. Both take tokens
-issued by your backend for a user it has authenticated (`docs/design/relay-protocol.md`, "Issuing tokens"),
-so only your app's users can use them.
+For servers without CORS (package registries, git hosts, most APIs) deploy the CORS proxy; for raw TCP and UDP (databases, SSH, git over SSH, DNS to a chosen server) the L4 relay. Both take tokens issued by your backend for a user it has authenticated (`docs/design/relay-protocol.md`, "Issuing tokens"), so only your app's users can use them.
 
 | Deployment | How |
 |---|---|
@@ -139,9 +97,7 @@ so only your app's users can use them.
 | Self-hosted relay | `webpod-relay serve --listen 0.0.0.0:8790 --secret-env WEBPOD_RELAY_SECRET` (`crates/webpod-relay`, `Dockerfile` there) behind a TLS terminator for `wss://`; TCP and UDP |
 | Self-hosted CORS proxy | `webpod-cors-proxy --listen 0.0.0.0:8791 --secret-env WEBPOD_CORS_SECRET --allow-origin https://app.example` (`crates/webpod-cors-proxy`) |
 
-Both refuse private, loopback, link-local and metadata addresses after DNS resolution (SSRF;
-`docs/design/relay-protocol.md` §5). `--allow-private` lifts that for a development machine only; a
-token's `allow` claim narrows what one user may reach.
+Both refuse private, loopback, link-local and metadata addresses after DNS resolution (SSRF; `docs/design/relay-protocol.md` §5). `--allow-private` lifts that for a development machine only; a token's `allow` claim narrows what one user may reach.
 
 ```js
 await bootPod({
@@ -158,77 +114,27 @@ await bootPod({
 });
 ```
 
-npm and pip work without a proxy for public packages: by default the npm and PyPI registries
-(`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`) go through
-`fetch()` with `stripHeaders: "non-safelisted"`, which sends only CORS-safelisted request headers.
-These registries answer simple requests with `Access-Control-Allow-Origin: *` but refuse the
-preflights that the package managers' own headers (`npm-session`, `Cache-Control`, ...) would
-trigger. Every other header is dropped, `Authorization` included: for private packages or `npm
-publish` route the registry through the CORS proxy (`{ host: "registry.npmjs.org", via:
-"cors-proxy" }`; your routes come first). Other origins that refuse preflights can get the same
-option on a `via: "fetch"` route.
+npm and pip work without a proxy for public packages: by default the npm and PyPI registries (`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`) go through `fetch()` with `stripHeaders: "non-safelisted"`, which sends only CORS-safelisted request headers. These registries answer simple requests with `Access-Control-Allow-Origin: *` but refuse the preflights that the package managers' own headers (`npm-session`, `Cache-Control`, ...) would trigger. Every other header is dropped, `Authorization` included: for private packages or `npm publish` route the registry through the CORS proxy (`{ host: "registry.npmjs.org", via: "cors-proxy" }`; your routes come first). Other origins that refuse preflights can get the same option on a `via: "fetch"` route.
 
-With a relay, raw TCP and UDP use it by default (`ssh`, `psql`, `nc`); DNS stays with the pod (fake
-IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode: "none"` turns the
-defaults off: only the routes' hosts are reachable, which suits sandboxes for untrusted code.
+With a relay, raw TCP and UDP use it by default (`ssh`, `psql`, `nc`); DNS stays with the pod (fake IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode: "none"` turns the defaults off: only the routes' hosts are reachable, which suits sandboxes for untrusted code.
 
-With a relay the pod also has the DNS records other than A and AAAA (SRV, TXT, MX, CAA,...: a
-`mongodb+srv://` connection string, `dig -t txt`, `dns.resolveSrv` in host processes): the gateway
-asks `network.dns.upstream` (default `9.9.9.9:53`, Quad9) for them over DNS over TCP through the
-relay and caches the answers (their TTL, at most 5 minutes; no data at most 1 minute). A and AAAA
-records stay the pod's own (fake IPs), taken out of the answers. The relay's destination policy must
-allow the upstream on port 53 (`webpod-relay` and the Cloudflare relay do by default; a token's
-`allow` list must include it, `docs/design/relay-protocol.md` §5); if it refuses, the queries fail at once
-(SERVFAIL; ESERVFAIL in host processes, with the reason under `WEBPOD_NODE_TRACE=1`). It follows the
-routes, as the TCP connection to the upstream it is: a rule that denies it (`{ host: "9.9.9.9", via:
-"deny" }`, a `*` one), or `mode: "none"` without a route that sends it to the relay, turns it off.
-Privacy: the
-names asked go to the relay's operator and to the upstream resolver, which sees the relay's address,
-not the user's. `network.dns: false` keeps them in the pod (no such records, as without a relay).
+With a relay the pod also has the DNS records other than A and AAAA (SRV, TXT, MX, CAA,...: a `mongodb+srv://` connection string, `dig -t txt`, `dns.resolveSrv` in host processes): the gateway asks `network.dns.upstream` (default `9.9.9.9:53`, Quad9) for them over DNS over TCP through the relay and caches the answers (their TTL, at most 5 minutes; no data at most 1 minute). A and AAAA records stay the pod's own (fake IPs), taken out of the answers. The relay's destination policy must allow the upstream on port 53 (`webpod-relay` and the Cloudflare relay do by default; a token's `allow` list must include it, `docs/design/relay-protocol.md` §5); if it refuses, the queries fail at once (SERVFAIL; ESERVFAIL in host processes, with the reason under `WEBPOD_NODE_TRACE=1`). It follows the routes, as the TCP connection to the upstream it is: a rule that denies it (`{ host: "9.9.9.9", via: "deny" }`, a `*` one), or `mode: "none"` without a route that sends it to the relay, turns it off. Privacy: the names asked go to the relay's operator and to the upstream resolver, which sees the relay's address, not the user's. `network.dns: false` keeps them in the pod (no such records, as without a relay).
 
-TLS tunnelled end to end (`protocol: "tls", via: "relay"`) is verified against the guest's public
-roots, not the pod CA. OpenSSL clients find them in `/etc/webpod/certs` through `SSL_CERT_DIR`,
-which the agent sets once it has indexed the system bundle (`SSL_CERT_FILE` names only the pod CA, so
-that each start parses one certificate instead of the whole bundle, about 1.7 s under emulation). A
-client that reads `SSL_CERT_FILE` but not `SSL_CERT_DIR` trusts only the pod CA and fails on such a
-route: give it the full bundle (`/etc/ssl/certs/ca-certificates.crt` on Debian and Alpine).
+TLS tunnelled end to end (`protocol: "tls", via: "relay"`) is verified against the guest's public roots, not the pod CA. OpenSSL clients find them in `/etc/webpod/certs` through `SSL_CERT_DIR`, which the agent sets once it has indexed the system bundle (`SSL_CERT_FILE` names only the pod CA, so that each start parses one certificate instead of the whole bundle, about 1.7 s under emulation). A client that reads `SSL_CERT_FILE` but not `SSL_CERT_DIR` trusts only the pod CA and fails on such a route: give it the full bundle (`/etc/ssl/certs/ca-certificates.crt` on Debian and Alpine).
 
-For development run the relay on your machine (`cargo run -p webpod-relay -- serve --listen
-127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpodjs/vite-plugin`'s `devRelay` the dev
-server signs the tokens (`bootPod({ network: { relay: devRelay } })`, webpod-examples' `agent-sandbox`),
-else issue them with `webpod-relay token --secret-env WEBPOD_RELAY_SECRET --sub dev`. Never ship a
-token or a secret in a built page.
+For development run the relay on your machine (`cargo run -p webpod-relay -- serve --listen 127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpodjs/vite-plugin`'s `devRelay` the dev server signs the tokens (`bootPod({ network: { relay: devRelay } })`, webpod-examples' `agent-sandbox`), else issue them with `webpod-relay token --secret-env WEBPOD_RELAY_SECRET --sub dev`. Never ship a token or a secret in a built page.
 
 ### Pods talking to each other
 
-Pods of one page with the same `network.lan` reach each other by host name over any protocol
-(`psql -h db`, `curl http://api:8000`), each on a stable address derived from its `hostname`. `lan: { name,
-allow: ["db:5432"] }` limits what a pod may open, e.g. an agent's pod that may only reach one
-service. Nothing leaves the page for this traffic.
+Pods of one page with the same `network.lan` reach each other by host name over any protocol (`psql -h db`, `curl http://api:8000`), each on a stable address derived from its `hostname`. `lan: { name, allow: ["db:5432"] }` limits what a pod may open, e.g. an agent's pod that may only reach one service. Nothing leaves the page for this traffic.
 
 ## Previews and isolation
 
-Previews (`pod.net.expose`, `<PodPreview>`) are pages the guest serves, shown in an iframe. Where
-they run decides what they can reach.
+Previews (`pod.net.expose`, `<PodPreview>`) are pages the guest serves, shown in an iframe. Where they run decides what they can reach.
 
-**By default** (from 0.2.0 on) they run on the SDK's own preview origins: `relay` defaults to
-`Pod.defaultPreviewRelay`, `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`
-(`DEFAULT_PREVIEW_RELAY`, webpodjs/webpod-sandbox), an origin per preview on a site of its own that any
-app may embed, as described next; from 0.3.0 the preview is that origin's root. Set
-`Pod.defaultPreviewRelay` (or `relay`) to a preview origin of your own, or to `false` for previews on
-the app's origin. Unreleased builds of the SDK (`VERSION` 0.0.0, which webpodsandbox.top does not
-serve) default to the app's origin.
+**By default** (from 0.2.0 on) they run on the SDK's own preview origins: `relay` defaults to `Pod.defaultPreviewRelay`, `https://{id}.webpodsandbox.top/v<version>/preview-relay.html` (`DEFAULT_PREVIEW_RELAY`, webpodjs/webpod-sandbox), an origin per preview on a site of its own that any app may embed, as described next; from 0.3.0 the preview is that origin's root. Set `Pod.defaultPreviewRelay` (or `relay`) to a preview origin of your own, or to `false` for previews on the app's origin. Unreleased builds of the SDK (`VERSION` 0.0.0, which webpodsandbox.top does not serve) default to the app's origin.
 
-**On a preview origin of their own** (`pod.net.expose(port, { relay })`, or the vite plugin's
-`previewOrigin`). The app embeds that origin's relay page in a hidden iframe and hands it a
-`MessagePort`; the relay registers the preview origin's own service worker, which passes preview
-requests back to the app over the port, and the app's net Worker serves them from the pod. On an
-origin per preview (`{id}` in the relay's host name, as in the default) a preview is that origin's
-root, `https://<id>.webpodsandbox.top/`; on a preview origin that previews share, it is
-`<preview origin>/__webpod/<podId>/<port>/` ("Paths in a preview" below). The guest's pages run on
-the preview origin, so they cannot reach the app's DOM, pods or tokens, nor its storage (OPFS holds
-the pod disks and each pod's interception CA). The relay only accepts the app origins listed in its
-`webpod-preview.json`, and the app only opens ports of pods it registered with that relay.
+**On a preview origin of their own** (`pod.net.expose(port, { relay })`, or the vite plugin's `previewOrigin`). The app embeds that origin's relay page in a hidden iframe and hands it a `MessagePort`; the relay registers the preview origin's own service worker, which passes preview requests back to the app over the port, and the app's net Worker serves them from the pod. On an origin per preview (`{id}` in the relay's host name, as in the default) a preview is that origin's root, `https://<id>.webpodsandbox.top/`; on a preview origin that previews share, it is `<preview origin>/__webpod/<podId>/<port>/` ("Paths in a preview" below). The guest's pages run on the preview origin, so they cannot reach the app's DOM, pods or tokens, nor its storage (OPFS holds the pod disks and each pod's interception CA). The relay only accepts the app origins listed in its `webpod-preview.json`, and the app only opens ports of pods it registered with that relay.
 
 A preview origin is a static host serving one directory:
 
@@ -237,111 +143,38 @@ A preview origin is a static host serving one directory:
 | `preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js` | from `@webpodjs/sdk/dist` |
 | `webpod-preview.json` | `{ "hosts": ["https://app.example.com"] }`: the app origins that may use it |
 
-with these headers on every file: `Cross-Origin-Embedder-Policy: require-corp` and
-`Cross-Origin-Resource-Policy: cross-origin` (a cross-origin isolated app embeds it), and
-`Content-Security-Policy: frame-ancestors https://app.example.com` (the same origins). When the files
-are not at the origin's root, `preview-serviceworker.js` also needs `Service-Worker-Allowed: /`: on an
-origin per preview the relay registers the worker for the whole origin, to serve the preview at its
-root (without the header the worker stays in the files' directory and previews keep the prefix, with
-a warning in the console). `vite build` with `previewOrigin: { url, hosts }` writes that directory
-(`dist-preview/`, with a `_headers` file for Netlify and Cloudflare Pages); the app then uses
-`relay: "<url>preview-relay.html"`.
+with these headers on every file: `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: cross-origin` (a cross-origin isolated app embeds it), and `Content-Security-Policy: frame-ancestors https://app.example.com` (the same origins). When the files are not at the origin's root, `preview-serviceworker.js` also needs `Service-Worker-Allowed: /`: on an origin per preview the relay registers the worker for the whole origin, to serve the preview at its root (without the header the worker stays in the files' directory and previews keep the prefix, with a warning in the console). `vite build` with `previewOrigin: { url, hosts }` writes that directory (`dist-preview/`, with a `_headers` file for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay.html"`.
 
-- **Use another site**, a host name under another registrable domain (`example-usercontent.com`
-  for `app.example.com`), not a subdomain of the app's: subdomains share cookies set for the parent
-  domain and count as same-site.
-- **An origin per preview**: put `{id}` in the relay URL
-  (`https://{id}.preview.example-usercontent.com/preview-relay.html`) and serve the same files on
-  every subdomain (wildcard DNS and certificate). The SDK replaces `{id}` with a random id per pod
-  and port, kept in the app origin's localStorage (the same preview gets the same origin after a
-  reload). Each preview origin then serves one pod: the app opens ports of that pod only, so one
-  pod's pages cannot reach another pod or its previews. Nobody else knows these names, and
-  browsers partition the frames' service workers by the embedding site, so a domain shared by many
-  apps can admit any of them (`{ "hosts": ["*"] }`, `frame-ancestors *`). With the domain on the
-  Public Suffix List, the previews' cookies stay apart too.
-- **Without `{id}`, one preview origin serves all of the app's pods**: a page any pod serves can
-  reach every port of every pod previewed on that origin (through the relay frame, which is
-  same-origin with it), script their previews and answer for them in the shared service worker.
-- A guest's page is same-origin with its own relay frame either way: it can unregister that
-  origin's service worker, which breaks its own preview only.
-- `<PodPreview>` sandboxes previews on a preview origin (`PREVIEW_SANDBOX` of `@webpodjs/react`:
-  scripts, same origin, forms, modals, popups, downloads, but no top-level navigation), so a
-  guest's page cannot navigate the app's page away; the SDK's relay frame gets
-  `allow-scripts allow-same-origin` only. Frames of your own can use the same `sandbox`.
-- **Frames only**: browsers partition the service workers of embedded cross-site frames by the
-  top-level site, so preview URLs work in the app's frames, not opened in a tab of their own.
-- **Development**: `vite dev` and `vite preview` with `previewOrigin: true` serve it on the next
-  port of the same host (`http://localhost:5174` for an app on `:5173`). Another origin, so the
-  guest's pages cannot reach the app's DOM or storage, but the same site: cookies are shared across
-  ports. All previews share that origin, so they are under the prefix.
+- **Use another site**, a host name under another registrable domain (`example-usercontent.com` for `app.example.com`), not a subdomain of the app's: subdomains share cookies set for the parent domain and count as same-site.
+- **An origin per preview**: put `{id}` in the relay URL (`https://{id}.preview.example-usercontent.com/preview-relay.html`) and serve the same files on every subdomain (wildcard DNS and certificate). The SDK replaces `{id}` with a random id per pod and port, kept in the app origin's localStorage (the same preview gets the same origin after a reload). Each preview origin then serves one pod: the app opens ports of that pod only, so one pod's pages cannot reach another pod or its previews. Nobody else knows these names, and browsers partition the frames' service workers by the embedding site, so a domain shared by many apps can admit any of them (`{ "hosts": ["*"] }`, `frame-ancestors *`). With the domain on the Public Suffix List, the previews' cookies stay apart too.
+- **Without `{id}`, one preview origin serves all of the app's pods**: a page any pod serves can reach every port of every pod previewed on that origin (through the relay frame, which is same-origin with it), script their previews and answer for them in the shared service worker.
+- A guest's page is same-origin with its own relay frame either way: it can unregister that origin's service worker, which breaks its own preview only.
+- `<PodPreview>` sandboxes previews on a preview origin (`PREVIEW_SANDBOX` of `@webpodjs/react`: scripts, same origin, forms, modals, popups, downloads, but no top-level navigation), so a guest's page cannot navigate the app's page away; the SDK's relay frame gets `allow-scripts allow-same-origin` only. Frames of your own can use the same `sandbox`.
+- **Frames only**: browsers partition the service workers of embedded cross-site frames by the top-level site, so preview URLs work in the app's frames, not opened in a tab of their own.
+- **Development**: `vite dev` and `vite preview` with `previewOrigin: true` serve it on the next port of the same host (`http://localhost:5174` for an app on `:5173`). Another origin, so the guest's pages cannot reach the app's DOM or storage, but the same site: cookies are shared across ports. All previews share that origin, so they are under the prefix.
 
 ### Paths in a preview
 
-The guest's server sees the paths it serves wherever the preview runs. What its pages see in
-`location` depends on where that is:
+The guest's server sees the paths it serves wherever the preview runs. What its pages see in `location` depends on where that is:
 
-- **The root of an origin per preview** (from 0.3.0; a relay with `{id}` in its host name, so the
-  default too): `location.pathname` is the guest's path, as when its server is opened directly.
-  Client-side routers (react-router, vue-router, Next.js, SvelteKit) match it, reloads and deep
-  links work, and a page's `Path=/` cookie covers that preview only. Every path is the guest's but
-  `/__webpod/` (`/__webpod/<podId>/<port>/` for the pod's other ports, and the WebSocket shim) and
-  the relay's four file names (`preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js`,
-  `webpod-preview.json`) in any directory, so that another SDK version's relay loads there too.
-- **Under a prefix**: on a preview origin that previews share (no `{id}` in the host name, as
-  `previewOrigin: true` under `vite dev`) and on the app's origin (`relay: false`), a preview is
-  `<scope>__webpod/<podId>/<port>/`. The service worker strips the prefix before the guest sees the
-  path, but `location.pathname` keeps it, so a client-side router sees a path it has no route for
-  (the app's 404 page, or a hydration mismatch after server rendering) unless it is given the
-  prefix as its base: a single-page app's `createBrowserRouter(routes, { basename })` or
-  vue-router's `createWebHistory(base)`, with
-  `location.pathname.match(/^.*\/__webpod\/[^/]+\/\d+/)?.[0]`. Server-rendering frameworks
-  (react-router's framework mode, Next.js, Nuxt) render with a base of their own, which does not
-  know the prefix: show them on an origin per preview.
-- **Cookies**: previews on a preview origin are cross-site frames of the app, so their pages'
-  cookies follow the browser's third-party cookie policy (Firefox keeps them partitioned by the
-  app's site, Chromium only `Partitioned` ones, Safari none). A guest's `Set-Cookie` never reaches
-  the browser (a service worker's response cannot set cookies), nor the browser's cookies the guest.
-- **Header bytes**: a response's header values and reason phrase reach the preview's page as the guest
-  sent them, one char per byte, as a browser's `fetch()` has them (raw UTF-8 such as a
-  `Content-Disposition`'s `filename="..."`, latin1), and a page's request header values reach the guest
-  as their bytes. Chromium's service worker converts what goes through it: in a Chromium preview
-  such a value or status text comes as its chars' UTF-8 (a byte from 0x80 as two), and a request
-  header's bytes reach the worker decoded as UTF-8 (nothing when they are not UTF-8). `pod.fetch`, and
-  Firefox's and Safari's previews, have the bytes.
+- **The root of an origin per preview** (from 0.3.0; a relay with `{id}` in its host name, so the default too): `location.pathname` is the guest's path, as when its server is opened directly. Client-side routers (react-router, vue-router, Next.js, SvelteKit) match it, reloads and deep links work, and a page's `Path=/` cookie covers that preview only. Every path is the guest's but `/__webpod/` (`/__webpod/<podId>/<port>/` for the pod's other ports, and the WebSocket shim) and the relay's four file names (`preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js`, `webpod-preview.json`) in any directory, so that another SDK version's relay loads there too.
+- **Under a prefix**: on a preview origin that previews share (no `{id}` in the host name, as `previewOrigin: true` under `vite dev`) and on the app's origin (`relay: false`), a preview is `<scope>__webpod/<podId>/<port>/`. The service worker strips the prefix before the guest sees the path, but `location.pathname` keeps it, so a client-side router sees a path it has no route for (the app's 404 page, or a hydration mismatch after server rendering) unless it is given the prefix as its base: a single-page app's `createBrowserRouter(routes, { basename })` or vue-router's `createWebHistory(base)`, with `location.pathname.match(/^.*\/__webpod\/[^/]+\/\d+/)?.[0]`. Server-rendering frameworks (react-router's framework mode, Next.js, Nuxt) render with a base of their own, which does not know the prefix: show them on an origin per preview.
+- **Cookies**: previews on a preview origin are cross-site frames of the app, so their pages' cookies follow the browser's third-party cookie policy (Firefox keeps them partitioned by the app's site, Chromium only `Partitioned` ones, Safari none). A guest's `Set-Cookie` never reaches the browser (a service worker's response cannot set cookies), nor the browser's cookies the guest.
+- **Header bytes**: a response's header values and reason phrase reach the preview's page as the guest sent them, one char per byte, as a browser's `fetch()` has them (raw UTF-8 such as a `Content-Disposition`'s `filename="..."`, latin1), and a page's request header values reach the guest as their bytes. Chromium's service worker converts what goes through it: in a Chromium preview such a value or status text comes as its chars' UTF-8 (a byte from 0x80 as two), and a request header's bytes reach the worker decoded as UTF-8 (nothing when they are not UTF-8). `pod.fetch`, and Firefox's and Safari's previews, have the bytes.
 
-**On the app's origin** (`relay: false`; before 0.2.0 the default): the preview service worker serves previews
-under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`.
-Whatever the guest serves there, HTML and scripts included, runs as the app:
+**On the app's origin** (`relay: false`; before 0.2.0 the default): the preview service worker serves previews under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`. Whatever the guest serves there, HTML and scripts included, runs as the app:
 
-- it can reach the app through `window.parent`: its DOM, its pods (`pod.exec`, files) and the
-  `getToken` callbacks of relays and CORS proxies;
-- it can read and write the origin's cookies, localStorage, IndexedDB and OPFS: pod disks,
-  workspaces, and each pod's interception CA (certificate and private key, `webpod-net/*.ca.pem`);
+- it can reach the app through `window.parent`: its DOM, its pods (`pod.exec`, files) and the `getToken` callbacks of relays and CORS proxies;
+- it can read and write the origin's cookies, localStorage, IndexedDB and OPFS: pod disks, workspaces, and each pod's interception CA (certificate and private key, `webpod-net/*.ca.pem`);
 - it can register as the owner of another pod's previews in the service worker.
 
-So such a preview is as trusted as the app itself. Running untrusted code in a pod is fine (it
-stays in the guest, and `pod.fetch` or `pod.exec` only hand bytes to the page), but showing what it
-serves in a preview on the app's origin is not. An app that previews untrusted code (an agent's web
-server, a user's project) should use a preview origin; whatever previews it shows, issue relay and
-CORS proxy tokens with narrow `allow` lists and short lifetimes.
+So such a preview is as trusted as the app itself. Running untrusted code in a pod is fine (it stays in the guest, and `pod.fetch` or `pod.exec` only hand bytes to the page), but showing what it serves in a preview on the app's origin is not. An app that previews untrusted code (an agent's web server, a user's project) should use a preview origin; whatever previews it shows, issue relay and CORS proxy tokens with narrow `allow` lists and short lifetimes.
 
 ## Execution origin
 
-`Pod.boot({ executionOrigin })` runs the pod in another place than the app's page: a hidden,
-cross-origin and cross-origin isolated iframe on a site of its own (the execution origin, the SDK's
-`exec-frame.html`). The engine, the FS and net Workers and the guest agent connection all run
-there: the engine and the FS Worker share memory, and memory cannot be shared across origins. The
-app's page keeps a `Pod` with the same API, which forwards each call over one `MessagePort` (the
-control channel); hot paths (9P, the disks' rings, the console and agent channels) stay inside the
-frame. Previews and `pod.fetch` are unchanged: the app hands their ports to the frame's net Worker.
+`Pod.boot({ executionOrigin })` runs the pod in another place than the app's page: a hidden, cross-origin and cross-origin isolated iframe on a site of its own (the execution origin, the SDK's `exec-frame.html`). The engine, the FS and net Workers and the guest agent connection all run there: the engine and the FS Worker share memory, and memory cannot be shared across origins. The app's page keeps a `Pod` with the same API, which forwards each call over one `MessagePort` (the control channel); hot paths (9P, the disks' rings, the console and agent channels) stay inside the frame. Previews and `pod.fetch` are unchanged: the app hands their ports to the frame's net Worker.
 
-What it buys: whatever runs in the pod's place (the SDK's Workers, host processes with the code
-npm installs) has the execution origin's privileges, not the app's. It cannot read the app's OPFS,
-IndexedDB, Cache Storage, cookies or DOM, nor reach its BroadcastChannels; the app's cookies do not
-go with its requests; the app accepts nothing from it but answers on the control channel. The
-guest may not reach the app's origin either: the frame adds a `deny` route for it after the app's
-own `network.routes` (route it explicitly to allow it). And the app's own CSP no longer needs
-`'wasm-unsafe-eval'`: no wasm is compiled in its page.
+What it buys: whatever runs in the pod's place (the SDK's Workers, host processes with the code npm installs) has the execution origin's privileges, not the app's. It cannot read the app's OPFS, IndexedDB, Cache Storage, cookies or DOM, nor reach its BroadcastChannels; the app's cookies do not go with its requests; the app accepts nothing from it but answers on the control channel. The guest may not reach the app's origin either: the frame adds a `deny` route for it after the app's own `network.routes` (route it explicitly to allow it). And the app's own CSP no longer needs `'wasm-unsafe-eval'`: no wasm is compiled in its page.
 
 ```js
 const pod = await Pod.boot({
@@ -358,41 +191,16 @@ const pod = await Pod.boot({
 });
 ```
 
-- **Functions cannot cross origins.** `engine.fs` and `engine.net` are given as data
-  (`{ url, init, options }`, `{ url, options }`; top-level boots take them too). The callbacks
-  `engine.onLog`, `engine.onConsole`, the Workers' `options.onLog` and `network.relay.getToken`
-  stay in the app and are called over the control channel. Any other function
-  (`createWorker`, `loadManifest`, an `fsWorker()` attachment, `prepared`, `blocks`, `mounts`, a
-  custom `backend`) is refused with `UNSUPPORTED` and what to pass instead.
-- **URLs** are resolved in the execution origin (by its page; image URLs by the FS Worker, against
-  its script's URL): Worker scripts must be the execution origin's (Workers are same-origin with
-  their page). Images and boot snapshots may be on a CDN with CORS
-  and `Cross-Origin-Resource-Policy: cross-origin`; the frame's CSP must then list them in
-  `connect-src` (boot.json is fetched by the page, the image chunks by the FS Worker).
-- `pod.backend` is a `RemoteBackend`: `config`, `agent`, `bootedFrom`, `storage`, `timeline`
-  (`refreshTimeline()`), `snapshots`, `snapshotMemory()`, `caCertificate()`, `exited`, and `host`
-  as a copy of what the engine was booted with (`boot`, `devices`, `manifest`): the `PodHost`
-  itself lives in the frame.
-- **One frame per `executionOrigin` URL**, shared by the pods booted with it and removed with the
-  last one. Pods on one LAN (`network.lan`) must share it: a pod in another place than the LAN's
-  other pods is refused (`EINVAL`).
-- **A frame that stops answering** (crashed, out of memory, navigated away) fails its pods: their
-  calls and streams reject with `ENGINE_UNAVAILABLE` after 20 s without an answer (visible time:
-  a hidden page does not count).
-- **The page going away** (reload, close): the frame gets `pagehide` too and the FS Worker flushes
-  there, as on a top-level page.
+- **Functions cannot cross origins.** `engine.fs` and `engine.net` are given as data (`{ url, init, options }`, `{ url, options }`; top-level boots take them too). The callbacks `engine.onLog`, `engine.onConsole`, the Workers' `options.onLog` and `network.relay.getToken` stay in the app and are called over the control channel. Any other function (`createWorker`, `loadManifest`, an `fsWorker()` attachment, `prepared`, `blocks`, `mounts`, a custom `backend`) is refused with `UNSUPPORTED` and what to pass instead.
+- **URLs** are resolved in the execution origin (by its page; image URLs by the FS Worker, against its script's URL): Worker scripts must be the execution origin's (Workers are same-origin with their page). Images and boot snapshots may be on a CDN with CORS and `Cross-Origin-Resource-Policy: cross-origin`; the frame's CSP must then list them in `connect-src` (boot.json is fetched by the page, the image chunks by the FS Worker).
+- `pod.backend` is a `RemoteBackend`: `config`, `agent`, `bootedFrom`, `storage`, `timeline` (`refreshTimeline()`), `snapshots`, `snapshotMemory()`, `caCertificate()`, `exited`, and `host` as a copy of what the engine was booted with (`boot`, `devices`, `manifest`): the `PodHost` itself lives in the frame.
+- **One frame per `executionOrigin` URL**, shared by the pods booted with it and removed with the last one. Pods on one LAN (`network.lan`) must share it: a pod in another place than the LAN's other pods is refused (`EINVAL`).
+- **A frame that stops answering** (crashed, out of memory, navigated away) fails its pods: their calls and streams reject with `ENGINE_UNAVAILABLE` after 20 s without an answer (visible time: a hidden page does not count).
+- **The page going away** (reload, close): the frame gets `pagehide` too and the FS Worker flushes there, as on a top-level page.
 
 ### Host processes
 
-Host node processes (`hostExec`, experimental) run the code npm installs, install scripts
-included, in browser Workers: in the app's page they would have its privileges (its OPFS and
-IndexedDB, same-origin requests with its cookies). So **a pod with `hostExec.node` runs in an
-execution origin unless `executionOrigin` says otherwise**: by default the SDK's own,
-`Pod.defaultExecutionOrigin` (`https://webpodexec.top/webpod/v<SDK version>/sdk/exec-frame.html`,
-webpodjs/webpod-exec: per SDK version its `sdk/`, `engine/`, `fs-worker/`, `net-worker/`,
-`host-exec/` and the built-in images under `images/<name>/`, for any app), or one of yours.
-`executionOrigin: false` runs them in the app's page: **only for code you trust**. Pods without
-`hostExec.node` are not affected.
+Host node processes (`hostExec`, experimental) run the code npm installs, install scripts included, in browser Workers: in the app's page they would have its privileges (its OPFS and IndexedDB, same-origin requests with its cookies). So **a pod with `hostExec.node` runs in an execution origin unless `executionOrigin` says otherwise**: by default the SDK's own, `Pod.defaultExecutionOrigin` (`https://webpodexec.top/webpod/v<SDK version>/sdk/exec-frame.html`, webpodjs/webpod-exec: per SDK version its `sdk/`, `engine/`, `fs-worker/`, `net-worker/`, `host-exec/` and the built-in images under `images/<name>/`, for any app), or one of yours. `executionOrigin: false` runs them in the app's page: **only for code you trust**. Pods without `hostExec.node` are not affected.
 
 ```js
 const pod = await Pod.boot({
@@ -406,43 +214,17 @@ const pod = await Pod.boot({
 });
 ```
 
-With `node-fast`, add its host shares to `init` (`shares: ["webpod-home", "webpod-tmp"]`, its build.json's):
-host processes then have a writable `$HOME` and `/tmp`, which the guest mounts too (packages/fs-worker/README.md
-"Host shares"), and its boot snapshot resumes.
+With `node-fast`, add its host shares to `init` (`shares: ["webpod-home", "webpod-tmp"]`, its build.json's): host processes then have a writable `$HOME` and `/tmp`, which the guest mounts too (packages/fs-worker/README.md "Host shares"), and its boot snapshot resumes.
 
-- The controller runs in the frame, next to the FS and net Workers: the host Workers and their
-  pool, node's lib (`node-lib.json`, fetched once by the frame's page and shared, as the Workers
-  may not fetch), the compiled wasm Modules, and the npm wasm cache in the workspace.
-  `pod.hostExec` in the app is its proxy: `status` comes with the boot, `enabled` and the
-  `fallback` events go over the control channel, `PodProcess.runner` is known at the spawn.
-- `hostExec` crosses as data: `workerUrl`, `tree` (a URL or an `ArrayBuffer`, not a
-  `SharedArrayBuffer`) and `sources` are resolved by the frame's page; `onLog` stays in the app;
-  `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`). The Worker defaults
-  to the execution origin's `host-exec/worker.js`, npm's tree to its `host-exec/tree.bin` (the
-  release's `webpod-npm-tree-<version>.bin`; without one, node runs there and npm does not).
-- Their sockets go through the frame's net Worker, under its routes and the `deny` route for the
-  app: npm reaches the registry, not the app.
-- They do no TLS themselves: their HTTPS goes out through the browser's `fetch()` (the browser
-  checks the certificate), and TLS that would cross the network as TLS bytes (a relay route) is
-  refused. Their TLS servers (`https`, vite's `--https`) take plaintext: what connects to them
-  comes from inside the browser (previews, `pod.fetch`, the guest, other host processes), never from
-  the network, so the app's and the preview origin's HTTPS is what protects it. A host process's TLS
-  to the pod's localhost is plaintext only to such a server; to any other server there (a proxy, a
-  tunnel) it is refused (`docs/host-exec.md`, "Security").
-- The default execution origin of a version answers only once that version is deployed
-  (`docs/contributing/release.md`): before, a boot fails with `ENGINE_UNAVAILABLE` (the frame did not answer).
+- The controller runs in the frame, next to the FS and net Workers: the host Workers and their pool, node's lib (`node-lib.json`, fetched once by the frame's page and shared, as the Workers may not fetch), the compiled wasm Modules, and the npm wasm cache in the workspace. `pod.hostExec` in the app is its proxy: `status` comes with the boot, `enabled` and the `fallback` events go over the control channel, `PodProcess.runner` is known at the spawn.
+- `hostExec` crosses as data: `workerUrl`, `tree` (a URL or an `ArrayBuffer`, not a `SharedArrayBuffer`) and `sources` are resolved by the frame's page; `onLog` stays in the app; `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`). The Worker defaults to the execution origin's `host-exec/worker.js`, npm's tree to its `host-exec/tree.bin` (the release's `webpod-npm-tree-<version>.bin`; without one, node runs there and npm does not).
+- Their sockets go through the frame's net Worker, under its routes and the `deny` route for the app: npm reaches the registry, not the app.
+- They do no TLS themselves: their HTTPS goes out through the browser's `fetch()` (the browser checks the certificate), and TLS that would cross the network as TLS bytes (a relay route) is refused. Their TLS servers (`https`, vite's `--https`) take plaintext: what connects to them comes from inside the browser (previews, `pod.fetch`, the guest, other host processes), never from the network, so the app's and the preview origin's HTTPS is what protects it. A host process's TLS to the pod's localhost is plaintext only to such a server; to any other server there (a proxy, a tunnel) it is refused (`docs/host-exec.md`, "Security").
+- The default execution origin of a version answers only once that version is deployed (`docs/contributing/release.md`): before, a boot fails with `ENGINE_UNAVAILABLE` (the frame did not answer).
 
 ### Hosting it
 
-A static host on **another site** than the app (another registrable domain: not a subdomain, which
-shares the app's cookies and counts as same-site; the SDK refuses an execution origin on the app's
-site, and warns when it cannot tell, such as two names under `co.uk`). It serves the SDK's
-`dist/` (as `sdk/`, with `exec-frame.html`), the engine, the FS and net Workers and the images,
-host-exec's `dist/` as a whole (as `host-exec/`: besides `worker.js` and `host-node.js`, the files the frame
-fetches for its Workers, `node-lib.json`, the wasm builds and host-node.js's chunks `host-node-*.js`, which
-`host-node-chunks.json` lists; a missing chunk is a warning naming it and its URL, and the process that needed it
-falls back to the guest), and `sdk/webpod-exec.json` listing the app origins that may attach
-(`{ "hosts": ["https://app.example.com"] }`; the frame refuses others). Headers:
+A static host on **another site** than the app (another registrable domain: not a subdomain, which shares the app's cookies and counts as same-site; the SDK refuses an execution origin on the app's site, and warns when it cannot tell, such as two names under `co.uk`). It serves the SDK's `dist/` (as `sdk/`, with `exec-frame.html`), the engine, the FS and net Workers and the images, host-exec's `dist/` as a whole (as `host-exec/`: besides `worker.js` and `host-node.js`, the files the frame fetches for its Workers, `node-lib.json`, the wasm builds and host-node.js's chunks `host-node-*.js`, which `host-node-chunks.json` lists; a missing chunk is a warning naming it and its URL, and the process that needed it falls back to the guest), and `sdk/webpod-exec.json` listing the app origins that may attach (`{ "hosts": ["https://app.example.com"] }`; the frame refuses others). Headers:
 
 | Path | Headers |
 |---|---|
@@ -452,87 +234,24 @@ falls back to the guest), and `sdk/webpod-exec.json` listing the app origins tha
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
 | `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
 
-The engine's Worker needs `'unsafe-eval'`: `engine-worker.js` runs emscripten's file packager
-loader (`webpod-guest-load.js`) with `new Function`. Host process Workers need `'unsafe-eval'`
-too (node's builtins and CommonJS modules are compiled with `new Function`), and may not connect
-anywhere: `connect-src 'none'` blocks `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource`
-whatever npm's code does with them (their sockets go through the net Worker, `node-lib.json` comes
-from the frame's page; `blob:` for the ESM loader). The net Worker must keep `connect-src` open:
-the guest's requests are its `fetch()`. Give each path one CSP: a second one only narrows the
-first. The app's iframe gets `allow="cross-origin-isolated"` from the SDK; the app's page itself
-stays cross-origin isolated (a frame can only be isolated in an isolated page).
+The engine's Worker needs `'unsafe-eval'`: `engine-worker.js` runs emscripten's file packager loader (`webpod-guest-load.js`) with `new Function`. Host process Workers need `'unsafe-eval'` too (node's builtins and CommonJS modules are compiled with `new Function`), and may not connect anywhere: `connect-src 'none'` blocks `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource` whatever npm's code does with them (their sockets go through the net Worker, `node-lib.json` comes from the frame's page; `blob:` for the ESM loader). The net Worker must keep `connect-src` open: the guest's requests are its `fetch()`. Give each path one CSP: a second one only narrows the first. The app's iframe gets `allow="cross-origin-isolated"` from the SDK; the app's page itself stays cross-origin isolated (a frame can only be isolated in an isolated page).
 
-With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev` and `vite
-preview` (port + 2 of the other loopback name: `127.0.0.1` for an app on `localhost`, another
-site), and `executionOrigin: { url, hosts }` makes `vite build` write it to `dist-exec/` with a
-`_headers` file (Netlify, Cloudflare Pages); `bootPod()` then boots there. Its `hostExec` option
-serves @webpodjs/host-exec's Worker (and npm's tree) there with the CSP above and turns
-`executionOrigin` on unless it is `false`; `bootPod({ hostExec: { node: true } })` fills in their URLs.
+With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev` and `vite preview` (port + 2 of the other loopback name: `127.0.0.1` for an app on `localhost`, another site), and `executionOrigin: { url, hosts }` makes `vite build` write it to `dist-exec/` with a `_headers` file (Netlify, Cloudflare Pages); `bootPod()` then boots there. Its `hostExec` option serves @webpodjs/host-exec's Worker (and npm's tree) there with the CSP above and turns `executionOrigin` on unless it is `false`; `bootPod({ hostExec: { node: true } })` fills in their URLs.
 
-**A shared execution origin** (one domain for many apps, like a preview domain) may admit any app
-(`{ "hosts": ["*"] }`, `frame-ancestors *`): browsers partition an embedded frame's storage by the
-top-level site, so each app gets an empty, separate execution origin of its own. Its frame's page
-also gets `connect-src 'self' https:` (`executionHeaders(path, ["*"])` of the vite plugin), since
-the apps' own images and boot snapshots are elsewhere (with CORS and `Cross-Origin-Resource-Policy:
-cross-origin`); the frame's page runs only the SDK's own scripts (`script-src 'self'`).
+**A shared execution origin** (one domain for many apps, like a preview domain) may admit any app (`{ "hosts": ["*"] }`, `frame-ancestors *`): browsers partition an embedded frame's storage by the top-level site, so each app gets an empty, separate execution origin of its own. Its frame's page also gets `connect-src 'self' https:` (`executionHeaders(path, ["*"])` of the vite plugin), since the apps' own images and boot snapshots are elsewhere (with CORS and `Cross-Origin-Resource-Policy: cross-origin`); the frame's page runs only the SDK's own scripts (`script-src 'self'`).
 
 ### Storage in an execution origin
 
-The pods' storage (data disks, workspaces, snapshots, the pod CA) is the execution origin's,
-**partitioned by the embedding app's site**: the same pod embedded by another site starts empty; an
-app that moves to another domain loses its pods; clearing the app's site data clears them. Today's
-pods live in the app's own origin; for a single app nothing changes.
+The pods' storage (data disks, workspaces, snapshots, the pod CA) is the execution origin's, **partitioned by the embedding app's site**: the same pod embedded by another site starts empty; an app that moves to another domain loses its pods; clearing the app's site data clears them. Today's pods live in the app's own origin; for a single app nothing changes.
 
-**WebKit gives a cross-origin frame a tenth of the top-level origin's quota**: gigabytes on Safari
-and iOS, 100 MB in Playwright's WebKit on
-Linux. A storage-heavy pod (images, snapshots, a large data disk) on a small iPhone can hit it
-earlier than the app would. A full origin is `ENOSPC`, in the guest (`No space left on device`)
-and for `pod.fs`, not `EIO`, also while many small files are written (npm): the write or create
-that finds no room gets it at once, and the workspace goes on working (remove files and write
-again; the few files accepted just before are written at its next sync).
+**WebKit gives a cross-origin frame a tenth of the top-level origin's quota**: gigabytes on Safari and iOS, 100 MB in Playwright's WebKit on Linux. A storage-heavy pod (images, snapshots, a large data disk) on a small iPhone can hit it earlier than the app would. A full origin is `ENOSPC`, in the guest (`No space left on device`) and for `pod.fs`, not `EIO`, also while many small files are written (npm): the write or create that finds no room gets it at once, and the workspace goes on working (remove files and write again; the few files accepted just before are written at its next sync).
 
-**WebKit counts quota in 1 MiB blocks for each file written through a sync access handle** (its
-data included), which the FS Worker uses for workspace files past 16 KiB, the data disk's chunks
-and the image cache: Safari 27.2, iOS 18.6 and 26.0 (simulators) and Playwright's WebKit on Linux
-alike, top-level and in a cross-site frame. It is not given back when the handle is closed or
-the file removed, only once the page is gone: the next page starts from what the files hold. A
-handle opened only to read costs nothing; `createWritable` costs the bytes written (iOS 18 has no
-`createWritable`). Chromium reserves the same while a handle is open and gives it back on close.
-So where WebKit has `createWritable` and a small quota (Playwright's WebKit on Linux: about 1 GB,
-100 MB in a frame of another site), the FS Worker writes new files with it: a workspace file past 16 KiB once it is closed (or fsynced, or at the next sync), whole;
-image cache chunks and snapshot blobs at once. A later change to such a file goes through a sync
-access handle and costs its MiB then; the data disk's chunks (4 MiB, written in place) and the
-metadata logs still use sync access handles. In Playwright's WebKit (a top-level page), booting
-node-fast from its snapshot counts 22.6 MB instead of 47 MB, and a host-mode `npm ci` of 154 packages after it
-190 MB instead of 880 MB (the files hold 135 MB). But every `createWritable` stream leaves a copy
-of the whole file in the browser's temporary directory, which WebKit does not remove (macOS
-clears files unused for three days, iOS when it needs the room). Safari and iOS, whose quota is tens
-of GB (a few GB in a frame of another site) and grows with the usage, measure the origin's files
-before they refuse a request: there every file goes through a sync access handle (0.3.2), no copy
-is left, and `navigator.storage.estimate()` counts a MiB or more for each file written since WebKit
-last measured (an npm install's thousands of files: GB while the page lives), not what the files
-hold. iOS 18 has no `createWritable`. `packages/fs-worker/test/quota-cap.html` measures it in a
-browser, top-level or embedded by another site.
+**WebKit counts quota in 1 MiB blocks for each file written through a sync access handle** (its data included), which the FS Worker uses for workspace files past 16 KiB, the data disk's chunks and the image cache: Safari 27.2, iOS 18.6 and 26.0 (simulators) and Playwright's WebKit on Linux alike, top-level and in a cross-site frame. It is not given back when the handle is closed or the file removed, only once the page is gone: the next page starts from what the files hold. A handle opened only to read costs nothing; `createWritable` costs the bytes written (iOS 18 has no `createWritable`). Chromium reserves the same while a handle is open and gives it back on close. So where WebKit has `createWritable` and a small quota (Playwright's WebKit on Linux: about 1 GB, 100 MB in a frame of another site), the FS Worker writes new files with it: a workspace file past 16 KiB once it is closed (or fsynced, or at the next sync), whole; image cache chunks and snapshot blobs at once. A later change to such a file goes through a sync access handle and costs its MiB then; the data disk's chunks (4 MiB, written in place) and the metadata logs still use sync access handles. In Playwright's WebKit (a top-level page), booting node-fast from its snapshot counts 22.6 MB instead of 47 MB, and a host-mode `npm ci` of 154 packages after it 190 MB instead of 880 MB (the files hold 135 MB). But every `createWritable` stream leaves a copy of the whole file in the browser's temporary directory, which WebKit does not remove (macOS clears files unused for three days, iOS when it needs the room). Safari and iOS, whose quota is tens of GB (a few GB in a frame of another site) and grows with the usage, measure the origin's files before they refuse a request: there every file goes through a sync access handle (0.3.2), no copy is left, and `navigator.storage.estimate()` counts a MiB or more for each file written since WebKit last measured (an npm install's thousands of files: GB while the page lives), not what the files hold. iOS 18 has no `createWritable`. `packages/fs-worker/test/quota-cap.html` measures it in a browser, top-level or embedded by another site.
 
-**Playwright's WebKit on Linux gives a top-level page about 1 GB** (Safari on a Mac, tens of GB):
-with each file written through a sync access handle counted as at least 1 MiB until the page is
-gone, a project of many small files can fill it. A host-mode `npm install` there then fails
-with `ENOSPC` part way, which npm logs as a warning of tar's: with `--loglevel=error` all that is
-left is an `exit 1` without a message. A new page starts from what the files hold.
+**Playwright's WebKit on Linux gives a top-level page about 1 GB** (Safari on a Mac, tens of GB): with each file written through a sync access handle counted as at least 1 MiB until the page is gone, a project of many small files can fill it. A host-mode `npm install` there then fails with `ENOSPC` part way, which npm logs as a warning of tar's: with `--loglevel=error` all that is left is an `exit 1` without a message. A new page starts from what the files hold.
 
 ## Storage
 
-Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work).
-The data disk is stored in chunks, so the quota used follows what the guest wrote, not
-`dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB,
-`docs/design/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
-does not evict it.
+Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work). The data disk is stored in chunks, so the quota used follows what the guest wrote, not `dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB, `docs/design/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser does not evict it.
 
-iOS pays once per page load when the first pod opens its volumes: WebKit's first sync access
-handle operations after a page load take 0.3–0.55 s on the iOS 18.6 and 26.0 simulators, whatever
-the number of files in the origin's OPFS (none, or hundreds), but in the origin's very first page
-load; Safari on a Mac pays a few milliseconds, Playwright's WebKit
-on Linux about a second, also with 0 or 1000 files. Pass `engine.fs` as a factory
-(`fs: () => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
-awaited before `Pod.boot`: the engine then starts while the FS Worker opens the volumes, and a boot
-snapshot is imported while the engine starts.
+iOS pays once per page load when the first pod opens its volumes: WebKit's first sync access handle operations after a page load take 0.3–0.55 s on the iOS 18.6 and 26.0 simulators, whatever the number of files in the origin's OPFS (none, or hundreds), but in the origin's very first page load; Safari on a Mac pays a few milliseconds, Playwright's WebKit on Linux about a second, also with 0 or 1000 files. Pass `engine.fs` as a factory (`fs: () => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment awaited before `Pod.boot`: the engine then starts while the FS Worker opens the volumes, and a boot snapshot is imported while the engine starts.

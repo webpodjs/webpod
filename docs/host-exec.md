@@ -1,19 +1,12 @@
 # Host processes (experimental)
 
-`node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of in the pod's
-emulated Linux: a 154-package `npm install` takes 4 to 8 s (Firefox: 8 s) instead of 2 to 10
-minutes, and `vite dev` answers in 2 s and updates in 50 to 100 ms (numbers below). The pod stays
-the same: host processes use its files, its network and its ports, and every other program (a
-shell, `git`, a compiler) still runs in the guest. It is off by default; without `hostExec` nothing
-changes.
+`node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of in the pod's emulated Linux: a 154-package `npm install` takes 4 to 8 s (Firefox: 8 s) instead of 2 to 10 minutes, and `vite dev` answers in 2 s and updates in 50 to 100 ms (numbers below). The pod stays the same: host processes use its files, its network and its ports, and every other program (a shell, `git`, a compiler) still runs in the guest. It is off by default; without `hostExec` nothing changes.
 
-This is an experimental feature of 0.2.0 (`hostExec`). Its API may change, and some of node is not
-there yet ("Known gaps").
+This is an experimental feature of 0.2.0 (`hostExec`). Its API may change, and some of node is not there yet ("Known gaps").
 
 ## What runs where
 
-A **host process** is one dedicated Worker running Node's own JavaScript library, of the image's
-node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
+A **host process** is one dedicated Worker running Node's own JavaScript library, of the image's node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 
 | | Host processes |
 |---|---|
@@ -25,30 +18,14 @@ node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 
 Host processes start in two ways:
 
-- **From the app**: `pod.spawn` and `pod.exec` of `node`, `npm` or `npx`, with a cwd under
-  `/workspace` (the default) or a host share. The process's `runner` says `"host"` or `"guest"`.
-- **From the guest**, with an image that has host mode (`node-fast`, below): a `node` started
-  there (a terminal, an npm script, a `#!/usr/bin/env node` bin) runs on the host through the
-  image's node shim, with its terminal, stdin, signals and exit code passed through.
+- **From the app**: `pod.spawn` and `pod.exec` of `node`, `npm` or `npx`, with a cwd under `/workspace` (the default) or a host share. The process's `runner` says `"host"` or `"guest"`.
+- **From the guest**, with an image that has host mode (`node-fast`, below): a `node` started there (a terminal, an npm script, a `#!/usr/bin/env node` bin) runs on the host through the image's node shim, with its terminal, stdin, signals and exit code passed through.
 
-The read-only tree also has a few of the image's own files, those that tell a program which platform it is on, so that
-it takes what it would in the guest: `/etc/alpine-release`, `/etc/os-release` (a link to `/usr/lib/os-release`, as in
-the image) and the names of the image's OpenSSL libraries in `/usr/lib` (`libssl.so.3`, `libcrypto.so.3`).
-node-gyp-build 4.x asks `/etc/alpine-release` which libc a prebuild is for (without it host processes took glibc's),
-prisma `/etc/os-release` and those names for its binary target (it took Debian's, `debian-openssl-1.1.x`, with a
-warning that it found no OpenSSL). The libraries are the guest's: their names are links to `/.webpod/guest-only/...`,
-which is not there, so opening one fails with ENOENT (host processes have no use for them). In the guest they are
-regular files: a program that lists `/usr/lib` and then stats or opens each name without taking ENOENT (a scan of its
-own, `fs.cpSync("/usr/lib",...)`) throws on the host where it does not in the guest. These files are generated
-from the image (`packages/host-exec/src/guest-files.js` by `scripts/guest-files.mjs`), and the build fails when
-`node-version.json` names another one (and webpod-images' release when its `node-fast/source` or `node/source` is not
-`node-version.json`'s, `check-sources.mjs`): a new image needs them generated again.
+The read-only tree also has a few of the image's own files, those that tell a program which platform it is on, so that it takes what it would in the guest: `/etc/alpine-release`, `/etc/os-release` (a link to `/usr/lib/os-release`, as in the image) and the names of the image's OpenSSL libraries in `/usr/lib` (`libssl.so.3`, `libcrypto.so.3`). node-gyp-build 4.x asks `/etc/alpine-release` which libc a prebuild is for (without it host processes took glibc's), prisma `/etc/os-release` and those names for its binary target (it took Debian's, `debian-openssl-1.1.x`, with a warning that it found no OpenSSL). The libraries are the guest's: their names are links to `/.webpod/guest-only/...`, which is not there, so opening one fails with ENOENT (host processes have no use for them). In the guest they are regular files: a program that lists `/usr/lib` and then stats or opens each name without taking ENOENT (a scan of its own, `fs.cpSync("/usr/lib",...)`) throws on the host where it does not in the guest. These files are generated from the image (`packages/host-exec/src/guest-files.js` by `scripts/guest-files.mjs`), and the build fails when `node-version.json` names another one (and webpod-images' release when its `node-fast/source` or `node/source` is not `node-version.json`'s, `check-sources.mjs`): a new image needs them generated again.
 
 ## The pieces
 
-A release has them, prebuilt for its engine and SDK (`docs/deploy.md`, "Release assets"); an app
-on the default execution origin (`webpodexec.top`, below) needs none of them, it serves this
-version's.
+A release has them, prebuilt for its engine and SDK (`docs/deploy.md`, "Release assets"); an app on the default execution origin (`webpodexec.top`, below) needs none of them, it serves this version's.
 
 | Release asset | |
 |---|---|
@@ -56,11 +33,7 @@ version's.
 | `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1), and its yarn 1 (`/opt/yarn-v1.22.22`, node:22-alpine's, with the images' `yarn` and `yarnpkg`, links to its `bin/yarn.js`; from 0.3.2: 13 entries, 5.3 MB more, and the images' `/usr/local/etc/yarnrc`, yarn 1's settings) (webpod-images' `images.json`'s `npmTree`, `release.json`'s up to 0.3.2; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm run in the guest, and without yarn 1 (a tree before 0.3.2) the image's yarn does. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). Its npm keeps the packuments in its cache compressed (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB): as zstd from 0.3.2, in every browser (115 MB; gzip where the page could not fetch `zstd.wasm`), gzipped on WebKit only in 0.3.1 (`docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`scripts/npm-patches.mjs`, appended to the tree by webpod-images' `release.sh`) |
 | `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
 
-From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
-`packages/host-exec/README.md`), webpodjs/webpod-images' `build.sh node-fast` (`ENGINE=<engine dist>` for its boot
-snapshot, its README), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x,
-0.36.x, 1.22.22) by `packages/host-exec/test/npm-tree.mjs` (webpod-images' `release.sh` takes them from
-the `node` image; from 0.4.0 the tree and the images are webpod-images' release assets):
+From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once, `packages/host-exec/README.md`), webpodjs/webpod-images' `build.sh node-fast` (`ENGINE=<engine dist>` for its boot snapshot, its README), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x, 0.36.x, 1.22.22) by `packages/host-exec/test/npm-tree.mjs` (webpod-images' `release.sh` takes them from the `node` image; from 0.4.0 the tree and the images are webpod-images' release assets):
 
 ```sh
 npm pack npm@10.9.9 corepack@0.36.0 yarn@1.22.22 && tar -xzf npm-10.9.9.tgz && mkdir -p cp y
@@ -106,13 +79,7 @@ pod.hostExec.status; // { node: "on", runners: ["node"] }
 const r = await pod.exec("npm", ["install"], { cwd: "/workspace/app" });
 ```
 
-The plugin serves the Worker and the tree next to the engine and turns its `executionOrigin` on:
-under `vite dev` and `vite preview` the pod runs on port + 2 of the other loopback name, and `vite
-build` writes `dist-exec/` for a host of its own (`docs/deploy.md`, "Execution origin").
-`bootPod` fills in the Worker's and the tree's URLs, shares all of `/workspace` with host processes
-(`localPaths: []`) and gives the FS Worker the image's host shares. `executionOrigin: false`, in
-the plugin's options or `bootPod`'s, runs host processes in the app's page instead: only for code
-you trust (below).
+The plugin serves the Worker and the tree next to the engine and turns its `executionOrigin` on: under `vite dev` and `vite preview` the pod runs on port + 2 of the other loopback name, and `vite build` writes `dist-exec/` for a host of its own (`docs/deploy.md`, "Execution origin"). `bootPod` fills in the Worker's and the tree's URLs, shares all of `/workspace` with host processes (`localPaths: []`) and gives the FS Worker the image's host shares. `executionOrigin: false`, in the plugin's options or `bootPod`'s, runs host processes in the app's page instead: only for code you trust (below).
 
 ### With the SDK
 
@@ -143,22 +110,10 @@ const pod = await Pod.boot({
 });
 ```
 
-- **Where the pod runs.** With `hostExec.node` and no `executionOrigin` the pod runs in
-  `Pod.defaultExecutionOrigin`. Set `executionOrigin` to your own deployment of the SDK's
-  `exec-frame.html` (`docs/deploy.md`) to use that one, or to `false` to run the pod and its host
-  processes in the app's page. A boot that fails says where it went and how to choose.
-- **In an execution origin** the Worker is its `host-exec/worker.js` and npm's tree its
-  `host-exec/tree.bin` unless `workerUrl` and `tree` say otherwise (`webpodexec.top` and the vite
-  plugin's `dist-exec/` have both). Options cross as data: `workerUrl`, `tree` (a URL the frame's
-  page can fetch, or an `ArrayBuffer`) and `sources` are resolved there, `onLog` stays in the app;
-  `createWorker`, `preflight` and `sources: false` are refused. In the app's page
-  (`executionOrigin: false`) `workerUrl` is required.
-- **The whole workspace is shared**: `workspace: { localPaths: [] }` in the FS Worker's init. By
-  default `node_modules` stays on the guest's data disk, where host processes would not see it;
-  `status` then says so.
-- **`$HOME` and `/tmp`**: `node-fast`'s host shares (`init.shares`, its `build.json`'s), without
-  which its boot snapshot does not resume either. With the `node` image they are read-only to host
-  processes: point `npm_config_cache` (and `TMPDIR`) into `/workspace` (`hostExec.env`).
+- **Where the pod runs.** With `hostExec.node` and no `executionOrigin` the pod runs in `Pod.defaultExecutionOrigin`. Set `executionOrigin` to your own deployment of the SDK's `exec-frame.html` (`docs/deploy.md`) to use that one, or to `false` to run the pod and its host processes in the app's page. A boot that fails says where it went and how to choose.
+- **In an execution origin** the Worker is its `host-exec/worker.js` and npm's tree its `host-exec/tree.bin` unless `workerUrl` and `tree` say otherwise (`webpodexec.top` and the vite plugin's `dist-exec/` have both). Options cross as data: `workerUrl`, `tree` (a URL the frame's page can fetch, or an `ArrayBuffer`) and `sources` are resolved there, `onLog` stays in the app; `createWorker`, `preflight` and `sources: false` are refused. In the app's page (`executionOrigin: false`) `workerUrl` is required.
+- **The whole workspace is shared**: `workspace: { localPaths: [] }` in the FS Worker's init. By default `node_modules` stays on the guest's data disk, where host processes would not see it; `status` then says so.
+- **`$HOME` and `/tmp`**: `node-fast`'s host shares (`init.shares`, its `build.json`'s), without which its boot snapshot does not resume either. With the `node` image they are read-only to host processes: point `npm_config_cache` (and `TMPDIR`) into `/workspace` (`hostExec.env`).
 
 `hostExec`'s options (`HostExecOptions` in the SDK's types has them all):
 
@@ -190,29 +145,14 @@ p.runner; // "guest": --inspect needs regular node (a fallback, pid null)
 pod.hostExec.enabled = false; // processes started from now on run in the guest; running ones go on
 ```
 
-`status.node` is `"unavailable"`, with the reason, when the page is not cross-origin isolated (or
-lacks `SharedArrayBuffer` or Workers), the pod has no workspace, or the workspace keeps
-`localPaths`; everything then runs in the guest. So it is in a tab of a pod whose workspace another
-tab holds (`shareTabs`: that tab serves it, host sessions too, to none other) until this tab takes
-the workspace over, when that one closes: then `status.node` turns `"on"` (and `enabled` to what
-it was set to), and processes started from then on run on the host. A `fallback` event says that a
-process meant for the host runs in the guest:
+`status.node` is `"unavailable"`, with the reason, when the page is not cross-origin isolated (or lacks `SharedArrayBuffer` or Workers), the pod has no workspace, or the workspace keeps `localPaths`; everything then runs in the guest. So it is in a tab of a pod whose workspace another tab holds (`shareTabs`: that tab serves it, host sessions too, to none other) until this tab takes the workspace over, when that one closes: then `status.node` turns `"on"` (and `enabled` to what it was set to), and processes started from then on run on the host. A `fallback` event says that a process meant for the host runs in the guest:
 
-- **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on
-  its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`,
-...), a `pty`, a `user`, a cwd outside `/workspace` and the shares, or `WEBPOD_NODE: "guest"`
-  in its `env`.
-- **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an
-  API not there yet): with nothing visible done yet (no output, file change, child or socket) it
-  runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with
-  exit code 70 and `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)` on
-  stderr (`rerun: false`).
+- **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, ...), a `pty`, a `user`, a cwd outside `/workspace` and the shares, or `WEBPOD_NODE: "guest"` in its `env`.
+- **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an API not there yet): with nothing visible done yet (no output, file change, child or socket) it runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with exit code 70 and `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)` on stderr (`rerun: false`).
 
 ## The `node-fast` image
 
-`node-fast` is the `node` image (the same `node:22-alpine`) with host mode: a `node` started
-anywhere in the guest runs on the host when the pod has `hostExec: { node: true }`, and in the
-guest otherwise. Without `hostExec` it behaves as `node` (`webpod-images/README.md`).
+`node-fast` is the `node` image (the same `node:22-alpine`) with host mode: a `node` started anywhere in the guest runs on the host when the pod has `hostExec: { node: true }`, and in the guest otherwise. Without `hostExec` it behaves as `node` (`webpod-images/README.md`).
 
 | Path | |
 |---|---|
@@ -223,29 +163,13 @@ guest otherwise. Without `hostExec` it behaves as `node` (`webpod-images/README.
 | `/usr/local/etc/yarnrc` | yarn 1's settings (`disable-self-update-check true`): no check of its latest version on a terminal, which threw (yarnpkg.com sends no CORS headers), in the host's tree too; yarn 2 and later do not read it, where a `YARN_` variable of yarn 1's in the environment failed them (a project's `yarnPath`, which yarn 1 hands its commands to); `node` has it too |
 | `/etc/webpod/host-exec.json` | the image's fallback table |
 
-The shim runs the guest's node, in place of itself, when `WEBPOD_NODE=guest` is set
-(`WEBPOD_NODE=guest npm test`), when the process has an IPC channel (forked by the guest's node)
-or a socket above fd 2 (stdio pipes above 2 of a guest parent's spawn, which host processes do not get),
-a node option host mode does not know (on its command line or in `NODE_OPTIONS`), no script (the
-REPL, a script on stdin; `--version`, `--help` and `--completion-bash` print on the host, as node's
-do; `node --test` runs node:test's runner there, its test files as host children), a cwd or a script
-outside what host processes see (a script the read-only tree has as a link, `/usr/local/bin/yarn`, is what the
-guest's link leads to: corepack's shim after `corepack enable`), a script a fallback table lists, npm's and
-yarn's commands on their global packages (Known gaps), and when the pod has no host mode. `WEBPOD_NODE_TRACE=1`
-prints why.
+The shim runs the guest's node, in place of itself, when `WEBPOD_NODE=guest` is set (`WEBPOD_NODE=guest npm test`), when the process has an IPC channel (forked by the guest's node) or a socket above fd 2 (stdio pipes above 2 of a guest parent's spawn, which host processes do not get), a node option host mode does not know (on its command line or in `NODE_OPTIONS`), no script (the REPL, a script on stdin; `--version`, `--help` and `--completion-bash` print on the host, as node's do; `node --test` runs node:test's runner there, its test files as host children), a cwd or a script outside what host processes see (a script the read-only tree has as a link, `/usr/local/bin/yarn`, is what the guest's link leads to: corepack's shim after `corepack enable`), a script a fallback table lists, npm's and yarn's commands on their global packages (Known gaps), and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
 
-**Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`webpod-images/node-fast/shares`, its
-`build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and
-`/tmp`, so both see the same files there (npm's cache in `~/.npm`). `/root` is kept in OPFS (per
-pod); `/tmp` is in memory, at most 512 MiB, and goes with the page; the guest's `/tmp` is then this
-share too, slower than tmpfs for programs that make many temporary files. Without `hostExec` the
-guest's `/root` and `/tmp` are as in `node` (`packages/fs-worker/README.md`, "Host shares").
+**Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`webpod-images/node-fast/shares`, its `build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and `/tmp`, so both see the same files there (npm's cache in `~/.npm`). `/root` is kept in OPFS (per pod); `/tmp` is in memory, at most 512 MiB, and goes with the page; the guest's `/tmp` is then this share too, slower than tmpfs for programs that make many temporary files. Without `hostExec` the guest's `/root` and `/tmp` are as in `node` (`packages/fs-worker/README.md`, "Host shares").
 
 ### Fallback tables
 
-A node program that host mode runs wrongly can be sent to the guest by name, in three tables, each
-`{ "guest": [pattern,...] }`. The shim reads them for node started in the guest, and host
-processes for the node children they start (`npm test`, `npx vitest`):
+A node program that host mode runs wrongly can be sent to the guest by name, in three tables, each `{ "guest": [pattern,...] }`. The shim reads them for node started in the guest, and host processes for the node children they start (`npm test`, `npx vitest`):
 
 | Table | Written by |
 |---|---|
@@ -253,50 +177,29 @@ processes for the node children they start (`npm test`, `npx vitest`):
 | `/workspace/.webpod/host-exec.json` | the project |
 | `$HOME/.cache/webpod/host-exec-fallback.json` | the SDK: a program the shim started that fell back at run time is added (the package its script's real path is in, so `node_modules/.bin/<name>` by its package, else that path), and runs in the guest from then on; not one of an install script (`npm_lifecycle_event`), which runs a helper many packages share (node-gyp-build's test, prebuild-install) for one package's addon, nor corepack, whose `enable` falls back (it writes the image's `/usr/local/bin`) while the package managers it runs, its pnpm and yarn shims, run on the host |
 
-A package name (`next`, `@scope/name`) matches the scripts in that package (`node_modules/<name>/`),
-a name without `/` also the script's file name without its extension (`build` for
-`tools/build.mjs`), and any other pattern with a `/` is a glob on the script's real path (`*` within
-a path segment, `**` across). For example:
+A package name (`next`, `@scope/name`) matches the scripts in that package (`node_modules/<name>/`), a name without `/` also the script's file name without its extension (`build` for `tools/build.mjs`), and any other pattern with a `/` is a glob on the script's real path (`*` within a path segment, `**` across). For example:
 
 ```json
 { "guest": ["prisma", "@my-org/codegen", "/workspace/scripts/**"] }
 ```
 
-`pod.spawn` of node itself does not read them: give it `WEBPOD_NODE: "guest"` in its `env` (its
-children inherit it).
+`pod.spawn` of node itself does not read them: give it `WEBPOD_NODE: "guest"` in its `env` (its children inherit it).
 
 ### Package redirects
 
-A package whose work is done by a native executable host mode cannot run, and that has a
-JavaScript twin of the same version with the same API, loads as that twin. The table is
-`REDIRECT` in `packages/host-exec/src/substitutes.js`, entries `{ name, use }`:
+A package whose work is done by a native executable host mode cannot run, and that has a JavaScript twin of the same version with the same API, loads as that twin. The table is `REDIRECT` in `packages/host-exec/src/substitutes.js`, entries `{ name, use }`:
 
 | Package | Loads as | Why |
 |---|---|---|
 | `sass-embedded` | `sass` | its compiler is Dart Sass on the Dart VM, a native program it speaks to over stdio (in the guest, minutes); `sass` is the same Dart Sass compiled to JavaScript, with the same JS API and version numbers |
 
-A `require` or `import` of the bare name (`sass-embedded`), and a path another resolver found to
-one of its entry points (its `main` and `"."` export targets: vite resolves preprocessors itself),
-resolve to the twin's own entry instead (its `exports`, with node's conditions). The twin must be
-the version of the package installed: the one npm installed where node finds it from the package's
-directory (sass-embedded's lockfiles often have it), else the same version fetched from the npm
-registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`. Without either, the
-package loads as it is (sass-embedded then runs its compiler in the guest). Other subpaths
-(`sass-embedded/package.json`) are not redirected; with module hooks registered (tsx), only the bare
-name is.
+A `require` or `import` of the bare name (`sass-embedded`), and a path another resolver found to one of its entry points (its `main` and `"."` export targets: vite resolves preprocessors itself), resolve to the twin's own entry instead (its `exports`, with node's conditions). The twin must be the version of the package installed: the one npm installed where node finds it from the package's directory (sass-embedded's lockfiles often have it), else the same version fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`. Without either, the package loads as it is (sass-embedded then runs its compiler in the guest). Other subpaths (`sass-embedded/package.json`) are not redirected; with module hooks registered (tsx), only the bare name is.
 
-An entry belongs here only when the twin is a drop-in replacement for what programs use of the
-package at every version (the same exports and behaviour, versions published together), and the
-package cannot run on the host otherwise. Add it with a case like `redirect-package` in
-`packages/host-exec/test/cases.js` and a project in `test/fixtures/redirect/` whose output is
-compared with native's.
+An entry belongs here only when the twin is a drop-in replacement for what programs use of the package at every version (the same exports and behaviour, versions published together), and the package cannot run on the host otherwise. Add it with a case like `redirect-package` in `packages/host-exec/test/cases.js` and a project in `test/fixtures/redirect/` whose output is compared with native's.
 
 ### Package adjustments
 
-A few packages need to be started a little differently to stay on the host. Host mode does it when a
-process's main script is the package's, by its real path (so `npm run dev`, `npx next` and
-`node_modules/.bin/next` too), and says so on stderr; `WEBPOD_COMPAT=0` in the process's environment
-turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js`:
+A few packages need to be started a little differently to stay on the host. Host mode does it when a process's main script is the package's, by its real path (so `npm run dev`, `npx next` and `node_modules/.bin/next` too), and says so on stderr; `WEBPOD_COMPAT=0` in the process's environment turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js`:
 
 | Package | What host mode does |
 |---|---|
@@ -308,49 +211,15 @@ turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js
 | `prisma` (the CLI) and `@prisma/engines`' postinstall | without `PRISMA_SCHEMA_ENGINE_BINARY` (or the deprecated `PRISMA_MIGRATION_ENGINE_BINARY`), that variable names webpod's schema engine, a node script in `/workspace/.webpod/cache/npm-wasm`, and a binary installed in `@prisma/engines` is not used: before `generate`, `validate`, `format`, `db`, `migrate`, `version` and `init`, prisma makes sure the binary is there, else downloads it from binaries.prisma.sh (no CORS headers: it fails), and so does the postinstall (it then downloads nothing). prisma takes the pod for what the guest is, Alpine with OpenSSL 3 (`linux-musl-openssl-3.0.x`: the image's `/etc/os-release` and its OpenSSL libraries' names, "What runs where"), as in the guest. The script is the binary's command line and JSON-RPC on the engine's official wasm build (`@prisma/schema-engine-wasm`, the engines' version) and prisma's SQLite driver adapter (`@prisma/adapter-better-sqlite3`, the CLI's), better-sqlite3's part of it on `node:sqlite`, both fetched into the cache on first use: on SQLite, `db push`, `db pull`, `db execute` and `migrate` (`dev`, `deploy`, `reset`, `status`, `diff`, `resolve`) do what they do with the binary, except that the engine does not keep the database locked while it runs. Other providers get an error saying so (no driver for them here). The client at run time uses the app's driver adapter: `@prisma/adapter-better-sqlite3`'s better-sqlite3 runs on host mode's SQLite (Native addons, below) |
 | `yarn` 1 (classic) | without `YARN_CACHE_FOLDER`, `YARN_PREFERRED_CACHE_FOLDER`, `XDG_CACHE_HOME` or `--cache-folder`, `YARN_PREFERRED_CACHE_FOLDER` is `$HOME/.cache/yarn` (silently): yarn's cache for root is `/usr/local/share/.cache/yarn`, which host processes cannot write (the read-only tree), so it skipped it with a warning for `/tmp/.yarn-cache-0`; a `.yarnrc`'s `cache-folder` still wins. In the guest yarn keeps its own. Not when yarn 1 hands its command to a `yarnPath` (`.yarnrc.yml`'s `yarnPath`, `.yarnrc`'s `yarn-path`, in the cwd's directories or `$HOME`; `YARN_IGNORE_PATH` unset): that yarn has yarn 1's environment, and yarn 2 and later fail on a `YARN_` variable that is none of their settings (`Usage Error: Unrecognized or legacy configuration settings found`). A `yarnPath` that is yarn 1, a release the project keeps whose name has its version (`yarn policies set-version`'s `.yarn/releases/yarn-1.22.19.cjs`), gets it itself: yarn 1 starts it with `YARN_IGNORE_PATH=1` (from 0.3.3). On a terminal an install asks yarnpkg.com for yarn's latest version, which sends no CORS headers (the net Worker's 502), and yarn threw after its four tries, exit 1 about 12 s in: not compat's, the `node` and `node-fast` images turn the check off in yarn 1's own settings, `/usr/local/etc/yarnrc`, which the tree has too (yarn 1 reads `<prefix>/etc/yarnrc`, the prefix node's: `/usr/local` with the default `execPath`; yarn 2 and later do not). Not in the environment, as 0.3.2-rc.2's images had it (`YARN_DISABLE_SELF_UPDATE_CHECK=true`): yarn 2 and later failed on it |
 
-One is of a child's. npm 10 and 11 run npm's default install script of a node-gyp package, `node-gyp
-rebuild`, for one whose package.json says `"gypfile": false` when they install from a lockfile, whose
-entries do not keep the field (without a lockfile npm skips it;
-https://github.com/npm/cli/issues/9837): better-sqlite3 13, whose builds are in its package, is one.
-node-gyp needs Python and make, which the guest has not. A host process's `sh -c "node-gyp rebuild"`
-for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such a package's directory
-(a `binding.gyp`, no install or preinstall script) exits 0 at once instead (`route` in
-`packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
+One is of a child's. npm 10 and 11 run npm's default install script of a node-gyp package, `node-gyp rebuild`, for one whose package.json says `"gypfile": false` when they install from a lockfile, whose entries do not keep the field (without a lockfile npm skips it; https://github.com/npm/cli/issues/9837): better-sqlite3 13, whose builds are in its package, is one. node-gyp needs Python and make, which the guest has not. A host process's `sh -c "node-gyp rebuild"` for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such a package's directory (a `binding.gyp`, no install or preinstall script) exits 0 at once instead (`route` in `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
 
-Another is an install test. node-gyp-build's `node-gyp-build-test` and node-gyp-build-optional-packages'
-`node-gyp-build-optional-packages-test` (the install scripts of bufferutil, utf-8-validate, msgpackr-extract,...)
-only load the prebuild their package picks for the platform, to see that it loads: an addon with no substitute,
-which sent the test to the guest, a guest node for each such package an install runs. When the prebuild the guest's
-node picks (node-gyp-build's own choice for the guest's libc, musl: node-gyp-build 4.x asks `/etc/alpine-release`,
-which host processes have not) is one it loads, as the file says (an x86-64 N-API shared object that needs no library
-and no symbol the guest has not: `packages/host-exec/src/guest-elf.js`), the test passes on the host, on a stand-in
-for the addon's exports, as it does in the guest; otherwise, and for a package's own test (`prebuild.test`), it runs
-in the guest as before. What the guest has is a table generated from the image's files (`src/guest-abi.js` by
-`scripts/guest-abi.mjs`: musl's exports, node's N-API, libstdc++'s and libgcc_s's exports as 32-bit hashes). It goes
-with the image, which it names: the build fails when `node-version.json` names another one (and webpod-images'
-release when its `node-fast/source` or `node/source` is not `node-version.json`'s), so another image (a node 24 one) needs it generated again. A table older than the image would say no more often
-(what the image added is not in it), never wrongly yes, unless the image dropped something the table has: a musl or
-libstdc++ older than the table's, or musl's removal of names (its LFS64 ones in 1.2.4, which its loader still maps).
+Another is an install test. node-gyp-build's `node-gyp-build-test` and node-gyp-build-optional-packages' `node-gyp-build-optional-packages-test` (the install scripts of bufferutil, utf-8-validate, msgpackr-extract,...) only load the prebuild their package picks for the platform, to see that it loads: an addon with no substitute, which sent the test to the guest, a guest node for each such package an install runs. When the prebuild the guest's node picks (node-gyp-build's own choice for the guest's libc, musl: node-gyp-build 4.x asks `/etc/alpine-release`, which host processes have not) is one it loads, as the file says (an x86-64 N-API shared object that needs no library and no symbol the guest has not: `packages/host-exec/src/guest-elf.js`), the test passes on the host, on a stand-in for the addon's exports, as it does in the guest; otherwise, and for a package's own test (`prebuild.test`), it runs in the guest as before. What the guest has is a table generated from the image's files (`src/guest-abi.js` by `scripts/guest-abi.mjs`: musl's exports, node's N-API, libstdc++'s and libgcc_s's exports as 32-bit hashes). It goes with the image, which it names: the build fails when `node-version.json` names another one (and webpod-images' release when its `node-fast/source` or `node/source` is not `node-version.json`'s), so another image (a node 24 one) needs it generated again. A table older than the image would say no more often (what the image added is not in it), never wrongly yes, unless the image dropped something the table has: a musl or libstdc++ older than the table's, or musl's removal of names (its LFS64 ones in 1.2.4, which its loader still maps).
 
 ## Tools (wpm)
 
 How to use them, and each package's commands and limits: `docs/tools.md`. This section is how they work.
 
-Command-line tools built for WebAssembly (git, ripgrep, jq, sqlite3, pandoc,...) install as **tool
-packages**: npm packages whose `package.json` has a `webpod` field, the manifest. `wpm` installs them
-from the npm registry into `$HOME/.webpod`, with a launcher per command in `$HOME/.webpod/bin`. A
-launcher is a node script: the guest's shell runs it through the node shim, so a tool's wasm runs on the
-host (on webpod's WASI, its compiled Module shared by the page's processes) and a host process's
-children find it on `PATH` as well. Without host mode the guest's node runs the same launcher, on its own
-WASI, unless a native program of the same name comes later on `PATH` (the image's own `git`): that one
-runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`); the `node` and `node-fast`
-images carry it at `/usr/local/lib/node_modules/@webpodjs/wpm` (`/usr/local/bin/wpm`), npm's tree too,
-and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs, and
-`/root/.webpod/bin-low` after them (`webpod-images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have
-no tools. On the host a wasix-lite tool's wasm does not run in its launcher's process (node's WASI is preview 1's): the
-launcher starts it as its child, which the route takes to the light WASI runner, with its terminal (Terminal, above),
-passes it the signals it gets (SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2: Ctrl-C to python3.15's REPL) and
-ends as it does.
+Command-line tools built for WebAssembly (git, ripgrep, jq, sqlite3, pandoc,...) install as **tool packages**: npm packages whose `package.json` has a `webpod` field, the manifest. `wpm` installs them from the npm registry into `$HOME/.webpod`, with a launcher per command in `$HOME/.webpod/bin`. A launcher is a node script: the guest's shell runs it through the node shim, so a tool's wasm runs on the host (on webpod's WASI, its compiled Module shared by the page's processes) and a host process's children find it on `PATH` as well. Without host mode the guest's node runs the same launcher, on its own WASI, unless a native program of the same name comes later on `PATH` (the image's own `git`): that one runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`); the `node` and `node-fast` images carry it at `/usr/local/lib/node_modules/@webpodjs/wpm` (`/usr/local/bin/wpm`), npm's tree too, and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs, and `/root/.webpod/bin-low` after them (`webpod-images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have no tools. On the host a wasix-lite tool's wasm does not run in its launcher's process (node's WASI is preview 1's): the launcher starts it as its child, which the route takes to the light WASI runner, with its terminal (Terminal, above), passes it the signals it gets (SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2: Ctrl-C to python3.15's REPL) and ends as it does.
 
 ```sh
 wpm install git # @webpodjs/tool-git: what.webpod/tools.json pins, else its latest version
@@ -362,10 +231,7 @@ wpm install coreutils --commands sha256sum,sort # only these commands get launch
 wpm list | wpm which git | wpm remove git # --json: machine-readable output
 ```
 
-`git` stands for `@webpodjs/tool-git`, webpod's own build (`rg` for `@webpodjs/tool-ripgrep`, `sqlite3`
-for `@webpodjs/tool-sqlite`); a few packages without a manifest
-(`pandoc-wasm`, `@yowasp/clang`) are known to wpm by a recipe. Several versions of a package can be
-installed; the last one installed is each of its commands' default.
+`git` stands for `@webpodjs/tool-git`, webpod's own build (`rg` for `@webpodjs/tool-ripgrep`, `sqlite3` for `@webpodjs/tool-sqlite`); a few packages without a manifest (`pandoc-wasm`, `@yowasp/clang`) are known to wpm by a recipe. Several versions of a package can be installed; the last one installed is each of its commands' default.
 
 ### The manifest
 
@@ -404,9 +270,7 @@ A command's fields override the package's:
 | `shadow` | `false`: the command comes after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`), for what a system has already (coreutils' `ls`, `cat`: the guest's see the guest's `/proc` and `/etc`); `wpm install --shadow` puts it before them anyway |
 | `source` | the program's source (GPL-licensed programs: required); `wpm list` shows it |
 
-A wasm program sees `/` (the process's files: the host's or the guest's) and nothing else. Commands
-are named `[a-z0-9][a-z0-9._+-]*`; `node`, `npm`, `npx`, `corepack`, `pnpm`, `yarn`, `wpm` and the
-shells are not a tool's, and a command another package has is taken only with `--force`.
+A wasm program sees `/` (the process's files: the host's or the guest's) and nothing else. Commands are named `[a-z0-9][a-z0-9._+-]*`; `node`, `npm`, `npx`, `corepack`, `pnpm`, `yarn`, `wpm` and the shells are not a tool's, and a command another package has is taken only with `--force`.
 
 ### Files
 
@@ -418,12 +282,7 @@ shells are not a tool's, and a command another package has is taken only with `-
 | `$HOME/.webpod/state.json` | what is installed, and each command's default version |
 | `.webpod/tools.json` | a project's pins (below) |
 
-`WPM_HOME` replaces `$HOME/.webpod`. With `node-fast` and `hostExec`, `$HOME` is a host share kept
-in OPFS per pod: the guest and host processes see the same tools, a pod booted without `hostExec` has
-another `/root` (its data disk) and none of them, and each new pod downloads its own. The `node` image
-has no host shares: its `$HOME` is read-only to host processes, so wpm runs in the guest, where its
-packages are (a host process's wpm too: `pod.tools`, the guest shell's `wpm`), and the tools it installs
-run there as without host mode.
+`WPM_HOME` replaces `$HOME/.webpod`. With `node-fast` and `hostExec`, `$HOME` is a host share kept in OPFS per pod: the guest and host processes see the same tools, a pod booted without `hostExec` has another `/root` (its data disk) and none of them, and each new pod downloads its own. The `node` image has no host shares: its `$HOME` is read-only to host processes, so wpm runs in the guest, where its packages are (a host process's wpm too: `pod.tools`, the guest shell's `wpm`), and the tools it installs run there as without host mode.
 
 ### A project's tools
 
@@ -433,16 +292,11 @@ run there as without host mode.
 { "tools": { "git": { "version": "2.52.0-wp.1", "integrity": "sha512-..." } } }
 ```
 
-A command of a package pinned there runs that version; when it is not installed, the command exits 127
-and says `wpm install` (which installs what the file pins, each tarball checked against its
-`integrity`). `wpm install git` there installs the pinned version too, `git@latest` the registry's
-latest. A pin chooses among the versions of the package that has the command: it cannot make
-`git` another package's.
+A command of a package pinned there runs that version; when it is not installed, the command exits 127 and says `wpm install` (which installs what the file pins, each tarball checked against its `integrity`). `wpm install git` there installs the pinned version too, `git@latest` the registry's latest. A pin chooses among the versions of the package that has the command: it cannot make `git` another package's.
 
 ### From the app
 
-`pod.tools` runs wpm in the pod (on the host with `hostExec`, else by the guest's node), in
-`/workspace` unless `cwd` says otherwise:
+`pod.tools` runs wpm in the pod (on the host with `hostExec`, else by the guest's node), in `/workspace` unless `cwd` says otherwise:
 
 ```js
 await pod.tools.install(["git", "rg"]); // ToolPackage[]: name, version, integrity, abi, commands
@@ -454,57 +308,21 @@ await pod.tools.remove("rg");
 
 ### An image's tools
 
-An image can name tool packages its pods get, by version and integrity: `webpod-images/<name>/tools`, a
-JSON list of `{ name, version, integrity, commands }` (`wpm install --json` prints them), becomes its
-build.json `tools` (`webpod-build build --tools`). The Vite plugin's `bootPod` passes them as
-`Pod.boot`'s `tools`, which only writes their launchers (`pod.tools.register`, `wpm install --lazy`):
-a tool is downloaded the first time it runs, checked against its integrity. Without the network that
-first run exits 69 with `<command>: <package> is not downloaded yet, and downloading it failed (it
-needs the network)`; an app that must work offline downloads them after boot with
-`pod.tools.install(tools)`.
+An image can name tool packages its pods get, by version and integrity: `webpod-images/<name>/tools`, a JSON list of `{ name, version, integrity, commands }` (`wpm install --json` prints them), becomes its build.json `tools` (`webpod-build build --tools`). The Vite plugin's `bootPod` passes them as `Pod.boot`'s `tools`, which only writes their launchers (`pod.tools.register`, `wpm install --lazy`): a tool is downloaded the first time it runs, checked against its integrity. Without the network that first run exits 69 with `<command>: <package> is not downloaded yet, and downloading it failed (it needs the network)`; an app that must work offline downloads them after boot with `pod.tools.install(tools)`.
 
 ### Security
 
-wpm runs in the pod: its requests are a host process's (through the net Worker, under the pod's
-routes and deny rules) or the guest's, to `npm_config_registry` (npm's registry by default). A
-tarball's sha512 `integrity` is checked against the registry's, and against the pin's when there is
-one; no package script runs (a third-party package's dependencies are installed without theirs); a
-package unpacks to files and directories under its own directory, at most `WPM_MAX_SIZE` bytes (1
-GiB, its gzip stream too). A package's name and version (a tarball's, a pin's, a lazy tool's) must be
-npm's and semver's, or wpm refuses it: none names a directory outside `pkgs/`. A tool's wasm has the files and stdio of its process, no more.
+wpm runs in the pod: its requests are a host process's (through the net Worker, under the pod's routes and deny rules) or the guest's, to `npm_config_registry` (npm's registry by default). A tarball's sha512 `integrity` is checked against the registry's, and against the pin's when there is one; no package script runs (a third-party package's dependencies are installed without theirs); a package unpacks to files and directories under its own directory, at most `WPM_MAX_SIZE` bytes (1 GiB, its gzip stream too). A package's name and version (a tarball's, a pin's, a lazy tool's) must be npm's and semver's, or wpm refuses it: none names a directory outside `pkgs/`. A tool's wasm has the files and stdio of its process, no more.
 
 ## Security
 
-What host processes run is the code `npm install` brings, install scripts included: arbitrary
-JavaScript, in Workers of whatever origin hosts them. In the app's page they would have its
-privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
+What host processes run is the code `npm install` brings, install scripts included: arbitrary JavaScript, in Workers of whatever origin hosts them. In the app's page they would have its privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
-- **A pod with host processes runs in an execution origin by default**: a cross-origin,
-  cross-origin isolated iframe on a site of its own (`docs/deploy.md`, "Execution origin").
-  Nothing there can read the app's storage, cookies or DOM, and neither the guest's nor the host
-  processes' requests may reach the app's origin. Its storage is partitioned by the embedding site
-  (WebKit gives it a tenth of the quota).
-- **Host process Workers may send no request**: their scripts are served with
-  `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval'
-  'wasm-unsafe-eval'; connect-src 'none'`, so `fetch`, `WebSocket`, `XMLHttpRequest` and
-  `EventSource` are blocked whatever npm's code does; their sockets go through the net Worker,
-  under its routes and deny rules.
-- **`executionOrigin: false`** runs them in the app's page, with the app's privileges: only for
-  code you trust (your own scripts, a locked set of dependencies).
-- **Where host mode does no TLS, the plaintext stays in the browser.** Host processes do no TLS
-  themselves. Their HTTPS to the network goes out through the browser's `fetch()`, which checks
-  the certificate, and TLS whose bytes would have to cross the network as they are (a relay route,
-  STARTTLS, TLS that does not carry HTTP) is refused. Their TLS servers take plaintext: every
-  connection a host process's listener gets comes from inside the browser (the page's previews
-  and `pod.fetch` over MessagePorts, the guest and the pods of its LAN, other host processes),
-  never from the network, so the page's own channel (HTTPS to the app or the preview origin) is
-  what protects it. A host client's TLS to the pod's localhost is plaintext only to a host
-  process's TLS server, the end of that TLS; to any other server there (a proxy, a port
-  forwarder, which would pass it on to the network) it is refused.
-- **Deploy the execution origin first.** `webpodexec.top` serves each SDK version under its own
-  path; your own execution origin is deployed before the app whose SDK or build names it
-  (`docs/deploy.md`, "Hosting it"; `docs/contributing/release.md`): until then its pods fail to boot with
-  `ENGINE_UNAVAILABLE`.
+- **A pod with host processes runs in an execution origin by default**: a cross-origin, cross-origin isolated iframe on a site of its own (`docs/deploy.md`, "Execution origin"). Nothing there can read the app's storage, cookies or DOM, and neither the guest's nor the host processes' requests may reach the app's origin. Its storage is partitioned by the embedding site (WebKit gives it a tenth of the quota).
+- **Host process Workers may send no request**: their scripts are served with `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'`, so `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource` are blocked whatever npm's code does; their sockets go through the net Worker, under its routes and deny rules.
+- **`executionOrigin: false`** runs them in the app's page, with the app's privileges: only for code you trust (your own scripts, a locked set of dependencies).
+- **Where host mode does no TLS, the plaintext stays in the browser.** Host processes do no TLS themselves. Their HTTPS to the network goes out through the browser's `fetch()`, which checks the certificate, and TLS whose bytes would have to cross the network as they are (a relay route, STARTTLS, TLS that does not carry HTTP) is refused. Their TLS servers take plaintext: every connection a host process's listener gets comes from inside the browser (the page's previews and `pod.fetch` over MessagePorts, the guest and the pods of its LAN, other host processes), never from the network, so the page's own channel (HTTPS to the app or the preview origin) is what protects it. A host client's TLS to the pod's localhost is plaintext only to a host process's TLS server, the end of that TLS; to any other server there (a proxy, a port forwarder, which would pass it on to the network) it is refused.
+- **Deploy the execution origin first.** `webpodexec.top` serves each SDK version under its own path; your own execution origin is deployed before the app whose SDK or build names it (`docs/deploy.md`, "Hosting it"; `docs/contributing/release.md`): until then its pods fail to boot with `ENGINE_UNAVAILABLE`.
 
 ## Differences from node in the guest
 
@@ -544,271 +362,60 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 ### The signal word
 
-A host node process's signal handlers run in its event loop, as node's, so a program that waits in a synchronous read
-of stdin (Pyodide's `input()` and REPL read with `fs.readSync(0)`) or computes (a Python loop) does not see Ctrl-C
-until it returns. `globalThis[Symbol.for("webpod.host")].useSignals()` gives it its process's **signal word**,
-the same `Int32Array(2)` on a `SharedArrayBuffer` at each call:
+A host node process's signal handlers run in its event loop, as node's, so a program that waits in a synchronous read of stdin (Pyodide's `input()` and REPL read with `fs.readSync(0)`) or computes (a Python loop) does not see Ctrl-C until it returns. `globalThis[Symbol.for("webpod.host")].useSignals()` gives it its process's **signal word**, the same `Int32Array(2)` on a `SharedArrayBuffer` at each call:
 
-- `[0]`: the last signal delivered to a handler of the process's own, by its number (SIGINT 2). Whoever delivers it
-  writes it before the signal goes out (the guest shim's bridge for Ctrl-C and the guest's `kill`, the parent for
-  `child.kill()`, the controller for another process's `process.kill`, the process for its own), and the program
-  clears it once it took it: Pyodide's interrupt buffer (`pyodide.setInterruptBuffer(word)`: Python raises
-  KeyboardInterrupt at its next check, in a computation too, and sets it back to 0).
+- `[0]`: the last signal delivered to a handler of the process's own, by its number (SIGINT 2). Whoever delivers it writes it before the signal goes out (the guest shim's bridge for Ctrl-C and the guest's `kill`, the parent for `child.kill()`, the controller for another process's `process.kill`, the process for its own), and the program clears it once it took it: Pyodide's interrupt buffer (`pyodide.setInterruptBuffer(word)`: Python raises KeyboardInterrupt at its next check, in a computation too, and sets it back to 0).
 - `[1]`: how many such deliveries there were (it wraps), an `Atomics.notify` on it each time.
-- From the first call on, each such delivery ends a read of stdin that waits (`fs.readSync(0,...)`, `/dev/tty`'s) with
-  an error of `code` `"EINTR"` (`errno` -4, `syscall` `"read"`, `signal` the signal's name): the read that waits
-  when it comes (within 50 ms), else the next one that would wait (the program had no turn to take it in yet); several
-  before a read are one `EINTR`, and a read that finds data returns it. The handler runs after, in the event loop (as
-  node's, not if the loop has nothing else left then). One the program took meanwhile (Python in a computation) still
-  ends the next such read: a program reads again after an `EINTR` that left it nothing to handle, as CPython does
-  (PEP 475).
-- A signal the process has no handler for takes its default action, as before, and is not written; nor is a resize
-  (SIGWINCH). Without the call nothing changes: a read that waits goes on, as node's.
+- From the first call on, each such delivery ends a read of stdin that waits (`fs.readSync(0,...)`, `/dev/tty`'s) with an error of `code` `"EINTR"` (`errno` -4, `syscall` `"read"`, `signal` the signal's name): the read that waits when it comes (within 50 ms), else the next one that would wait (the program had no turn to take it in yet); several before a read are one `EINTR`, and a read that finds data returns it. The handler runs after, in the event loop (as node's, not if the loop has nothing else left then). One the program took meanwhile (Python in a computation) still ends the next such read: a program reads again after an `EINTR` that left it nothing to handle, as CPython does (PEP 475).
+- A signal the process has no handler for takes its default action, as before, and is not written; nor is a resize (SIGWINCH). Without the call nothing changes: a read that waits goes on, as node's.
 
-The process's owner and the controller get the word with the signals it has handlers for (its `signals` message,
-`packages/sdk/src/host-exec/protocol.ts`). WASI programs are POSIX's: a wasix-lite program's read that waits ends with
-`EINTR` when its signal callback takes a signal (the WASI row above).
+The process's owner and the controller get the word with the signals it has handlers for (its `signals` message, `packages/sdk/src/host-exec/protocol.ts`). WASI programs are POSIX's: a wasix-lite program's read that waits ends with `EINTR` when its signal callback takes a signal (the WASI row above).
 
 ## Known gaps
 
 The task that closes one updates this list when it is merged:
 
-- An ES module the realm's engine loads has two namespace objects: `import * as` in another module gets that of the
-  wrapper its importers load (`webpod-esm:`, which records the module's namespace for a later `require()`), `import()`
-  and `require()` get the module's own. In node they are one (`import * as ns` and `await import()` give the same
-  object).
+- An ES module the realm's engine loads has two namespace objects: `import * as` in another module gets that of the wrapper its importers load (`webpod-esm:`, which records the module's namespace for a later `require()`), `import()` and `require()` get the module's own. In node they are one (`import * as ns` and `await import()` give the same object).
 
-- ES modules in a cycle (an import graph's, which blob: URLs cannot load: its modules run on require()'s linker, each
-  from a stub in its place) have two namespace objects each: the cycle's own, which its modules' `import * as` and
-  `require()` get, and its stub's, which the graph's other modules and `import()` get. In node they are one. A name
-  such a module imports from a module not of the cycle that does not export it is node's SyntaxError when the module is
-  about to run, not before the graph runs (the modules before it in the graph have run). Where the cycle's module the
-  engine reached first has a top-level await, a module not of the cycle that imports another of its modules does not
-  wait for it (node's waits for the cycle's root, its CycleRoot), as on the whole graph's sync linker before.
-  The modules the engine evaluates after the cycle's first module ran and before its last (they run from stubs too)
-  share its error: where one of them throws, `require()` of another the graph did not get to throws that error, where
-  node's evaluates it (`import()` of it does).
-- AsyncLocalStorage: each module of an `import()`'s graph starts in the import's context (`als.run(store, () =>
-  import(url))`): a module whose top level calls `als.enterWith(other)` has that store for itself and what it calls,
-  not for the graph's modules evaluated after it, which see the import's store where node's see `other`.
+- ES modules in a cycle (an import graph's, which blob: URLs cannot load: its modules run on require()'s linker, each from a stub in its place) have two namespace objects each: the cycle's own, which its modules' `import * as` and `require()` get, and its stub's, which the graph's other modules and `import()` get. In node they are one. A name such a module imports from a module not of the cycle that does not export it is node's SyntaxError when the module is about to run, not before the graph runs (the modules before it in the graph have run). Where the cycle's module the engine reached first has a top-level await, a module not of the cycle that imports another of its modules does not wait for it (node's waits for the cycle's root, its CycleRoot), as on the whole graph's sync linker before. The modules the engine evaluates after the cycle's first module ran and before its last (they run from stubs too) share its error: where one of them throws, `require()` of another the graph did not get to throws that error, where node's evaluates it (`import()` of it does).
+- AsyncLocalStorage: each module of an `import()`'s graph starts in the import's context (`als.run(store, () => import(url))`): a module whose top level calls `als.enterWith(other)` has that store for itself and what it calls, not for the graph's modules evaluated after it, which see the import's store where node's see `other`.
 
 - Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
-- npm's and yarn 1's commands on their global packages run in the guest from their start: npm's with its global
-  switch (`-g`, `--global`, `--location=global`; `npm_config_global` or `npm_config_location` in its environment), but
-  those that print a path or a setting (`npm root -g`, `npm prefix -g`, `npm config get prefix -g`; `npm config set -g`
-  writes the global npmrc, `/usr/local/etc/npmrc`), and `npm link`; yarn 1's `yarn global` (but `yarn global bin` and
-  `dir`), `yarn link` and `yarn unlink`, and corepack's yarn's `yarn global`; started by the guest (the shim) and by
-  `pod.spawn`. Their packages are in the guest's `/usr/local`, npm's prefix (`lib/node_modules`, their bins
-  linked in `bin`; yarn's in `share/.config/yarn`), on the guest's root disk (its overlay on the pod's data disk), which
-  the page does not share: host processes see the image's there, a read-only copy of its npm, corepack and yarn 1. On
-  the host such an install failed with EROFS once npm had written its cache in `$HOME`, too late to run it again in the
-  guest (`npm i -g cowsay`: exit 226 after 4.4 s), and `npm ls -g` listed the image's packages, not what the guest had
-  installed. In the guest it takes the guest's node's time (Chromium: `npm i -g cowsay`, 41 packages, 3 min 51 s), and
-  so do the bins it installs, whose scripts host processes do not see (`cowsay hi` 12.8 s). A host process's own (an
-  npm script's `npm i -g`) still gets EROFS. Instead: `npx <package>` (from npm's cache in `$HOME`, on the host), the
-  project's own install (`npm i -D <package>`, then `npx <bin>` or a script), or a tool package (Tools (wpm), above).
-- After `corepack enable` in the guest, which links `yarn` and `yarnpkg` in `/usr/local/bin` to corepack's shims, the
-  guest's `yarn` (a terminal's, its scripts') is corepack's on the host too (the shim follows the guest's link),
-  but a host process that starts `yarn` or `yarnpkg` from `PATH` (an npm script's `yarn build`, a host `sh -c`'s) still
-  runs yarn 1: its `/usr/local/bin` is the image's, the read-only tree. yarn's own children (`yarn run`'s scripts) start
-  yarn through yarn's `PATH` wrappers, the same yarn; `corepack yarn` is corepack's everywhere.
-- yarn 1 keeps every optional package of an install in its cache, every platform's (it leaves the others out only
-  when it links node_modules): a SvelteKit app's with vite 8 (rolldown's 16 bindings, about 32 MB each) is 607 MB, a
-  Nuxt app's 1.3 GB, as natively; npm and pnpm fetch this platform's alone. A host process's cache is
-  `$HOME/.cache/yarn`, in the origin's storage: in Linux WebKit (a quota of 1 GB, Playwright's and GNOME Web's) the
-  SvelteKit app's cold install fails with ENOSPC, and the entry it left half written fails the next one (`There should
-  only be one folder in a package cache`: `yarn cache clean`); Chromium's and Firefox's quotas, a share of the
-  disk, had room for it.
-- A program the guest's shell starts with its stdin from a file (`rg x < in.txt`) or a character device other than
-  `/dev/null` gets it through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: it
-  reads the same bytes, but what takes a regular file's size or seeks it does as with a pipe (`< /dev/null` is no stdin
-  there, as natively; an agent before does not say, and the host gets an empty pipe).
-- Precise coverage (above): the scripts compiled before `startPreciseCoverage` are not reported, and
-  `NODE_V8_COVERAGE`'s files have the program's `file:` scripts outside `node_modules` only (node's
-  also list `node:` modules and `node_modules`, which c8, jest and vitest leave out). A generator
-  with a rest or repeated parameter, a `"use strict"` body or `arguments` counts its calls at its
-  first `next()`. Counts that depend on the engine differ (the calls of a sort's comparator:
-  Chromium 17 for node's 18).
-- `node --test`: the reporter's stream advances between a test file's tests here, in node once they
-  have all run, so what a test or a hook writes itself (`console.log`) and a test file's warnings
-  (ExperimentalWarning) can come at another place among the reporter's lines (the tap reporter's `#`
-  lines, and with `--experimental-test-isolation=none`); the lines themselves are node's.
-- DNS records other than A and AAAA (`dns.resolveSrv`, `resolveTxt`, `resolveMx`,..., `dns.reverse`)
-  come from the pod's resolver, the guest's: with a relay, an upstream resolver through it
-  (`network.dns`, docs/deploy.md; the names asked go to the relay's operator and the upstream), the
-  results as node's. A and AAAA records never come from there (`resolveAny` has none, `resolve4`
-  gives the fake IPs `dns.lookup` does). Without a relay, with `network.dns: false`, or with routes
-  that deny the upstream, there are none: `ENODATA` (`ENOTFOUND` for a reverse lookup), so a
-  `mongodb+srv://` connection string does not resolve. `dns.setServers` changes nothing.
-  `WEBPOD_NODE_TRACE=1` says why a query failed when the pod is the cause (no resolver, the routes
-  deny the upstream, the relay refused it, no answer in 5 s).
-- Servers (above): a port is one host process's, whatever the address. Another process's server on the same port
-  at another address (`127.0.0.1` beside the guest's address, `::1` beside `127.0.0.1`, an `ipv6Only` `::` beside
-  `0.0.0.0`) gets `EADDRINUSE`, where node takes both, and so does the same process's on `::1` beside `127.0.0.1`
-  (the guest holds the two as one); a process's servers on one port at addresses the guest tells apart (`127.0.0.1`
-  and the guest's address) get all their connections at the first. `ipv6Only` is not kept: such a server on `::`
-  takes IPv4 connections too. Every connection's peer is the pod's loopback, the page's, the guest's and a pod's of
-  its LAN alike: a check for local clients by address cannot tell them apart.
-- electron's download (`install-electron`, electron's `postinstall` before 42) goes through the browser's
-  `fetch()` and GitHub's release URL redirects without CORS headers (its 302 has no
-  `Access-Control-Allow-Origin`), so it fails in the guest as on the host unless a mirror whose
-  responses have them serves it (`ELECTRON_MIRROR=https://cdn.npmmirror.com/binaries/electron/` with
-  `ELECTRON_CUSTOM_DIR={{ version }}`), or a CORS proxy or relay route carries github.com and
-  release-assets.githubusercontent.com.
-- A registry (or any server) that speaks HTTP/1.1 gets at most 6 connections at once from the browser's `fetch()`,
-  which host processes' and the guest's requests to it go through (the browsers' limit per host for HTTP/1.1, in
-  Chromium, Firefox and WebKit alike), where npm opens up to 15 and pnpm 16: an install's downloads from it queue in
-  the browser. Verdaccio as it is, a private registry behind a server without HTTP/2, any `http://` one (browsers
-  speak HTTP/2 over TLS only) are such; the public npm registry speaks HTTP/2, on which the requests share one
-  connection. Where such a registry's installs matter, serve it over HTTPS with HTTP/2 (a reverse proxy in front of
-  it: nginx's `http2`, Caddy). The network path itself adds a few milliseconds to a request (nuxt's install
-  from a registry 40 ms away over HTTP/2 took 37.6 s in Chromium, 47.5 s in WebKit, 32 to 34 s natively; each
-  response's head 44 to 52 ms in all three).
-- UDP: host processes' `dgram` sockets reach one another on the pod's loopback only (Differences, "UDP"). A
-  datagram to any other address fails with `ENETUNREACH` (a browser sends no UDP; the first says so on stderr),
-  multicast (`addMembership`) with `ENOSYS`, and the guest's UDP sockets are not reached, nor the other way
-  round: the guest's loopback is its own. A program that needs either runs in the guest with `WEBPOD_NODE=guest`
-  (with a relay the guest's UDP goes out through it).
-- TLS over a stream that is no socket (`new tls.TLSSocket(duplex)`, `tls.connect({ socket: duplex })`) fails
-  as unsupported: host mode's TLS is the net Worker's, on its sockets. Such a stream itself works
-  (`JSStreamSocket`: http2-wrapper, got 11 and later).
-- Firefox delivers a `SharedArrayBuffer` over a `MessagePort` between Workers only sometimes: there a
-  worker_threads message with one (or with a port) goes through the page's main thread instead (the controller's
-  relay), a hop more. Firefox and WebKit lose a `MessagePort`'s messages on their way to it when it is sent on to
-  another thread: there every worker_threads message that is not in a port's mailbox (one with a
-  `SharedArrayBuffer`, a port, or bigger than 16 MiB) goes that way, slower while the page's main thread is busy.
-  Such messages wait in the Worker of the thread the port's end was in when they came: a thread that sends the port
-  on and then stops before it took them (it calls `process.exit()`, `terminate()` stops it, or its process's end)
-  loses them, and the port's later messages wait for them. A thread that ends by itself (its last callback done)
-  passes them on first; Chromium sends none that way.
-- WebKit keeps about 15 shared WebAssembly Memories alive at once in a page when their maximum is 4 GiB (65,536
-  pages, napi-rs wasm addons': one per addon in each process that loads it, which its threads share), more with a
-  smaller maximum: 17 at 3 GiB, 22 at 2 GiB, 36 at 1 GiB, 64 at 512 MiB, 125 at 256 MiB (their initial size does not
-  count; Chromium: 125 at 4 GiB, Firefox: over 200; Playwright's browsers on Linux). One more fails with
-  `RangeError: Out of memory`, which napi-rs loaders report as "Cannot find native binding". A process's Memories go
-  with it and its threads: so many processes with such addons at once are the limit, not how many ran before. What
-  they use is far below their maximum: oxlint's and oxfmt's bindings start at 250 MiB and grew to 298 and 367 MiB on
-  TypeScript's lib (15 MB of JavaScript), rolldown's and tailwind's oxide start at 1 GiB, and stayed there for a vite
-  build of 400 React modules. Safari on iOS has less address space: not measured.
-- A detached child (`detached: true`) whose stdin is a pipe from its parent does not read EOF when the
-  parent ends: it waits for input that does not come (natively the kernel closes the parent's end of the pipe,
-  and a child that reads its stdin to its end, as esbuild's service, exits then). Give such a child
-  `stdio: "ignore"` for its stdin, or end `child.stdin` before the parent exits. Children that are not detached
-  end with their parent.
-- TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the
-  client checks the chain the server was given (`cert`) by name and dates, not its signatures,
-  against its `ca`, else `NODE_EXTRA_CA_CERTS`; host mode has no public root certificates
-  (`tls.rootCertificates` is empty), so a server's certificate from a public CA is trusted only
-  through `ca`. Its servers' certificate is the default one (`addContext` and `SNICallback` are not
-  asked), one in `pfx` is unknown to their clients (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`), and they
-  get no client certificates: mutual TLS does not work (a client that sends one is not seen with
-  it; a server that requires one refuses every client, as node does a client without one, and the
-  client sees the connection reset, not OpenSSL's alert).
-- SQLite (node:sqlite, better-sqlite3) is the official wasm build's, 3.54.1, as published: not
-  better-sqlite3's own compile, so FTS3 and FTS4, GEOPOLY, SOUNDEX, STAT4 and `DELETE` / `UPDATE...
-  LIMIT` are missing (no such module, a syntax error), and `sqlite_version()` is 3.54.1.
-  `journal_mode=WAL` stays a rollback journal (the pod's processes share no memory for its index),
-  and a lock is a `<db>.lock` symlink to its owner (unix-dotfile's lock, which every host process
-  sees), any lock, a read's too: while one connection reads (a statement running, an iterator) or
-  writes (a transaction), the others wait (`timeout`, `busy_timeout`) even to read, in the same
-  process too. A process's locks are removed when it ends (its exit, an uncaught error, a
-  fallback); one whose owner is gone (a process killed, a `worker_threads` thread terminated, one of
-  before the page reloaded) is taken over by the next connection that wants it, which rolls back
-  what the killed writer left unfinished, as after a crash. A `<db>.lock` that is a directory
-  (SQLite's own unix-dotfile lock: a WASI build's `sqlite3` that does not name its owner from
-  `WEBPOD_LOCK_OWNER`, WASI above, or one in the guest; a host mode before 0.3.0) names no owner:
-  it is taken for gone once 10 s old (SQLite touches it only when it locks more), so such a program
-  that holds a transaction open longer can have its lock taken over. A WASI instance that keeps a lock
-  between calls into it (a reactor) and node:sqlite on the same database in one process and one thread:
-  host-lock.js takes the instance's lock for one this thread left and takes it over (the sqlite3 shell
-  is a process of its own, which this does not touch). Of a pod in several tabs
-  (`shareTabs`), only the one that holds the workspace runs host processes on it, so those of two tabs
-  never use a database at once; when that tab closes, the next one's take over the locks its processes
-  left (their session is gone, as after a reload) and roll back what they left unfinished.
-- better-sqlite3 11.x and 12.x get their addon from their install script (prebuild-install downloads
-  it from GitHub, in the guest's shell): without it (`--ignore-scripts`, pnpm without the build
-  approved) `bindings` cannot find it, as natively; 13.x ships its prebuilds. Of a connection's
-  statements, the least recently used beyond 2048 are prepared again when used: one whose table was
-  dropped meanwhile throws before the `verbose` logger sees it (natively after).
-- lmdb (2.5.x, 2.8.x, 3.0 to 3.5) keeps a database in `<dir>/data.webpod.mdb` (`<file>.webpod-lmdb` with `noSubdir`;
-  one of the name before, `<dir>/.webpod-lmdb`, moves there when it opens: a dot file, which cleans of a directory's
-  files but dot files left behind, as gatsby's delete of its cache), an append-only file of the transactions' records,
-  rewritten when it is twice its live data: not `data.mdb`,
-  which the guest's native lmdb writes and host processes do not read. Values are stored as given (lmdb's
-  compression is not applied). A read transaction is not a snapshot: it sees what other processes committed
-  until it was renewed (lmdb's JS renews it at the first read after a turn of the event loop), and its own write
-  transaction's operations. Each process and thread keeps the keys in memory (about 115 bytes an entry with its
-  key: 23 MB for 200,000) and reads values from the file in 64 KB blocks (16 MB of them cached); opening a
-  database reads the whole file (60 MB: 0.5 s in Chromium, 4 ms natively). A write transaction is about six round
-  trips to the file server (a `putSync` of its own: 0.35 ms in Chromium, 0.02 ms natively); `get` and
-  `getRange` take about twice node's time. A writer killed in a transaction, or a `worker_threads` thread
-  terminated in one, leaves the lock to one of the next writers (natively, that thread's process then fails its
-  next write with EINVAL). Of a pod in several tabs (`shareTabs`), only the tab that holds the workspace runs host
-  processes on it (SQLite's, above): the lock its processes left when it closed goes to the next holder's.
-  3.x's locks (`attemptLock`, `unlock`) and user shared buffers (`getUserSharedBuffer`, the `committed` event) are
-  a thread's own (natively its process's, across its threads), and its `instructedWrite` (timestamps) is not
-  supported; `getAsync` reads on a later turn of the thread (natively in a thread of lmdb's), and its value is a
-  copy of its own (natively a view of a 256 KB buffer, a new one for every 256 KB of values read, kept until the
-  process ends: memory that grows with the reads). A `getAsync` of a key that is not there throws an uncaught
-  MDB_NOTFOUND (natively a segfault: lmdb's JS has no branch for it, its callback's `lmdbError` throws); for keys
-  that may be missing use `get` or `getMany`.
-- A sort whose comparator is not consistent orders as the engine's sort does: gatsby's
-  `reorderHeadComponents` (-1 when only the first is a `<meta>`, else 0) leaves a page's `<meta>` tags after
-  its inline styles in Firefox (Chromium and WebKit move them first, as node does).
-- sharp 0.32 runs on `@img/sharp-wasm32` 0.33.5, libvips 8.15 (0.32 has 8.14): its PNG, WebP, AVIF and JPEG
-  output are not the native build's bytes (gatsby build's icons, gatsby-plugin-image's images and placeholders,
-  and the chunks and pages that embed them; the same build with the wasm sharp natively gives the same files as
-  host mode's). `sharp.versions` has only `vips` and `sharp` when the package has no `vendor/` for the
-  platform; `tint` is the colour of lightness 50 with 0.32's Lab chroma.
-- The Vite manifest of rolldown's wasm build (vite 8) keys a virtual module's chunk relative to
-  `/`: in its WASI the current directory is always `/` (wasi-libc's), not the process's. A virtual
-  entry's CSS then gets an entry of its own, under the key relative to the project: React Router 7's
-  build moves that one to the client, so `build/client/assets/server-build-<hash>.css` is there too,
-  an unreferenced copy of the root stylesheet. Natively the same happens with
-  `NAPI_RS_FORCE_WASI=true`: it needs rolldown to make its paths absolute against its root or cwd
-  option, or to start in the process's directory (https://github.com/rolldown/rolldown/issues/12054).
-- SolidStart 2's `vite dev`: after an edit the page sometimes shows the old module until another edit
-  or a reload. It is a race of vite's module runner (upstream): an SSR request that has not finished
-  when the full reload comes leaves the runner with the old module, and native node shows it too when
-  the file watcher is 8 to 12 ms late. On WebKit a host process's `fs.watch` and its SSR are slower,
-  which puts more edits in that window.
+- npm's and yarn 1's commands on their global packages run in the guest from their start: npm's with its global switch (`-g`, `--global`, `--location=global`; `npm_config_global` or `npm_config_location` in its environment), but those that print a path or a setting (`npm root -g`, `npm prefix -g`, `npm config get prefix -g`; `npm config set -g` writes the global npmrc, `/usr/local/etc/npmrc`), and `npm link`; yarn 1's `yarn global` (but `yarn global bin` and `dir`), `yarn link` and `yarn unlink`, and corepack's yarn's `yarn global`; started by the guest (the shim) and by `pod.spawn`. Their packages are in the guest's `/usr/local`, npm's prefix (`lib/node_modules`, their bins linked in `bin`; yarn's in `share/.config/yarn`), on the guest's root disk (its overlay on the pod's data disk), which the page does not share: host processes see the image's there, a read-only copy of its npm, corepack and yarn 1. On the host such an install failed with EROFS once npm had written its cache in `$HOME`, too late to run it again in the guest (`npm i -g cowsay`: exit 226 after 4.4 s), and `npm ls -g` listed the image's packages, not what the guest had installed. In the guest it takes the guest's node's time (Chromium: `npm i -g cowsay`, 41 packages, 3 min 51 s), and so do the bins it installs, whose scripts host processes do not see (`cowsay hi` 12.8 s). A host process's own (an npm script's `npm i -g`) still gets EROFS. Instead: `npx <package>` (from npm's cache in `$HOME`, on the host), the project's own install (`npm i -D <package>`, then `npx <bin>` or a script), or a tool package (Tools (wpm), above).
+- After `corepack enable` in the guest, which links `yarn` and `yarnpkg` in `/usr/local/bin` to corepack's shims, the guest's `yarn` (a terminal's, its scripts') is corepack's on the host too (the shim follows the guest's link), but a host process that starts `yarn` or `yarnpkg` from `PATH` (an npm script's `yarn build`, a host `sh -c`'s) still runs yarn 1: its `/usr/local/bin` is the image's, the read-only tree. yarn's own children (`yarn run`'s scripts) start yarn through yarn's `PATH` wrappers, the same yarn; `corepack yarn` is corepack's everywhere.
+- yarn 1 keeps every optional package of an install in its cache, every platform's (it leaves the others out only when it links node_modules): a SvelteKit app's with vite 8 (rolldown's 16 bindings, about 32 MB each) is 607 MB, a Nuxt app's 1.3 GB, as natively; npm and pnpm fetch this platform's alone. A host process's cache is `$HOME/.cache/yarn`, in the origin's storage: in Linux WebKit (a quota of 1 GB, Playwright's and GNOME Web's) the SvelteKit app's cold install fails with ENOSPC, and the entry it left half written fails the next one (`There should only be one folder in a package cache`: `yarn cache clean`); Chromium's and Firefox's quotas, a share of the disk, had room for it.
+- A program the guest's shell starts with its stdin from a file (`rg x < in.txt`) or a character device other than `/dev/null` gets it through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: it reads the same bytes, but what takes a regular file's size or seeks it does as with a pipe (`< /dev/null` is no stdin there, as natively; an agent before does not say, and the host gets an empty pipe).
+- Precise coverage (above): the scripts compiled before `startPreciseCoverage` are not reported, and `NODE_V8_COVERAGE`'s files have the program's `file:` scripts outside `node_modules` only (node's also list `node:` modules and `node_modules`, which c8, jest and vitest leave out). A generator with a rest or repeated parameter, a `"use strict"` body or `arguments` counts its calls at its first `next()`. Counts that depend on the engine differ (the calls of a sort's comparator: Chromium 17 for node's 18).
+- `node --test`: the reporter's stream advances between a test file's tests here, in node once they have all run, so what a test or a hook writes itself (`console.log`) and a test file's warnings (ExperimentalWarning) can come at another place among the reporter's lines (the tap reporter's `#` lines, and with `--experimental-test-isolation=none`); the lines themselves are node's.
+- DNS records other than A and AAAA (`dns.resolveSrv`, `resolveTxt`, `resolveMx`,..., `dns.reverse`) come from the pod's resolver, the guest's: with a relay, an upstream resolver through it (`network.dns`, docs/deploy.md; the names asked go to the relay's operator and the upstream), the results as node's. A and AAAA records never come from there (`resolveAny` has none, `resolve4` gives the fake IPs `dns.lookup` does). Without a relay, with `network.dns: false`, or with routes that deny the upstream, there are none: `ENODATA` (`ENOTFOUND` for a reverse lookup), so a `mongodb+srv://` connection string does not resolve. `dns.setServers` changes nothing. `WEBPOD_NODE_TRACE=1` says why a query failed when the pod is the cause (no resolver, the routes deny the upstream, the relay refused it, no answer in 5 s).
+- Servers (above): a port is one host process's, whatever the address. Another process's server on the same port at another address (`127.0.0.1` beside the guest's address, `::1` beside `127.0.0.1`, an `ipv6Only` `::` beside `0.0.0.0`) gets `EADDRINUSE`, where node takes both, and so does the same process's on `::1` beside `127.0.0.1` (the guest holds the two as one); a process's servers on one port at addresses the guest tells apart (`127.0.0.1` and the guest's address) get all their connections at the first. `ipv6Only` is not kept: such a server on `::` takes IPv4 connections too. Every connection's peer is the pod's loopback, the page's, the guest's and a pod's of its LAN alike: a check for local clients by address cannot tell them apart.
+- electron's download (`install-electron`, electron's `postinstall` before 42) goes through the browser's `fetch()` and GitHub's release URL redirects without CORS headers (its 302 has no `Access-Control-Allow-Origin`), so it fails in the guest as on the host unless a mirror whose responses have them serves it (`ELECTRON_MIRROR=https://cdn.npmmirror.com/binaries/electron/` with `ELECTRON_CUSTOM_DIR={{ version }}`), or a CORS proxy or relay route carries github.com and release-assets.githubusercontent.com.
+- A registry (or any server) that speaks HTTP/1.1 gets at most 6 connections at once from the browser's `fetch()`, which host processes' and the guest's requests to it go through (the browsers' limit per host for HTTP/1.1, in Chromium, Firefox and WebKit alike), where npm opens up to 15 and pnpm 16: an install's downloads from it queue in the browser. Verdaccio as it is, a private registry behind a server without HTTP/2, any `http://` one (browsers speak HTTP/2 over TLS only) are such; the public npm registry speaks HTTP/2, on which the requests share one connection. Where such a registry's installs matter, serve it over HTTPS with HTTP/2 (a reverse proxy in front of it: nginx's `http2`, Caddy). The network path itself adds a few milliseconds to a request (nuxt's install from a registry 40 ms away over HTTP/2 took 37.6 s in Chromium, 47.5 s in WebKit, 32 to 34 s natively; each response's head 44 to 52 ms in all three).
+- UDP: host processes' `dgram` sockets reach one another on the pod's loopback only (Differences, "UDP"). A datagram to any other address fails with `ENETUNREACH` (a browser sends no UDP; the first says so on stderr), multicast (`addMembership`) with `ENOSYS`, and the guest's UDP sockets are not reached, nor the other way round: the guest's loopback is its own. A program that needs either runs in the guest with `WEBPOD_NODE=guest` (with a relay the guest's UDP goes out through it).
+- TLS over a stream that is no socket (`new tls.TLSSocket(duplex)`, `tls.connect({ socket: duplex })`) fails as unsupported: host mode's TLS is the net Worker's, on its sockets. Such a stream itself works (`JSStreamSocket`: http2-wrapper, got 11 and later).
+- Firefox delivers a `SharedArrayBuffer` over a `MessagePort` between Workers only sometimes: there a worker_threads message with one (or with a port) goes through the page's main thread instead (the controller's relay), a hop more. Firefox and WebKit lose a `MessagePort`'s messages on their way to it when it is sent on to another thread: there every worker_threads message that is not in a port's mailbox (one with a `SharedArrayBuffer`, a port, or bigger than 16 MiB) goes that way, slower while the page's main thread is busy. Such messages wait in the Worker of the thread the port's end was in when they came: a thread that sends the port on and then stops before it took them (it calls `process.exit()`, `terminate()` stops it, or its process's end) loses them, and the port's later messages wait for them. A thread that ends by itself (its last callback done) passes them on first; Chromium sends none that way.
+- WebKit keeps about 15 shared WebAssembly Memories alive at once in a page when their maximum is 4 GiB (65,536 pages, napi-rs wasm addons': one per addon in each process that loads it, which its threads share), more with a smaller maximum: 17 at 3 GiB, 22 at 2 GiB, 36 at 1 GiB, 64 at 512 MiB, 125 at 256 MiB (their initial size does not count; Chromium: 125 at 4 GiB, Firefox: over 200; Playwright's browsers on Linux). One more fails with `RangeError: Out of memory`, which napi-rs loaders report as "Cannot find native binding". A process's Memories go with it and its threads: so many processes with such addons at once are the limit, not how many ran before. What they use is far below their maximum: oxlint's and oxfmt's bindings start at 250 MiB and grew to 298 and 367 MiB on TypeScript's lib (15 MB of JavaScript), rolldown's and tailwind's oxide start at 1 GiB, and stayed there for a vite build of 400 React modules. Safari on iOS has less address space: not measured.
+- A detached child (`detached: true`) whose stdin is a pipe from its parent does not read EOF when the parent ends: it waits for input that does not come (natively the kernel closes the parent's end of the pipe, and a child that reads its stdin to its end, as esbuild's service, exits then). Give such a child `stdio: "ignore"` for its stdin, or end `child.stdin` before the parent exits. Children that are not detached end with their parent.
+- TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the client checks the chain the server was given (`cert`) by name and dates, not its signatures, against its `ca`, else `NODE_EXTRA_CA_CERTS`; host mode has no public root certificates (`tls.rootCertificates` is empty), so a server's certificate from a public CA is trusted only through `ca`. Its servers' certificate is the default one (`addContext` and `SNICallback` are not asked), one in `pfx` is unknown to their clients (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`), and they get no client certificates: mutual TLS does not work (a client that sends one is not seen with it; a server that requires one refuses every client, as node does a client without one, and the client sees the connection reset, not OpenSSL's alert).
+- SQLite (node:sqlite, better-sqlite3) is the official wasm build's, 3.54.1, as published: not better-sqlite3's own compile, so FTS3 and FTS4, GEOPOLY, SOUNDEX, STAT4 and `DELETE` / `UPDATE... LIMIT` are missing (no such module, a syntax error), and `sqlite_version()` is 3.54.1. `journal_mode=WAL` stays a rollback journal (the pod's processes share no memory for its index), and a lock is a `<db>.lock` symlink to its owner (unix-dotfile's lock, which every host process sees), any lock, a read's too: while one connection reads (a statement running, an iterator) or writes (a transaction), the others wait (`timeout`, `busy_timeout`) even to read, in the same process too. A process's locks are removed when it ends (its exit, an uncaught error, a fallback); one whose owner is gone (a process killed, a `worker_threads` thread terminated, one of before the page reloaded) is taken over by the next connection that wants it, which rolls back what the killed writer left unfinished, as after a crash. A `<db>.lock` that is a directory (SQLite's own unix-dotfile lock: a WASI build's `sqlite3` that does not name its owner from `WEBPOD_LOCK_OWNER`, WASI above, or one in the guest; a host mode before 0.3.0) names no owner: it is taken for gone once 10 s old (SQLite touches it only when it locks more), so such a program that holds a transaction open longer can have its lock taken over. A WASI instance that keeps a lock between calls into it (a reactor) and node:sqlite on the same database in one process and one thread: host-lock.js takes the instance's lock for one this thread left and takes it over (the sqlite3 shell is a process of its own, which this does not touch). Of a pod in several tabs (`shareTabs`), only the one that holds the workspace runs host processes on it, so those of two tabs never use a database at once; when that tab closes, the next one's take over the locks its processes left (their session is gone, as after a reload) and roll back what they left unfinished.
+- better-sqlite3 11.x and 12.x get their addon from their install script (prebuild-install downloads it from GitHub, in the guest's shell): without it (`--ignore-scripts`, pnpm without the build approved) `bindings` cannot find it, as natively; 13.x ships its prebuilds. Of a connection's statements, the least recently used beyond 2048 are prepared again when used: one whose table was dropped meanwhile throws before the `verbose` logger sees it (natively after).
+- lmdb (2.5.x, 2.8.x, 3.0 to 3.5) keeps a database in `<dir>/data.webpod.mdb` (`<file>.webpod-lmdb` with `noSubdir`; one of the name before, `<dir>/.webpod-lmdb`, moves there when it opens: a dot file, which cleans of a directory's files but dot files left behind, as gatsby's delete of its cache), an append-only file of the transactions' records, rewritten when it is twice its live data: not `data.mdb`, which the guest's native lmdb writes and host processes do not read. Values are stored as given (lmdb's compression is not applied). A read transaction is not a snapshot: it sees what other processes committed until it was renewed (lmdb's JS renews it at the first read after a turn of the event loop), and its own write transaction's operations. Each process and thread keeps the keys in memory (about 115 bytes an entry with its key: 23 MB for 200,000) and reads values from the file in 64 KB blocks (16 MB of them cached); opening a database reads the whole file (60 MB: 0.5 s in Chromium, 4 ms natively). A write transaction is about six round trips to the file server (a `putSync` of its own: 0.35 ms in Chromium, 0.02 ms natively); `get` and `getRange` take about twice node's time. A writer killed in a transaction, or a `worker_threads` thread terminated in one, leaves the lock to one of the next writers (natively, that thread's process then fails its next write with EINVAL). Of a pod in several tabs (`shareTabs`), only the tab that holds the workspace runs host processes on it (SQLite's, above): the lock its processes left when it closed goes to the next holder's. 3.x's locks (`attemptLock`, `unlock`) and user shared buffers (`getUserSharedBuffer`, the `committed` event) are a thread's own (natively its process's, across its threads), and its `instructedWrite` (timestamps) is not supported; `getAsync` reads on a later turn of the thread (natively in a thread of lmdb's), and its value is a copy of its own (natively a view of a 256 KB buffer, a new one for every 256 KB of values read, kept until the process ends: memory that grows with the reads). A `getAsync` of a key that is not there throws an uncaught MDB_NOTFOUND (natively a segfault: lmdb's JS has no branch for it, its callback's `lmdbError` throws); for keys that may be missing use `get` or `getMany`.
+- A sort whose comparator is not consistent orders as the engine's sort does: gatsby's `reorderHeadComponents` (-1 when only the first is a `<meta>`, else 0) leaves a page's `<meta>` tags after its inline styles in Firefox (Chromium and WebKit move them first, as node does).
+- sharp 0.32 runs on `@img/sharp-wasm32` 0.33.5, libvips 8.15 (0.32 has 8.14): its PNG, WebP, AVIF and JPEG output are not the native build's bytes (gatsby build's icons, gatsby-plugin-image's images and placeholders, and the chunks and pages that embed them; the same build with the wasm sharp natively gives the same files as host mode's). `sharp.versions` has only `vips` and `sharp` when the package has no `vendor/` for the platform; `tint` is the colour of lightness 50 with 0.32's Lab chroma.
+- The Vite manifest of rolldown's wasm build (vite 8) keys a virtual module's chunk relative to `/`: in its WASI the current directory is always `/` (wasi-libc's), not the process's. A virtual entry's CSS then gets an entry of its own, under the key relative to the project: React Router 7's build moves that one to the client, so `build/client/assets/server-build-<hash>.css` is there too, an unreferenced copy of the root stylesheet. Natively the same happens with `NAPI_RS_FORCE_WASI=true`: it needs rolldown to make its paths absolute against its root or cwd option, or to start in the process's directory (https://github.com/rolldown/rolldown/issues/12054).
+- SolidStart 2's `vite dev`: after an edit the page sometimes shows the old module until another edit or a reload. It is a race of vite's module runner (upstream): an SSR request that has not finished when the full reload comes leaves the runner with the old module, and native node shows it too when the file watcher is 8 to 12 ms late. On WebKit a host process's `fs.watch` and its SSR are slower, which puts more edits in that window.
 
 ## Diagnostics
 
-`WEBPOD_HOST_DIAG=1` in a host process's environment (`hostExec.env`, a spawn's `env`, or exported in the guest)
-makes the process post traces, which the SDK logs as warnings (`host-exec [pid] diag...`): its state every 2 s (its
-last file system operations, event loop, mounts, sockets and children), each blocking wait past 5 s (a 9P reply,
-`spawnSync`, the controller, stdin), and each wasm compilation and instantiation before and after. In its Worker,
-`self.__webpodDiag()` returns that state while the event loop is free. runs vite
-dev with it in a loop and asks every Worker when one gets stuck. `WEBPOD_NAPI_DEBUG=1` prints the messages between a
-napi-rs substitute and its Web Worker threads.
+`WEBPOD_HOST_DIAG=1` in a host process's environment (`hostExec.env`, a spawn's `env`, or exported in the guest) makes the process post traces, which the SDK logs as warnings (`host-exec [pid] diag...`): its state every 2 s (its last file system operations, event loop, mounts, sockets and children), each blocking wait past 5 s (a 9P reply, `spawnSync`, the controller, stdin), and each wasm compilation and instantiation before and after. In its Worker, `self.__webpodDiag()` returns that state while the event loop is free. runs vite dev with it in a loop and asks every Worker when one gets stuck. `WEBPOD_NAPI_DEBUG=1` prints the messages between a napi-rs substitute and its Web Worker threads.
 
-`WEBPOD_HOST_STATS=1` posts one trace at the process's exit (`host-exec [pid] stats {...}`): its wall and busy time, its
-9P calls and waits, its mounts' caches (`vfs`: stat hits and misses, directory listings read, lookups answered from
-them), the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its
-Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start
-message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms;
-for ES modules acorn's part, reads, and the rewrite cache's hits and stores). A WASIX program's: its wall
-time from its Worker's start, its wasm memory at its end (`wasm.memoryMB`; a threads build's maximum, `maxMemoryMB`)
-and the most threads it had at once (`threadsMax`). `WEBPOD_HOST_PROFILE=1` makes the process
-`console.profile` from its start to its exit, for a DevTools client attached to its Worker
-.
+`WEBPOD_HOST_STATS=1` posts one trace at the process's exit (`host-exec [pid] stats {...}`): its wall and busy time, its 9P calls and waits, its mounts' caches (`vfs`: stat hits and misses, directory listings read, lookups answered from them), the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms; for ES modules acorn's part, reads, and the rewrite cache's hits and stores). A WASIX program's: its wall time from its Worker's start, its wasm memory at its end (`wasm.memoryMB`; a threads build's maximum, `maxMemoryMB`) and the most threads it had at once (`threadsMax`). `WEBPOD_HOST_PROFILE=1` makes the process `console.profile` from its start to its exit, for a DevTools client attached to its Worker .
 
-`await pod.hostExec._memReport({ timeoutMs })` (a debugging aid; not a stable API) asks every host Worker what its
-memory is (`src/mem-report.js`) and sums the answers: each Worker's pid, argv (a thread's id and name), its
-`WebAssembly.Memory` objects alive (made with `new WebAssembly.Memory`, a module's own, or imported from another
-Worker: their limits, bytes now, whether shared, and who made them: the package from the stack, else the script, else
-the module's; on WebKit a package's code has no location in its stacks), its napi-rs and light thread Web Workers, and
-the page's SharedArrayBuffers for it (its `ctl`, its 9P sessions' rings). A Worker busy in a long task or blocked does not
-answer in `timeoutMs` (1 s): it is listed with its last answer, `stuck`. No engine reports a Worker's JS heap there
-(`heap` is null; Chromium's DevTools protocol has it per Worker, `Runtime.getHeapUsage`). It goes through an execution
-origin's frame to the controller there.
+`await pod.hostExec._memReport({ timeoutMs })` (a debugging aid; not a stable API) asks every host Worker what its memory is (`src/mem-report.js`) and sums the answers: each Worker's pid, argv (a thread's id and name), its `WebAssembly.Memory` objects alive (made with `new WebAssembly.Memory`, a module's own, or imported from another Worker: their limits, bytes now, whether shared, and who made them: the package from the stack, else the script, else the module's; on WebKit a package's code has no location in its stacks), its napi-rs and light thread Web Workers, and the page's SharedArrayBuffers for it (its `ctl`, its 9P sessions' rings). A Worker busy in a long task or blocked does not answer in `timeoutMs` (1 s): it is listed with its last answer, `stuck`. No engine reports a Worker's JS heap there (`heap` is null; Chromium's DevTools protocol has it per Worker, `Runtime.getHeapUsage`). It goes through an execution origin's frame to the controller there.
 
 ## Performance
 
-A wasm child's start: on the light WASI runner,
-and with `WEBPOD_WASI=0` (node runs the launcher, which runs the program through `node:wasi`); native node running the
-launcher for comparison. Memory: the renderer's resident set with 8 such children asleep, per child.
+A wasm child's start: on the light WASI runner, and with `WEBPOD_WASI=0` (node runs the launcher, which runs the program through `node:wasi`); native node running the launcher for comparison. Memory: the renderer's resident set with 8 such children asleep, per child.
 
 | | Chromium 159 | Firefox 159 | WebKit (Playwright) | `WEBPOD_WASI=0`, Chromium / Firefox / WebKit | native node |
 |---|---|---|---|---|---|
@@ -820,9 +427,7 @@ launcher for comparison. Memory: the renderer's resident set with 8 such childre
 
 The first start of each tool compiles its module (60 to 150 ms more); the page's processes share it after that.
 
-`npm install` of the fixture (vite 6 + react 19 + eslint, 154 packages, with
-its lockfile), empty npm cache, a new pod each run, cold phase. Each
-row is one machine on one day: compare within a row.
+`npm install` of the fixture (vite 6 + react 19 + eslint, 154 packages, with its lockfile), empty npm cache, a new pod each run, cold phase. Each row is one machine on one day: compare within a row.
 
 | | guest's node | host, in the page | host, in an execution origin | WebContainers 1.6.4 |
 |---|---|---|---|---|
@@ -840,25 +445,11 @@ row is one machine on one day: compare within a row.
 | iOS 26.0 Simulator (0.2.0-rc.0 gate) | 162.8 s | 6.6, 5.8 s | 6.2, 6.1 s | |
 | iOS 18.6 Simulator (0.2.0-rc.0 gate) | 170.3 s | 6.8, 5.9 s | 6.2, 5.9 s | |
 
- Safari and iOS rows ran 0.1.3's engine and `node` image, the gate's rows 0.2.0-rc.0's engine,
-`node` and `node-fast`; Safari's second runs had the tarballs in the
-browser's HTTP cache. Host npm's `node_modules` is the same as native npm's: types, modes, links,
-the sha1 of every file and the lockfile (`packages/host-exec/test/run.mjs --npm`,
-`--ignore-scripts`).
+ Safari and iOS rows ran 0.1.3's engine and `node` image, the gate's rows 0.2.0-rc.0's engine, `node` and `node-fast`; Safari's second runs had the tarballs in the browser's HTTP cache. Host npm's `node_modules` is the same as native npm's: types, modes, links, the sha1 of every file and the lockfile (`packages/host-exec/test/run.mjs --npm`, `--ignore-scripts`).
 
-Where a larger cold install's time goes (nuxt's, 469 packages, a registry replica at 40 ms over HTTP/2 with its
-packuments gzipped as the registry's, the test harness's in-memory 9P server; the CPU of the browser's threads from
-`/proc`): native npm 27.3 s (26.2 s of CPU); Chromium 33.0 s (32.9 s of CPU, 23.7 of it the Workers'); WebKit 41.0 s
-(52.7 s: the Workers' 26.3, its main thread, IPC and network process 17.8); Firefox 47.1 s (58.8 s: the Workers'
-42.5). The same tree from a full npm cache: 14.8, 15.8 and 22.3 s. WebKit's host processes do npm's work in the time
-Chromium's do; what it adds is its fetch, outside webpod's code: each chunk of a response (about 14 KB, an HTTP/2
-frame's, compressed or not) goes from its network process over IPC to the page's main thread and on to the Worker
-that reads it, 12 to 16 s of CPU for 638 MB of responses where Chromium takes 4, however the body is read (a stream,
-`arrayBuffer()`, or on the page's main thread); npm 10 fetches every package's full packument (580 MB of JSON for
-nuxt), as it does natively. Firefox runs npm's JavaScript in about 1.6 times Chromium's time.
+Where a larger cold install's time goes (nuxt's, 469 packages, a registry replica at 40 ms over HTTP/2 with its packuments gzipped as the registry's, the test harness's in-memory 9P server; the CPU of the browser's threads from `/proc`): native npm 27.3 s (26.2 s of CPU); Chromium 33.0 s (32.9 s of CPU, 23.7 of it the Workers'); WebKit 41.0 s (52.7 s: the Workers' 26.3, its main thread, IPC and network process 17.8); Firefox 47.1 s (58.8 s: the Workers' 42.5). The same tree from a full npm cache: 14.8, 15.8 and 22.3 s. WebKit's host processes do npm's work in the time Chromium's do; what it adds is its fetch, outside webpod's code: each chunk of a response (about 14 KB, an HTTP/2 frame's, compressed or not) goes from its network process over IPC to the page's main thread and on to the Worker that reads it, 12 to 16 s of CPU for 638 MB of responses where Chromium takes 4, however the body is read (a stream, `arrayBuffer()`, or on the page's main thread); npm 10 fetches every package's full packument (580 MB of JSON for nuxt), as it does natively. Firefox runs npm's JavaScript in about 1.6 times Chromium's time.
 
-`vite dev` of the same app (the Linux machine above; medians of 2 runs, 4 for the host in
-Chromium; HMR is the median of 3 edits per run):
+`vite dev` of the same app (the Linux machine above; medians of 2 runs, 4 for the host in Chromium; HMR is the median of 3 edits per run):
 
 | | guest's node | host, Chromium | WebContainers | host, WebKit |
 |---|---|---|---|---|
@@ -866,8 +457,7 @@ Chromium; HMR is the median of 3 edits per run):
 | preview → first React render | 54.0 s | 1.55 s | 1.65 s | 1.66 s |
 | HMR: write `App.jsx` → re-render | 1.19 s | 44 ms | 50 ms | 71 ms |
 
-A host process's start (Playwright on the Linux machine above, the test harness's processes: a new Worker each,
-node's lib as the SDK passes it; ms):
+A host process's start (Playwright on the Linux machine above, the test harness's processes: a new Worker each, node's lib as the SDK passes it; ms):
 
 | | Chromium | Firefox | WebKit | native node |
 |---|---|---|---|---|
@@ -878,10 +468,7 @@ node's lib as the SDK passes it; ms):
 | pnpm 11 `--version` (a 16 MB ES module; changes in order: before, one-pass blob URLs, no AsyncLocalStorage for pnpm, acorn's scopes) | 3864, 2878, 2620, 2112 | 5710, 3787, 3273, 3109 | 4945, 3629, 3597, 2423 | 421 |
 |... the rewrite from its cache (the next runs) | 1047 | 1373 | 1128 | |
 
-Through the SDK (`pod.exec` with the SDK's controller on a real FS Worker, npm's tree from
-the local node's npm, a 4-core Linux machine; medians of 20, ms; before → after the pool's burst, `hostExec.poolBurst`,
-and host-node.js's chunks). A Worker of the pool's starts a process in 15–35 ms; what costs is a start that finds none
-booted, back to back:
+Through the SDK (`pod.exec` with the SDK's controller on a real FS Worker, npm's tree from the local node's npm, a 4-core Linux machine; medians of 20, ms; before → after the pool's burst, `hostExec.poolBurst`, and host-node.js's chunks). A Worker of the pool's starts a process in 15–35 ms; what costs is a start that finds none booted, back to back:
 
 | | Chromium | Firefox | WebKit |
 |---|---|---|---|
@@ -893,23 +480,9 @@ booted, back to back:
 
 400 ms apart, `npm run` (215, 283, 297) and `npx` (408, 907, 676) are npm's own JS: its processes find booted Workers.
 
-An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
-rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of
-its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
-One that `require()` loads (require(esm), which makes it a function of its own on the same scan's syntax, or acorn's
-parse where it cannot tell; the modules of an import graph's cycle too) is made once too:
-the next processes and threads take the function from there (`r<fingerprint>-<length>-<hash>` files, the ES module
-rewrite's fingerprint, the hash of its URL and text, as the AsyncLocalStorage rewrite's own files are named; its imports
-resolve again each time). @emnapi/core's 340 KB, which every napi-rs wasm addon's runtime loads, took 60 ms in each
-process and each of its threads.
+An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were. One that `require()` loads (require(esm), which makes it a function of its own on the same scan's syntax, or acorn's parse where it cannot tell; the modules of an import graph's cycle too) is made once too: the next processes and threads take the function from there (`r<fingerprint>-<length>-<hash>` files, the ES module rewrite's fingerprint, the hash of its URL and text, as the AsyncLocalStorage rewrite's own files are named; its imports resolve again each time). @emnapi/core's 340 KB, which every napi-rs wasm addon's runtime loads, took 60 ms in each process and each of its threads.
 
-oxlint and oxfmt (the test harness's processes, `run.mjs --project` with node's lib as the SDK passes it, ms, a
-project of 6 files and one of 250, each command after a first run; WebKit: medians of 3 runs). A run waited 1 s for a
-thread that had loaded (napi-rs threads's hold), its threads started one after the other (oxlint 3, oxfmt 5, each
-a host thread's boot and the addon's load in it: 300 ms) and each parsed @emnapi/core and resolved its runtime's modules
-again. Now a thread holds its process only until it has loaded, oxlint's and oxfmt's are loaded with the addon,
-together (`NAPI_THREADS_AHEAD` in `src/substitutes.js`), and a thread takes its process's module resolutions and
-require()'s functions:
+oxlint and oxfmt (the test harness's processes, `run.mjs --project` with node's lib as the SDK passes it, ms, a project of 6 files and one of 250, each command after a first run; WebKit: medians of 3 runs). A run waited 1 s for a thread that had loaded (napi-rs threads's hold), its threads started one after the other (oxlint 3, oxfmt 5, each a host thread's boot and the addon's load in it: 300 ms) and each parsed @emnapi/core and resolved its runtime's modules again. Now a thread holds its process only until it has loaded, oxlint's and oxfmt's are loaded with the addon, together (`NAPI_THREADS_AHEAD` in `src/substitutes.js`), and a thread takes its process's module resolutions and require()'s functions:
 
 | | Chromium | Firefox | WebKit | native node |
 |---|---|---|---|---|
@@ -920,15 +493,9 @@ require()'s functions:
 | `oxlint --version` | 674, 726 | 974, 968 | 824, 800 | 35–70 |
 | fixture `napi/oxc` (`run.cjs`: oxlint twice, oxfmt twice) | 7525, 4869 | 8809, 4828 | 8583, 4245 | 294–358 |
 
-The wasm bindings are not what takes the time: their Module is compiled once for the page (Chromium: 21 ms for oxlint's
-12.5 MB) and posted to the threads, and on wasm their rayon pool has one thread (`--threads` does not change that).
-(Once for the page: by the first process that needs it; processes started before it had it compile their own, as a
-Module reaches another Worker in a message only, `packages/host-exec/README.md`.) What
-is left is mostly the threads' start (3 at once for oxlint, 5 for oxfmt, which compete for the cores and the 9P server)
-and the process's own. `oxlint --version` starts its two threads ahead too and gains nothing from them.
+The wasm bindings are not what takes the time: their Module is compiled once for the page (Chromium: 21 ms for oxlint's 12.5 MB) and posted to the threads, and on wasm their rayon pool has one thread (`--threads` does not change that). (Once for the page: by the first process that needs it; processes started before it had it compile their own, as a Module reaches another Worker in a message only, `packages/host-exec/README.md`.) What is left is mostly the threads' start (3 at once for oxlint, 5 for oxfmt, which compete for the cores and the 9P server) and the process's own. `oxlint --version` starts its two threads ahead too and gains nothing from them.
 
-A CommonJS app's start (the same machine and harness, the project's files on its 9P mount: `test/run.mjs
---project`; ms, medians of 9 runs, 3 for jest's runs; before, after):
+A CommonJS app's start (the same machine and harness, the project's files on its 9P mount: `test/run.mjs --project`; ms, medians of 9 runs, 3 for jest's runs; before, after):
 
 | | Chromium | Firefox | WebKit | native node |
 |---|---|---|---|---|
@@ -938,36 +505,11 @@ A CommonJS app's start (the same machine and harness, the project's files on its
 |... second run | 1298, 1044 | 2085, 1529 | 1839, 1530 | 382 |
 | `npm --version`, `npx --version` (unchanged) | 246, 245 | 308, 311 | 294, 305 | 67, 68 |
 
-A module's file is read in one round trip (`P9Vfs.readFile`: its Tgetattr and first Tread go with the open's Twalk and
-Tlopen) and to the size its stat gave, without a read for the end; the CJS loader's lookups (package.json in each
-directory up a module's path, a request's extensions and index files: `internalModuleStat`) are answered from the
-directory's listing, read whole at the second lookup there and kept as the stat cache is (`P9Vfs.entryType`; not for
-a directory with a symlink on its path). The app's 9P messages went from 3635 to 2144, jest's first run's from 20297 to
-13816. npm and npx load from the release tree, without 9P: what is left is JavaScript, node's own lib compiled as they
-require it (132 modules, 28–34 ms in Chromium) and theirs.
+A module's file is read in one round trip (`P9Vfs.readFile`: its Tgetattr and first Tread go with the open's Twalk and Tlopen) and to the size its stat gave, without a read for the end; the CJS loader's lookups (package.json in each directory up a module's path, a request's extensions and index files: `internalModuleStat`) are answered from the directory's listing, read whole at the second lookup there and kept as the stat cache is (`P9Vfs.entryType`; not for a directory with a symlink on its path). The app's 9P messages went from 3635 to 2144, jest's first run's from 20297 to 13816. npm and npx load from the release tree, without 9P: what is left is JavaScript, node's own lib compiled as they require it (132 modules, 28–34 ms in Chromium) and theirs.
 
-Firefox 159: spawn → first render 4.95, 5.66 s on the host
-(guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
-about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry
-requests and the 9P round trips are not slower), hence its `npm install`.
+Firefox 159: spawn → first render 4.95, 5.66 s on the host (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry requests and the 9P round trips are not slower), hence its `npm install`.
 
-Playwright's Firefox, its own build (Juggler's), captures async stacks for every page and Worker,
-where Mozilla's builds, release and Nightly alike, do so only for a page the devtools debug
-(`javascript.options.asyncstack_capture_debuggee_only`, true in each; Firefox 161.0.1 here: a chain
-of 50 awaits 2,000 times took 36–54 ms, 156–168 ms with that option off; Playwright's 159: 192–207
-ms, 40–48 ms with `javascript.options.asyncstack` false; 200,000 awaits in a Worker: 9 ms in
-161.0.1, 6–7 ms in Nightly 164.0a1, 92–101 ms in Playwright's 159, launched by Playwright or not).
- numbers were measured with them on, and the bench runs Firefox with them off since
-(`BENCH_FIREFOX_ASYNCSTACK=1`: on); the host-exec harness and the e2e tests run Playwright's
-Firefox as it is, which overstates Firefox's cost. In a host process they cost a lot of the awaits
-themselves (`packages/host-exec/test/: 560–570 awaits per ms with them, 2,400–2,600
-without; Chromium 20,000–22,000, Playwright's WebKit 15,000–18,000, native node 15,000), and a part
-of what the tools do: a warm `npm install` of a Nuxt app (482 packages, from npm's cache, the
-harness's project page, 4 runs) took 21.3–23.2 s in Firefox 161.0.1, 26.6–28.4 s in
-Playwright's 159 and 15.5–17.1 s in Chromium 159, each launched without Playwright; through
-Playwright 26.4–29.9 s in its Firefox and 17.5–19.2 s in Chromium (the DevTools protocol attached:
-Chromium's `new Error` is slower then)., the machine above, Firefox 159, medians of 4 runs (`vite dev`) and of 2
-(the rest), async stacks on / off; the guest's node is the same either way:
+Playwright's Firefox, its own build (Juggler's), captures async stacks for every page and Worker, where Mozilla's builds, release and Nightly alike, do so only for a page the devtools debug (`javascript.options.asyncstack_capture_debuggee_only`, true in each; Firefox 161.0.1 here: a chain of 50 awaits 2,000 times took 36–54 ms, 156–168 ms with that option off; Playwright's 159: 192–207 ms, 40–48 ms with `javascript.options.asyncstack` false; 200,000 awaits in a Worker: 9 ms in 161.0.1, 6–7 ms in Nightly 164.0a1, 92–101 ms in Playwright's 159, launched by Playwright or not). numbers were measured with them on, and the bench runs Firefox with them off since (`BENCH_FIREFOX_ASYNCSTACK=1`: on); the host-exec harness and the e2e tests run Playwright's Firefox as it is, which overstates Firefox's cost. In a host process they cost a lot of the awaits themselves (`packages/host-exec/test/: 560–570 awaits per ms with them, 2,400–2,600 without; Chromium 20,000–22,000, Playwright's WebKit 15,000–18,000, native node 15,000), and a part of what the tools do: a warm `npm install` of a Nuxt app (482 packages, from npm's cache, the harness's project page, 4 runs) took 21.3–23.2 s in Firefox 161.0.1, 26.6–28.4 s in Playwright's 159 and 15.5–17.1 s in Chromium 159, each launched without Playwright; through Playwright 26.4–29.9 s in its Firefox and 17.5–19.2 s in Chromium (the DevTools protocol attached: Chromium's `new Error` is slower then)., the machine above, Firefox 159, medians of 4 runs (`vite dev`) and of 2 (the rest), async stacks on / off; the guest's node is the same either way:
 
 | | host, in the page | host, in an execution origin |
 |---|---|---|
@@ -978,19 +520,11 @@ Chromium's `new Error` is slower then)., the machine above, Firefox 159, medians
 | `tsc --noEmit` | | 1.8 / 1.8 s |
 | `pnpm install` (pnpm 9) | | 14.2 / 13.9 s |
 
-Chromium the same session: spawn → first render 4.1–5.4 s, HMR 43–58 ms, `npm ci` 3.9 s, `tsc` 1.4 s,
-`pnpm install` 9.4 s.
+Chromium the same session: spawn → first render 4.1–5.4 s, HMR 43–58 ms, `npm ci` 3.9 s, `tsc` 1.4 s, `pnpm install` 9.4 s.
 
-Memory:
-npm install, npm ci, vite dev with HMR, vitest, then vite dev and vitest at once peak at 3.4–4.1 GB
-with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle host process costs
-17–27 MB on WebKit, 10 MB on Chromium: the page's Workers share one indexed copy of Node's lib, and
-each decodes the modules its process compiles. Host processes give their memory back when they exit;
-on WebKit the guest's keeps growing with the processes it runs.
+Memory: npm install, npm ci, vite dev with HMR, vitest, then vite dev and vitest at once peak at 3.4–4.1 GB with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle host process costs 17–27 MB on WebKit, 10 MB on Chromium: the page's Workers share one indexed copy of Node's lib, and each decodes the modules its process compiles. Host processes give their memory back when they exit; on WebKit the guest's keeps growing with the processes it runs.
 
-AsyncLocalStorage across `await` (Chromium on the Linux machine above, 0.2.0-rc.0's engine and `node-fast`,
-host processes in an execution origin, a cold pod per run with the cases one after the other; runs here vary by up to
-15 %). Package managers and tsc run without it (`ACF_SKIP`), as fast as with `WEBPOD_ACF=0` (medians of 5 runs):
+AsyncLocalStorage across `await` (Chromium on the Linux machine above, 0.2.0-rc.0's engine and `node-fast`, host processes in an execution origin, a cold pod per run with the cases one after the other; runs here vary by up to 15 %). Package managers and tsc run without it (`ACF_SKIP`), as fast as with `WEBPOD_ACF=0` (medians of 5 runs):
 
 | | default (`ACF_SKIP`) | `WEBPOD_ACF=1` | `WEBPOD_ACF=0` |
 |---|---|---|---|
@@ -998,9 +532,7 @@ host processes in an execution origin, a cold pod per run with the cases one aft
 | `npm install` of the vite + React fixture, npm's cache warm | 2.77 s | 3.34 s | 2.76 s |
 | `tsc --noEmit` | 1.32 s | 1.53 s | 1.33 s |
 
-Elsewhere it costs a few percent (medians of 3 runs; a process's own time, `WEBPOD_HOST_STATS`): the rewrite itself is
-about 40 ms in jest with jsdom (65 sources), 60–90 ms in vitest (its ES modules' walk), the rest is the frames'
-bookkeeping at run time.
+Elsewhere it costs a few percent (medians of 3 runs; a process's own time, `WEBPOD_HOST_STATS`): the rewrite itself is about 40 ms in jest with jsdom (65 sources), 60–90 ms in vitest (its ES modules' walk), the rest is the frames' bookkeeping at run time.
 
 | | on | `WEBPOD_ACF=0` |
 |---|---|---|
@@ -1010,29 +542,11 @@ bookkeeping at run time.
 | vite dev: preview → first React render | 1.47 s | 1.44 s |
 | vite dev: HMR | 49 ms | 45 ms |
 
-The rewritten sources' cache (`/workspace/.webpod/cache/acf/v<fingerprint>`) keeps sources of 64 KB and more, one file
-each: a smaller one is rewritten in a few ms, less than writing its cache file costs in a cold pod (jest with jsdom wrote
-68 with 8 KB as the limit, about 300 ms). A directory per version of the rewrite, its fingerprint: a hash of what makes
-its output, the build's (`packages/host-exec/scripts/rewrite-fingerprint.mjs`; the ES module rewrite's files there have
-theirs, `e<fingerprint>-...`), so a release that does not change the rewrites keeps the cache. A process's first write
-there removes the other versions' but the most recently written one (another release's on the same workspace). Nothing
-removes the files of package versions a workspace no longer has; deleting the cache is safe.
+The rewritten sources' cache (`/workspace/.webpod/cache/acf/v<fingerprint>`) keeps sources of 64 KB and more, one file each: a smaller one is rewritten in a few ms, less than writing its cache file costs in a cold pod (jest with jsdom wrote 68 with 8 KB as the limit, about 300 ms). A directory per version of the rewrite, its fingerprint: a hash of what makes its output, the build's (`packages/host-exec/scripts/rewrite-fingerprint.mjs`; the ES module rewrite's files there have theirs, `e<fingerprint>-...`), so a release that does not change the rewrites keeps the cache. A process's first write there removes the other versions' but the most recently written one (another release's on the same workspace). Nothing removes the files of package versions a workspace no longer has; deleting the cache is safe.
 
-The guest's own commands on the shared workspace go through 9P under emulation, a few round trips per file: on
-the bench's Angular project, BusyBox `find node_modules -type f` over its 16,205
-files took 73 s and `rm -rf node_modules` 149 s, where `node -e "fs.rmSync('node_modules', { recursive: true })"` from
-the same shell (a host process) took 4.9 s, and `npm ci` removes it on the host as part of its 29 s. Large trees are
-better removed or walked by a host process.
+The guest's own commands on the shared workspace go through 9P under emulation, a few round trips per file: on the bench's Angular project, BusyBox `find node_modules -type f` over its 16,205 files took 73 s and `rm -rf node_modules` 149 s, where `node -e "fs.rmSync('node_modules', { recursive: true })"` from the same shell (a host process) took 4.9 s, and `npm ci` removes it on the host as part of its 29 s. Large trees are better removed or walked by a host process.
 
-A directory's walk and a WASI program's files (the test harness's processes, `run.mjs --project`, the Linux machine
-above, a work tree of 2000 files in 40 directories; a command's whole time, its two node processes and the wasm's compile
-included: about 450 ms of each; medians of 3 runs, of 9 for git status and rg; ms, before, after). A stat in a directory the process listed,
-right after the one before it there (an entry or a few on, in readdir's order), brings the stats of the next entries in
-the same round trip, 32 then up to 256 as the walk goes on: node's `readdirSync` and `lstatSync` of each entry, a WASI
-program's `fd_readdir` and `path_filestat_get`; a WASI program's stats list a directory after 4 misses in a row there (git
-refreshes its index in name order, without a readdir); its read-only `path_open` brings the file's attributes and first
-64 KB; its readdir is one round trip. Stats here and there in a big directory fetch nothing more (20,000 entries, 3
-lstats after a readdir: 0.2–1 ms each, as before):
+A directory's walk and a WASI program's files (the test harness's processes, `run.mjs --project`, the Linux machine above, a work tree of 2000 files in 40 directories; a command's whole time, its two node processes and the wasm's compile included: about 450 ms of each; medians of 3 runs, of 9 for git status and rg; ms, before, after). A stat in a directory the process listed, right after the one before it there (an entry or a few on, in readdir's order), brings the stats of the next entries in the same round trip, 32 then up to 256 as the walk goes on: node's `readdirSync` and `lstatSync` of each entry, a WASI program's `fd_readdir` and `path_filestat_get`; a WASI program's stats list a directory after 4 misses in a row there (git refreshes its index in name order, without a readdir); its read-only `path_open` brings the file's attributes and first 64 KB; its readdir is one round trip. Stats here and there in a big directory fetch nothing more (20,000 entries, 3 lstats after a readdir: 0.2–1 ms each, as before):
 
 | | Chromium | Firefox | WebKit | native |
 |---|---|---|---|---|
@@ -1043,14 +557,8 @@ lstats after a readdir: 0.2–1 ms each, as before):
 | `git commit` | 854, 911 | 1105, 1054 | 1045, 864 | 119 |
 | `rg -c` (ripgrep 16, wasm32-wasip1) | 1358, 938 | 1718, 1124 | 1560, 988 | 125 |
 
-What is left of git's and rg's 9P traffic is mostly a round trip per file opened and git add's writes of its objects (a
-temporary file written, linked to its name, unlinked: three waits each). `npm ci` and vite dev's cold start are as before.
+What is left of git's and rg's 9P traffic is mostly a round trip per file opened and git add's writes of its objects (a temporary file written, linked to its name, unlinked: three waits each). `npm ci` and vite dev's cold start are as before.
 
-Stats of a directory's entries that come all at once, as rimraf's `fs.promises.rm(path, { recursive: true })` makes them
-(npm ci removes an existing node_modules so, each top-level entry's at once), fetch each stat once: a stat of an
-entry a prefetch asked for already, its answer still on its way, prefetches nothing more. Each of them fetched the next
-entries again: about 40 9P requests a file, a million for the 16k files of an Angular app's node_modules, 128 s in
-Chromium (WebKit and Firefox make as many: the case below); 100k and 3.6 s now. The case rm-concurrent-prefetch (960 files)
-made 81,422 requests, 6,755 now.
+Stats of a directory's entries that come all at once, as rimraf's `fs.promises.rm(path, { recursive: true })` makes them (npm ci removes an existing node_modules so, each top-level entry's at once), fetch each stat once: a stat of an entry a prefetch asked for already, its answer still on its way, prefetches nothing more. Each of them fetched the next entries again: about 40 9P requests a file, a million for the 16k files of an Angular app's node_modules, 128 s in Chromium (WebKit and Firefox make as many: the case below); 100k and 3.6 s now. The case rm-concurrent-prefetch (960 files) made 81,422 requests, 6,755 now.
 
  has the conditions and the raw results.
