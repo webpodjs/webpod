@@ -70,6 +70,14 @@ jobs:
         working-directory: .
       - run: npm run build -w @webpodjs/vite-plugin
         working-directory: .
+      # The previews' {id}.localhost origins: macOS 15 does not resolve subdomains of localhost.
+      - name: Resolve *.localhost
+        run: |
+          brew install dnsmasq
+          sudo "$(brew --prefix)/sbin/dnsmasq" --address=/localhost/127.0.0.1 --listen-address=127.0.0.1 --bind-interfaces --no-resolv --no-hosts
+          sudo mkdir -p /etc/resolver
+          echo 'nameserver 127.0.0.1' | sudo tee /etc/resolver/localhost
+          dscacheutil -q host -a name probe.localhost
       - name: Playwright WebKit on macOS
         run: |
           npx playwright install webkit
