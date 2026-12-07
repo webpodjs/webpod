@@ -3,7 +3,8 @@
 // without an /etc/hosts entry the net Worker's fetch() to echo.webpod.test fails and the guest
 // sees 502. The webkit project sends its traffic here (playwright.config.ts): aliased names are
 // connected to their target, everything else as named. Plain HTTP is forwarded, TLS goes through
-// CONNECT tunnels.
+// CONNECT tunnels. Subdomains of localhost are localhost (RFC 6761): macOS 15's resolver (the CI
+// runner's) does not resolve them, so Playwright WebKit on macOS sends them here too.
 
 import { createServer, request } from 'node:http';
 import { connect } from 'node:net';
@@ -11,7 +12,10 @@ import { connect } from 'node:net';
 const HOP = ['connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'te', 'trailer', 'upgrade'];
 
 export function createResolverProxy(aliases) {
-  const resolve = (host) => aliases[host.toLowerCase()] ?? host;
+  const resolve = (host) => {
+    const h = host.toLowerCase();
+    return aliases[h] ?? (h.endsWith('.localhost') ? 'localhost' : host);
+  };
   const server = createServer((req, res) => {
     let url;
     try {
