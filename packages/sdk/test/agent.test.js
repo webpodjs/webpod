@@ -129,7 +129,11 @@ test("beforeSpawn holds a spawn and what it is sent meanwhile", { skip }, async 
 
 test("spawn as another user", { skip }, () =>
   withPod(async (pod) => {
-    assert.equal((await pod.exec("id", ["-u"], { user: "nobody" })).stdout.trim() !== "0", true);
+    if (process.getuid?.() === 0) {
+      assert.equal((await pod.exec("id", ["-u"], { user: "nobody" })).stdout.trim() !== "0", true);
+    } else {
+      await assert.rejects(pod.exec("id", ["-u"], { user: "nobody" }), (e) => e instanceof WebPodError && e.code === "EPERM");
+    }
     await assert.rejects(pod.spawn("true", [], { user: "no-such-user" }).exit, (e) => e.code === "EINVAL");
   }));
 
@@ -654,7 +658,13 @@ test("the pod goes on with the agent's next session after the agent is killed", 
   // The last agent's sh and its sleep: ended by the next agent process.
   let gone = false;
   for (let i = 0; i < 100 && !gone; i++) {
-    gone = !/^\d+ \([^)]*\) [^Z]/.test(readFileSync(`/proc/${bg}/stat`, { encoding: "utf8", flag: "a+" }));
+    let stat = "";
+    try {
+      stat = readFileSync(`/proc/${bg}/stat`, "utf8");
+    } catch (e) {
+      if (e.code !== "ENOENT" && e.code !== "ESRCH") throw e;
+    }
+    gone = !/^\d+ \([^)]*\) [^Z]/.test(stat);
     if (!gone) await sleep(20);
   }
   assert.ok(gone, "the last session's sleep still runs");
