@@ -241,4 +241,4 @@ wpm install php duckdb curl pandoc
 - `<PodFileTree />`：实时同步 `/workspace` 的文件树组件。
 - `usePod()` / `useProcess()`：用于操作当前容器与进程状态的 Hooks。
 
-完整应用范例可参考仓库中的 `examples/mini-ide`（迷你在线 IDE）与 `examples/agent-sandbox`（AI Agent 代码执行沙箱）。
+完整应用范例可参考 [webpod-examples](https://github.com/webpodjs/webpod-examples) 仓库中的 `mini-ide`（迷你在线 IDE）与 `agent-sandbox`（AI Agent 代码执行沙箱）。

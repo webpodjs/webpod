@@ -1,5 +1,0 @@
-# Host processes' $HOME (/root, kept in OPFS) and /tmp (in memory), 9P shares the SDK mounts in the guest
-# with hostExec on. Their devices are attached whether it is on or
-# not, so the boot snapshot's device layout matches both ways.
-webpod-home
-webpod-tmp

@@ -1,0 +1,55 @@
+name: Publish
+# Publishes a release's npm packages: the tarballs of its GitHub release (release.yml), checked against its SHA256SUMS.
+# By hand, once the version's sites serve it (docs/release.md: webpodexec.top, webpodsandbox.top). Needs the NPM_TOKEN
+# secret; dry run unless publish is set.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (X.Y.Z or X.Y.Z-rc.N): its GitHub release's tarballs"
+        required: true
+      publish:
+        description: "Publish (otherwise npm publish --dry-run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - id: v
+        name: Version
+        run: |
+          version="${{ inputs.version }}"
+          version="${version#v}"
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "bad version $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in *-*) echo "tag=next" >> "$GITHUB_OUTPUT" ;; *) echo "tag=latest" >> "$GITHUB_OUTPUT" ;; esac
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: The release's tarballs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v${{ steps.v.outputs.version }}" --repo "$GITHUB_REPOSITORY" -D release -p 'webpodjs-*.tgz' -p SHA256SUMS
+          (cd release && sha256sum -c --ignore-missing SHA256SUMS)
+      - name: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -- --access public --tag "${{ steps.v.outputs.tag }}"
+          if [ "$PUBLISH" = true ]; then
+            [ -n "$NODE_AUTH_TOKEN" ] || { echo "publishing needs the NPM_TOKEN secret"; exit 1; }
+          else
+            set -- "$@" --dry-run
+          fi
+          # Dependency order (scripts/release/packages.mjs): abi, sdk, the Workers, react, vite-plugin.
+          for p in abi sdk fs-worker net-worker react vite-plugin; do
+            npm publish "release/webpodjs-$p-${{ steps.v.outputs.version }}.tgz" "$@"
+          done

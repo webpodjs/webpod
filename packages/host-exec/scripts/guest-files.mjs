@@ -6,7 +6,7 @@
 // /usr/lib (libssl.so.<n>, libcrypto.so.<n>), which prisma lists for its OpenSSL version: links to a path that is not
 // there (GUEST_ONLY), the libraries being the guest's (a host process has no use for them).
 //   node scripts/guest-files.mjs <source> <root>
-// <source>: the image's source as images/node-fast/source names it (node:22-alpine@sha256:...), which the build checks
+// <source>: the image's source as webpod-images/node-fast/source names it (node:22-alpine@sha256:...), which the build checks
 // guest-files.js against (scripts/build.mjs); <root>: that image's root file system (docker create <source> and docker
 // export; or those files of its linux/amd64 layers, from the registry).
 import { createHash } from "node:crypto";
@@ -45,7 +45,7 @@ writeFileSync(new URL("../src/guest-files.js", import.meta.url), [
   "// " + source + ":",
   ...out.map((f) => "//   " + f.path + (f.mode === 0o120777 ? " -> " + f.data : " (sha256 " + sha(f.data) + ")")),
   "// It goes with that image: run the script again for another one.",
-  "/** The image these are of: the build checks it against images/node-fast/source and images/node/source. */",
+  "/** The image these are of: the build checks it against node-version.json's image, which webpod-images/node-fast/source and webpod-images/node/source are (its check-sources.mjs). */",
   "export const GUEST_FILES_IMAGE = " + JSON.stringify(source) + ";",
   "/** The image's platform files, for host processes' read-only tree (ro-tree.js); its OpenSSL libraries' names, links to",
   " * " + GUEST_ONLY + ", which is not there. */",

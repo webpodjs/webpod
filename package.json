@@ -9,8 +9,7 @@
     "packages/host-exec",
     "packages/react",
     "packages/vite-plugin",
-    "packages/e2e",
-    "examples/*"
+    "packages/e2e"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",

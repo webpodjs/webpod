@@ -122,8 +122,9 @@ once per version: `~/.cache/webpod/node-src/v<version>` (`$XDG_CACHE_HOME/webpod
 so `git clean` does not drop it. When the download fails (offline), the build prints how to put the source in place
 by hand (`NODE_SRC=...`) and skips this package with a warning, so the root `npm run build` and the other packages
 go on; with `CI` or `WEBPOD_HOST_EXEC_STRICT=1` set it fails instead. It fails when the pins disagree: the
-image in `images/node/source`, the version in the source's `src/node_version.h` and the node that dumped
-`node-ref/bindings.json` must all be the one in `node-version.json`.
+image of `src/guest-abi.js` and `src/guest-files.js`, the version in the source's `src/node_version.h` and the node
+that dumped `node-ref/bindings.json` must all be the one in `node-version.json`; webpod-images' release fails when its
+`node/source` and `node-fast/source` are not that image (its `check-sources.mjs`, on this package's `node-version.json`).
 
 zlib's inflate (zlib 1.3.1, its release tarball checked against a pinned sha256 and cached the same way, in
 `zlib-src/`) and SHA-512's compression function (`wasm/sha512.c`) are compiled to wasm with `clang --target=wasm32`
@@ -144,7 +145,7 @@ none; an inflate stream's at its end already), and the instance goes a second af
 devDependency @sqlite.org/sqlite-wasm (SQLite 3.54.1, node 22.23.5's), its sha256 pinned in `scripts/build.mjs`
 (`src/sqlite-wasm.js` implements that build's imports), copied to `dist/sqlite3.wasm`; no compiler is involved.
 
-To move to another node: change `images/node/source`, then `node-version.json` (version, image, tarball URL
+To move to another node: change webpod-images' `node/source` and `node-fast/source`, then `node-version.json` (version, image, tarball URL
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.
 
@@ -165,7 +166,7 @@ chunk that uses a name of `host-node.js`'s scope without importing it, imports o
 imports only. A chunk is an `asset` (below): the page gives it, and the SDK's controller fetches every chunk ahead once
 the first Worker booted and the page is idle (not on constrained devices), so a process that first needs one offline
 has it. **The files to ship**: every `host-node-*.js` of `host-node-chunks.json`, next to `worker.js`. The npm package
-has `dist/` whole (`files`), `deploy/webpodexec-top/build.sh` copies a release's package `dist/` whole per version (an
+has `dist/` whole (`files`), webpodjs/webpod-exec's `build.sh` copies a release's package `dist/` whole per version (an
 older version from its own release), the Vite plugin serves the package's `dist/` as `host-exec/`, and
 `scripts/release/build-assets.sh` fails a release whose package lacks one; the SDK's `HOST_CHUNKS`
 (`packages/sdk/src/host-exec/protocol.ts`) must list the same files (its test compares them).

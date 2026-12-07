@@ -6,7 +6,7 @@
 //   /usr/lib/libcrypto.so.3 -> /.webpod/guest-only/usr/lib/libcrypto.so.3
 //   /usr/lib/libssl.so.3 -> /.webpod/guest-only/usr/lib/libssl.so.3
 // It goes with that image: run the script again for another one.
-/** The image these are of: the build checks it against images/node-fast/source and images/node/source. */
+/** The image these are of: the build checks it against node-version.json's image, which webpod-images/node-fast/source and webpod-images/node/source are (its check-sources.mjs). */
 export const GUEST_FILES_IMAGE = "node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a";
 /** The image's platform files, for host processes' read-only tree (ro-tree.js); its OpenSSL libraries' names, links to
  * /.webpod/guest-only, which is not there. */

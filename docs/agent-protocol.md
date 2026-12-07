@@ -146,7 +146,7 @@ for a frame cut short only when such a run follows it; anything else is a broken
 ## Host mode (`host-exec`)
 
 The guest's `node` can run in the page instead: in images with
-host mode (`node-fast`: `/usr/local/sbin/node`, first in `PATH`, images/README.md) `node` is this binary, which
+host mode (`node-fast`: `/usr/local/sbin/node`, first in `PATH`, webpod-images/README.md) `node` is this binary, which
 acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node is `/usr/libexec/webpod/node`
 (`WEBPOD_GUEST_NODE`).
 

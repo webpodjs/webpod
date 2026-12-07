@@ -3,10 +3,13 @@
 # commit: its test tree) and the candidate's assets, one after the other, a log each, and a summary table.
 #   scripts/release/gate-linux.sh <assets dir> <out dir> [item...]
 # <assets dir>: scripts/release/build-assets.sh's output or the GitHub release's files (SHA256SUMS, release.json, the
-# engine, the images with their boot snapshots, the npm tarballs, the npm tree). Items (default: all, in this order):
-#   sums         the assets against SHA256SUMS
-#   versions     deploy/*/versions: every SDK version npm has (a release, from the oldest listed on) is listed, as a
-#                deploy rebuilds each site from its list (and would stop serving one it lacks)
+# engine, the npm tarballs), with webpodjs/webpod-images' release of the version (its release.sh's output: the images
+# with their boot snapshots, the npm tree, images.json, and its SHA256SUMS as SHA256SUMS.images). Items (default: all,
+# in this order):
+#   sums         the assets against SHA256SUMS and SHA256SUMS.images
+#   versions     the sites' versions (webpodjs/webpod-sandbox's and webpodjs/webpod-exec's): every SDK version npm has
+#                (a release, from the oldest listed on) is listed, as a deploy rebuilds each site from its list (and
+#                would stop serving one it lacks)
 #   tree         the checkout's own tests: cargo test, clippy (native, wasm32) and fmt of webpod-fs, webpod-net and
 # webpod-agent (native only: the guest's agent); abi,
 #                SDK and host-exec unit tests (builds the checkout first unless GATE_SKIP_BUILD=1); and whether the
@@ -34,13 +37,15 @@
 #   upgrade      packages/e2e/scripts/upgrade-check: GATE_OLD's release (its assets), then this one, then GATE_OLD's
 # p9 packages/e2e/scripts/p9-timing.mjs: a base pod of GATE_OLD's release and one of this one, the guest's
 # metadata steps on /workspace, in the browsers: this one's at most 0.85 of GATE_OLD's in each
-#   sandbox      preview-sandbox.spec: deploy/webpodsandbox-top built with its versions and this one, served by wrangler
+#   sandbox      preview-sandbox.spec: webpodjs/webpod-sandbox (WEBPOD_SANDBOX) built with its versions and this one, served by wrangler
 #                dev; each version's relay with its SDK, and a vite dev server's HMR through this one
 #   smoke        scripts/release/smoke.sh, the quick start (SMOKE_PREVIEW=app: the preview on the app's origin)
 # Env: GATE_BROWSERS (default "chromium firefox webkit"), GATE_OLD, GATE_TOOLS, GATE_TOOLBUILD, GATE_SKIP_BUILD,
 # GATE_KEEP_TMP (each item's TMPDIR, <out>/tmp/<item>, is removed after it: browsers leave profiles and files there),
 # WEBPOD_TOOLS (a checkout of https://github.com/webpodjs/webpod-tools, the tool packages' recipes: toolbuild's and
-# tools-local's list of tools; default ../webpod-tools beside this checkout).
+# tools-local's list of tools; default ../webpod-tools beside this checkout), WEBPOD_SANDBOX and WEBPOD_EXEC (checkouts of
+# https://github.com/webpodjs/webpod-sandbox and webpod-exec: versions' and sandbox's; default ../webpod-sandbox and
+# ../webpod-exec).
 # Needs what build-assets.sh needs for tree and toolbuild (Rust, wasm-bindgen, node 22), zstd, Playwright's browsers,
 # nothing listening on the e2e ports (4173-4178: Playwright would use a server left running); bsnap needs
 # qemu-system-x86_64; versions, toolbuild, tools-npm, upgrade, sandbox and smoke need the network.
@@ -51,6 +56,8 @@
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 tools=${WEBPOD_TOOLS:-$here/../webpod-tools}/scripts/tools
+sandbox=${WEBPOD_SANDBOX:-$here/../webpod-sandbox}
+execsite=${WEBPOD_EXEC:-$here/../webpod-exec}
 assets=$(cd "${1:?usage: gate-linux.sh <assets dir> <out dir> [item...]}" && pwd)
 mkdir -p "${2:?usage: gate-linux.sh <assets dir> <out dir> [item...]}"
 out=$(cd "$2" && pwd)
@@ -155,12 +162,12 @@ tool_pkgs() {
 
 item_sums() {
   l=$out/sums.log
-  (cd "$assets" && sha256sum -c SHA256SUMS) > "$l" 2>&1 && record sums pass "$(grep -c ': OK$' "$l") files OK" "$l" || record sums fail "$(grep -vc ': OK$' "$l") not OK" "$l"
+  (cd "$assets" && for s in SHA256SUMS SHA256SUMS.images; do [ ! -f "$s" ] || sha256sum -c "$s" || exit 1; done) > "$l" 2>&1 && record sums pass "$(grep -c ': OK$' "$l") files OK" "$l" || record sums fail "$(grep -vc ': OK$' "$l") not OK" "$l"
 }
 
 item_versions() {
   l=$out/versions.log
-  # the check of deploy/check-versions.mjs (release/0.2.5), for every list
+  # the check of the sites' check-versions.mjs (release/0.2.5), for every list
   node -e '
     const { readFileSync } = require("fs"), { execFileSync } = require("child_process");
     const n = (v) => v.split(".").map(Number), older = (a, b) => { const x = n(a), y = n(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false; };
@@ -170,10 +177,10 @@ item_versions() {
       const listed = readFileSync(f, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
       const oldest = listed.reduce((a, v) => (older(v, a) ? v : a));
       const missing = published.filter((v) => !older(v, oldest) && !listed.includes(v));
-      console.log(f.replace(/.*\/deploy\//, "deploy/") + ": " + listed[0] + " to " + listed[listed.length - 1] + (missing.length ? ", lacks " + missing.join(", ") : ", every published version"));
+      console.log(f.replace(/.*\/([^/]+\/versions)$/, "$1") + ": " + listed[0] + " to " + listed[listed.length - 1] + (missing.length ? ", lacks " + missing.join(", ") : ", every published version"));
       if (missing.length) bad++;
     }
-    process.exit(bad ? 1 : 0);' "$here"/deploy/*/versions > "$l" 2>&1 && record versions pass "$(tr '\n' ';' < "$l" | sed 's/;$//; s/;/; /g')" "$l" \
+    process.exit(bad ? 1 : 0);' "$sandbox/versions" "$execsite/versions" > "$l" 2>&1 && record versions pass "$(tr '\n' ';' < "$l" | sed 's/;$//; s/;/; /g')" "$l" \
     || record versions fail "$(tr '\n' ';' < "$l" | sed 's/;$//; s/;/; /g')" "$l"
 }
 
@@ -466,9 +473,10 @@ item_p9() {
 item_sandbox() {
   stage_assets && use_assets_host_exec && tool_pkgs || { record sandbox fail "staging failed" "$out/stage-tools.log"; return; }
   l=$out/sandbox; mkdir -p "$l" "$out/roots/sdks"
-  d=$here/deploy/webpodsandbox-top
+  d=$sandbox
+  [ -f "$d/build.sh" ] || { record sandbox fail "no webpod-sandbox checkout at $d (WEBPOD_SANDBOX)" ""; return; }
   [ -x "$d/node_modules/.bin/wrangler" ] || (cd "$d" && npm ci --no-audit --no-fund) > "$l/npm.log" 2>&1
-  (cd "$d" && sh deploy.sh "$version" "$stage/sdk" --local) > "$l/build.log" 2>&1 || { record sandbox fail "deploy.sh --local failed" "$l/build.log"; return; }
+  (cd "$d" && sh build.sh "$version" "$stage/sdk") > "$l/build.log" 2>&1 || { record sandbox fail "build.sh failed" "$l/build.log"; return; }
   sdks=
   for v in $(grep -v '^#' "$d/versions") "$version"; do
     rm -rf "$out/roots/sdks/$v" && mkdir -p "$out/roots/sdks/$v"

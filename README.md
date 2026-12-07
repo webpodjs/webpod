@@ -120,8 +120,16 @@ const previewUrl = await pod.net.expose(3000, preview);
 | `engines/qemu-wasm` | Pluggable QEMU-Wasm emulation engine (GPL-2.0, distributed separately) |
 | `packages/` | TypeScript packages: `@webpodjs/sdk`, `@webpodjs/vite-plugin`, `@webpodjs/react`, `@webpodjs/host-exec`, `@webpodjs/abi`, FS & Net Workers |
 | `edge/cloudflare` | Cloudflare Workers / Durable Objects L4 relay |
-| `images/` | Built-in container image definitions (`base`, `node`, `node-fast`, `python`) |
-| `examples/` | Complete example apps (`mini-ide`, `agent-sandbox`) |
+
+Related repositories:
+
+| Repository | Contents |
+|---|---|
+| [webpod-images](https://github.com/webpodjs/webpod-images) | Built-in container images (`base`, `node`, `node-fast`, `python`): definitions, CI builds, releases |
+| [webpod-examples](https://github.com/webpodjs/webpod-examples) | Complete example apps (`mini-ide`, `agent-sandbox`) and the [webpod.top](https://webpod.top) demo |
+| [webpod-exec](https://github.com/webpodjs/webpod-exec) | `webpodexec.top`, the shared execution origin (Cloudflare Worker) |
+| [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox) | `*.webpodsandbox.top`, the preview origins (Cloudflare Worker) |
+| [webpod-tools](https://github.com/webpodjs/webpod-tools) | Build recipes of the Wasm tool packages (`@webpodjs/tool-*`) |
 
 ## License
 

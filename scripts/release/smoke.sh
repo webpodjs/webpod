@@ -2,8 +2,9 @@
 # The quick start (docs/quickstart.md) against a release's assets: a Vite + React app that installs
 # the npm tarballs, with the engine and the node image unpacked next to it; vite build, vite
 # preview, then headless Chromium boots the pod (from the image's boot snapshot) and runs node.
-# Usage: scripts/release/smoke.sh <assets dir> (from build-assets.sh). Needs node 22 and Playwright's
-# Chromium (npx playwright install chromium).
+# Usage: scripts/release/smoke.sh <assets dir>: build-assets.sh's output (or the GitHub release's files) with the
+# node image of webpodjs/webpod-images' release of the version (webpod-image-node-<version>.tar.zst, its release.sh's
+# output), which runs it in its release workflow. Needs node 22 and Playwright's Chromium (npx playwright install chromium).
 # SMOKE_PREVIEW: where the preview runs. relay (a release's default): the SDK's default preview
 # origin, https://{id}.webpodsandbox.top/v<version>/, which docs/release.md deploys before the
 # tag; app (a release candidate's default, whose relay is never deployed): the app's own origin

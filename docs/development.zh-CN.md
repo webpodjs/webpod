@@ -62,9 +62,9 @@
 
 - `engines/qemu-wasm`：QEMU-Wasm 构建脚本、补丁与引擎 Worker（GPL-2.0）。
 - `edge/cloudflare`：基于 Cloudflare Workers + Durable Objects 的边缘 L4 中继。
-- `images/`：`base`、`node`、`node-fast`、`python` 内置镜像定义与构建脚本（`images/build.sh`）。
 - `scripts/`：发布打包脚本（`scripts/release/`）。Wasm 工具构建配方及编译器构建脚本位于 [webpod-tools](https://github.com/webpodjs/webpod-tools) 仓库。
-- `examples/`：`mini-ide` 与 `agent-sandbox` 完整示例。
+
+其他仓库：内置镜像（`base`、`node`、`node-fast`、`python`）在 [webpod-images](https://github.com/webpodjs/webpod-images)；示例应用（`mini-ide`、`agent-sandbox`）与 webpod.top 在 [webpod-examples](https://github.com/webpodjs/webpod-examples)；webpodexec.top 与 webpodsandbox.top 站点在 [webpod-exec](https://github.com/webpodjs/webpod-exec) 与 [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox)。
 
 ---
 
@@ -76,7 +76,7 @@
 | `wasm32-unknown-unknown` 目标 + `wasm-bindgen-cli` | 构建 `fs-worker` 与 `net-worker` 的 Wasm 产物 |
 | 支持 `wasm32` 目标的 `clang` | 编译 `net-worker` 及可选的 `host-exec` Wasm 编解码器 |
 | Node.js `22+` 与 npm | 构建 TypeScript 工作区与运行单元测试/E2E 测试 |
-| `mkfs.erofs >= 1.7` 与 Docker/Podman | 构建容器镜像（`images/build.sh`） |
+| `mkfs.erofs >= 1.7` | 构建容器镜像（webpod-images 的 `build.sh`） |
 | Emscripten SDK（emsdk） | 仅在需要从源码重新编译 `engines/qemu-wasm` 时需要 |
 
 ---
@@ -105,14 +105,14 @@ npm run build
 
 ### 构建内置镜像
 
+内置镜像位于 [webpod-images](https://github.com/webpodjs/webpod-images) 仓库，使用本仓库的 `webpod-build` 构建（本仓库的检出放在其旁边，或用 `WEBPOD` 指定）：
+
 ```sh
-images/build.sh base
-images/build.sh node
-images/build.sh node-fast
-images/build.sh python
+git clone https://github.com/webpodjs/webpod-images ../webpod-images && cd ../webpod-images
+sh build.sh base        # 或 node、node-fast（需先在本仓库 npm run build -w @webpodjs/host-exec 构建 wpm）、python
 ```
 
-镜像产物会输出到 `dist/images/<name>/`。使用 `webpod-build` 转换任意自定义 OCI 镜像的方法请参阅 `images/README.md`。
+镜像产物会输出到其 `dist/images/<name>/`。使用 `webpod-build` 转换任意自定义 OCI 镜像的方法请参阅该仓库的 README。
 
 ### 构建 QEMU-Wasm 引擎（可选）
 

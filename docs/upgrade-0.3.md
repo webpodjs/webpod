@@ -21,7 +21,7 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
   next: 0.2.x's do not resume on 0.3.0, nor 0.3.0's on 0.2.x. The pod boots cold instead, its disks as the
   snapshot had them (`init.restore`), with a warning (`snapshot <name> not resumed (EIO: restore-memory: snapshot
   <name> does not match this machine: engine:... !=...)`); with `snapshotFallback: false` the boot fails instead.
-- **The preview origin** (`deploy/webpodsandbox-top`) serves each SDK version under `/v<version>/`; the
+- **The preview origin** (webpodjs/webpod-sandbox) serves each SDK version under `/v<version>/`; the
   default relay (`Pod.defaultPreviewRelay`) follows the SDK. A preview origin of your own needs 0.3.0's
   `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js` (below).
 - **`/workspace/.webpod/`** holds host mode's caches (`cache/acf`, `cache/npm-wasm`) and a project's
@@ -102,7 +102,7 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   image's programs: an installed tool of the same name as one of the image's (`git`, `sqlite3`) is the one
   that runs. A manifest's `"shadow": false` commands go to `/root/.webpod/bin-low`, after them.
 - A tool runs on the host when host mode can give it what its manifest `needs`, else in the guest.
-- On 0.3.0 a login shell (`sh -l`, as `examples/mini-ide`'s terminal) has neither directory on `PATH` (Alpine's
+- On 0.3.0 a login shell (`sh -l`, as webpod-examples' `mini-ide` terminal) has neither directory on `PATH` (Alpine's
   `/etc/profile` sets it anew) and no `HOME`: `export HOME=/root
   PATH="/root/.webpod/bin:$PATH:/root/.webpod/bin-low"` in it, or `<PodTerminal command="sh" env={{ HOME: "/root" }} />`
   for an app's terminal (`docs/tools.md`, "Files and PATH").

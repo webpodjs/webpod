@@ -241,4 +241,4 @@ You can also install tools programmatically via `pod.tools.install("git")` or pi
 - `<PodFileTree />`: Live file explorer bound to `/workspace`.
 - `usePod()` / `useProcess()`: Hooks for interacting with the active pod.
 
-Check out `examples/mini-ide` and `examples/agent-sandbox` for complete working applications.
+Check out `mini-ide` and `agent-sandbox` in [webpod-examples](https://github.com/webpodjs/webpod-examples) for complete working applications.

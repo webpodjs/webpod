@@ -9,5 +9,5 @@ export const PACKAGES = [
 ];
 
 // Packed with a release (webpodjs-<dir>-<version>.tgz among its assets) but never published: private
-// packages a site deploys itself (host-exec: the execution origin's host Workers, deploy/webpodexec-top).
+// packages a site deploys itself (host-exec: the execution origin's host Workers, webpodjs/webpod-exec).
 export const PRIVATE_PACKAGES = [{ dir: "host-exec", name: "@webpodjs/host-exec" }];

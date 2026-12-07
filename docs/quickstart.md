@@ -6,13 +6,14 @@ Everything runs in the browser tab; the server only serves static files.
 ## 1. Get the pieces (once)
 
 From a release (`docs/deploy.md`, "Release assets"): the engine, the node image and the npm
-packages, all prebuilt for each other.
+packages, all prebuilt for each other (the images are webpodjs/webpod-images' release of the same version).
 
 ```sh
-v=0.1.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
+v=0.4.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
+images=https://github.com/webpodjs/webpod-images/releases/download/v$v
 mkdir -p webpod/engine webpod/images/node && cd webpod
 curl -L "$base/webpod-engine-qemu-wasm-$v.tar.zst" | tar --zstd -x -C engine
-curl -L "$base/webpod-image-node-$v.tar.zst" | tar --zstd -x -C images/node
+curl -L "$images/webpod-image-node-$v.tar.zst" | tar --zstd -x -C images/node
 for p in sdk vite-plugin react fs-worker net-worker; do curl -LO "$base/webpod-$p-$v.tgz"; done
 ```
 
@@ -27,7 +28,7 @@ git clone https://github.com/webpodjs/webpod && cd webpod
 npm install && npm run build                   # SDK, Vite plugin, React components
 sh packages/fs-worker/build.sh                 # FS Worker (Rust -> wasm; needs wasm-bindgen-cli)
 sh packages/net-worker/build.sh                # net Worker (also needs clang for wasm32)
-images/build.sh node                           # dist/images/node (needs mkfs.erofs >= 1.7)
+(cd ../webpod-images && sh build.sh node)       # its dist/images/node (webpodjs/webpod-images; needs mkfs.erofs >= 1.7)
 ```
 
 The engine (QEMU-Wasm, GPL, distributed separately) comes as a dist directory with
@@ -98,8 +99,8 @@ const url = await pod.net.expose(3000, preview);                              //
 
 ## 3. Next
 
-- `examples/mini-ide`: file tree, editor, terminal and live preview (`node test/e2e.mjs`).
-- `examples/agent-sandbox`: an execution sandbox for AI agents (timeouts, network allowlist).
+- [webpod-examples](https://github.com/webpodjs/webpod-examples)' `mini-ide`: file tree, editor, terminal and live preview (`node test/e2e.mjs`).
+- [webpod-examples](https://github.com/webpodjs/webpod-examples)' `agent-sandbox`: an execution sandbox for AI agents (timeouts, network allowlist).
 - `packages/sdk/README.md`: the full API (`spawn` with a PTY, `fs`, `net`, snapshots, networking).
 - `docs/deploy.md`: headers, hosting images on a CDN, CORS proxy and relay.
 - `docs/host-exec.md`: host processes (experimental): `node`, `npm` and `npx` on the browser's own

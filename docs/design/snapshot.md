@@ -153,7 +153,7 @@ Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the
 the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM
 blocks) are the engine's own files. It then waits for "agent ready" (the agent's `Hello`), runs
 `sync` and `drop_caches` on the console (or, with `--warmup CMD`, runs CMD and keeps the page
-cache it filled: `images/<name>/warmup`), copies up and reads the CA bundles the agent appends the
+cache it filled: `webpod-images/<name>/warmup`), copies up and reads the CA bundles the agent appends the
 pod CA to right after a resume (in the snapshot: the CA install after a resume takes ~0.3 s instead
 of ~0.5 s), stops, saves the device/CPU state with
 `x-ignore-shared`, copies the RAM file sparsely and checks the snapshot by resuming it once in a

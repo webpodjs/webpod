@@ -266,7 +266,7 @@ test('execution origin: host processes run there, apart from the app', async ({ 
   }
 });
 
-// The execution origin here serves host-exec's files as webpodexec.top does (deploy/webpodexec-top/headers.mjs: the vite
+// The execution origin here serves host-exec's files as webpodexec.top does (webpodjs/webpod-exec's headers.mjs: the vite
 // plugin's executionHeaders), so the host processes above run under the CSP of a real deployment (connect-src 'none').
 const pluginDist = new URL('../../vite-plugin/dist/index.js', import.meta.url);
 test("execution origin: host-exec's files have the headers webpodexec.top gives them", async ({ request }) => {

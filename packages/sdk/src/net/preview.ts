@@ -4,7 +4,7 @@ import type { NetPortSink } from "./protocol.js";
 import { PREVIEW_SEGMENT } from "./protocol.js";
 
 /**
- * The SDK's own preview origins for this version (deploy/webpodsandbox-top): an origin per preview,
+ * The SDK's own preview origins for this version (webpodjs/webpod-sandbox): an origin per preview,
  * on a site of its own, which any app may embed (docs/deploy.md, "Previews and isolation").
  * Unreleased builds (VERSION 0.0.0, which webpodsandbox.top does not serve) keep previews on the
  * app's origin.

@@ -1,4 +1,0 @@
-# The image's environment over its OCI config's (images/build.sh, webpod-build build --env). PATH: wpm's
-# launchers after the node shim and before the image's own programs ($HOME/.webpod/bin), and the
-# "shadow": false ones after them ($HOME/.webpod/bin-low).
-PATH=/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low

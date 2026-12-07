@@ -1,3 +1,0 @@
-# node with host mode: the same Node.js 22 LTS on Alpine as images/node (keep the
-# digests equal: @webpodjs/host-exec's Node lib must be this node's, packages/host-exec/node-version.json).
-node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a

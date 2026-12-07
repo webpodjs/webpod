@@ -120,8 +120,16 @@ const previewUrl = await pod.net.expose(3000, preview);
 | `engines/qemu-wasm` | 可插拔 QEMU-Wasm 仿真引擎（GPL-2.0，独立分发） |
 | `packages/` | TypeScript 包：`@webpodjs/sdk`、`@webpodjs/vite-plugin`、`@webpodjs/react`、`@webpodjs/host-exec`、`@webpodjs/abi`、FS 与 Net Worker |
 | `edge/cloudflare` | Cloudflare Workers / Durable Objects L4 中继 |
-| `images/` | 内置容器镜像定义（`base`、`node`、`node-fast`、`python`） |
-| `examples/` | 完整示例应用（`mini-ide`、`agent-sandbox`） |
+
+相关仓库：
+
+| 仓库 | 内容 |
+|---|---|
+| [webpod-images](https://github.com/webpodjs/webpod-images) | 内置容器镜像（`base`、`node`、`node-fast`、`python`）：定义、CI 构建与 Release |
+| [webpod-examples](https://github.com/webpodjs/webpod-examples) | 完整示例应用（`mini-ide`、`agent-sandbox`）与 [webpod.top](https://webpod.top) 演示站 |
+| [webpod-exec](https://github.com/webpodjs/webpod-exec) | `webpodexec.top`：共享执行源（Cloudflare Worker） |
+| [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox) | `*.webpodsandbox.top`：预览源（Cloudflare Worker） |
+| [webpod-tools](https://github.com/webpodjs/webpod-tools) | Wasm 工具包（`@webpodjs/tool-*`）的构建配方 |
 
 ## 开源许可
 

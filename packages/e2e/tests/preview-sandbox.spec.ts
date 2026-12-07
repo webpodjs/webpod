@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 
-//: *.webpodsandbox.top's relays, a directory a version, as deploy/webpodsandbox-top builds them (build.sh,
+//: *.webpodsandbox.top's relays, a directory a version, as webpodjs/webpod-sandbox builds them (build.sh,
 // headers.mjs), from wrangler dev (its README, "Local check") or the site: WEBPOD_E2E_SANDBOX=http://{id}.localhost:8787
 // (or https://{id}.webpodsandbox.top). Each version's preview of a simulated guest (preview-root's page) through its own
 // relay, with its own SDK: WEBPOD_E2E_SDKS=0.2.5,0.3.0-dev.5,..., each one's dist at /sdks/<version>/ of a
@@ -19,7 +19,7 @@ const atRoot = (v: string) => {
 
 for (const v of versions) {
   test(`webpodsandbox.top: the relay of ${v} with its SDK`, async ({ page, browserName }) => {
-    test.skip(!sandbox, 'set WEBPOD_E2E_SANDBOX to the relays\' origin with {id} (wrangler dev of deploy/webpodsandbox-top)');
+    test.skip(!sandbox, 'set WEBPOD_E2E_SANDBOX to the relays\' origin with {id} (wrangler dev of webpodjs/webpod-sandbox)');
     const relay = `${sandbox}/v${v}/preview-relay.html`;
     await page.goto(`/preview-root/index.html?sdk=/sdks/${v}&relay=${encodeURIComponent(relay)}`);
     const r = await page.evaluate(() => (window as unknown as { __previewRoot: Promise<Result> }).__previewRoot);

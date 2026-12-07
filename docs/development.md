@@ -62,9 +62,9 @@ Key design documents in `docs/`:
 
 - `engines/qemu-wasm`: QEMU-Wasm build scripts, patches, and engine Worker (GPL-2.0).
 - `edge/cloudflare`: Cloudflare Workers + Durable Objects L4 relay.
-- `images/`: Definitions and build script (`images/build.sh`) for `base`, `node`, `node-fast`, and `python`.
 - `scripts/`: Release packaging (`scripts/release/`). The Wasm CLI tool recipes and compiler builds are in [webpod-tools](https://github.com/webpodjs/webpod-tools).
-- `examples/`: `mini-ide` and `agent-sandbox`.
+
+In other repositories: the built-in images (`base`, `node`, `node-fast`, `python`) in [webpod-images](https://github.com/webpodjs/webpod-images); the example apps (`mini-ide`, `agent-sandbox`) and webpod.top in [webpod-examples](https://github.com/webpodjs/webpod-examples); the sites webpodexec.top and webpodsandbox.top in [webpod-exec](https://github.com/webpodjs/webpod-exec) and [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox).
 
 ---
 
@@ -76,7 +76,7 @@ Key design documents in `docs/`:
 | `wasm32-unknown-unknown` target + `wasm-bindgen-cli` | Building `fs-worker` and `net-worker` Wasm modules |
 | `clang` with `wasm32` target support | Building `net-worker` (C/ring/TLS) and optional `host-exec` Wasm codecs |
 | Node.js `22+` & npm | Building TypeScript workspaces and running unit/E2E tests |
-| `mkfs.erofs >= 1.7` & Docker/Podman | Building container images (`images/build.sh`) |
+| `mkfs.erofs >= 1.7` | Building container images (webpod-images' `build.sh`) |
 | Emscripten SDK (emsdk) | Only needed when rebuilding `engines/qemu-wasm` |
 
 ---
@@ -105,14 +105,14 @@ npm run build
 
 ### Building Images
 
+The images are in [webpod-images](https://github.com/webpodjs/webpod-images), built with this repository's `webpod-build` (a checkout of it next to this one, `WEBPOD`):
+
 ```sh
-images/build.sh base
-images/build.sh node
-images/build.sh node-fast
-images/build.sh python
+git clone https://github.com/webpodjs/webpod-images ../webpod-images && cd ../webpod-images
+sh build.sh base        # or node, node-fast (wpm: npm run build -w @webpodjs/host-exec here first), python
 ```
 
-Output artifacts are placed under `dist/images/<name>/`. See `images/README.md` for custom OCI image builds using `webpod-build`.
+Output artifacts are placed under its `dist/images/<name>/`. See its README for custom OCI image builds using `webpod-build`.
 
 ### Building the QEMU-Wasm Engine (Optional)
 

@@ -1,2 +1,0 @@
-# This image carries wpm: images/build.sh adds packages/host-exec/dist/wpm at
-# /usr/local/lib/node_modules/@webpodjs/wpm and /usr/local/bin/wpm.

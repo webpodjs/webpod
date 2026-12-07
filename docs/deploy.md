@@ -76,22 +76,26 @@ the snapshot does not resume (the SDK says so in the log) and the pod boots cold
 
 ## Release assets
 
-Each release (GitHub Releases, tag `vX.Y.Z`) carries everything prebuilt, made together so they
-match (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`):
+Each release carries everything prebuilt, made for each other, in two GitHub releases with the tag `vX.Y.Z`:
+webpodjs/webpod's (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`) and
+[webpodjs/webpod-images](https://github.com/webpodjs/webpod-images)' (its `release.sh`), built from the first, whose
+engine its boot snapshots are bound to. Up to 0.3.2 webpodjs/webpod's release had the images too.
 
-| Asset | What |
-|---|---|
-| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | the engine dist (`engine-manifest.json` and the files it names). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
-| `webpod-image-<name>-X.Y.Z.tar.zst` | built-in images (`base`, `node`, `node-fast`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine). `node-fast` (from 0.2.0) is `node` for host processes (`docs/host-exec.md`) |
-| `webpodjs-<package>-X.Y.Z.tgz` | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
-| `webpodjs-host-exec-X.Y.Z.tgz` | `@webpodjs/host-exec` (from 0.2.0): the host processes' node Worker, packed only, not on npm |
-| `webpod-npm-tree-X.Y.Z.bin` | npm's read-only tree for host processes (`hostExec.tree`, from 0.2.0): the node image's own npm, its corepack from 0.3.0, and its yarn 1 from 0.3.2 |
-| `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
+| Asset | Release | What |
+|---|---|---|
+| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | the engine dist (`engine-manifest.json` and the files it names). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
+| `webpodjs-<package>-X.Y.Z.tgz` | webpod | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
+| `webpodjs-host-exec-X.Y.Z.tgz` | webpod | `@webpodjs/host-exec` (from 0.2.0): the host processes' node Worker, packed only, not on npm |
+| `release.json`, `SHA256SUMS` | webpod | the index (engine build id, packages) and checksums |
+| `webpod-image-<name>-X.Y.Z.tar.zst` | webpod-images | built-in images (`base`, `node`, `node-fast`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine). `node-fast` (from 0.2.0) is `node` for host processes (`docs/host-exec.md`) |
+| `webpod-npm-tree-X.Y.Z.bin` | webpod-images | npm's read-only tree for host processes (`hostExec.tree`, from 0.2.0): the node image's own npm, its corepack from 0.3.0, and its yarn 1 from 0.3.2 |
+| `images.json`, `SHA256SUMS` | webpod-images | the index (the engine build, the images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
 
 ```sh
-v=0.1.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
-for a in webpod-engine-qemu-wasm webpod-image-node; do curl -LO "$base/$a-$v.tar.zst"; done
-curl -LO "$base/SHA256SUMS" && sha256sum --ignore-missing -c SHA256SUMS
+v=0.4.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
+images=https://github.com/webpodjs/webpod-images/releases/download/v$v
+curl -LO "$base/webpod-engine-qemu-wasm-$v.tar.zst" && curl -L "$base/SHA256SUMS" | sha256sum --ignore-missing -c
+curl -LO "$images/webpod-image-node-$v.tar.zst" && curl -L "$images/SHA256SUMS" | sha256sum --ignore-missing -c
 mkdir -p webpod/engine webpod/images/node
 tar --zstd -xf webpod-engine-qemu-wasm-$v.tar.zst -C webpod/engine
 tar --zstd -xf webpod-image-node-$v.tar.zst -C webpod/images/node
@@ -100,8 +104,8 @@ tar --zstd -xf webpod-image-node-$v.tar.zst -C webpod/images/node
 Point `@webpodjs/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node:
 "webpod/images/node" } })`), or upload them to a CDN as described above: the engine with the
 page's headers (same origin, or CORS plus `Cross-Origin-Resource-Policy: cross-origin`), images
-with CORS and Range. Use the engine and the images of one release: a boot snapshot only resumes on
-the engine build it was made with (`release.json` names it); with another engine the first boot is
+with CORS and Range. Use the engine and the images of one version: a boot snapshot only resumes on
+the engine build it was made with (`images.json` names it); with another engine the first boot is
 a cold one. `docs/release.md` describes how a release is made.
 
 ## Guest networking
@@ -119,7 +123,7 @@ These requests come from the app's page, so they can also reach the app's own or
 responses are readable without CORS; cookies are never sent), `localhost` and the user's local
 network, and they carry the app's `Origin`. WebSockets are not limited by CORS at all. There is no
 built-in filter yet: a pod that runs untrusted code should use `mode: "none"` with one route per
-host it may reach (`examples/agent-sandbox`), and services that trust the app's `Origin` should not
+host it may reach (webpod-examples' `agent-sandbox`), and services that trust the app's `Origin` should not
 rely on it alone.
 
 ### CORS proxy and relay
@@ -191,7 +195,7 @@ route: give it the full bundle (`/etc/ssl/certs/ca-certificates.crt` on Debian a
 
 For development run the relay on your machine (`cargo run -p webpod-relay -- serve --listen
 127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpodjs/vite-plugin`'s `devRelay` the dev
-server signs the tokens (`bootPod({ network: { relay: devRelay } })`, `examples/agent-sandbox`),
+server signs the tokens (`bootPod({ network: { relay: devRelay } })`, webpod-examples' `agent-sandbox`),
 else issue them with `webpod-relay token --secret-env WEBPOD_RELAY_SECRET --sub dev`. Never ship a
 token or a secret in a built page.
 
@@ -209,7 +213,7 @@ they run decides what they can reach.
 
 **By default** (from 0.2.0 on) they run on the SDK's own preview origins: `relay` defaults to
 `Pod.defaultPreviewRelay`, `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`
-(`DEFAULT_PREVIEW_RELAY`, `deploy/webpodsandbox-top`), an origin per preview on a site of its own that any
+(`DEFAULT_PREVIEW_RELAY`, webpodjs/webpod-sandbox), an origin per preview on a site of its own that any
 app may embed, as described next; from 0.3.0 the preview is that origin's root. Set
 `Pod.defaultPreviewRelay` (or `relay`) to a preview origin of your own, or to `false` for previews on
 the app's origin. Unreleased builds of the SDK (`VERSION` 0.0.0, which webpodsandbox.top does not
@@ -385,7 +389,7 @@ included, in browser Workers: in the app's page they would have its privileges (
 IndexedDB, same-origin requests with its cookies). So **a pod with `hostExec.node` runs in an
 execution origin unless `executionOrigin` says otherwise**: by default the SDK's own,
 `Pod.defaultExecutionOrigin` (`https://webpodexec.top/webpod/v<SDK version>/sdk/exec-frame.html`,
-`deploy/webpodexec-top`: per SDK version its `sdk/`, `engine/`, `fs-worker/`, `net-worker/`,
+webpodjs/webpod-exec: per SDK version its `sdk/`, `engine/`, `fs-worker/`, `net-worker/`,
 `host-exec/` and the built-in images under `images/<name>/`, for any app), or one of yours.
 `executionOrigin: false` runs them in the app's page: **only for code you trust**. Pods without
 `hostExec.node` are not affected.

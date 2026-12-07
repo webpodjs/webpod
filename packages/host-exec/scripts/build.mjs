@@ -9,7 +9,8 @@
 //   node-ref.js           self.NodeRef = node-ref/bindings.json
 //   LICENSE.node, THIRD_PARTY_NOTICES.md
 // Node's lib must be the image's node: node-version.json pins the version, the image and the source tarball;
-// the build fails when images/node/source (or node-fast's), the source tree or node-ref/bindings.json say otherwise.
+// the build fails when src/guest-abi.js, src/guest-files.js, the source tree or node-ref/bindings.json say otherwise.
+// The images (webpodjs/webpod-images' node/source and node-fast/source) are checked against it there (check-sources.mjs).
 import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -23,18 +24,15 @@ const here = new URL("..", import.meta.url).pathname;
 const dist = join(here, "dist");
 const pin = nodeVersion();
 
-// 1. The pins agree (node-fast, host mode's image, is the same node).
-for (const name of ["node", "node-fast"]) {
-  const imageFile = join(here, "../../images/" + name + "/source");
-  if (!existsSync(imageFile)) continue;
-  const image = readFileSync(imageFile, "utf8").split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
-  if (image !== pin.image) throw new Error("images/" + name + "/source is " + image + ", node-version.json pins " + pin.image + " (node v" + pin.version + "): bump them together");
+// 1. The pins agree: the node images' (node and node-fast, host mode's image, are the same node) is node-version.json's.
+{
+  const image = pin.image;
   // What a prebuilt addon links against in the guest (src/guest-abi.js) is that image's.
   const abiImage = /^export const GUEST_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-abi.js"), "utf8"))?.[1];
-  if (abiImage !== image) throw new Error("src/guest-abi.js is of " + abiImage + ", images/" + name + "/source is " + image + ": node scripts/guest-abi.mjs " + image + " <its root>");
+  if (abiImage !== image) throw new Error("src/guest-abi.js is of " + abiImage + ", node-version.json pins " + image + ": node scripts/guest-abi.mjs " + image + " <its root>");
   // The read-only tree's platform files are that image's (src/guest-files.js).
   const filesImage = /^export const GUEST_FILES_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-files.js"), "utf8"))?.[1];
-  if (filesImage !== image) throw new Error("src/guest-files.js is of " + filesImage + ", images/" + name + "/source is " + image + ": node scripts/guest-files.mjs " + image + " <its root>");
+  if (filesImage !== image) throw new Error("src/guest-files.js is of " + filesImage + ", node-version.json pins " + image + ": node scripts/guest-files.mjs " + image + " <its root>");
 }
 const ref = JSON.parse(readFileSync(join(here, "node-ref/bindings.json"), "utf8"));
 if (ref.process.versions.node !== pin.version) throw new Error("node-ref/bindings.json is node " + ref.process.versions.node + ", node-version.json pins " + pin.version + " (npm run gen-ref on that node)");

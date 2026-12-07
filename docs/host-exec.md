@@ -41,7 +41,8 @@ which is not there, so opening one fails with ENOENT (host processes have no use
 regular files: a program that lists `/usr/lib` and then stats or opens each name without taking ENOENT (a scan of its
 own, `fs.cpSync("/usr/lib",...)`) throws on the host where it does not in the guest. These files are generated
 from the image (`packages/host-exec/src/guest-files.js` by `scripts/guest-files.mjs`), and the build fails when
-`images/node-fast/source` or `images/node/source` names another one: a new image needs them generated again.
+`node-version.json` names another one (and webpod-images' release when its `node-fast/source` or `node/source` is not
+`node-version.json`'s, `check-sources.mjs`): a new image needs them generated again.
 
 ## The pieces
 
@@ -52,14 +53,14 @@ version's.
 | Release asset | |
 |---|---|
 | `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`: the host process Worker (`dist/worker.js`, with Node's lib in `node-lib.json`), and a wasm program's (`dist/wasi-worker.js`, next to it). Packed, not published to npm: `npm install` the file |
-| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1), and its yarn 1 (`/opt/yarn-v1.22.22`, node:22-alpine's, with the images' `yarn` and `yarnpkg`, links to its `bin/yarn.js`; from 0.3.2: 13 entries, 5.3 MB more, and the images' `/usr/local/etc/yarnrc`, yarn 1's settings) (`release.json`'s `npmTree`; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm run in the guest, and without yarn 1 (a tree before 0.3.2) the image's yarn does. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). Its npm keeps the packuments in its cache compressed (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB): as zstd from 0.3.2, in every browser (115 MB; gzip where the page could not fetch `zstd.wasm`), gzipped on WebKit only in 0.3.1 (`docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`scripts/npm-patches.mjs`, appended to the tree by `build-assets.sh`) |
+| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1), and its yarn 1 (`/opt/yarn-v1.22.22`, node:22-alpine's, with the images' `yarn` and `yarnpkg`, links to its `bin/yarn.js`; from 0.3.2: 13 entries, 5.3 MB more, and the images' `/usr/local/etc/yarnrc`, yarn 1's settings) (webpod-images' `images.json`'s `npmTree`, `release.json`'s up to 0.3.2; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm run in the guest, and without yarn 1 (a tree before 0.3.2) the image's yarn does. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). Its npm keeps the packuments in its cache compressed (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB): as zstd from 0.3.2, in every browser (115 MB; gzip where the page could not fetch `zstd.wasm`), gzipped on WebKit only in 0.3.1 (`docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`scripts/npm-patches.mjs`, appended to the tree by webpod-images' `release.sh`) |
 | `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
 
 From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
-`packages/host-exec/README.md`), `images/build.sh node-fast` (`ENGINE=<engine dist>` for its boot
-snapshot, `images/README.md`), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x,
-0.36.x, 1.22.22) by `packages/host-exec/test/npm-tree.mjs` (`scripts/release/build-assets.sh` takes them from
-the `node` image):
+`packages/host-exec/README.md`), webpodjs/webpod-images' `build.sh node-fast` (`ENGINE=<engine dist>` for its boot
+snapshot, its README), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x,
+0.36.x, 1.22.22) by `packages/host-exec/test/npm-tree.mjs` (webpod-images' `release.sh` takes them from
+the `node` image; from 0.4.0 the tree and the images are webpod-images' release assets):
 
 ```sh
 npm pack npm@10.9.9 corepack@0.36.0 yarn@1.22.22 && tar -xzf npm-10.9.9.tgz && mkdir -p cp y
@@ -71,7 +72,7 @@ ln -s /opt/yarn-v1.22.22/bin/yarn.js yarn && ln -s /opt/yarn-v1.22.22/bin/yarn.j
 node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm cp/package /usr/local/lib/node_modules/corepack \
   y/package /opt/yarn-v1.22.22 npm /usr/local/bin/npm npx /usr/local/bin/npx corepack /usr/local/bin/corepack \
   pnpm /usr/local/bin/pnpm pnpx /usr/local/bin/pnpx yarn /usr/local/bin/yarn yarnpkg /usr/local/bin/yarnpkg \
-  images/node/add/usr/local/etc/yarnrc /usr/local/etc/yarnrc npm-tree.bin
+  webpod-images/node/add/usr/local/etc/yarnrc /usr/local/etc/yarnrc npm-tree.bin
 ```
 
 ## Turning it on
@@ -211,7 +212,7 @@ process meant for the host runs in the guest:
 
 `node-fast` is the `node` image (the same `node:22-alpine`) with host mode: a `node` started
 anywhere in the guest runs on the host when the pod has `hostExec: { node: true }`, and in the
-guest otherwise. Without `hostExec` it behaves as `node` (`images/README.md`).
+guest otherwise. Without `hostExec` it behaves as `node` (`webpod-images/README.md`).
 
 | Path | |
 |---|---|
@@ -233,7 +234,7 @@ guest's link leads to: corepack's shim after `corepack enable`), a script a fall
 yarn's commands on their global packages (Known gaps), and when the pod has no host mode. `WEBPOD_NODE_TRACE=1`
 prints why.
 
-**Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`images/node-fast/shares`, its
+**Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`webpod-images/node-fast/shares`, its
 `build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and
 `/tmp`, so both see the same files there (npm's cache in `~/.npm`). `/root` is kept in OPFS (per
 pod); `/tmp` is in memory, at most 512 MiB, and goes with the page; the guest's `/tmp` is then this
@@ -248,7 +249,7 @@ processes for the node children they start (`npm test`, `npx vitest`):
 
 | Table | Written by |
 |---|---|
-| `/etc/webpod/host-exec.json` | the image: `**/node-gyp/**` (native builds), the node workers of a guest next's turbopack (`**/.next/build/chunks/**`, `**/.next/dev/build/chunks/**`) and what host mode does not run yet, each with its reason in `images/README.md` |
+| `/etc/webpod/host-exec.json` | the image: `**/node-gyp/**` (native builds), the node workers of a guest next's turbopack (`**/.next/build/chunks/**`, `**/.next/dev/build/chunks/**`) and what host mode does not run yet, each with its reason in `webpod-images/README.md` |
 | `/workspace/.webpod/host-exec.json` | the project |
 | `$HOME/.cache/webpod/host-exec-fallback.json` | the SDK: a program the shim started that fell back at run time is added (the package its script's real path is in, so `node_modules/.bin/<name>` by its package, else that path), and runs in the guest from then on; not one of an install script (`npm_lifecycle_event`), which runs a helper many packages share (node-gyp-build's test, prebuild-install) for one package's addon, nor corepack, whose `enable` falls back (it writes the image's `/usr/local/bin`) while the package managers it runs, its pnpm and yarn shims, run on the host |
 
@@ -326,8 +327,8 @@ and no symbol the guest has not: `packages/host-exec/src/guest-elf.js`), the tes
 for the addon's exports, as it does in the guest; otherwise, and for a package's own test (`prebuild.test`), it runs
 in the guest as before. What the guest has is a table generated from the image's files (`src/guest-abi.js` by
 `scripts/guest-abi.mjs`: musl's exports, node's N-API, libstdc++'s and libgcc_s's exports as 32-bit hashes). It goes
-with the image, which it names: the build fails when `images/node-fast/source` or `images/node/source` names another
-one, so another image (a node 24 one) needs it generated again. A table older than the image would say no more often
+with the image, which it names: the build fails when `node-version.json` names another one (and webpod-images'
+release when its `node-fast/source` or `node/source` is not `node-version.json`'s), so another image (a node 24 one) needs it generated again. A table older than the image would say no more often
 (what the image added is not in it), never wrongly yes, unless the image dropped something the table has: a musl or
 libstdc++ older than the table's, or musl's removal of names (its LFS64 ones in 1.2.4, which its loader still maps).
 
@@ -345,7 +346,7 @@ WASI, unless a native program of the same name comes later on `PATH` (the image'
 runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`); the `node` and `node-fast`
 images carry it at `/usr/local/lib/node_modules/@webpodjs/wpm` (`/usr/local/bin/wpm`), npm's tree too,
 and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs, and
-`/root/.webpod/bin-low` after them (`images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have
+`/root/.webpod/bin-low` after them (`webpod-images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have
 no tools. On the host a wasix-lite tool's wasm does not run in its launcher's process (node's WASI is preview 1's): the
 launcher starts it as its child, which the route takes to the light WASI runner, with its terminal (Terminal, above),
 passes it the signals it gets (SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2: Ctrl-C to python3.15's REPL) and
@@ -453,7 +454,7 @@ await pod.tools.remove("rg");
 
 ### An image's tools
 
-An image can name tool packages its pods get, by version and integrity: `images/<name>/tools`, a
+An image can name tool packages its pods get, by version and integrity: `webpod-images/<name>/tools`, a
 JSON list of `{ name, version, integrity, commands }` (`wpm install --json` prints them), becomes its
 build.json `tools` (`webpod-build build --tools`). The Vite plugin's `bootPod` passes them as
 `Pod.boot`'s `tools`, which only writes their launchers (`pod.tools.register`, `wpm install --lazy`):

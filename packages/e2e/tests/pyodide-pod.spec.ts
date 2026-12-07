@@ -190,7 +190,7 @@ test('Pyodide python servers in a pod: the guest, pod.fetch and previews reach t
 // The guest's node running Pyodide (WEBPOD_NODE=guest), which the engine's x86 emulation got wrong on 0.2.3: "memory
 // access out of bounds" after about two minutes (natively, the same image's node runs it in 2 s). Not something
 // the package does (without JSPI it stops with an error instead of running in the guest): a check for the engine.
-// PYO_GUEST=1, with an image that has node staged as images/base (images/build.sh node-fast) and PYO_POD_QS=&shares=1.
+// PYO_GUEST=1, with an image that has node staged as images/base (webpod-images/build.sh node-fast) and PYO_POD_QS=&shares=1.
 test('Pyodide on the guest node (the engine)', async ({ page }) => {
   test.skip(!process.env.WEBPOD_E2E_POD || process.env.PYO_GUEST !== '1', 'PYO_GUEST=1, WEBPOD_E2E_POD=1 and an image with node staged as images/base');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');

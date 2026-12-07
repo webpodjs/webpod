@@ -235,7 +235,7 @@ await pod.tools.remove("rg");
 
 ## An image's tools
 
-An image of your own can give its pods launchers for some tools: `images/<name>/tools` in this repository (or
+An image of your own can give its pods launchers for some tools: `<name>/tools` in webpodjs/webpod-images (or
 `webpod-build build --tools <file>`), a JSON list of `{ name, version, integrity, commands }` as `wpm install --json`
 prints them, becomes its build.json's `tools`, which the Vite plugin's `bootPod` passes to `Pod.boot` ("On first
 use"). The built-in images name none.

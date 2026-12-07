@@ -812,8 +812,9 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
-    /// node-fast's table (images/node-fast): the node workers a guest next's turbopack starts for
-    /// its loaders (next build's and next dev's), not a standalone build's server or next itself.
+    /// node-fast's table (webpodjs/webpod-images' node-fast/add/etc/webpod/host-exec.json, a copy in
+    /// tests/fixtures): the node workers a guest next's turbopack starts for its loaders (next build's
+    /// and next dev's), not a standalone build's server or next itself.
     #[test]
     fn node_fast_table() {
         let root =
@@ -821,7 +822,7 @@ mod tests {
         std::fs::create_dir_all(root.join("etc/webpod")).unwrap();
         std::fs::write(
             root.join("etc/webpod/host-exec.json"),
-            include_str!("../../../images/node-fast/add/etc/webpod/host-exec.json"),
+            include_str!("../tests/fixtures/node-fast-host-exec.json"),
         )
         .unwrap();
         let pool = "pool_entry-[turbopack-node]_transforms_webpack-loaders_ts_21971j8nic2qx._.js";
