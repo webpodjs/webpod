@@ -16,6 +16,10 @@ use webpod_agent_proto::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// For requests that `sync()` (Sync of everything, Freeze): that flushes every file system of the machine, so its
+/// time is the whole page cache's writeback, not the agent's; on a CI runner right after the workspace's build, more
+/// than TIMEOUT.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Host {
     agent: Child,
@@ -26,6 +30,8 @@ struct Host {
     preamble: Arc<AtomicUsize>,
     /// Hello's `session=`, which the host's Rejoin names.
     session: u64,
+    /// How long `recv` waits.
+    timeout: Duration,
 }
 
 #[derive(Default, Debug)]
@@ -111,6 +117,7 @@ impl Host {
             next_id: 1,
             preamble,
             session: 0,
+            timeout: TIMEOUT,
         };
         match host.recv() {
             GuestMsg::Hello { version, agent } => {
@@ -134,7 +141,7 @@ impl Host {
 
     fn recv(&self) -> GuestMsg {
         self.rx
-            .recv_timeout(TIMEOUT)
+            .recv_timeout(self.timeout)
             .expect("agent did not answer in time")
     }
 
@@ -690,9 +697,11 @@ fn fs_sync_flushes_a_file_or_everything() {
         mode: 0o644,
     });
     host.ok(FsOp::Sync { path: f.clone() });
+    host.timeout = SYNC_TIMEOUT;
     host.ok(FsOp::Sync {
         path: String::new(),
     });
+    host.timeout = TIMEOUT;
     let e = host.fs(FsOp::Sync {
         path: format!("{root}/missing"),
     });
@@ -1223,6 +1232,8 @@ fn freeze_thaw_and_auto_thaw() {
         std::fs::remove_dir_all(&tmp).ok();
         return;
     }
+    // Freeze and the shells' `sync` flush every file system.
+    host.timeout = SYNC_TIMEOUT;
     let (errno, msg) = host.result(
         HostMsg::Freeze {
             req: 3,
@@ -1592,6 +1603,7 @@ fn a_new_agent_process_thaws_what_the_last_froze() {
     }
     let env = [("WEBPOD_AGENT_STATE", state.as_str())];
     let mut host = Host::start_with(&env);
+    host.timeout = SYNC_TIMEOUT;
     let freeze = HostMsg::Freeze {
         req: 1,
         paths: vec![mnt.clone()],

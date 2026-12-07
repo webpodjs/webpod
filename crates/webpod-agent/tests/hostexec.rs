@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use webpod_agent_proto::{
-    ExitStatus, GuestMsg, HostMsg, HostSpawnRequest, OutputStream, PROTOCOL_VERSION, STDIO_RUNNER,
-    read_message, stdio_kind, write_message,
+    ExitStatus, FsOp, GuestMsg, HostMsg, HostSpawnRequest, OutputStream, PROTOCOL_VERSION,
+    STDIO_RUNNER, read_message, stdio_kind, write_message,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -84,6 +84,17 @@ impl Fixture {
                 excludes: vec![ws.join("excluded").to_string_lossy().into()],
             };
             write_message(w, &info).unwrap();
+        }
+        // The agent reads the host's messages in order: once this is answered, it has HostExecInfo, else a
+        // shim that connects first is sent to the guest's node.
+        let stat = FsOp::Stat {
+            path: "/".into(),
+            follow: false,
+        };
+        write_message(w, &HostMsg::Fs { req: 0, op: stat }).unwrap();
+        match rx.recv_timeout(TIMEOUT).unwrap() {
+            GuestMsg::FsResult { req: 0, .. } => {}
+            m => panic!("expected the Stat's result, got {m:?}"),
         }
         let start = Instant::now();
         while !dir.join("hx.sock").exists() {
