@@ -1,6 +1,8 @@
 # Tool packages and wpm
 
-WebPod 0.3.0 runs command-line tools built for WebAssembly in its pods: ripgrep, jq, SQLite's shell, coreutils, git, curl, CPython, Python with pip (Pyodide), PostgreSQL, Valkey, PHP with Composer and DuckDB. Each is an npm package, `@webpodjs/tool-<name>`. `wpm`, which the `node` and `node-fast` images carry, installs them and puts their commands on `PATH`; with host mode they run in the page's own JavaScript engine instead of the pod's emulated CPU.
+[English](tools.md) | [简体中文](tools.zh-CN.md)
+
+From 0.3.0 WebPod runs command-line tools built for WebAssembly in its pods: ripgrep, jq, SQLite's shell, coreutils, git, curl, CPython, Python with pip (Pyodide), PostgreSQL, Valkey, PHP with Composer, DuckDB and (from 0.3.1) pandoc. Each is an npm package, `@webpodjs/tool-<name>`. `wpm`, which the `node` and `node-fast` images carry, installs them and puts their commands on `PATH`; with host mode they run in the page's own JavaScript engine instead of the pod's emulated CPU.
 
 This page is for app authors and for anyone who types commands in a pod. How it works inside is in `docs/host-exec.md` ("Tools (wpm)"); how a package is built and released is in webpod-tools' `scripts/tools/README.md` (https://github.com/webpodjs/webpod-tools).
 
@@ -14,7 +16,7 @@ This page is for app authors and for anyone who types commands in a pod. How it 
 
 Where a tool runs, by who starts it:
 
-| | Started in the guest: a terminal, a shell script, `pod.spawn("rg",...)` | Started by a host process: an npm script, `execSync` |
+| | Started in the guest: a terminal, a shell script, `pod.spawn("rg", ...)` | Started by a host process: an npm script, `execSync` |
 |---|---|---|
 | `node-fast` with `hostExec: { node: true }` | host (the node shim hands the launcher to the host) | host |
 | `node-fast` without `hostExec` | guest | (there are none) |
@@ -28,7 +30,7 @@ In a pod's terminal:
 
 ```sh
 wpm install jq rg sqlite3 # @webpodjs/tool-jq, tool-ripgrep, tool-sqlite: their latest versions
-jq -r.version package.json
+jq -r .version package.json
 rg -n TODO src
 wpm list
 ```
@@ -47,8 +49,8 @@ Pinned in a project, so that everyone runs the same versions:
 
 ```sh
 cd /workspace/app
-wpm install --save jq git # installs them and pins them in.webpod/tools.json: commit it
-wpm install # in another pod: what.webpod/tools.json pins
+wpm install --save jq git # installs them and pins them in .webpod/tools.json: commit it
+wpm install # in another pod: what .webpod/tools.json pins
 ```
 
 ## wpm
@@ -61,11 +63,11 @@ wpm remove <name | command | name@version>...
 wpm which <command>
 ```
 
-`--json`, with any of them, prints one line of JSON: `{ "<command>":... }`, or `{ "error": { "message":... } }` and exit code 1.
+`--json`, with any of them, prints one line of JSON: `{ "<command>": ... }`, or `{ "error": { "message": ... } }` and exit code 1.
 
 | Spec | Installs |
 |---|---|
-| `git`, `jq`, `postgres`,... | `@webpodjs/tool-git`,...: the version the nearest `.webpod/tools.json` pins, else the `latest` dist-tag |
+| `git`, `jq`, `postgres`, ... | `@webpodjs/tool-git`, ...: the version the nearest `.webpod/tools.json` pins, else the `latest` dist-tag |
 | `rg`, `sqlite3` | `@webpodjs/tool-ripgrep`, `@webpodjs/tool-sqlite` (a command's name for its package) |
 | `git@2.56.1-wp.1`, `git@latest` | that version, or dist-tag (where the project pins another too) |
 | `@scope/name`, `npm:name` | another npm package with a `webpod` manifest, as it is |
@@ -113,7 +115,7 @@ const pod = await bootPod({
 - A version that a project pins with its integrity is downloaded on its first run in the same way.
 - Nothing else installs itself: a command no package registered is not a tool's (the shell says `not found`, or the image's program runs).
 
-## A project's tools:.webpod/tools.json
+## A project's tools: .webpod/tools.json
 
 ```json
 {
@@ -184,7 +186,7 @@ An image of your own can give its pods launchers for some tools: `<name>/tools` 
 | `@webpodjs/tool-coreutils` | 0.13.0-wp.1 | `coreutils` and 73 utilities, after the image's | wasm | 112 | stdin | the image's only (exit 127) | 3.7 MB (11.4) |
 | `@webpodjs/tool-git` | 2.56.1-wp.2 | `git` | wasm (wasix-lite) | 96 | stdin, spawn | the image's `git` only (exit 127) | 1.7 MB (4.6) |
 | `@webpodjs/tool-curl` | 8.23.0-wp.1 | `curl` | wasm (wasix-lite) | 80 | stdin, net | the image's `curl` only (exit 127) | 1.5 MB (4.3) |
-| `@webpodjs/tool-cpython` | 3.15.2-wp.2 | `python3.15`, `cpython` | wasm (wasix-lite) | 144 | stdin | the image's `python3.15` only (exit 126) | 12.4 MB (21.3) |
+| `@webpodjs/tool-cpython` | 3.15.2-wp.4 | `python3.15`, `cpython` | wasm (wasix-lite) | 144 | stdin, threads | the image's `python3.15` only (exit 126) | 12.4 MB (21.3) |
 | `@webpodjs/tool-pyodide` | 314.0.8-wp.2 | `python`, `python3`, `python3.14`, `pip`, `pip3`, `pip3.14` | node | 220 | (JSPI, checked by itself) | the guest's node | 6.9 MB (14.4) |
 | `@webpodjs/tool-postgres` | 19.0.0-wp.1 | `postgres` and `initdb` (800 each), `psql` and `pg_isready` (48 each), `pg_dump` (208) | node | per command | stdin, net | the guest's node | 7.9 MB (19.7) |
 | `@webpodjs/tool-valkey` | 9.1.1-wp.1 | `valkey-server` and `redis-server` (144 each), `valkey-cli` and `redis-cli` (48 each) | node | per command | stdin, net | the guest's node | 1.0 MB (2.9) |
@@ -194,7 +196,7 @@ An image of your own can give its pods launchers for some tools: `<name>/tools` 
 
 - **Kind**: *wasm* is a `wasm32-wasip1` program, run on the host's WASI: of abi `wasip1`, or *(wasix-lite)* of abi `wasix-lite` (WASI with WASIX's process, socket and signal calls, which only host mode's runner has: `docs/design/wasix-lite.md`); *node* a node program (abi `node`) around an upstream WebAssembly build, run as a host node process.
 - **`memoryMB`**: what the program holds, which host mode's memory budget counts ("Memory and concurrency").
-- **`needs`**: what a wasm program needs of the host; host mode gives `stdin`, and `spawn` and `net` to programs of abi `wasix-lite`. A node program has node's own stdin and network, so its `needs` are not checked on the host.
+- **`needs`**: what a wasm program needs of the host; host mode gives `stdin`, and `spawn`, `net` and `threads` to programs of abi `wasix-lite`. A node program has node's own stdin and network, so its `needs` are not checked on the host.
 - **Without host mode**: what runs the command in the guest (the manifest's `guestRun`). In every case the image's own program of the same name further on `PATH` comes first; the guest's node is the image's node 22, on the emulated CPU, so much slower than the host. "Why jq, coreutils, git and pandoc need the image's program in the guest" says why some do not run their wasm there.
 
 ### ripgrep (`rg`)
@@ -223,14 +225,14 @@ The release's shell with the options its configure gives it (FTS4, FTS5, R-Tree,
 
 uutils coreutils, the utilities upstream builds for WASI, as one program: `coreutils <utility>` and these commands: b2sum, base32, base64, basename, basenc, cat, cksum, comm, cp, csplit, cut, date, dd, dir, dircolors, dirname, echo, expand, expr, factor, false, fmt, fold, head, join, link, ln, ls, md5sum, mkdir, mktemp, mv, nl, numfmt, od, paste, pathchk, pr, printenv, printf, ptx, pwd, readlink, realpath, rm, rmdir, seq, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, shred, shuf, sleep, sort, split, sum, tac, tail, tee, test, touch, tr, true, truncate, tsort, unexpand, uniq, unlink, vdir, wc, yes.
 
-- They come after the image's programs on `PATH` (`$HOME/.webpod/bin-low`): busybox's `ls`, `cat` or `sort` stay, and these run where the image has none (`numfmt`, `b2sum`,...). `wpm install --shadow coreutils` puts them first.
-- Not there: what needs users, permissions, processes or file system statistics (chmod, chown, id, du, df, stat, env, nice, timeout, kill,...). `arch`, `hostid`, `nproc`, `tty` and `uname` are in the program but not commands (they would describe the WASI runtime, not the pod).
+- They come after the image's programs on `PATH` (`$HOME/.webpod/bin-low`): busybox's `ls`, `cat` or `sort` stay, and these run where the image has none (`numfmt`, `b2sum`, ...). `wpm install --shadow coreutils` puts them first.
+- Not there: what needs users, permissions, processes or file system statistics (chmod, chown, id, du, df, stat, env, nice, timeout, kill, ...). `arch`, `hostid`, `nproc`, `tty` and `uname` are in the program but not commands (they would describe the WASI runtime, not the pod).
 - No file modes or owners: `ls -l` shows what the runtime reports, `cp -p` keeps no modes. Local time is UTC.
 - In the guest only the image's own program of a name runs, else it exits 127.
 
 ### git
 
-git 2.56.1 with zlib, without curl, expat, OpenSSL, Perl, Python, Tcl/Tk, translations, iconv, threads or mmap, a program of abi `wasix-lite`: its local commands (init, add, commit, status, diff, log, branch, switch, checkout, merge, rebase, cherry-pick, revert, reset, tag, grep, blame, archive,...) and its remotes give what a native git of the same source does.
+git 2.56.1 with zlib, without curl, expat, OpenSSL, Perl, Python, Tcl/Tk, translations, iconv, threads or mmap, a program of abi `wasix-lite`: its local commands (init, add, commit, status, diff, log, branch, switch, checkout, merge, rebase, cherry-pick, revert, reset, tag, grep, blame, archive, ...) and its remotes give what a native git of the same source does.
 
 - **Its children** start as natively (`posix_spawn`, `waitpid`): hooks (a node hook on the host, a shell script hook such as husky's in the guest's sh), `!` aliases, `stash`, `gc`, `repack`, `worktree`, merge's and rebase's own git commands, textconv and auto maintenance. A child gets pipes, never the terminal: the output is not paged, and with no editor named (`GIT_EDITOR`, `core.editor`, `VISUAL`, `EDITOR`) git says to use `-m` or `-F`.
 - **Remotes**: `http://` and `https://` through a remote helper in JavaScript (`git-remote-https`, a node program) over the pod's network: smart HTTP's protocol v0 (no dumb HTTP, no v2), `http.extraHeader`, `userAgent`, `followRedirects` and `sslVerify` (no proxies, cookies or client certificates); credentials from `git credential` (its helpers, `GIT_ASKPASS`, the URL's user and password), sent to their URL's origin alone, as curl does. Local paths, `file://` and `ssh://` (the guest's ssh) without a sideband: a server's messages (its hooks') come as they are, without "remote: " and without its progress. `git://` on the pod's sockets.
@@ -264,7 +266,7 @@ Pyodide 314.0.8, CPython 3.14.2 for emscripten, as a node program: CPython's own
 
 - **It needs JSPI** (WebAssembly's JavaScript Promise Integration): Chrome 137+, Firefox 153+, Safari 27+. In a browser without it `python` and `pip` say so and exit 126. In the guest the image's node 22 runs it with `--experimental-wasm-jspi`.
 - **The REPL**: `python` on a terminal is CPython's line REPL (its banner, `>>>`, ^D to leave; not 3.13's PyREPL, which needs a terminal in raw mode). ^C while a statement waits (`time.sleep`, a child process, a socket, a server, `asyncio.run`) is a KeyboardInterrupt out of that wait, as CPython's blocking calls raise it: the statement ends there and the prompt comes (in other waits, Pyodide's own `run_sync` ones such as `pyodide.http.pyfetch`, the KeyboardInterrupt is said and the statement goes on). ^C while it waits for a line (at `>>>`, in `input()`) and in a computation that does not wait (`while True: pass`) needs webpod 0.3.2's host mode, where a signal reaches Python while it reads or computes; before, it shows as `^C` only (and one at `>>>` does not interrupt the next statement).
-- **venv and pip**: `python -m venv` is CPython's; `pip` resolves with Pyodide's micropip and installs into the environment it runs in, `--target`, `--prefix`, else `~/.local`: PyPI's pure-Python wheels, Pyodide's builds of binary packages (numpy, pydantic-core,...: its lock's, from Pyodide's CDN, sha256-checked), and pure-Python sdists and projects (`pip install.`, `-e.`) built by their PEP 517 backend; not C extensions or other platforms' wheels. Downloads are cached in `~/.cache/webpod-python`.
+- **venv and pip**: `python -m venv` is CPython's; `pip` resolves with Pyodide's micropip and installs into the environment it runs in, `--target`, `--prefix`, else `~/.local`: PyPI's pure-Python wheels, Pyodide's builds of binary packages (numpy, pydantic-core, ...: its lock's, from Pyodide's CDN, sha256-checked), and pure-Python sdists and projects (`pip install .`, `-e .`) built by their PEP 517 backend; not C extensions or other platforms' wheels. Downloads are cached in `~/.cache/webpod-python`.
 - **Servers**: asyncio's on node's sockets (uvicorn, FastAPI, aiohttp, websockets), blocking sockets (requests, urllib3, redis-py, `http.client`) with node's TLS for clients; WSGI servers on node's http server, a request at a time: `flask run`, Django's `runserver`, wsgiref, waitress, gunicorn (one sync worker), `python -m http.server`. Their reloaders (`flask run --debug`, `uvicorn --reload`) keep the port while the program restarts. No TLS servers, UDP or Unix sockets.
 - **Processes**: `subprocess`, `os.system` and `os.popen` run the pod's programs (node's `child_process`); no `preexec_fn`, `pass_fds` or process groups. No threads: `threading.Thread.start` raises `RuntimeError`, multiprocessing fails.
 
@@ -273,9 +275,9 @@ Pyodide 314.0.8, CPython 3.14.2 for emscripten, as a node program: CPython's own
 PGlite 0.6.1 (PostgreSQL 19.0) served on a TCP port: psql, pg, Prisma, Drizzle or Django in the pod connect to it as to a postgres. `postgres -D <dir>` initializes a missing or empty data directory itself; `-D memory://` keeps the database in memory.
 
 - **One backend for all connections**: their transactions do not interleave, and a long one stalls every other connection (a client that waits for another connection inside a transaction waits forever; the server warns after 5 s). What a session holds is everyone's: `SET`, temporary tables, `LISTEN` / `NOTIFY`, SQL's `PREPARE`. One database (those `CREATE DATABASE` makes cannot be connected to). The session stays UTF8 and UTC, whatever a client's startup asks.
-- Extensions are PGlite's (pgcrypto, hstore, pg_trgm, uuid-ossp,...: `CREATE EXTENSION`).
+- Extensions are PGlite's (pgcrypto, hstore, pg_trgm, uuid-ossp, ...: `CREATE EXTENSION`).
 - No Unix sockets, replication, TLS or `pg_hba.conf`: any user and password are accepted. It is for the pod's own clients (with `-h '*'`, those of the pods on the page's LAN too).
-- `psql` is a JavaScript one: `-c`, `-f`, scripts on stdin, a prompt, its output formats (aligned, `-A`, `-t`, `-x`, `--csv`), variables, `COPY` and `\copy`, and the meta-commands `\d`, `\dt`, `\di`, `\dv`, `\ds`, `\dn`, `\du`, `\l`, `\x`, `\i`, `\set`,...; not `\if`, `\gset`, `\o` or `\c`.
+- `psql` is a JavaScript one: `-c`, `-f`, scripts on stdin, a prompt, its output formats (aligned, `-A`, `-t`, `-x`, `--csv`), variables, `COPY` and `\copy`, and the meta-commands `\d`, `\dt`, `\di`, `\dv`, `\ds`, `\dn`, `\du`, `\l`, `\x`, `\i`, `\set`, ...; not `\if`, `\gset`, `\o` or `\c`.
 - `pg_dump` is PostgreSQL 19's, plain text only (no `pg_restore`: restore with `psql -f`). PostgreSQL 16's own pg_dump does not dump this server.
 - The server and `initdb` declare 800 MB: on a phone (a 768 MB budget) the server runs alone; `psql` and `pg_isready` (48) start next to it in the memory kept for small processes, other tools wait for it ("Memory and concurrency").
 
@@ -328,9 +330,9 @@ On the host (host mode), in order:
 In the guest (no host mode, or one of the cases above):
 
 1. A program of the same name further on `PATH` that is not a launcher runs instead: the image's, or what `apk add` installed (`WPM_NATIVE=0` in the environment skips it).
-2. Else the manifest's `guestRun`: `wasm` (the default) runs the same wasm on the guest's node; `path` exits 127 with `jq: this runs in the guest, which has no jq of its own on PATH; install the guest's (apk add jq)`; `none` exits 126 with `python3.15: @webpodjs/tool-cpython runs on webpod's host only,...`. A node program runs on the guest's node.
+2. Else the manifest's `guestRun`: `wasm` (the default) runs the same wasm on the guest's node; `path` exits 127 with `jq: this runs in the guest, which has no jq of its own on PATH; install the guest's (apk add jq)`; `none` exits 126 with `python3.15: @webpodjs/tool-cpython runs on webpod's host only, ...`. A node program runs on the guest's node.
 
-`WEBPOD_NODE=guest <command>` runs a tool in the guest in a `node-fast` pod with host mode, as it does node. A command that went to the guest from the host is a `fallback` event (`pod.hostExec.on("fallback",...)`), with the reason.
+`WEBPOD_NODE=guest <command>` runs a tool in the guest in a `node-fast` pod with host mode, as it does node. A command that went to the guest from the host is a `fallback` event (`pod.hostExec.on("fallback", ...)`), with the reason.
 
 | Exit code | |
 |---|---|
@@ -339,7 +341,7 @@ In the guest (no host mode, or one of the cases above):
 | 75 | it waited `hostExec.memoryWaitMs` for its memory |
 | 126 | it cannot run here: host mode only (CPython), no JSPI (Pyodide), the wasix-lite abi without host mode |
 | 127 | its pinned version is not installed and has no integrity (`wpm install`), or the guest has no program of its own for a `guestRun: "path"` command (`apk add` it) |
-| 134 | its wasm trapped (`<command>: wasm trap:...`; SIGABRT on the light WASI runner) |
+| 134 | its wasm trapped (`<command>: wasm trap: ...`; SIGABRT on the light WASI runner) |
 
 ## Memory and concurrency
 

@@ -17,13 +17,15 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-使用 `@webpodjs/vite-plugin` 时，插件会在 `vite dev` 和 `vite preview` 阶段自动注入上述响应头。生产环境的 CDN 与反向代理配置请参阅 [docs/deploy.md](deploy.md)。
+使用 `@webpodjs/vite-plugin` 时，插件会在 `vite dev` 和 `vite preview` 阶段自动注入上述响应头。生产环境的 CDN、反向代理与静态托管配置请参阅 [docs/deploy.md](deploy.md)。
 
 ### 浏览器兼容性
 
-- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步句柄、JSPI、高速宿主执行模式）。
-- **Firefox**：完整支持（OPFS、JSPI，默认开启工作区小文件打包优化）。
-- **Safari / WebKit（macOS & iOS）**：支持（自动处理 OPFS/IndexedDB 回退与工作区打包）。由于 WebKit 下纯 CPU 仿真较慢，Node.js 场景建议搭配 `node-fast` 镜像并启用 `hostExec`。
+- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步访问句柄、JSPI、宿主执行模式）。
+- **Firefox**：完整支持（OPFS；Firefox 153 起支持 JSPI；默认开启工作区小文件打包）。
+- **Safari / WebKit（macOS & iOS）**：支持，Safari 与 iOS 上默认开启工作区小文件打包。WebKit 下容器的 CPU 仿真明显较慢，Node.js 场景建议使用宿主执行模式（`node-fast` 镜像并启用 `hostExec`）。WebKit 的存储配额行为有所不同，详见 [docs/deploy.md](deploy.md) 的“Storage”一节。
+
+Pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 IndexedDB）。
 
 ---
 
@@ -33,9 +35,11 @@ Cross-Origin-Embedder-Policy: require-corp
 
 1. **npm 包**：`@webpodjs/sdk`、`@webpodjs/fs-worker`、`@webpodjs/net-worker`，以及按需安装的 `@webpodjs/vite-plugin`、`@webpodjs/react`、`@webpodjs/host-exec`。
 2. **仿真引擎**：`webpod-engine-qemu-wasm-<version>.tar.zst`（GPL-2.0 协议，独立分发）。
-3. **容器镜像**：内置镜像（`base`、`node`、`node-fast`、`python`）或通过 `webpod-build` 转换的自定义 OCI 镜像。
+3. **容器镜像**：内置镜像（`base`、`node`、`node-fast`、`python`，由 [webpod-images](https://github.com/webpodjs/webpod-images) 以相同版本号发布），或通过 `webpod-build` 构建的自定义镜像。
 
-> **提示**：每个内置镜像都包含与对应版本引擎绑定的启动快照（Boot Snapshot）。保持引擎与镜像版本一致时，首次启动只需数秒即可热恢复；若版本不匹配，容器会自动回退到约 20 秒的冷启动流程。
+> **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），Pod 首次启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
+
+下载方式请参阅 [docs/quickstart.md](quickstart.md) 以及 [docs/deploy.md](deploy.md) 的“Release assets”一节。
 
 ---
 
@@ -66,26 +70,38 @@ import { bootPod, preview } from "virtual:webpod";
 
 const pod = await bootPod({
   image: "node-fast",
-  id: "my-workspace",
-});
-```
-
-### 直接使用 `@webpodjs/sdk`
-
-```ts
-import { Pod } from "@webpodjs/sdk";
-
-const pod = await Pod.boot({
-  id: "my-workspace",
-  engine: {
-    url: "/engine/engine-worker.js",
-    manifestUrl: "/engine/engine-manifest.json",
-  },
-  image: "/images/node-fast/image-manifest.json",
-  memoryMB: 1024,
+  id: "my-workspace", // Pod 的持久化存储：刷新后使用同一 id 即为同一个 Pod
   hostExec: { node: true },
 });
 ```
+
+`bootPod` 会自动接好引擎、FS 与网络 Worker、镜像，以及（启用 `hostExec` 时）执行源。
+
+### 直接使用 `@webpodjs/sdk`
+
+不使用插件时，需要自行托管引擎、Worker 与镜像，并传给 `Pod.boot`：
+
+```ts
+import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";
+
+const pod = await Pod.boot({
+  persist: "my-workspace",
+  memory: "1GiB",
+  engine: {
+    manifestUrl: "/webpod/engine/engine-manifest.json",
+    fs: () =>
+      fsWorker("/webpod/fs-worker/worker.js", {
+        podId: "my-workspace",
+        imageUrl: "/webpod/images/node/root.erofs",
+        manifestUrl: "/webpod/images/node/root.erofs.wpim",
+        workspace: {},
+      }),
+    net: netWorker("/webpod/net-worker/worker.js"),
+  },
+});
+```
+
+引擎选项（启动快照、日志、超时）、宿主执行模式与执行源的说明见 [packages/sdk/README.md](../packages/sdk/README.md) 与 [docs/deploy.md](deploy.md)。
 
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
@@ -101,10 +117,10 @@ const res = await pod.exec("node", ["-e", "console.log(process.version)"], {
   env: { NODE_ENV: "development" },
 });
 
-console.log(res.exitCode, res.stdout, res.stderr);
+console.log(res.code, res.stdout, res.stderr);
 ```
 
-`pod.exec` 默认对每个输出流缓存最多 `16 MiB`（`maxBuffer`）。对于输出量极大的命令，可传入 `{ truncate: "tail" }` 仅保留末尾输出。
+`pod.exec` 默认对每个输出流最多缓存 16 MiB（`maxBuffer`），超出时进程会被终止，`exec` 以 `ENOBUFS` 拒绝。对于输出量极大的命令，可传入 `{ truncate: "tail" }` 仅保留末尾输出。
 
 ### 流式进程与伪终端 PTY（`pod.spawn`）
 
@@ -119,11 +135,13 @@ const reader = proc.stdout.getReader();
 const writer = proc.stdin.getWriter();
 
 // 调整终端尺寸或发送信号
-proc.resize?.(100, 30);
-proc.kill("SIGINT");
+await proc.resize({ cols: 100, rows: 30 });
+await proc.kill("SIGINT");
 
-const { exitCode, signal } = await proc.exit;
+const { code, signal } = await proc.exit;
 ```
+
+没有被读取的输出流只保留最后 `outputBuffer` 字节（默认 1 MiB）；请在进程运行期间读取输出，或使用 `pod.exec`。
 
 ---
 
@@ -133,9 +151,9 @@ const { exitCode, signal } = await proc.exit;
 
 | 挂载点 | 底层存储 | 行为说明 |
 |---|---|---|
-| `/`（根镜像） | 只读 EROFS 分块镜像 | 按需通过 HTTP Range 懒加载，并在 OPFS 中按块缓存 |
-| `/data`（可写叠加层） | OPFS / IndexedDB 块设备 | 跨刷新持久化，按 Pod `id` 隔离 |
-| `/workspace`（共享工作区） | 基于 9P 的共享卷（OPFS） | 页面（`pod.fs`）与容器/宿主进程实时互通，支持变更监听与多标签页共享 |
+| `/`（根文件系统） | 只读 EROFS 镜像，以数据盘作为 overlay 的可写上层 | 镜像按块通过 HTTP Range 懒加载并缓存在 OPFS 中；对 `/` 下任意位置的写入都落在数据盘上 |
+| `/data`（数据盘） | 以 OPFS 分块存储的 ext4 块设备 | 跨刷新持久化，每个 Pod `id` 一个 |
+| `/workspace`（共享工作区） | 基于 9P 的共享卷（OPFS） | 页面（`pod.fs`）与容器/宿主进程均可直接读写，支持变更监听与多标签页共享 |
 
 ### 文件读写示例
 
@@ -146,17 +164,27 @@ const content = await pod.fs.readFile("/workspace/src/index.js", "utf8");
 const entries = await pod.fs.readdir("/workspace/src");
 ```
 
-批量写入大量文件时，建议传入 `{ durable: false }` 并在写入完成后调用一次 `await pod.fs.sync()`，或者直接使用 `pod.fs.importTar()` / `pod.fs.exportTar()`。
+批量写入大量文件时（例如导入模板），建议传入 `{ durable: false }` 并在写入完成后调用一次 `await pod.fs.sync()`，或者使用 SDK 的 `importTar` / `exportTar`：
+
+```ts
+import { exportTar, importTar } from "@webpodjs/sdk";
+
+const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
+await importTar(other.fs, tar, "/workspace");
+```
 
 ### 快照保存与恢复
 
 ```ts
-// 保存当前内存与磁盘状态快照
-const snap = await pod.snapshot("after-install");
+// 为数据盘与 /workspace 创建快照
+await pod.snapshot("after-install");
+await pod.snapshots.list(); // 另有 delete(name)、export(name)、import(file, name?)
 
-// 后续随时恢复
-await pod.restore(snap.id);
+// 恢复：用该快照重新启动 Pod
+const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { restore: "after-install" } });
 ```
+
+快照与拍摄时的镜像绑定：在其他镜像上恢复会被拒绝。
 
 更多关于配额管理、工作区小文件打包与 IndexedDB 回退的细节，请参阅 [docs/design/storage.md](design/storage.md)。
 
@@ -166,7 +194,7 @@ await pod.restore(snap.id);
 
 ### 出站网络（Egress）
 
-默认情况下，容器及宿主进程的 HTTP(S) 与 WebSocket 流量会通过浏览器原生 `fetch()` / `WebSocket` 透明发出，并由每 Pod 独立的 CA 证书完成 TLS 信任。对于已开放 CORS 的源（如 npm、PyPI）可开箱即用。
+默认情况下，容器及宿主进程的 HTTP(S) 与 WebSocket 流量会通过浏览器原生 `fetch()` / `WebSocket` 透明发出，并由每个 Pod 独立的 CA 证书完成 TLS 拦截与信任。对于已开放 CORS 的源（如 npm、PyPI）可开箱即用。
 
 如需访问未开放 CORS 的站点或使用原始 TCP/UDP 协议，可配置 CORS 代理或 L4 中继：
 
@@ -176,18 +204,18 @@ const pod = await bootPod({
   network: {
     corsProxy: "https://cors.example.com",
     relay: {
-      url: "wss://relay.example.com",
-      token: "<jwt>",
+      url: "wss://relay.example.com/v1/connect",
+      getToken: () => myBackend.relayToken(), // 或固定的 token
     },
   },
 });
 ```
 
-若运行不可信代码，建议设置 `mode: "none"` 并配置显式白名单路由（详见 [docs/deploy.md](deploy.md)）。
+若运行不可信代码，建议设置 `mode: "none"` 并配置显式白名单路由（详见 [docs/deploy.md](deploy.md) 的“Guest networking”一节）。
 
 ### 入站预览（`pod.net.expose` 与 `pod.fetch`）
 
-可将容器内或宿主执行进程监听的任意端口直接暴露为可嵌入 `<iframe>` 的预览地址，或在页面中直接发起请求：
+可将容器内或宿主执行进程监听的任意 TCP 端口暴露为可嵌入 `<iframe>` 的预览地址，或在页面中直接发起请求：
 
 ```ts
 // 在独立预览源上暴露 5173 端口，供 iframe 加载
@@ -197,37 +225,37 @@ const url = await pod.net.expose(5173, preview);
 const resp = await pod.fetch("http://localhost:5173/api/health");
 ```
 
-默认情况下预览运行在独立的预览源（Preview Origin），容器内页面无法访问宿主应用的 DOM、Cookie 或 OPFS 存储。
+默认情况下每个预览运行在各自独立的预览源（Preview Origin）上：容器内页面无法访问宿主应用的 DOM、Cookie 或 OPFS 存储，客户端路由看到的也是容器服务的原始路径（详见 [docs/deploy.md](deploy.md) 的“Previews and isolation”一节）。
 
 ---
 
 ## 7. 高速 Node.js（`hostExec`）与 Wasm 工具（`wpm`）
 
-### 宿主执行模式（Host Exec）
+### 宿主执行模式（Host Exec，实验性）
 
-纯 x86-64 CPU 仿真具备极高的兼容性，而 Node.js 依赖安装与构建工具在浏览器原生 JS 引擎上运行则快一个数量级以上。使用 `node-fast` 镜像并开启 `hostExec: { node: true }` 后：
+容器内的 x86-64 仿真兼容性极高，而 Node.js 依赖安装与构建工具在浏览器自身的 JavaScript 引擎上运行要快得多。使用 `node-fast` 镜像并开启 `hostExec: { node: true }` 后：
 
-- `node`、`npm`、`npx`、`pnpm`、`yarn`、`corepack` 以及常见前端框架与工具链（Vite、Next.js、Angular、Astro、Nuxt、SvelteKit、Gatsby、Jest、Vitest、Prisma、TypeScript）会在独立执行源（Execution Origin）的 Web Worker 中高速运行。
+- `node`、`npm`、`npx`、`pnpm`、`yarn`、`corepack` 以及常见前端框架与工具链（Vite、Next.js、Angular、Astro、Nuxt、SvelteKit、Gatsby、Jest、Vitest、Prisma、TypeScript）会在独立执行源（Execution Origin）的宿主 Web Worker 中运行。
 - 常见原生插件会自动加载对应的 WebAssembly 替代实现（如 `esbuild`、`rollup`、`rolldown`、`lightningcss`、`@swc/core`、`better-sqlite3`、`sqlite3`、`sharp`、`oxlint`、`oxfmt` 等）。
-- 遇到不支持的系统特性时，会自动透明回退到 Linux 容器内执行。
+- 遇到不支持的功能时，会自动透明回退到 Linux 容器内执行。
 
-完整选项与行为说明请参阅 [docs/host-exec.md](host-exec.md)。
+完整选项、安全隔离与和原生 Node.js 的差异请参阅 [docs/host-exec.md](host-exec.md)。
 
 ### 安装 WebAssembly 命令行工具（`wpm`）
 
-内置 Node 镜像预装了 `wpm`，可一键安装运行在宿主 Wasm 引擎上的常用开发工具：
+`node` 与 `node-fast` 镜像预装了 `wpm`，一个面向 WebAssembly 命令行工具（npm 上的 `@webpodjs/tool-<name>`）的小型包管理器。启用宿主执行模式时，这些工具运行在浏览器自身的 WebAssembly 引擎上，而不是仿真 CPU 上：
 
 ```sh
 # 在容器终端中执行：
 wpm install git ripgrep jq sqlite
 wpm install pyodide     # Python 3.14 + pip + uvicorn/FastAPI/Flask/Django
-wpm install cpython     # 高速启动的 CPython 3.15 脚本解释器
+wpm install cpython     # 启动迅速的 CPython 3.15 脚本解释器
 wpm install postgres    # PostgreSQL (PGlite) 服务与 psql 客户端
 wpm install valkey      # Valkey/Redis 服务与 CLI
 wpm install php duckdb curl pandoc
 ```
 
-也可以通过 SDK 的 `pod.tools.install("git")` 以编程方式安装，或在项目 `.webpod/tools.json` 中锁定工具版本。详见 [docs/tools.md](tools.md)。
+也可以通过 SDK 的 `pod.tools.install("git")` 以编程方式安装，用 `bootPod({ tools })` 在启动时注册（首次使用时下载），或在项目 `.webpod/tools.json` 中锁定工具版本。详见 [docs/tools.zh-CN.md](tools.zh-CN.md)。
 
 ---
 
@@ -236,9 +264,9 @@ wpm install php duckdb curl pandoc
 `@webpodjs/react` 提供开箱即用的 UI 组件与 Hooks：
 
 - `<PodProvider boot={...} preview={...}>`：管理容器生命周期并提供上下文。
-- `<PodTerminal />`：基于 xterm.js 的交互式容器终端。
-- `<PodPreview port={3000} />`：带加载与重试状态的沙箱预览 iframe。
-- `<PodFileTree />`：实时同步 `/workspace` 的文件树组件。
-- `usePod()` / `useProcess()`：用于操作当前容器与进程状态的 Hooks。
+- `<PodTerminal />`：基于 xterm.js 的交互式终端，在 PTY 上运行命令（默认 `sh`）；需在应用中引入一次 `@xterm/xterm/css/xterm.css`。
+- `<PodPreview port={3000} />`：沙箱化的预览 iframe，等待端口可连接后再加载。
+- `<PodFileTree root="/workspace" />`：实时同步指定目录的文件树组件。
+- `usePod()` / `useProcess()`：获取当前容器、以及进程输出与退出状态的 Hooks。
 
 完整应用范例可参考 [webpod-examples](https://github.com/webpodjs/webpod-examples) 仓库中的 `mini-ide`（迷你在线 IDE）与 `agent-sandbox`（AI Agent 代码执行沙箱）。
