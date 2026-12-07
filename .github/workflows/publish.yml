@@ -51,5 +51,5 @@ jobs:
           [ "$PUBLISH" = true ] || set -- "$@" --dry-run
           # Dependency order (scripts/release/packages.mjs): abi, sdk, the Workers, react, vite-plugin.
           for p in abi sdk fs-worker net-worker react vite-plugin; do
-            npm publish "release/webpodjs-$p-${{ steps.v.outputs.version }}.tgz" "$@"
+            npm publish "./release/webpodjs-$p-${{ steps.v.outputs.version }}.tgz" "$@"
           done
