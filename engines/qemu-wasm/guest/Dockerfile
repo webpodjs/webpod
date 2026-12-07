@@ -1,11 +1,11 @@
 # Guest image for the QEMU-Wasm engine: Linux kernel (uncompressed ELF vmlinux, booted through
 # PVH) and a busybox initramfs (uncompressed cpio). Output: vmlinux, initramfs.cpio.
 # Both are left uncompressed because the guest inflates far slower under TCG than the browser
-# downloads (serve them with HTTP compression). Use../build.sh, which wires the build contexts:
+# downloads (serve them with HTTP compression). Use ../build.sh, which wires the build contexts:
 #
-# agent optional directory containing a static webpod-agent binary (installed as
-# /sbin/webpod-agent and started by /init)
-# extra-ca optional directory with *.crt files to trust during the build
+#   agent     optional directory containing a static webpod-agent binary (installed as
+#             /sbin/webpod-agent and started by /init)
+#   extra-ca  optional directory with *.crt files to trust during the build
 #
 # Derived from ktock/qemu-wasm examples/x86_64/image (GPL-2.0).
 
@@ -32,7 +32,7 @@ RUN cat /usr/local/share/ca-certificates/extra/*.crt >> /etc/ssl/certs/ca-certif
 ENV SOURCE_DATE_EPOCH=0
 WORKDIR /work
 RUN wget -q https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2 && \
-    echo "${BUSYBOX_SHA256} busybox-${BUSYBOX_VERSION}.tar.bz2" | sha256sum -c - && tar xjf busybox-${BUSYBOX_VERSION}.tar.bz2
+    echo "${BUSYBOX_SHA256}  busybox-${BUSYBOX_VERSION}.tar.bz2" | sha256sum -c - && tar xjf busybox-${BUSYBOX_VERSION}.tar.bz2
 WORKDIR /work/busybox-${BUSYBOX_VERSION}
 # SH_STANDALONE + PREFER_APPLETS (+ SH_NOFORK): the init scripts' applets run in the shell or a
 # fork instead of an exec, which costs ~50 ms each under TCG. Applets are then preferred over
@@ -42,15 +42,15 @@ RUN make defconfig >/dev/null && \
       -e 's/^CONFIG_MKE2FS=y/# CONFIG_MKE2FS is not set/' -e 's/^CONFIG_MKFS_EXT2=y/# CONFIG_MKFS_EXT2 is not set/' \
       -e 's/^# CONFIG_FEATURE_SH_STANDALONE is not set/CONFIG_FEATURE_SH_STANDALONE=y/' \
       -e 's/^# CONFIG_FEATURE_PREFER_APPLETS is not set/CONFIG_FEATURE_PREFER_APPLETS=y/' \
-      -e 's/^# CONFIG_FEATURE_SH_NOFORK is not set/CONFIG_FEATURE_SH_NOFORK=y/'.config && \
+      -e 's/^# CONFIG_FEATURE_SH_NOFORK is not set/CONFIG_FEATURE_SH_NOFORK=y/' .config && \
     make oldconfig </dev/null >/dev/null && \
     make LDFLAGS=--static -j"$(nproc)" && \
     make LDFLAGS=--static CONFIG_PREFIX=/rootfs install
 ARG E2FSPROGS_VERSION
 RUN wget -q https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.gz && \
-    echo "${E2FSPROGS_SHA256} e2fsprogs-${E2FSPROGS_VERSION}.tar.gz" | sha256sum -c - && \
+    echo "${E2FSPROGS_SHA256}  e2fsprogs-${E2FSPROGS_VERSION}.tar.gz" | sha256sum -c - && \
     tar xzf e2fsprogs-${E2FSPROGS_VERSION}.tar.gz && cd e2fsprogs-${E2FSPROGS_VERSION} && \
-./configure LDFLAGS=-static --disable-nls \
+    ./configure LDFLAGS=-static --disable-nls \
       --disable-fuse2fs --disable-defrag --disable-imager --disable-resizer --disable-uuidd \
       --disable-debugfs --disable-e2initrd-helper --without-libarchive >/dev/null && \
     make -j"$(nproc)" libs >/dev/null && make -C misc mke2fs >/dev/null && \
@@ -67,8 +67,8 @@ RUN if [ -f /rootfs/sbin/webpod-agent ]; then strip /rootfs/sbin/webpod-agent &&
     mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/tmp /rootfs/run /rootfs/root /rootfs/etc /rootfs/mnt && \
     echo 'root:x:0:0:root:/root:/bin/sh' > /rootfs/etc/passwd && \
     echo 'webpod' > /rootfs/etc/hostname && \
-    mkdir /out && cd /rootfs && find. -exec touch -h -d @0 {} + && \
-    find. | LC_ALL=C sort | cpio -o -H newc --owner=0:0 --reproducible > /out/initramfs.cpio
+    mkdir /out && cd /rootfs && find . -exec touch -h -d @0 {} + && \
+    find . | LC_ALL=C sort | cpio -o -H newc --owner=0:0 --reproducible > /out/initramfs.cpio
 
 FROM ubuntu:22.04 AS kernel
 ARG LINUX_VERSION
@@ -79,13 +79,13 @@ COPY --from=extra-ca / /usr/local/share/ca-certificates/extra/
 RUN update-ca-certificates
 WORKDIR /work
 RUN wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz && \
-    echo "${LINUX_SHA256} linux-${LINUX_VERSION}.tar.xz" | sha256sum -c - && \
+    echo "${LINUX_SHA256}  linux-${LINUX_VERSION}.tar.xz" | sha256sum -c - && \
     tar xJf linux-${LINUX_VERSION}.tar.xz && mv linux-${LINUX_VERSION} linux
 WORKDIR /work/linux
 # Kernel patches (patches/*.patch, applied in order).
 COPY patches/ /patches/
 RUN for p in /patches/*.patch; do patch -p1 --forward < "$p" || exit 1; done
-COPY linux-x86_64.config.config
+COPY linux-x86_64.config .config
 # Reproducible: no build time, user or host in the image (its sha256 binds snapshots).
 ENV KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=webpod KBUILD_BUILD_HOST=webpod KBUILD_BUILD_VERSION=1
 RUN make ARCH=x86 CROSS_COMPILE=x86_64-linux-gnu- olddefconfig && \
