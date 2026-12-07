@@ -1,6 +1,6 @@
 /*
  * webpod chardev: a character device backed by a pair of webpod SPSC rings in shared memory
- * (docs/abi.md, channel mode). Bytes written by the guest-facing frontend go to the "tx" ring,
+ * (docs/design/abi.md, channel mode). Bytes written by the guest-facing frontend go to the "tx" ring,
  * bytes in the "rx" ring are delivered to the frontend.
  *
  *   -chardev webpod,id=con0[,size=65536]

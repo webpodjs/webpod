@@ -1,6 +1,6 @@
 /*
  * webpod 9p transport: a virtio-9p device whose 9P2000.L messages are forwarded unchanged over a
- * pair of webpod SPSC rings (docs/design/workspace-fs.md, docs/abi.md channel mode). QEMU's own 9p
+ * pair of webpod SPSC rings (docs/design/workspace-fs.md, docs/design/abi.md channel mode). QEMU's own 9p
  * server is not used; the host (webpod-fs WorkspaceFs in the FS Worker) owns the protocol.
  *
  *   -device virtio-9p-webpod-pci,mount_tag=TAG,channel=ID[,ring-size=2097152]

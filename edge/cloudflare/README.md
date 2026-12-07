@@ -2,10 +2,10 @@
 
 One Worker with two routes:
 
-- `/v1/connect` — the L4 relay ([relay protocol v1](../../docs/relay-protocol.md)): each WebSocket
+- `/v1/connect` — the L4 relay ([relay protocol v1](../../docs/design/relay-protocol.md)): each WebSocket
   session gets its own Durable Object, which opens TCP streams with `cloudflare:sockets`
   `connect()`. UDP is not available on Cloudflare (`OPEN` udp → `RST` 10) and neither is inbound.
-- `/v1/fetch` — the [CORS proxy](../../docs/cors-proxy-protocol.md). The Workers runtime decodes
+- `/v1/fetch` — the [CORS proxy](../../docs/design/cors-proxy-protocol.md). The Workers runtime decodes
   compressed bodies, so responses carry `X-Webpod-Body-Decoded: 1`.
 
 Both apply the destination policy: names are resolved with DoH (`cloudflare-dns.com`), private /

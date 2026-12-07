@@ -4,7 +4,7 @@
 //! boundary. It has three parts, each usable on its own:
 //!
 //! - [`ring`]: a lock-free single-producer/single-consumer message ring laid out in shared memory
-//!   (a `SharedArrayBuffer` between Workers). The byte layout is specified in `docs/abi.md` so the
+//!   (a `SharedArrayBuffer` between Workers). The byte layout is specified in `docs/design/abi.md` so the
 //!   engine side can be implemented in C or JS.
 //! - [`mem`] and [`virtqueue`]: guest physical memory access and a virtio 1.x split virtqueue,
 //!   for engines that expose guest RAM and queue doorbells and let the host run the device.

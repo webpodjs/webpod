@@ -339,7 +339,7 @@ enum InboundSide {
 }
 
 /// A guest connection to the gateway on a port the host listens on (the agent's forwarder of the
-/// guest's localhost, docs/agent-protocol.md HostListen), or one the gateway opened for a host
+/// guest's localhost, docs/design/agent-protocol.md HostListen), or one the gateway opened for a host
 /// connection into the guest ([`NetStack::host_connect_guest`]), spliced to a host connection.
 struct Splice {
     tuple: Tuple,

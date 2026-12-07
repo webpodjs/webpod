@@ -1,7 +1,7 @@
 # QEMU-Wasm engine
 
 GPL-licensed emulation engine, built and distributed separately from the Apache-2.0 webpod host.
-It talks to the host only through the ABI defined in `crates/webpod-abi` (see `docs/abi.md`).
+It talks to the host only through the ABI defined in `crates/webpod-abi` (see `docs/design/abi.md`).
 
 The engine is [ktock/qemu-wasm](https://github.com/ktock/qemu-wasm) (QEMU 8.2 with a TCG backend
 that compiles hot translation blocks to Wasm modules, plus MTTCG), built with emscripten 3.1.50,
@@ -13,13 +13,13 @@ pinned to commit `0ef7b4e2`.
 |---|---|
 | `Dockerfile`, `build.sh`, `cross.meson`, `emcc-meson-wrap.sh` | engine build |
 | `patches/`, `src/` | changes to qemu-wasm: `patches/*.patch` are applied, `src/` is copied over the tree |
-| `src/chardev/char-webpod.c`, `src/chardev/webpod-ring.h` | `webpod` chardev backend on a pair of webpod rings (docs/abi.md) |
+| `src/chardev/char-webpod.c`, `src/chardev/webpod-ring.h` | `webpod` chardev backend on a pair of webpod rings (docs/design/abi.md) |
 | `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
 | `src/net/webpod.c` | `webpod` netdev: Ethernet frames over a ring pair |
 | `src/system/webpod-ram.c` | announces shared guest RAM (host reads/fills it in place for snapshots) |
 | `src/hw/9pfs/webpod-9p.c` | `virtio-9p-webpod-pci`: virtio-9p transport, 9P2000.L messages forwarded over a ring pair |
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
-| `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
+| `host/engine-worker.js` | engine Worker implementing docs/design/host-engine.md |
 | `tb-regions.js`, `patches/0003-tb-regions.patch`, `test/` | TB regions: several TBs compiled into one wasm function (see "TB regions") |
 | `patches/0004-tci-direct-calls.patch` | TCI (TBs below the JIT threshold) calls helpers through typed function pointers instead of libffi, which emscripten implements in JavaScript |
 | `patches/0005-jmp-cache-pcrel.patch` | invalidating a TB drops only its own entries from the CPUs' jump caches, not the whole caches (x86 TBs are PC-relative) |
@@ -126,7 +126,7 @@ from native QEMU 8.2's TCG with every TB compiled (`jitThreshold` 1).
 `guest/init` (initramfs PID 1):
 
 1. Finds disks by virtio-blk serial (`/sys/block/vd*/serial`; no udev).
-2. With `webpod-root` (EROFS) it builds the pod root as in `docs/storage.md`: EROFS lower,
+2. With `webpod-root` (EROFS) it builds the pod root as in `docs/design/storage.md`: EROFS lower,
    `webpod-data` ext4 on `/data` (formatted with `mke2fs -t ext4` on first boot; a tmpfs when there
    is no data disk), overlay root with `/data/upper` and `/data/work`, `/data` bind-mounted into the
    new root, and a tmpfs `/.webpod` holding `bin/busybox`, `bin/webpod-agent` and `init` (nothing of
@@ -142,7 +142,7 @@ runs a shell on the console (the image's `/bin/sh`, else busybox) and reaps orph
 
 ## Engine Worker
 
-`engine-worker.js` is a module Worker speaking the protocol in `docs/host-engine.md`: `boot` with
+`engine-worker.js` is a module Worker speaking the protocol in `docs/design/host-engine.md`: `boot` with
 memory, cpus, extra kernel command line, the device table and absolute asset URLs; it answers
 `channels` (the wasm memory plus `toEngine`/`fromEngine` ring offsets per device), `started`, and
 `exit`/`error`. The wasm memory is created per boot with guest RAM + the TCG buffer (`boot.tbSize`
@@ -154,7 +154,7 @@ memset (emscripten's anonymous mmap did, ~0.45 ms/MiB at every boot and resume) 
 the pages the guest touches get committed;
 `{ type: "ram" }` also carries the current `memory` buffer. Device classes `console` (virtconsole, hvc0) and `agent` (virtserialport, name
 from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the device's `serial`,
-`sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
+`sizeBytes`, `readOnly`; requests in the format of docs/design/abi.md "Block requests", e.g. served by
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
 `jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
@@ -176,7 +176,7 @@ log line periodically, and `window.__stats()` in the demo reads it.
 guest package, start the pthread pool, without running QEMU's main) and answers `prepared`; the
 following `boot` only calls main. Either fetches the wasm (compiled as it streams in) and the guest
 package itself and reports their download as `{ type: "progress", loaded, total, done }`, by which the
-host times the boot (`docs/host-engine.md`). Hot restores into a prepared Worker skip that work; most of the
+host times the boot (`docs/design/host-engine.md`). Hot restores into a prepared Worker skip that work; most of the
 remaining engine start variance is allocating the initial wasm memory. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2 794 modules,
 0.46 s compiling; 100: 14.4 s, 12 075 modules, 1.85 s; TCI only: 18.1 s.
 

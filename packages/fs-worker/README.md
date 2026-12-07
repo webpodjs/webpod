@@ -1,6 +1,6 @@
 # @webpodjs/fs-worker
 
-The pod's FS Worker (`docs/host-engine.md` §4, `docs/storage.md`, `docs/design/workspace-fs.md`).
+The pod's FS Worker (`docs/design/host-engine.md` §4, `docs/design/storage.md`, `docs/design/workspace-fs.md`).
 One dedicated module Worker serves:
 
 | Device | Engine class | Backend |
@@ -120,7 +120,7 @@ unavailable, and a warning names the call and says how to fix it (clear the site
 pending twice `storageTimeoutMs` is reported once: a warning and `storage-stalled` (the SDK fails a boot in progress
 with it).
 
-Block rings carry `webpod_abi::blk` messages (`docs/abi.md`), the 9p rings raw 9P2000.L messages.
+Block rings carry `webpod_abi::blk` messages (`docs/design/abi.md`), the 9p rings raw 9P2000.L messages.
 `dataFresh`: nothing was ever written to the data disk and `init` restored no snapshot, i.e. a
 new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker also serves
 indirect block requests, whose data it reads from and
@@ -130,7 +130,7 @@ every 30 ms (`origin: "page"` events are what the SDK replays in the guest with 
 guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
 
 With OPFS, snapshot chunks are the origin's, shared by its pods (`webpod-snapshot-chunks`,
-`docs/storage.md` "Snapshots"): a boot snapshot another pod imported downloads only its manifests
+`docs/design/storage.md` "Snapshots"): a boot snapshot another pod imported downloads only its manifests
 and device state. `snapshot`, `snapshot-memory`, `fetch-boot-snapshot` and `import-snapshot` hold
 the Web Lock `webpod:snapshot-chunks` shared, the sweep of the chunks no pod refers to holds it
 exclusively.

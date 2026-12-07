@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>WebPod edge probe</title></head>
 <body>
   <!--
-    Browser-side checks of a webpod edge (relay protocol v1, docs/relay-protocol.md, and the CORS
+    Browser-side checks of a webpod edge (relay protocol v1, docs/design/relay-protocol.md, and the CORS
     proxy) from this browser. Tokens go in the URL FRAGMENT so they are never sent to any server or
     logged: edge-probe.html?edge=https://<edge>&report=<id>#relay=<jwt>&cors=<jwt>
     Or ?tokens=<id>: read {relay, cors} from this fixture server's in-memory /__report/<id> (keeps

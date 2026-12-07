@@ -13,7 +13,7 @@ import { type WorkspaceFs, createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
 export interface EngineOptions {
-  /** URL of the engine build's manifest (docs/host-engine.md §2). */
+  /** URL of the engine build's manifest (docs/design/host-engine.md §2). */
   manifestUrl: string;
   cmdline?: string;
   /** E.g. `netWorker(url)`; when it can take page connections (`openPort`), `backend.net` exposes it. */

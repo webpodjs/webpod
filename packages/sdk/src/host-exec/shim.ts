@@ -8,7 +8,7 @@ import { globalCommand } from "./route.js";
 import type { WorkerToPage } from "./protocol.js";
 
 /**
- * The guest's node shim (docs/agent-protocol.md "Host mode", e4-integration.md §1.1): node started anywhere in the
+ * The guest's node shim (docs/design/agent-protocol.md "Host mode", e4-integration.md §1.1): node started anywhere in the
  * guest (a terminal, an npm script, a shebang) reaches the host as HostSpawn; it runs in a host node Worker of the
  * controller, with the shim's stdio, signals and terminal, or falls back to the guest's node.
  */

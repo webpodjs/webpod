@@ -1,4 +1,4 @@
-//! Relay egress: raw TCP streams over one WebSocket per relay (docs/relay-protocol.md).
+//! Relay egress: raw TCP streams over one WebSocket per relay (docs/design/relay-protocol.md).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -20,7 +20,7 @@ use crate::stack::NetStack;
 pub enum TokenSource {
     Static(String),
     /// Called for every (re)connection; returns a token string or a Promise of one. Issue tokens
-    /// from your backend (docs/relay-protocol.md, "Issuing tokens").
+    /// from your backend (docs/design/relay-protocol.md, "Issuing tokens").
     Callback(Function),
 }
 

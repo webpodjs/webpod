@@ -1,6 +1,6 @@
 //! Self-hosted full-featured relay (TCP / UDP / inbound port forwarding).
 //!
-//! Speaks webpod relay protocol v1 (docs/relay-protocol.md) over plain WebSocket; put it behind a
+//! Speaks webpod relay protocol v1 (docs/design/relay-protocol.md) over plain WebSocket; put it behind a
 //! TLS-terminating reverse proxy (`wss://`). Every session authenticates with a JWT in its first
 //! frame; every destination passes the SSRF policy after DNS resolution; streams have per-direction
 //! credit, sessions have stream, rate and byte limits, and each stream ends with an audit line.

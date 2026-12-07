@@ -366,14 +366,14 @@ Worker -> controller (child processes, design §8):
   handler for it, its `signals`, as `{ type: "signal", signal }`; otherwise it ends, and a node child's parent then gets
   `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal; a spawnSync's child, from the spawnSync
   on, ends as the spawnSync's `timeout` ends it, its result `status` null and that signal: its parent waits in it), a pid above the host ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller
-  started the process with (docs/agent-protocol.md, Kill).
+  started the process with (docs/design/agent-protocol.md, Kill).
 
 Worker -> controller (servers, design §7.2):
 
 - `{ type: "listen", address, port, uid }` (tcp_wrap's listen; port 0: any): the process blocks until the
   controller writes `{ port, req }` or `{ error }` (a negative errno: EADDRINUSE, EACCES, ENOTSUP) into `ctl` as for
   spawnSync (u32 length and the JSON from byte 8, then 1 in Int32 [0]). The controller registers the port on the
-  net Worker for the process's host socket and has the guest's agent hold it (docs/agent-protocol.md "Host
+  net Worker for the process's host socket and has the guest's agent hold it (docs/design/agent-protocol.md "Host
   listen"); connections then arrive on `net` as `{ type: "accept", id, port }` (packages/net-worker/README.md).
 - `{ type: "unlisten", req }`: the server closed.
 

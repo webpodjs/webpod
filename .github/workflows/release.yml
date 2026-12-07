@@ -2,7 +2,7 @@ name: Release
 # A tag vX.Y.Z builds the engine and the npm packages (scripts/release/build-assets.sh) and makes a GitHub release.
 # The built-in images, with their boot snapshots for this release's engine, are webpodjs/webpod-images' release vX.Y.Z,
 # made from this one (its release.yml, which also runs scripts/release/smoke.sh against the two). npm publishing is
-# publish.yml, after the sites are deployed (docs/release.md).
+# publish.yml, after the sites are deployed (docs/contributing/release.md).
 on:
   push:
     tags: ["v*"]

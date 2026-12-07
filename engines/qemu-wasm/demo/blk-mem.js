@@ -1,5 +1,5 @@
 // In-memory block server for the demo and tests: serves the webpod block request format
-// (docs/abi.md, "Block requests") from a sparse Map of 64 KiB chunks. The real host uses
+// (docs/design/abi.md, "Block requests") from a sparse Map of 64 KiB chunks. The real host uses
 // webpod_fs::BlkServer in the FS Worker.
 import { waitForMessage } from "./abi/index.js";
 

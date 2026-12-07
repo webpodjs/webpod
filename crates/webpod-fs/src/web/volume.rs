@@ -59,7 +59,7 @@ pub enum DataBackend {
 
 /// Storage of one pod: a read-only base image plus a persistent writable volume.
 ///
-/// The guest sees two virtio-blk disks (see `docs/storage.md`): `root` (serial
+/// The guest sees two virtio-blk disks (see `docs/design/storage.md`): `root` (serial
 /// `webpod-root`, EROFS, read-only) and `data` (serial `webpod-data`, ext4, formatted by the
 /// guest on first boot), combined by overlayfs as the root filesystem.
 #[derive(Debug, Clone)]

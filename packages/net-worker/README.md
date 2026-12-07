@@ -1,6 +1,6 @@
 # @webpodjs/net-worker
 
-The guest NIC's gateway, as a dedicated module Worker (docs/host-engine.md §4): it consumes the
+The guest NIC's gateway, as a dedicated module Worker (docs/design/host-engine.md §4): it consumes the
 guest's Ethernet frames from the engine's `fromEngine` ring, runs webpod-net's `NetStack` and
 produces frames into `toEngine`.
 
@@ -10,8 +10,8 @@ produces frames into `toEngine`.
   resolver through it ("DNS" below).
 - **Egress** (no proxy variables needed): HTTP/1.1 is proxied transparently through `fetch()`,
   HTTPS too after TLS interception with the pod CA, WebSocket upgrades through the browser's
-  `WebSocket`; optionally a CORS proxy (docs/cors-proxy-protocol.md) and an L4 relay for raw TCP
-  (docs/relay-protocol.md).
+  `WebSocket`; optionally a CORS proxy (docs/design/cors-proxy-protocol.md) and an L4 relay for raw TCP
+  (docs/design/relay-protocol.md).
   A body `fetch()` decoded (gzip, br, deflate) reaches the guest decoded, without `Content-Encoding`
   and `Content-Length`, chunked (`X-Webpod-Content-Encoding` says the coding). A target that exposes
   none of its response headers to the page shows its `Content-Length` but not its coding: its
@@ -215,7 +215,7 @@ servername }` before any data (answered `{ type: "tls", id, error? }`, below), `
 `{ type: "reset", id, reason }`.
 
 **Listening.** The host (not the process: its listen is synchronous and goes through the controller, which also
-asks the guest's agent, docs/agent-protocol.md "Host listen") sends `{ type: "host-listen", req, id, port }` (port 0:
+asks the guest's agent, docs/design/agent-protocol.md "Host listen") sends `{ type: "host-listen", req, id, port }` (port 0:
 any free one), answered `{ type: "host-listen", req, port }` or `{ type: "host-listen", req, error: "EADDRINUSE" }`
 when another process listens on it (the same process may listen on it again, at another address: counted), and
 `{ type: "host-unlisten", id, port }`. While the port is listened, the page's connections to it (`inbound`: pod.fetch,
@@ -229,7 +229,7 @@ TCP 53 when it forwards DNS, which a host listener on 53 takes over. `host-socke
 **The pod's localhost.** A process's `connect` to `127.0.0.1` or `::1`: where a host process listens on that
 port, the two connections are joined here (the listener gets `accept`); otherwise this Worker asks the host for the
 guest's localhost with `{ type: "host-connect-guest", req, port }`, answered `{ type: "host-connect-guest", req, port }`
-(the agent's one-time port, docs/agent-protocol.md HostConnect) or `{..., error }`, and dials that port on the
+(the agent's one-time port, docs/design/agent-protocol.md HostConnect) or `{..., error }`, and dials that port on the
 guest's address from the gateway (a refusal is `reset`). Other loopback addresses stay refused.
 
 **The end of a process.** A process's `close` of a connection it ended (`end` first) is close(2) after shutdown: what

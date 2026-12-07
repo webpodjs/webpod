@@ -18,7 +18,7 @@
 //   substitute: ({ pkg, version, bin }) -> { dir } | { reason }: an executable of substitutes.js's EXEC table, made
 //         available (fetched into the cache); its bin is then run as a host node script
 //   listed: (script) -> reason | null: a node script of the fallback tables ({ "guest": [pattern] }, listedIn) runs in
-//         the guest, as the shim does for the processes the guest starts (docs/agent-protocol.md "Host mode")
+//         the guest, as the shim does for the processes the guest starts (docs/design/agent-protocol.md "Host mode")
 import { SHELL_EVAL, shellCommands, shellPlan } from "./host-sh.js";
 import { dropEnv, execSubstitute } from "./substitutes.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";

@@ -12,7 +12,7 @@ export interface BindingManifest {
   kernel?: unknown;
 }
 
-/** The boot message fields the binding reads (docs/host-engine.md). */
+/** The boot message fields the binding reads (docs/design/host-engine.md). */
 export interface BindingBoot {
   memory?: string | number;
   cpus?: number;

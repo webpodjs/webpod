@@ -1,4 +1,4 @@
-// Mock engine Worker (node worker_threads) speaking docs/host-engine.md: allocates the rings in its
+// Mock engine Worker (node worker_threads) speaking docs/design/host-engine.md: allocates the rings in its
 // own "wasm memory", echoes the console, bridges the agent port to a real webpod-agent --stdio and
 // loops net frames back. Stands in for QEMU-Wasm in tests.
 import { spawn } from "node:child_process";

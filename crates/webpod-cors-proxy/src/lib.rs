@@ -1,6 +1,6 @@
 //! Reference CORS proxy implementing the webpod CORS proxy protocol.
 //!
-//! docs/cors-proxy-protocol.md: `<METHOD> /v1/fetch` with `X-Webpod-Url`,
+//! docs/design/cors-proxy-protocol.md: `<METHOD> /v1/fetch` with `X-Webpod-Url`,
 //! `X-Webpod-Request-Headers` (JSON) and `X-Webpod-Redirect`; answers `200` with the target's
 //! status and every header line in `X-Webpod-Status` / `X-Webpod-Response-Headers` and the body
 //! byte for byte (no `Content-Encoding` of its own, so the browser does not decode). Destinations

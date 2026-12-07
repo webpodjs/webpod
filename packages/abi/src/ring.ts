@@ -1,4 +1,4 @@
-// SPSC message ring over a SharedArrayBuffer, byte-compatible with webpod_abi::ring (docs/abi.md).
+// SPSC message ring over a SharedArrayBuffer, byte-compatible with webpod_abi::ring (docs/design/abi.md).
 // Source of truth for every TS user (engine Worker, host Workers, SDK); the SDK build copies it.
 
 export const RING_MAGIC = 0x47525057; // "WPRG"

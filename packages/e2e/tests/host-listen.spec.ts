@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { test, expect } from './fixtures';
 import { ports } from './env';
 
-//: host processes' servers in a pod (the agent holds their ports in the guest, docs/agent-protocol.md "Host
+//: host processes' servers in a pod (the agent holds their ports in the guest, docs/design/agent-protocol.md "Host
 // listen"; the net Worker takes the page's connections, packages/net-worker/README.md): the addresses node listens
 // on, port 0, EADDRINUSE as node has it (against another host process, the same one, the guest's), half-open
 // connections, and who reaches them: the guest (wget, nc), host processes, pod.fetch, pod.net.connect and previews;

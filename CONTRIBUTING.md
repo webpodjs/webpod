@@ -20,9 +20,9 @@ npm install && npm run build
 npm test
 ```
 
-`npm run build` includes `@webpodjs/host-exec`, which downloads the pinned Node.js source tarball once (about 50 MB, SHA-256 verified) into `~/.cache/webpod/node-src/`. When building offline, you can pass `NODE_SRC=/path/to/node-src` or let that package skip with a warning (see [docs/development.md](docs/development.md) for details).
+`npm run build` includes `@webpodjs/host-exec`, which downloads the pinned Node.js source tarball once (about 50 MB, SHA-256 verified) into `~/.cache/webpod/node-src/`. When building offline, you can pass `NODE_SRC=/path/to/node-src` or let that package skip with a warning (see [docs/contributing/development.md](docs/contributing/development.md) for details).
 
 ## Documentation
 
 - User-facing guides: `docs/guide.md` (English) and `docs/guide.zh-CN.md` (Chinese).
-- Developer documentation: `docs/development.md` (English) and `docs/development.zh-CN.md` (Chinese).
+- Developer documentation: `docs/contributing/development.md` (English) and `docs/contributing/development.zh-CN.md` (Chinese).

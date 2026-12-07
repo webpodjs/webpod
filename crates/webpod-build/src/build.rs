@@ -249,7 +249,7 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
-/// `/etc/webpod/image.json` (docs/agent-protocol.md, "Image defaults").
+/// `/etc/webpod/image.json` (docs/design/agent-protocol.md, "Image defaults").
 pub fn image_json(config: &Value) -> Value {
     let c = &config["config"];
     let strings = |v: &Value| -> Vec<String> {

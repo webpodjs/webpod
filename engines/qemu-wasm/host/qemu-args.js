@@ -9,7 +9,7 @@
 //                                                      // native QEMU: sockets, files, user net
 //   node qemu-args.js boot.json [--native DIR]         // prints { args } as JSON
 //
-// `boot` is the boot message of docs/host-engine.md ({ memory, cpus, kernelCmdline, devices,
+// `boot` is the boot message of docs/design/host-engine.md ({ memory, cpus, kernelCmdline, devices,
 // incoming }). Frontends get ids dev-wp<slot> and fixed PCI addresses on pci.0 in this order:
 // virtio-rng 03, virtio-serial 04 (when a console or agent exists), then the remaining PCI devices
 // in device-table order with blk last, from 05. In native mode chardevs become UNIX sockets

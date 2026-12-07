@@ -1,4 +1,4 @@
-// Destination policy (docs/relay-protocol.md §5), mirroring webpod_relay_proto::policy.
+// Destination policy (docs/design/relay-protocol.md §5), mirroring webpod_relay_proto::policy.
 
 const V4 = [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],

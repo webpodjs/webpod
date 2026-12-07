@@ -22,10 +22,10 @@ export interface NetworkRoute {
 export interface NetworkOptions {
   /** `"browser"` (default): HTTP(S) through `fetch()`, WebSocket through the browser. `"none"`: no egress. */
   mode?: "browser" | "none";
-  /** A webpod CORS proxy (docs/cors-proxy-protocol.md) for `via: "cors-proxy"` routes. */
+  /** A webpod CORS proxy (docs/design/cors-proxy-protocol.md) for `via: "cors-proxy"` routes. */
   corsProxy?: string | { url: string; token?: string };
   /**
-   * An L4 relay (docs/relay-protocol.md). Raw TCP goes through it by default when set. Pass a
+   * An L4 relay (docs/design/relay-protocol.md). Raw TCP goes through it by default when set. Pass a
    * fixed `token` or `getToken()` (called for each connection and after the relay rejects an
    * expired token), issued by your backend.
    */
@@ -37,7 +37,7 @@ export interface NetworkOptions {
    * which the relay resolves. A and AAAA records stay the gateway's (fake IPs, so connections go by name through the
    * routes): they are taken out of the answers. The relay's operator and the upstream see the names asked, the
    * upstream the relay's address (not the user's); the relay's destination policy must allow `upstream`
-   * (docs/relay-protocol.md). `false`, or no relay: there are none (ENODATA, as for a name without such records);
+   * (docs/design/relay-protocol.md). `false`, or no relay: there are none (ENODATA, as for a name without such records);
    * none either while the `routes` do not send TCP to `upstream` through the relay (a deny rule for it, `mode:
    * "none"` without a route).
    */

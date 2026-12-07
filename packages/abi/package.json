@@ -1,7 +1,7 @@
 {
   "name": "@webpodjs/abi",
   "version": "0.0.0",
-  "description": "TypeScript implementation of the webpod engine <-> host ring ABI (docs/abi.md)",
+  "description": "TypeScript implementation of the webpod engine <-> host ring ABI (docs/design/abi.md)",
   "keywords": [
     "webpod",
     "ring-buffer",

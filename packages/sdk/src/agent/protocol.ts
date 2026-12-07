@@ -1,4 +1,4 @@
-// TypeScript codec for the host <-> guest agent protocol (docs/agent-protocol.md).
+// TypeScript codec for the host <-> guest agent protocol (docs/design/agent-protocol.md).
 // Must stay byte-compatible with crates/webpod-agent-proto.
 
 export const PROTOCOL_VERSION = 1;
@@ -80,7 +80,7 @@ export type HostMsg =
   | { type: "kill"; req: number; pid: number; signal: number; uid: number }
   | HostModeMsg;
 
-/** Host mode (agents with `host-exec`, docs/agent-protocol.md "Host mode"): host -> guest. */
+/** Host mode (agents with `host-exec`, docs/design/agent-protocol.md "Host mode"): host -> guest. */
 export type HostModeMsg =
   | { type: "hostExecInfo"; runners: string[]; mounts: string[]; excludes: string[] }
   | { type: "hostStarted"; id: number }

@@ -1,4 +1,4 @@
-//! Destination policy (docs/relay-protocol.md §5): which addresses and ports a relay or CORS
+//! Destination policy (docs/design/relay-protocol.md §5): which addresses and ports a relay or CORS
 //! proxy may connect to. Apply it to every resolved address, and connect to the address checked.
 
 use alloc::string::String;

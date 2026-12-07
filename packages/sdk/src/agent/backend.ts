@@ -82,7 +82,7 @@ export interface CaInstallResult {
   settled: Promise<string[]>;
 }
 
-/** Host mode messages with the agent (agents with `host-exec`, docs/agent-protocol.md "Host mode"). */
+/** Host mode messages with the agent (agents with `host-exec`, docs/design/agent-protocol.md "Host mode"). */
 export interface HostModeChannel {
   send(msg: HostModeMsg): Promise<void>;
   /** Where the agent's host mode messages go (one listener; null drops them). */
@@ -555,7 +555,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     return out;
   };
 
-  // The preamble of an agent process after one that died (`resync`, docs/agent-protocol.md "Framing"): zero bytes
+  // The preamble of an agent process after one that died (`resync`, docs/design/agent-protocol.md "Framing"): zero bytes
   // that complete a frame it cut short, up to its Hello. Only that: zeros from a zero-length frame to the Hello, at most
   // MAX_FRAME + 16; a frame that does not decode counts as cut short only when they follow it. Anything else is a
   // broken stream, as before.

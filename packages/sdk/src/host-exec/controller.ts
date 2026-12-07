@@ -63,7 +63,7 @@ export interface HostNet {
   guestInterface?(): { name: string; address: string; netmask: string; mac: string };
 }
 
-/** The guest side of a host process's port (the agent's HostListen, docs/agent-protocol.md "Host listen"). */
+/** The guest side of a host process's port (the agent's HostListen, docs/design/agent-protocol.md "Host listen"). */
 export interface HostGuestPorts {
   /** Holds addr:port in the guest for a process of `uid` (port 0: the guest picks): the port, or a Linux errno. */
   listen(addr: string, port: number, uid: number): Promise<{ req: number; port: number } | { errno: number }>;

@@ -30,7 +30,7 @@ export async function startRelay() {
     p.on('exit', (code) => reject(new Error('webpod-relay exited ' + code + ': ' + err)));
   });
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  /** An HS256 token (docs/relay-protocol.md §4) for 30 minutes; claims: e.g. { allow: ["host:port"] }. */
+  /** An HS256 token (docs/design/relay-protocol.md §4) for 30 minutes; claims: e.g. { allow: ["host:port"] }. */
   const token = (claims = {}) => {
     const now = Math.floor(Date.now() / 1000);
     const body = b64({ alg: 'HS256', typ: 'JWT' }) + '.' + b64({ sub: 'test', aud: 'webpod-relay', iat: now, exp: now + 1800, ...claims });

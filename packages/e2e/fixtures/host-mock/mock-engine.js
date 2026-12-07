@@ -1,6 +1,6 @@
-// Browser mock engine Worker (module) for docs/host-engine.md: rings in its own SharedArrayBuffer
+// Browser mock engine Worker (module) for docs/design/host-engine.md: rings in its own SharedArrayBuffer
 // "wasm memory", console echo, and a tiny JS stand-in for webpod-agent (subset of
-// docs/agent-protocol.md: hello, spawn echo / cat / yes-bytes, stdin, output credit, fs stat).
+// docs/design/agent-protocol.md: hello, spawn echo / cat / yes-bytes, stdin, output credit, fs stat).
 import { RingConsumer, RingProducer, initRing, waitReadable } from "/sdk/host/ring.js";
 
 const post = (m) => self.postMessage(m);

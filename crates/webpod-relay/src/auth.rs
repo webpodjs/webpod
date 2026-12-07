@@ -1,4 +1,4 @@
-//! Relay tokens: JWT (RFC 7519) with HS256 or EdDSA (Ed25519), docs/relay-protocol.md §4.
+//! Relay tokens: JWT (RFC 7519) with HS256 or EdDSA (Ed25519), docs/design/relay-protocol.md §4.
 
 use ring::{hmac, signature};
 use serde::{Deserialize, Serialize};
