@@ -1,0 +1,44 @@
+# webpod 文档
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+## 用户文档
+
+面向在应用中集成 webpod 的开发者。
+
+| 文档 | |
+|---|---|
+| [快速入门](quickstart.zh-CN.md) | [English](quickstart.md) |
+| [使用指南](guide.zh-CN.md) | [English](guide.md) |
+| [部署与安全隔离](deploy.zh-CN.md) | [English](deploy.md) |
+| [宿主进程（快速 Node.js）](host-exec.zh-CN.md) | [English](host-exec.md) |
+| [WebAssembly 命令行工具（`wpm`）](tools.zh-CN.md) | [English](tools.md) |
+| [升级到 0.3](upgrade-0.3.zh-CN.md) | [English](upgrade-0.3.md) |
+
+发布说明：[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
+
+## 参与贡献
+
+| 文档 | |
+|---|---|
+| [开发文档](contributing/development.zh-CN.md)：架构、从源码构建、测试 | [English](contributing/development.md) |
+| [发布流程](contributing/release.zh-CN.md)：分支模型与发布步骤 | [English](contributing/release.md) |
+
+另见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
+
+## 设计文档
+
+webpod 的内部实现及各组件之间的协议，仅提供英文版。
+
+- [引擎 ↔ 宿主 ABI（环形队列、块请求）](design/abi.md)
+- [引擎 Worker 接口与宿主拓扑](design/host-engine.md)
+- [Guest Agent 协议](design/agent-protocol.md)
+- [存储：磁盘、OPFS 布局、镜像与快照](design/storage.md)
+- [共享 /workspace：传输与存储](design/workspace-fs.md)
+- [工作区打包（packs）](design/workspace-packs.md)
+- [OPFS 与源配额](design/opfs-quota.md)
+- [间接块请求](design/blk-indirect.md)
+- [内存与启动快照](design/snapshot.md)
+- [L4 中继协议](design/relay-protocol.md)
+- [CORS 代理协议](design/cors-proxy-protocol.md)
+- [wasix-lite（设计稿，未实现）](design/wasix-lite.md)

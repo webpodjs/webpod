@@ -95,14 +95,16 @@ const previewUrl = await pod.net.expose(3000, preview);
 
 | Document | English | 简体中文 |
 |---|---|---|
+| **Quick Start** | [docs/quickstart.md](docs/quickstart.md) | [docs/quickstart.zh-CN.md](docs/quickstart.zh-CN.md) |
 | **User Guide** | [docs/guide.md](docs/guide.md) | [docs/guide.zh-CN.md](docs/guide.zh-CN.md) |
+| **Deployment & Isolation** | [docs/deploy.md](docs/deploy.md) | [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md) |
+| **Host Processes (Fast Node.js)** | [docs/host-exec.md](docs/host-exec.md) | [docs/host-exec.zh-CN.md](docs/host-exec.zh-CN.md) |
+| **WebAssembly CLI Tools (`wpm`)** | [docs/tools.md](docs/tools.md) | [docs/tools.zh-CN.md](docs/tools.zh-CN.md) |
+| **Upgrading to 0.3** | [docs/upgrade-0.3.md](docs/upgrade-0.3.md) | [docs/upgrade-0.3.zh-CN.md](docs/upgrade-0.3.zh-CN.md) |
 | **Developer Guide** | [docs/contributing/development.md](docs/contributing/development.md) | [docs/contributing/development.zh-CN.md](docs/contributing/development.zh-CN.md) |
-| **Quick Start** | [docs/quickstart.md](docs/quickstart.md) | — |
-| **Deployment & Isolation** | [docs/deploy.md](docs/deploy.md) | — |
-| **Host Execution (Fast Node.js)** | [docs/host-exec.md](docs/host-exec.md) | — |
-| **WebAssembly CLI Tools (`wpm`)** | [docs/tools.md](docs/tools.md) | — |
-| **Storage & Snapshots** | [docs/design/storage.md](docs/design/storage.md) | — |
 | **Contributing** | [CONTRIBUTING.md](CONTRIBUTING.md) | — |
+
+All documents, including release notes and design documents: [docs/README.md](docs/README.md).
 
 ## Repository Layout
 

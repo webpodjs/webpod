@@ -95,14 +95,16 @@ const previewUrl = await pod.net.expose(3000, preview);
 
 | 文档 | 简体中文 | English |
 |---|---|---|
-| **使用文档（用户指南）** | [docs/guide.zh-CN.md](docs/guide.zh-CN.md) | [docs/guide.md](docs/guide.md) |
+| **快速入门** | [docs/quickstart.zh-CN.md](docs/quickstart.zh-CN.md) | [docs/quickstart.md](docs/quickstart.md) |
+| **使用指南** | [docs/guide.zh-CN.md](docs/guide.zh-CN.md) | [docs/guide.md](docs/guide.md) |
+| **部署与安全隔离** | [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md) | [docs/deploy.md](docs/deploy.md) |
+| **宿主进程（快速 Node.js）** | [docs/host-exec.zh-CN.md](docs/host-exec.zh-CN.md) | [docs/host-exec.md](docs/host-exec.md) |
+| **WebAssembly 命令行工具（`wpm`）** | [docs/tools.zh-CN.md](docs/tools.zh-CN.md) | [docs/tools.md](docs/tools.md) |
+| **升级到 0.3** | [docs/upgrade-0.3.zh-CN.md](docs/upgrade-0.3.zh-CN.md) | [docs/upgrade-0.3.md](docs/upgrade-0.3.md) |
 | **开发文档（架构与构建）** | [docs/contributing/development.zh-CN.md](docs/contributing/development.zh-CN.md) | [docs/contributing/development.md](docs/contributing/development.md) |
-| **快速入门** | — | [docs/quickstart.md](docs/quickstart.md) |
-| **部署与安全隔离** | — | [docs/deploy.md](docs/deploy.md) |
-| **宿主执行模式（Host Exec）** | — | [docs/host-exec.md](docs/host-exec.md) |
-| **WebAssembly 命令行工具（`wpm`）** | — | [docs/tools.md](docs/tools.md) |
-| **存储与快照机制** | — | [docs/design/storage.md](docs/design/storage.md) |
 | **贡献指南** | — | [CONTRIBUTING.md](CONTRIBUTING.md) |
+
+全部文档（含发布说明与设计文档）：[docs/README.zh-CN.md](docs/README.zh-CN.md)。
 
 ## 仓库目录结构
 

@@ -24,5 +24,10 @@ npm test
 
 ## Documentation
 
-- User-facing guides: `docs/guide.md` (English) and `docs/guide.zh-CN.md` (Chinese).
-- Developer documentation: `docs/contributing/development.md` (English) and `docs/contributing/development.zh-CN.md` (Chinese).
+The docs are indexed in [docs/README.md](docs/README.md):
+
+- `docs/`: user documentation, for app authors. Every page has a Chinese version beside it (`<name>.zh-CN.md`); a change to one updates the other in the same pull request.
+- `docs/design/`: design documents and protocol specifications, for contributors (English only). Keep them in step with the code they describe.
+- `docs/contributing/`: building from source ([development.md](docs/contributing/development.md)) and making a release ([release.md](docs/contributing/release.md)).
+
+Write one paragraph or list item per line and let the Markdown renderer wrap it; do not insert manual line breaks.
