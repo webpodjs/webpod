@@ -273,6 +273,7 @@ function logError(msg) { process.stderr.write((where ? where + "error: " : "") +
 // ---- meta-commands ----
 const REL = (kinds, extra = "", table = false) => "SELECT n.nspname as \"Schema\",\n  c.relname as \"Name\",\n  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"" + (table ? ",\n  c2.relname as \"Table\"" : "") + "\nFROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace" + (table ? "\n     LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid\n     LEFT JOIN pg_catalog.pg_class c2 ON i.indrelid = c2.oid" : "") + "\nWHERE c.relkind IN (" + kinds + ")\n      AND n.nspname <> 'pg_catalog'\n      AND n.nspname !~ '^pg_toast'\n      AND n.nspname <> 'information_schema'\n  AND pg_catalog.pg_table_is_visible(c.oid)" + extra + "\nORDER BY 1,2;";
 const like = (pat) => pat ? "\n  AND c.relname OPERATOR(pg_catalog.~) '^(" + pat.replace(/'/g, "''").replace(/\*/g, ".*").replace(/\?/g, ".") + ")$' COLLATE pg_catalog.default" : "";
+const oneKind = (kinds, pattern) => ["List of " + kinds, "Did not find any " + kinds + (pattern ? " named \"" + pattern + "\"" : "") + "."];
 async function listing(sql, title, empty) {
   const { results } = await pg.query(sql);
   const r = results.find((x) => x.error || x.fields);
@@ -457,10 +458,11 @@ async function meta(line, src, file) {
       restricted = null;
       return true;
     }
-    case "dt": case "dt+": { const a = args(); return listing(REL("'r','p',''", like(a[0])), "List of relations", "Did not find any " + (a[0] ? "relation named \"" + a[0] + "\"" : "relations") + "."); }
-    case "di": return listing(REL("'i','I',''", like(args()[0]), true), "List of relations", "Did not find any relations.");
-    case "dv": return listing(REL("'v',''", like(args()[0])), "List of relations", "Did not find any relations.");
-    case "ds": return listing(REL("'S',''", like(args()[0])), "List of relations", "Did not find any relations.");
+    // One kind of relation: psql 18's title and message name it.
+    case "dt": case "dt+": { const a = args(); return listing(REL("'r','p',''", like(a[0])), ...oneKind("tables", a[0])); }
+    case "di": { const a = args(); return listing(REL("'i','I',''", like(a[0]), true), ...oneKind("indexes", a[0])); }
+    case "dv": { const a = args(); return listing(REL("'v',''", like(a[0])), ...oneKind("views", a[0])); }
+    case "ds": { const a = args(); return listing(REL("'S',''", like(a[0])), ...oneKind("sequences", a[0])); }
     case "dn": return listing("SELECT n.nspname AS \"Name\",\n  pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\"\nFROM pg_catalog.pg_namespace n\nWHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'\nORDER BY 1;", "List of schemas");
     case "l": case "list": return listing("SELECT d.datname as \"Name\", pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\", pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\", CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\", d.datcollate as \"Collate\", d.datctype as \"Ctype\", d.datlocale as \"Locale\", d.daticurules as \"ICU Rules\", pg_catalog.array_to_string(d.datacl, E'\\n') AS \"Access privileges\" FROM pg_catalog.pg_database d ORDER BY 1;", "List of databases");
     case "du": case "dg": {
