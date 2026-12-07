@@ -1,7 +1,7 @@
 name: Publish
 # Publishes a release's npm packages: the tarballs of its GitHub release (release.yml), checked against its SHA256SUMS.
-# By hand, once the version's sites serve it (docs/contributing/release.md: webpodexec.top, webpodsandbox.top). Needs the NPM_TOKEN
-# secret; dry run unless publish is set.
+# By hand, once the version's sites serve it (docs/contributing/release.md: webpodexec.top, webpodsandbox.top). npm
+# trusted publishing (OIDC): each package on npmjs.com trusts this workflow, no token; dry run unless publish is set.
 on:
   workflow_dispatch:
     inputs:
@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # npm trusted publishing
 
 jobs:
   publish:
@@ -30,8 +31,12 @@ jobs:
           case "$version" in *-*) echo "tag=next" >> "$GITHUB_OUTPUT" ;; *) echo "tag=latest" >> "$GITHUB_OUTPUT" ;; esac
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: npm
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
       - name: The release's tarballs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,15 +45,10 @@ jobs:
           (cd release && sha256sum -c --ignore-missing SHA256SUMS)
       - name: npm publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PUBLISH: ${{ inputs.publish }}
         run: |
-          set -- --access public --tag "${{ steps.v.outputs.tag }}"
-          if [ "$PUBLISH" = true ]; then
-            [ -n "$NODE_AUTH_TOKEN" ] || { echo "publishing needs the NPM_TOKEN secret"; exit 1; }
-          else
-            set -- "$@" --dry-run
-          fi
+          set -- --access public --tag "${{ steps.v.outputs.tag }}" --provenance
+          [ "$PUBLISH" = true ] || set -- "$@" --dry-run
           # Dependency order (scripts/release/packages.mjs): abi, sdk, the Workers, react, vite-plugin.
           for p in abi sdk fs-worker net-worker react vite-plugin; do
             npm publish "release/webpodjs-$p-${{ steps.v.outputs.version }}.tgz" "$@"
