@@ -6,8 +6,8 @@
 # node image of webpodjs/webpod-images' release of the version (webpod-image-node-<version>.tar.zst, its release.sh's
 # output), which runs it in its release workflow. Needs node 22 and Playwright's Chromium (npx playwright install chromium).
 # SMOKE_PREVIEW: where the preview runs. relay (a release's default): the SDK's default preview
-# origin, https://{id}.webpodsandbox.top/v<version>/, which docs/contributing/release.md deploys before the
-# tag; app (a release candidate's default, whose relay is never deployed): the app's own origin
+# origin, https://{id}.webpodsandbox.top/v<version>/, which docs/contributing/release.md deploys (step 5) before
+# webpod-images tags its release; app (a release candidate's default, whose relay is never deployed): the app's own origin
 # (the vite plugin's previewOrigin: false), which needs no site. SMOKE_KEEP=1 keeps the app's directory.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

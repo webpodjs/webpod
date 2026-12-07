@@ -1,18 +1,12 @@
 # @webpodjs/sdk
 
-High-level JS API for WebPod: `Pod.boot()`, `pod.spawn()`, `pod.fs`, feature detection and the
-cross-origin isolation fallback.
+High-level JS API for WebPod: `Pod.boot()`, `pod.spawn()`, `pod.fs`, feature detection and the cross-origin isolation fallback.
 
-`Pod.boot({ engine: { manifestUrl, fs, net } })` boots a real pod on the QEMU-Wasm engine ("Engine"
-below); in a Vite app, `bootPod()` from `@webpodjs/vite-plugin` wires the engine, the FS and net Workers
-and the image for you (`docs/quickstart.md`). Without `engine` or `backend`, `Pod.boot()` rejects
-with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpodjs/sdk/testing`
-runs the API without an engine, for tests.
+`Pod.boot({ engine: { manifestUrl, fs, net } })` boots a real pod on the QEMU-Wasm engine ("Engine" below); in a Vite app, `bootPod()` from `@webpodjs/vite-plugin` wires the engine, the FS and net Workers and the image for you (`docs/quickstart.md`). Without `engine` or `backend`, `Pod.boot()` rejects with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpodjs/sdk/testing` runs the API without an engine, for tests.
 
 ## Build artifacts (contract for E2E)
 
-`npm run build` (from the repo root or `packages/sdk`) emits plain ES modules with no runtime
-dependencies, loadable directly with `<script type="module">`:
+`npm run build` (from the repo root or `packages/sdk`) emits plain ES modules with no runtime dependencies, loadable directly with `<script type="module">`:
 
 | Path | Purpose |
 |---|---|
@@ -27,7 +21,7 @@ dependencies, loadable directly with `<script type="module">`:
   import { Pod, detectFeatures, ensureCrossOriginIsolation } from "/sdk/dist/index.js";
   import { createMemoryBackend } from "/sdk/dist/testing/index.js";
 
-  console.log(await detectFeatures()); // RT-004
+  console.log(await detectFeatures());
   const pod = await Pod.boot({ backend: createMemoryBackend() });
   console.log(pod.mode, await pod.exec("echo", ["hi"])); // "iso" | "noiso", { code: 0, stdout: "hi\n",... }
 </script>
@@ -35,10 +29,7 @@ dependencies, loadable directly with `<script type="module">`:
 
 ## Streams on iOS
 
-iOS Safari (18.6, 26.0) cannot `for await` a `ReadableStream`. The SDK adds async iteration to
-the streams it returns (`stdout`, `stderr`, `console.readable`, `fs.createReadStream`,
-`net.connect` sockets), so `for await (const c of p.stdout)` works everywhere. For any other
-stream use `for await (const c of iterate(stream))` (exported by the SDK).
+iOS Safari (18.6, 26.0) cannot `for await` a `ReadableStream`. The SDK adds async iteration to the streams it returns (`stdout`, `stderr`, `console.readable`, `fs.createReadStream`, `net.connect` sockets), so `for await (const c of p.stdout)` works everywhere. For any other stream use `for await (const c of iterate(stream))` (exported by the SDK).
 
 ## API
 
@@ -60,16 +51,9 @@ await pod.fs.readdir("/"); await pod.fs.mkdir("/x", { recursive: true }); await 
 await pod.dispose(); // further calls fail with DISPOSED
 ```
 
-Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`,
-`ENOSPC` (storage full), `ENOBUFS` (`pod.exec` past `maxBuffer`), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`,
-`AGENT_RESTARTED`: the guest agent started a new session, below).
+Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`, `ENOSPC` (storage full), `ENOBUFS` (`pod.exec` past `maxBuffer`), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`, `AGENT_RESTARTED`: the guest agent started a new session, below).
 
-**The guest agent restarting.** When the agent in the guest is killed or runs out of memory (pod-init starts it again
-a second later), or its stream breaks, it starts a new session. What it ran has ended: a process's `exit` rejects with
-`AGENT_RESTARTED` (its output streams error with it), and so do the `pod.fs` calls and the other requests that waited
-for it. Retry what you need: the pod goes on with the new session, which gets the pod CA, host mode and the ports host
-processes hold in the guest again; a `pod.fs.watch` of a guest path goes on after an `overflow` event (rescan). The
-shared workspace (`/workspace`, the FS Worker) is not affected.
+**The guest agent restarting.** When the agent in the guest is killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, it starts a new session. What it ran has ended: a process's `exit` rejects with `AGENT_RESTARTED` (its output streams error with it), and so do the `pod.fs` calls and the other requests that waited for it. Retry what you need: the pod goes on with the new session, which gets the pod CA, host mode and the ports host processes hold in the guest again; a `pod.fs.watch` of a guest path goes on after an `overflow` event (rescan). The shared workspace (`/workspace`, the FS Worker) is not affected.
 
 ```js
 pod.on("agent-restart", ({ session, ended, final, reason }) => {
@@ -78,36 +62,17 @@ pod.on("agent-restart", ({ session, ended, final, reason }) => {
 });
 ```
 
-`final` is true when the pod does not go on: the agent restarted more than `engine.agentRestarts` times within a
-minute (default 3; 0 ends the pod at the first restart), came back as another agent, or is from before 0.3 (without
-`rejoin`). A host process's guest child ends as killed by SIGKILL; host processes started
-by the guest's `node` shim end as by SIGHUP. A disk snapshot (`pod.snapshot`) the restart came in the middle of fails
-with `AGENT_RESTARTED` and is not kept. A restart while `Pod.boot` runs fails the boot.
+`final` is true when the pod does not go on: the agent restarted more than `engine.agentRestarts` times within a minute (default 3; 0 ends the pod at the first restart), came back as another agent, or is from before 0.3 (without `rejoin`). A host process's guest child ends as killed by SIGKILL; host processes started by the guest's `node` shim end as by SIGHUP. A disk snapshot (`pod.snapshot`) the restart came in the middle of fails with `AGENT_RESTARTED` and is not kept. A restart while `Pod.boot` runs fails the boot.
 
-Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` and `noiso` otherwise
-(`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send
-COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before
-booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
+Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` and `noiso` otherwise (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
 
 ## Output
 
-A process's `stdout` and `stderr` are byte streams. While nothing reads one (no `getReader()`, `for await`, `pipeTo`
-or `new Response(...)` on it, or after its reader's `releaseLock()`), it does not hold the process up: the pod takes
-what the process writes and keeps the last `outputBuffer` bytes of it, 1 MiB per stream by default
-(`SpawnOptions.outputBuffer`, or `Pod.boot({ outputBuffer })` for the pod's processes); older bytes are dropped, and a
-reader that comes later starts with those kept. From a stream something reads nothing is dropped: the process waits while
-`outputBuffer` bytes of it are not read, as a pipe's writer waits for its reader, so a reader that holds the stream and
-does not read holds the process. After `cancel()` the rest goes nowhere and the process goes on. Guest and host
-processes alike, and in an execution origin.
+A process's `stdout` and `stderr` are byte streams. While nothing reads one (no `getReader()`, `for await`, `pipeTo` or `new Response(...)` on it, or after its reader's `releaseLock()`), it does not hold the process up: the pod takes what the process writes and keeps the last `outputBuffer` bytes of it, 1 MiB per stream by default (`SpawnOptions.outputBuffer`, or `Pod.boot({ outputBuffer })` for the pod's processes); older bytes are dropped, and a reader that comes later starts with those kept. From a stream something reads nothing is dropped: the process waits while `outputBuffer` bytes of it are not read, as a pipe's writer waits for its reader, so a reader that holds the stream and does not read holds the process. After `cancel()` the rest goes nowhere and the process goes on. Guest and host processes alike, and in an execution origin.
 
-`p.dropped` (`{ stdout, stderr }`) counts the bytes dropped so far; `exit` carries it when it is not zero
-(`{ code: 0, signal: null, dropped: { stdout: 2097152, stderr: 0 } }`), and a process's first drop logs a warning. An
-app that waits for `exit` before it reads the output gets the last `outputBuffer` bytes of it: use `pod.exec`, which
-reads both streams as they come, or a larger `outputBuffer` (`Infinity` keeps everything).
+`p.dropped` (`{ stdout, stderr }`) counts the bytes dropped so far; `exit` carries it when it is not zero (`{ code: 0, signal: null, dropped: { stdout: 2097152, stderr: 0 } }`), and a process's first drop logs a warning. An app that waits for `exit` before it reads the output gets the last `outputBuffer` bytes of it: use `pod.exec`, which reads both streams as they come, or a larger `outputBuffer` (`Infinity` keeps everything).
 
-`pod.exec` collects `maxBuffer` bytes of each stream at most, 16 MiB by default. Past it the process is killed (SIGKILL)
-and `exec` rejects with `ENOBUFS`, as node's `child_process.exec` does; `truncate: "tail"` keeps the last
-`maxBuffer` bytes instead and lets the process run on (the result's `dropped` says how many went).
+`pod.exec` collects `maxBuffer` bytes of each stream at most, 16 MiB by default. Past it the process is killed (SIGKILL) and `exec` rejects with `ENOBUFS`, as node's `child_process.exec` does; `truncate: "tail"` keeps the last `maxBuffer` bytes instead and lets the process run on (the result's `dropped` says how many went).
 
 ```js
 const dev = pod.spawn("npm", ["run", "dev"]); // logs nobody reads: the last 1 MiB of each stream is kept
@@ -117,19 +82,11 @@ const build = await pod.exec("make", [], { maxBuffer: 1 << 20, truncate: "tail" 
 
 ## Execution origin
 
-`Pod.boot({ executionOrigin: "<url of dist/exec-frame.html on another site>", engine })` boots the
-pod in a hidden cross-origin iframe there: the engine, the FS and net Workers and the agent run
-apart from the app's origin, which they can no longer reach (storage, cookies, DOM), and the app's
-`Pod` forwards over one MessagePort, with the same API. `engine.fs` / `engine.net` are passed as
-data (`{ url, init, options }` / `{ url, options }`); only the log and console callbacks and
-`network.relay.getToken` may be functions. `pod.backend` is then a `RemoteBackend` (no `PodHost`;
-`host` is a copy of the boot message and devices). Hosting, headers and storage partitioning:
-`docs/deploy.md`, "Execution origin".
+`Pod.boot({ executionOrigin: "<url of dist/exec-frame.html on another site>", engine })` boots the pod in a hidden cross-origin iframe there: the engine, the FS and net Workers and the agent run apart from the app's origin, which they can no longer reach (storage, cookies, DOM), and the app's `Pod` forwards over one MessagePort, with the same API. `engine.fs` / `engine.net` are passed as data (`{ url, init, options }` / `{ url, options }`); only the log and console callbacks and `network.relay.getToken` may be functions. `pod.backend` is then a `RemoteBackend` (no `PodHost`; `host` is a copy of the boot message and devices). Hosting, headers and storage partitioning: `docs/deploy.md`, "Execution origin".
 
 ## Inbound networking (previews, `pod.fetch`, `pod.net.connect`)
 
-Needs a backend with `net` (a `NetPortSink` that hands MessagePorts to the net Worker, where
-webpod-net's `InboundBridge` serves them).
+Needs a backend with `net` (a `NetPortSink` that hands MessagePorts to the net Worker, where webpod-net's `InboundBridge` serves them).
 
 ```ts
 const url = await pod.net.expose(5173); // https://<id>.webpodsandbox.top/ (Pod.defaultPreviewRelay)
@@ -142,66 +99,21 @@ const r = await pod.fetch("http://localhost:8000/api", { method: "POST", body: "
 const sock = await pod.net.connect(6379); // { readable, writable, abort() }; ECONNREFUSED if closed
 ```
 
-`pod.fetch("https://localhost:PORT/...")` sends the same request, plaintext as all the page's connections are: a
-host process's TLS server takes it (host mode, `docs/host-exec.md` "TLS servers"), a TLS server in the guest does not.
+`pod.fetch("https://localhost:PORT/...")` sends the same request, plaintext as all the page's connections are: a host process's TLS server takes it (host mode, `docs/host-exec.md` "TLS servers"), a TLS server in the guest does not.
 
-Preview worker behaviour: absolute-path subresources and links of a preview document are routed to
-the same pod/port (by client id, then Referer); `Location` headers pointing at the guest are
-rewritten; requests ask the guest for identity encoding (synthetic responses are not decoded);
-`Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry
-`Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
-isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
-A navigation (a GET of a page) that the server answers with 502, 503 or 504 within 20 s of its port's first answer
-(a dev server that is starting) is retried after 0.5, 1, 2 and then every 4 s, the preview showing that the server is
-starting meanwhile; then the server's own response is shown. Subresources, other methods and `pod.fetch` are not
-retried; `expose(port, { startRetry: false })` turns it off, a number sets the seconds.
-With `relay: false` previews run on the app's origin, with the app's privileges: only preview code
-you trust there. With a `relay` (by default the SDK's own, `Pod.defaultPreviewRelay`) they run on a
-preview origin, which serves `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js`
-from this package's `dist` and a `webpod-preview.json` listing the app's origins
-(`{ "hosts": [...] }`); the SDK embeds the relay in a hidden iframe and serves the previews' requests
-through it. `{id}` in the relay's host name gives each preview (pod and port) an origin of its own,
-whose root it is: the guest's pages see the paths the guest serves, as client-side routers need.
-Otherwise previews are under `__webpod/<podId>/<port>/` and their pages see that prefix in
-`location` (`docs/deploy.md`, "Previews and isolation", "Paths in a preview").
-Only one service worker can control a scope: with `coi-sw`, register
-`coi-serviceworker.js?preview` instead of two workers, e.g.
-`navigator.serviceWorker.register("/coi-serviceworker.js?preview&coep=require-corp")`.
+Preview worker behaviour: absolute-path subresources and links of a preview document are routed to the same pod/port (by client id, then Referer); `Location` headers pointing at the guest are rewritten; requests ask the guest for identity encoding (synthetic responses are not decoded); `Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry `Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`. A navigation (a GET of a page) that the server answers with 502, 503 or 504 within 20 s of its port's first answer (a dev server that is starting) is retried after 0.5, 1, 2 and then every 4 s, the preview showing that the server is starting meanwhile; then the server's own response is shown. Subresources, other methods and `pod.fetch` are not retried; `expose(port, { startRetry: false })` turns it off, a number sets the seconds. With `relay: false` previews run on the app's origin, with the app's privileges: only preview code you trust there. With a `relay` (by default the SDK's own, `Pod.defaultPreviewRelay`) they run on a preview origin, which serves `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js` from this package's `dist` and a `webpod-preview.json` listing the app's origins (`{ "hosts": [...] }`); the SDK embeds the relay in a hidden iframe and serves the previews' requests through it. `{id}` in the relay's host name gives each preview (pod and port) an origin of its own, whose root it is: the guest's pages see the paths the guest serves, as client-side routers need. Otherwise previews are under `__webpod/<podId>/<port>/` and their pages see that prefix in `location` (`docs/deploy.md`, "Previews and isolation", "Paths in a preview"). Only one service worker can control a scope: with `coi-sw`, register `coi-serviceworker.js?preview` instead of two workers, e.g. `navigator.serviceWorker.register("/coi-serviceworker.js?preview&coep=require-corp")`.
 
-WebSockets: HTML documents served through the preview get a small shim (`__webpod/__shim.js`)
-that sends WebSockets aimed at the preview origin (absolute paths such as Vite's HMR endpoint) or
-`localhost:PORT` to the guest; other URLs use the browser's WebSocket.
+WebSockets: HTML documents served through the preview get a small shim (`__webpod/__shim.js`) that sends WebSockets aimed at the preview origin (absolute paths such as Vite's HMR endpoint) or `localhost:PORT` to the guest; other URLs use the browser's WebSocket.
 
 ## Agent backend
 
-`createAgentBackend({ transport: { readable, writable }, mounts? })` speaks the guest agent protocol
-(docs/design/agent-protocol.md) over any byte stream, e.g. the `org.webpod.agent` channel webpod-host
-exposes, and returns a `PodBackend` for `Pod.boot({ backend })`. Output is acknowledged only as it is
-read, so a slow consumer backpressures the guest process (`pod.spawn`'s streams read it as "Output" says); stdin writes
-wait for agent credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
+`createAgentBackend({ transport: { readable, writable }, mounts? })` speaks the guest agent protocol (docs/design/agent-protocol.md) over any byte stream, e.g. the `org.webpod.agent` channel webpod-host exposes, and returns a `PodBackend` for `Pod.boot({ backend })`. Output is acknowledged only as it is read, so a slow consumer backpressures the guest process (`pod.spawn`'s streams read it as "Output" says); stdin writes wait for agent credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
 
-Pass `caCertificate` (the Pod CA PEM from webpod-net, never the key) to have the agent append it to
-every guest trust store and CA env var before the backend resolves (fast path, milliseconds);
-`backend.caSettled` resolves once the background tools (update-ca-certificates, JDK keytool) are
-done, before which Java may not trust it. `backend.installCa(pem)` does the same later and returns
-`{ bundle, warnings, settled }`.
+Pass `caCertificate` (the Pod CA PEM from webpod-net, never the key) to have the agent append it to every guest trust store and CA env var before the backend resolves (fast path, milliseconds); `backend.caSettled` resolves once the background tools (update-ca-certificates, JDK keytool) are done, before which Java may not trust it. `backend.installCa(pem)` does the same later and returns `{ bundle, warnings, settled }`.
 
-`pod.fs` then covers the whole guest file system through the agent. `mounts` routes subtrees to
-other `PodFs` implementations (longest prefix wins, paths passed through unchanged), e.g.
-`{ "/workspace": opfsWorkspaceFs }` for the OPFS-backed shared workspace; `createFsRouter(root,
-mounts)` is exported for custom setups (a `null` mount gives a subtree back to the agent). Renames
-across mounts fail with `EXDEV`. The workspace's local paths (FS Worker `workspace.localPaths`,
-default `["node_modules"]`) stay on the guest's data disk, bind mounted over the share after it is
-mounted, and `pod.fs` reaches them through the agent (`docs/design/workspace-fs.md` §5).
+`pod.fs` then covers the whole guest file system through the agent. `mounts` routes subtrees to other `PodFs` implementations (longest prefix wins, paths passed through unchanged), e.g. `{ "/workspace": opfsWorkspaceFs }` for the OPFS-backed shared workspace; `createFsRouter(root, mounts)` is exported for custom setups (a `null` mount gives a subtree back to the agent). Renames across mounts fail with `EXDEV`. The workspace's local paths (FS Worker `workspace.localPaths`, default `["node_modules"]`) stay on the guest's data disk, bind mounted over the share after it is mounted, and `pod.fs` reaches them through the agent (`docs/design/workspace-fs.md` §5).
 
-`writeFile` resolves once the file is on storage (`durable`, default true): the guest fsyncs it and
-its directory, the workspace syncs, so a reload right after keeps it; `{ durable: false }` leaves
-it to the guest's writeback (a few seconds). On the guest's data disk a durable write costs about
-37 ms more per file under emulation, so write many files with `{ durable: false }` and call
-`pod.fs.sync()` once at the end (1000 files of 1 KiB: 48 s durable, 14 s this way); `importTar`
-does so. `/workspace` writes are cheap either way. The pod also flushes the guest and the FS Worker
-when the page is hidden or goes away (`pagehide`), and `pod.dispose()` resolves once the FS Worker
-has flushed.
+`writeFile` resolves once the file is on storage (`durable`, default true): the guest fsyncs it and its directory, the workspace syncs, so a reload right after keeps it; `{ durable: false }` leaves it to the guest's writeback (a few seconds). On the guest's data disk a durable write costs about 37 ms more per file under emulation, so write many files with `{ durable: false }` and call `pod.fs.sync()` once at the end (1000 files of 1 KiB: 48 s durable, 14 s this way); `importTar` does so. `/workspace` writes are cheap either way. The pod also flushes the guest and the FS Worker when the page is hidden or goes away (`pagehide`), and `pod.dispose()` resolves once the FS Worker has flushed.
 
 ```ts
 for (const [path, text] of files) await pod.fs.writeFile(path, text, { durable: false });
@@ -218,9 +130,7 @@ const w = await pod.fs.watch("/workspace", (events) => { // [{ type: "create" | 
 await w.close();
 ```
 
-Tar archives of any `PodFs` tree (POSIX ustar with pax headers: modes, mtimes, symlinks, long and
-UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or a copy into
-another pod:
+Tar archives of any `PodFs` tree (POSIX ustar with pax headers: modes, mtimes, symlinks, long and UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or a copy into another pod:
 
 ```ts
 import { exportTar, importTar } from "@webpodjs/sdk";
@@ -229,69 +139,31 @@ await importTar(other.fs, tar, "/workspace"); // -> { files, dirs, symlinks, ski
 await exportTar(pod.fs, "/workspace").pipeTo(await handle.createWritable()); // an OPFS file, Safari too
 ```
 
-Each chunk `exportTar` gives is a buffer of its own (a view of a larger one is copied): WebKit's
-`FileSystemWritableFileStream.write(view)` writes a view's whole buffer, not the view. The chunks of
-`fs.createReadStream` and of a process's `stdout` and `stderr` are buffers of their own too (the agent's
-protocol and host processes copy them); a stream of views of your own needs `chunk.slice()` before such a write.
+Each chunk `exportTar` gives is a buffer of its own (a view of a larger one is copied): WebKit's `FileSystemWritableFileStream.write(view)` writes a view's whole buffer, not the view. The chunks of `fs.createReadStream` and of a process's `stdout` and `stderr` are buffers of their own too (the agent's protocol and host processes copy them); a stream of views of your own needs `chunk.slice()` before such a write.
 
 ## Engine (webpod-host)
 
-`Pod.boot({ engine: { manifestUrl } })` starts the engine Worker named by the manifest, attaches the
-console and agent rings it allocates in its own memory (docs/design/host-engine.md), and connects to the
-guest agent; `pod.console` exposes the guest console as byte streams. Requires cross-origin
-isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Workers; the
-lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
-are exported for those Workers.
+`Pod.boot({ engine: { manifestUrl } })` starts the engine Worker named by the manifest, attaches the console and agent rings it allocates in its own memory (docs/design/host-engine.md), and connects to the guest agent; `pod.console` exposes the guest console as byte streams. Requires cross-origin isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Workers; the lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...) are exported for those Workers.
 
-With a shared workspace (`fsWorker(url, { workspace: { mountPoint } })`), the guest mounts it when the
-agent first answers (after a cold boot or a resume), not from its init, so build-time boot
-snapshots are taken before any 9p attach; `Pod.boot` resolves once it is mounted.
+With a shared workspace (`fsWorker(url, { workspace: { mountPoint } })`), the guest mounts it when the agent first answers (after a cold boot or a resume), not from its init, so build-time boot snapshots are taken before any 9p attach; `Pod.boot` resolves once it is mounted.
 
-The engine Worker starts while the FS Worker opens its volumes (`engine.prepare`, default true):
-engines that support `prepare` compile and instantiate the engine and start its threads meanwhile,
-so the boot itself only runs QEMU's main (about 0.1–0.3 s off a warm resume). To start it earlier,
-e.g. on page load, pass `engine.prepared: PodHost.prepare({ manifestUrl, memoryBytes })`; a prepared
-engine serves one boot.
+The engine Worker starts while the FS Worker opens its volumes (`engine.prepare`, default true): engines that support `prepare` compile and instantiate the engine and start its threads meanwhile, so the boot itself only runs QEMU's main (about 0.1–0.3 s off a warm resume). To start it earlier, e.g. on page load, pass `engine.prepared: PodHost.prepare({ manifestUrl, memoryBytes })`; a prepared engine serves one boot.
 
 ## Hidden pages
 
-Browsers throttle hidden pages. Chromium and Firefox run a hidden page's main-thread timers at
-about 1 Hz, so the host pumps the console, agent and QMP rings in a Worker (`engine.pumps`,
-default `"worker"`) and the guest keeps its speed. Safari freezes a background tab's JavaScript
-entirely after about 7 s (a covered window is only throttled): the pod, the agent connection and
-pending commands stop until the tab is visible again. That is WebKit platform behaviour; nothing in
-the page can keep running.
+Browsers throttle hidden pages. Chromium and Firefox run a hidden page's main-thread timers at about 1 Hz, so the host pumps the console, agent and QMP rings in a Worker (`engine.pumps`, default `"worker"`) and the guest keeps its speed. Safari freezes a background tab's JavaScript entirely after about 7 s (a covered window is only throttled): the pod, the agent connection and pending commands stop until the tab is visible again. That is WebKit platform behaviour; nothing in the page can keep running.
 
-Boot and command timeouts (`engine.engineTimeoutMs`, `engine.bootTimeoutMs`, agent, QMP and device
-Worker requests) count visible time only, so a pod booted or used in a background tab does not fail
-for time it never got. A timeout that fires after the page was hidden during the wait says so:
-`guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`.
+Boot and command timeouts (`engine.engineTimeoutMs`, `engine.bootTimeoutMs`, agent, QMP and device Worker requests) count visible time only, so a pod booted or used in a background tab does not fail for time it never got. A timeout that fires after the page was hidden during the wait says so: `guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`.
 
-Downloads are not timed: on a slow network a first boot takes as long as it takes. The engine's
-(its wasm and guest package, about 29 MB): `engine.engineTimeoutMs` counts from its end, and the
-download fails only when it makes no progress for `engine.downloadStallMs` (default 30 s), as
-`downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. The same goes for a boot
-snapshot's import (27 MB for the node image; one cut short leaves what it stored to the next
-visit) and for the image's chunks a cold boot reads before the agent says hello
-(`engine.bootTimeoutMs` waits on while the FS Worker downloads).
+Downloads are not timed: on a slow network a first boot takes as long as it takes. The engine's (its wasm and guest package, about 29 MB): `engine.engineTimeoutMs` counts from its end, and the download fails only when it makes no progress for `engine.downloadStallMs` (default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. The same goes for a boot snapshot's import (27 MB for the node image; one cut short leaves what it stored to the next visit) and for the image's chunks a cold boot reads before the agent says hello (`engine.bootTimeoutMs` waits on while the FS Worker downloads).
 
-A boot that fails says how far it got: `engine did not report its channels (its last step: engine main,
-at 4.2 s)`, `guest agent did not say hello (its last step: console: webpod: formatting /dev/vdb, at
-12.3 s)`; the FS Worker's `no reply to init` names its step (`init: workspace`). Once the agent said
-hello, the last steps (the pod CA, the shares' mounts) have 60 s.
+A boot that fails says how far it got: `engine did not report its channels (its last step: engine main, at 4.2 s)`, `guest agent did not say hello (its last step: console: webpod: formatting /dev/vdb, at 12.3 s)`; the FS Worker's `no reply to init` names its step (`init: workspace`). Once the agent said hello, the last steps (the pod CA, the shares' mounts) have 60 s.
 
-A site's storage left inconsistent (Safari's website data of the site deleted in part) may stop
-answering. The FS Worker gives a first call 10 s, then opens the pod in memory in this tab (the data
-disk and the workspace: `pod.backend.storage` is `{ data: "stalled", workspace: "stalled" }`, nothing
-is kept, no snapshots) with a warning that names the call and says to clear the site's data. A call
-that stops answering later (20 s) fails a boot in progress: `EIO: the site's storage did not answer:
-OPFS getFileHandle("…") pending for 20 s; …`, and is a warning after it.
+A site's storage left inconsistent (Safari's website data of the site deleted in part) may stop answering. The FS Worker gives a first call 10 s, then opens the pod in memory in this tab (the data disk and the workspace: `pod.backend.storage` is `{ data: "stalled", workspace: "stalled" }`, nothing is kept, no snapshots) with a warning that names the call and says to clear the site's data. A call that stops answering later (20 s) fails a boot in progress: `EIO: the site's storage did not answer: OPFS getFileHandle("…") pending for 20 s; …`, and is a warning after it.
 
 ## Guest networking (egress)
 
-`engine.net: netWorker("/net-worker/worker.js")` attaches the net Worker (`packages/net-worker`,
-README there): DHCP/DNS gateway, transparent HTTP(S) through `fetch()` with TLS interception,
-WebSocket, and optionally a CORS proxy and an L4 relay. `Pod.boot({ network })` configures it:
+`engine.net: netWorker("/net-worker/worker.js")` attaches the net Worker (`packages/net-worker`, README there): DHCP/DNS gateway, transparent HTTP(S) through `fetch()` with TLS interception, WebSocket, and optionally a CORS proxy and an L4 relay. `Pod.boot({ network })` configures it:
 
 ```ts
 const pod = await Pod.boot({
@@ -307,11 +179,9 @@ const pod = await Pod.boot({
 });
 ```
 
-The pod CA (certificate only) comes from the net Worker and becomes the agent's default
-`caCertificate`, so guest tools trust intercepted HTTPS. `getToken` runs in the page; the Worker
-asks for a token per relay connection (docs/design/relay-protocol.md, "Issuing tokens").
+The pod CA (certificate only) comes from the net Worker and becomes the agent's default `caCertificate`, so guest tools trust intercepted HTTPS. `getToken` runs in the page; the Worker asks for a token per relay connection (docs/design/relay-protocol.md, "Issuing tokens").
 
-Pods of one page on the same LAN reach each other by name (NET-506):
+Pods of one page on the same LAN reach each other by name:
 
 ```ts
 const db = await Pod.boot({ engine: { manifestUrl, net: netWorker(url) }, network: { lan: "dev", hostname: "db" } });
@@ -323,23 +193,10 @@ Each member gets a stable /26 in 198.19.0.0/16 from its host name (packages/net-
 
 ## Snapshots
 
-With an FS Worker (`engine.fs`), `pod.snapshot(name, meta?)` freezes the guest's data file system
-(`engine.freezePaths`, default `["/data"]`), snapshots the data disk and `/workspace` (content
-addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / export(name)` (one
-`File`) `/ import(file, name?)`. Restore by booting with
-`fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
+With an FS Worker (`engine.fs`), `pod.snapshot(name, meta?)` freezes the guest's data file system (`engine.freezePaths`, default `["/data"]`), snapshots the data disk and `/workspace` (content addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / export(name)` (one `File`) `/ import(file, name?)`. Restore by booting with `fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
 
-A published boot snapshot (`<image>/boot/`, `webpod-build snapshot`) makes even a pod's first boot
-warm: `engine: { bootSnapshot: "/images/base/boot/", fs: () => fsWorker(url, spec) }`. When the FS
-Worker reports a data disk never written, the SDK imports the snapshot (only the chunks it lacks),
-restores the data disk from it and resumes; any failure boots cold with a fresh FS Worker. Memory,
-vCPUs and the kernel command line left to their defaults come from its `boot.json` on every boot of
-the pod; the data disk must be at least as large as the snapshot's, and the devices the same (NIC:
-`engine.net`; workspace share: needs a snapshot with it).
+A published boot snapshot (`<image>/boot/`, `webpod-build snapshot`) makes even a pod's first boot warm: `engine: { bootSnapshot: "/images/base/boot/", fs: () => fsWorker(url, spec) }`. When the FS Worker reports a data disk never written, the SDK imports the snapshot (only the chunks it lacks), restores the data disk from it and resumes; any failure boots cold with a fresh FS Worker. Memory, vCPUs and the kernel command line left to their defaults come from its `boot.json` on every boot of the pod; the data disk must be at least as large as the snapshot's, and the devices the same (NIC: `engine.net`; workspace share: needs a snapshot with it).
 
 ## Tests
 
-`npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine
-Worker (node worker_threads) whose agent port is bridged to the real agent. `test/agent.test.js` drives the real
-agent binary over `--stdio` and is skipped unless `cargo build -p webpod-agent` has run (or
-`WEBPOD_AGENT_BIN` points at a binary).
+`npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine Worker (node worker_threads) whose agent port is bridged to the real agent. `test/agent.test.js` drives the real agent binary over `--stdio` and is skipped unless `cargo build -p webpod-agent` has run (or `WEBPOD_AGENT_BIN` points at a binary).

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Release notes: the tag's section of CHANGELOG.md ("## vX.Y.Z ..."), written for users, when it has
-// one; otherwise the commit subjects since the previous release tag (conventional commits: feat,
-// fix, perf; merges and the rest left out). Usage: changelog.mjs <tag> [<previous tag>]
+// Release notes: docs/release-notes/X.Y.Z.md as of the tag (a release candidate's X.Y.Z-rc.N.md, else its X.Y.Z.md),
+// written for users, when there is one; otherwise the commit subjects since the previous release tag (conventional
+// commits: feat, fix, perf; merges and the rest left out). Usage: changelog.mjs <tag> [<previous tag>]
 import { execFileSync } from "node:child_process";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -24,19 +24,27 @@ if (!previous) {
     previous = ""; // first release: everything
   }
 }
-// CHANGELOG.md as of the tag, from "## <tag>" (alone or followed by a space) to the next "## ".
+// The release's page in docs/release-notes/ as of the tag, without its title and language links; its relative links
+// point at the files of the tag on GitHub, where the release's notes are read.
 const section = (() => {
-  let text;
-  try {
-    text = git("show", `${head}:CHANGELOG.md`);
-  } catch {
-    return null;
+  const version = tag.replace(/^v/, "");
+  for (const name of new Set([version, version.replace(/-.*$/, "")])) {
+    const path = `docs/release-notes/${name}.md`;
+    let text;
+    try {
+      text = git("show", `${head}:${path}`);
+    } catch {
+      continue;
+    }
+    const base = `https://github.com/webpodjs/webpod/blob/${exists(`${tag}^{commit}`) ? tag : "main"}/${path}`;
+    return text
+      .split("\n")
+      .filter((l, i) => !(i === 0 && l.startsWith("# ")) && !/^\[English\]\(.*\) \| \[简体中文\]\(.*\)$/.test(l))
+      .join("\n")
+      .replace(/\]\((?![a-z][a-z0-9+.-]*:|#)([^)\s]+)\)/gi, (_, link) => `](${new URL(link, base).href})`)
+      .trim();
   }
-  const lines = text.split("\n");
-  const start = lines.findIndex((l) => l === `## ${tag}` || l.startsWith(`## ${tag} `));
-  if (start < 0) return null;
-  const end = lines.findIndex((l, i) => i > start && l.startsWith("## "));
-  return lines.slice(start + 1, end < 0 ? undefined : end).join("\n").trim();
+  return null;
 })();
 const range = previous ? `${previous}..${head}` : head;
 const sections = { feat: "Features", fix: "Fixes", perf: "Performance" };
@@ -59,9 +67,9 @@ out.push(
   "## Assets",
   "",
   "- `webpod-engine-qemu-wasm-*.tar.zst`: the engine (QEMU-Wasm, GPL-2.0), unpack and serve it (`engine-manifest.json`).",
-  "- `webpod-image-<name>-*.tar.zst`: built-in images (base, node, node-fast, python) with boot snapshots for this engine.",
   "- `webpodjs-<package>-*.tgz`: the npm packages (`npm install ./webpodjs-sdk-*.tgz ...`), `SHA256SUMS`: checksums.",
-  `- \`webpodjs-host-exec-*.tgz\`: host processes' Workers (\`@webpodjs/host-exec\`, not on npm; \`https://webpodexec.top/webpod/${/^v\d/.test(tag) ? tag : "v<version>"}/\` serves it), \`webpod-npm-tree-*.bin\`: npm's read-only tree for them (\`hostExec.tree\`).`,
+  `- \`webpodjs-host-exec-*.tgz\`: host processes' Workers (\`@webpodjs/host-exec\`, not on npm; \`https://webpodexec.top/webpod/${/^v\d/.test(tag) ? tag : "v<version>"}/\` serves it).`,
+  `- The built-in images (base, node, node-fast, python) with boot snapshots for this engine, and npm's read-only tree for host processes (\`webpod-npm-tree-*.bin\`, \`hostExec.tree\`): [webpodjs/webpod-images' release ${tag}](https://github.com/webpodjs/webpod-images/releases/tag/${tag}).`,
   "",
   "See docs/deploy.md, \"Release assets\".",
 );

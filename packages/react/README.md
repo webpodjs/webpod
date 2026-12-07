@@ -28,5 +28,4 @@ export function App() {
 | `useProcess(command, args?, options?, deps?)` | Runs a command while mounted: `{ output, running, exit, error, kill }`. |
 | `waitForPort(pod, port, { timeout?, interval?, signal? })` | Resolves once the guest port accepts TCP connections. |
 
-`npm test` renders them in Chromium (Playwright) on the SDK's in-memory backend; it is skipped
-when no Playwright browser is installed.
+`npm test` renders them in Chromium (Playwright) on the SDK's in-memory backend; it is skipped when no Playwright browser is installed.

@@ -1,7 +1,6 @@
 # @webpodjs/fs-worker
 
-The pod's FS Worker (`docs/design/host-engine.md` §4, `docs/design/storage.md`, `docs/design/workspace-fs.md`).
-One dedicated module Worker serves:
+The pod's FS Worker (`docs/design/host-engine.md` §4, `docs/design/storage.md`, `docs/design/workspace-fs.md`). One dedicated module Worker serves:
 
 | Device | Engine class | Backend |
 |---|---|---|
@@ -111,48 +110,17 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // hello while it does
 ```
 
-The site's storage not answering: WebKit's storage of a site left inconsistent (its website data deleted in
-part) may never settle some calls. The Worker tracks its calls to OPFS, IndexedDB and Web Locks
-(`src/storage-watch.js`; a lock request that waits for another tab's lock is not one). In `init`, the OPFS probe and a
-volume's lock give up after `storageTimeoutMs`, any other call of an init step after 1.5 times that: the step opens
-in memory then (the data disk, the workspace; `ephemeral` `"stalled"`), what comes after it too, snapshots are
-unavailable, and a warning names the call and says how to fix it (clear the site's data). After init, a call
-pending twice `storageTimeoutMs` is reported once: a warning and `storage-stalled` (the SDK fails a boot in progress
-with it).
+The site's storage not answering: WebKit's storage of a site left inconsistent (its website data deleted in part) may never settle some calls. The Worker tracks its calls to OPFS, IndexedDB and Web Locks (`src/storage-watch.js`; a lock request that waits for another tab's lock is not one). In `init`, the OPFS probe and a volume's lock give up after `storageTimeoutMs`, any other call of an init step after 1.5 times that: the step opens in memory then (the data disk, the workspace; `ephemeral` `"stalled"`), what comes after it too, snapshots are unavailable, and a warning names the call and says how to fix it (clear the site's data). After init, a call pending twice `storageTimeoutMs` is reported once: a warning and `storage-stalled` (the SDK fails a boot in progress with it).
 
-Block rings carry `webpod_abi::blk` messages (`docs/design/abi.md`), the 9p rings raw 9P2000.L messages.
-`dataFresh`: nothing was ever written to the data disk and `init` restored no snapshot, i.e. a
-new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker also serves
-indirect block requests, whose data it reads from and
-writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`).
-The workspace is synced every second and on `stop`; change events are pushed to every page port
-every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the
-guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
+Block rings carry `webpod_abi::blk` messages (`docs/design/abi.md`), the 9p rings raw 9P2000.L messages. `dataFresh`: nothing was ever written to the data disk and `init` restored no snapshot, i.e. a new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker also serves indirect block requests, whose data it reads from and writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`). The workspace is synced every second and on `stop`; change events are pushed to every page port every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
 
-With OPFS, snapshot chunks are the origin's, shared by its pods (`webpod-snapshot-chunks`,
-`docs/design/storage.md` "Snapshots"): a boot snapshot another pod imported downloads only its manifests
-and device state. `snapshot`, `snapshot-memory`, `fetch-boot-snapshot` and `import-snapshot` hold
-the Web Lock `webpod:snapshot-chunks` shared, the sweep of the chunks no pod refers to holds it
-exclusively.
+With OPFS, snapshot chunks are the origin's, shared by its pods (`webpod-snapshot-chunks`, `docs/design/storage.md` "Snapshots"): a boot snapshot another pod imported downloads only its manifests and device state. `snapshot`, `snapshot-memory`, `fetch-boot-snapshot` and `import-snapshot` hold the Web Lock `webpod:snapshot-chunks` shared, the sweep of the chunks no pod refers to holds it exclusively.
 
 ### Host shares
 
-`init.shares` adds 9P devices after `webpod-ws`, in its order, for host
-processes (`hostExec`): `webpod-home` (`/root`, kept in OPFS under `webpod-home/<podId>` with the Web Lock
-`webpod:home:<podId>`, root directory 0700; in memory when another tab holds it) and `webpod-tmp` (`/tmp`, in
-memory, gone with the Worker, root directory 1777, at most 512 MiB of file contents: `{ id: "webpod-tmp", maxBytes }`
-in `init.shares` sets it, ENOSPC past it; small files kept inline add at most 64 MiB). An image declares the ones its boot snapshot was taken with
-(`webpod-build build --share`, build.json `shares`; the Vite plugin passes them): their devices are attached
-whether `hostExec` is on or not, so the snapshot's device layout matches, and the SDK mounts them in the guest
-only with `hostExec`. A share is opened at its first 9P request or host session: a pod that never mounts it
-creates nothing in OPFS. Shares serve the guest and host sessions only: no page port, no inotify replay of host
-changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again). With `hostExec` the
-guest's own `/tmp` is the share too: 9P is slower than tmpfs, which programs that make many temporary files (compilers
-and the like) notice.
+`init.shares` adds 9P devices after `webpod-ws`, in its order, for host processes (`hostExec`): `webpod-home` (`/root`, kept in OPFS under `webpod-home/<podId>` with the Web Lock `webpod:home:<podId>`, root directory 0700; in memory when another tab holds it) and `webpod-tmp` (`/tmp`, in memory, gone with the Worker, root directory 1777, at most 512 MiB of file contents: `{ id: "webpod-tmp", maxBytes }` in `init.shares` sets it, ENOSPC past it; small files kept inline add at most 64 MiB). An image declares the ones its boot snapshot was taken with (`webpod-build build --share`, build.json `shares`; the Vite plugin passes them): their devices are attached whether `hostExec` is on or not, so the snapshot's device layout matches, and the SDK mounts them in the guest only with `hostExec`. A share is opened at its first 9P request or host session: a pod that never mounts it creates nothing in OPFS. Shares serve the guest and host sessions only: no page port, no inotify replay of host changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again). With `hostExec` the guest's own `/tmp` is the share too: 9P is slower than tmpfs, which programs that make many temporary files (compilers and the like) notice.
 
-Unix sockets and FIFOs work on them in the guest as on tmpfs (bind, connect, mkfifo), but only on one side: a
-host process cannot connect to a guest's socket file, nor the other way. `flock` locks between guest processes;
-the server grants every `Tlock`, so a guest's and a host process's locks do not exclude each other.
+Unix sockets and FIFOs work on them in the guest as on tmpfs (bind, connect, mkfifo), but only on one side: a host process cannot connect to a guest's socket file, nor the other way. `flock` locks between guest processes; the server grants every `Tlock`, so a guest's and a host process's locks do not exclude each other.
 
 ## Test
 
@@ -161,5 +129,4 @@ npm run build -w @webpodjs/sdk && ./build.sh
 node test/browser.mjs chromium # also firefox, webkit (needs playwright)
 ```
 
-The test page plays the engine: it formats rings in a SharedArrayBuffer, drives both disks and the
-9P share, uses the PodFs port, then restarts the Worker and checks persistence.
+The test page plays the engine: it formats rings in a SharedArrayBuffer, drives both disks and the 9P share, uses the PodFs port, then restarts the Worker and checks persistence.
