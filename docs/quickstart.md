@@ -1,5 +1,7 @@
 # Quick start
 
+[English](quickstart.md) | [简体中文](quickstart.zh-CN.md)
+
 A Linux pod in a Vite app: boot it, run commands, show a terminal and a web server running in it. Everything runs in the browser tab; the server only serves static files.
 
 ## 1. Get the pieces (once)
@@ -12,28 +14,30 @@ images=https://github.com/webpodjs/webpod-images/releases/download/v$v
 mkdir -p webpod/engine webpod/images/node && cd webpod
 curl -L "$base/webpod-engine-qemu-wasm-$v.tar.zst" | tar --zstd -x -C engine
 curl -L "$images/webpod-image-node-$v.tar.zst" | tar --zstd -x -C images/node
-for p in sdk vite-plugin react fs-worker net-worker; do curl -LO "$base/webpod-$p-$v.tgz"; done
+for p in abi sdk vite-plugin react fs-worker net-worker; do curl -LO "$base/webpodjs-$p-$v.tgz"; done
 ```
 
-Then, in step 2, install the tarballs (`npm install /path/to/webpod/webpod-*-$v.tgz @xterm/xterm`) and use `engine: "/path/to/webpod/engine"`, `images: { node: "/path/to/webpod/images/node" }`. The image's boot snapshot makes the first boot warm (a few seconds instead of about 20).
+Then, in step 2, install the tarballs (`npm install /path/to/webpod/webpodjs-*-$v.tgz @xterm/xterm`) and use `engine: "/path/to/webpod/engine"`, `images: { node: "/path/to/webpod/images/node" }`. The image's boot snapshot makes the first boot warm (a few seconds instead of about 20).
 
-Or build everything from this repository:
+Or build everything from source:
 
 ```sh
 git clone https://github.com/webpodjs/webpod && cd webpod
 npm install && npm run build                   # SDK, Vite plugin, React components
 sh packages/fs-worker/build.sh                 # FS Worker (Rust -> wasm; needs wasm-bindgen-cli)
 sh packages/net-worker/build.sh                # net Worker (also needs clang for wasm32)
-(cd ../webpod-images && sh build.sh node)       # its dist/images/node (webpodjs/webpod-images; needs mkfs.erofs >= 1.7)
+sh engines/qemu-wasm/build.sh                  # the engine, into engines/qemu-wasm/dist (needs Docker)
+git clone https://github.com/webpodjs/webpod-images ../webpod-images
+(cd ../webpod-images && ENGINE=../webpod/engines/qemu-wasm/dist sh build.sh node)   # dist/images/node, with a boot snapshot (needs mkfs.erofs >= 1.7)
 ```
 
-The engine (QEMU-Wasm, GPL, distributed separately) comes as a dist directory with `engine-manifest.json`: build `engines/qemu-wasm` or unpack a release (`tar --zstd -xf webpod-engine-qemu-wasm-<commit>.tar.zst`).
+The engine (QEMU-Wasm, GPL-2.0, distributed separately from the Apache-2.0 packages) is a dist directory with `engine-manifest.json`. In step 2, install the packages from `/path/to/webpod/packages/{sdk,vite-plugin,react,fs-worker,net-worker}` and use `engine: "/path/to/webpod/engines/qemu-wasm/dist"`, `images: { node: "/path/to/webpod-images/dist/images/node" }`. Without `ENGINE` the image has no boot snapshot and the first boot is a cold one (about 20 s).
 
 ## 2. An app
 
 ```sh
 npm create vite@latest my-pod -- --template react && cd my-pod
-npm install /path/to/webpod/packages/{sdk,vite-plugin,react,fs-worker,net-worker} @xterm/xterm
+npm install /path/to/webpod/webpodjs-*-0.4.0.tgz @xterm/xterm   # or the packages you built
 ```
 
 ```js
@@ -45,7 +49,7 @@ import webpod from "@webpodjs/vite-plugin";
 export default defineConfig({
   plugins: [
     react(),
-    webpod({ engine: "/path/to/engine-dist", images: { node: "/path/to/webpod/dist/images/node" } }),
+    webpod({ engine: "/path/to/webpod/engine", images: { node: "/path/to/webpod/images/node" } }),
   ],
 });
 ```
@@ -93,13 +97,13 @@ const url = await pod.net.expose(3000, preview);                              //
 
 - [webpod-examples](https://github.com/webpodjs/webpod-examples)' `mini-ide`: file tree, editor, terminal and live preview (`node test/e2e.mjs`).
 - [webpod-examples](https://github.com/webpodjs/webpod-examples)' `agent-sandbox`: an execution sandbox for AI agents (timeouts, network allowlist).
-- `packages/sdk/README.md`: the full API (`spawn` with a PTY, `fs`, `net`, snapshots, networking).
-- `docs/deploy.md`: headers, hosting images on a CDN, CORS proxy and relay.
-- `docs/host-exec.md`: host processes (experimental): `node`, `npm` and `npx` on the browser's own engine, `npm install` in seconds instead of minutes.
+- [User guide](guide.md) and `packages/sdk/README.md`: the full API (`spawn` with a PTY, `fs`, `net`, snapshots, networking).
+- [Deploying](deploy.md): headers, hosting images on a CDN, CORS proxy and relay.
+- [Host processes](host-exec.md) (experimental): `node`, `npm` and `npx` on the browser's own engine, `npm install` in seconds instead of minutes.
 
 ## Known gaps
 
-- Use the engine and the images of the same release: a boot snapshot only resumes on the engine build it was made with (otherwise the first boot is a cold one). Engine builds before `016c799` lack the virtio-blk block size the FS Worker needs and DHCP in the guest.
+- Use the engine and the images of the same release: a boot snapshot only resumes on the engine build it was made with (otherwise the first boot is a cold one).
 - Safari / WebKit run the guest much slower than Chromium and Firefox.
-- The images have no `git`: what needs it fails as natively without git (npm, pnpm and yarn's git dependencies such as `github:user/repo`; changesets, husky, lint-staged; turbo's and nx's cache inputs, which they hash with git by default).
-- More in `CHANGELOG.md`, "Known issues".
+- The images have no `git`: what needs it fails as natively without git (npm, pnpm and yarn's git dependencies such as `github:user/repo`; changesets, husky, lint-staged; turbo's and nx's cache inputs, which they hash with git by default). A WebAssembly build of git is a tool package (`wpm install git`, [Tools](tools.md)).
+- More in each release's known issues: the GitHub release notes, and `docs/release-notes/`.

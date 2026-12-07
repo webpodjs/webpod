@@ -1,5 +1,7 @@
 # Deploying a webpod app
 
+[English](deploy.md) | [简体中文](deploy.zh-CN.md)
+
 A webpod app is static files: the page, the engine and Worker builds, pod images. What a host has to provide is a few headers and Range requests.
 
 ## Headers
