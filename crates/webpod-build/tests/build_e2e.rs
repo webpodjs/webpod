@@ -234,7 +234,17 @@ fn oci_layout_to_erofs() {
         Path::new("tool")
     );
     assert_eq!(read("bin/alias"), "#!/bin/sh\n");
-    assert_eq!(meta("home/user").uid(), 1000);
+    // Owners from the image's inode (fsck.erofs --extract can only chown as root).
+    let dump = Command::new("dump.erofs")
+        .arg("--path=/home/user")
+        .arg(work.join("out/root.erofs"))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&dump.stdout).contains("Uid: 1000   Gid: 1000"),
+        "{}",
+        String::from_utf8_lossy(&dump.stdout)
+    );
     assert_eq!(meta("home/user").permissions().mode() & 0o7777, 0o700);
     assert_eq!(
         meta("etc/keep").mtime(),

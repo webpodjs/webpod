@@ -41,6 +41,8 @@ jobs:
   sdk-agent:
     # SDK <-> real webpod-agent round trips (packages/sdk/test/agent.test.js).
     runs-on: ubuntu-latest
+    # A failed round trip can leave an agent running and the test runner waiting for it.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

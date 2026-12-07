@@ -542,8 +542,14 @@ fn start(req: &SpawnRequest) -> io::Result<Started> {
             cmd.env("USER", name).env("LOGNAME", name);
         }
         let (uid, gid, groups) = (id.uid, id.gid, id.groups);
-        // SAFETY: the hook only makes async-signal-safe syscalls.
-        unsafe { cmd.pre_exec(move || sys::drop_privileges(uid, gid, &groups)) };
+        // An agent that is not root can still spawn as its own user (and only as that one).
+        // SAFETY: geteuid and getegid cannot fail.
+        let me =
+            unsafe { libc::geteuid() != 0 && libc::geteuid() == uid && libc::getegid() == gid };
+        if !me {
+            // SAFETY: the hook only makes async-signal-safe syscalls.
+            unsafe { cmd.pre_exec(move || sys::drop_privileges(uid, gid, &groups)) };
+        }
     } else if image.is_some() {
         // The agent's own user (root): its HOME, USER and LOGNAME too, as a container runtime sets them, where the
         // image's env has none (the environment above is the image's alone:, a terminal's shell had no HOME).
