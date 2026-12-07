@@ -39,13 +39,17 @@ fn ioctl(fd: libc::c_int, request: libc::c_ulong) -> io::Result<()> {
 /// syncs, then freezes each mount point. Already-frozen file systems count as success. Thawed
 /// automatically after `timeout` unless [`thaw`] (or another freeze) came first.
 pub fn freeze(paths: &[String], timeout: Duration) -> io::Result<()> {
+    // Opened first: a path that cannot be frozen fails at once, not after flushing every file system.
+    let files = paths
+        .iter()
+        .map(|path| File::open(path).map(|file| (path, file)))
+        .collect::<io::Result<Vec<_>>>()?;
     // SAFETY: plain syscall.
     unsafe { libc::sync() };
     let mut frozen = FROZEN.lock().unwrap();
     let mut new = Vec::new();
     let mut new_paths = Vec::new();
-    for path in paths {
-        let file = File::open(path)?;
+    for (path, file) in files {
         match ioctl(file.as_raw_fd(), FIFREEZE) {
             Ok(()) => {
                 new.push(file);
