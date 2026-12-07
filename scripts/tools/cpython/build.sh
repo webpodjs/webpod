@@ -31,11 +31,11 @@ deps() {
   else cc=cc ar=ar ranlib=ranlib cflags="-O2 -fPIC" host=; fi
   rm -rf "$to" && mkdir -p "$to/lib" "$to/include" "$to/src"
   unpack https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 zlib-1.3.2.tar.gz "$to/src/zlib"
-  (cd "$to/src/zlib" && CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="$cflags"./configure --static --prefix="$to" && make -j"$(nproc)" libz.a && make install) > "$to/zlib.log" 2>&1 || { tail -30 "$to/zlib.log"; exit 1; }
+  (cd "$to/src/zlib" && CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="$cflags" ./configure --static --prefix="$to" && make -j"$(nproc)" libz.a && make install) > "$to/zlib.log" 2>&1 || { tail -30 "$to/zlib.log"; exit 1; }
   unpack https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 bzip2-1.0.8.tar.gz "$to/src/bzip2"
   (cd "$to/src/bzip2" && make -j"$(nproc)" libbz2.a CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="$cflags -D_FILE_OFFSET_BITS=64" && cp libbz2.a "$to/lib/" && cp bzlib.h "$to/include/") > "$to/bzip2.log" 2>&1 || { tail -30 "$to/bzip2.log"; exit 1; }
   unpack https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.gz 0014c7886930454fe8bd4228665b51af55eeae560ea135c9c4cd33f55b2591d9 xz-5.8.4.tar.gz "$to/src/xz"
-  (cd "$to/src/xz" &&./configure $host --prefix="$to" --disable-shared --enable-static --disable-xz --disable-xzdec --disable-lzmadec --disable-lzmainfo --disable-lzma-links --disable-scripts --disable-doc --disable-nls --disable-threads CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="$cflags" && make -j"$(nproc)" && make install) > "$to/xz.log" 2>&1 || { tail -30 "$to/xz.log"; exit 1; }
+  (cd "$to/src/xz" && ./configure $host --prefix="$to" --disable-shared --enable-static --disable-xz --disable-xzdec --disable-lzmadec --disable-lzmainfo --disable-lzma-links --disable-scripts --disable-doc --disable-nls --disable-threads CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="$cflags" && make -j"$(nproc)" && make install) > "$to/xz.log" 2>&1 || { tail -30 "$to/xz.log"; exit 1; }
   unpack https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz 926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e sqlite-autoconf-3540100.tar.gz "$to/src/sqlite"
   $cc $cflags -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_DBSTAT_VTAB -c "$to/src/sqlite/sqlite3.c" -o "$to/src/sqlite/sqlite3.o"
   rm -f "$to/lib/libsqlite3.a" && $ar rcs "$to/lib/libsqlite3.a" "$to/src/sqlite/sqlite3.o" && cp "$to/src/sqlite/sqlite3.h" "$to/include/"
@@ -46,11 +46,11 @@ deps() {
   osslopts="no-asm no-shared no-dso no-afalgeng no-engine no-async no-ui-console no-tests no-secure-memory no-ktls no-module no-docs no-quic no-thread-pool no-default-thread-pool --prefix=/usr --openssldir=/etc/ssl --libdir=lib"
   if [ "$mode" = wasm ]; then
     # (Configure's -pthread kept: wasi-libc's threads build has errno a thread's, as libwebpod-wasix's threads build)
-    (cd "$to/src/openssl" && CC="$WASI_SDK/bin/clang" AR="$ar" RANLIB="$ranlib"./Configure linux-generic32 $osslopts \
+    (cd "$to/src/openssl" && CC="$WASI_SDK/bin/clang" AR="$ar" RANLIB="$ranlib" ./Configure linux-generic32 $osslopts \
       CFLAGS="--target=$triple --sysroot=$WASI_SDK/share/wasi-sysroot $cflags -D_WASI_EMULATED_MMAN $WEBPOD_WASIX_CFLAGS" \
       LDFLAGS="--target=$triple --sysroot=$WASI_SDK/share/wasi-sysroot") > "$to/openssl.log" 2>&1 || { tail -30 "$to/openssl.log"; exit 1; }
   else
-    (cd "$to/src/openssl" && CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="$cflags"./Configure $osslopts) > "$to/openssl.log" 2>&1 || { tail -30 "$to/openssl.log"; exit 1; }
+    (cd "$to/src/openssl" && CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="$cflags" ./Configure $osslopts) > "$to/openssl.log" 2>&1 || { tail -30 "$to/openssl.log"; exit 1; }
   fi
   (cd "$to/src/openssl" && SOURCE_DATE_EPOCH=0 perl util/mkbuildinf.pl "$mode build (wasi-sdk $WASI_SDK_VERSION)" openssl > crypto/buildinf.h &&
     make -j"$(nproc)" build_generated && make -j"$(nproc)" libcrypto.a libssl.a && cp libcrypto.a libssl.a "$to/lib/" && cp -R include/openssl "$to/include/") >> "$to/openssl.log" 2>&1 || { tail -30 "$to/openssl.log"; exit 1; }

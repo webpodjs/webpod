@@ -72,7 +72,7 @@ source_tar() {
       *) cp "$TOOLS_CACHE/$f" "$WORK/$n/upstream/";;
     esac
   done < "$WORK/.source-offer"
-  for f in $(cd "$WORK/$n/upstream" && find. -maxdepth 1 -type f -size +104857600c | sed 's|^\./||' | LC_ALL=C sort); do
+  for f in $(cd "$WORK/$n/upstream" && find . -maxdepth 1 -type f -size +104857600c | sed 's|^\./||' | LC_ALL=C sort); do
     (cd "$WORK/$n/upstream" && sha256sum "$f" > "$f.sha256" && split -b 99614720 -d -a 2 "$f" "$f.part-" && rm "$f")
   done
   cp "$TOOLS/build.sh" "$TOOLS/README.md" "$WORK/$n/scripts/tools/"
@@ -227,7 +227,7 @@ setup_ghc_wasm() {
     tar -xJf "$(fetch "https://downloads.haskell.org/cabal/cabal-install-$CABAL_VERSION/cabal-install-$CABAL_VERSION-x86_64-linux-alpine3_18.tar.xz" "$CABAL_SHA256" "cabal-install-$CABAL_VERSION-x86_64-linux-alpine3_18.tar.xz")" -C "$gp/cabal/bin" cabal
     unpack "$b/${GHC_WASM_GHC%:*}" "${GHC_WASM_GHC#*:}" "wasm32-wasi-ghc-$GHC_WASM_VERSION.tar.xz" "$gt/ghc"
     # (its configure and make install as ghc-wasm-meta's setup.sh runs them, then its paths made relative)
-    (ghc_wasm_env "$gp" && cd "$gt/ghc" &&./configure --host=x86_64-linux --target=wasm32-wasi --with-intree-gmp --with-system-libffi --prefix="$gp/wasm32-wasi-ghc" && RelocatableBuild=YES make install) > "$gt/install.log" 2>&1 || { tail -30 "$gt/install.log"; die "wasm32-wasi-ghc: its install failed"; }
+    (ghc_wasm_env "$gp" && cd "$gt/ghc" && ./configure --host=x86_64-linux --target=wasm32-wasi --with-intree-gmp --with-system-libffi --prefix="$gp/wasm32-wasi-ghc" && RelocatableBuild=YES make install) > "$gt/install.log" 2>&1 || { tail -30 "$gt/install.log"; die "wasm32-wasi-ghc: its install failed"; }
     grep -lrIF "$gp" "$gp/wasm32-wasi-ghc" | xargs -r sed -i "s@$gp@\$topdir/../..@g"
     "$gp/wasm32-wasi-ghc/bin/wasm32-wasi-ghc-pkg" recache
     rm -rf "$gp/wasm32-wasi-ghc/doc" "$gp/wasm32-wasi-ghc/lib/doc" "$gp/wasm32-wasi-ghc/lib/html" "$gt"

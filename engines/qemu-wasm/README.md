@@ -325,7 +325,7 @@ on synthetic TB modules: `node --test 'engines/qemu-wasm/test/*.test.mjs'`.
 ## Demo
 
 ```sh
-(cd packages/abi && npx tsc -p.)
+(cd packages/abi && npx tsc -p .)
 node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist \
   --mount /abi=packages/abi/dist
 # open http://localhost:8088/ (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
@@ -362,7 +362,7 @@ mounted at `/fs-worker/`) for the root image (lazy, HTTP Range), the data disk a
 `/data/upper`, and that the agent runs inside the pod root:
 
 ```sh
-node engines/qemu-wasm/demo/serve.mjs... --mount /images=path/to/images
+node engines/qemu-wasm/demo/serve.mjs ... --mount /images=path/to/images
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&root=/images/base/root.erofs' --pod
 ```
 
