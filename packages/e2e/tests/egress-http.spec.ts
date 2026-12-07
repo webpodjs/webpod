@@ -75,7 +75,8 @@ for (const context of CONTEXTS) {
       const expected = {
         chromium: { http1: 'failed', http2: 'streamed' },
         firefox: { http1: 'stringified', http2: 'stringified' },
-        webkit: { http1: 'failed', http2: 'failed' },
+        // Playwright's WebKit streams request bodies over h2 on macOS (CFNetwork), not on Linux.
+        webkit: { http1: 'failed', http2: process.platform === 'darwin' ? 'streamed' : 'failed' },
       }[browserName];
       expect({ http1: u.http1.outcome, http2: u.http2.outcome }).toEqual(expected);
     });
