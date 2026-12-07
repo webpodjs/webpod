@@ -59,7 +59,7 @@ await bootPod({
 
 ## 发布资产
 
-每个发布版都带有全部预构建、相互匹配的组件，分布在两个标签同为 `vX.Y.Z` 的 GitHub 发布中：webpodjs/webpod 的（`scripts/release/build-assets.sh`、`.github/workflows/release.yml`）和 [webpodjs/webpod-images](https://github.com/webpodjs/webpod-images) 的（它的 `release.sh`），后者基于前者构建，其启动快照绑定到前者的引擎。直到 0.3.2，webpodjs/webpod 的发布中也包含镜像。
+每个发布版都带有全部预构建、相互匹配的组件，分布在两个标签同为 `vX.Y.Z` 的 GitHub 发布中：webpodjs/webpod 的（`scripts/release/build-assets.sh`、`.github/workflows/release.yml`）和 [webpodjs/webpod-images](https://github.com/webpodjs/webpod-images) 的（它的 `release.sh`），后者基于前者构建，其启动快照绑定到前者的引擎。直到 0.3.2，webpodjs/webpod 的发布中也包含镜像和 npm 只读树，其 `release.json` 和 `SHA256SUMS` 也涵盖它们：这时下面的 `images` 就是 `base`。
 
 | 资产 | 发布 | 内容 |
 |---|---|---|
@@ -72,8 +72,8 @@ await bootPod({
 | `images.json`、`SHA256SUMS` | webpod-images | 索引（引擎构建、各镜像、每个启动快照绑定的引擎、只读树的 npm 版本）和校验和 |
 
 ```sh
-v=0.4.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
-images=https://github.com/webpodjs/webpod-images/releases/download/v$v
+v=0.3.2; base=https://github.com/webpodjs/webpod/releases/download/v$v
+images=$base   # up to 0.3.2; later releases: https://github.com/webpodjs/webpod-images/releases/download/v$v
 curl -LO "$base/webpod-engine-qemu-wasm-$v.tar.zst" && curl -L "$base/SHA256SUMS" | sha256sum --ignore-missing -c
 curl -LO "$images/webpod-image-node-$v.tar.zst" && curl -L "$images/SHA256SUMS" | sha256sum --ignore-missing -c
 mkdir -p webpod/engine webpod/images/node

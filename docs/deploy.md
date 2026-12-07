@@ -59,7 +59,7 @@ Files are content-addressed through the manifest: cache them forever and publish
 
 ## Release assets
 
-Each release carries everything prebuilt, made for each other, in two GitHub releases with the tag `vX.Y.Z`: webpodjs/webpod's (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`) and [webpodjs/webpod-images](https://github.com/webpodjs/webpod-images)' (its `release.sh`), built from the first, whose engine its boot snapshots are bound to. Up to 0.3.2 webpodjs/webpod's release had the images too.
+Each release carries everything prebuilt, made for each other, in two GitHub releases with the tag `vX.Y.Z`: webpodjs/webpod's (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`) and [webpodjs/webpod-images](https://github.com/webpodjs/webpod-images)' (its `release.sh`), built from the first, whose engine its boot snapshots are bound to. Up to 0.3.2 webpodjs/webpod's release had the images and npm's tree too, and its `release.json` and `SHA256SUMS` covered them: there `images` is `base` below.
 
 | Asset | Release | What |
 |---|---|---|
@@ -72,8 +72,8 @@ Each release carries everything prebuilt, made for each other, in two GitHub rel
 | `images.json`, `SHA256SUMS` | webpod-images | the index (the engine build, the images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
 
 ```sh
-v=0.4.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
-images=https://github.com/webpodjs/webpod-images/releases/download/v$v
+v=0.3.2; base=https://github.com/webpodjs/webpod/releases/download/v$v
+images=$base   # up to 0.3.2; later releases: https://github.com/webpodjs/webpod-images/releases/download/v$v
 curl -LO "$base/webpod-engine-qemu-wasm-$v.tar.zst" && curl -L "$base/SHA256SUMS" | sha256sum --ignore-missing -c
 curl -LO "$images/webpod-image-node-$v.tar.zst" && curl -L "$images/SHA256SUMS" | sha256sum --ignore-missing -c
 mkdir -p webpod/engine webpod/images/node

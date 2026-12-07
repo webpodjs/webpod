@@ -35,7 +35,7 @@ A release has them, prebuilt for its engine and SDK (`docs/deploy.md`, "Release 
 | `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin`, corepack's `pnpm` and `pnpx` shims too (from 0.3.1), and its yarn 1 (`/opt/yarn-v1.22.22`, node:22-alpine's, with the images' `yarn` and `yarnpkg`, links to its `bin/yarn.js`; from 0.3.2: 13 entries, 5.3 MB more, and the images' `/usr/local/etc/yarnrc`, yarn 1's settings) (webpod-images' `images.json`'s `npmTree`, `release.json`'s up to 0.3.2; corepack from 0.3.0: 2,021 files, 11.7 MB, 0.2's 1,964 and 11.1 MB). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm run in the guest, and without yarn 1 (a tree before 0.3.2) the image's yarn does. Use a release's tree with its own host-exec: one before 0.3.0 cannot read the links of 0.3.0's (`npm` fails with EINVAL, readlink). Its npm keeps the packuments in its cache compressed (`$HOME/.npm`, which counts in the origin's storage quota; npm 10 fetches the full ones, nuxt's 576 MB): as zstd from 0.3.2, in every browser (115 MB; gzip where the page could not fetch `zstd.wasm`), gzipped on WebKit only in 0.3.1 (`docs/design/opfs-quota.md`), under cache keys of their own that the guest's npm does not read; `WEBPOD_NPM_PACKUMENT_GZIP=0` keeps them as npm does (`scripts/npm-patches.mjs`, appended to the tree by webpod-images' `release.sh`) |
 | `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
 
-From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once, `packages/host-exec/README.md`), webpodjs/webpod-images' `build.sh node-fast` (`ENGINE=<engine dist>` for its boot snapshot, its README), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x, 0.36.x, 1.22.22) by `packages/host-exec/test/npm-tree.mjs` (webpod-images' `release.sh` takes them from the `node` image; from 0.4.0 the tree and the images are webpod-images' release assets):
+From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once, `packages/host-exec/README.md`), webpodjs/webpod-images' `build.sh node-fast` (`ENGINE=<engine dist>` for its boot snapshot, its README), and the tree packed from the npm, corepack and yarn of the image's node (10.9.x, 0.36.x, 1.22.22) by `packages/host-exec/test/npm-tree.mjs` (webpod-images' `release.sh` takes them from the `node` image; after 0.3.2 the tree and the images are webpod-images' release assets):
 
 ```sh
 npm pack npm@10.9.9 corepack@0.36.0 yarn@1.22.22 && tar -xzf npm-10.9.9.tgz && mkdir -p cp y
@@ -65,7 +65,7 @@ export default {
     engine: "./webpod/engine",
     images: { "node-fast": "./webpod/images/node-fast" },
     // npm's tree; the Worker is the installed @webpodjs/host-exec's (or dir: its dist/)
-    hostExec: { tree: "./webpod/webpod-npm-tree-0.4.0.bin" },
+    hostExec: { tree: "./webpod/webpod-npm-tree-0.3.2.bin" },
     // vite build: where dist-exec/ will be hosted (another site than the app's), and the app's origins
     // executionOrigin: { url: "https://exec.example-sandbox.net/", hosts: ["https://app.example.com"] },
   })],
@@ -224,10 +224,10 @@ How to use them, and each package's commands and limits: `docs/tools.md`. This s
 Command-line tools built for WebAssembly (git, ripgrep, jq, sqlite3, pandoc,...) install as **tool packages**: npm packages whose `package.json` has a `webpod` field, the manifest. `wpm` installs them from the npm registry into `$HOME/.webpod`, with a launcher per command in `$HOME/.webpod/bin`. A launcher is a node script: the guest's shell runs it through the node shim, so a tool's wasm runs on the host (on webpod's WASI, its compiled Module shared by the page's processes) and a host process's children find it on `PATH` as well. Without host mode the guest's node runs the same launcher, on its own WASI, unless a native program of the same name comes later on `PATH` (the image's own `git`): that one runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`); the `node` and `node-fast` images carry it at `/usr/local/lib/node_modules/@webpodjs/wpm` (`/usr/local/bin/wpm`), npm's tree too, and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs, and `/root/.webpod/bin-low` after them (`webpod-images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have no tools. On the host a wasix-lite tool's wasm does not run in its launcher's process (node's WASI is preview 1's): the launcher starts it as its child, which the route takes to the light WASI runner, with its terminal (Terminal, above), passes it the signals it gets (SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2: Ctrl-C to python3.15's REPL) and ends as it does.
 
 ```sh
-wpm install git # @webpodjs/tool-git: what.webpod/tools.json pins, else its latest version
+wpm install git # @webpodjs/tool-git: what .webpod/tools.json pins, else its latest version
 wpm install git@2.52.0-wp.1 rg # a version (or a dist-tag); @scope/name and npm:<name> as they are
 wpm install ./tool.tgz # a tarball
-wpm install # what the nearest.webpod/tools.json pins
+wpm install # what the nearest .webpod/tools.json pins
 wpm install --save jq # and pin it there
 wpm install coreutils --commands sha256sum,sort # only these commands get launchers
 wpm list | wpm which git | wpm remove git # --json: machine-readable output
@@ -302,7 +302,7 @@ A command of a package pinned there runs that version; when it is not installed,
 
 ```js
 await pod.tools.install(["git", "rg"]); // ToolPackage[]: name, version, integrity, abi, commands
-await pod.tools.install([], { cwd: "/workspace/app" }); // what its.webpod/tools.json pins
+await pod.tools.install([], { cwd: "/workspace/app" }); // what its .webpod/tools.json pins
 await pod.tools.which("git"); // { command, launcher, package, version, abi, file, installed, pinnedBy? }
 await pod.tools.list();
 await pod.tools.remove("rg");
@@ -335,7 +335,7 @@ What host processes run is the code `npm install` brings, install scripts includ
 | Terminal | a process the shim started on a terminal has it at its fds 0 to 2 (`isTTY`, the size and its changes, raw mode); so do its children, node and wasm ones, at the fds they inherit (`stdio: "inherit"`, or `{ fd }` of one that is the terminal: a node child's `isTTY`, python3.15's REPL), their raw mode the terminal's (the agent restores it when the shim's process ends), not where they have a pipe or nothing; the guest's children have pipes. The app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
 | Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |
 | `NODE_OPTIONS` | read as node reads it (a double-quoted value with spaces is one word; it ends at a word that is no option, the rest ignored): its `--require` and `--import` preloads run before the command line's, its other options hold unless the command line sets them, and an option node does not allow there (`-e`, `-p`,...) exits 9 with node's message. One host mode does not run with (`--inspect`,...) runs the process in the guest, as on the command line. The guest node's preload (`--require=/usr/libexec/webpod/node-flags.cjs`, the images' V8 tiers), which tools pass on from a guest node's `process.execArgv`, is not loaded on the host, here or on the command line |
-| `/proc`, `os` | no `/proc/self` of their own; `os.networkInterfaces()` is the guest's: loopback (IPv4) and, when the pod has a network, `eth0` with the address the net Worker's DHCP gives the guest (192.168.127.2/24, on a page LAN its link's.2), so a tool's "am I online" check sees one (yarn 1's); `os.cpus()` and `os.availableParallelism()` are the device's cores, at most `maxProcesses` − 2 and half of `maxThreads` (worker pools sized by them, jest-worker's or piscina's, fit in the limits); memory figures are estimates |
+| `/proc`, `os` | no `/proc/self` of their own; `os.networkInterfaces()` is the guest's: loopback (IPv4) and, when the pod has a network, `eth0` with the address the net Worker's DHCP gives the guest (192.168.127.2/24, on a page LAN its link's .2), so a tool's "am I online" check sees one (yarn 1's); `os.cpus()` and `os.availableParallelism()` are the device's cores, at most `maxProcesses` − 2 and half of `maxThreads` (worker pools sized by them, jest-worker's or piscina's, fit in the limits); memory figures are estimates |
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too) as inotify would, a watched file another is renamed over (`sed -i`) as gone; node's recursive watch on Linux (a watch per file) then no longer sees later changes of it, as in node; each mount (`/workspace`, `/root`, `/tmp`) has an `st_dev` of its own, as in the guest, but not the guest's number (0x9f9, 0x9fa,... in the mounts' order; the inode numbers are the guest's) |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes; SQLite's locks (node:sqlite, better-sqlite3) are `<db>.lock` symlinks to their owner on the host, taken over when it is gone (Known gaps), which the guest's SQLite (fcntl locks) neither takes nor sees: a database written from guest and host processes at once is not protected. lmdb's write lock is a symlink `data.webpod.mdb.lock` to its owner (pid, thread, the page's session), taken over when the owner is gone (another session's, a process's that is not running, a thread's that ended) by one of the writers waiting; a guest's native lmdb has its own files (`data.mdb`, `lock.mdb`): host and guest processes do not see each other's data |
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
@@ -553,7 +553,7 @@ A directory's walk and a WASI program's files (the test harness's processes, `ru
 | node: `readdirSync` and `lstatSync` of every entry | 425, 371 | 567, 392 | 484, 337 | 34 |
 | `git status` (git 2.52, wasm32-wasip1) | 742, 640 | 869, 711 | 822, 653 | 91 |
 | `git grep -c` | 1025, 934 | 1357, 1107 | 1194, 939 | 97 |
-| `git add.` | 1890, 1867 | 2822, 2600 | 2312, 1833 | 345 |
+| `git add .` | 1890, 1867 | 2822, 2600 | 2312, 1833 | 345 |
 | `git commit` | 854, 911 | 1105, 1054 | 1045, 864 | 119 |
 | `rg -c` (ripgrep 16, wasm32-wasip1) | 1358, 938 | 1718, 1124 | 1560, 988 | 125 |
 
