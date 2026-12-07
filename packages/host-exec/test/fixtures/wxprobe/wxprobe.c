@@ -1,6 +1,6 @@
 /* wxprobe: a C test program of wasix-lite's first step (docs/design/wasix-lite.md §7: file descriptors, pipes,
  * poll, the working directory, the process's ids, signals), built from this one source for wasm32-wasip1 with wasi-sdk
- * 34 and libwebpod-wasix (scripts/tools/common: build.sh here) and for this machine (cc): each subcommand prints the
+ * 34 and libwebpod-wasix (webpod-tools' scripts/tools/common: build.sh here) and for this machine (cc): each subcommand prints the
  * same lines and ends the same way (exit status, or the signal it dies of) on both, which is what the harness checks.
  *   wxprobe <subcommand>   dup, dup2, dup3, fcntl, pipe, pipe2, pipe-full, poll, cwd, ids, signal, sigaction,
  *                          sigmask, alarm, itimer: print, exit 0;

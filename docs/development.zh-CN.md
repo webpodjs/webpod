@@ -63,7 +63,7 @@
 - `engines/qemu-wasm`：QEMU-Wasm 构建脚本、补丁与引擎 Worker（GPL-2.0）。
 - `edge/cloudflare`：基于 Cloudflare Workers + Durable Objects 的边缘 L4 中继。
 - `images/`：`base`、`node`、`node-fast`、`python` 内置镜像定义与构建脚本（`images/build.sh`）。
-- `scripts/`：发布打包脚本（`scripts/release/`）、Wasm 工具构建配方（`scripts/tools/`）及编译器构建脚本（`scripts/oxc-wasip1/`、`scripts/typescript-wasip1/`）。
+- `scripts/`：发布打包脚本（`scripts/release/`）。Wasm 工具构建配方及编译器构建脚本位于 [webpod-tools](https://github.com/webpodjs/webpod-tools) 仓库。
 - `examples/`：`mini-ide` 与 `agent-sandbox` 完整示例。
 
 ---
@@ -140,7 +140,7 @@ npm test
 
 ## 6. 构建 Wasm 命令行工具包
 
-`scripts/tools/` 目录维护了 `@webpodjs/tool-*` 系列工具包（`git`、`ripgrep`、`jq`、`sqlite`、`coreutils`、`curl`、`cpython`、`pyodide`、`postgres`、`valkey`、`php`、`duckdb`、`pandoc`）的可复现构建配方。每个配方均从上游源码编译至 `wasm32-wasip1` 或 `wasix-lite`，附带开源许可与源码清单，并与原生二进制进行一致性验证。详见 `scripts/tools/README.md`。
+[webpod-tools](https://github.com/webpodjs/webpod-tools) 仓库的 `scripts/tools/` 目录维护了 `@webpodjs/tool-*` 系列工具包（`git`、`ripgrep`、`jq`、`sqlite`、`coreutils`、`curl`、`cpython`、`pyodide`、`postgres`、`valkey`、`php`、`duckdb`、`pandoc`）的可复现构建配方。每个配方均从上游源码编译至 `wasm32-wasip1` 或 `wasix-lite`，附带开源许可与源码清单，并与原生二进制进行一致性验证；每个版本的完整源码以该仓库的 Release 发布。详见其 `scripts/tools/README.md`。本仓库中用到它们的脚本（`scripts/release/gate-linux.sh`、`packages/host-exec/test/fixtures/wxprobe/build.sh`）通过 `WEBPOD_TOOLS` 指定其检出目录（默认为与本仓库同级的 `../webpod-tools`）。
 
 ---
 

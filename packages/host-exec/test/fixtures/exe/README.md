@@ -25,4 +25,4 @@ native npm's in which one, the image's musl build (process.report's libc) instea
 ts7-vite is create-vite 9.4.0's react-ts template, whose build is `tsc -b && vite build` with TypeScript 7.0.2: its
 tsc is `@webpodjs/typescript-wasip1` (TypeScript publishes no wasip1 build of 7.0). Until that package is on the
 registry, --wasm-cache gives it: a directory with `@webpodjs/typescript-wasip1@7.0.2/`, the tarball of
-`scripts/typescript-wasip1/build.sh v7.0.2 <out>` unpacked (its `package/`).
+webpod-tools' `scripts/typescript-wasip1/build.sh v7.0.2 <out>` unpacked (its `package/`).

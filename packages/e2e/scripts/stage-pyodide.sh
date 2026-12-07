@@ -1,6 +1,6 @@
 #!/bin/sh
 # What tests/pyodide-pod.spec.ts fetches from a static root (WEBPOD_E2E_ROOTS), beside scripts/stage-pod.sh's:
-# <out>/pyo/tool.tgz, @webpodjs/tool-pyodide's tarball (scripts/tools/build.sh pyodide <dir>), and <out>/pyo/site.tar,
+# <out>/pyo/tool.tgz, @webpodjs/tool-pyodide's tarball (webpod-tools' scripts/tools/build.sh pyodide <dir>), and <out>/pyo/site.tar,
 # flask, fastapi and uvicorn installed by the package's own pip (--target, natively: node 22, the network).
 #   sh scripts/stage-pyodide.sh <webpodjs-tool-pyodide-*.tgz> <out>
 set -eu

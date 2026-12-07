@@ -8,6 +8,14 @@ every commit.
 
 ### Changed
 
+- **The repository is https://github.com/webpodjs/webpod; the tool packages' recipes are
+  https://github.com/webpodjs/webpod-tools**: `scripts/tools`, `scripts/oxc-wasip1` and `scripts/typescript-wasip1`, with
+  their workflows, moved to webpod-tools, and each `@webpodjs/tool-*` version's complete source is a release of it,
+  `<tool>-<version>` (its `webpodjs-tool-<tool>-<version>-source.tar`), in place of a directory of
+  webpod-tool-sources. The packages' `repository`, `homepage` and `bugs` name webpodjs/webpod.
+  `scripts/release/gate-linux.sh` (toolbuild, tools-local) and `packages/host-exec/test/fixtures/wxprobe/build.sh` take a
+  checkout of webpod-tools from `WEBPOD_TOOLS` (default `../webpod-tools`).
+
 - **9P: in Firefox the guest waits long enough for most replies**: after the guest's kick the engine's
   9P device waited 200 µs for the reply, where Firefox's FS Worker answers in 200 to 700 µs: it missed
   lcreate's and unlinkat's replies nearly all and read's half, each then through QEMU's main loop. The wait now

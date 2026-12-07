@@ -102,8 +102,8 @@ client, starts in `hostExec.memoryReserveMB` meanwhile).
 | `@webpodjs/tool-php` | 8.4.28 (php-wasm 3.1.67) | php, php -S, composer |
 | `@webpodjs/tool-duckdb` | 1.4.3 (duckdb-wasm 1.32.0) | duckdb |
 
-The GPL packages' sources (git, PHP and their libraries) are in `mirrorange/webpod-tool-sources`, one directory per
-package version. git, curl and CPython are WASIX programs ("WASI and WASIX programs" above).
+The GPL packages' sources (git, PHP and their libraries) are releases of `webpodjs/webpod-tools`, one per package
+version. git, curl and CPython are WASIX programs ("WASI and WASIX programs" above).
 
 How to install and pin them, where each runs, their commands, memory and limits: `docs/tools.md`.
 

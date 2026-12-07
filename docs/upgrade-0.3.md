@@ -106,7 +106,7 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   `/etc/profile` sets it anew) and no `HOME`: `export HOME=/root
   PATH="/root/.webpod/bin:$PATH:/root/.webpod/bin-low"` in it, or `<PodTerminal command="sh" env={{ HOME: "/root" }} />`
   for an app's terminal (`docs/tools.md`, "Files and PATH").
-- The GPL tools' (git, PHP) sources are offered in `mirrorange/webpod-tool-sources` (their `SOURCES.md`).
+- The GPL tools' (git, PHP) sources are offered as releases of `webpodjs/webpod-tools` (their `SOURCES.md`).
 - The guide, with every package's commands and limits: `docs/tools.md`.
 
 ## Agent restarts

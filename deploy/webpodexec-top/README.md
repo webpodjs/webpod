@@ -32,7 +32,7 @@ from R2 (single `bytes=` ranges, `ETag`, 304, 416) and answers 404 otherwise, 40
 
 ## Deploy a version
 
-From the version's release assets (`gh release download v<version> --repo mirrorange/webpod -D <dir>`, or the
+From the version's release assets (`gh release download v<version> --repo webpodjs/webpod -D <dir>`, or the
 directory `scripts/release/build-assets.sh` wrote):
 
 ```sh

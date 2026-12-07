@@ -6,7 +6,7 @@ F=test/fixtures/wasi
 curl -sL https://cdn.wasmer.io/packages/_/jq/jq-0.1.0.tar.gz | tar xzO jq-1.6/jq.wasm > $F/jq.wasm           # wasi_unstable
 curl -sL https://cdn.wasmer.io/packages/_/sqlite/sqlite-0.2.2.tar.gz | tar xzO build/sqlite.wasm > $F/sqlite.wasm
 cargo install ripgrep --target wasm32-wasip1 --root /tmp/rg && cp /tmp/rg/bin/rg.wasm $F/                         # 16.0.0
-# rg-stdin.wasm: the same with scripts/tools/ripgrep/wasi-stdin.patch applied to its grep-cli crate
+# rg-stdin.wasm: the same with webpod-tools' scripts/tools/ripgrep/wasi-stdin.patch applied to its grep-cli crate
 curl -sLo /tmp/py.zip https://github.com/brettcannon/cpython-wasi-build/releases/download/v3.15.2/python-3.15.2-wasi_sdk-33.zip && unzip -qd $F/cpython /tmp/py.zip
 cp <git.wasm of R3's git 2.52.0 wasm32-wasip1 build, linked with crt-cwd.o> $F/git.wasm
 node test/run.mjs --project $F $F/cmds.json

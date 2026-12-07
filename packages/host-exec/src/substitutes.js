@@ -39,7 +39,7 @@ export const EXEC = [
   { test: /\/pnpm(?:\/\d[^/]*)?\/pnpm-native$/, pkg: (p) => p.replace(/\/pnpm-native$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", ...PNPM_WASM },
   // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
   // (a lib/tsc.wasm, no runner: TSGO is), which it publishes from 7.1 on; for 7.0.x, which has none, ours,
-  // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: scripts/typescript-wasip1).
+  // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: webpod-tools' scripts/typescript-wasip1).
   // Single threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
   { test: /(?:^|\/)@typescript\/typescript-linux-x64(?:-musl)?\/lib\/tsc$/, pkg: (p) => p.replace(/\/lib\/tsc$/, "/package.json"), use: ["@typescript/typescript-wasip1-wasm", "@webpodjs/typescript-wasip1"], runner: "TSGO", guest: /^(?:--watch|-w|--lsp|--api)$/, versionText: (v) => "Version " + v },
 ];
@@ -170,7 +170,7 @@ export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx", "@rspa
 export const NAPI_THREADS_AHEAD = { "@webpodjs/oxlint-binding-wasm32-wasi": 2, "@webpodjs/oxfmt-binding-wasm32-wasi": 4 };
 
 // napi-rs packages whose project publishes no wasm32-wasi build: ours of the same version, built from the upstream tag
-// (scripts/oxc-wasip1: oxlint's and oxfmt's bindings, with patches for WASI).
+// (webpod-tools' scripts/oxc-wasip1: oxlint's and oxfmt's bindings, with patches for WASI).
 const NAPI_RS_OURS = { "@oxlint/binding": "@webpodjs/oxlint-binding-wasm32-wasi", "@oxfmt/binding": "@webpodjs/oxfmt-binding-wasm32-wasi" };
 
 /** The napi-rs wasm build of a platform package (by its name), or null. */

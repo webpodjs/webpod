@@ -6,7 +6,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mirrorange/webpod.git",
+    "url": "git+https://github.com/webpodjs/webpod.git",
     "directory": "packages/host-exec"
   },
   "type": "module",

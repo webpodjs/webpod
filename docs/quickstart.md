@@ -9,7 +9,7 @@ From a release (`docs/deploy.md`, "Release assets"): the engine, the node image 
 packages, all prebuilt for each other.
 
 ```sh
-v=0.1.0; base=https://github.com/mirrorange/webpod/releases/download/v$v
+v=0.1.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
 mkdir -p webpod/engine webpod/images/node && cd webpod
 curl -L "$base/webpod-engine-qemu-wasm-$v.tar.zst" | tar --zstd -x -C engine
 curl -L "$base/webpod-image-node-$v.tar.zst" | tar --zstd -x -C images/node
@@ -23,7 +23,7 @@ image's boot snapshot makes the first boot warm (a few seconds instead of about 
 Or build everything from this repository:
 
 ```sh
-git clone https://github.com/mirrorange/webpod && cd webpod
+git clone https://github.com/webpodjs/webpod && cd webpod
 npm install && npm run build                   # SDK, Vite plugin, React components
 sh packages/fs-worker/build.sh                 # FS Worker (Rust -> wasm; needs wasm-bindgen-cli)
 sh packages/net-worker/build.sh                # net Worker (also needs clang for wasm32)

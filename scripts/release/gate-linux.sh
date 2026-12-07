@@ -11,7 +11,7 @@
 # webpod-agent (native only: the guest's agent); abi,
 #                SDK and host-exec unit tests (builds the checkout first unless GATE_SKIP_BUILD=1); and whether the
 #                assets' SDK, Workers and host-exec are this build's, file for file (said, not judged)
-#   toolbuild    scripts/tools/build.sh of the tool packages GATE_TOOLBUILD names ("all", or tools; default: each one
+#   toolbuild    webpod-tools' scripts/tools/build.sh of the tool packages GATE_TOOLBUILD names ("all", or tools; default: each one
 #                npm has not got at its tool.json version): a new one's contents (content-digest.mjs, the commit taken
 #                out) against its reviewed build in GATE_TOOLS (its sha256 in GATE_TOOLS/SHA256SUMS when it was built at
 #                this commit, else its tarball or its line in GATE_TOOLS/DIGESTS), one npm has against npm's;
@@ -38,7 +38,9 @@
 #                dev; each version's relay with its SDK, and a vite dev server's HMR through this one
 #   smoke        scripts/release/smoke.sh, the quick start (SMOKE_PREVIEW=app: the preview on the app's origin)
 # Env: GATE_BROWSERS (default "chromium firefox webkit"), GATE_OLD, GATE_TOOLS, GATE_TOOLBUILD, GATE_SKIP_BUILD,
-# GATE_KEEP_TMP (each item's TMPDIR, <out>/tmp/<item>, is removed after it: browsers leave profiles and files there).
+# GATE_KEEP_TMP (each item's TMPDIR, <out>/tmp/<item>, is removed after it: browsers leave profiles and files there),
+# WEBPOD_TOOLS (a checkout of https://github.com/webpodjs/webpod-tools, the tool packages' recipes: toolbuild's and
+# tools-local's list of tools; default ../webpod-tools beside this checkout).
 # Needs what build-assets.sh needs for tree and toolbuild (Rust, wasm-bindgen, node 22), zstd, Playwright's browsers,
 # nothing listening on the e2e ports (4173-4178: Playwright would use a server left running); bsnap needs
 # qemu-system-x86_64; versions, toolbuild, tools-npm, upgrade, sandbox and smoke need the network.
@@ -48,6 +50,7 @@
 # (FileSystemWritableStream-*, createWritable's) it left in the item's TMPDIR.
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
+tools=${WEBPOD_TOOLS:-$here/../webpod-tools}/scripts/tools
 assets=$(cd "${1:?usage: gate-linux.sh <assets dir> <out dir> [item...]}" && pwd)
 mkdir -p "${2:?usage: gate-linux.sh <assets dir> <out dir> [item...]}"
 out=$(cd "$2" && pwd)
@@ -123,7 +126,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# The tool tarballs of tools-local, one per tool of scripts/tools/: toolbuild's, else GATE_TOOLS', else npm's latest
+# The tool tarballs of tools-local, one per tool of webpod-tools' scripts/tools/: toolbuild's, else GATE_TOOLS', else npm's latest
 # (downloaded once into <out>/npm-tools/). Staged once per run of the script.
 tooled=
 tool_pkgs() {
@@ -132,7 +135,8 @@ tool_pkgs() {
   rm -rf "$p" && mkdir -p "$p" "$out/npm-tools"
   : > "$p/from.txt"
   # (tj: the shell's variables are global, and nodefast's loop that calls this has a t)
-  for tj in "$here"/scripts/tools/*/tool.json; do
+  for tj in "$tools"/*/tool.json; do
+    [ -f "$tj" ] || { echo "no webpod-tools checkout at $tools (WEBPOD_TOOLS): no tool packages" >&2; break; }
     tool=$(basename "$(dirname "$tj")")
     f= from=
     for d in "$out/toolbuild/out" "${GATE_TOOLS:-}" "$out/npm-tools"; do
@@ -342,8 +346,9 @@ item_nodefast() {
 
 item_toolbuild() {
   l=$out/toolbuild; mkdir -p "$l/npm"
+  [ -f "$tools/build.sh" ] || { record toolbuild fail "no webpod-tools checkout at $tools (WEBPOD_TOOLS)" ""; return; }
   todo=
-  for t in "$here"/scripts/tools/*/tool.json; do
+  for t in "$tools"/*/tool.json; do
     tool=$(basename "$(dirname "$t")")
     v=$(node -p "const t = require('$t'); t.version + '-wp.' + t.revision")
     case " ${GATE_TOOLBUILD:-} " in
@@ -357,12 +362,12 @@ item_toolbuild() {
   ok=1; detail=; new=
   for tool in $todo; do
     log "toolbuild: $tool"
-    sh "$here/scripts/tools/build.sh" "$tool" "$l/out" > "$l/$tool.log" 2>&1 || { ok=; detail="$detail $tool: the build failed;"; continue; }
+    sh "$tools/build.sh" "$tool" "$l/out" > "$l/$tool.log" 2>&1 || { ok=; detail="$detail $tool: the build failed;"; continue; }
     f=$(ls "$l/out"/webpodjs-tool-"$tool"-[0-9]*.tgz | tail -1)
     v=$(basename "$f" .tgz); v=${v#webpodjs-tool-"$tool"-}
     b= why=
     if npm view "@webpodjs/tool-$tool@$v" version > /dev/null 2>&1; then
-      want=$(cd "$l/npm" && npm pack -s "@webpodjs/tool-$tool@$v") && b=$(node "$here/scripts/tools/content-digest.mjs" "$l/npm/$want" | cut -d' ' -f1); from=npm
+      want=$(cd "$l/npm" && npm pack -s "@webpodjs/tool-$tool@$v") && b=$(node "$tools/content-digest.mjs" "$l/npm/$want" | cut -d' ' -f1); from=npm
     else
       # the reviewed build: its sha256 in GATE_TOOLS/SHA256SUMS (built at this commit: the same bytes), its tarball in
       # GATE_TOOLS, or its line in GATE_TOOLS/DIGESTS (content-digest.mjs's output)
@@ -377,19 +382,19 @@ item_toolbuild() {
         why=", built at another commit (another sha256)"
       fi
       want=$(ls "${GATE_TOOLS:-/nonexistent}"/webpodjs-tool-"$tool-$v".tgz 2>/dev/null)
-      if [ -n "$want" ]; then b=$(node "$here/scripts/tools/content-digest.mjs" "$want" | cut -d' ' -f1)
+      if [ -n "$want" ]; then b=$(node "$tools/content-digest.mjs" "$want" | cut -d' ' -f1)
       elif [ -f "${GATE_TOOLS:-/nonexistent}/DIGESTS" ]; then b=$(awk -v f="webpodjs-tool-$tool-$v.tgz" '$2 == f { print $1 }' "$GATE_TOOLS/DIGESTS"); fi
       if [ -z "$b" ] && [ -n "$sum" ]; then ok=; detail="$detail $tool $v: sha256 not the reviewed build's, and no tarball or DIGESTS line of it to compare the contents with;"; continue; fi
     fi
     if [ -z "$b" ]; then ok=; detail="$detail $tool $v: no $from build to compare with;"; continue; fi
-    a=$(node "$here/scripts/tools/content-digest.mjs" "$f" | cut -d' ' -f1)
+    a=$(node "$tools/content-digest.mjs" "$f" | cut -d' ' -f1)
     echo "$tool $v: built $a, $from $b" >> "$l/digests.txt"
     if [ "$a" = "$b" ]; then detail="$detail $tool $v: the $from build's contents${why:-};"
     else ok=; detail="$detail $tool $v: contents differ from the $from build's (content-digest.mjs --files);"; fi
   done
   if [ -n "$new" ]; then
     # shellcheck disable=SC2086
-    sh "$here/scripts/tools/publish.sh" --dry-run "$l/out/SHA256SUMS" $new > "$l/publish.log" 2>&1 && detail="$detail publish.sh --dry-run ok" || { ok=; detail="$detail publish.sh --dry-run failed"; }
+    sh "$tools/publish.sh" --dry-run "$l/out/SHA256SUMS" $new > "$l/publish.log" 2>&1 && detail="$detail publish.sh --dry-run ok" || { ok=; detail="$detail publish.sh --dry-run failed"; }
   else detail="$detail nothing new to publish"; fi
   [ -n "$ok" ] && record toolbuild pass "${detail# }" "$l" || record toolbuild fail "${detail# }" "$l"
 }

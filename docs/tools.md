@@ -6,7 +6,8 @@ curl, CPython, Python with pip (Pyodide), PostgreSQL, Valkey, PHP with Composer 
 on `PATH`; with host mode they run in the page's own JavaScript engine instead of the pod's emulated CPU.
 
 This page is for app authors and for anyone who types commands in a pod. How it works inside is in
-`docs/host-exec.md` ("Tools (wpm)"); how a package is built and released is in `scripts/tools/README.md`.
+`docs/host-exec.md` ("Tools (wpm)"); how a package is built and released is in webpod-tools'
+`scripts/tools/README.md` (https://github.com/webpodjs/webpod-tools).
 
 ## What a tool package is
 
@@ -602,17 +603,16 @@ guest. git, curl and CPython, of abi `wasix-lite`, could not anyway: the guest's
 - Each package's `license` (an SPDX expression: the program's and the libraries it bundles), shown by `wpm list` and
   `ToolPackage.license`; the texts are in its `licenses/`.
 - Its `SOURCES.md` lists what it is built from: each upstream source (a release tarball's URL and sha256, or a git tag
-  and commit), the recipe at webpod's commit, the toolchain (wasi-sdk 34.0, Rust 1.100.1, wasmtime 51.0.0 where a
+  and commit), the recipe at webpod-tools' commit, the toolchain (wasi-sdk 34.0, Rust 1.100.1, wasmtime 51.0.0 where a
   build runs its own wasm), and each wasm's size and sha256.
-- The complete source of every version is in **https://github.com/mirrorange/webpod-tool-sources**, at
-  `<tool>/<version>/` (`git/2.56.1-wp.1/`), where the package's `webpod.source` and `SOURCES.md` link, for as long as
-  the version is on npm:
-  - `upstream/`: the upstream sources as fetched, byte for byte (release tarballs, a git tag as its `git archive`). A
-    file over 100 MiB is in parts of 95 MiB, with its sha256: `cat <file>.part-* > <file>`, then
-    `sha256sum -c <file>.sha256` (only PHP's `wordpress-playground-3.1.67.tar.gz`).
+- The complete source of every version is a release of **https://github.com/webpodjs/webpod-tools**,
+  `<tool>-<version>` (`git-2.56.1-wp.1`), where the package's `webpod.source` and `SOURCES.md` link, for as long as
+  the version is on npm. Its asset `webpodjs-tool-<tool>-<version>-source.tar` (its sha256 in the release's
+  `SHA256SUMS`) has:
+  - `upstream/`: the upstream sources as fetched, byte for byte (release tarballs, a git tag as its `git archive`).
   - `scripts/tools/`: the recipe of that version (`build.sh`, `common/` and the tool's directory, with its patches).
-  - `SOURCES.md`. In that directory, `TOOLS_CACHE=$PWD/upstream scripts/tools/build.sh <tool> <out>` builds the same
-    package again from it alone.
+  - `SOURCES.md`. In the tar's directory, `TOOLS_CACHE=$PWD/upstream scripts/tools/build.sh <tool> <out>` builds the
+    same package again from it alone.
 - git (GPL-2.0-only) and PHP (GPL-2.0-or-later, php-wasm) are GPL. Like every tool, they are packages of their own,
-  downloaded by the pod from npm, never part of webpod's Apache-2.0 packages; the repository above is their complete
+  downloaded by the pod from npm, never part of webpod's Apache-2.0 packages; their releases above are their complete
   corresponding source.

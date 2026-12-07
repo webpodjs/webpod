@@ -1,6 +1,6 @@
 /*
  * webpod SPSC message ring, C side. Byte layout and protocol: docs/abi.md ("SPSC message ring")
- * in https://github.com/mirrorange/webpod; Rust reference implementation: crates/webpod-abi.
+ * in https://github.com/webpodjs/webpod; Rust reference implementation: crates/webpod-abi.
  *
  * SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
  */

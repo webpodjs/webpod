@@ -11,11 +11,11 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mirrorange/webpod.git",
+    "url": "git+https://github.com/webpodjs/webpod.git",
     "directory": "packages/abi"
   },
-  "homepage": "https://github.com/mirrorange/webpod/tree/main/packages/abi#readme",
-  "bugs": "https://github.com/mirrorange/webpod/issues",
+  "homepage": "https://github.com/webpodjs/webpod/tree/main/packages/abi#readme",
+  "bugs": "https://github.com/webpodjs/webpod/issues",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

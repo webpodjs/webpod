@@ -10,7 +10,7 @@
 # Every version in `versions` is rebuilt from its GitHub release (a deploy replaces the whole set of static assets;
 # its images are in R2 already); with <version> <release assets dir>, also that one, images included.
 # Usage: deploy/webpodexec-top/build.sh [<version> <release assets dir>]
-#   Older versions: gh release download (needs gh logged in to mirrorange/webpod), cached in
+#   Older versions: gh release download (needs gh logged in to webpodjs/webpod), cached in
 #   ${WEBPOD_RELEASE_CACHE:-~/.cache/webpod/releases}/v<version>.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -27,7 +27,7 @@ fetch() { # fetch <version>: prints the directory of the release's assets this s
   d=$cache/v$1
   if [ ! -f "$d/.complete" ]; then
     mkdir -p "$d"
-    gh release download "v$1" --repo mirrorange/webpod -D "$d" --clobber -p SHA256SUMS -p "webpod-engine-qemu-wasm-$1.tar.zst" \
+    gh release download "v$1" --repo webpodjs/webpod -D "$d" --clobber -p SHA256SUMS -p "webpod-engine-qemu-wasm-$1.tar.zst" \
       -p "webpodjs-sdk-$1.tgz" -p "webpodjs-fs-worker-$1.tgz" -p "webpodjs-net-worker-$1.tgz" -p "webpodjs-host-exec-$1.tgz" \
       -p "webpodjs-vite-plugin-$1.tgz" -p "webpod-npm-tree-$1.bin" >&2
     sha_check "$d"

@@ -16,7 +16,7 @@ preview 1 program cannot do today.
    and a wasix-libc binary runs here as far as it stays inside it. Every other `wasix_32v1` import is linked to a
    stub that answers ENOSYS (`stack_checkpoint`/`stack_restore`, which `fork` needs, trap), so a module loads and
    fails where it uses them, as a program does with a system call the kernel lacks. No new import module of ours.
-2. **Binaries: wasi-sdk 34 and wasi-libc as today, plus `libwebpod-wasix.a`** (scripts/tools/common, next to
+2. **Binaries: wasi-sdk 34 and wasi-libc as today, plus `libwebpod-wasix.a`** (webpod-tools' scripts/tools/common, next to
    webpod-posix): `posix_spawn`, `waitpid`, `pipe`, `dup`/`dup2`, `fcntl`'s fd flags, `kill`, `getpid`,
    `sigaction`, sockets and `getaddrinfo` on the subset's imports, replacing wasi-libc's ENOTSUP stubs (wasi-libc's
    `pipe`, `dup` and `dup2` link today and fail). One toolchain, one libc; a package imports what it calls and no
@@ -45,7 +45,7 @@ preview 1 program cannot do today.
 | `worker.js` `host.spawn` | a child over a MessagePort: stdin a SAB pipe (node children) or `stdin` messages (guest children), output as `out` messages with credit, `exit`, `kill`; `kill-pid` and `listen` through `ctl` | the same messages from the process side |
 | `net-client.js`, `udp-socket.js`, `unix-socket.js` | a host process's TCP, UDP and unix sockets: the net Worker's host connections (routes, deny rules, CORS proxy, relay), listens held in the guest by the agent | sockets, from the process side |
 | `tools/run.cjs`, `webpod.host` | wpm's runner: `abi: "wasix-lite"` exits 126 today (`caps.wasixLite` is false); `needs` against `caps` | the route sends a wasix-lite plan to the light Worker (§4.6) |
-| `scripts/tools/common/webpod-posix*.c` | what wasi-libc lacks, answered as a system that cannot (`system()` ENOSYS; fork, exec, kill fail) | `libwebpod-wasix.a` replaces those answers where the subset can (§3) |
+| webpod-tools' `scripts/tools/common/webpod-posix*.c` | what wasi-libc lacks, answered as a system that cannot (`system()` ENOSYS; fork, exec, kill fail) | `libwebpod-wasix.a` replaces those answers where the subset can (§3) |
 
 ## 2. The subset
 
@@ -135,7 +135,7 @@ when host mode starts and again once the CA is installed and settled (the hash d
 A process with threads has one fd table: its fd calls go through the process side, which then holds the 9P
 sessions (§4.2). A single-threaded program keeps them on its thread.
 
-The binaries (scripts/tools/common/toolchain.sh's `WASI_CC_THREADS`, `WASI_THREADS_LDFLAGS` and
+The binaries (webpod-tools' scripts/tools/common/toolchain.sh's `WASI_CC_THREADS`, `WASI_THREADS_LDFLAGS` and
 `setup_common_threads`, libwebpod-wasix's threads build) are wasi-libc's threads target, wasm32-wasip1-threads: a
 module imports `env.memory` (shared, its maximum the binary's: 1 GiB unless the tool gives another) and
 `wasi.thread-spawn`, and exports `memory`, `_start`, `wasi_thread_start` and `__wasm_signal`; `thread-spawn`
@@ -200,7 +200,7 @@ without the spawn patch, CPython's `subprocess` without `posix_spawn` (§6).
 
 | | wasi-sdk 34 + wasi-libc + libwebpod-wasix (proposed) | wasix-libc (Wasmer's) |
 |---|---|---|
-| Toolchain | ours (scripts/tools, sha256-pinned), as every package now | a second sysroot built from wasix-libc's tag with wasi-sdk's clang |
+| Toolchain | ours (webpod-tools' scripts/tools, sha256-pinned), as every package now | a second sysroot built from wasix-libc's tag with wasi-sdk's clang |
 | Imports | preview 1 and the wasix-lite functions the program calls | wasix-libc's start needs `proc_signals_*` and `callback_signal`; it is built with `THREAD_MODEL=posix` (atomics, an imported shared memory) |
 | `posix_spawn`, `waitpid`, `system`, `popen` | libwebpod-wasix: wasix-libc's own implementations (on `proc_spawn3`, `proc_join`), taken over with their MIT notice | there |
 | sockets, `getaddrinfo` | libwebpod-wasix, on the subset | there |
@@ -381,7 +381,7 @@ threads with futexes; on Chromium, Firefox and WebKit.
 
 ## 7. Who does what, in order
 
-| Step | (host-exec, SDK) | (scripts/tools) |
+| Step | (host-exec, SDK) | (webpod-tools' scripts/tools) |
 |---|---|---|
 | 1 | createWasi's open file descriptions (dup, dup2, CLOEXEC, pipes, poll on pipes); getcwd/chdir, proc_id, tty, the signal imports; ENOSYS stubs for the rest; the light Worker's wasix mode with the thread Worker and channel (§4.1) | libwebpod-wasix's fd and process-identity part (pipe, dup*, fcntl, getpid, sigaction, kill to self); the C test program |
 | 2 | proc_spawn3 / proc_spawn2, proc_join, proc_signal on the process side; the child stdio table of §4.3 (rings filled from out messages with credit, doorbells for a guest child's stdin); SDK controller: a light Worker's spawn, reap and kill-pid taken as a node Worker's (protocol 1) | posix_spawn, waitpid, system, popen; git's start_command on them; hooks and aliases in git's test.json |

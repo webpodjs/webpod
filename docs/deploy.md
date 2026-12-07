@@ -89,7 +89,7 @@ match (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`):
 | `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
 
 ```sh
-v=0.1.0; base=https://github.com/mirrorange/webpod/releases/download/v$v
+v=0.1.0; base=https://github.com/webpodjs/webpod/releases/download/v$v
 for a in webpod-engine-qemu-wasm webpod-image-node; do curl -LO "$base/$a-$v.tar.zst"; done
 curl -LO "$base/SHA256SUMS" && sha256sum --ignore-missing -c SHA256SUMS
 mkdir -p webpod/engine webpod/images/node

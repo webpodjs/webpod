@@ -63,7 +63,7 @@ Key design documents in `docs/`:
 - `engines/qemu-wasm`: QEMU-Wasm build scripts, patches, and engine Worker (GPL-2.0).
 - `edge/cloudflare`: Cloudflare Workers + Durable Objects L4 relay.
 - `images/`: Definitions and build script (`images/build.sh`) for `base`, `node`, `node-fast`, and `python`.
-- `scripts/`: Release packaging (`scripts/release/`), Wasm CLI tool recipes (`scripts/tools/`), and compiler builds (`scripts/oxc-wasip1/`, `scripts/typescript-wasip1/`).
+- `scripts/`: Release packaging (`scripts/release/`). The Wasm CLI tool recipes and compiler builds are in [webpod-tools](https://github.com/webpodjs/webpod-tools).
 - `examples/`: `mini-ide` and `agent-sandbox`.
 
 ---
@@ -140,7 +140,7 @@ npm test
 
 ## 6. Building Wasm CLI Tool Packages
 
-The `scripts/tools/` directory contains reproducible build recipes for `@webpodjs/tool-*` packages (`git`, `ripgrep`, `jq`, `sqlite`, `coreutils`, `curl`, `cpython`, `pyodide`, `postgres`, `valkey`, `php`, `duckdb`, `pandoc`). Each recipe compiles upstream sources to `wasm32-wasip1` or `wasix-lite`, packages licenses and source manifests, and verifies behavior against a native build. See `scripts/tools/README.md`.
+The [webpod-tools](https://github.com/webpodjs/webpod-tools) repository's `scripts/tools/` directory contains reproducible build recipes for `@webpodjs/tool-*` packages (`git`, `ripgrep`, `jq`, `sqlite`, `coreutils`, `curl`, `cpython`, `pyodide`, `postgres`, `valkey`, `php`, `duckdb`, `pandoc`). Each recipe compiles upstream sources to `wasm32-wasip1` or `wasix-lite`, packages licenses and source manifests, and verifies behavior against a native build; each version's complete source is a release of that repository. See its `scripts/tools/README.md`. The scripts here that build or test with them (`scripts/release/gate-linux.sh`, `packages/host-exec/test/fixtures/wxprobe/build.sh`) take a checkout of it from `WEBPOD_TOOLS` (default `../webpod-tools`, beside this checkout).
 
 ---
 

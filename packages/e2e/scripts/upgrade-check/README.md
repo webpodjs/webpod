@@ -9,7 +9,7 @@ and one browser profile, as a user who comes back after a deploy. Run before a r
 GitHub release, or what `scripts/release/build-assets.sh` wrote:
 
 ```sh
-gh release download v0.2.4 --repo mirrorange/webpod -D /tmp/rel-0.2.4
+gh release download v0.2.4 --repo webpodjs/webpod -D /tmp/rel-0.2.4
 sh packages/e2e/scripts/upgrade-check/stage.sh /tmp/rel-0.2.4 /tmp/old
 sh packages/e2e/scripts/upgrade-check/stage.sh dist/release /tmp/new
 ```
