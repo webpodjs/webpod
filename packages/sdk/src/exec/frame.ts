@@ -56,6 +56,8 @@ window.addEventListener("message", (event) => {
 function serve(port: MessagePort, appOrigin: string): void {
   const pods = new Map<string, Pod>();
   const nets = new Map<string, { caCertificate?(): Promise<string> }>();
+  /** The pods whose listening ports the app watches (net.watch): their unsubscribe. */
+  const netWatches = new Map<string, () => void>();
   // A process stays here until the app has asked for its pid and its exit (it does right after spawn).
   const procs = new Map<number, { proc: BackendProcess; asked: number }>();
   const watchers = new Map<number, FsWatcher>();
@@ -109,6 +111,19 @@ function serve(port: MessagePort, appOrigin: string): void {
         hostExec: hostExecState(p),
       };
     },
+    // The app watches the pod's listening ports (pod.net.on("listen" | "close")): this frame's Pod merges the host
+    // processes' and the guest's, and its events go to the app as netListen.
+    "net.watch"([key, on]) {
+      const k = String(key), p = pod(k);
+      if (on !== true) return void netWatches.get(k)?.();
+      if (netWatches.has(k)) return;
+      const offs = (["listen", "close"] as const).map((type) => p.net.on(type, (e) => rpc.emit("netListen", { key: k, change: { type, ...e } })));
+      netWatches.set(k, () => {
+        netWatches.delete(k);
+        for (const off of offs) off();
+      });
+    },
+    "net.listening": ([key]) => pod(key).net.listening(),
     "hostExec.enabled"([key, on]) {
       const p = pod(key);
       p.hostExec.enabled = on === true;
@@ -123,6 +138,7 @@ function serve(port: MessagePort, appOrigin: string): void {
       if (!p) return;
       pods.delete(String(key));
       nets.delete(String(key));
+      netWatches.get(String(key))?.();
       await p.dispose();
     },
     timeline: ([key]) => engine(key).timeline ?? [],

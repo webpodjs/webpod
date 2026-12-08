@@ -225,6 +225,17 @@ const url = await pod.net.expose(5173, preview);
 const resp = await pod.fetch("http://localhost:5173/api/health");
 ```
 
+To list the ports the pod's processes listen on, and to hear when one opens or closes (for an IDE's port forwarding), use `pod.net.listening()` and `pod.net.on("listen" | "close")`:
+
+```ts
+// A new listener first gets the ports already open, then each change
+const off = pod.net.on("listen", ({ port, address, runner, pid, command }) => showPort(port, command));
+pod.net.on("close", ({ port }) => hidePort(port));
+const open = await pod.net.listening(); // [{ port: 5173, address: "::", runner: "host", pid: 32770, command: "node ..." }]
+```
+
+Host processes' ports are always reported. The guest's need an agent that watches its listeners (images with `listen-watch`), which it does only while something listens to these events.
+
 By default, previews run on an isolated preview origin, one per preview, so guest-served pages cannot access your app's DOM, cookies, or OPFS storage, and client-side routers see the paths the guest serves (see [docs/deploy.md](deploy.md), "Previews and isolation").
 
 ---

@@ -225,6 +225,17 @@ const url = await pod.net.expose(5173, preview);
 const resp = await pod.fetch("http://localhost:5173/api/health");
 ```
 
+要列出 pod 中进程正在监听的端口，并在端口打开或关闭时得到通知（例如 IDE 的端口转发），可以使用 `pod.net.listening()` 和 `pod.net.on("listen" | "close")`：
+
+```ts
+// 新的监听函数会先收到所有已经打开的端口，然后是之后的每次变化
+const off = pod.net.on("listen", ({ port, address, runner, pid, command }) => showPort(port, command));
+pod.net.on("close", ({ port }) => hidePort(port));
+const open = await pod.net.listening(); // [{ port: 5173, address: "::", runner: "host", pid: 32770, command: "node ..." }]
+```
+
+宿主进程的端口总会上报。客户机中进程的端口需要一个能监视监听套接字的 agent（带 `listen-watch` 的镜像），并且只在有函数监听这些事件时才会监视。
+
 默认情况下每个预览运行在各自独立的预览源（Preview Origin）上：容器内页面无法访问宿主应用的 DOM、Cookie 或 OPFS 存储，客户端路由看到的也是容器服务的原始路径（详见 [docs/deploy.md](deploy.md) 的“Previews and isolation”一节）。
 
 ---

@@ -186,7 +186,39 @@ export interface PodBackend {
   readonly killPid?: ((pid: number, signal: number, uid: number) => Promise<number>) | null;
   /** `pod.on("agent-restart")`, for backends with a guest agent: unsubscribes when called. */
   onAgentRestart?(listener: (event: AgentRestart) => void): () => void;
+  /**
+   * Listening ports the backend knows of (`pod.net.on("listen")`): the guest's (agents with `listen-watch`), or, an
+   * execution origin's backend, all of the pod's. The host processes' of this page come from its hostExec.
+   */
+  readonly listens?: PodListens | null;
   dispose(): Promise<void>;
+}
+
+/** A TCP port a process of the pod listens on (`pod.net.on("listen")`, `pod.net.listening()`). */
+export interface PodListen {
+  port: number;
+  /** The address it listens on, as the process gave it: "0.0.0.0", "::", "127.0.0.1", "::1" (a name: as given). */
+  address: string;
+  /** Where the process runs. */
+  runner: "host" | "guest";
+  /** Its pid, null when not known. A host process the guest's node shim started has the shim's (a guest pid). */
+  pid: number | null;
+  /** Its command line, space-separated, when known (best effort). */
+  command?: string;
+}
+
+/** A listener that came (`listen`) or went (`close`): a close carries the fields of its listen. */
+export interface PodListenChange extends PodListen {
+  type: "listen" | "close";
+}
+
+/**
+ * Where listening ports come from (the host processes', the guest's): while watched, the current ones as `listen`,
+ * then each change; `snapshot` asks once without watching. Entries are keyed by runner, address and port.
+ */
+export interface PodListens {
+  watch(listener: (change: PodListenChange) => void): () => void;
+  snapshot(): Promise<PodListen[]>;
 }
 
 /**
