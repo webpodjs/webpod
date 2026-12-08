@@ -223,6 +223,9 @@ const url = await pod.net.expose(5173, preview);
 
 // 直接从宿主页面调用容器内 HTTP 接口
 const resp = await pod.fetch("http://localhost:5173/api/health");
+
+// 撤销该端口的预览：其 URL（包括已打开的预览）返回 503，与未暴露的 Pod 相同；其他端口的预览不受影响
+pod.net.unexpose(5173);
 ```
 
 默认情况下每个预览运行在各自独立的预览源（Preview Origin）上：容器内页面无法访问宿主应用的 DOM、Cookie 或 OPFS 存储，客户端路由看到的也是容器服务的原始路径（详见 [docs/deploy.md](deploy.md) 的“Previews and isolation”一节）。

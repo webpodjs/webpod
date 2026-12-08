@@ -223,6 +223,9 @@ const url = await pod.net.expose(5173, preview);
 
 // Or call the pod's HTTP server directly from your app
 const resp = await pod.fetch("http://localhost:5173/api/health");
+
+// Withdraw that preview: its URL (in open previews too) answers 503, as a pod that is not exposed; other ports' previews stay
+pod.net.unexpose(5173);
 ```
 
 By default, previews run on an isolated preview origin, one per preview, so guest-served pages cannot access your app's DOM, cookies, or OPFS storage, and client-side routers see the paths the guest serves (see [docs/deploy.md](deploy.md), "Previews and isolation").
