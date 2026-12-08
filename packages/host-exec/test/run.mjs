@@ -384,8 +384,17 @@ if (args[0] === "--serve") {
     try {
       // PW_IGNORE_HTTPS_ERRORS=1 behind a TLS-inspecting egress gateway (the internet cases).
       const page = await browser.newPage({ ignoreHTTPSErrors: process.env.PW_IGNORE_HTTPS_ERRORS === "1" });
-      page.on("console", (m) => { if (process.env.DEBUG) console.log("[" + name + "] " + m.text()); });
-      page.on("pageerror", (e) => console.log("[" + name + "] page error: " + e.message));
+      // --net: an AbortError nobody handled (the net Worker's, of a fetch it cancelled: net-abort-body) fails the run;
+      // Chromium reports it as a page error, Firefox and WebKit on the console.
+      const aborts = [];
+      page.on("console", (m) => {
+        if (process.env.DEBUG) console.log("[" + name + "] " + m.text());
+        if (netMode && m.type() === "error" && /AbortError/.test(m.text())) aborts.push(m.text());
+      });
+      page.on("pageerror", (e) => {
+        console.log("[" + name + "] page error: " + e.message);
+        if (netMode && /AbortError/.test(String(e))) aborts.push(String(e));
+      });
       await page.goto(url);
       const results = await resultsOf(page);
       if (results === undefined) {
@@ -429,6 +438,10 @@ if (args[0] === "--serve") {
         continue;
       }
       failed += report(name, expected, results);
+      if (aborts.length) {
+        console.log("FAIL " + name + ": an AbortError the page did not handle: " + aborts.join("; "));
+        failed++;
+      }
       if (dnsServer) failed += dnsChecks(name, results);
       // TRACE=<file>: the binding stubs each case called ("call"), the bindings' missing properties it read ("missing").
       if (process.env.TRACE) {
