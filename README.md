@@ -121,7 +121,6 @@ All documents, including release notes and design documents: [docs/README.md](do
 | `crates/webpod-build` | CLI to convert OCI images into chunked webpod images |
 | `engines/qemu-wasm` | Pluggable QEMU-Wasm emulation engine (GPL-2.0, distributed separately) |
 | `packages/` | TypeScript packages: `@webpodjs/sdk`, `@webpodjs/vite-plugin`, `@webpodjs/react`, `@webpodjs/host-exec`, `@webpodjs/abi`, FS & Net Workers |
-| `edge/cloudflare` | Cloudflare Workers / Durable Objects L4 relay |
 
 Related repositories:
 
@@ -131,6 +130,7 @@ Related repositories:
 | [webpod-examples](https://github.com/webpodjs/webpod-examples) | Complete example apps (`mini-ide`, `agent-sandbox`) and the [webpod.top](https://webpod.top) demo |
 | [webpod-exec](https://github.com/webpodjs/webpod-exec) | `webpodexec.top`, the shared execution origin (Cloudflare Worker) |
 | [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox) | `*.webpodsandbox.top`, the preview origins (Cloudflare Worker) |
+| [webpod-edge](https://github.com/webpodjs/webpod-edge) | The L4 relay and the CORS proxy on Cloudflare (Worker + Durable Objects), with a Deploy to Cloudflare button |
 | [webpod-tools](https://github.com/webpodjs/webpod-tools) | Build recipes of the Wasm tool packages (`@webpodjs/tool-*`) |
 
 ## License

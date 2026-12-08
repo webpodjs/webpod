@@ -61,10 +61,9 @@ Key design documents in `docs/design/`:
 ### Other Directories
 
 - `engines/qemu-wasm`: QEMU-Wasm build scripts, patches, and engine Worker (GPL-2.0).
-- `edge/cloudflare`: Cloudflare Workers + Durable Objects L4 relay.
 - `scripts/`: Release packaging (`scripts/release/`). The Wasm CLI tool recipes and compiler builds are in [webpod-tools](https://github.com/webpodjs/webpod-tools).
 
-In other repositories: the built-in images (`base`, `node`, `node-fast`, `python`) in [webpod-images](https://github.com/webpodjs/webpod-images); the example apps (`mini-ide`, `agent-sandbox`) and webpod.top in [webpod-examples](https://github.com/webpodjs/webpod-examples); the sites webpodexec.top and webpodsandbox.top in [webpod-exec](https://github.com/webpodjs/webpod-exec) and [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox).
+In other repositories: the built-in images (`base`, `node`, `node-fast`, `python`) in [webpod-images](https://github.com/webpodjs/webpod-images); the example apps (`mini-ide`, `agent-sandbox`) and webpod.top in [webpod-examples](https://github.com/webpodjs/webpod-examples); the sites webpodexec.top and webpodsandbox.top in [webpod-exec](https://github.com/webpodjs/webpod-exec) and [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox); the Cloudflare relay and CORS proxy (Worker + Durable Objects) in [webpod-edge](https://github.com/webpodjs/webpod-edge).
 
 ---
 

@@ -7,7 +7,8 @@ import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
-import { type RouteContext, hostShellRoute, routeTopLevel } from "./route.js";
+import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
+import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 import { VERSION } from "../version.js";
 
@@ -85,11 +86,12 @@ export interface HostExecOptions {
    */
   workerUrl?: string;
   /**
-   * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. Default: tree.bin
-   * next to `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node
-   * runs and npm does not.
+   * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from; several, each one's
+   * entries over the ones before (npm's, then an app's: no need to join them in the page). Default: tree.bin next to
+   * `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node runs and npm
+   * does not. An ArrayBuffer is copied once onto a SharedArrayBuffer, which every Worker shares.
    */
-  tree?: SharedArrayBuffer | ArrayBuffer | string;
+  tree?: HostTree | HostTree[];
   /**
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
    * fetching and holding its own copy. Default: node-lib.json next to `workerUrl` (if the page cannot
@@ -191,10 +193,20 @@ export interface HostExecFallback {
 }
 
 /** `pod.hostExec`. */
+/** A read-only tree for host processes (npm-tree.bin's format, packages/host-exec/src/ro-tree.js), or a URL to fetch it from. */
+export type HostTree = SharedArrayBuffer | ArrayBuffer | string;
+
 export interface PodHostExec {
   readonly status: HostExecStatus;
   /** false: processes started from now on run in the guest; running ones are not affected. */
   enabled: boolean;
+  /**
+   * Adds a read-only tree over the ones host processes have (hostExec.tree's, then the ones added before): processes
+   * started once it resolves see its files, its entries over the earlier trees' at the same paths; running ones do
+   * not. `roots`: the paths of it the guest's node shim hands to the host (default: its packages' directories and its
+   * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there).
+   */
+  addTree(tree: HostTree, options?: { roots?: string[] }): Promise<void>;
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
   /**
    * @internal A debugging aid: what each host Worker's memory is, asked of all of them (HostMemReport). Not a
@@ -296,6 +308,8 @@ export interface HostWorker {
    * address (/proc/net's) and the uid to hold it in the guest as.
    */
   listens?: Map<number, { port: number; guest: number | null; address: string; uid: number }>;
+  /** How many of the controller's trees it has (its boot's, its starts'): a start gives it the rest. */
+  trees?: number;
   /** What its process's /proc/<pid> shows (its proc-info): a process's, not a thread's. */
   proc?: { argv?: string[]; env?: Record<string, string>; cwd?: string; start?: number };
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
@@ -487,7 +501,11 @@ export class HostExecController implements HostExecSide {
   /** Who watches the host processes' listens (`listens`, pod.net.on("listen")). */
   readonly #listenWatchers = new Set<(c: PodListenChange) => void>();
   #unixIds = 0;
-  #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
+  /** hostExec.tree's trees (each on a SharedArrayBuffer), once asked for; then what they are, once loaded. */
+  #baseTrees: Promise<SharedArrayBuffer[]> | undefined;
+  #baseLoaded: SharedArrayBuffer[] | null = null;
+  /** The trees addTree added, in order, with their roots for the shim (none: treeRoots). */
+  readonly #added: { buf: SharedArrayBuffer; roots?: string[] }[] = [];
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
   /** Whether host processes can start (a Worker booted with its session): null until known. */
@@ -507,8 +525,16 @@ export class HostExecController implements HostExecSide {
   #offGuest: (() => void) | null = null;
   /** Why the Workers are not this SDK's (#incompatible), once one said. */
   #incompatibleReason: string | null = null;
-  /** Told when `status` changes (an execution origin's mirror of it). */
+  /** Told when `status` changes (an execution origin's mirror of it), and the tool index. */
   readonly #statusListeners = new Set<(s: HostExecStatus) => void>();
+  /** wpm's launchers on PATH (#indexTools), for pod.spawn of a tool; null until read. */
+  #tools: ToolIndex | null = null;
+  /** Launchers read (path -> whether it is one), and the index's reading: under way, and wanted again after it. */
+  readonly #launcherCache = new Map<string, boolean>();
+  /** The guest's directories of PATH: their names, read once. */
+  readonly #guestDirs = new Map<string, Set<string>>();
+  #indexing: Promise<void> | null = null;
+  #indexAgain = false;
 
   private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
     this.#backend = backend;
@@ -624,6 +650,8 @@ export class HostExecController implements HostExecSide {
       if (this.#pids && Atomics.load(new Int32Array(this.#pids), 0) < base) Atomics.store(new Int32Array(this.#pids), 0, base);
     }
     this.#holdListens();
+    // (the guest's directories of PATH, before the launchers' there: known now)
+    void this._indexTools();
     const hostMode = this.#backend.hostMode;
     if (hostMode && !this.#shim) this.#shim = new ShimBridge(this, hostMode);
     if (this.#status.node === "on") {
@@ -689,6 +717,7 @@ export class HostExecController implements HostExecSide {
       this.#watchCa();
     }
     this.#fill();
+    void this._indexTools();
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
       this.#shim ??= new ShimBridge(this, hostMode);
@@ -722,15 +751,161 @@ export class HostExecController implements HostExecSide {
     const shim = this.#shim;
     if (!shim) return;
     const node = this.#enabled && !this.#disposed && this.#hostOk === true;
-    const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
+    const trees = node ? await this.#loadTrees().catch(() => []) : [];
     const s = this.#sessions!;
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    const roots = trees.flatMap((t) => this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath));
+    const sorted = [...new Set(roots)].sort();
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+  }
+
+  async addTree(tree: HostTree, options: { roots?: string[] } = {}): Promise<void> {
+    if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
+    const roots = options.roots;
+    if (roots !== undefined && (!Array.isArray(roots) || roots.some((r) => typeof r !== "string" || !r.startsWith("/")))) throw new WebPodError("EINVAL", "addTree: roots are absolute paths");
+    const buf = await sharedTree(tree);
+    // (after hostExec.tree's: the Workers booted from now on get them in order)
+    await this.#loadTrees().catch(() => {});
+    this.#added.push({ buf, ...(roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {}) });
+    await this.#announce();
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
   get routeContext(): RouteContext | null {
-    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes(), ...(this._noGuest() ? { noGuest: true as const } : {}) } : null;
+    return this.#sessions ? { ...this.#route(), ...(this._noGuest() ? { noGuest: true as const } : {}) } : null;
   }
+
+  /** What routeTopLevel routes the app's spawns with. */
+  #route(): RouteContext {
+    return { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions!.workspace, shares: this._sharePrefixes(), ...(this.#tools ? { tools: this.#tools, path: this.#path() } : {}) };
+  }
+
+  /** PATH of a spawn without one of its own. */
+  #path(): string {
+    return { ...DEFAULT_ENV, ...this.#o.env }.PATH;
+  }
+
+  /**
+   * @internal Reads the tool index again (at the start, once the guest is up, after a process ended: a wpm install
+   * there; pod.tools' changes wait for it): wpm's launchers in the directories of PATH in the workspace and the shares,
+   * and which of their commands the other directories of PATH (the guest's) have. Resolves once it is read.
+   */
+  _indexTools(): Promise<void> {
+    if (this.#indexing) {
+      this.#indexAgain = true;
+      return this.#indexing;
+    }
+    const run = async (): Promise<void> => {
+      do {
+        this.#indexAgain = false;
+        await this.#indexToolsOnce().catch((e) => this.#log("warn", `host-exec: the tool index: ${(e as Error).message}`));
+      } while (this.#indexAgain && !this.#disposed);
+      this.#indexing = null;
+    };
+    return (this.#indexing = run());
+  }
+
+  async #indexToolsOnce(): Promise<void> {
+    if (this.#disposed || !this.#sessions) return;
+    const fs = this.#backend.fs;
+    const roots = [this.#sessions.workspace, ...this._sharePrefixes()];
+    const dirs = [...new Set(this.#path().split(":"))].filter((d) => d.startsWith("/"));
+    const mine = (d: string) => roots.some((r) => inside(d, r));
+    const launchers: Record<string, string[]> = {};
+    await Promise.all(
+      dirs.filter(mine).map(async (dir) => {
+        const entries = await fs.readdir(dir).catch(() => []);
+        const names = await Promise.all(
+          entries.map(async (e) => {
+            if (e.type !== "file" && e.type !== "symlink") return null;
+            const path = `${dir}/${e.name}`;
+            let known = this.#launcherCache.get(path);
+            if (known === undefined) {
+              const text = await fs.readFile(path, "utf8").catch(() => "");
+              this.#launcherCache.set(path, (known = readMarker(text.slice(0, 4096)) !== null));
+            }
+            return known ? e.name : null;
+          }),
+        );
+        const found = names.filter((n): n is string => n !== null);
+        if (found.length) launchers[dir] = found;
+      }),
+    );
+    const commands = new Set(Object.values(launchers).flat());
+    const guest: Record<string, string[]> = {};
+    // A host-only pod's have nothing; a guest that is not up yet, not known. Read once (the image's: they seldom change).
+    if (this._noGuest()) for (const d of dirs.filter((x) => !mine(x))) guest[d] = [];
+    else if (!this.#guestBooting())
+      await Promise.all(
+        dirs
+          .filter((d) => !mine(d))
+          .map(async (dir) => {
+            let names = this.#guestDirs.get(dir);
+            if (!names) {
+              const entries = await fs.readdir(dir).then(
+                (list) => list,
+                (e: unknown) => (["ENOENT", "ENOTDIR"].includes((e as { code?: string })?.code ?? "") ? [] : null),
+              );
+              if (!entries) return;
+              this.#guestDirs.set(dir, (names = new Set(entries.map((e) => e.name))));
+            }
+            guest[dir] = [...commands].filter((c) => names.has(c));
+          }),
+      );
+    const index = { launchers, guest };
+    if (JSON.stringify(index) === JSON.stringify(this.#tools)) return;
+    this.#tools = index;
+    this.#statusListeners.forEach((l) => l(this.status));
+  }
+
+  /**
+   * @internal What the launcher `launcher` runs for args (wpm's plan, host-exec's tools/resolve.js), on host-exec's WASI
+   * runner: its module, argv, environment and memory, as host-exec's spawn-route.js wasiLauncher has it for a host
+   * process's child; null where its runner would do something else (a package to download first, a node program, an
+   * argument the manifest sends to the guest, a need the runner has not), or the module is outside what host processes
+   * see: the launcher runs then as the node script it is, on the host.
+   */
+  async _toolPlan(launcher: string, args: string[], env: Record<string, string>, cwd: string): Promise<{ module: string; argv: string[]; env: Record<string, string>; memoryMB?: number; what?: string } | null> {
+    if (env.WEBPOD_WASI === "0") return null;
+    const fs = this.#backend.fs;
+    // Its real path: what the marker's package directory is relative to.
+    let real = launcher;
+    for (let i = 0; i < 8; i++) {
+      const st = await fs.lstat(real).catch(() => null);
+      if (st?.type !== "symlink") break;
+      const to = await fs.readlink(real);
+      real = to.startsWith("/") ? to : `${real.slice(0, real.lastIndexOf("/"))}/${to}`;
+    }
+    // resolveTool reads synchronously: it runs again with what the last run asked for and had not got, until it has all.
+    const texts = new Map<string, string | null>(), exists = new Map<string, boolean>();
+    let plan: ToolPlan | null = null;
+    for (let round = 0; round < 16; round++) {
+      const wantText: string[] = [], wantExists: string[] = [];
+      plan = (resolveTool as unknown as ResolveTool)(
+        { launcher: real, args, env, cwd },
+        {
+          text: (p: string) => (texts.has(p) ? texts.get(p)! : (wantText.push(p), null)),
+          exists: (p: string) => (exists.has(p) ? exists.get(p)! : (wantExists.push(p), false)),
+        },
+      );
+      if (!wantText.length && !wantExists.length) break;
+      await Promise.all([
+        ...wantText.map(async (p) => texts.set(p, await fs.readFile(p, "utf8").catch(() => null))),
+        ...wantExists.map(async (p) => exists.set(p, await fs.stat(p).then(() => true, () => false))),
+      ]);
+      plan = null;
+    }
+    const can = plan?.abi ? RUNNER_NEEDS[plan.abi] : undefined;
+    if (!plan || plan.error || plan.missing || plan.guest || !can || !plan.pkg || !plan.file || !plan.argv) return null;
+    if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
+    const file = plan.file, roots = [this.#sessions!.workspace, ...this._sharePrefixes()];
+    if (!roots.some((r) => inside(file, r))) return null;
+    const marker = readMarker(texts.get(real) ?? "");
+    const what = `${marker?.command ?? launcher} (${plan.pkg.name}@${plan.pkg.version})`;
+    // (WEBPOD_WASIX_RUN: wpm's runner's, not the program's)
+    const { WEBPOD_WASIX_RUN: _, ...own } = env;
+    return { module: file, argv: plan.argv, env: { ...own, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
+  }
+
 
   get status(): HostExecStatus {
     return { ...this.#status, runners: [...this.#status.runners] };
@@ -767,7 +942,7 @@ export class HostExecController implements HostExecSide {
   /** Starts `req` as a host process, or returns null: it runs in the guest. */
   spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
-    const route = routeTopLevel(req, { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
+    const route = routeTopLevel(req, this.#route());
     if (!route && this._noGuest()) {
       // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
       const shell = hostShellRoute(req, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
@@ -780,7 +955,7 @@ export class HostExecController implements HostExecSide {
       this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }
-    return new HostProcess(this, req, route.argv, route.cwd);
+    return new HostProcess(this, req, route.argv, route.cwd, route.tool);
   }
 
   /** @internal `status` changed (an execution origin's mirror); returns the unsubscribe. */
@@ -901,10 +1076,14 @@ export class HostExecController implements HostExecSide {
    * @internal What a start to `w` carries besides its process: rootFiles (the pod's CA), when there are some; the wasm
    * Modules compiled since it booted (wasmModules), which a Worker of the pool booted ahead has not got.
    */
-  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module> } {
+  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: SharedArrayBuffer[] } {
     const fresh = Object.keys(this.#wasmModules).filter((k) => !w.modules?.has(k));
     for (const k of fresh) (w.modules ??= new Set()).add(k);
-    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}) };
+    // The trees added since it booted (a pool's Worker).
+    const trees = [...(this.#baseLoaded ?? []), ...this.#added.map((a) => a.buf)];
+    const more = trees.slice(w.trees ?? trees.length);
+    w.trees = trees.length;
+    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more } : {}) };
   }
 
   /** @internal The pod's CA variables, for a host process's environment (its own win). */
@@ -974,9 +1153,9 @@ export class HostExecController implements HostExecSide {
     return this.#execPath;
   }
 
-  /** @internal The read-only tree, if any. */
-  _tree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
-    return this.#loadTree();
+  /** @internal The read-only trees, in their order (a later one's entries over an earlier one's). */
+  _trees(): Promise<SharedArrayBuffer[]> {
+    return this.#loadTrees();
   }
 
   /** @internal */
@@ -1020,6 +1199,17 @@ export class HostExecController implements HostExecSide {
   /** @internal */
   _unregister(pid: number): void {
     this.#table.delete(pid);
+    // (what it did may be a wpm install: its launchers)
+    if (this.#tools) void this._indexTools();
+  }
+
+  /**
+   * @internal Once the tool index read since the last process ended is in (a second at most): a top-level process's exit
+   * waits for it, so that a spawn after a wpm install that exited finds its launchers.
+   */
+  _toolsRead(): Promise<void> {
+    const reading = this.#indexing;
+    return reading ? Promise.race([reading, new Promise<void>((r) => setTimeout(r, 1000))]) : Promise.resolve();
   }
 
   /**
@@ -1269,10 +1459,10 @@ export class HostExecController implements HostExecSide {
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
     let all: HostSession[];
-    let tree: SharedArrayBuffer | ArrayBuffer | undefined;
+    let trees: SharedArrayBuffer[];
     let sources: SharedArrayBuffer | undefined;
     try {
-      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), wasi ? undefined : this.#loadSources()]);
+      [all, trees, sources] = await Promise.all([Promise.all(opened), this.#loadTrees(), wasi ? undefined : this.#loadSources()]);
     } catch (e) {
       for (const p of opened) void p.then((s) => s.close(), () => {});
       throw e;
@@ -1285,7 +1475,7 @@ export class HostExecController implements HostExecSide {
     const url = wasi ? wasiWorkerUrl(this.#o.workerUrl!) : this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
-    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false, trees: trees.length };
     if (wasi) rec.stop = new Int32Array(new SharedArrayBuffer(4));
     // (the Modules its boot hands over: a start gives it the ones compiled after, _startFields)
     rec.modules = new Set(Object.keys(this.#wasmModules));
@@ -1350,7 +1540,9 @@ export class HostExecController implements HostExecSide {
         proc: true,
         boot: this.#bootAt,
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
-        ...(tree ? { tree } : {}),
+        // npm's tree, and the trees over it (more of hostExec.tree's, addTree's)
+        ...(trees.length ? { tree: trees[0] } : {}),
+        ...(trees.length > 1 ? { trees: trees.slice(1) } : {}),
         ...(sources ? { sources } : {}),
         ...(netPort ? { net: netPort } : {}),
         // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
@@ -1416,25 +1608,32 @@ export class HostExecController implements HostExecSide {
     return p;
   }
 
-  #loadTree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
+  /** Every tree, hostExec.tree's (loaded once, each on a SharedArrayBuffer: one copy for every Worker) and then addTree's. */
+  async #loadTrees(): Promise<SharedArrayBuffer[]> {
+    this.#baseTrees ??= this.#loadBaseTrees().then((b) => (this.#baseLoaded = b));
+    const base = await this.#baseTrees;
+    return [...base, ...this.#added.map((a) => a.buf)];
+  }
+
+  #loadBaseTrees(): Promise<SharedArrayBuffer[]> {
     const t = this.#o.tree;
-    if (t !== undefined && typeof t !== "string") return Promise.resolve(t);
     if (t === undefined) {
       // The default: tree.bin next to the Worker, if there is one.
       let url: string;
       try {
         url = new URL("tree.bin", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
       } catch {
-        return Promise.resolve(undefined);
+        return Promise.resolve([]);
       }
-      this.#tree ??= fetchShared(url, "tree").catch((e) => {
-        this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
-        return undefined;
-      });
-      return this.#tree;
+      return fetchShared(url, "tree").then(
+        (b) => [b],
+        (e) => {
+          this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
+          return [];
+        },
+      );
     }
-    this.#tree ??= fetchShared(t, "tree");
-    return this.#tree;
+    return Promise.all((Array.isArray(t) ? t : [t]).map(sharedTree));
   }
 
   /**
@@ -2345,6 +2544,25 @@ export function versionMismatch(what: string, version: unknown, protocol?: unkno
   return `${what} is ${version}, not the SDK's ${sdk}`;
 }
 
+/** host-exec's tools/resolve.js resolveTool's plan, what _toolPlan takes of it. */
+interface ToolPlan {
+  pkg: { name: string; version: string; dir: string } | null;
+  abi: string | null;
+  file: string | null;
+  argv: string[] | null;
+  env: Record<string, string> | null;
+  needs: Record<string, boolean>;
+  guest: string | null;
+  memoryMB: number;
+  missing: unknown;
+  error: unknown;
+}
+type ResolveTool = (req: { launcher: string; args: string[]; env: Record<string, string>; cwd: string }, fs: { text(path: string): string | null; exists(path: string): boolean }) => ToolPlan;
+
+const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+/** What host-exec's WASI runner gives a tool's program, by its abi (host-exec's spawn-route.js RUNNER_NEEDS). */
+const RUNNER_NEEDS: Record<string, Set<string>> = { wasip1: new Set(["stdin"]), "wasix-lite": new Set(["stdin", "spawn", "net", "threads"]) };
+
 /** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
 function wasiWorkerUrl(workerUrl: string): string {
   try {
@@ -2380,13 +2598,47 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
 }
 
 /** One copy of a resource that every process reads. */
+/**
+ * A URL's bytes on a SharedArrayBuffer. With a Content-Length (and no Content-Encoding, which the length would be the
+ * encoded one of) the body is read into one of that size as it comes: no second copy of a big tree meanwhile.
+ */
 async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
   const r = await fetch(url);
   if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
-  const bytes = new Uint8Array(await r.arrayBuffer());
+  const length = Number(r.headers.get("content-length") ?? NaN);
+  const encoded = (r.headers.get("content-encoding") ?? "identity") !== "identity";
+  if (r.body && Number.isSafeInteger(length) && length > 0 && !encoded) {
+    const sab = new SharedArrayBuffer(length), out = new Uint8Array(sab);
+    const reader = r.body.getReader();
+    let at = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (at + value.length > length) {
+        await reader.cancel().catch(() => {});
+        throw new WebPodError("EIO", `host-exec ${what} ${url}: more than its Content-Length (${length} bytes)`);
+      }
+      out.set(value, at);
+      at += value.length;
+    }
+    if (at !== length) throw new WebPodError("EIO", `host-exec ${what} ${url}: ${at} of its ${length} bytes`);
+    return sab;
+  }
+  return toShared(new Uint8Array(await r.arrayBuffer()));
+}
+
+function toShared(bytes: Uint8Array): SharedArrayBuffer {
   const sab = new SharedArrayBuffer(bytes.length);
   new Uint8Array(sab).set(bytes);
   return sab;
+}
+
+/** A tree on a SharedArrayBuffer: a URL fetched, an ArrayBuffer copied once (each Worker would get a copy of its own). */
+function sharedTree(t: HostTree): Promise<SharedArrayBuffer> {
+  if (typeof t === "string") return fetchShared(t, "tree");
+  if (typeof SharedArrayBuffer === "function" && t instanceof SharedArrayBuffer) return Promise.resolve(t);
+  if (t instanceof ArrayBuffer) return Promise.resolve(toShared(new Uint8Array(t)));
+  return Promise.reject(new WebPodError("EINVAL", "a tree is a SharedArrayBuffer, an ArrayBuffer or a URL"));
 }
 
 const WEBCRYPTO_OPS = new Set(["importKey", "exportKey", "generateKey", "sign", "verify", "encrypt", "decrypt", "deriveBits"]);
@@ -2545,11 +2797,14 @@ class HostProcess implements BackendProcess {
   #guestStdin: WritableStreamDefaultWriter<Uint8Array> | null = null;
   #stdinClosed = false;
   #slot = false;
+  /** The wpm launcher it runs (TopRoute.tool): its program on the WASI runner where it can be, else `argv` (host node). */
+  readonly #tool: string | undefined;
 
-  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string) {
+  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string) {
     this.#c = c;
     this.#req = req;
     this.#argv = argv;
+    this.#tool = tool;
     this.#pidValue = c._pid();
     this.pid = Promise.resolve(this.#pidValue);
     const o = c._options();
@@ -2574,7 +2829,10 @@ class HostProcess implements BackendProcess {
       await c._acquire();
       this.#slot = true;
       if (this.#state !== "starting") return this.#end();
-      const w = await c._worker();
+      // A tool's program on the WASI runner (none: its launcher on host node).
+      const wasm = this.#tool ? await c._toolPlan(this.#tool, this.#req.args, env, cwd).catch(() => null) : null;
+      if (this.#state !== "starting") return this.#end();
+      const w = wasm ? await c._wasiWorker() : await c._worker();
       if (this.#state !== "starting") {
         c._retire(w);
         return this.#end();
@@ -2584,10 +2842,11 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
+      const program = wasm ? { argv: wasm.argv, env: wasm.env, wasm: wasm.module, ...(wasm.memoryMB ? { memoryMB: wasm.memoryMB, what: wasm.what } : {}) } : { argv: this.#argv, env };
       // (the pod's CA variables it has not got, as the guest's processes have them from the agent; its files)
       const ca = c._caEnv(), own = { ...o.env, ...this.#req.env };
-      for (const k of Object.keys(ca)) if (!(k in own)) env[k] = ca[k];
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._startFields(w) });
+      for (const k of Object.keys(ca)) if (!(k in own) && !(wasm && k in wasm.env)) program.env[k] = ca[k];
+      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._startFields(w) });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
       if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);
@@ -2663,7 +2922,7 @@ class HostProcess implements BackendProcess {
     for (const o of this.#out) o.end();
     this.#writer.close();
     this.#c._unregister(this.#pidValue);
-    this.#resolveExit(status);
+    void this.#c._toolsRead().then(() => this.#resolveExit(status));
   }
 
   /** The host side of the process is over: its Worker, session, slot and children. */

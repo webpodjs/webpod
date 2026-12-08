@@ -1,6 +1,6 @@
 # webpod relay protocol v1
 
-Status: **v1**, implemented by `crates/webpod-relay-proto` (codec, no I/O), `crates/webpod-relay` (self-hosted, tokio) and the Cloudflare relay (Worker + Durable Object, `edge/cloudflare`). The browser side is a `Relay` route in webpod-net (`crates/webpod-net/src/web/relay.rs`): the gateway terminates the guest's TCP and UDP and carries the byte streams, not IP packets, over one WebSocket.
+Status: **v1**, implemented by `crates/webpod-relay-proto` (codec, no I/O), `crates/webpod-relay` (self-hosted, tokio) and the Cloudflare relay (Worker + Durable Object, [webpod-edge](https://github.com/webpodjs/webpod-edge)). The browser side is a `Relay` route in webpod-net (`crates/webpod-net/src/web/relay.rs`): the gateway terminates the guest's TCP and UDP and carries the byte streams, not IP packets, over one WebSocket.
 
 Why L4 and not L2 (c2w-net style Ethernet over WebSocket): the relay needs no TCP/IP stack (cheap on Cloudflare, where CPU time is billed), the browser already terminates TCP in smoltcp, overhead per byte is a few header bytes instead of Ethernet+IP+TCP, and destination policy (SSRF) is enforced on names and ports the relay understands.
 
@@ -134,4 +134,4 @@ Audit log: one JSON line per stream when it ends: time, tenant, session, stream 
 | DNS | system resolver | DoH (`cloudflare-dns.com`) |
 | inbound | not implemented (feature bit 1 reserved) | no |
 | scaling | one process | one Durable Object per session (`newUniqueId`), so sessions spread over the network; WebSocket Hibernation API (auth state in the socket attachment) lets idle sessions without open streams be evicted |
-| code | `crates/webpod-relay` | `edge/cloudflare` (JavaScript, tested in workerd via Miniflare) |
+| code | `crates/webpod-relay` | [webpod-edge](https://github.com/webpodjs/webpod-edge) (JavaScript, tested in workerd via Miniflare) |

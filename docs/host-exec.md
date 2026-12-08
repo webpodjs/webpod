@@ -20,7 +20,7 @@ A **host process** is one dedicated Worker running Node's own JavaScript library
 
 Host processes start in two ways:
 
-- **From the app**: `pod.spawn` and `pod.exec` of `node`, `npm` or `npx`, with a cwd under `/workspace` (the default) or a host share. The process's `runner` says `"host"` or `"guest"`.
+- **From the app**: `pod.spawn` and `pod.exec` of `node`, `npm` or `npx`, with a cwd under `/workspace` (the default) or a host share. The process's `runner` says `"host"` or `"guest"`. So do those of a tool's command (`docs/tools.md`): where `PATH` (the spawn's `env`'s, else `hostExec.env`'s, else the images') leads to a wpm launcher in the workspace or a share before any program of the guest's of that name, the launcher's program runs on a light WASI Worker, as a host process's child would (the project's `.webpod/tools.json`, the manifest's `argv0`, `args`, `env`, `cwd` and memory), and what its runner would do otherwise (download a package registered with `pod.tools.register` first, a node program, an argument the manifest sends to the guest) runs the launcher as a host node process; a directory of `PATH` the SDK does not know (one of the guest's before the guest is up, a relative one) leaves the command to the guest. The SDK reads the launchers on `PATH` ahead (at the start, and again when a host process ended: a `wpm install` that exited, `pod.tools.install`'s, is seen by the next spawn).
 - **From the guest**, with an image that has host mode (`node-fast`, below): a `node` started there (a terminal, an npm script, a `#!/usr/bin/env node` bin) runs on the host through the image's node shim, with its terminal, stdin, signals and exit code passed through.
 
 The read-only tree also has a few of the image's own files, those that tell a program which platform it is on, so that it takes what it would in the guest: `/etc/alpine-release`, `/etc/os-release` (a link to `/usr/lib/os-release`, as in the image) and the names of the image's OpenSSL libraries in `/usr/lib` (`libssl.so.3`, `libcrypto.so.3`). node-gyp-build 4.x asks `/etc/alpine-release` which libc a prebuild is for (without it host processes took glibc's), prisma `/etc/os-release` and those names for its binary target (it took Debian's, `debian-openssl-1.1.x`, with a warning that it found no OpenSSL). The libraries are the guest's: their names are links to `/.webpod/guest-only/...`, which is not there, so opening one fails with ENOENT (host processes have no use for them). In the guest they are regular files: a program that lists `/usr/lib` and then stats or opens each name without taking ENOENT (a scan of its own, `fs.cpSync("/usr/lib",...)`) throws on the host where it does not in the guest. These files are generated from the image (`packages/host-exec/src/guest-files.js` by `scripts/guest-files.mjs`), and the build fails when `node-version.json` names another one (and webpod-images' release when its `node-fast/source` or `node/source` is not `node-version.json`'s, `check-sources.mjs`): a new image needs them generated again.
@@ -123,7 +123,7 @@ const pod = await Pod.boot({
 |---|---|
 | `node` | `true`: `node`, `npm` and `npx` run on the host (default false) |
 | `workerUrl` | `@webpodjs/host-exec`'s `dist/worker.js`: required with `node` in the app's page; in an execution origin, its `host-exec/worker.js` by default |
-| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
+| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer`, or several, each one's entries over the ones before (default: `tree.bin` next to the Worker, if there is one); more with `pod.hostExec.addTree` (below) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
 | `wasiPool` | wasi Workers booted ahead for the next wasm programs (a wasm git, ripgrep), once one ran (a pod that runs none boots none): one kind for a program's process and one for a WASIX program's wasm thread, so that a wasix-lite program finds both; each saves its program a Worker's start (80 to 100 ms each with a pod's guest running; `git --version` from a host process: a median of 145 ms without, 112 ms with one, 85 to 98 ms with 2, Chromium). Each idle one counts as 8 MB of what `memoryBudgetMB` leaves (default 1; with `pool: 0`, 0) |
@@ -152,6 +152,20 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 - **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, ...), a `pty`, a `user`, a cwd outside `/workspace` and the shares, or `WEBPOD_NODE: "guest"` in its `env`.
 - **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an API not there yet): with nothing visible done yet (no output, file change, child or socket) it runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with exit code 70 and `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)` on stderr (`rerun: false`).
+
+**More read-only trees** (an app's own files for host processes, such as a server package that is not in the workspace): `pod.hostExec.addTree(tree, { roots? })`, with a tree in `tree.bin`'s format (`packages/host-exec/src/ro-tree.js`; `packages/host-exec/test/npm-tree.mjs` makes one). The tree is an `ArrayBuffer`, a `SharedArrayBuffer`, or a URL that is fetched where the pod runs (in an execution origin, there).
+
+- Processes started once it resolves see its files over the trees before it: `hostExec.tree`'s, then the trees added earlier. Where two trees have the same path, the later one's entry wins; their directories are merged. Running processes do not see it.
+- `roots` are the paths of the tree that a `node` started in the guest is handed to the host for (`HostExecInfo`). By default these are the tree's packages' directories and its files' directories, as for npm's tree.
+- Each tree is kept once, on a `SharedArrayBuffer` that every Worker shares. An `ArrayBuffer` is copied once onto one (in an execution origin it is transferred there first, not copied). A URL with a `Content-Length` is read into one as it downloads.
+- `hostExec.tree` takes several trees too (`[npmTree, serverTree]`), so the page does not have to join them.
+
+```js
+const pod = await bootPod({ hostExec: { node: true } });
+// the IDE's server, fetched while the pod and the page load
+await pod.hostExec.addTree("https://cdn.example.com/webcode/server-1.0.0.tree.bin", { roots: ["/opt/webcode"] });
+const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
+```
 
 ### Before the guest is up
 

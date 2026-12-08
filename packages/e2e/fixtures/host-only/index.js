@@ -46,6 +46,19 @@ async function run() {
     const child = await pod.exec("node", ["-e", "require('child_process').spawn('git', ['status']).on('error', (e) => console.log(e.code))"]);
     out.child = child.stdout.trim();
     out.git = await pod.exec("git", ["status"]).then(() => "ran", (e) => e.code + ": " + e.message);
+    // A tool's command, its launcher in $HOME/.webpod/bin as wpm writes it (wprobe, a WASI preview1 test program): its
+    // program on the WASI runner. Written by the page: the launchers are read again once a process ended (wpm's).
+    const { wprobeTool } = await import("/host-exec/test/fixtures/wprobe/wprobe.js");
+    for (const [p, data] of Object.entries(wprobeTool())) {
+      await pod.fs.mkdir("/root/" + p.slice(0, p.lastIndexOf("/")), { recursive: true });
+      await pod.fs.writeFile("/root/" + p, data, { mode: 0o755 });
+    }
+    await pod.exec("node", ["-e", ""]);
+    const probe = pod.spawn("probe", ["args", "a", "b c"]);
+    out.tool = { runner: probe.runner, stdout: await new Response(probe.stdout).text(), code: (await probe.exit).code };
+    out.toolPwd = (await pod.exec("probe", ["pwd"], { cwd: "/tmp" })).stdout;
+    // (PWD: the WASI runner's plan sets it; the launcher as a node script would not)
+    out.toolEnv = (await pod.exec("probe", ["env", "PWD"])).stdout;
     out.etc = await pod.fs.readFile("/etc/hosts").then(() => "read", (e) => e.code);
     out.home = (await pod.exec("node", ["-e", "require('fs').writeFileSync(require('os').homedir() + '/.x', 'h'); console.log(require('fs').readFileSync('/root/.x', 'utf8'))"])).stdout.trim();
     out.homeFromPage = await pod.fs.readFile("/root/.x", "utf8").catch((e) => e.code);

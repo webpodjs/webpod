@@ -20,7 +20,7 @@
 
 宿主进程有两种启动方式：
 
-- **从应用启动**：对 `node`、`npm` 或 `npx` 调用 `pod.spawn` 和 `pod.exec`，cwd 位于 `/workspace` 之下（默认）或某个宿主共享中。进程的 `runner` 为 `"host"` 或 `"guest"`。
+- **从应用启动**：对 `node`、`npm` 或 `npx` 调用 `pod.spawn` 和 `pod.exec`，cwd 位于 `/workspace` 之下（默认）或某个宿主共享中。进程的 `runner` 为 `"host"` 或 `"guest"`。工具的命令（`docs/tools.md`）也是如此：若 `PATH`（该次 spawn 的 `env` 中的，否则 `hostExec.env` 中的，否则镜像的）在找到客户机中同名程序之前先找到位于工作区或某个共享中的 wpm 启动器，则该启动器的程序运行在轻量 WASI Worker 上，与宿主进程的子进程相同（项目的 `.webpod/tools.json`、清单的 `argv0`、`args`、`env`、`cwd` 与内存）；启动器的运行器原本会做的其他事情（先下载用 `pod.tools.register` 登记的包、node 程序、清单要求交给客户机的参数）则以宿主 node 进程运行该启动器；SDK 不了解的 `PATH` 目录（客户机就绪前客户机的目录、相对路径）会让该命令交给客户机。SDK 预先读取 `PATH` 上的启动器（启动时，以及每当有宿主进程结束时再次读取：已退出的 `wpm install`，包括 `pod.tools.install` 的，会被下一次 spawn 看到）。
 - **从客户机启动**，使用带宿主模式的镜像（`node-fast`，见下文）：在那里启动的 `node`（终端、npm 脚本、`#!/usr/bin/env node` 的可执行文件）通过镜像的 node shim 在宿主上运行，其终端、stdin、信号和退出码都会被转发。
 
 只读树中还有少量镜像自己的文件，即那些告诉程序它运行在什么平台上的文件，使程序做出与在客户机中相同的选择：`/etc/alpine-release`、`/etc/os-release`（指向 `/usr/lib/os-release` 的链接，与镜像中相同）以及 `/usr/lib` 中镜像 OpenSSL 库的名称（`libssl.so.3`、`libcrypto.so.3`）。node-gyp-build 4.x 通过 `/etc/alpine-release` 判断预构建针对哪个 libc（没有它时宿主进程会选 glibc 的），prisma 通过 `/etc/os-release` 和这些名称确定其二进制目标（它曾选择 Debian 的 `debian-openssl-1.1.x`，并警告找不到 OpenSSL）。这些库属于客户机：它们的名称是指向 `/.webpod/guest-only/...` 的链接，而该路径并不存在，因此打开其中任何一个都会以 ENOENT 失败（宿主进程用不到它们）。在客户机中它们是普通文件：列出 `/usr/lib` 后对每个名称执行 stat 或 open、且不接受 ENOENT 的程序（自己实现的扫描、`fs.cpSync("/usr/lib",...)`）在宿主上会抛出异常，而在客户机中不会。这些文件由镜像生成（由 `scripts/guest-files.mjs` 生成 `packages/host-exec/src/guest-files.js`），当 `node-version.json` 指定了另一个镜像时构建会失败（当 webpod-images 的 `node-fast/source` 或 `node/source` 不是 `node-version.json` 中的镜像时，其发布也会失败，见 `check-sources.mjs`）：新镜像需要重新生成它们。
@@ -123,7 +123,7 @@ const pod = await Pod.boot({
 |---|---|
 | `node` | `true`：`node`、`npm` 和 `npx` 在宿主上运行（默认 false） |
 | `workerUrl` | `@webpodjs/host-exec` 的 `dist/worker.js`：在应用页面中使用 `node` 时必填；在执行源中默认为其 `host-exec/worker.js` |
-| `tree` | `/` 处的 npm 只读树：URL 或 `ArrayBuffer`（默认：Worker 旁边的 `tree.bin`，如果有的话） |
+| `tree` | `/` 处的 npm 只读树：URL 或 `ArrayBuffer`，也可以是多棵，后面的条目覆盖前面的（默认：Worker 旁边的 `tree.bin`，如果有的话）；之后还可以用 `pod.hostExec.addTree` 添加（见下文） |
 | `sources` | Node 的 lib，获取一次并由各 Worker 共享（默认：Worker 旁边的 `node-lib.json`） |
 | `pool` | 为后续进程预先启动的 Worker 数（默认 1） |
 | `wasiPool` | 为后续 wasm 程序（wasm 版 git、ripgrep）预先启动的 wasi Worker 数，在第一个 wasm 程序运行之后才开始（从不运行 wasm 程序的 Pod 不会启动任何一个）：程序的进程与 WASIX 程序的 wasm 线程各有一种，使 wasix-lite 程序两者都能取到；每个都为其程序省去一次 Worker 启动（客户机运行时每次 80 至 100 毫秒；宿主进程中的 `git --version`：Chromium 上不预启动时中位数 145 毫秒，1 个时 112 毫秒，2 个时 85 至 98 毫秒）。每个空闲的按 8 MB 计入 `memoryBudgetMB` 的剩余量（默认 1；`pool: 0` 时为 0） |
@@ -152,6 +152,20 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 - **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--inspect*`、`--prof`、`--cpu-prof`、`--jitless` 等）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。
 - **在运行时**，当它做了宿主模式无法完成的事（没有 wasm 构建的原生插件、尚未实现的 API）：如果尚未产生任何可见效果（没有输出、文件修改、子进程或套接字），它就在客户机中从头重新运行，并重放 stdin（`rerun: true`）；否则它以退出码 70 结束，并在 stderr 上输出 `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)`（`rerun: false`）。
+
+**更多只读树**（应用自己给宿主进程用的文件，例如不在工作区中的服务端包）：`pod.hostExec.addTree(tree, { roots? })`，树的格式与 `tree.bin` 相同（`packages/host-exec/src/ro-tree.js`；可以用 `packages/host-exec/test/npm-tree.mjs` 生成）。树可以是 `ArrayBuffer`、`SharedArrayBuffer`，或者一个 URL，在 pod 运行的地方获取（使用执行源时在执行源中获取）。
+
+- 它 resolve 之后启动的进程能看到它的文件，叠加在之前的树之上：先是 `hostExec.tree` 的，再是之前添加的。两棵树有相同路径时以后加的为准，目录取并集。已在运行的进程看不到它。
+- `roots` 是客户机中启动的 `node` 会交给宿主运行的那些树内路径（`HostExecInfo`）。默认是树中各个包的目录以及各文件所在的目录，与 npm 树相同。
+- 每棵树只保存一份，放在所有 Worker 共享的 `SharedArrayBuffer` 上。`ArrayBuffer` 会被复制一次到这样的缓冲区上（使用执行源时先转移到执行源，不复制）。带 `Content-Length` 的 URL 会边下载边写入。
+- `hostExec.tree` 也可以是多棵树（`[npmTree, serverTree]`），页面无需先把它们拼接起来。
+
+```js
+const pod = await bootPod({ hostExec: { node: true } });
+// IDE 的服务端，与 pod 和页面并行下载
+await pod.hostExec.addTree("https://cdn.example.com/webcode/server-1.0.0.tree.bin", { roots: ["/opt/webcode"] });
+const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
+```
 
 ### 客户机就绪之前
 
