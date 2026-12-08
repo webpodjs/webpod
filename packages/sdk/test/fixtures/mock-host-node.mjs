@@ -208,6 +208,17 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
+    // /proc (host-exec's src/proc-vfs.js): its proc-info as a Worker posts it at its start (x[0]: a cwd of its own, as
+    // after a chdir), and a read that blocks on ctl for the controller's answer (pid "self": this process's)
+    else if (op === "procInfo") parentPort.postMessage({ type: "proc-info", argv: m.argv, env: m.env, cwd: x[0] ?? m.cwd, start: 1000 });
+    else if (op === "proc") {
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "proc", ...x[0], ...(x[0].pid === "self" ? { pid: myPid } : {}) });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    }
     else if (op === "guestWhich") {
       const ctl = new Int32Array(boot.ctl, 0, 2);
       Atomics.store(ctl, 0, 0);

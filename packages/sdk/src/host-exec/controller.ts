@@ -6,7 +6,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 
@@ -277,8 +277,10 @@ export interface HostWorker {
   readonly ctl: SharedArrayBuffer;
   /** Its host socket on the net Worker, if any. */
   netId?: string;
-  /** Its listens: req -> port on the net Worker, and the agent's req. */
-  listens?: Map<number, { port: number; guest: number | null }>;
+  /** Its listens: req -> port on the net Worker, the agent's req, and the address (/proc/net's). */
+  listens?: Map<number, { port: number; guest: number | null; address: string }>;
+  /** What its process's /proc/<pid> shows (its proc-info): a process's, not a thread's. */
+  proc?: { argv?: string[]; env?: Record<string, string>; cwd?: string; start?: number };
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
   report?: (m: WorkerToPage) => void;
   /** The signals its program has handlers for (its "signals", a child's too: another process's kill reaches them). */
@@ -409,6 +411,8 @@ export class HostExecController implements HostExecSide {
    * reports.
    */
   readonly #syncKills = new Map<number, (signal: string) => boolean>();
+  /** When this controller started (epoch ms): host processes' uptime and start times count from it (BootMessage.boot). */
+  readonly #bootAt = Date.now();
   /** The first host pid (hostPidBase): any pid below is the guest's. */
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
@@ -1136,8 +1140,10 @@ export class HostExecController implements HostExecSide {
         ctl: rec.ctl,
         pids: this.#pids,
         cpus: this.#cpus,
-        // It answers reserve.
+        // It answers reserve, and proc.
         memory: true,
+        proc: true,
+        boot: this.#bootAt,
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
@@ -1275,6 +1281,11 @@ export class HostExecController implements HostExecSide {
         return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
       case "reserve":
         return this.#reserve(rec, m.mb, m.what ?? "a host process");
+      case "proc-info":
+        rec.proc = { ...rec.proc, ...(m.argv ? { argv: m.argv } : {}), ...(m.env ? { env: m.env } : {}), ...(m.cwd !== undefined ? { cwd: m.cwd } : {}), ...(m.start !== undefined ? { start: m.start } : {}) };
+        return;
+      case "proc":
+        return void (writeCtl(rec.ctl, this.#procQuery(m)) || writeCtl(rec.ctl, {}));
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         (rec.modules ??= new Set()).add(m.key);
@@ -1407,8 +1418,32 @@ export class HostExecController implements HostExecSide {
       return { error: -ENOTSUP };
     }
     const req = ++this.#listenReqs;
-    (rec.listens ??= new Map()).set(req, { port, guest: held });
+    (rec.listens ??= new Map()).set(req, { port, guest: held, address: m.address });
     return { port, req };
+  }
+
+  /**
+   * A read of a host process's /proc (host-exec's src/proc-vfs.js): the processes that reported their proc-info (not
+   * threads, not the guest's), one of them, or the listening sockets of every Worker (a thread's are its process's),
+   * each with an inode of its own (its listen's req).
+   */
+  #procQuery(m: Extract<WorkerToPage, { type: "proc" }>): ProcResult {
+    const procs = [...this.#workers].filter((w) => !w.dead && w.proc && w.tid === undefined && w.pid !== undefined);
+    if (m.op === "pids") return { pids: procs.map((w) => w.pid!) };
+    if (m.op === "get") {
+      const w = procs.find((x) => x.pid === m.pid);
+      if (!w) return {};
+      const p = w.proc!, o = this.#o;
+      const proc: ProcEntry = { pid: w.pid!, ppid: w.ppid ?? 1, uid: w.identity?.uid ?? o.uid ?? 0, gid: w.identity?.gid ?? o.gid ?? 0, argv: p.argv ?? [], env: p.env ?? {}, cwd: p.cwd ?? "/", ...(p.start !== undefined ? { start: p.start } : {}) };
+      return { proc };
+    }
+    const sockets = [];
+    for (const w of this.#workers) {
+      if (w.dead || !w.listens) continue;
+      const pid = w.pid ?? w.root?.pid ?? 0, uid = w.identity?.uid ?? this.#o.uid ?? 0;
+      for (const [req, l] of w.listens) sockets.push({ address: l.address, port: l.port, pid, uid, inode: 0x100000 + req });
+    }
+    return { sockets };
   }
 
   /**
@@ -2120,7 +2155,7 @@ function ctlRoom(ctl: SharedArrayBuffer, bytes: number): boolean {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult | ProcResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (!ctlRoom(ctl, 4 + json.length)) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
