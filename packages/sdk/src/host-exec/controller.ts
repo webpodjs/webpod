@@ -204,9 +204,10 @@ export interface PodHostExec {
    * Adds a read-only tree over the ones host processes have (hostExec.tree's, then the ones added before): processes
    * started once it resolves see its files, its entries over the earlier trees' at the same paths; running ones do
    * not. `roots`: the paths of it the guest's node shim hands to the host (default: its packages' directories and its
-   * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there).
+   * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there). Several
+   * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change.
    */
-  addTree(tree: HostTree, options?: { roots?: string[] }): Promise<void>;
+  addTree(tree: HostTree | HostTree[], options?: { roots?: string[] }): Promise<void>;
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
   /**
    * @internal A debugging aid: what each host Worker's memory is, asked of all of them (HostMemReport). Not a
@@ -758,14 +759,18 @@ export class HostExecController implements HostExecSide {
     shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
-  async addTree(tree: HostTree, options: { roots?: string[] } = {}): Promise<void> {
+  async addTree(tree: HostTree | HostTree[], options: { roots?: string[] } = {}): Promise<void> {
     if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
     const roots = options.roots;
     if (roots !== undefined && (!Array.isArray(roots) || roots.some((r) => typeof r !== "string" || !r.startsWith("/")))) throw new WebPodError("EINVAL", "addTree: roots are absolute paths");
-    const buf = await sharedTree(tree);
+    const parts = Array.isArray(tree) ? tree : [tree];
+    if (!parts.length) throw new WebPodError("EINVAL", "addTree: no tree");
+    // (in parallel: a tree in parts fetched at once, each one where the pod runs)
+    const bufs = await Promise.all(parts.map(sharedTree));
     // (after hostExec.tree's: the Workers booted from now on get them in order)
     await this.#loadTrees().catch(() => {});
-    this.#added.push({ buf, ...(roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {}) });
+    const kept = roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {};
+    for (const buf of bufs) this.#added.push({ buf, ...kept });
     await this.#announce();
   }
 
