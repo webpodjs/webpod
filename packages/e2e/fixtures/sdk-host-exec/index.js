@@ -104,8 +104,9 @@ const only = new URLSearchParams(location.search).get("only")?.split(",");
 const loops = new URLSearchParams(location.search).get("loops") === "1";
 // The guest shim's cases (shim: tty, control messages) and the runtime fallbacks are the Worker's, not pod.spawn's; the
 // files a page has not got (missingAssets), host-exec's harness's; a podCa case's CA file is the harness's (the SDK's
-// controller reads the pod's from the guest: packages/sdk's tests).
-const sdkCases = cases.filter((c) => !c.shim && !c.fallback && !c.missingAssets && !c.podCa && !!c.loop === loops);
+// controller reads the pod's from the guest: packages/sdk's tests); a case's trees (addTree's) want a pod of their own,
+// as the harness gives them (pod.hostExec.addTree has its own: packages/sdk's tests, tests/exec-origin.spec.ts).
+const sdkCases = cases.filter((c) => !c.shim && !c.fallback && !c.missingAssets && !c.podCa && !c.trees && !!c.loop === loops);
 const list = (only ? sdkCases.filter((c) => only.includes(c.name)) : sdkCases);
 
 async function main() {
