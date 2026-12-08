@@ -15,7 +15,7 @@
 | [WebAssembly 命令行工具（`wpm`）](tools.zh-CN.md) | [English](tools.md) |
 | [升级到 0.3](upgrade-0.3.zh-CN.md) | [English](upgrade-0.3.md) |
 
-发布说明：[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
+发布说明：[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
 
 ## 参与贡献
 
@@ -42,3 +42,4 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [L4 中继协议](design/relay-protocol.md)
 - [CORS 代理协议](design/cors-proxy-protocol.md)
 - [wasix-lite：WASI 程序的进程、管道、套接字与线程](design/wasix-lite.md)
+- [监听端口（pod.net.on("listen")）](design/listen-events.md)

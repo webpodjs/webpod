@@ -56,6 +56,9 @@ impls.webpod_acf = (ctx) => {
       constructor(...args) { super(...args); this[FRAME] = on() ? current() : OFF; }
     };
     Object.defineProperty(Wrapped, "name", { value: C.name });
+    // The binding's own instances are the class's too (an accepted connection's handle, one passed over IPC): node's
+    // lib tells handles by instanceof (child_process's send of a TCP or Pipe handle).
+    Object.defineProperty(Wrapped, Symbol.hasInstance, { value: (o) => o instanceof C });
     for (const k of CALLBACKS) {
       if (k in C.prototype) continue;
       const { fn, bound } = slots[k];

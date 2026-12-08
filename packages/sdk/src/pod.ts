@@ -12,13 +12,16 @@ import type {
   PodBackend,
   PodConfig,
   PodFs,
+  PodListen,
+  PodListenChange,
+  PodListens,
   PodProcess,
   SpawnOptions,
 } from "./types.js";
 import { parseSize } from "./units.js";
 import { connectOverPort, fetchOverPort } from "./net/client.js";
 import type { PodSocket } from "./net/client.js";
-import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod } from "./net/preview.js";
+import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod, unexposePort } from "./net/preview.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
 
@@ -31,8 +34,97 @@ export interface PodNet {
    * previews share, or this page's origin).
    */
   expose(port: number, options?: ExposeOptions): Promise<string>;
+  /**
+   * Withdraw the preview of guest port `port` that `expose` gave: its URL, in previews already open too, is answered as
+   * that of a pod that is not exposed (503, `x-webpod-error: pod-not-running`), a WebSocket to the port from a preview
+   * fails; the pod's other ports keep their previews. `expose` serves it again, at the same URL. Again: nothing more.
+   */
+  unexpose(port: number): void;
   /** Raw TCP connection to a guest port. Rejects with ECONNREFUSED if nothing listens. */
   connect(port: number): Promise<PodSocket>;
+  /**
+   * `listen`: a process of the pod (a host process, or the guest's with an agent that watches its listeners) listens
+   * on a TCP port; `close`: that listener is gone. A new `listen` listener first gets one for each port open then (the
+   * guest's once its first answer came). Returns the unsubscribe.
+   */
+  on(event: "listen" | "close", listener: (e: PodListen) => void): () => void;
+  /** The pod's listening TCP ports now. */
+  listening(): Promise<PodListen[]>;
+}
+
+const listenKey = (e: PodListen) => `${e.runner}|${e.address}|${e.port}`;
+
+/**
+ * pod.net's listening ports: one table of what its sources report (the host processes', the backend's), watched only
+ * while someone listens; each change once.
+ */
+class ListenTable {
+  readonly #sources: () => PodListens[];
+  readonly #listeners = { listen: new Set<(e: PodListen) => void>(), close: new Set<(e: PodListen) => void>() };
+  readonly #table = new Map<string, PodListen>();
+  #stop: (() => void)[] | null = null;
+
+  constructor(sources: () => PodListens[]) {
+    this.#sources = sources;
+  }
+
+  on(event: "listen" | "close", listener: (e: PodListen) => void): () => void {
+    if (event !== "listen" && event !== "close") throw new WebPodError("EINVAL", `unknown pod.net event: ${String(event)}`);
+    const set = this.#listeners[event];
+    set.add(listener);
+    if (!this.#stop) this.#stop = this.#sources().map((s) => s.watch((c) => this.#change(c)));
+    else if (event === "listen") {
+      const open = [...this.#table.values()];
+      queueMicrotask(() => {
+        for (const e of open) if (set.has(listener) && this.#table.get(listenKey(e)) === e) this.#call(listener, e);
+      });
+    }
+    return () => {
+      if (!set.delete(listener) || this.#listeners.listen.size + this.#listeners.close.size > 0) return;
+      for (const stop of this.#stop ?? []) stop();
+      this.#stop = null;
+      this.#table.clear();
+    };
+  }
+
+  async listening(): Promise<PodListen[]> {
+    const all = new Map<string, PodListen>();
+    for (const list of await Promise.all(this.#sources().map((s) => s.snapshot()))) for (const e of list) all.set(listenKey(e), e);
+    return [...all.values()];
+  }
+
+  /** The pod goes: no more events. */
+  dispose(): void {
+    for (const stop of this.#stop ?? []) stop();
+    this.#stop = null;
+    this.#table.clear();
+    this.#listeners.listen.clear();
+    this.#listeners.close.clear();
+  }
+
+  #change(c: PodListenChange): void {
+    const { type, ...e } = c;
+    const key = listenKey(e);
+    const had = this.#table.get(key);
+    if (type === "listen") {
+      if (had) return;
+      this.#table.set(key, e);
+      for (const f of [...this.#listeners.listen]) this.#call(f, e);
+    } else if (had) {
+      this.#table.delete(key);
+      for (const f of [...this.#listeners.close]) this.#call(f, had);
+    }
+  }
+
+  #call(f: (e: PodListen) => void, e: PodListen): void {
+    try {
+      f({ ...e });
+    } catch (err) {
+      queueMicrotask(() => {
+        throw err;
+      });
+    }
+  }
 }
 
 function randomId(): string {
@@ -242,6 +334,7 @@ export class Pod {
   #backend: PodBackend;
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
+  readonly #listens: ListenTable;
   readonly #outputBuffer: number;
   #disposed = false;
 
@@ -266,8 +359,15 @@ export class Pod {
     this.#hostExec = hostExec;
     this.#outputBuffer = outputBuffer;
     this.fs = this.#guardFs(backend.fs);
+    this.#listens = new ListenTable(() => [this.#hostExec.listens, this.#backend.listens].filter((s): s is PodListens => !!s));
     this.net = {
+      on: (event, listener) => (this.#disposed ? () => {} : this.#listens.on(event, listener)),
+      listening: async () => {
+        this.#check();
+        return this.#listens.listening();
+      },
       expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }),
+      unexpose: (port) => unexposePort(this.id, port),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
         withAsyncIterator(socket.readable);
@@ -446,6 +546,7 @@ export class Pod {
     if (this.#disposed) return;
     this.#disposed = true;
     unexposePod(this.id);
+    this.#listens.dispose();
     await this.#hostExec.dispose();
     await this.#backend.dispose();
   }

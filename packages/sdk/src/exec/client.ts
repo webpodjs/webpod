@@ -3,7 +3,7 @@
 // forwards over the frame's control port. One frame per executionOrigin URL, shared by the pods
 // booted with it, removed with the last one.
 import { WebPodError } from "../errors.js";
-import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, DirEntry, FsEvent, FsWatcher, PodBackend, PodConfig, PodFs, Stat } from "../types.js";
+import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, DirEntry, FsEvent, FsWatcher, PodBackend, PodConfig, PodFs, PodListen, PodListenChange, PodListens, Stat } from "../types.js";
 import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
 import type { PodSnapshots } from "../host/backend.js";
@@ -136,6 +136,7 @@ interface PodLink {
   fallback?: (e: HostExecFallback) => void;
   hostExecState?: (s: RemoteHostExecState) => void;
   agentRestart?: (e: AgentRestart) => void;
+  netListen?: (c: PodListenChange) => void;
 }
 
 const frames = new Map<string, Promise<Frame>>();
@@ -263,6 +264,7 @@ async function openFrame(url: string): Promise<Frame> {
         else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
         else if (event.ev === "hostExecState") link.hostExecState?.(event.state as RemoteHostExecState);
         else if (event.ev === "agentRestart") link.agentRestart?.(event.event as AgentRestart);
+        else if (event.ev === "netListen") link.netListen?.(event.change as PodListenChange);
         else if (event.ev === "hostExecLog") (link.callbacks["hostExec.onLog"] as ((level: string, text: string) => void) | undefined)?.(String(event.level), String(event.text));
       },
     ),
@@ -274,8 +276,13 @@ async function openFrame(url: string): Promise<Frame> {
 /** Pings the frame; one that stops answering (crashed, hung, removed) fails its pods. */
 function watchFrame(frame: Frame): () => void {
   let lastPong = performance.now();
+  let lastTick = performance.now();
   let hiddenAt = 0;
   const timer = setInterval(() => {
+    // A tick this late found the page's main thread busy (a long task): the frame's pong, which waits for this thread
+    // too, may be queued behind it. That time does not count, as hidden time does not.
+    const late = performance.now() - lastTick - PING_EVERY;
+    lastTick = performance.now();
     const hidden = globalThis.document?.visibilityState === "hidden";
     if (hidden) {
       hiddenAt ||= performance.now();
@@ -285,7 +292,7 @@ function watchFrame(frame: Frame): () => void {
       // Hidden time does not count: the frame may have been throttled or frozen with the page.
       lastPong += performance.now() - hiddenAt;
       hiddenAt = 0;
-    }
+    } else if (late > PING_EVERY / 2) lastPong += late;
     if (performance.now() - lastPong > DEAD_AFTER) return void killFrame(frame, new WebPodError("ENGINE_UNAVAILABLE", `execution origin ${frame.url} stopped answering (crashed or hung)`));
     frame.rpc.call("ping").then(() => (lastPong = performance.now()), () => {});
   }, PING_EVERY);
@@ -329,8 +336,10 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
     throw e;
   }
   const restartListeners = new Set<(e: AgentRestart) => void>();
-  const backend = remoteBackend(frame, key, reply, exitedP, restartListeners);
+  const listenWatchers = new Set<(c: PodListenChange) => void>();
+  const backend = remoteBackend(frame, key, reply, exitedP, restartListeners, listenWatchers);
   const link = frame.pods.get(key)!;
+  link.netListen = (c) => listenWatchers.forEach((l) => l(c));
   link.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
@@ -361,9 +370,22 @@ function remoteBackend(
   },
   exited: Promise<EngineExit>,
   restartListeners: Set<(e: AgentRestart) => void>,
+  listenWatchers: Set<(c: PodListenChange) => void>,
 ): RemoteBackend {
   const { rpc, lifetime } = frame;
   const call = <T>(op: string, args: unknown[] = [], transfer: Transferable[] = []) => rpc.call<T>(op, [key, ...args], transfer);
+  // The pod's listening ports, host and guest: the frame's Pod watches them while someone here does (net.watch), and
+  // its events (the open ones first) come as netListen.
+  const listens: PodListens = {
+    watch(listener) {
+      listenWatchers.add(listener);
+      if (listenWatchers.size === 1) call("net.watch", [true]).catch(() => {});
+      return () => {
+        if (listenWatchers.delete(listener) && listenWatchers.size === 0) call("net.watch", [false]).catch(() => {});
+      };
+    },
+    snapshot: () => call<PodListen[]>("net.listening"),
+  };
   const channel = () => new MessageChannel();
   let console_: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } | undefined;
   const readFile = (async (path: string, encoding?: "utf8") => call("fs.readFile", [path, encoding])) as PodFs["readFile"];
@@ -435,6 +457,7 @@ function remoteBackend(
       restartListeners.add(listener);
       return () => void restartListeners.delete(listener);
     },
+    listens,
     config: reply.config,
     agent: reply.agent,
     bootedFrom: reply.bootedFrom,

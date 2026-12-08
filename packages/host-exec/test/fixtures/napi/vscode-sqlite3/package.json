@@ -1,0 +1,1 @@
+{ "name": "fx-vscode-sqlite3", "private": true, "dependencies": { "@vscode/sqlite3": "5.1.14-vscode" } }
