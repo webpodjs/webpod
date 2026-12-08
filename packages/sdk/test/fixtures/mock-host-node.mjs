@@ -64,7 +64,8 @@ parentPort.on("message", (m) => {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
     // bootMs: a boot that takes a while, as a real one's 200 ms.
-    const booted = () => parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    // (its version: the SDK's, as a Worker of the same release says, else workerData's)
+    const booted = () => parentPort.postMessage({ type: "booted", version: workerData?.version === undefined ? m.sdk : workerData.version ?? undefined, protocol: workerData?.protocol ?? m.protocol, mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
     if (workerData?.bootMs) setTimeout(booted, workerData.bootMs);
     else booted();
   } else if (m.type === "start") {

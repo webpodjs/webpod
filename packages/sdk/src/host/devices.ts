@@ -228,6 +228,8 @@ export type NetWorkerAttachment = NetAttachment &
     setHostConnector(connect: ((port: number) => Promise<number>) | null): void;
     /** The guest's NIC as the net Worker's DHCP sets it up: what host processes report besides loopback (os.networkInterfaces()). */
     guestInterface(): GuestInterface;
+    /** Its build's version, as its started said it: null, an older one's that says none; undefined before. */
+    version(): string | null | undefined;
   };
 
 /** A network interface of the guest (eth0), IPv4. */
@@ -334,6 +336,8 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   /** The stack is made (start, or the first attach): it has a CA, host sockets work. */
   let started: Promise<void> | null = null;
   let held = false;
+  /** Its build's version, as its started said it (null: none, an older one's). */
+  let version: string | null | undefined;
   let joining: { me: LanMember; lan: Map<number, LanMember> } | null = null;
   let member: { lan: Map<number, LanMember>; me: LanMember } | null = null;
   const leave = () => {
@@ -367,7 +371,10 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     }
     lanLink = joining?.me.index ?? null;
     const init = { ...options.init, network: config, caKey, ...fields };
-    const p = worker.request({ type: "start", ...init }, (m) => m.type === "started").then(() => {});
+    // (its build's version, which host-exec's controller compares with the SDK's; none: an older one)
+    const p = worker.request({ type: "start", ...init }, (m) => m.type === "started").then((m) => {
+      version = typeof m.version === "string" ? m.version : null;
+    });
     p.catch(() => {
       if (started === p) started = null;
     });
@@ -378,6 +385,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       return worker;
     },
     mac,
+    version: () => version,
     configure(n, key) {
       network = n;
       if (key !== undefined) caKey = key;

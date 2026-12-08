@@ -3,7 +3,7 @@
 // memory where a host node Worker takes about 200 ms and 55 MB. The controller starts it for a child whose route is
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options?, stop? }      <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options?, stop? }      <- { type: "booted", version, protocol } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles?, wasmModules? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
@@ -41,6 +41,8 @@
 "use strict";
 const hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 const PROTOCOL = 1;
+// This build's version (worker.js's VERSION): booted tells it.
+const VERSION = "0.0.0";
 const te = new TextEncoder(), td = new TextDecoder();
 /** Output its owner has not taken past which a write waits. */
 const OUT_WINDOW = 1 << 20;
@@ -63,7 +65,7 @@ const ERRNO = { 1: "EPERM", 2: "ENOENT", 4: "EINTR", 5: "EIO", 7: "E2BIG", 9: "E
 let booting = null, starting = null, control = null;
 self.addEventListener("message", ({ data: m }) => {
   if (m?.type === "boot") {
-    booting = boot(m).then((start) => { hostPost({ type: "booted" }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
+    booting = boot(m).then((start) => { hostPost({ type: "booted", version: VERSION, protocol: PROTOCOL }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     starting = booting.then((start) => start(m), () => {});
@@ -78,7 +80,7 @@ self.addEventListener("error", (e) => { if (e.error instanceof Stopped) e.preven
 self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Stopped) e.preventDefault(); });
 
 async function boot(m) {
-  if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
+  if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
   const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js"].map((p) => hostImport(new URL(p, self.location.href).href)),

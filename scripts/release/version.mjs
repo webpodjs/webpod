@@ -24,13 +24,21 @@ for (const { dir } of PACKAGES) {
   writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
   console.log(`${pkg.name}@${version}`);
 }
-// @webpodjs/sdk exports VERSION (packages/sdk/src/version.ts): the same version, set before the build.
-const sdkVersion = new URL("../../packages/sdk/src/version.ts", import.meta.url);
-const src = readFileSync(sdkVersion, "utf8");
-const constant = /^export const VERSION = "[^"]*";$/m;
-if (!constant.test(src)) {
-  console.error("version.mjs: no 'export const VERSION = \"...\";' line in packages/sdk/src/version.ts");
-  process.exit(1);
+// @webpodjs/sdk exports VERSION (packages/sdk/src/version.ts): the same version, set before the build. host-exec's
+// Workers and the net Worker say theirs to the SDK (booted, ready), which refuses another release's for host processes.
+for (const [file, line] of [
+  ["sdk/src/version.ts", "export const VERSION"],
+  ["host-exec/src/worker.js", "const VERSION"],
+  ["host-exec/src/wasi-worker.js", "const VERSION"],
+  ["net-worker/src/worker.js", "const VERSION"],
+]) {
+  const url = new URL(`../../packages/${file}`, import.meta.url);
+  const src = readFileSync(url, "utf8");
+  const constant = new RegExp(`^${line} = "[^"]*";$`, "m");
+  if (!constant.test(src)) {
+    console.error(`version.mjs: no '${line} = "...";' line in packages/${file}`);
+    process.exit(1);
+  }
+  writeFileSync(url, src.replace(constant, `${line} = "${version}";`));
+  console.log(`packages/${file} VERSION = ${version}`);
 }
-writeFileSync(sdkVersion, src.replace(constant, `export const VERSION = "${version}";`));
-console.log(`@webpodjs/sdk VERSION = ${version}`);

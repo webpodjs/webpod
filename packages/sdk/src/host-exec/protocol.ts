@@ -73,6 +73,8 @@ export const PROTOCOL = 1;
 export interface BootMessage {
   type: "boot";
   protocol: typeof PROTOCOL;
+  /** The SDK's version (VERSION), for the Worker's diagnostics; the controller compares the Worker's (booted). */
+  sdk?: string;
   mounts: { prefix: string; session: HostSessionRef; events?: MessagePort }[];
   /** Compiled wasm Modules other processes made (key: the Worker's), so this one does not compile them again. */
   wasmModules?: Record<string, WebAssembly.Module>;
@@ -285,7 +287,8 @@ export interface ThreadSpec {
 export type ProcessReport = { type: "out"; fd: 1 | 2; data: Uint8Array } | { type: "exit"; code: number | null; signal: string | null };
 
 export type WorkerToPage =
-  | { type: "booted" }
+  /** Its build's version (host-exec's package version, a release's; "0.0.0" unreleased) and protocol; none: an older one. */
+  | { type: "booted"; version?: string; protocol?: number }
   | ProcessReport
   /** Runtime fallback: `rerun` when nothing visible happened yet. */
   | { type: "fallback"; reason: string; rerun: boolean }

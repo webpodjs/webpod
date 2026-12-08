@@ -471,6 +471,8 @@ wpm 在 pod 中运行：它的请求是宿主进程的请求（经过 net Worker
 
 ## 诊断
 
+**版本。** host-exec 的 Worker 与 net Worker 会向 SDK 报告其构建的版本（host-exec 的 `booted`、net Worker 的 `ready`）：发布版的版本号，或从仓库构建时的 `0.0.0`。SDK 不会让宿主进程使用其他发布版的 Worker，因为它们之间传递的内容（经 IPC 传递的句柄、宿主套接字）在不同发布版之间可能不同：`Pod.boot` 时发现其他发布版的 net Worker，或第一个 host-exec Worker 启动后发现它属于其他发布版（或是不报告版本的旧版本，或协议不同）。此时 `pod.hostExec.status` 为 `{ node: "unavailable", reason }`，原因中给出两边的版本与 `workerUrl`（`host-exec is 0.3.4, not the SDK's 0.3.3: serve host-exec of the same release (hostExec.workerUrl …)`），同样的内容也会作为警告写入日志，原本会在宿主上运行的进程改在客户机中运行（纯宿主 Pod 则什么也不运行）。请随 SDK 提供同一发布版的 `host-exec/` 与 net Worker（Vite 插件与 SDK 的执行源都是这样做的）；任一方为 `0.0.0` 的构建不做比较。
+
 在宿主进程的环境中设置 `WEBPOD_HOST_DIAG=1`（`hostExec.env`、spawn 的 `env`，或在客户机中 export），会让进程发出跟踪信息，SDK 把它们记录为警告（`host-exec [pid] diag...`）：每 2 秒一次它的状态（最近的文件系统操作、事件循环、挂载点、套接字和子进程），每次超过 5 秒的阻塞等待（9P 应答、`spawnSync`、控制器、stdin），以及每次 wasm 编译和实例化的前后。在它的 Worker 中，`self.__webpodDiag()` 会在事件循环空闲时返回该状态。`WEBPOD_NAPI_DEBUG=1` 打印 napi-rs 替代品与其 Web Worker 线程之间的消息。
 
 `WEBPOD_HOST_STATS=1` 在进程退出时发出一条跟踪信息（`host-exec [pid] stats {...}`）：它的墙钟时间和忙碌时间、9P 调用和等待、挂载点的缓存（`vfs`：stat 命中和未命中、读取的目录列表、由它们应答的查找）、AsyncLocalStorage 重写的工作量（`acf`）、启动的各个阶段（`marks`：从其 Worker 创建，即 `timeOrigin` 起，到 host-node.js 加载完成、boot 消息、node 的 lib、node 的引导、start 消息、主模块、退出的毫秒数），以及它编译的内容（`lib`：node 自己的模块，`cjs`，`esm`：数量、长度、毫秒数；对于 ES 模块还有 acorn 所占部分、读取次数，以及重写缓存的命中和存储）。WASIX 程序的统计：从其 Worker 启动起的墙钟时间、结束时的 wasm 内存（`wasm.memoryMB`；线程构建的最大值 `maxMemoryMB`）以及同时拥有的最多线程数（`threadsMax`）。`WEBPOD_HOST_PROFILE=1` 让进程从启动到退出执行 `console.profile`，供附加到其 Worker 的 DevTools 客户端使用。

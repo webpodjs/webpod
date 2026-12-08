@@ -18,7 +18,7 @@ parentPort.on("message", async (msg) => {
   if (msg.type === "start") {
     startStack(msg);
     post({ type: "log", level: "info", text: `net start guest=${msg.guest ?? true}` });
-    post({ type: "started" });
+    post({ type: "started", version: "0.0.0" });
   } else if (msg.type === "detach") {
     post({ type: "log", level: "info", text: "net detach" });
     post({ type: "detached" });
@@ -27,7 +27,7 @@ parentPort.on("message", async (msg) => {
     msg = { ...started, ...msg };
     const rx = new RingConsumer(msg.memory, msg.fromEngine);
     const tx = new RingProducer(msg.memory, msg.toEngine);
-    post({ type: "ready" });
+    post({ type: "ready", version: "0.0.0" });
     const frame = new Uint8Array(60).fill(0x42);
     await tx.pushAsync(frame);
     let back;

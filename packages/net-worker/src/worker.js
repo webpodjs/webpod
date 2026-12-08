@@ -9,12 +9,15 @@
 //                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
 //                 host-socket { id, port }, host-socket-close { id }, host-listen { req, id, port },
 //                 host-unlisten { id, port }, host-connect-guest { req, port | error }, stats, stop
-// worker -> host: started, ready, detached, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
+// worker -> host: started, ready { version }, detached, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
 //                 host-listen { req, port | error }, host-connect-guest { req, port }, stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 
 const ready = init();
+// This build's version: the package's (scripts/release/version.mjs sets it for a release; the repository stays at 0.0.0),
+// which ready tells the SDK (host-exec's controller refuses another release's net Worker for host processes).
+const VERSION = "0.0.0";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 let pod = null;
@@ -518,7 +521,7 @@ async function onAttach(m) {
   await onStart(m);
   rings = { rx: new RingConsumer(m.memory, m.fromEngine), tx: new RingProducer(m.memory, m.toEngine) };
   wake?.();
-  post({ type: "ready" });
+  post({ type: "ready", version: VERSION });
 }
 
 function addPeer(m) {
@@ -537,7 +540,7 @@ self.onmessage = async ({ data: m }) => {
     switch (m.type) {
       case "start":
         await onStart(m);
-        post({ type: "started" });
+        post({ type: "started", version: VERSION });
         break;
       case "attach":
         await onAttach(m);

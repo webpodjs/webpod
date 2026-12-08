@@ -82,8 +82,8 @@ Host -> Worker:
 Worker -> host:
 
 ```ts
-{ type: "started" } // after start
-{ type: "ready" } // after attach
+{ type: "started", version } // after start: this build's version (src/worker.js VERSION, the package's for a release, 0.0.0 in the repository), which host-exec's controller compares with the SDK's
+{ type: "ready", version } // after attach
 { type: "detached" }
 { type: "ca", pem: string } // the CA certificate only ("" before start)
 { type: "relay-token-request", id: number } // answered by the SDK with network.relay.getToken()

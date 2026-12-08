@@ -1,7 +1,7 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, trees?, sources?, net?, options?, proc?, boot? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, trees?, sources?, net?, options?, proc?, boot? }   <- { type: "booted", version, protocol } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
@@ -37,6 +37,9 @@ const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => impor
 importScripts("./host-node.js", "./node-ref.js");
 mark("importScripts");
 const PROTOCOL = 1;
+// This build's version: the package's (scripts/release/version.mjs sets it for a release; the repository stays at 0.0.0),
+// which booted tells the controller, whose SDK refuses another release's Workers.
+const VERSION = "0.0.0";
 const td = new TextDecoder(), te = new TextEncoder();
 const copyBytes = (b) => Uint8Array.prototype.slice.call(b);
 // Promise rejections nobody handled, as the realm reports them (node's PromiseRejectCallback; src/impl-loop.js).
@@ -67,7 +70,7 @@ const markSignal = (word, signum) => { Atomics.store(word, 0, signum); Atomics.a
 let booting = null;
 self.addEventListener("message", ({ data: m }) => {
   if (m?.type === "boot") {
-    booting = boot(m).then((start) => { hostPost({ type: "booted" }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
+    booting = boot(m).then((start) => { hostPost({ type: "booted", version: VERSION, protocol: PROTOCOL }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
@@ -171,7 +174,7 @@ function sharedEnv(sab, initial) {
 
 async function boot(m) {
   mark("boot");
-  if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
+  if (m.protocol !== PROTOCOL) throw new Error("host-exec worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
   // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
   // A shared view cannot be decoded: copied first.
