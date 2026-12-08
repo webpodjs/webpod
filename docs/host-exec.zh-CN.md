@@ -158,7 +158,7 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 - 它 resolve 之后启动的进程能看到它的文件，叠加在之前的树之上：先是 `hostExec.tree` 的，再是之前添加的。两棵树有相同路径时以后加的为准，目录取并集。已在运行的进程看不到它。
 - `roots` 是客户机中启动的 `node` 会交给宿主运行的那些树内路径（`HostExecInfo`）。默认是树中各个包的目录以及各文件所在的目录，与 npm 树相同。
 - 每棵树只保存一份，放在所有 Worker 共享的 `SharedArrayBuffer` 上。`ArrayBuffer` 会被复制一次到这样的缓冲区上（使用执行源时先转移到执行源，不复制）。带 `Content-Length` 的 URL 会边下载边写入。
-- `hostExec.tree` 也可以是多棵树（`[npmTree, serverTree]`），页面无需先把它们拼接起来。
+- `hostExec.tree` 也可以是多棵树（`[npmTree, serverTree]`），页面无需先把它们拼接起来；`addTree` 同样可以：`addTree([url1, url2, ...], { roots })`，即分成几部分的一棵树，每部分本身都是一棵合法的树（按条目切分，而不是按字节）。它们在 Pod 运行的地方并行下载（在执行源中由其 frame 下载：页面从不持有它们），全部到齐后按顺序作为一次变更添加；其中任何一个失败，则一个也不添加。
 
 ```js
 const pod = await bootPod({ hostExec: { node: true } });

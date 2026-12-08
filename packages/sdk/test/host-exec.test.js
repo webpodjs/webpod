@@ -1497,11 +1497,17 @@ test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each
   t.after(() => (globalThis.fetch = real));
   const { createServer } = await import("node:http");
   // A tree server: /len (Content-Length: read as it comes), /chunked (no length), /missing (404).
+  // (inFlight: the requests answered at once, each after 50 ms)
+  const inFlight = { now: 0, max: 0 };
   const server = createServer((req, res) => {
     if (req.url === "/missing") return res.writeHead(404).end();
-    const body = Buffer.from([req.url === "/len" ? 7 : 8, 1, 2, 3]);
-    if (req.url === "/len") res.writeHead(200, { "content-length": body.length }).end(body);
-    else { res.writeHead(200); res.write(body.subarray(0, 2)); res.end(body.subarray(2)); }
+    inFlight.max = Math.max(inFlight.max, ++inFlight.now);
+    setTimeout(() => {
+      inFlight.now--;
+      const body = Buffer.from([req.url === "/len" ? 7 : 8, 1, 2, 3]);
+      if (req.url === "/len") res.writeHead(200, { "content-length": body.length }).end(body);
+      else { res.writeHead(200); res.write(body.subarray(0, 2)); res.end(body.subarray(2)); }
+    }, 50);
   }).listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   t.after(() => server.close());
@@ -1530,6 +1536,14 @@ test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each
   await pod.hostExec.addTree(base + "/chunked");
   assert.deepEqual((await info()).trees.slice(3), [[true, 7], [true, 8]]);
   await assert.rejects(pod.hostExec.addTree(base + "/missing"), (e) => e instanceof WebPodError && e.message.includes(base + "/missing") && /HTTP 404/.test(e.message));
+  // Several (a tree in parts): fetched at once, added in order once all are in; one that fails adds none.
+  inFlight.max = 0;
+  await pod.hostExec.addTree([base + "/len", ab(5), base + "/chunked"]);
+  assert.deepEqual((await info()).trees.slice(5), [[true, 7], [true, 5], [true, 8]]);
+  assert.equal(inFlight.max, 2);
+  await assert.rejects(pod.hostExec.addTree([ab(6), base + "/missing"]), (e) => /HTTP 404/.test(e.message));
+  assert.equal((await info()).trees.length, 8);
+  await assert.rejects(pod.hostExec.addTree([]), (e) => e instanceof WebPodError && e.code === "EINVAL");
   await assert.rejects(pod.hostExec.addTree(ab(9), { roots: ["relative"] }), (e) => e instanceof WebPodError && e.code === "EINVAL");
   await pod.dispose();
   await assert.rejects(pod.hostExec.addTree(ab(9)), (e) => e instanceof WebPodError && e.code === "DISPOSED");

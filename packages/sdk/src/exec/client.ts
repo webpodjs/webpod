@@ -65,13 +65,13 @@ class RemoteHostExec implements HostExecSide {
   #state: RemoteHostExecState;
   readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
   readonly #memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>;
-  readonly #addTree: (tree: ArrayBuffer | string, options: { roots?: string[] }) => Promise<void>;
+  readonly #addTree: (tree: ArrayBuffer | string | (ArrayBuffer | string)[], options: { roots?: string[] }) => Promise<void>;
 
   constructor(
     state: RemoteHostExecState,
     setEnabled: (on: boolean) => Promise<RemoteHostExecState>,
     memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>,
-    addTree: (tree: ArrayBuffer | string, options: { roots?: string[] }) => Promise<void>,
+    addTree: (tree: ArrayBuffer | string | (ArrayBuffer | string)[], options: { roots?: string[] }) => Promise<void>,
   ) {
     this.#state = state;
     this.#setEnabled = setEnabled;
@@ -79,10 +79,14 @@ class RemoteHostExec implements HostExecSide {
     this.#addTree = addTree;
   }
 
-  /** The execution origin's controller's addTree: an ArrayBuffer moves there (transferred, no copy), a URL is fetched there. */
-  async addTree(tree: HostTree, options: { roots?: string[] } = {}): Promise<void> {
-    if (typeof SharedArrayBuffer === "function" && tree instanceof SharedArrayBuffer) throw new WebPodError("UNSUPPORTED", `addTree in execution-origin mode: ${HINTS["hostExec.tree"]}`);
-    return this.#addTree(tree as ArrayBuffer | string, options);
+  /**
+   * The execution origin's controller's addTree: an ArrayBuffer moves there (transferred, no copy), a URL is fetched
+   * there (several: in parallel, there).
+   */
+  async addTree(tree: HostTree | HostTree[], options: { roots?: string[] } = {}): Promise<void> {
+    const parts = Array.isArray(tree) ? tree : [tree];
+    if (typeof SharedArrayBuffer === "function" && parts.some((t) => t instanceof SharedArrayBuffer)) throw new WebPodError("UNSUPPORTED", `addTree in execution-origin mode: ${HINTS["hostExec.tree"]}`);
+    return this.#addTree(tree as ArrayBuffer | string | (ArrayBuffer | string)[], options);
   }
 
   /** @internal The execution origin's controller's _memReport. */
@@ -488,7 +492,7 @@ function remoteBackend(
     reply.hostExec,
     (on) => call<RemoteHostExecState>("hostExec.enabled", [on]),
     (options) => call<HostMemReport>("hostExec.memReport", [options ?? {}]),
-    (tree, options) => call<void>("hostExec.addTree", [tree, options], tree instanceof ArrayBuffer ? [tree] : []),
+    (tree, options) => call<void>("hostExec.addTree", [tree, options], (Array.isArray(tree) ? tree : [tree]).filter((t): t is ArrayBuffer => t instanceof ArrayBuffer)),
   );
   return {
     executionOrigin: frame.url,
