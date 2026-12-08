@@ -105,6 +105,21 @@ const pod = await Pod.boot({
 
 The engine options (boot snapshots, logs, timeouts), host execution and execution origins are described in [packages/sdk/README.md](../packages/sdk/README.md) and [docs/deploy.md](deploy.md).
 
+### Before the guest is up (`waitFor: "host"`)
+
+`Pod.boot` resolves once the guest is up. With `waitFor: "host"` it resolves as soon as the pod's own side is ready (the FS Worker with the workspace, the net Worker, host processes), while the engine boots on, so an editor can show the file tree and start host processes (`node`, `npm`, a Node extension host) before Linux has booted:
+
+```js
+const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "host" });
+pod.guestState; // "booting"
+await pod.fs.readdir("/workspace"); // now: the FS Worker's
+const server = pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }); // now: a host process
+const git = pod.exec("git", ["status"]); // waits for the guest, then runs there
+await pod.ready.guest; // the guest is up: pod.guestState is "ready"
+```
+
+Until the guest is up, what needs it waits for it: `pod.fs` outside the workspace, processes that run in the guest (any command but node, npm and npx, a `pty`), snapshots. A connection to a port only the guest could serve is refused (`ECONNREFUSED`). If the guest does not come up, `pod.ready.guest` rejects with the error `Pod.boot` would have rejected with, `pod.guestState` is `"failed"`, every call that needs the guest rejects with the same error, and the workspace and host processes go on until `pod.dispose()`. A waiting call has no timeout of its own: race `pod.ready.guest` against one if you need it. Details: [design/staged-boot.md](design/staged-boot.md).
+
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
 ---

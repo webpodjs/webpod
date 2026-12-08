@@ -17,7 +17,7 @@ import type { BackendProcess, BootOptions, FsWatcher, PodFs, PtySize, Signal } f
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
-import { Rpc, WithTransfer, portToWritable, readableToPort } from "./wire.js";
+import { Rpc, WithTransfer, portToWritable, readableToPort, toWireError } from "./wire.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
 import type { HostExecController, HostExecStatus } from "../host-exec/controller.js";
 import type { RouteContext } from "../host-exec/route.js";
@@ -100,15 +100,19 @@ function serve(port: MessagePort, appOrigin: string): void {
       if (net) nets.set(k, net);
       const b = p.backend as Partial<EngineBackend>;
       void b.exited?.then((exit) => rpc.emit("exited", { key: k, exit }));
+      // Booted with waitFor "host": what the guest brings comes with the guest event, once it is up (or why not).
+      if (p.guestState === "booting")
+        p.ready.guest.then(
+          () => rpc.emit("guest", { key: k, state: "ready", ...guestInfo(p) }),
+          (e) => rpc.emit("guest", { key: k, state: "failed", error: toWireError(e), timeline: b.timeline ?? [] }),
+        );
       return {
         config: p.config,
-        agent: b.agent ?? null,
-        bootedFrom: b.bootedFrom ?? null,
         storage: b.storage ?? null,
-        timeline: b.timeline ?? [],
-        host: b.host ? { boot: b.host.boot, devices: b.host.devices, manifest: b.host.manifest } : null,
         has: { console: !!b.console, net: !!b.net, snapshots: !!b.snapshots, snapshotMemory: typeof b.snapshotMemory === "function" },
         hostExec: hostExecState(p),
+        guestState: p.guestState,
+        ...guestInfo(p),
       };
     },
     // The app watches the pod's listening ports (pod.net.on("listen" | "close")): this frame's Pod merges the host
@@ -242,6 +246,18 @@ function serve(port: MessagePort, appOrigin: string): void {
     if (spec.network?.relay && has.has("network.relay.getToken")) network.relay = { ...spec.network.relay, getToken: () => rpc.call<string>("getToken", [key]) };
     return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object) };
   }
+}
+
+/** What the boot reply (or the guest event, after a boot with waitFor "host") says of the guest and its engine. */
+function guestInfo(p: Pod) {
+  const b = p.backend as Partial<EngineBackend>;
+  let host: { boot: unknown; devices: unknown; manifest: unknown } | null = null;
+  try {
+    host = b.host ? { boot: b.host.boot, devices: b.host.devices, manifest: b.host.manifest } : null;
+  } catch {
+    // no engine yet
+  }
+  return { agent: b.agent || null, bootedFrom: b.bootedFrom ?? null, timeline: b.timeline ?? [], host };
 }
 
 function hostExecState(p: Pod): { status: HostExecStatus; enabled: boolean; route: RouteContext | null } {

@@ -5,6 +5,8 @@ import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.j
 
 const post = (m) => parentPort.postMessage(m);
 let stopped = false;
+// detach-engine ends the engine's pumps (the next engine's attach starts new ones).
+let engineGen = 0;
 let prefetched = null;
 const snaps = new Map();
 // The engine's memory comes with the first message that needs it (docs/design/host-engine.md §4): kept, and said.
@@ -40,7 +42,8 @@ parentPort.on("message", async (msg) => {
     const tx = new RingProducer(memoryOf(msg), msg.toEngine);
     post({ type: "log", level: "info", text: `fs attach ${msg.id}` });
     post({ type: "ready", id: msg.id });
-    while (!stopped) {
+    const gen = engineGen;
+    while (!stopped && gen === engineGen) {
       const pdu = rx.tryPop();
       if (!pdu) {
         await waitReadable(rx, { watchdogMs: 20 });
@@ -52,16 +55,20 @@ parentPort.on("message", async (msg) => {
     }
   } else if (msg.type === "fs-port") {
     // Stand-in for workspace RPC: {id, op, args} -> {id, result}; pushes page-change events.
+    const changed = () => msg.port.postMessage({ type: "events", events: [{ origin: "page", type: "modify", path: workerData?.changedPath ?? "/x" }] });
     msg.port.on("message", (m) => {
       if (m.op === "stat") msg.port.postMessage({ id: m.id, result: { type: "file", size: 42, mode: 0o644, mtime: 0, path: m.args[0] } });
+      // A page change now (one before the guest is up has no watcher there to replay it to).
+      if (m.op === "change") changed();
     });
-    setTimeout(() => msg.port.postMessage({ type: "events", events: [{ origin: "page", type: "modify", path: workerData?.changedPath ?? "/x" }] }), 50);
+    setTimeout(changed, 50);
   } else if (msg.type === "attach") {
     const requests = new RingConsumer(memoryOf(msg), msg.fromEngine);
     const completions = new RingProducer(memoryOf(msg), msg.toEngine);
     post({ type: "log", level: "info", text: `fs attach ${msg.serial}` });
     post({ type: "ready", serial: msg.serial });
-    while (!stopped) {
+    const gen = engineGen;
+    while (!stopped && gen === engineGen) {
       const req = requests.tryPop();
       if (!req) {
         await waitReadable(requests, { watchdogMs: 20 });
@@ -131,6 +138,10 @@ parentPort.on("message", async (msg) => {
     info.name = msg.name ?? info.name;
     snaps.set(info.name, info);
     post({ type: "imported", info });
+  } else if (msg.type === "detach-engine") {
+    engineGen++;
+    post({ type: "log", level: "info", text: "fs detach-engine" });
+    post({ type: "engine-detached" });
   } else if (msg.type === "stop") {
     post({ type: "log", level: "info", text: "fs stop" });
     stopped = true;
