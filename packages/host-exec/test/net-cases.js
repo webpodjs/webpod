@@ -276,6 +276,9 @@ export const netCases = (origin) => threadsToo([
   { name: "net-held-data-microtask", args: ["-e", "const port = " + new URL(origin).port + "; const s = require('net').connect(port, 'hx.test', () => s.write('GET /big HTTP/1.1\\r\\nhost: hx.test:' + port + '\\r\\nconnection: close\\r\\n\\r\\n')); setTimeout(() => Promise.resolve().then(() => { let inRead = true; process.nextTick(() => console.log('nextTick', inRead ? 'ran inside read()' : 'ran after it')); const got = s.read(); inRead = false; console.log('read', got !== null); s.destroy(); }), 300)"], stdout: "read true\nnextTick ran after it\n" },
   // Fetches whose bodies are read one after another, the others' data held meanwhile: all of every one (undici's
   // parser re-entered in a nextTick run inside read(), "terminated" with an AssertionError).
+  // A response the process stops reading, then drops (a git killed mid-clone): the net Worker cancels its fetch, the
+  // body's cancel handled (run.mjs fails a --net run on an AbortError the page did not handle).
+  { name: "net-abort-body", args: ["-e", "require('http').get('" + origin + "/big', (r) => { r.pause(); setTimeout(() => { r.destroy(); setTimeout(() => console.log('dropped'), 1000) }, 1000) })"], stdout: "dropped\n" },
   { name: "net-fetch-held-bodies", args: ["-e", "(async () => { const rs = await Promise.all(Array.from({ length: 8 }, () => fetch('" + origin + "/chunks'))); const out = []; for (const r of rs) { let n = 0; try { for await (const c of r.body) n += c.byteLength; out.push(n); } catch (e) { out.push(e.message + ' ' + (e.cause?.code ?? e.cause?.message ?? '')); } } console.log([...new Set(out)].join(', '), out.length) })()"], stdout: "2097152 8\n" },
   // DNS records other than A and AAAA: `network` "relay" is a pod whose relay (run.mjs: webpod-relay on loopback)
   // reaches the mock DNS server (packages/e2e/lib/dns.mjs) as its upstream resolver. `native`: the output is node's with
