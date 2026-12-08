@@ -185,6 +185,7 @@ export const impls = {
         try { st = ctx.host.vfs.stat(target, true); } catch (e) { throw new (ctx.requireBuiltin("internal/errors").UVException)({ errno: e.errno ?? -2, code: e.code ?? "ENOENT", syscall: "chdir", path: process.cwd?.() ?? ctx.host.cwd, dest: d }); }
         if (!st.isDir) throw new (ctx.requireBuiltin("internal/errors").UVException)({ errno: -20, code: "ENOTDIR", syscall: "chdir", path: ctx.host.cwd, dest: d });
         ctx.host.cwd = target;
+        ctx.host.cwdChanged?.();
       },
       umask: (m) => { const o = ctx.host.umask; if (m !== undefined) ctx.host.umask = m; return o; },
       memoryUsage: (a) => { a[0] = 64e6; a[1] = 32e6; a[2] = 16e6; a[3] = 0; a[4] = 0; },

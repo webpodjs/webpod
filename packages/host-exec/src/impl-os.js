@@ -14,7 +14,8 @@ Object.assign(impls, {
       getHostname: () => os().hostname,
       getOSInformation: () => { const o = os(); return [o.sysname, o.version, o.release, o.machine]; },
       getHomeDirectory: () => ctx.host.env.HOME ?? user().homedir,
-      getUptime: () => os().uptime + Math.floor((performance.now() - t0) / 1000),
+      // (from the pod's host's start, the controller's boot, as /proc/uptime: else this Worker's)
+      getUptime: () => (os().boot ? Math.floor((Date.now() - os().boot) / 1000) : os().uptime + Math.floor((performance.now() - t0) / 1000)),
       getTotalMem: () => os().totalmem,
       getFreeMem: () => os().freemem,
       getLoadAvg: (a) => { a[0] = 0; a[1] = 0; a[2] = 0; },

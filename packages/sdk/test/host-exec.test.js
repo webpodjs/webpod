@@ -446,6 +446,29 @@ test("listen: the net Worker takes the port, the agent holds it in the guest; un
   await pod.dispose();
 });
 
+test("proc: the host processes that posted their proc-info, one of them, and their listening sockets (host-exec's /proc)", async () => {
+  const be = backend();
+  be.hostNet = { open: (id, port) => port.close(), close: () => {}, listen: async (id, port) => port, unlisten: () => {} };
+  await be.fs.mkdir("/workspace/app", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, uid: 1000, gid: 100 } });
+  const r = await pod.exec("node", js(["proc", { op: "pids" }], ["procInfo"], ["listen", "::", 5173], ["listen", "127.0.0.1", 3999], ["unlisten", 2], ["proc", { op: "pids" }], ["proc", { op: "get", pid: "self" }], ["proc", { op: "get", pid: 1 }], ["procInfo", "/workspace"], ["proc", { op: "get", pid: "self" }], ["proc", { op: "tcp" }]), { cwd: "/workspace/app", env: { A: "1" } });
+  const [none, , , pids, me, other, moved, tcp] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  // (a process that has not posted its proc-info is not there yet)
+  assert.deepEqual(none, { pids: [] });
+  const pid = pids.pids[0];
+  assert.equal(pids.pids.length, 1);
+  assert.deepEqual({ ...me.proc, argv: me.proc.argv.slice(0, 2), env: me.proc.env.A }, { pid, ppid: 1, uid: 1000, gid: 100, argv: ["/usr/local/bin/node", "-e"], env: "1", cwd: "/workspace/app", start: 1000 });
+  assert.deepEqual(other, {});
+  assert.equal(moved.proc.cwd, "/workspace");
+  assert.deepEqual(tcp, { sockets: [{ address: "::", port: 5173, pid, uid: 1000, inode: tcp.sockets[0].inode }] });
+  assert.ok(tcp.sockets[0].inode > 0);
+  const b = workers.made.find((w) => w.boot).boot;
+  assert.equal(b.proc, true);
+  assert.ok(Math.abs(b.boot - Date.now()) < 60_000);
+  await pod.dispose();
+});
+
 test("listen without a net Worker that listens: ENOTSUP; without an agent that does: only the net Worker", async () => {
   const { pod } = await boot({ pool: 0 });
   assert.equal((await pod.exec("node", js(["listen", "0.0.0.0", 3000]))).stdout, JSON.stringify({ error: -95 }) + "\n");
