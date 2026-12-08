@@ -202,6 +202,7 @@ impls.process_methods = (ctx, b, ref) => {
       return;
     }
     if (sub.loader === "extract-zip") { module.exports = lazy("extract-zip").extractZipBinding(ctx); return; }
+    if (sub.loader === "node-pty") { module.exports = lazy("node-pty").nodePtyBinding(ctx); return; }
     if (sub.loader === "bcrypt" || sub.loader === "argon2") {
       const [major, minor] = String(sub.version).split(".").map(Number);
       if (sub.loader === "argon2" && !(major > 0 || minor >= 40)) throw fail(filename, "argon2 " + sub.version + "'s binding (0.40 and up only)");

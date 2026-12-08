@@ -786,6 +786,7 @@ async function boot(m) {
   // A pod without a guest (boot's guest: false, docs/design/host-only.md): what would run there is not found, or (a node
   // option, WEBPOD_NODE=guest) unsupported; the fallback tables send nothing there.
   const noGuest = m.guest === false;
+  host.noGuest = noGuest;
   // sh -c's runner on the host (host-sh.js): for a child with no fds but 0 to 2 (the runner's commands get those).
   const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed: noGuest ? () => null : listed, shell: !o.stdio?.some((x, i) => x === "ipc" || (i > 2 && x !== "ignore")), noGuest }); };
   // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
@@ -827,7 +828,7 @@ async function boot(m) {
     const t = [0, 1, 2].map((k) => { const x = o.stdio[k], fd = x === "inherit" ? k : x && typeof x === "object" && x.fd <= 2 ? x.fd : -1; return fd >= 0 && !!host.tty[fd]; });
     return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
   };
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data, handle? } and { type: "ipc-end" } both
   // ways. What arrives before node binds it waits; once either side ended it, writes are dropped. A message with a
   // handle (send's sendHandle) goes once the handle is ready to go (pass(send): send(handle, transfer)), and what is
@@ -923,10 +924,13 @@ async function boot(m) {
   };
   host.spawn = (o, ev) => {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
-    const r = routeOf(o);
+    // o.pty ({ cols, rows }: node-pty's substitute, impl-node-pty.js): the program on a terminal of the guest's, which
+    // says itself what it makes of the name.
+    if (o.pty) o.cwd = absDir(o.cwd ?? host.cwd);
+    const r = o.pty ? { kind: "guest", argv: [o.file, ...o.args], reason: "a terminal (node-pty)" } : routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
-    if (nowhere(o, r)) return { error: -2 }; // UV_ENOENT
+    if (o.pty ? noGuest : nowhere(o, r)) return { error: -2 }; // UV_ENOENT
     let guest = r.kind === "guest";
     const ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
@@ -1102,6 +1106,8 @@ async function boot(m) {
       },
       // This process closed its end of the child's pipe at fd 3 and up: the child's writes there fail with EPIPE.
       closed: (fd) => { if (fd > 2 && fdWriters.has(fd)) chan.port1.postMessage({ type: "fd-closed", fd }); },
+      // (a terminal's, o.pty: its size)
+      resize: (cols, rows) => { if (o.pty && !exited) chan.port1.postMessage({ type: "resize", cols, rows }); },
       kill,
       ...(ipc ? { ipc } : {}),
     };

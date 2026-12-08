@@ -105,6 +105,23 @@ test("node in the guest runs on the host: argv, cwd, identity, output, exit code
   }
 });
 
+test("a host process's guest child on a terminal (node-pty's substitute): its size, a resize, its input, its exit", { skip }, async () => {
+  const t = await setup();
+  try {
+    const child = { runner: "guest", file: "sh", argv: ["sh", "-c", "stty size; sleep 0.6; stty size; read x; echo got $x; exit 3"], pty: { cols: 100, rows: 30 }, resize: { after: 200, cols: 120, rows: 40 }, input: "hi\n", inputAfter: 900 };
+    const r = await t.pod.exec("node", js(["spawn", child]), { cwd: t.ws });
+    assert.equal(r.code, 0, r.stderr);
+    const s = JSON.parse(r.stdout);
+    assert.equal(s.code, 3, JSON.stringify(s));
+    // (a terminal's output: CR LF, its input echoed; nothing on stderr)
+    assert.match(s.stdout, /^30 100\r\n40 120\r\n/, JSON.stringify(s.stdout));
+    assert.match(s.stdout, /got hi\r\n$/, JSON.stringify(s.stdout));
+    assert.equal(s.stderr, "");
+  } finally {
+    await t.close();
+  }
+});
+
 test("another user: a Worker and a 9P session of its own, checked as that user with its groups", { skip: skip || (process.getuid() !== 0 && "needs root") }, async () => {
   const t = await setup();
   try {

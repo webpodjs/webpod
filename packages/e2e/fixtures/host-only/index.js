@@ -59,6 +59,10 @@ async function run() {
     out.toolPwd = (await pod.exec("probe", ["pwd"], { cwd: "/tmp" })).stdout;
     // (PWD: the WASI runner's plan sets it; the launcher as a node script would not)
     out.toolEnv = (await pod.exec("probe", ["env", "PWD"])).stdout;
+    // node-pty's binding (host-exec's impl-node-pty.js): a terminal's program runs in the guest, and there is none.
+    await pod.fs.mkdir("/workspace/node_modules/node-pty/build/Release", { recursive: true });
+    await pod.fs.writeFile("/workspace/node_modules/node-pty/build/Release/pty.node", "");
+    out.pty = (await pod.exec("node", ["-e", "try { require('node-pty/build/Release/pty.node').fork('sh', [], [], '/workspace', 80, 24, -1, -1, true, '', () => {}); console.log('forked') } catch (e) { console.log(e.message) }"], { cwd: "/workspace" })).stdout.trim();
     out.etc = await pod.fs.readFile("/etc/hosts").then(() => "read", (e) => e.code);
     out.home = (await pod.exec("node", ["-e", "require('fs').writeFileSync(require('os').homedir() + '/.x', 'h'); console.log(require('fs').readFileSync('/root/.x', 'utf8'))"])).stdout.trim();
     out.homeFromPage = await pod.fs.readFile("/root/.x", "utf8").catch((e) => e.code);
