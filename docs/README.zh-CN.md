@@ -32,6 +32,7 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 
 - [引擎 ↔ 宿主 ABI（环形队列、块请求）](design/abi.md)
 - [引擎 Worker 接口与宿主拓扑](design/host-engine.md)
+- [分阶段启动：guest 之前先就绪的 host 侧](design/staged-boot.md)
 - [Guest Agent 协议](design/agent-protocol.md)
 - [存储：磁盘、OPFS 布局、镜像与快照](design/storage.md)
 - [共享 /workspace：传输与存储](design/workspace-fs.md)

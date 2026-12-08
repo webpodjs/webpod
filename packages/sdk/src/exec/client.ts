@@ -12,7 +12,7 @@ import { type CallbackPath, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
 import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner } from "../host-exec/controller.js";
 import { type RouteContext, routeTopLevel } from "../host-exec/route.js";
-import { type Lifetime, Rpc, readableFromPort, writableToPort } from "./wire.js";
+import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
 
 /** What `pod.backend` is for a pod in an execution origin. */
 export interface RemoteBackend extends PodBackend {
@@ -34,6 +34,17 @@ export interface RemoteBackend extends PodBackend {
   caCertificate(): Promise<string | null>;
   /** `pod.hostExec` of this pod: the execution origin's controller, over the control port. */
   readonly hostExec: HostExecSide;
+  /** Where its guest is (a boot with waitFor "host": "booting" until the guest event), and that promise. */
+  readonly guestState: "booting" | "ready" | "failed" | "none";
+  readonly guest: Promise<void>;
+}
+
+/** What the boot reply, and the guest event after a boot with waitFor "host", say of the guest and its engine. */
+interface GuestInfo {
+  agent: string | null;
+  bootedFrom: "cold" | "snapshot" | null;
+  timeline: BootEvent[];
+  host: RemoteBackend["host"];
 }
 
 /** The boot reply's view of the execution origin's hostExec controller. */
@@ -136,6 +147,7 @@ interface PodLink {
   fallback?: (e: HostExecFallback) => void;
   hostExecState?: (s: RemoteHostExecState) => void;
   agentRestart?: (e: AgentRestart) => void;
+  guest?: (e: { state: "ready" | "failed"; error?: WireError } & Partial<GuestInfo>) => void;
   netListen?: (c: PodListenChange) => void;
 }
 
@@ -264,6 +276,7 @@ async function openFrame(url: string): Promise<Frame> {
         else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
         else if (event.ev === "hostExecState") link.hostExecState?.(event.state as RemoteHostExecState);
         else if (event.ev === "agentRestart") link.agentRestart?.(event.event as AgentRestart);
+        else if (event.ev === "guest") link.guest?.(event as unknown as Parameters<NonNullable<PodLink["guest"]>>[0]);
         else if (event.ev === "netListen") link.netListen?.(event.change as PodListenChange);
         else if (event.ev === "hostExecLog") (link.callbacks["hostExec.onLog"] as ((level: string, text: string) => void) | undefined)?.(String(event.level), String(event.text));
       },
@@ -318,16 +331,6 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   let exited!: (exit: EngineExit) => void;
   const exitedP = new Promise<EngineExit>((resolve) => (exited = resolve));
   frame.pods.set(key, { callbacks, exited });
-  type BootReply = {
-    config: PodConfig;
-    agent: string | null;
-    bootedFrom: "cold" | "snapshot" | null;
-    storage: FsEphemeral | null;
-    timeline: BootEvent[];
-    host: RemoteBackend["host"];
-    has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
-    hostExec: RemoteHostExecState;
-  };
   let reply: BootReply;
   try {
     reply = await frame.rpc.call<BootReply>("boot", [key, spec, Object.keys(callbacks)]);
@@ -337,9 +340,9 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   }
   const restartListeners = new Set<(e: AgentRestart) => void>();
   const listenWatchers = new Set<(c: PodListenChange) => void>();
-  const backend = remoteBackend(frame, key, reply, exitedP, restartListeners, listenWatchers);
   const link = frame.pods.get(key)!;
   link.netListen = (c) => listenWatchers.forEach((l) => l(c));
+  const backend = remoteBackend(frame, key, reply, exitedP, restartListeners, listenWatchers, link);
   link.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
@@ -355,23 +358,46 @@ function release(frame: Frame, key: string): void {
   frame.iframe.remove();
 }
 
+/** The frame's answer to boot. */
+type BootReply = GuestInfo & {
+  config: PodConfig;
+  storage: FsEphemeral | null;
+  has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
+  hostExec: RemoteHostExecState;
+  /** Absent from a frame that boots to the guest only (the same version answers it). */
+  guestState?: "booting" | "ready" | "failed" | "none";
+};
+
 function remoteBackend(
   frame: Frame,
   key: string,
-  reply: {
-    config: PodConfig;
-    agent: string | null;
-    bootedFrom: "cold" | "snapshot" | null;
-    storage: FsEphemeral | null;
-    timeline: BootEvent[];
-    host: RemoteBackend["host"];
-    has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
-    hostExec: RemoteHostExecState;
-  },
+  reply: BootReply,
   exited: Promise<EngineExit>,
   restartListeners: Set<(e: AgentRestart) => void>,
   listenWatchers: Set<(c: PodListenChange) => void>,
+  link: PodLink,
 ): RemoteBackend {
+  // What the guest brings: in the reply, or with the guest event (waitFor "host").
+  const info: GuestInfo = { agent: reply.agent, bootedFrom: reply.bootedFrom, timeline: reply.timeline, host: reply.host };
+  let guestState = reply.guestState ?? "ready";
+  let settleGuest!: (e?: Error) => void;
+  const guest = new Promise<void>((resolve, reject) => (settleGuest = (e) => (e ? reject(e) : resolve())));
+  guest.catch(() => {});
+  if (guestState === "ready") settleGuest();
+  else if (guestState === "none") settleGuest(new WebPodError("UNSUPPORTED", "this pod has no guest"));
+  else if (guestState === "failed") settleGuest(new WebPodError("ENGINE_UNAVAILABLE", "the guest did not come up"));
+  link.guest = (e) => {
+    if (guestState !== "booting") return;
+    if (e.timeline) info.timeline = e.timeline;
+    if (e.state === "ready") {
+      Object.assign(info, { agent: e.agent ?? null, bootedFrom: e.bootedFrom ?? null, host: e.host ?? null });
+      guestState = "ready";
+      settleGuest();
+    } else {
+      guestState = "failed";
+      settleGuest(e.error ? fromWireError(e.error) : new WebPodError("ENGINE_UNAVAILABLE", "the guest did not come up"));
+    }
+  };
   const { rpc, lifetime } = frame;
   const call = <T>(op: string, args: unknown[] = [], transfer: Transferable[] = []) => rpc.call<T>(op, [key, ...args], transfer);
   // The pod's listening ports, host and guest: the frame's Pod watches them while someone here does (net.watch), and
@@ -444,7 +470,6 @@ function remoteBackend(
         import: (file, name) => call("snapshots.import", [file, name]),
       }
     : null;
-  let timeline = reply.timeline;
   const hostExec = new RemoteHostExec(
     reply.hostExec,
     (on) => call<RemoteHostExecState>("hostExec.enabled", [on]),
@@ -459,17 +484,27 @@ function remoteBackend(
     },
     listens,
     config: reply.config,
-    agent: reply.agent,
-    bootedFrom: reply.bootedFrom,
+    get agent() {
+      return info.agent;
+    },
+    get bootedFrom() {
+      return info.bootedFrom;
+    },
     storage: reply.storage,
     get timeline() {
-      return timeline;
+      return info.timeline;
     },
     async refreshTimeline() {
-      timeline = await call<BootEvent[]>("timeline");
-      return timeline;
+      info.timeline = await call<BootEvent[]>("timeline");
+      return info.timeline;
     },
-    host: reply.host,
+    get host() {
+      return info.host;
+    },
+    get guestState() {
+      return guestState;
+    },
+    guest,
     exited,
     fs,
     net,

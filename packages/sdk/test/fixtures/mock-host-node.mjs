@@ -362,7 +362,9 @@ async function run(m) {
       parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
       env.port1.postMessage("hang");
       await new Promise((r) => env.port1.once("message", r));
-      const next = () => (relays.length ? Promise.resolve(relays.shift()) : new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      // (thread 1's answer to its drain, once it is ending, is not what this waits for: it may come before the bounce)
+      const take = async () => (relays.length ? relays.shift() : await new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      const next = async () => { for (;;) { const m = await take(); if (m.msg?.echo !== "drain") return m; } };
       for (const end of [false, true]) {
         if (end) parentPort.postMessage({ type: "thread-end", tid: 1 });
         const ch = new MessageChannel();

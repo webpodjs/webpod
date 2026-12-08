@@ -132,7 +132,7 @@ function randomId(): string {
   if (c?.randomUUID) return c.randomUUID().replace(/-/g, "").slice(0, 16);
   return Math.random().toString(16).slice(2, 18);
 }
-import { createEngineBackend } from "./host/backend.js";
+import { startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { bootRemote } from "./exec/client.js";
@@ -331,6 +331,12 @@ export class Pod {
   readonly net: PodNet;
   /** Identifies this pod in preview URLs. */
   readonly id = randomId();
+  /**
+   * The boot's stages (docs/design/staged-boot.md): `host` (the workspace, host processes, their ports), `guest` (the
+   * guest is up: everything). Both resolved after a boot with `waitFor: "guest"` (the default); after `"host"`,
+   * `guest` resolves later, or rejects with why the guest did not come up (the pod has a handler of its own for it).
+   */
+  readonly ready: { readonly host: Promise<void>; readonly guest: Promise<void> };
   #backend: PodBackend;
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
@@ -359,6 +365,9 @@ export class Pod {
     this.#hostExec = hostExec;
     this.#outputBuffer = outputBuffer;
     this.fs = this.#guardFs(backend.fs);
+    const guest = backend.guest ?? Promise.resolve();
+    guest.catch(() => {});
+    this.ready = { host: Promise.resolve(), guest };
     this.#listens = new ListenTable(() => [this.#hostExec.listens, this.#backend.listens].filter((s): s is PodListens => !!s));
     this.net = {
       on: (event, listener) => (this.#disposed ? () => {} : this.#listens.on(event, listener)),
@@ -396,6 +405,7 @@ export class Pod {
   }
 
   static async #boot(options: BootOptions): Promise<Pod> {
+    if (options.waitFor !== undefined && options.waitFor !== "host" && options.waitFor !== "guest") throw new WebPodError("EINVAL", `waitFor: "host" or "guest", not ${String(options.waitFor)}`);
     const outputBuffer = options.outputBuffer === undefined ? DEFAULT_OUTPUT_BUFFER : bytesOption("outputBuffer", options.outputBuffer);
     // Host processes run in an execution origin unless the app says where (false: this page).
     const defaulted = options.executionOrigin === undefined && options.hostExec?.node === true && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
@@ -427,7 +437,7 @@ export class Pod {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
       else if (options.engine) {
         // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
-        backend = await createEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine), ...(options.hostExec?.node === true ? { hostShares: true } : {}) });
+        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine), ...(options.hostExec?.node === true ? { hostShares: true } : {}) });
       }
       else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
     } catch (e) {
@@ -441,6 +451,16 @@ export class Pod {
     } catch (e) {
       await backend.dispose().catch(() => {});
       throw e;
+    }
+    // The devices stage is done: with waitFor "host" the pod is handed out now, the guest comes later.
+    if (options.waitFor !== "host" && backend.guest) {
+      try {
+        await backend.guest;
+      } catch (e) {
+        await hostExec.dispose().catch(() => {});
+        await backend.dispose().catch(() => {});
+        throw e;
+      }
     }
     return new Pod(config, backend, hostExec, outputBuffer);
   }
@@ -464,6 +484,14 @@ export class Pod {
   /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */
   get hostExec(): PodHostExec {
     return this.#hostExec;
+  }
+
+  /**
+   * Where the guest is: `"booting"` (after a boot with `waitFor: "host"`: what needs it waits for it), `"ready"`, or
+   * `"failed"` (it did not come up, or its engine ended: what needs it rejects; the host side goes on).
+   */
+  get guestState(): "booting" | "ready" | "failed" | "none" {
+    return this.#backend.guestState ?? "ready";
   }
 
   /** `iso` when running cross-origin isolated (SAB, multiple vCPUs), `noiso` otherwise. */
