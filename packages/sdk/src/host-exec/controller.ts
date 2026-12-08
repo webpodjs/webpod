@@ -874,9 +874,15 @@ export class HostExecController implements HostExecSide {
   async _toolPlan(launcher: string, args: string[], env: Record<string, string>, cwd: string): Promise<{ module: string; argv: string[]; env: Record<string, string>; memoryMB?: number; what?: string } | null> {
     if (env.WEBPOD_WASI === "0") return null;
     const fs = this.#backend.fs;
+    // What the program sees on the host: the workspace and the shares, and elsewhere the read-only tree, which has no
+    // project's or package's files; not the guest's root file system, where pod.fs reads (waiting for the guest: a look
+    // for the project's pins up to /.webpod/tools.json took seconds at a page's first tool).
+    const roots = [this.#sessions!.workspace, ...this._sharePrefixes()];
+    const seen = (p: string) => roots.some((r) => inside(p, r));
     // Its real path: what the marker's package directory is relative to.
     let real = launcher;
     for (let i = 0; i < 8; i++) {
+      if (!seen(real)) return null;
       const st = await fs.lstat(real).catch(() => null);
       if (st?.type !== "symlink") break;
       const to = await fs.readlink(real);
@@ -896,16 +902,16 @@ export class HostExecController implements HostExecSide {
       );
       if (!wantText.length && !wantExists.length) break;
       await Promise.all([
-        ...wantText.map(async (p) => texts.set(p, await fs.readFile(p, "utf8").catch(() => null))),
-        ...wantExists.map(async (p) => exists.set(p, await fs.stat(p).then(() => true, () => false))),
+        ...wantText.map(async (p) => texts.set(p, seen(p) ? await fs.readFile(p, "utf8").catch(() => null) : null)),
+        ...wantExists.map(async (p) => exists.set(p, seen(p) && (await fs.stat(p).then(() => true, () => false)))),
       ]);
       plan = null;
     }
     const can = plan?.abi ? RUNNER_NEEDS[plan.abi] : undefined;
     if (!plan || plan.error || plan.missing || plan.guest || !can || !plan.pkg || !plan.file || !plan.argv) return null;
     if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
-    const file = plan.file, roots = [this.#sessions!.workspace, ...this._sharePrefixes()];
-    if (!roots.some((r) => inside(file, r))) return null;
+    const file = plan.file;
+    if (!seen(file)) return null;
     const marker = readMarker(texts.get(real) ?? "");
     const what = `${marker?.command ?? launcher} (${plan.pkg.name}@${plan.pkg.version})`;
     // (WEBPOD_WASIX_RUN: wpm's runner's, not the program's)
@@ -2170,7 +2176,9 @@ export class HostExecController implements HostExecSide {
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
   async #child(spec: ChildSpec, port: MessagePort, parent: HostWorker | null, force = false): Promise<void> {
     if (spec.runner === "guest") return this.#guestChild(spec, port);
+    const t0 = performance.now();
     await this._acquire(force);
+    const slot = performance.now();
     let w: HostWorker;
     try {
       // (a wasi one's process side has the sockets of a WASIX program)
@@ -2237,6 +2245,8 @@ export class HostExecController implements HostExecSide {
         guest: this.#guestTable,
         relay: true,
         ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
+        // (WEBPOD_HOST_STATS: where a wasm program's start went, for its stats trace)
+        ...(spec.runner === "wasi" && spec.env?.WEBPOD_HOST_STATS ? { marks: { queued: Math.round(slot - t0), worker: Math.round(performance.now() - slot) } } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.files ? { files: spec.files } : {}),
@@ -2839,12 +2849,15 @@ class HostProcess implements BackendProcess {
   async #start(env: Record<string, string>, cwd: string): Promise<void> {
     const c = this.#c;
     try {
+      const t0 = performance.now();
       await c._acquire();
       this.#slot = true;
       if (this.#state !== "starting") return this.#end();
+      const slot = performance.now();
       // A tool's program on the WASI runner (none: its launcher on host node).
       const wasm = this.#tool ? await c._toolPlan(this.#tool, this.#req.args, env, cwd).catch(() => null) : null;
       if (this.#state !== "starting") return this.#end();
+      const planned = performance.now();
       const w = wasm ? await c._wasiWorker() : await c._worker();
       if (this.#state !== "starting") {
         c._retire(w);
@@ -2859,7 +2872,9 @@ class HostProcess implements BackendProcess {
       // (the pod's CA variables it has not got, as the guest's processes have them from the agent; its files)
       const ca = c._caEnv(), own = { ...o.env, ...this.#req.env };
       for (const k of Object.keys(ca)) if (!(k in own) && !(wasm && k in wasm.env)) program.env[k] = ca[k];
-      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._startFields(w) });
+      // (WEBPOD_HOST_STATS: where a wasm program's start went, for its stats trace)
+      const marks = wasm && program.env.WEBPOD_HOST_STATS ? { marks: { queued: Math.round(slot - t0), plan: Math.round(planned - slot), worker: Math.round(performance.now() - planned) } } : {};
+      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...marks, ...c._startFields(w) });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
       if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);

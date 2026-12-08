@@ -1872,6 +1872,32 @@ test("pod.spawn of a tool: PATH as the guest's lookup (a program before the laun
   await pod.dispose();
 });
 
+test("pod.spawn of a tool: its plan reads what the program sees on the host, not the guest's root (a pin there is the guest's)", async () => {
+  const { pod, be } = await toolPod();
+  await be.fs.mkdir("/.webpod", { recursive: true });
+  await be.fs.writeFile("/.webpod/tools.json", JSON.stringify({ tools: { rg: "14.1.1-wp.2" } }));
+  const asked = [];
+  for (const k of ["readFile", "stat", "lstat", "readlink"]) {
+    const f = be.fs[k].bind(be.fs);
+    be.fs[k] = (p, ...a) => (asked.push(p), f(p, ...a));
+  }
+  const r = await pod.exec("rg", [], { cwd: "/workspace" });
+  assert.equal(JSON.parse(r.stdout.split("\n")[0]).wasm, RG_DIR + "/rg.wasm");
+  assert.ok(asked.includes("/workspace/.webpod/tools.json"), JSON.stringify(asked));
+  assert.deepEqual(asked.filter((p) => !/^\/(workspace|root|tmp)(\/|$)/.test(p)), []);
+  await pod.dispose();
+});
+
+test("pod.spawn of a tool with WEBPOD_HOST_STATS: its start says where the time before it went (marks)", async () => {
+  const { pod } = await toolPod();
+  const start = async (env) => JSON.parse((await pod.exec("rg", [], { cwd: "/workspace", env })).stdout.trim().split("\n")[1]);
+  assert.equal((await start({})).marks, undefined);
+  const { marks } = await start({ WEBPOD_HOST_STATS: "1" });
+  assert.deepEqual(Object.keys(marks), ["queued", "plan", "worker"]);
+  assert.ok(Object.values(marks).every((v) => Number.isInteger(v) && v >= 0), JSON.stringify(marks));
+  await pod.dispose();
+});
+
 test("toolLauncher: the first directory of PATH with the command, a launcher there; a guest's or an unknown one first: none", () => {
   const tools = { launchers: { "/root/.webpod/bin": ["rg"], "/root/.webpod/bin-low": ["ls", "rg2"] }, guest: { "/usr/bin": ["ls"], "/bin": [] } };
   const ctx = { execPath: "/usr/local/bin/node", commands: {}, workspace: "/workspace", shares: ["/root"], tools, path: "/root/.webpod/bin:/usr/bin:/bin:/root/.webpod/bin-low" };
