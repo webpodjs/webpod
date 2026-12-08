@@ -1370,6 +1370,12 @@ export class HostExecController implements HostExecSide {
     }
   }
 
+  /** @internal Whether `path` is a wpm launcher of the tool index (in a directory of PATH in the workspace or a share). */
+  _isLauncher(path: string): boolean {
+    const at = path.lastIndexOf("/");
+    return this.#tools?.launchers[path.slice(0, at) || "/"]?.includes(path.slice(at + 1)) ?? false;
+  }
+
   /**
    * @internal A booted wasi Worker for a wasm program (`net`: a process, with its sockets) or a WASIX program's wasm thread
    * (without): from its wasi pool, else a new one (another identity's too); the pool is filled again after.

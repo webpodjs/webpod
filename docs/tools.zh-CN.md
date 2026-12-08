@@ -18,7 +18,7 @@
 
 | | 在容器中启动：终端、shell 脚本 | 由应用启动：`pod.spawn("rg", ...)` | 由宿主进程启动：npm 脚本、`execSync` |
 |---|---|---|---|
-| 带 `hostExec: { node: true }` 的 `node-fast` | 宿主（node shim 把启动器交给宿主） | 宿主（SDK 像容器那样在 `PATH` 上找到启动器：见 `docs/host-exec.md`“从应用启动”；`runner` 为 `"host"`） | 宿主 |
+| 带 `hostExec: { node: true }` 的 `node-fast` | 宿主（node shim 把启动器交给宿主，宿主在 WASI runner 上启动其程序） | 宿主（SDK 像容器那样在 `PATH` 上找到启动器：见 `docs/host-exec.md`“从应用启动”；`runner` 为 `"host"`） | 宿主 |
 | 不带 `hostExec` 的 `node-fast` | 容器 | 容器 | （不存在宿主进程） |
 | `node`，无论是否带 `hostExec` | 容器 | 容器 | 容器 |
 | 纯宿主 Pod（`guest: false`） | （不存在容器） | 宿主 | 宿主 |
