@@ -655,6 +655,7 @@ async function bootEngine(
       return ready.session;
     },
     onAgentRestart: (listener) => ready.onAgentRestart(listener),
+    listens: ready.listens,
     get caSettled() {
       return caSettled;
     },
