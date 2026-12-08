@@ -646,10 +646,10 @@ async function onInit(m) {
   }
   const t0 = performance.now();
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
-  // imageUrl null: no disks (a host-only pod, docs/design/host-only.md): the workspace and the shares only.
-  if (m.imageUrl === null && m.workspace === false && !m.shares?.length) throw new Error("init: no image, no workspace and no shares: nothing to serve");
+  // imageUrl null (or none): no disks (a host-only pod, docs/design/host-only.md): the workspace and the shares only.
+  if (m.imageUrl == null && m.workspace === false && !m.shares?.length) throw new Error("init: no image, no workspace and no shares: nothing to serve");
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
-  volumes = m.imageUrl === null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
+  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
   const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
@@ -737,7 +737,8 @@ async function onInit(m) {
   const [retries, waited] = syncHandleRetries();
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
   log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes?.openTimings ?? "none"}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
-  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh });
+  // sharePorts: fs-port serves the shares' page sides too (share: id).
+  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh, sharePorts: true });
   if (volumes && m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
   // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.

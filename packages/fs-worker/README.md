@@ -102,7 +102,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths },
 ...{ class: "9p", id: <share>, msize, mountPoint }],
-  ephemeral: { data: ""|"locked"|"memory"|"stalled", workspace: ""|"locked"|"no-opfs"|"shared"|"stalled" }, dataFresh }
+  ephemeral: { data: ""|"locked"|"memory"|"stalled", workspace: ""|"locked"|"no-opfs"|"shared"|"stalled" }, dataFresh,
+  sharePorts: true } // fs-port takes share: id (the shares' page sides)
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 { type: "workspace-held" } // a "shared" workspace taken over: this tab holds it, serves host sessions
 { type: "step", text } // init's step ("init: volumes",...): what a "no reply to init" names
