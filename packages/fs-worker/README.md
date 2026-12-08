@@ -26,6 +26,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 // host -> worker
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
                                     // memory (and onConflict's ephemeral): sparse, memory for what is written
+                                    // imageUrl null: no disks (a host-only pod): the workspace and the shares only;
+                                    // manifestUrl, dataSize, dataBackend, packedUrl and prefetch are not used
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
   shareTabs?: true, // another tab holds the workspace: served by it (src/tabs.js), else
@@ -55,6 +57,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // (src/replays.js); the "settle" op is answered once
                                          // the ops before it are done and the guest replayed
                                          // the creates and deletes so far
+{ type: "fs-port", port: MessagePort, share: id } // a share's page side (pod.fs on its mount point): the same RPC, no replays
 { type: "stats" } // -> { type: "stats", root: { fetchedBytes, transferredBytes,
                                          // packed, packFallback?, fetchRequests, cacheHits, memoryHits },
                                          // workspace: content stats, wasmBytes: the wasm memory's size }

@@ -402,6 +402,7 @@ function relativePath(p) {
 function flushShare(sh) {
   const events = sh.fs?.takeEvents() ?? [];
   if (events.length && sh.hosts.size) toHosts(events, sh.hosts);
+  if (events.length) for (const b of sh.pages) b(events);
 }
 
 /**
@@ -642,15 +643,19 @@ async function onInit(m) {
   }
   const t0 = performance.now();
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
+  // imageUrl null: no disks (a host-only pod, docs/design/host-only.md): the workspace and the shares only.
+  if (m.imageUrl === null && m.workspace === false && !m.shares?.length) throw new Error("init: no image, no workspace and no shares: nothing to serve");
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
-  volumes = await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
+  volumes = m.imageUrl === null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
   const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
-  const devices = [
-    { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true, indirect: true },
-    { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
-  ];
+  const devices = volumes
+    ? [
+        { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true, indirect: true },
+        { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
+      ]
+    : [];
   let wsEphemeral = "";
   let tWorkspace = tVolumes;
   podId = m.podId;
@@ -663,7 +668,7 @@ async function onInit(m) {
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
     const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map() });
+    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map(), pages: [] });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -713,7 +718,7 @@ async function onInit(m) {
     });
   }
   const stalled = storageStalled();
-  const dataEphemeral = !volumes.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
+  const dataEphemeral = !volumes?.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
   if (stalled) {
     // In memory, then: what this tab writes is gone with it.
     const what = [dataEphemeral === "stalled" && "the data disk", wsEphemeral === "stalled" && "the workspace"].filter(Boolean);
@@ -722,15 +727,15 @@ async function onInit(m) {
   watchStalls();
   // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
   // snapshot's data disk can replace it.
-  const dataFresh = volumes.dataFresh && !m.restore;
+  const dataFresh = volumes !== null && volumes.dataFresh && !m.restore;
   // Where an init's time goes (iOS took 200-400 ms more in 0.1.3 than in 0.1.2), with
   // the sync access handles Safari refused and the retries' waits.
   const ms = (a, b) => Math.round(b - a);
   const [retries, waited] = syncHandleRetries();
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
-  log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes.openTimings ?? ""}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
+  log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes?.openTimings ?? "none"}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
   post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh });
-  if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
+  if (volumes && m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
   // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.
   sweepChunks(typeof m.sweepChunksMs === "number" ? m.sweepChunksMs : 60000);
@@ -802,9 +807,10 @@ function needSnapshots() {
 
 async function takeSnapshot(name, meta = {}) {
   needSnapshots();
-  const vols = { data: await volumes.snapshotData() };
+  const vols = volumes ? { data: await volumes.snapshotData() } : {};
   if (workspace) vols.workspace = await workspace.snapshot();
-  return snapshots.save(name, Date.now(), { ...meta, image: volumes.rootManifestId }, vols);
+  // Without disks (a host-only pod) the image is NO_IMAGE: a pod with disks refuses it unless forced.
+  return snapshots.save(name, Date.now(), { ...meta, image: volumes?.rootManifestId ?? NO_IMAGE }, vols);
 }
 
 async function restoreSnapshot(name, force) {
@@ -812,11 +818,11 @@ async function restoreSnapshot(name, force) {
   if (attached > 0) throw new Error("restore needs the pod stopped (before the engine attaches)");
   const info = (await snapshots.list()).find((s) => s.name === name);
   if (!info) throw new Error(`no snapshot ${name}`);
-  if (!force && info.meta.image && info.meta.image !== volumes.rootManifestId) {
-    throw new Error(`snapshot ${name} was taken on another image`);
+  if (!force && volumes && info.meta.image && info.meta.image !== volumes.rootManifestId) {
+    throw new Error(info.meta.image !== NO_IMAGE ? `snapshot ${name} was taken on another image` : `snapshot ${name} was taken without disks (a host-only pod): it has no data disk for this one (force restores its workspace and leaves the data disk)`);
   }
   const data = await snapshots.manifest(name, "data");
-  if (data) await volumes.restoreData(data);
+  if (data && volumes) await volumes.restoreData(data);
   const ws = await snapshots.manifest(name, "workspace");
   restoredSession = null;
   if (ws && workspace) {
@@ -833,8 +839,17 @@ async function restoreSnapshot(name, force) {
  * straight from the engine's memory, the engine's device state, the data disk and the
  * workspace, plus the binding metadata the resume will be checked against.
  */
+/** A snapshot's image (its meta) when the FS Worker has no disks: it has no data disk either. */
+const NO_IMAGE = "none";
+
+/** Memory snapshots, their checks and restores need the disks (a guest). */
+function needVolumes(what) {
+  if (!volumes) throw new Error(`${what}: this FS Worker has no disks (init without an image)`);
+}
+
 async function takeMemorySnapshot(m) {
   needSnapshots();
+  needVolumes("snapshot-memory");
   const ram = new Uint8Array(engineMemoryOf(m), m.ramOffset, m.ramSize);
   const vols = {
     ram: await snapshots.snapshotRam(ram),
@@ -852,6 +867,7 @@ async function takeMemorySnapshot(m) {
 
 async function memoryMismatches(name, meta) {
   needSnapshots();
+  needVolumes("a memory snapshot");
   return snapshots.checkBinding(name, { ...meta, image: volumes.rootManifestId });
 }
 
@@ -1116,6 +1132,7 @@ function onAttach(m) {
       }
     }));
   } else if (id === "webpod-root" || id === "webpod-data") {
+    needVolumes(`attach ${id}`);
     const tx = new RingProducer(memory, m.toEngine);
     volumes.setMaxRead(id, tx.maxMessageLen - COMPLETION_HEADER);
     volumes.setEngineMemory(memory);
@@ -1167,6 +1184,15 @@ self.onmessage = async ({ data: m }) => {
       case "detach":
         return await detachHost(String(m.client), m.id).catch((e) => post({ type: "error", client: m.client, message: `detach ${m.client}: ${e?.message ?? e}` }));
       case "fs-port":
+        if (m.share !== undefined) {
+          // A share's page side (pod.fs on /root, /tmp): its changes reach the page's watchers; no replays (the
+          // guest's v9fs sees the share's files as they are, cache=none).
+          const sh = shares.get(String(m.share));
+          if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
+          const fs = await shareFs(sh);
+          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh) }));
+          return;
+        }
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
         return;

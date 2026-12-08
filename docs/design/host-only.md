@@ -42,9 +42,9 @@ A full pod runs both (the second may finish after `Pod.boot` resolves, which is 
 
 **Read-only tree.** Host processes see npm's tree (`hostExec.tree`) at `/` besides the mounts, unchanged. The image's platform files (`/etc/alpine-release`, `/etc/os-release`, the OpenSSL names) are part of host-exec's generated files, not of the image, so they are there too. The image's fallback table (`/etc/webpod/host-exec.json`) is not: host-only pods route by the built-in rules, and by the learned table under `$HOME` when there is a home share.
 
-**`pod.fs`.** Paths under the workspace and the host shares' mount points go to the FS Worker (the shares through a page-side session of each, as the workspace's `fs-port`). Any other path is `ENOENT` for reads and `EROFS` for writes: there is no guest root file system. (Serving the read-only tree to `pod.fs` is possible later; nothing needs it now.)
+**`pod.fs`.** Paths under the workspace and the host shares' mount points go to the FS Worker (each share through a page side of its own: the FS Worker's `fs-port` with `share: <id>`, the same RPC as the workspace's without replays; a full pod mounts them in its devices step too). Any other path is `ENOENT` for reads and `EROFS` for writes: there is no guest root file system. (Serving the read-only tree to `pod.fs` is possible later; nothing needs it now.)
 
-**Snapshots.** `pod.snapshot(name)` takes the workspace (and the home share) only; the FS Worker's `snapshot` and `restore` skip the data disk when there are no volumes, and the snapshot's metadata has `image: null`, which a full pod refuses to restore unless forced (its data disk would not match) and a host-only pod accepts. Memory snapshots are `UNSUPPORTED`.
+**Snapshots.** `pod.snapshot(name)` takes the workspace (and the home share) only; the FS Worker's `snapshot` and `restore` skip the data disk when there are no volumes, and the snapshot's metadata has `image: "none"`, which a full pod refuses to restore unless forced (its data disk would not match) and a host-only pod accepts. Memory snapshots are `UNSUPPORTED`.
 
 ## 5. Network
 
