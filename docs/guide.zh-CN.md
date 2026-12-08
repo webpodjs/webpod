@@ -38,6 +38,8 @@ Pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 I
 3. **容器镜像**：内置镜像（`base`、`node`、`node-fast`、`python`，由 [webpod-images](https://github.com/webpodjs/webpod-images) 以相同版本号发布），或通过 `webpod-build` 构建的自定义镜像。
 
 > **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），Pod 首次启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
+>
+> 仅限首次启动：之后的启动是冷启动，因为数据盘此后已被改动。设置 `bootSnapshotResume: "always"`（`bootPod` 的选项，或 `engine.bootSnapshotResume`）后每次启动都从快照恢复，每次都重新使用快照的数据盘：**容器在共享目录（`/workspace`、`$HOME`、`/tmp`）之外对根文件系统的改动会在每次启动时被丢弃**（`apk add`、`npm i -g`、其他位置的文件）。它要求工作区没有 `localPaths`（与宿主进程的要求相同）；有 `localPaths` 时 Pod 冷启动。
 
 下载方式请参阅 [docs/quickstart.md](quickstart.md) 以及 [docs/deploy.md](deploy.md) 的“Release assets”一节。
 
@@ -102,6 +104,21 @@ const pod = await Pod.boot({
 ```
 
 引擎选项（启动快照、日志、超时）、宿主执行模式与执行源的说明见 [packages/sdk/README.md](../packages/sdk/README.md) 与 [docs/deploy.md](deploy.md)。
+
+### guest 就绪之前（`waitFor: "host"`）
+
+`Pod.boot` 默认在 guest 启动完成后才返回。传入 `waitFor: "host"` 后，只要 pod 自身这一侧就绪（FS Worker 与工作区、net Worker、宿主进程）就会返回，引擎在后台继续启动。这样编辑器可以在 Linux 启动完成之前就显示文件树，并启动宿主进程（`node`、`npm`、Node 扩展宿主）：
+
+```js
+const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "host" });
+pod.guestState; // "booting"
+await pod.fs.readdir("/workspace"); // 立即可用：由 FS Worker 提供
+const server = pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }); // 立即可用：宿主进程
+const git = pod.exec("git", ["status"]); // 等 guest 就绪后在 guest 中运行
+await pod.ready.guest; // guest 已就绪：pod.guestState 为 "ready"
+```
+
+guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以外的命令，以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
 
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
@@ -223,6 +240,9 @@ const url = await pod.net.expose(5173, preview);
 
 // 直接从宿主页面调用容器内 HTTP 接口
 const resp = await pod.fetch("http://localhost:5173/api/health");
+
+// 撤销该端口的预览：其 URL（包括已打开的预览）返回 503，与未暴露的 Pod 相同；其他端口的预览不受影响
+pod.net.unexpose(5173);
 ```
 
 要列出 pod 中进程正在监听的端口，并在端口打开或关闭时得到通知（例如 IDE 的端口转发），可以使用 `pod.net.listening()` 和 `pod.net.on("listen" | "close")`：

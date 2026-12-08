@@ -1,7 +1,7 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, sources?, net?, options?, proc?, boot? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, trees?, sources?, net?, options?, proc?, boot? }   <- { type: "booted", version, protocol } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
@@ -37,6 +37,9 @@ const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => impor
 importScripts("./host-node.js", "./node-ref.js");
 mark("importScripts");
 const PROTOCOL = 1;
+// This build's version: the package's (scripts/release/version.mjs sets it for a release; the repository stays at 0.0.0),
+// which booted tells the controller, whose SDK refuses another release's Workers.
+const VERSION = "0.0.0";
 const td = new TextDecoder(), te = new TextEncoder();
 const copyBytes = (b) => Uint8Array.prototype.slice.call(b);
 // Promise rejections nobody handled, as the realm reports them (node's PromiseRejectCallback; src/impl-loop.js).
@@ -67,7 +70,7 @@ const markSignal = (word, signum) => { Atomics.store(word, 0, signum); Atomics.a
 let booting = null;
 self.addEventListener("message", ({ data: m }) => {
   if (m?.type === "boot") {
-    booting = boot(m).then((start) => { hostPost({ type: "booted" }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
+    booting = boot(m).then((start) => { hostPost({ type: "booted", version: VERSION, protocol: PROTOCOL }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
@@ -171,7 +174,7 @@ function sharedEnv(sab, initial) {
 
 async function boot(m) {
   mark("boot");
-  if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
+  if (m.protocol !== PROTOCOL) throw new Error("host-exec worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
   // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
   // A shared view cannot be decoded: copied first.
@@ -539,6 +542,8 @@ async function boot(m) {
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
   const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
+  // More trees over it (the app's addTree), in their order.
+  for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
   // /proc (proc-vfs.js): this process's own from here, the other host processes' and the sockets from the controller
   // (where its boot says it answers proc); its start's argv and environment, as Linux's cmdline and environ.
   host.procStart = { argv: [EXEC_PATH], env: {}, at: Date.now() };
@@ -778,8 +783,11 @@ async function boot(m) {
   // A wasm program on the light WASI runner (wasi-worker.js), where the controller has one (boot's wasi); not
   // with an IPC channel (a WASI program has none).
   const wasi = m.wasi === true;
+  // A pod without a guest (boot's guest: false, docs/design/host-only.md): what would run there is not found, or (a node
+  // option, WEBPOD_NODE=guest) unsupported; the fallback tables send nothing there.
+  const noGuest = m.guest === false;
   // sh -c's runner on the host (host-sh.js): for a child with no fds but 0 to 2 (the runner's commands get those).
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed, shell: !o.stdio?.some((x, i) => x === "ipc" || (i > 2 && x !== "ignore")) }); };
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, wasi: wasi && !o.stdio?.includes("ipc"), substitute, listed: noGuest ? () => null : listed, shell: !o.stdio?.some((x, i) => x === "ipc" || (i > 2 && x !== "ignore")), noGuest }); };
   // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
   // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
@@ -857,6 +865,11 @@ async function boot(m) {
   // so that one that is nowhere is ENOENT, as node's spawn has it, not what the guest says of it (the shell of
   // `sh -c` is there: its own 127).
   const nowhere = (o, r) => {
+    if (noGuest && r.kind === "guest") {
+      if (/^node option|^WEBPOD_NODE=guest/.test(r.reason ?? "")) throw unsupported(r.reason + " (this pod has no guest to run it in)");
+      host.trace("spawn-enoent", o.file + " (no guest)");
+      return true;
+    }
     if (r.kind !== "guest" || r.reason !== "not found on the host") return false;
     const cwd = absDir(o.cwd ?? host.cwd), at = (p) => absDir(p.startsWith("/") ? p : cwd + "/" + p);
     const dirs = o.file.includes("/") ? [null] : (o.env?.PATH ?? "/bin:/usr/bin").split(":");
@@ -1374,6 +1387,8 @@ async function boot(m) {
     for (const [key, mod] of Object.entries(s.wasmModules ?? {})) if (!modules.has(key)) { labelModule(mod, key); modules.set(key, mod); }
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
     // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
+    // Trees added since this Worker booted (a pool's), then the guest's root files over them all.
+    for (const t of Array.isArray(s.trees) ? s.trees : []) root.addTree(t);
     if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     memWho = { ...memWho, pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv };
     host.procStart = { argv: [...(s.argv ?? [])], env: { ...(s.env ?? {}) }, at: Date.now() };

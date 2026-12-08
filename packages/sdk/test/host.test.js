@@ -441,7 +441,9 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   assert.deepEqual(fs.shares[0].localPaths, ["node_modules"]);
   assert.deepEqual(fs.ephemeral, { data: "", workspace: "no-opfs" });
   // Minimal stand-in for createWorkspaceFs(port): RPC for stat, events to onPageChanges.
+  let wsPort;
   const createWorkspaceFs = (port, { onPageChanges }) => {
+    wsPort = port;
     let next = 1;
     const pending = new Map();
     port.on("message", (m) => {
@@ -455,6 +457,7 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   try {
     const seen = [];
     const watcher = await pod.fs.watch(other, (e) => seen.push(...e)); // through the agent
+    wsPort.postMessage({ op: "change" });
     for (let i = 0; i < 200 && !logs.some((l) => l.startsWith("9p ")); i++) await new Promise((r) => setTimeout(r, 10));
     assert.match(logs.find((l) => l.startsWith("9p ")), /9p webpod-ws msize=1048576 capacity=4194304 reply type=101 9P2000.L/);
     assert.equal(pod.backend.host.devices.find((d) => d.class === "9p").id, "webpod-ws");
@@ -528,17 +531,19 @@ test("engine skipping unsupported devices: their Workers are released, boot cont
   }
 });
 
-test("a net Worker stopped by a failed warm resume is restarted for the cold boot", { skip }, async () => {
+test("the pod's net Worker stays through a failed warm resume: detached, attached again for the cold boot", { skip }, async () => {
   const snapDir = (await import("node:fs")).mkdtempSync("/tmp/webpod-net-reattach-");
   let created = 0;
+  const logs = [];
   const make = deviceWorker("mock-net-worker.mjs");
-  const net = netWorker("mock-net-worker.mjs", { createWorker: (u) => (created++, make(u)) });
+  const net = netWorker("mock-net-worker.mjs", { createWorker: (u) => (created++, make(u)), onLog: (_l, text) => logs.push(text) });
   const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "p7" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
   // No such snapshot: the resume fails after the NIC was attached, then the Pod cold boots.
   const pod = await Pod.boot({ engine: engine({ fs, net, snapshot: "missing" }) });
   try {
     assert.equal(pod.backend.bootedFrom, "cold");
-    assert.equal(created, 2);
+    assert.equal(created, 1);
+    assert.deepEqual(logs.filter((l) => /^net (start|detach)/.test(l)), ["net start guest=true", "net detach"]);
     assert.ok(pod.backend.host.devices.some((d) => d.class === "net"));
     assert.equal((await pod.exec("echo", ["net ok"])).stdout, "net ok\n");
   } finally {
@@ -760,14 +765,30 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
     assert.equal(pod.backend.host.boot.memory, "256M");
     assert.ok(!logs.some((l) => l.startsWith("fs fetch-boot-snapshot")));
     await pod.dispose();
-    // The import fails: cold boot with a fresh FS Worker.
+    // bootSnapshotResume "always": a later boot resumes too, the data disk the snapshot's again.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: false, bootFrom: "published" }), bootSnapshot, bootSnapshotResume: "always", onLog }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(logs.includes("fs restore boot") && logs.some((l) => /resuming it again \(bootSnapshotResume "always"\)/.test(l)), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["again"])).stdout, "again\n");
+    await pod.dispose();
+    // ... but not with local paths on the data disk: warned, cold.
+    logs.length = 0;
+    const withLocal = () => fsWorker("mock-fs-worker.mjs", { podId: "p8", workspace: { localPaths: ["node_modules"] } }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, dataFresh: false, bootFrom: "published" }), onLog });
+    pod = await Pod.boot({ engine: engine({ fs: withLocal, bootSnapshot, bootSnapshotResume: "always", onLog }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /bootSnapshotResume "always" needs a workspace without localPaths \(\/workspace\/node_modules/.test(l)), JSON.stringify(logs));
+    assert.ok(!logs.includes("fs restore boot"));
+    await pod.dispose();
+    await assert.rejects(Pod.boot({ engine: engine({ fs: fsFactory({}), bootSnapshot, bootSnapshotResume: "sometimes" }) }), (e) => e.code === "EINVAL" && /bootSnapshotResume/.test(e.message));
+    // The import fails: cold boot.
     pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true }), bootSnapshot, onLog }) });
     assert.equal(pod.backend.bootedFrom, "cold");
     assert.ok(logs.some((l) => /boot snapshot not resumed .*HTTP 404.*; cold boot/.test(l)), JSON.stringify(logs));
     await pod.dispose();
     // The restore fails, before the engine reports its channels (it is not waited for) or after:
-    // that engine is stopped with its devices never attached, its FS Worker stopped before the
-    // fresh one opens, and the pod boots cold.
+    // that engine is stopped with its devices never attached, and the pod boots cold on the same
+    // FS Worker (the pod's: its page and host processes may use it already).
     for (const [restoreFail, channelsMs] of [[0, 300], [300, 0]]) {
       logs.length = 0;
       const engines = [];
@@ -787,9 +808,8 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
       const warned = logs.indexOf("boot snapshot not resumed (EIO: restore: mock restore failed); cold boot");
       assert.ok(warned >= 0, why);
       assert.ok(!logs.slice(0, warned).some((l) => l.startsWith("fs attach ")), why);
-      const inits = logs.flatMap((l, i) => (l.startsWith("fs init ") ? [i] : []));
-      assert.equal(inits.length, 2, why);
-      assert.ok(logs.indexOf("fs stop") > inits[0] && logs.indexOf("fs stop") < inits[1], why);
+      assert.equal(logs.filter((l) => l.startsWith("fs init ")).length, 1, why);
+      assert.ok(!logs.includes("fs stop") && logs.findIndex((l) => l.startsWith("fs attach ")) > warned, why);
       assert.equal(engines.length, 2, why);
       assert.deepEqual([engines[0].terminated, engines[1].terminated], [true, false], why);
       assert.equal(engines[0].types.includes("channels"), channelsMs === 0, why);

@@ -18,6 +18,22 @@ test('first visit resumes from the boot snapshot, the next boot is cold', async 
   }
 });
 
+// engine.bootSnapshotResume "always": every boot of the pod resumes from the boot snapshot, the next one too.
+test('bootSnapshotResume always: the next boot resumes from the boot snapshot too', async ({ page, browserName, request }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS (scripts/stage-pod.sh)');
+  test.skip(!(await request.get('/images/base/boot/boot.json')).ok(), 'no boot snapshot staged under images/base/boot/');
+  test.setTimeout(300_000);
+  const pod = `boot-always-${browserName}-${Date.now()}`;
+  for (const visit of [1, 2]) {
+    await page.goto(`/boot-timing/index.html?pod=${pod}&boot=1&resume=always`);
+    const r = await page.evaluate(() => (window as any).__timing);
+    expect(r.ok, r.error).toBe(true);
+    expect(r.bootedFrom, JSON.stringify(r.t.log)).toBe('snapshot');
+    expect(r.echo).toBe('up\n');
+    console.log(browserName, 'always, visit', visit, JSON.stringify(r.t), JSON.stringify(r.timeline.map((e: { at: number; event: string }) => e.event + '@' + e.at)));
+  }
+});
+
 //: where Pod.boot's time goes, with WebKit's one-time OPFS cost (about 0.3-0.4 ms per OPFS file of the origin,
 // on the first sync access handle use after a page load) made visible with 1000 files. Prints the timings; checks
 // that each pod boots as asked. WEBPOD_E2E_TIMING=1 to run it (it is a measurement).

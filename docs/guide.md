@@ -38,6 +38,8 @@ A `webpod` deployment consists of three parts that must share the **same release
 3. **Container images**: Built-in images (`base`, `node`, `node-fast`, `python`, released by [webpod-images](https://github.com/webpodjs/webpod-images) with the same version) or custom images created with `webpod-build`.
 
 > **Tip**: Keep the engine and images on the same release version. A released image includes a boot snapshot bound to that release's engine build, so a pod's first boot resumes in a few seconds instead of a ~20 s cold Linux boot; with another engine build it boots cold.
+>
+> Only the first boot: the pod's later boots are cold, as its data disk has changed since. With `bootSnapshotResume: "always"` (`bootPod`'s, or `engine.bootSnapshotResume`) every boot resumes, on the snapshot's data disk again each time: **what the guest changed in its root file system outside the shares (`/workspace`, `$HOME`, `/tmp`) is discarded at each boot** (`apk add`, `npm i -g`, files elsewhere). It needs a workspace without `localPaths` (as host processes have it); with some the pod boots cold.
 
 Where to download them: [docs/quickstart.md](quickstart.md) and [docs/deploy.md](deploy.md), "Release assets".
 
@@ -102,6 +104,21 @@ const pod = await Pod.boot({
 ```
 
 The engine options (boot snapshots, logs, timeouts), host execution and execution origins are described in [packages/sdk/README.md](../packages/sdk/README.md) and [docs/deploy.md](deploy.md).
+
+### Before the guest is up (`waitFor: "host"`)
+
+`Pod.boot` resolves once the guest is up. With `waitFor: "host"` it resolves as soon as the pod's own side is ready (the FS Worker with the workspace, the net Worker, host processes), while the engine boots on, so an editor can show the file tree and start host processes (`node`, `npm`, a Node extension host) before Linux has booted:
+
+```js
+const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "host" });
+pod.guestState; // "booting"
+await pod.fs.readdir("/workspace"); // now: the FS Worker's
+const server = pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }); // now: a host process
+const git = pod.exec("git", ["status"]); // waits for the guest, then runs there
+await pod.ready.guest; // the guest is up: pod.guestState is "ready"
+```
+
+Until the guest is up, what needs it waits for it: `pod.fs` outside the workspace, processes that run in the guest (any command but node, npm and npx, a `pty`), snapshots. A connection to a port only the guest could serve is refused (`ECONNREFUSED`). If the guest does not come up, `pod.ready.guest` rejects with the error `Pod.boot` would have rejected with, `pod.guestState` is `"failed"`, every call that needs the guest rejects with the same error, and the workspace and host processes go on until `pod.dispose()`. A waiting call has no timeout of its own: race `pod.ready.guest` against one if you need it. Details: [design/staged-boot.md](design/staged-boot.md).
 
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
@@ -223,6 +240,9 @@ const url = await pod.net.expose(5173, preview);
 
 // Or call the pod's HTTP server directly from your app
 const resp = await pod.fetch("http://localhost:5173/api/health");
+
+// Withdraw that preview: its URL (in open previews too) answers 503, as a pod that is not exposed; other ports' previews stay
+pod.net.unexpose(5173);
 ```
 
 To list the ports the pod's processes listen on, and to hear when one opens or closes (for an IDE's port forwarding), use `pod.net.listening()` and `pod.net.on("listen" | "close")`:

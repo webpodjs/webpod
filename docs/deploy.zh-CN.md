@@ -95,7 +95,7 @@ tar --zstd -xf webpod-image-node-$v.tar.zst -C webpod/images/node
 
 | 部署方式 | 方法 |
 |---|---|
-| Cloudflare（两者） | `cd edge/cloudflare && npx wrangler secret put RELAY_SECRET && npx wrangler secret put CORS_SECRET && npx wrangler deploy`；在 `wrangler.toml` 中设置 `ALLOWED_ORIGINS`。不支持 UDP（Workers 没有 UDP 套接字）。 |
+| Cloudflare（两者） | [webpod-edge](https://github.com/webpodjs/webpod-edge)：使用它的 Deploy to Cloudflare 按钮，或在其检出目录中执行 `npm ci && npx wrangler secret put RELAY_SECRET && npx wrangler secret put CORS_SECRET && npm run deploy`；在它的 `wrangler.toml` 中设置 `ALLOWED_ORIGINS`。不支持 UDP（Workers 没有 UDP 套接字）。 |
 | 自托管中继 | `webpod-relay serve --listen 0.0.0.0:8790 --secret-env WEBPOD_RELAY_SECRET`（`crates/webpod-relay`，其中有 `Dockerfile`），放在 TLS 终结器后面以提供 `wss://`；支持 TCP 和 UDP |
 | 自托管 CORS 代理 | `webpod-cors-proxy --listen 0.0.0.0:8791 --secret-env WEBPOD_CORS_SECRET --allow-origin https://app.example`（`crates/webpod-cors-proxy`） |
 

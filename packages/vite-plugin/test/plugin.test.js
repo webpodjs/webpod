@@ -81,6 +81,29 @@ describe("dev server", () => {
     assert.match(await sw.text(), /webpod/);
   });
 
+  test("assets: revalidated by their ETag or Last-Modified, a 304 with the isolation headers; a changed file whole", async () => {
+    const f = url + "webpod/fs-worker/worker.js";
+    const first = await fetch(f);
+    const etag = first.headers.get("etag"), modified = first.headers.get("last-modified");
+    assert.equal(first.headers.get("cache-control"), "no-cache");
+    assert.match(etag, /^W\/"[0-9a-f]+-[0-9a-f]+"$/);
+    assert.ok(modified);
+    for (const h of [{ "if-none-match": etag }, { "if-none-match": '"other", ' + etag.slice(2) }, { "if-modified-since": modified }]) {
+      const r = await fetch(f, { headers: h });
+      assert.equal(r.status, 304, JSON.stringify(h));
+      assert.equal(r.headers.get("etag"), etag);
+      assert.equal(r.headers.get("cross-origin-embedder-policy"), "require-corp");
+      assert.equal(r.headers.get("cross-origin-resource-policy"), "same-origin");
+    }
+    assert.equal((await fetch(f, { headers: { "if-none-match": '"other"' } })).status, 200);
+    assert.equal((await fetch(f, { headers: { "if-modified-since": new Date(Date.parse(modified) - 60000).toUTCString() } })).status, 200);
+    writeFileSync(join(dir, "fsw/worker.js"), "// fs, changed");
+    const changed = await fetch(f, { headers: { "if-none-match": etag } });
+    assert.equal(changed.status, 200);
+    assert.equal(await changed.text(), "// fs, changed");
+    writeFileSync(join(dir, "fsw/worker.js"), "// fs");
+  });
+
   test("images: Range requests", async () => {
     const f = url + "webpod/images/base/root.erofs";
     let r = await fetch(f, { headers: { range: "bytes=100-199" } });
@@ -401,6 +424,27 @@ describe("host processes", () => {
     // The SDK's own default (Pod.defaultExecutionOrigin, in pod.js) aside.
     const own = bundle.replace(/webpodexec\.top\/webpod\/v[^/]+\/sdk\/exec-frame\.html/g, "");
     assert.ok(!own.includes("exec-frame.html"), "no execution origin in the build");
+  });
+});
+
+describe("host-only pods", () => {
+  test("no engine: needs hostExec; the build has no engine, bootPod({ guest: false }) boots without one", async () => {
+    fixture();
+    try {
+      assert.throws(() => webpod({ fsWorker: join(dir, "fsw") }).configResolved?.({ root: join(dir, "app"), base: "/", command: "build", logger: { warn() {} } }), /set engine, or hostExec/);
+      const outDir = join(dir, "out-ho");
+      const execDir = join(dir, "exec-ho");
+      const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
+      const plugins = [webpod({ fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), executionOrigin, hostExec: { dir: join(dir, "hostx"), tree: join(dir, "tree/npm.bin") } })];
+      await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins, build: { outDir, emptyOutDir: true } });
+      assert.ok(!existsSync(join(outDir, "webpod/engine")) && !existsSync(join(execDir, "engine")));
+      assert.ok(existsSync(join(execDir, "host-exec/worker.js")) && existsSync(join(execDir, "fs-worker/worker.js")));
+      const bundle = readdirSync(join(outDir, "assets")).map((f) => readFileSync(join(outDir, "assets", f), "utf8")).join("");
+      assert.match(bundle, /engineManifest:\s*null/);
+      assert.match(bundle, /guest:\s*!1|guest:\s*false/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

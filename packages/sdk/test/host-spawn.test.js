@@ -479,6 +479,13 @@ test("HostExecInfo: runners while host processes can start, mounts with the read
     pod.hostExec.enabled = false;
     await until(() => sent.length === 3);
     assert.deepEqual(sent[2].runners, []);
+    // A tree added: its roots (given, or its packages' and files' directories) are the host's paths too.
+    pod.hostExec.enabled = true;
+    await until(() => sent.length === 4);
+    await pod.hostExec.addTree(treeBin({ "/opt/server/out/main.js": "", "/opt/server/package.json": "" }));
+    assert.deepEqual(sent[4].mounts, ["/workspace", "/root", "/tmp", "/opt/server", "/opt/tools", "/usr/local/lib/node_modules/npm"]);
+    await pod.hostExec.addTree(treeBin({ "/srv/a/b/c.js": "" }), { roots: ["/srv"] });
+    assert.deepEqual(sent[5].mounts, ["/workspace", "/root", "/tmp", "/opt/server", "/opt/tools", "/srv", "/usr/local/lib/node_modules/npm"]);
   } finally {
     await pod.dispose();
     child.kill();

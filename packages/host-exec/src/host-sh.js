@@ -488,6 +488,11 @@ function shellMain() {
   if (plan) return shellRunner(plan);
   const c = require("child_process").spawn("/bin/sh", ["-c", script], { stdio: "inherit", env: { ...env, WEBPOD_HOST_SH: "0" } });
   c.on("close", (code, sig) => (sig ? process.kill(process.pid, sig) : process.exit(code)));
+  // No sh to run it (a pod without a guest): as a shell that cannot run a script.
+  c.on("error", (e) => {
+    process.stderr.write("sh: this script is not of the host shell's subset and needs the guest's sh (" + e.message + ")\n");
+    process.exit(127);
+  });
 }
 
 export const SHELL_RUNNER = [

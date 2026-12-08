@@ -23,8 +23,11 @@ import { ASSET_HEADERS, inside, sendFile } from "./serve.js";
 export { parseRange } from "./serve.js";
 
 export interface WebpodPluginOptions {
-  /** Engine build directory: engine-manifest.json and the files it names. */
-  engine: string;
+  /**
+   * Engine build directory: engine-manifest.json and the files it names. Unset: no engine, for an app whose pods are
+   * all host-only (`bootPod({ guest: false })`, needs `hostExec`).
+   */
+  engine?: string;
   /**
    * Pod images by name: directories with `root.erofs` and `root.erofs.wpim` (and the optional
    * `root.erofs.wpz`, `root.erofs.prefetch.json`, `boot/`), as written by `webpod-build`.
@@ -217,10 +220,8 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   const fsDir = o.fsWorker ?? packageDist("@webpodjs/fs-worker", config.root);
   if (!fsDir) throw new Error("@webpodjs/vite-plugin: set fsWorker or install @webpodjs/fs-worker");
   const netDir = o.netWorker === false ? null : (o.netWorker ?? packageDist("@webpodjs/net-worker", config.root));
-  const mounts: [string, string][] = [
-    ["engine/", resolve(config.root, o.engine)],
-    ["fs-worker/", resolve(config.root, fsDir)],
-  ];
+  if (!o.engine && !o.hostExec) throw new Error("@webpodjs/vite-plugin: set engine, or hostExec for host-only pods (bootPod({ guest: false }))");
+  const mounts: [string, string][] = [...(o.engine ? [["engine/", resolve(config.root, o.engine)] as [string, string]] : []), ["fs-worker/", resolve(config.root, fsDir)]];
   if (netDir) mounts.push(["net-worker/", resolve(config.root, netDir)]);
   const hx = o.hostExec === true ? {} : o.hostExec || null;
   const files: [string, string][] = [];
@@ -522,7 +523,7 @@ export const executionOrigin = ${l.executionOrigin ? executionFrame(l) : "null"}
 /** Where the assets are for a pod in the execution origin (its root: sdk/, engine/, ...). */
 const execBase = executionOrigin && new URL("../", executionOrigin).href;
 export const urls = {
-  engineManifest: base + "engine/engine-manifest.json",
+  engineManifest: ${l.mounts.some(([m]) => m === "engine/") ? 'base + "engine/engine-manifest.json"' : "null"},
   fsWorker: base + "fs-worker/worker.js",
   netWorker: ${l.net ? 'base + "net-worker/worker.js"' : "null"},
   /** Host processes (plugin option hostExec): the node Worker and npm's read-only tree. */
@@ -575,9 +576,12 @@ export async function registerPreview() {
  */
 export async function bootPod(options = {}) {
   if (options.preview !== false) await registerPreview();
+  // A host-only pod (guest: false): no engine and no image, host processes only.
+  const hostOnly = options.guest === false;
   const name = options.image ?? Object.keys(images)[0];
-  const image = images[name];
+  const image = hostOnly ? {} : images[name];
   if (!image) throw new Error("webpod: unknown image " + name + "; add it to the Vite plugin's images");
+  if (!hostOnly && !urls.engineManifest) throw new Error("webpod: the Vite plugin has no engine: set its engine, or bootPod({ guest: false, hostExec: { node: true } }) for a host-only pod");
   const id = options.id ?? "webpod";
   const log = {
     onLog: options.onLog ?? ((level, text) => (level === "warn" || level === "error") && console.warn("[webpod]", text)),
@@ -589,14 +593,19 @@ export async function bootPod(options = {}) {
   // Host processes: the plugin's Worker and tree, where the pod runs. In this page only when the
   // app says so (executionOrigin: false here or in the plugin's options): code npm installs would
   // run with the app's privileges.
-  const hostExec = options.hostExec && {
+  // (a host-only pod's are node's at once)
+  const hostExec = (options.hostExec || hostOnly) && {
     ...(urls.hostExec ? { workerUrl: at(urls.hostExec), ...(urls.hostExecTree ? { tree: at(urls.hostExecTree) } : {}) } : {}),
+    ...(hostOnly ? { node: true } : {}),
     ...options.hostExec,
   };
   if (hostExec?.node && !exec && options.executionOrigin !== false && !${l.hostInPage}) {
     throw new Error("webpod: host processes run in an execution origin: set the Vite plugin's hostExec (or executionOrigin), or bootPod({ executionOrigin: false }) to run them in this page, only for code you trust");
   }
-  const init = {
+  const init = hostOnly ? {
+    // No disks; all of the workspace shared, and the host shares ($HOME, /tmp) of node-fast.
+    podId: id, imageUrl: null, workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"], ...options.fs,
+  } : {
     podId: id, imageUrl: at(image.imageUrl), manifestUrl: at(image.manifestUrl),
     // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it; host
     // processes need all of it shared (node_modules too).
@@ -610,9 +619,24 @@ export async function bootPod(options = {}) {
   const noNet = options.network === false || !urls.netWorker;
   // The image's tools (build.json): their launchers, downloaded on first use; options.tools replaces them.
   const tools = options.tools ?? image.tools;
+  if (hostOnly) {
+    const fs = exec ? { url: at(urls.fsWorker), init, options: log } : () => fsWorker(urls.fsWorker, init, log);
+    const net = noNet ? undefined : exec ? { url: at(urls.netWorker), options: log } : netWorker(urls.netWorker, log);
+    return Pod.boot({
+      guest: false,
+      executionOrigin: exec ? executionOrigin : false,
+      persist: id,
+      isolation: "require",
+      network: options.network || undefined,
+      engine: { fs, net, ...log },
+      hostExec,
+      tools: options.tools,
+    });
+  }
   if (exec) {
     return Pod.boot({
       executionOrigin,
+      waitFor: options.waitFor,
       memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
       cpus: options.cpus,
       persist: id,
@@ -623,6 +647,7 @@ export async function bootPod(options = {}) {
         fs: { url: at(urls.fsWorker), init, options: log },
         net: noNet ? undefined : { url: at(urls.netWorker), options: log },
         bootSnapshot,
+        bootSnapshotResume: options.bootSnapshotResume,
         cmdline: options.cmdline,
         ...log,
         onConsole: options.onConsole,
@@ -633,6 +658,7 @@ export async function bootPod(options = {}) {
   }
   return Pod.boot({
     executionOrigin: false,
+    waitFor: options.waitFor,
     // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
     memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
     cpus: options.cpus,
@@ -641,10 +667,11 @@ export async function bootPod(options = {}) {
     network: options.network || undefined,
     engine: {
       manifestUrl: urls.engineManifest,
-      // A factory: a snapshot that does not resume falls back to a cold boot on a new FS Worker.
+      // A factory: the FS Worker opens while the engine starts (and a boot snapshot's boot.json loads).
       fs: () => fsWorker(urls.fsWorker, init, log),
       net: noNet ? undefined : netWorker(urls.netWorker, log),
       bootSnapshot,
+      bootSnapshotResume: options.bootSnapshotResume,
       cmdline: options.cmdline,
       ...log,
       onConsole: options.onConsole,

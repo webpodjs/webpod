@@ -75,7 +75,7 @@ New tags (`listen-watch` in Hello):
 - `Pod.net.on` and `listening()` merge the sources of listening ports, each a `PodListens` (`watch(listener)`: the open ones as `listen`, then each change; `snapshot()`): the host side, `HostExecSide.listens` (the controller's listen table), and the backend's, `PodBackend.listens` (the agent backend's guest watch). They keep one table keyed as above, and emit only changes.
 - The first `on` subscriber makes the backend send WatchListen, and the last unsubscribe stops it.
 - **Execution origin.** The pod runs in the frame, so the frame's Pod does the merging. The app's `pod.net.on` sends `net.watch` over the frame's RPC, the frame forwards the events as `netListen` (as `agentRestart` is forwarded), and `listening()` is an RPC call. The app's own host-exec side (`RemoteHostExec`) adds nothing, so nothing is counted twice.
-- **Before the guest is ready** (host processes first): host events come at once. The guest's snapshot comes once the agent is ready, if someone watches by then.
+- **Before the guest is ready** (host processes first): host events come at once. The guest's snapshot comes once the agent is ready, if someone watches by then; `listening()` before then has the host's only.
 - **Without a guest** (pure host mode): host events only.
 
 ## Tests

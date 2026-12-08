@@ -1,6 +1,6 @@
 # webpod CORS proxy protocol v1
 
-Status: **v1**, implemented by `crates/webpod-cors-proxy` (self-hosted Rust binary) and the Cloudflare Worker in `edge/cloudflare` (`src/cors.js`), and used by webpod-net's `CorsProxy` route (the net Worker's `corsProxy` option and `via: "cors-proxy"` routes, [net-worker README](../../packages/net-worker/README.md)).
+Status: **v1**, implemented by `crates/webpod-cors-proxy` (self-hosted Rust binary) and the Cloudflare Worker of [webpod-edge](https://github.com/webpodjs/webpod-edge) (`src/cors.js`), and used by webpod-net's `CorsProxy` route (the net Worker's `corsProxy` option and `via: "cors-proxy"` routes, [net-worker README](../../packages/net-worker/README.md)).
 
 The CORS proxy lets the browser egress reach HTTP(S) servers that do not send CORS headers (apt, pip and npm registries, most APIs) and restores what `fetch()` hides: forbidden request headers (`Cookie`, `User-Agent`, `Referer`, `Origin`...), `Set-Cookie` and every other response header, and 3xx responses with their `Location`. It is still HTTP: it does not replace the L4 relay for raw TCP.
 

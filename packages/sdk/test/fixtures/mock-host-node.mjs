@@ -64,7 +64,8 @@ parentPort.on("message", (m) => {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
     // bootMs: a boot that takes a while, as a real one's 200 ms.
-    const booted = () => parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    // (its version: the SDK's, as a Worker of the same release says, else workerData's)
+    const booted = () => parentPort.postMessage({ type: "booted", version: workerData?.version === undefined ? m.sdk : workerData.version ?? undefined, protocol: workerData?.protocol ?? m.protocol, mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
     if (workerData?.bootMs) setTimeout(booted, workerData.bootMs);
     else booted();
   } else if (m.type === "start") {
@@ -188,7 +189,7 @@ async function run(m) {
     else if (op === "wasiInfo") out(1, JSON.stringify({ wasm: m.wasm ?? null, wasi: boot.wasi ?? null, sources: !!boot.sources, net: !!boot.net, ...(m.signals ? { signals: m.signals } : {}), ...(m.rootFiles ? { rootFiles: m.rootFiles.map((f) => f.path) } : {}) }) + "\n");
     //: start's rootFiles (their bytes, one SharedArrayBuffer for all) and the CA's variables of its environment
     else if (op === "rootFiles") out(1, JSON.stringify({ files: (m.rootFiles ?? []).map((f) => [f.path, f.mode.toString(8), new TextDecoder().decode(f.data.slice()), f.data.buffer instanceof SharedArrayBuffer]), SSL_CERT_FILE: m.env.SSL_CERT_FILE ?? null, SSL_CERT_DIR: m.env.SSL_CERT_DIR ?? null, CURL_CA_BUNDLE: m.env.CURL_CA_BUNDLE ?? null }) + "\n");
-    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: [...Object.keys(boot.wasmModules ?? {}), ...Object.keys(m.wasmModules ?? {})], startWasm: Object.keys(m.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
+    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: [...Object.keys(boot.wasmModules ?? {}), ...Object.keys(m.wasmModules ?? {})], startWasm: Object.keys(m.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree, trees: [boot.tree, ...(boot.trees ?? []), ...(m.trees ?? [])].filter(Boolean).map((t) => [t instanceof SharedArrayBuffer, new Uint8Array(t)[0]]), bootTrees: boot.trees?.length ?? 0, startTrees: m.trees?.length ?? 0 }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
       const buf = new Uint8Array(4096);
@@ -362,7 +363,9 @@ async function run(m) {
       parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
       env.port1.postMessage("hang");
       await new Promise((r) => env.port1.once("message", r));
-      const next = () => (relays.length ? Promise.resolve(relays.shift()) : new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      // (thread 1's answer to its drain, once it is ending, is not what this waits for: it may come before the bounce)
+      const take = async () => (relays.length ? relays.shift() : await new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      const next = async () => { for (;;) { const m = await take(); if (m.msg?.echo !== "drain") return m; } };
       for (const end of [false, true]) {
         if (end) parentPort.postMessage({ type: "thread-end", tid: 1 });
         const ch = new MessageChannel();

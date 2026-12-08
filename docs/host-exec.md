@@ -20,7 +20,7 @@ A **host process** is one dedicated Worker running Node's own JavaScript library
 
 Host processes start in two ways:
 
-- **From the app**: `pod.spawn` and `pod.exec` of `node`, `npm` or `npx`, with a cwd under `/workspace` (the default) or a host share. The process's `runner` says `"host"` or `"guest"`.
+- **From the app**: `pod.spawn` and `pod.exec` of `node`, `npm` or `npx`, with a cwd under `/workspace` (the default) or a host share. The process's `runner` says `"host"` or `"guest"`. So do those of a tool's command (`docs/tools.md`): where `PATH` (the spawn's `env`'s, else `hostExec.env`'s, else the images') leads to a wpm launcher in the workspace or a share before any program of the guest's of that name, the launcher's program runs on a light WASI Worker, as a host process's child would (the project's `.webpod/tools.json`, the manifest's `argv0`, `args`, `env`, `cwd` and memory), and what its runner would do otherwise (download a package registered with `pod.tools.register` first, a node program, an argument the manifest sends to the guest) runs the launcher as a host node process; a directory of `PATH` the SDK does not know (one of the guest's before the guest is up, a relative one) leaves the command to the guest. The SDK reads the launchers on `PATH` ahead (at the start, and again when a host process ended: a `wpm install` that exited, `pod.tools.install`'s, is seen by the next spawn).
 - **From the guest**, with an image that has host mode (`node-fast`, below): a `node` started there (a terminal, an npm script, a `#!/usr/bin/env node` bin) runs on the host through the image's node shim, with its terminal, stdin, signals and exit code passed through.
 
 The read-only tree also has a few of the image's own files, those that tell a program which platform it is on, so that it takes what it would in the guest: `/etc/alpine-release`, `/etc/os-release` (a link to `/usr/lib/os-release`, as in the image) and the names of the image's OpenSSL libraries in `/usr/lib` (`libssl.so.3`, `libcrypto.so.3`). node-gyp-build 4.x asks `/etc/alpine-release` which libc a prebuild is for (without it host processes took glibc's), prisma `/etc/os-release` and those names for its binary target (it took Debian's, `debian-openssl-1.1.x`, with a warning that it found no OpenSSL). The libraries are the guest's: their names are links to `/.webpod/guest-only/...`, which is not there, so opening one fails with ENOENT (host processes have no use for them). In the guest they are regular files: a program that lists `/usr/lib` and then stats or opens each name without taking ENOENT (a scan of its own, `fs.cpSync("/usr/lib",...)`) throws on the host where it does not in the guest. These files are generated from the image (`packages/host-exec/src/guest-files.js` by `scripts/guest-files.mjs`), and the build fails when `node-version.json` names another one (and webpod-images' release when its `node-fast/source` or `node/source` is not `node-version.json`'s, `check-sources.mjs`): a new image needs them generated again.
@@ -123,9 +123,10 @@ const pod = await Pod.boot({
 |---|---|
 | `node` | `true`: `node`, `npm` and `npx` run on the host (default false) |
 | `workerUrl` | `@webpodjs/host-exec`'s `dist/worker.js`: required with `node` in the app's page; in an execution origin, its `host-exec/worker.js` by default |
-| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
+| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer`, or several, each one's entries over the ones before (default: `tree.bin` next to the Worker, if there is one); more with `pod.hostExec.addTree` (below) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
+| `wasiPool` | wasi Workers booted ahead for the next wasm programs (a wasm git, ripgrep), once one ran (a pod that runs none boots none): one kind for a program's process and one for a WASIX program's wasm thread, so that a wasix-lite program finds both; each saves its program a Worker's start (80 to 100 ms each with a pod's guest running; `git --version` from a host process: a median of 145 ms without, 112 ms with one, 85 to 98 ms with 2, Chromium). Each idle one counts as 8 MB of what `memoryBudgetMB` leaves (default 1; with `pool: 0`, 0) |
 | `poolBurst` | Workers booted ahead while processes start one right after another: when a process started within 5 s of the last finds none booted (it waits about 200 ms for one), the pool keeps this many until 5 s go by without such a miss, then ends the ones past `pool`; each idle one counts as 32 MB of what `memoryBudgetMB` leaves (default 3, 2 on phones and small devices; 0 with `pool: 0`; 0: `pool` only) |
 | `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
@@ -151,6 +152,67 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 - **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, ...), a `pty`, a `user`, a cwd outside `/workspace` and the shares, or `WEBPOD_NODE: "guest"` in its `env`.
 - **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an API not there yet): with nothing visible done yet (no output, file change, child or socket) it runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with exit code 70 and `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)` on stderr (`rerun: false`).
+
+**More read-only trees** (an app's own files for host processes, such as a server package that is not in the workspace): `pod.hostExec.addTree(tree, { roots? })`, with a tree in `tree.bin`'s format (`packages/host-exec/src/ro-tree.js`; `packages/host-exec/test/npm-tree.mjs` makes one). The tree is an `ArrayBuffer`, a `SharedArrayBuffer`, or a URL that is fetched where the pod runs (in an execution origin, there).
+
+- Processes started once it resolves see its files over the trees before it: `hostExec.tree`'s, then the trees added earlier. Where two trees have the same path, the later one's entry wins; their directories are merged. Running processes do not see it.
+- `roots` are the paths of the tree that a `node` started in the guest is handed to the host for (`HostExecInfo`). By default these are the tree's packages' directories and its files' directories, as for npm's tree.
+- Each tree is kept once, on a `SharedArrayBuffer` that every Worker shares. An `ArrayBuffer` is copied once onto one (in an execution origin it is transferred there first, not copied). A URL with a `Content-Length` is read into one as it downloads.
+- `hostExec.tree` takes several trees too (`[npmTree, serverTree]`), so the page does not have to join them.
+
+```js
+const pod = await bootPod({ hostExec: { node: true } });
+// the IDE's server, fetched while the pod and the page load
+await pod.hostExec.addTree("https://cdn.example.com/webcode/server-1.0.0.tree.bin", { roots: ["/opt/webcode"] });
+const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
+```
+
+### Before the guest is up
+
+With `Pod.boot({ waitFor: "host" })` (`docs/guide.md`, "Before the guest is up") host processes start before the guest has booted: `status.node` is `"on"` once `Pod.boot` resolves, and `pod.spawn` of `node`, `npm` and `npx` runs on the host at once, with the workspace, the host shares, the net Worker and the ports. Until the guest is up:
+
+- their children that run in the guest (a shell script, `git`, a native program), and a process that falls back to the guest, wait for it, then run there;
+- they route their node children by the built-in rules only: the fallback tables (the image's `/etc/webpod/host-exec.json`, the learned one in `$HOME`) are read from the guest once it is up, and apply to the processes started after that. A child the image's table would send to the guest starts on the host, and falls back by itself if it does what host mode cannot;
+- their TLS trusts the pod CA alone (`/etc/webpod/pod-ca.pem`, `SSL_CERT_FILE`), the net Worker's; the processes started once the guest installed it get its files;
+- a listen holds the port on the net Worker at once (the page and other host processes reach it), and in the guest once it is up (for the guest's own connections to it); `localhost:<port>` of a guest server is refused, as nothing listens there yet;
+- a kill of a guest pid is `ESRCH`.
+
+### Host-only pods
+
+A host-only pod loads no engine and boots no guest: only host processes run, on the FS Worker's workspace and host shares and the net Worker (`docs/design/host-only.md`). It downloads a few megabytes instead of the engine and an image (below) and is ready in a fraction of a second, for pages that need only JavaScript tooling: an agent's artifact or canvas, a playground, an editor's extension host.
+
+```js
+const pod = await Pod.boot({
+  guest: false,
+  engine: {
+    fs: { url: "../fs-worker/worker.js", init: { podId: "canvas", workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] } },
+    net: { url: "../net-worker/worker.js" },
+  },
+  hostExec: { node: true },
+});
+await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
+(await pod.exec("node", ["index.js"])).stdout; // "v22.23.5\n"
+```
+
+With the vite plugin: `bootPod({ guest: false })` (the plugin needs no `engine` or `images` then, only `hostExec`). It runs in the execution origin as any pod with host processes, and needs cross-origin isolation.
+
+- **Options**: `guest: false` needs `hostExec.node` and `engine.fs`, whose `init` has no `imageUrl` (no disks) and `workspace.localPaths: []`; `engine.net` is optional (without it no network and no `pod.fetch`). The engine's own options (`manifestUrl`, `bootSnapshot`, `snapshot`, `cmdline`, ...), `image`, `memory`, `cpus`, `network.lan`, `tools` and `backend` are refused (`EINVAL`; `tools`: `UNSUPPORTED`, the tool packages need an image with wpm).
+- **Files**: the workspace and the host shares (`/root`, `/tmp`) are the same stores as a full pod's of the same `podId`, which can later open them. `pod.fs` serves those mounts; any other path is `ENOENT` (`EROFS` to write). Fill a new workspace with `pod.fs` or `importTar`. `pod.snapshot()` takes the workspace and `$HOME` (a pod with disks refuses such a snapshot unless forced); memory snapshots are `UNSUPPORTED`.
+- **Processes**: `node`, `npm`, `npx`, and `sh -c` of the host shell's subset run on the host. A command in such a script that is no host program exits 127 (`sh: ls: not found`), and a script outside the subset says it needs the guest's sh. What a full pod would run in the guest fails at once with `UNSUPPORTED` and the reason: another program (`git`, a shell without `-c`), a `pty`, a `user`, a cwd outside the mounts, `--inspect` and the other node options host mode does not run. A host process's child that would run in the guest is `ENOENT`, as node reports a missing program; a process that falls back while it runs exits with code 70 (no rerun). `hostExec.enabled = false` is refused.
+- **Network**: `pod.fetch`, `pod.net.connect` and previews reach host processes' servers; a port nobody listens on is refused at once (`ECONNREFUSED`). Host processes' sockets go out through the net Worker's routes, CORS proxy and relay as in a full pod.
+- **State**: `pod.guestState` is `"none"`, `pod.ready.guest` rejects with `UNSUPPORTED`, `pod.console` is `UNSUPPORTED`.
+
+What a host-only pod downloads, against a full `node-fast` pod's first boot (this release's execution origin, compressed sizes as served):
+
+| | Full pod | Host-only pod |
+|---|---|---|
+| Engine (`qemu-system-x86_64.wasm`, `webpod-guest.data`: kernel and initramfs) | 2.3 MB + 22.2 MB | none |
+| Image boot snapshot (`ram.img.wpz`) and the image's chunks it reads | 26.8 MB + those chunks | none |
+| FS Worker and net Worker (wasm) | 0.5 MB + 0.5 MB | 0.5 MB + 0.5 MB |
+| host-exec (`node-lib.json`, `host-node.js`, `worker.js`) | 2.8 MB | 2.8 MB |
+| npm's tree (`tree.bin`, only for npm and the other package managers) | 17.1 MB | 17.1 MB |
+
+In Playwright (Linux, a cold cache, the tree not used) a host-only pod's `Pod.boot` took 0.13 s in Chromium, 0.43 s in WebKit and 1.3 s in Firefox, and its first `node` process's output came 0.8, 1.5 and 1.9 s after the page asked for the pod.
 
 ## The `node-fast` image
 
@@ -408,6 +470,8 @@ The process's owner and the controller get the word with the signals it has hand
 - SolidStart 2's `vite dev`: after an edit the page sometimes shows the old module until another edit or a reload. It is a race of vite's module runner (upstream): an SSR request that has not finished when the full reload comes leaves the runner with the old module, and native node shows it too when the file watcher is 8 to 12 ms late. On WebKit a host process's `fs.watch` and its SSR are slower, which puts more edits in that window.
 
 ## Diagnostics
+
+**Versions.** host-exec's Workers and the net Worker say their build's version to the SDK (host-exec's `booted`, the net Worker's `ready`): a release's, or `0.0.0` for one built from the repository. The SDK refuses another release's for host processes, since what crosses between them (handles passed over IPC, host sockets) may differ from one release to the next: a net Worker of another release at `Pod.boot`, a host-exec Worker of another release (or an older one, which says no version, or of another protocol) once the first one booted. `pod.hostExec.status` is then `{ node: "unavailable", reason }`, the reason naming both versions and the `workerUrl` (`host-exec is 0.3.4, not the SDK's 0.3.3: serve host-exec of the same release (hostExec.workerUrl …)`), the same is logged as a warning, and what would have run on the host runs in the guest (a host-only pod runs nothing). Serve each release's `host-exec/` and net Worker with its SDK (the Vite plugin and the SDK's execution origin do); a `0.0.0` build on either side is not compared.
 
 `WEBPOD_HOST_DIAG=1` in a host process's environment (`hostExec.env`, a spawn's `env`, or exported in the guest) makes the process post traces, which the SDK logs as warnings (`host-exec [pid] diag...`): its state every 2 s (its last file system operations, event loop, mounts, sockets and children), each blocking wait past 5 s (a 9P reply, `spawnSync`, the controller, stdin), and each wasm compilation and instantiation before and after. In its Worker, `self.__webpodDiag()` returns that state while the event loop is free. `WEBPOD_NAPI_DEBUG=1` prints the messages between a napi-rs substitute and its Web Worker threads.
 

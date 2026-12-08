@@ -21,7 +21,7 @@ import type {
 import { parseSize } from "./units.js";
 import { connectOverPort, fetchOverPort } from "./net/client.js";
 import type { PodSocket } from "./net/client.js";
-import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod } from "./net/preview.js";
+import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod, unexposePort } from "./net/preview.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
 
@@ -34,6 +34,12 @@ export interface PodNet {
    * previews share, or this page's origin).
    */
   expose(port: number, options?: ExposeOptions): Promise<string>;
+  /**
+   * Withdraw the preview of guest port `port` that `expose` gave: its URL, in previews already open too, is answered as
+   * that of a pod that is not exposed (503, `x-webpod-error: pod-not-running`), a WebSocket to the port from a preview
+   * fails; the pod's other ports keep their previews. `expose` serves it again, at the same URL. Again: nothing more.
+   */
+  unexpose(port: number): void;
   /** Raw TCP connection to a guest port. Rejects with ECONNREFUSED if nothing listens. */
   connect(port: number): Promise<PodSocket>;
   /**
@@ -126,7 +132,7 @@ function randomId(): string {
   if (c?.randomUUID) return c.randomUUID().replace(/-/g, "").slice(0, 16);
   return Math.random().toString(16).slice(2, 18);
 }
-import { createEngineBackend } from "./host/backend.js";
+import { startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { bootRemote } from "./exec/client.js";
@@ -164,6 +170,25 @@ function claimLan(options: BootOptions, place: string): (() => void) | null {
 const DEFAULT_IMAGE = "webpod/base";
 const DEFAULT_MEMORY = 512 * 1024 ** 2;
 
+/** The engine's own options, which a host-only pod (guest: false) has no use for: refused rather than ignored. */
+const ENGINE_ONLY = ["manifestUrl", "cmdline", "kernelCmdline", "bootSnapshot", "snapshot", "snapshotFallback", "tbSize", "prepare", "prepared", "blocks", "engineTimeoutMs", "bootTimeoutMs", "onConsole", "pumps", "createPumpWorker", "createWorker", "loadManifest", "freezePaths", "agentRestarts", "caCertificate"] as const;
+
+/** A host-only pod's options (docs/design/host-only.md), checked before it boots anywhere. */
+function checkHostOnly(options: BootOptions): void {
+  if (options.guest === undefined || options.guest === true) return;
+  if (options.guest !== false) throw new WebPodError("EINVAL", `guest: true or false, not ${String(options.guest)}`);
+  const why = (what: string) => new WebPodError("EINVAL", `guest: false: ${what}`);
+  if (options.backend !== undefined) throw why("a custom backend says itself what it runs (no backend option)");
+  if (options.hostExec?.node !== true) throw why("host processes are all such a pod runs: needs hostExec: { node: true }");
+  if (!options.engine?.fs) throw why("needs engine.fs (its FS Worker, whose init has no image)");
+  const engineOnly = ENGINE_ONLY.filter((k) => (options.engine as Record<string, unknown>)[k] !== undefined);
+  if (engineOnly.length) throw why(`no engine runs: engine.${engineOnly.join(", engine.")} not allowed`);
+  const machine = (["image", "memory", "cpus"] as const).filter((k) => options[k] !== undefined);
+  if (machine.length) throw why(`no guest machine: ${machine.join(", ")} not allowed`);
+  if (options.network?.lan) throw why("a page LAN links guests: no network.lan");
+  if (options.tools?.length) throw new WebPodError("UNSUPPORTED", "guest: false: tool packages (wpm) need an image with wpm: no tools");
+}
+
 function resolveConfig(options: BootOptions): PodConfig {
   const isolated = globalThis.crossOriginIsolated === true;
   if (options.isolation === "require" && !isolated) {
@@ -173,6 +198,7 @@ function resolveConfig(options: BootOptions): PodConfig {
   const cpus = options.cpus ?? 1;
   if (!Number.isInteger(cpus) || cpus < 1) throw new WebPodError("EINVAL", `invalid cpus: ${cpus}`);
   if (cpus > 1 && mode === "noiso") throw new WebPodError("UNSUPPORTED", "cpus > 1 requires cross-origin isolation");
+  if (options.guest === false) return { image: "", memoryBytes: 0, cpus: 0, persist: options.persist ?? null, mode, guest: false };
   return {
     image: options.image ?? DEFAULT_IMAGE,
     memoryBytes: options.memory === undefined ? DEFAULT_MEMORY : parseSize(options.memory),
@@ -325,6 +351,12 @@ export class Pod {
   readonly net: PodNet;
   /** Identifies this pod in preview URLs. */
   readonly id = randomId();
+  /**
+   * The boot's stages (docs/design/staged-boot.md): `host` (the workspace, host processes, their ports), `guest` (the
+   * guest is up: everything). Both resolved after a boot with `waitFor: "guest"` (the default); after `"host"`,
+   * `guest` resolves later, or rejects with why the guest did not come up (the pod has a handler of its own for it).
+   */
+  readonly ready: { readonly host: Promise<void>; readonly guest: Promise<void> };
   #backend: PodBackend;
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
@@ -353,6 +385,9 @@ export class Pod {
     this.#hostExec = hostExec;
     this.#outputBuffer = outputBuffer;
     this.fs = this.#guardFs(backend.fs);
+    const guest = backend.guest ?? Promise.resolve();
+    guest.catch(() => {});
+    this.ready = { host: Promise.resolve(), guest };
     this.#listens = new ListenTable(() => [this.#hostExec.listens, this.#backend.listens].filter((s): s is PodListens => !!s));
     this.net = {
       on: (event, listener) => (this.#disposed ? () => {} : this.#listens.on(event, listener)),
@@ -361,6 +396,7 @@ export class Pod {
         return this.#listens.listening();
       },
       expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }),
+      unexpose: (port) => unexposePort(this.id, port),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
         withAsyncIterator(socket.readable);
@@ -389,14 +425,16 @@ export class Pod {
   }
 
   static async #boot(options: BootOptions): Promise<Pod> {
+    if (options.waitFor !== undefined && options.waitFor !== "host" && options.waitFor !== "guest") throw new WebPodError("EINVAL", `waitFor: "host" or "guest", not ${String(options.waitFor)}`);
     const outputBuffer = options.outputBuffer === undefined ? DEFAULT_OUTPUT_BUFFER : bytesOption("outputBuffer", options.outputBuffer);
+    checkHostOnly(options);
     // Host processes run in an execution origin unless the app says where (false: this page).
     const defaulted = options.executionOrigin === undefined && options.hostExec?.node === true && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
     const execution = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
     if (typeof execution === "string") {
       const release = claimLan(options, new URL(execution, globalThis.location?.href).href);
       try {
-        if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl)");
+        if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", options.guest === false ? "guest: false: needs engine.fs" : "no engine configured: pass options.engine (manifestUrl)");
         // hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
         const backend = await bootRemote({ ...options, executionOrigin: execution });
         return new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
@@ -420,7 +458,7 @@ export class Pod {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
       else if (options.engine) {
         // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
-        backend = await createEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine), ...(options.hostExec?.node === true ? { hostShares: true } : {}) });
+        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) });
       }
       else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
     } catch (e) {
@@ -434,6 +472,16 @@ export class Pod {
     } catch (e) {
       await backend.dispose().catch(() => {});
       throw e;
+    }
+    // The devices stage is done: with waitFor "host" the pod is handed out now, the guest comes later.
+    if (options.waitFor !== "host" && backend.guest && backend.guestState !== "none") {
+      try {
+        await backend.guest;
+      } catch (e) {
+        await hostExec.dispose().catch(() => {});
+        await backend.dispose().catch(() => {});
+        throw e;
+      }
     }
     return new Pod(config, backend, hostExec, outputBuffer);
   }
@@ -457,6 +505,14 @@ export class Pod {
   /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */
   get hostExec(): PodHostExec {
     return this.#hostExec;
+  }
+
+  /**
+   * Where the guest is: `"booting"` (after a boot with `waitFor: "host"`: what needs it waits for it), `"ready"`, or
+   * `"failed"` (it did not come up, or its engine ended: what needs it rejects; the host side goes on).
+   */
+  get guestState(): "booting" | "ready" | "failed" | "none" {
+    return this.#backend.guestState ?? "ready";
   }
 
   /** `iso` when running cross-origin isolated (SAB, multiple vCPUs), `noiso` otherwise. */
