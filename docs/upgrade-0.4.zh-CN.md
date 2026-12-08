@@ -14,6 +14,7 @@
 ## 启动
 
 - **`Pod.boot` 仍在容器就绪后返回**，除非设置了 `waitFor: "host"`。设置后，在引擎启动之前 `pod.backend.host` 会抛出 `UNSUPPORTED`，在容器就绪之前 `pod.backend.bootedFrom` 与 `agent` 为空，需要容器的操作会等待它：读取这些值的代码之前请先 `await pod.ready.guest`（[用户指南](guide.zh-CN.md) 的“guest 就绪之前”）。
+- **`ArrayBuffer` 形式的 `hostExec.tree` 会转移到执行源**：运行在执行源中的 Pod（`hostExec.node` 时的默认）与 `addTree` 一样以转移（transfer）方式接收它，而不是复制，因此应用页面不再保留这棵树：`Pod.boot` 发出之后该 `ArrayBuffer` 即被分离（`byteLength` 为 0）。用同一个缓冲区启动多个 Pod、或启动失败后再次启动的应用，请为每次启动传入副本（`tree.slice(0)`）或 URL（由执行源自行获取）。在页面中运行的 Pod（`executionOrigin: false`）仍与以前一样复制它。
 - **设备 Worker 归 Pod 所有**：`engine.fs` 或 `engine.net` 的 attachment 一直服务到 `pod.dispose()` 为止（由它停止），不受引擎状态影响。启动快照或内存快照恢复失败时，会在同一个 FS Worker 上冷启动：每次启动只调用一次 `engine.fs` 工厂函数（以前冷启动回退时会再调用一次）。统计回退时创建的 Worker 数、或期望 FS Worker 随引擎一起停止的代码需要相应调整。
 - **镜像的启动快照可以在每次启动时恢复**（`engine.bootSnapshotResume: "always"`、`bootPod({ bootSnapshotResume })`），需要显式开启：它会在每次启动时丢弃容器在 `/workspace`、`$HOME`、`/tmp` 之外对根文件系统的改动。
 
