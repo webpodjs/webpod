@@ -105,7 +105,9 @@ export interface HostExecOptions {
    * Booted wasi Workers (host-exec's wasi-worker.js) kept ready for the next wasm programs, once one ran (a pod that
    * runs none boots none): this many for a program's process, and as many for a WASIX program's wasm thread. Each saves
    * its program a Worker's start and sessions (80 to 100 ms with a pod's guest running). Each idle one counts as 8 MB
-   * of memoryBudgetMB (none is kept when that is taken). Default 1 (with `pool: 0`, 0).
+   * of memoryBudgetMB (none is kept when that is taken). Default 2, 1 on constrained devices (with `pool: 0`, 0): with
+   * one, commands one after another (a wasm git's, rg's) alternated between a pooled Worker and one still booting (a
+   * Worker boots in about as long as such a command runs), with 2 the next is booted by then.
    */
   wasiPool?: number;
   /**
@@ -1393,7 +1395,7 @@ export class HostExecController implements HostExecSide {
 
   /** The wasi pools (wasiPool), those of a kind taken once, as far as the memory budget leaves room for idle Workers. */
   #fillWasi(): void {
-    const target = this.#o.wasiPool ?? ((this.#o.pool ?? 1) === 0 ? 0 : 1);
+    const target = this.#o.wasiPool ?? ((this.#o.pool ?? 1) === 0 ? 0 : constrainedDevice() ? 1 : 2);
     const room = () => this.#memBudget - this.#memUsed >= IDLE_WASI_MB * (this.#wasiWarm.length + this.#threadWarm.length + 1);
     for (const [used, warm, net] of [[this.#wasiUsed, this.#wasiWarm, true], [this.#threadUsed, this.#threadWarm, false]] as const) {
       while (used && this.#enabled && !this.#disposed && warm.length < target && room()) {
