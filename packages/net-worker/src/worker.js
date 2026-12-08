@@ -59,7 +59,11 @@ let nextAccepted = 0;
  */
 const guestConnects = new Map();
 let nextGuestConnect = 0;
+/** start's guest: false: no engine will attach. */
+let noGuest = false;
 function guestLocalhost(port) {
+  // No guest will be there (start's guest: false).
+  if (noGuest) return Promise.reject(new Error("connection refused"));
   const req = ++nextGuestConnect;
   post({ type: "host-connect-guest", req, port });
   return new Promise((resolve, reject) => {
@@ -438,7 +442,8 @@ function onStart(m) {
   return (starting ??= (async () => {
     await ready;
     set_logger((level, text) => log(level, text), m.logLevel ?? null);
-    const network = { ...(m.network ?? {}), ...(m.guest === false ? { guest: false } : {}) };
+    noGuest = m.guest === false;
+    const network = { ...(m.network ?? {}), ...(noGuest ? { guest: false } : {}) };
     const bundle = await withinCa("load", loadCa(m.caKey));
     pod = new NetPod(network, bundle ?? "", requestToken, Date.now() / 1000);
     if (bundle === "") await withinCa("save", saveCa(m.caKey, pod.ca_bundle()));

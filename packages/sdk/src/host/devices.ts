@@ -666,6 +666,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,
     hostShares,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
+    ...(reply.sharePorts === true ? { openSharePort: (id: string, port: MessagePort) => worker.post({ type: "fs-port", port, share: id }, [port]) } : {}),
     async openHostSession(client, { uid, gid, groups }, share = WORKSPACE_SHARE) {
       const id = shares.find((s) => s.id === share)?.id;
       if (!id) throw new WebPodError("UNSUPPORTED", share === WORKSPACE_SHARE ? "this FS Worker has no workspace" : `this FS Worker has no share ${share}`);
