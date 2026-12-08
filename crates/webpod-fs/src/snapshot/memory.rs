@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::store::{BlobStore, get_chunk, get_chunks};
+use super::store::{BlobStore, get_chunk, get_chunks, get_chunks_packed};
 use super::{DirtyMap, snapshot_volume};
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
@@ -130,17 +130,33 @@ pub struct LoadedRam {
     manifest: Manifest,
     /// (offset, data); a chunk repeated in the RAM shares its data.
     chunks: Vec<(u64, Rc<[u8]>)>,
+    /// What it read from the store came from the RAM's pack ([`super::ram_pack`]), in one read.
+    packed: bool,
 }
 
 impl LoadedRam {
-    /// Reads every non-zero chunk of `m` from `store`, ahead of their decoding and verification where
-    /// the store can (OPFS reads are the browser's I/O, its hashes WebCrypto's: `get_chunks`).
+    /// Reads every non-zero chunk of `m` from `store`: from its RAM pack where the store has one
+    /// ([`super::ram_pack`], one read), else as [`LoadedRam::assemble`] does.
     pub async fn load<S: BlobStore>(m: &Manifest, store: &mut S) -> Result<Self> {
+        let want = super::ram_pack::chunks_of(m);
+        if !want.is_empty()
+            && let Some(got) = get_chunks_packed(store, m, &want).await?
+        {
+            let stored = want
+                .iter()
+                .zip(got)
+                .map(|((h, _), d)| (*h, Rc::<[u8]>::from(d)))
+                .collect();
+            return Ok(Self::of(m, &stored, true));
+        }
         Self::assemble(m, &std::collections::HashMap::new(), store).await
     }
 
-    /// [`LoadedRam::load`] with the chunks in `known` (by hash, e.g. just downloaded and verified)
-    /// taken from there instead of read back from `store`.
+    /// Reads every non-zero chunk of `m` but those in `known` (by hash, e.g. just downloaded and
+    /// verified, taken from there) from `store` one by one, ahead of their decoding and
+    /// verification where the store can (OPFS reads are the browser's I/O, its hashes WebCrypto's:
+    /// `get_chunks`); not from a pack: an import reads back what the store has so, every chunk of it
+    /// (one cut short is discarded, then downloaded again).
     pub async fn assemble<S: BlobStore>(
         m: &Manifest,
         known: &std::collections::HashMap<crate::image::Hash, Rc<[u8]>>,
@@ -160,28 +176,40 @@ impl LoadedRam {
             .collect();
         // (every corrupt chunk discarded before the error, so that one import fetches them all again)
         let got = get_chunks(store, &want).await?;
-        let mut stored = std::collections::HashMap::new();
+        let mut stored = known.clone();
         for (&i, data) in wanted.iter().zip(got) {
             let data = data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
             stored.insert(*m.hash(i), Rc::<[u8]>::from(data));
         }
+        Ok(Self::of(m, &stored, false))
+    }
+
+    /// `m`'s RAM of its chunks in `all` (by hash: each there).
+    fn of(
+        m: &Manifest,
+        all: &std::collections::HashMap<crate::image::Hash, Rc<[u8]>>,
+        packed: bool,
+    ) -> Self {
         let cs = u64::from(m.chunk_size());
         let chunks = (0..m.chunk_count())
             .filter(|&i| *m.hash(i) != ZERO_HASH)
-            .map(|i| {
-                let h = m.hash(i);
-                let data = known.get(h).or_else(|| stored.get(h)).expect("read");
-                (i as u64 * cs, Rc::clone(data))
-            })
+            .map(|i| (i as u64 * cs, Rc::clone(&all[m.hash(i)])))
             .collect();
-        Ok(Self {
+        Self {
             manifest: m.clone(),
             chunks,
-        })
+            packed,
+        }
     }
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Whether what it read from the store came from the RAM's pack: if not, one is worth writing
+    /// ([`BlobStore::put_ram_pack`]) for the next read.
+    pub fn packed(&self) -> bool {
+        self.packed
     }
 
     /// Non-zero bytes held.

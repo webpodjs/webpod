@@ -26,6 +26,7 @@ A nuxt `npm install` used about 1 GB of WebKit/Linux's quota for a 204 MB `node_
 | `webpod-pods/<pod>/data/<i>` | the data disk (the guest's ext4), chunk `i` of 4 MiB (`DATA_CHUNK`), made when first written | SAH | up to 4 MiB |
 | `webpod-chunks/<hh>/<hash>` | the root image's chunk cache, content-addressed, every image and pod of the origin | `createWritable` (WebKit with a small quota) or SAH | the image's chunk size |
 | `webpod-snapshots/...`, `webpod-snapshot-chunks/...` | snapshots and their 256 KiB chunks (boot snapshot imports too), shared by the origin's pods | `createWritable` (WebKit with a small quota; the chunks wherever it exists but on WebKit with a large one) or SAH | 256 KiB |
+| `webpod-snapshot-chunks/packs/<manifest id>` | a RAM's pack: its chunks' stored bytes in one file, which a warm boot reads in one ([snapshot.md](snapshot.md), "RAM packs"); a cache, written once the pod is up | `createWritable` (as the chunks) or SAH (its header last) | the RAM's stored chunks: 39 MB for `node-fast`'s |
 
 The guest sees none of this: `/workspace` and the shares are 9P from the metadata layer ([workspace-fs.md](workspace-fs.md)), the data disk a block device. A workspace snapshot or export reads files through the `Workspace` API (`workspace/dump.rs`), not OPFS files.
 

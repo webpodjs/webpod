@@ -1558,6 +1558,9 @@ pub struct SnapshotStore {
     /// RAM chunks `importBoot` downloaded but did not store yet (`persistRam`): writing them is
     /// most of an import's time, which the pod's resume waits for.
     unpersisted: Unpersisted,
+    /// A RAM whose pack (`webpod_fs::snapshot`'s RAM packs) is worth writing, `packRam`'s: one
+    /// `prefetchRam` read without one, or `importBoot` stored.
+    pack_wanted: Rc<RefCell<Option<Manifest>>>,
 }
 
 type Unpersisted = Rc<RefCell<Vec<(crate::image::Hash, Rc<[u8]>)>>>;
@@ -1606,6 +1609,7 @@ impl SnapshotStore {
             fifo: Rc::new(Fifo::default()),
             prefetched: Rc::new(RefCell::new(None)),
             unpersisted: Rc::default(),
+            pack_wanted: Rc::default(),
         })
     }
 }
@@ -1846,6 +1850,7 @@ impl SnapshotStore {
     pub fn prefetch_ram(&self, manifest: Vec<u8>) -> Promise {
         let prefetched = self.prefetched.clone();
         let unpersisted = self.unpersisted.clone();
+        let pack_wanted = self.pack_wanted.clone();
         with_snaps!(self, |s| async {
             let m = Manifest::decode(&manifest).map_err(err_js)?;
             // Already in memory (importBoot keeps the RAM it downloaded).
@@ -1856,6 +1861,9 @@ impl SnapshotStore {
             }
             drain(&unpersisted, s.store()).await.map_err(err_js)?;
             let loaded = LoadedRam::load(&m, s.store()).await.map_err(err_js)?;
+            if !loaded.packed() {
+                *pack_wanted.borrow_mut() = Some(m.clone());
+            }
             let n = loaded.bytes();
             *prefetched.borrow_mut() = Some(loaded);
             Ok(JsValue::from(n as f64))
@@ -1911,6 +1919,51 @@ impl SnapshotStore {
                 }
                 next_task().await;
             }
+        })
+    }
+
+    /// Whether the RAM `prefetchRam` holds (until `restoreRam` takes it) was read from its pack.
+    #[wasm_bindgen(getter, js_name = prefetchedFromPack)]
+    pub fn prefetched_from_pack(&self) -> bool {
+        self.prefetched
+            .borrow()
+            .as_ref()
+            .is_some_and(LoadedRam::packed)
+    }
+
+    /// Writes the pack of the RAM `prefetchRam` read chunk by chunk, or `importBoot` imported (after
+    /// `persistRam`, which stores its chunks): one file of its chunks, which the next prefetch reads
+    /// in one ([`AnyBlobStore`]'s `put_ram_pack`). `gate`: called first, the promise it returns
+    /// awaited (as `persistRam`'s). Resolves to whether one was written (or was there); none when
+    /// the store keeps none, a chunk is not stored or the origin has no room.
+    #[wasm_bindgen(js_name = packRam)]
+    pub fn pack_ram(&self, gate: Option<Function>) -> Promise {
+        let (snaps, fifo, wanted) = (
+            self.snaps.clone(),
+            self.fifo.clone(),
+            self.pack_wanted.clone(),
+        );
+        future_to_promise(async move {
+            if wanted.borrow().is_none() {
+                return Ok(JsValue::FALSE);
+            }
+            if let Some(g) = &gate
+                && let Ok(p) = g.call0(&JsValue::NULL)
+                && let Ok(p) = p.dyn_into::<Promise>()
+            {
+                let _ = JsFuture::from(p).await;
+            }
+            let _t = fifo.ticket().await;
+            let Some(m) = wanted.borrow_mut().take() else {
+                return Ok(JsValue::FALSE);
+            };
+            let mut s = snaps
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| JsValue::from_str("closed"))?;
+            let r = crate::snapshot::BlobStore::put_ram_pack(s.store(), &m).await;
+            *snaps.borrow_mut() = Some(s);
+            Ok(JsValue::from(r.map_err(err_js)?))
         })
     }
 
@@ -2103,6 +2156,7 @@ impl SnapshotStore {
     pub fn import_boot(&self, base_url: String, name: String) -> Promise {
         let prefetched = self.prefetched.clone();
         let unpersisted = self.unpersisted.clone();
+        let pack_wanted = self.pack_wanted.clone();
         with_snaps!(self, |s| async {
             drain(&unpersisted, s.store()).await.map_err(err_js)?;
             let hdr = super::fetch_bytes(&format!("{base_url}boot.json"))
@@ -2232,6 +2286,8 @@ impl SnapshotStore {
             unpersisted
                 .borrow_mut()
                 .extend(known.into_iter().filter(|(h, _)| !kept.contains(h)));
+            // (once persistRam stored its chunks: the next warm boot reads it in one)
+            *pack_wanted.borrow_mut() = Some(ram_m.clone());
             let vols = [("ram", ram_m), ("data", data_m), ("devstate", dev_m)];
             let info = SnapshotInfo {
                 name,
