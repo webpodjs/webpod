@@ -1695,3 +1695,30 @@ test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
     assert.equal(idle, o.pool, JSON.stringify(o));
   }
 });
+
+test("wasiPool: once a wasm program ran, a booted wasi Worker is kept for the next one; none with pool: 0 or wasiPool: 0", async () => {
+  const run = async (hostExec) => {
+    const be = backend();
+    await be.fs.mkdir("/workspace", { recursive: true });
+    const workers = hostWorkers(), urls = [];
+    const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: (u) => (urls.push(u), workers.create()), preflight: ok, ...hostExec } });
+    const wasi = () => urls.filter((u) => u.endsWith("/wasi-worker.js")).length;
+    const child = js(["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["exit", 4])] }]);
+    await pod.exec("node", js(["exit", 0]));
+    const before = wasi();
+    const counts = [];
+    for (let i = 0; i < 3; i++) {
+      assert.match((await pod.exec("node", child)).stdout, /"code":4/);
+      await new Promise((r) => setTimeout(r, 50));
+      counts.push(wasi());
+    }
+    await pod.dispose();
+    const all = workers.made.filter((_, i) => urls[i].endsWith("/wasi-worker.js"));
+    await until(() => all.every((w) => w.terminated));
+    return { before, counts };
+  };
+  // A program each, plus one ahead from the first on.
+  assert.deepEqual(await run({}), { before: 0, counts: [2, 3, 4] });
+  assert.deepEqual(await run({ pool: 0 }), { before: 0, counts: [1, 2, 3] });
+  assert.deepEqual(await run({ wasiPool: 0 }), { before: 0, counts: [1, 2, 3] });
+});

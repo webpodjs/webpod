@@ -42,6 +42,9 @@ pub struct NetConfig {
     pub tcp_rx_buffer: usize,
     /// Send buffer per gateway TCP connection (bounds bytes in flight towards the guest).
     pub tcp_tx_buffer: usize,
+    /// Whether a guest is on the link. Without one (a host-only pod) an inbound connection to a
+    /// port no host process listens on is refused at once instead of sent to the guest's address.
+    pub guest: bool,
 }
 
 impl Default for NetConfig {
@@ -65,6 +68,7 @@ impl Default for NetConfig {
             random_seed: 0x5765_6250_6f64,
             tcp_rx_buffer: 256 * 1024,
             tcp_tx_buffer: 256 * 1024,
+            guest: true,
         }
     }
 }

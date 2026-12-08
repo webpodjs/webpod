@@ -13,7 +13,8 @@
 // /slow/stall-<n>/<path> sends a response's first n bytes and then nothing, the connection kept open;
 // /slow/reset-<n>/<path> resets the connection after them. Responses of at most n bytes are sent whole.
 //
-// /host-exec/* maps to packages/host-exec (its dist/ and test/; build it first).
+// /host-exec/* maps to packages/host-exec (its dist/ and test/; build it first); /pkg/fs-worker/* and /pkg/net-worker/*
+// to packages/fs-worker and packages/net-worker (their dist/: build.sh).
 // /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
 // /preview-serviceworker.js (root scope). Results posted to
 // /__report?id=<id> can be read back from /__report/<id>; /__cookie?id=<id>&from=<f> records the

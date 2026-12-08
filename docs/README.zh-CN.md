@@ -40,6 +40,7 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [OPFS 与源配额](design/opfs-quota.md)
 - [间接块请求](design/blk-indirect.md)
 - [内存与启动快照](design/snapshot.md)
+- [纯宿主 pod：没有客户机的宿主进程](design/host-only.md)
 - [L4 中继协议](design/relay-protocol.md)
 - [CORS 代理协议](design/cors-proxy-protocol.md)
 - [wasix-lite：WASI 程序的进程、管道、套接字与线程](design/wasix-lite.md)

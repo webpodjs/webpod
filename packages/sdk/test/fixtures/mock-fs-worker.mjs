@@ -36,6 +36,8 @@ parentPort.on("message", async (msg) => {
     if (workerData?.stalled) post({ type: "storage-stalled", what: workerData.stalled, ms: 20000, advice: "clear the site's data" });
   } else if (msg.type === "attach" && msg.client !== undefined) {
     post({ type: "ready", id: msg.id, client: msg.client });
+  } else if (msg.type === "detach" && msg.client !== undefined) {
+    post({ type: "detached", client: msg.client, ...(msg.id ? { id: msg.id } : {}) });
   } else if (msg.type === "attach" && msg.id?.startsWith("webpod-")) {
     // 9P: answer Tversion (type 100) with Rversion (type 101), same tag and msize.
     const rx = new RingConsumer(memoryOf(msg), msg.fromEngine);

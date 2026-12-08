@@ -192,7 +192,7 @@ export function wasiLauncher(text, real, { args, env, cwd }, fs) {
   return { module: plan.file, argv: plan.argv, env: { ...own, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
 }
 
-export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed, shell }, depth = 0) {
+export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed, shell, noGuest }, depth = 0) {
   const guest = (reason) => ({ kind: "guest", file, argv: args, reason });
   if (depth > 4) return guest("nested too deep");
   // The shell itself lives in the guest only: its name is enough. Its arguments after the script are $0, $1...: a simple
@@ -202,7 +202,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
     if (npmGypfileFalse(args[2], env, cwd, fs)) return { kind: "answer", file, argv: args, stdout: "", via: "npm's node-gyp rebuild of a gypfile: false package" };
     if (sqlite3Install(args[2], env, cwd, fs)) return { kind: "node", file: execPath, argv: [execPath, "-e", SQLITE3_PLACEHOLDER], via: "sqlite3's install script, its addon host mode's binding" };
     const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
-    const o = { fs, execPath, wasm, wasi, substitute, listed, shell };
+    const o = { fs, execPath, wasm, wasi, substitute, listed, shell, noGuest };
     const r = words && route({ file: words[0], args: words, env, cwd }, o, depth + 1);
     if (r && r.kind !== "guest") return { ...r, via: "sh -c" };
     // (a builtin as well: echo, cd, ...)
@@ -277,7 +277,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
 // sh, which starts those there, costs less then (a guest process for each from the host, against one for the script
 // and a round trip to the host for each node command); an estimate, with this environment and directory (not what the
 // script's export or cd make of them: each command is routed as it runs). Not with WEBPOD_HOST_SH=0 or WEBPOD_NODE=guest
-// in its environment. The runner's argv is the script (its source is its Worker's, host-sh.js's SHELL_EVAL), its
+// in its environment. In a pod without a guest (noGuest) always the runner, whose commands that are no host programs
+// are not found there. The runner's argv is the script (its source is its Worker's, host-sh.js's SHELL_EVAL), its
 // environment the script's but for node's own variables, NODE_<x> as WEBPOD_SH_NODE_<x> (its commands get them back).
 function hostShell(file, script, env, cwd, o, depth) {
   if (!o.shell || base(file) !== "sh" || env.WEBPOD_HOST_SH === "0" || env.WEBPOD_NODE === "guest") return null;
@@ -286,7 +287,7 @@ function hostShell(file, script, env, cwd, o, depth) {
   let host = 0, inGuest = 0;
   // (an executable with a substitute counted as the host's: where it runs once fetched)
   for (const c of shellCommands(plan)) route({ file: c[0], args: c, env, cwd }, { ...o, substitute: o.substitute && (() => ({ dir: "/" })) }, depth + 1).kind === "guest" ? inGuest++ : host++;
-  if (inGuest > host) return null;
+  if (inGuest > host && !o.noGuest) return null;
   const own = {};
   for (const [k, v] of Object.entries(env)) own[k.startsWith("NODE_") ? "WEBPOD_SH_" + k : k] = v;
   return { kind: "node", file: o.execPath, argv: [o.execPath, "-e", SHELL_EVAL, "--", script], env: own, via: "sh -c on the host" };
