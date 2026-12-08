@@ -27,10 +27,10 @@ The backend is a `PodBackend` of its own (`createHostOnlyBackend`, `packages/sdk
 
 `createEngineBackend` today opens the FS Worker, starts the engine, attaches the devices, waits for the agent's hello, and only then builds `hostSessions` and `hostNet` and returns. Both host-only pods and early host readiness need the device half on its own, so the boot is split in two steps:
 
-1. **Devices** (`openDevices(config, options)`): FS Worker `init` and its `volumes` reply, the page's `fs-port` and `createWorkspaceFs`, the net Worker (configured, attached), and from them `hostSessions`, `hostNet` and the workspace `PodFs`. Its result is everything `HostExecController.create` needs.
+1. **Devices** (`openDevices(config, options)`): FS Worker `init` and its `volumes` reply, the page's `fs-port` and `createWorkspaceFs`, the net Worker (configured, `start`ed: section 5), and from them `hostSessions`, `hostNet` and the workspace `PodFs`. Its result is a backend whose guest parts (the agent's `fs` outside the workspace, `spawn`, `hostListen`, `hostMode`, `killPid`, the CA) arrive later, and everything `HostExecController.create` needs; the controller takes the guest parts when they arrive.
 2. **Engine** (`bootEngine(devices, ...)`): `PodHost.start` with the devices' blocks and shares, the agent, the shares' mounts, `hostListen`, `hostMode`, `killPid`, snapshots, as today.
 
-A full pod runs both (the second may finish after `Pod.boot` resolves, which is the early-readiness work's design); a host-only pod runs the first only. What differs between the two in step 1 is small: the FS Worker's `init` has no image (section 4), and the net Worker attaches without a guest (section 5).
+A full pod runs both (the second may finish after `Pod.boot` resolves, which is the early-readiness work's design); a host-only pod runs the first only, and its guest parts never arrive: what would wait for them fails at once (section 6). What differs between the two in step 1 is small: the FS Worker's `init` has no image (section 4), and the net Worker attaches without a guest (section 5).
 
 ## 4. Files
 
@@ -48,7 +48,7 @@ A full pod runs both (the second may finish after `Pod.boot` resolves, which is 
 
 ## 5. Network
 
-The net Worker's `NetPod` is created at `attach`, which today also starts the frame pump on the engine's rings. A host-only attach (`{ type: "attach", guest: false, network, caKey? }`) creates the `NetPod` with `guest: false` and runs the same loop without a ring: `poll`, the host events, DNS, the stack's timers, woken by `wake()`. With `guest: false` the stack:
+The net Worker's `NetPod` is created at `attach`, which today also starts the frame pump on the engine's rings. The devices step splits that in two: `{ type: "start", network, caKey?, guest? }` creates the `NetPod` (and loads the CA) and runs the same loop without a ring (`poll`, the host events, DNS, the stack's timers, woken by `wake()`); a later `attach` only adds the rings. A host-only pod sends `start` with `guest: false` and never attaches. With `guest: false` the stack:
 
 - **Inbound** (`pod.fetch`, `pod.net.connect`, `pod.net.expose`'s previews): a port a host process listens on is joined to it, as now (`inbound_connect` already checks `host_listeners` first). Any other port is refused at once (`Reset`: `ECONNREFUSED` in `pod.net.connect`, a 502 in a preview), instead of a SYN to a guest that never answers.
 - **Host processes' sockets**: egress through the routes, deny rules, CORS proxy and relay, unchanged. `localhost:<port>` reaches another host process's listener; without one it is `ECONNREFUSED` (there is no host connector, which is the agent's). Listening takes the net Worker's port only (no guest side: `hostListen` is absent, which the controller already handles).
@@ -122,7 +122,7 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 
 1. Boot path split (section 3), shared with early readiness: `openDevices` out of `createEngineBackend`, no behaviour change for full pods (the existing SDK and e2e tests).
 2. FS Worker: `init` without an image; snapshots without a data disk (`packages/fs-worker/test`).
-3. net Worker and `webpod-net`: attach without a guest; `inbound_connect` refusing ports nobody listens on (`crates/webpod-net` tests).
+3. net Worker and `webpod-net`: `start` without rings (with step 1); `guest: false` making `inbound_connect` refuse ports nobody listens on (`crates/webpod-net` tests).
 4. SDK: `guest: false` options, `createHostOnlyBackend`, the controller's host-only routing (section 6), `bootRemote` and `bootPod` (`packages/sdk/test`: a host-only pod on the test FS Worker; the routing table's rows).
 5. e2e: a host-only pod in Chromium, Firefox and WebKit: `npm install` and `vite dev` with a preview, `pod.fetch`, a process that needs the guest failing with its reason; the sizes and times for section 7.
 6. User docs (`docs/host-exec.md`, `docs/guide.md`, and their `zh-CN` pages): "Host-only pods".
