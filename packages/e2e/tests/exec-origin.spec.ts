@@ -354,17 +354,24 @@ test('execution origin: host processes in a full storage quota get ENOSPC, then 
   await page.evaluate(() => (window as any).__pod.dispose());
 });
 
-// pod.hostExec.addTree across the control port: an ArrayBuffer transferred to the execution origin, its files for the
-// host processes started after it.
-test('execution origin: addTree gives host processes started after it its files', async ({ page }) => {
+// hostExec.tree and pod.hostExec.addTree across the control port: ArrayBuffers transferred to the execution origin
+// (detached in the app's page), their files for the host processes started after them.
+test('execution origin: hostExec.tree and addTree give host processes their files, ArrayBuffers transferred', async ({ page }) => {
   test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
   test.setTimeout(600_000);
+  // hostExec.tree: an ArrayBuffer of a tree (tree.bin's format: per entry its path's length, the path, its mode, its
+  // data's length, the data) the page has before it boots the pod.
+  const path = Buffer.from('/opt/boot/x.js'), data = Buffer.from("console.log('from the boot tree')");
+  const head = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+  const bootTree = Buffer.concat([head(path.length), path, head(0o100644), head(data.length), data]);
+  await page.addInitScript((bytes) => { (window as any).__hostTree = new Uint8Array(bytes).buffer; }, [...bootTree]);
   await page.goto(`/pod-live/index.html?host=1&exec=1&pod=e2e-add-tree-${Date.now()}`);
   const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
   expect(ready.error, ready.log).toBeUndefined();
   const r = await page.evaluate(async () => {
     const pod = (window as any).__pod;
+    const boot = { transferred: (window as any).__hostTree.byteLength === 0 };
     const enc = new TextEncoder(), parts: Uint8Array[] = [];
     const u32 = (n: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b; };
     for (const [path, text] of [['/opt/added/x.js', "console.log('from the added tree')"]]) { const p = enc.encode(path), d = enc.encode(text); parts.push(u32(p.length), p, u32(0o100644), u32(d.length), d); }
@@ -372,6 +379,7 @@ test('execution origin: addTree gives host processes started after it its files'
     let o = 0;
     for (const b of parts) { tree.set(b, o); o += b.length; }
     const run = async (file = '/opt/added/x.js') => { const p = pod.spawn('node', [file]); const [out, err, st] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]); return { runner: p.runner, code: st.code, out, ...(st.code ? { err: err.slice(0, 300) } : {}) }; };
+    Object.assign(boot, { run: await run('/opt/boot/x.js') });
     const before = await run();
     await pod.hostExec.addTree(tree.buffer, { roots: ['/opt/added'] });
     const transferred = tree.buffer.byteLength === 0;
@@ -382,8 +390,9 @@ test('execution origin: addTree gives host processes started after it its files'
     await pod.hostExec.addTree([a.buffer, b.buffer], { roots: ['/opt/parts'] });
     const parts2 = { run: await run('/opt/parts/a.js'), transferred: a.buffer.byteLength === 0 && b.buffer.byteLength === 0 };
     await pod.dispose();
-    return { before, after, transferred, parts: parts2 };
+    return { boot, before, after, transferred, parts: parts2 };
   });
+  expect(r.boot).toEqual({ transferred: true, run: { runner: 'host', code: 0, out: 'from the boot tree\n' } });
   expect(r.before.code).not.toBe(0);
   expect(r.after).toEqual({ runner: 'host', code: 0, out: 'from the added tree\n' });
   expect(r.transferred).toBe(true);

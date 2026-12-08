@@ -18,7 +18,8 @@
   // (e.g. /slow/100000/images/base/). &boot=<dir>: engine.bootSnapshot (the FS Worker as a factory, to boot cold when
   // it does not resume; the machine the snapshot's, with &net=1 and &data=<bytes>, its data disk's size, for its
   // devices); &helloMs=<ms>: engine.bootTimeoutMs. &tree=<url>: hostExec.tree (npm's read-only tree;
-  // scripts/stage-tools.sh's has wpm). &memoryBudgetMB=<n>: hostExec.memoryBudgetMB.
+  // scripts/stage-tools.sh's has wpm), or window.__hostTree's (an init script's ArrayBuffer). &memoryBudgetMB=<n>:
+  // hostExec.memoryBudgetMB.
   import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
@@ -44,7 +45,8 @@
       const options = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
       // A factory with a boot snapshot: one that does not resume boots cold on a new FS Worker.
       const fs = exec ? { url: "/fs-worker/worker.js", init, options } : boot ? () => fsWorker("/fs-worker/worker.js", init, options) : await fsWorker("/fs-worker/worker.js", init, options);
-      const hostExec = q.get("host") === "1" ? { node: true, workerUrl: "/host-exec/dist/worker.js", ...(q.get("tree") ? { tree: q.get("tree") } : {}), ...(q.get("memoryBudgetMB") ? { memoryBudgetMB: Number(q.get("memoryBudgetMB")) } : {}), onLog: (l, t) => l !== "debug" && log(`[hostExec ${l}] ${t}`) } : undefined;
+      const tree = window.__hostTree ?? q.get("tree");
+      const hostExec = q.get("host") === "1" ? { node: true, workerUrl: "/host-exec/dist/worker.js", ...(tree ? { tree } : {}), ...(q.get("memoryBudgetMB") ? { memoryBudgetMB: Number(q.get("memoryBudgetMB")) } : {}), onLog: (l, t) => l !== "debug" && log(`[hostExec ${l}] ${t}`) } : undefined;
       const relay = q.get("relay");
       const netOptions = { onLog: (l, t) => log(`[net ${l}] ${t}`) };
       // &net=1: a net Worker without a relay (previews, pod.fetch and pod.net.connect reach the guest's and host processes' ports).

@@ -80,8 +80,8 @@ class RemoteHostExec implements HostExecSide {
   }
 
   /**
-   * The execution origin's controller's addTree: an ArrayBuffer moves there (transferred, no copy), a URL is fetched
-   * there (several: in parallel, there).
+   * The execution origin's controller's addTree: an ArrayBuffer moves there (transferred, no copy: detached here), a
+   * URL is fetched there (several: in parallel, there).
    */
   async addTree(tree: HostTree | HostTree[], options: { roots?: string[] } = {}): Promise<void> {
     const parts = Array.isArray(tree) ? tree : [tree];
@@ -351,7 +351,8 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   frame.pods.set(key, { callbacks, exited });
   let reply: BootReply;
   try {
-    reply = await frame.rpc.call<BootReply>("boot", [key, spec, Object.keys(callbacks)]);
+    // hostExec.tree's ArrayBuffers move there (transferred: detached here), as addTree's do.
+    reply = await frame.rpc.call<BootReply>("boot", [key, spec, Object.keys(callbacks)], treeBuffers(options.hostExec?.tree));
   } catch (e) {
     release(frame, key);
     throw e;
@@ -365,6 +366,11 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
   return backend;
+}
+
+/** The ArrayBuffers of hostExec.tree or of addTree's tree, each once: the transfer list that moves them to the frame. */
+function treeBuffers(tree: unknown): ArrayBuffer[] {
+  return [...new Set((Array.isArray(tree) ? tree : [tree]).filter((t): t is ArrayBuffer => t instanceof ArrayBuffer))];
 }
 
 function release(frame: Frame, key: string): void {
@@ -492,7 +498,7 @@ function remoteBackend(
     reply.hostExec,
     (on) => call<RemoteHostExecState>("hostExec.enabled", [on]),
     (options) => call<HostMemReport>("hostExec.memReport", [options ?? {}]),
-    (tree, options) => call<void>("hostExec.addTree", [tree, options], (Array.isArray(tree) ? tree : [tree]).filter((t): t is ArrayBuffer => t instanceof ArrayBuffer)),
+    (tree, options) => call<void>("hostExec.addTree", [tree, options], treeBuffers(tree)),
   );
   return {
     executionOrigin: frame.url,

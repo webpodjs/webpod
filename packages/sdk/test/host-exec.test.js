@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
 import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
 import { versionMismatch } from "../dist/host-exec/controller.js";
@@ -1547,6 +1549,23 @@ test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each
   await assert.rejects(pod.hostExec.addTree(ab(9), { roots: ["relative"] }), (e) => e instanceof WebPodError && e.code === "EINVAL");
   await pod.dispose();
   await assert.rejects(pod.hostExec.addTree(ab(9)), (e) => e instanceof WebPodError && e.code === "DISPOSED");
+});
+
+test("hostExec.tree: an ArrayBuffer given is let go once its SharedArrayBuffer has it", async () => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc");
+  let tree = new Uint8Array([4, 0, 0]).buffer;
+  const given = new WeakRef(tree);
+  const { pod } = await boot({ tree, pool: 0 });
+  tree = undefined;
+  assert.deepEqual(JSON.parse((await pod.exec("node", js(["info"]))).stdout).trees, [[true, 4]]);
+  for (let i = 0; i < 10 && given.deref(); i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    gc();
+  }
+  assert.equal(given.deref(), undefined);
+  assert.deepEqual(JSON.parse((await pod.exec("node", js(["info"]))).stdout).trees, [[true, 4]]);
+  await pod.dispose();
 });
 
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {

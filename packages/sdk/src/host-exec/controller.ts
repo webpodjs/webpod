@@ -89,7 +89,8 @@ export interface HostExecOptions {
    * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from; several, each one's
    * entries over the ones before (npm's, then an app's: no need to join them in the page). Default: tree.bin next to
    * `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node runs and npm
-   * does not. An ArrayBuffer is copied once onto a SharedArrayBuffer, which every Worker shares.
+   * does not. An ArrayBuffer is copied once onto a SharedArrayBuffer, which every Worker shares (in an execution origin
+   * it is transferred there first: detached in the app's page).
    */
   tree?: HostTree | HostTree[];
   /**
@@ -206,8 +207,9 @@ export interface PodHostExec {
    * Adds a read-only tree over the ones host processes have (hostExec.tree's, then the ones added before): processes
    * started once it resolves see its files, its entries over the earlier trees' at the same paths; running ones do
    * not. `roots`: the paths of it the guest's node shim hands to the host (default: its packages' directories and its
-   * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there). Several
-   * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change.
+   * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there; an
+   * ArrayBuffer is transferred there, detached in the app's page). Several (a tree in parts, each a tree of its own):
+   * fetched at once, added in order once all are in, as one change.
    */
   addTree(tree: HostTree | HostTree[], options?: { roots?: string[] }): Promise<void>;
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
@@ -427,6 +429,8 @@ export class HostExecController implements HostExecSide {
   readonly #backend: PodBackend;
   readonly #sessions: HostSessions | null;
   readonly #o: HostExecOptions;
+  /** hostExec.tree until #loadBaseTrees takes it: then only its SharedArrayBuffers stay, not the ArrayBuffers given. */
+  #tree: HostTree | HostTree[] | undefined;
   readonly #listeners = new Set<(e: HostExecFallback) => void>();
   /**
    * The pid counter host Workers share ([0]), and this controller's session ([1], a random number not 0: the owner
@@ -542,7 +546,9 @@ export class HostExecController implements HostExecSide {
   private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
     this.#backend = backend;
     this.#sessions = backend.hostSessions ?? null;
-    this.#o = options;
+    const { tree, ...rest } = options;
+    this.#o = rest;
+    this.#tree = tree;
     this.#status = status;
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
@@ -1629,7 +1635,9 @@ export class HostExecController implements HostExecSide {
   }
 
   #loadBaseTrees(): Promise<SharedArrayBuffer[]> {
-    const t = this.#o.tree;
+    // (once, #loadTrees)
+    const t = this.#tree;
+    this.#tree = undefined;
     if (t === undefined) {
       // The default: tree.bin next to the Worker, if there is one.
       let url: string;
