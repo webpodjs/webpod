@@ -135,6 +135,12 @@ npm test
 - **Host-exec suite**: `packages/host-exec` includes unit and browser tests covering Node.js APIs, networking, and WASI/WASIX execution. See `packages/host-exec/README.md`.
 - **Browser E2E suite**: `packages/e2e` runs Playwright tests across Chromium, Firefox, and WebKit against built engine/image assets (`npm run e2e -w packages/e2e`, or `e2e:chromium`, `e2e:firefox`, `e2e:webkit`; configuration in `packages/e2e/playwright.config.ts`).
 
+### Measuring Performance Behind a TLS-Inspecting Proxy
+
+Chromium does not keep a response with a certificate error in its HTTP cache, even when the error is ignored (Playwright's `ignoreHTTPSErrors`, `--ignore-certificate-errors`). Behind an egress gateway that re-signs TLS with a CA the browser does not trust, every request to a remote origin (`webpodexec.top`, a CDN) is then fetched again: each host process's Worker downloads host-exec's scripts anew (a wasm `git --version` took 610 to 820 ms there, about 100 ms with the cache working; `node -e ''` 100 to 625 ms against 20 to 290), and boot times are off as well. Timings taken that way do not say what users see.
+
+For measurements, have Chromium trust the gateway's CA instead of ignoring the error: `--ignore-certificate-errors-spki-list=<SPKI hashes>` among its launch arguments (`chromium.launch({ args })`, no `ignoreHTTPSErrors`), the base64 SHA-256 of the gateway's certificates' public keys (`openssl s_client -connect <host>:443 -showcerts`, then for each certificate `openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`), or add the CA to Chromium's NSS database (`certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n gateway -i ca.pem`). Pages on `localhost` are not affected. The functional suites can keep `ignoreHTTPSErrors` (`packages/e2e/playwright.config.ts`, `PW_IGNORE_HTTPS_ERRORS=1` for host-exec's internet cases).
+
 ---
 
 ## 6. Building Wasm CLI Tool Packages
