@@ -39,6 +39,7 @@ How webpod works inside, and the protocols between its parts. English only.
 - [OPFS and the origin's quota](design/opfs-quota.md)
 - [Indirect block requests](design/blk-indirect.md)
 - [Memory and boot snapshots](design/snapshot.md)
+- [Host-only pods: host processes without a guest](design/host-only.md) (proposed)
 - [L4 relay protocol](design/relay-protocol.md)
 - [CORS proxy protocol](design/cors-proxy-protocol.md)
 - [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)
