@@ -123,9 +123,6 @@ pub async fn restore_ram<W: RamSink, S: BlobStore>(
     Ok(written)
 }
 
-/// Chunks [`LoadedRam::load`] asks the store for at once.
-const LOAD_BATCH: usize = 16;
-
 /// A snapshot's RAM read ahead of the restore (decompressed, non-zero chunks only), so that
 /// filling the guest RAM is only copies (`prefetch-memory`: the host loads it while the engine
 /// starts, before it announces its RAM).
@@ -136,8 +133,8 @@ pub struct LoadedRam {
 }
 
 impl LoadedRam {
-    /// Reads every non-zero chunk of `m` from `store`, [`LOAD_BATCH`] at a time (at once where the
-    /// store can: OPFS reads are the browser's I/O).
+    /// Reads every non-zero chunk of `m` from `store`, ahead of their decoding and verification where
+    /// the store can (OPFS reads are the browser's I/O, its hashes WebCrypto's: `get_chunks`).
     pub async fn load<S: BlobStore>(m: &Manifest, store: &mut S) -> Result<Self> {
         Self::assemble(m, &std::collections::HashMap::new(), store).await
     }
@@ -157,28 +154,16 @@ impl LoadedRam {
                 *h != ZERO_HASH && !known.contains_key(h) && seen.insert(*h)
             })
             .collect();
+        let want: Vec<_> = wanted
+            .iter()
+            .map(|&i| (*m.hash(i), m.chunk_len(i)))
+            .collect();
+        // (every corrupt chunk discarded before the error, so that one import fetches them all again)
+        let got = get_chunks(store, &want).await?;
         let mut stored = std::collections::HashMap::new();
-        let mut failed = None;
-        for batch in wanted.chunks(LOAD_BATCH) {
-            let want: Vec<_> = batch
-                .iter()
-                .map(|&i| (*m.hash(i), m.chunk_len(i)))
-                .collect();
-            match get_chunks(store, &want).await {
-                Ok(got) => {
-                    for (&i, data) in batch.iter().zip(got) {
-                        let data =
-                            data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
-                        stored.insert(*m.hash(i), Rc::<[u8]>::from(data));
-                    }
-                }
-                // Corrupt chunks, discarded: the other batches are read too, so that one import
-                // fetches them all again.
-                Err(e) => failed = Some(e),
-            }
-        }
-        if let Some(e) = failed {
-            return Err(e);
+        for (&i, data) in wanted.iter().zip(got) {
+            let data = data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
+            stored.insert(*m.hash(i), Rc::<[u8]>::from(data));
         }
         let cs = u64::from(m.chunk_size());
         let chunks = (0..m.chunk_count())
@@ -306,6 +291,30 @@ mod tests {
         }
         assert!(block_on(LoadedRam::load(&m, &mut store)).is_err());
         assert!(keys.iter().all(|k| !store.blobs.contains_key(k)));
+    }
+
+    #[test]
+    fn loading_finds_a_changed_chunk_by_its_hash() {
+        let ram: Vec<u8> = (0..1usize << 20)
+            .map(|i| (i * 7 / 65536) as u8 + 1)
+            .collect();
+        let mut store = MemoryBlobStore::default();
+        let m = block_on(snapshot_ram(
+            &mut ram.clone(),
+            1 << 20,
+            &mut store,
+            65536,
+            None,
+        ))
+        .unwrap();
+        // Chunk 5's stored bytes decode, to the bytes of another chunk of its length.
+        let k = super::super::store::chunk_key(m.hash(5));
+        store
+            .blobs
+            .insert(k.clone(), super::super::store::encode_chunk(&ram[..65536]));
+        let e = block_on(LoadedRam::load(&m, &mut store)).err().unwrap();
+        assert!(e.to_string().contains("1 chunks corrupt"), "{e}");
+        assert!(!store.blobs.contains_key(&k));
     }
 
     #[test]

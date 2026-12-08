@@ -1,13 +1,15 @@
 use std::io;
 
 use js_sys::{AsyncIterator, Promise, Reflect, Uint8Array};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, made, make_file, make_subdir, subdir};
 use super::js::{await_promise, get, js_err, large_quota, storage, writable_create, write_whole};
 use crate::error::{Error, Result};
-use crate::snapshot::{BlobStore, Snapshots, WithSharedChunks, referenced_chunks, sweep_shared};
+use crate::snapshot::{
+    BlobStore, Snapshots, WithSharedChunks, join_all, referenced_chunks, sweep_shared,
+};
 
 /// A [`BlobStore`] in an OPFS directory: key `a/b/c` is file `c` in subdirectory `a/b`.
 /// Writes use sync access handles (dedicated worker), or `createWritable` where WebKit would count
@@ -230,14 +232,24 @@ impl OpfsSharedChunks {
 
 /// A file's bytes, `None` when it is empty.
 async fn read_nonempty(fh: &web_sys::FileSystemFileHandle) -> Result<Option<Vec<u8>>> {
+    Ok(read_nonempty_js(fh)
+        .await?
+        .map(|b| Uint8Array::new(&b).to_vec()))
+}
+
+/// [`read_nonempty`] as the ArrayBuffer the browser read.
+async fn read_nonempty_js(fh: &web_sys::FileSystemFileHandle) -> Result<Option<JsValue>> {
     let f = await_promise(fh.get_file()).await?;
     if get(&f, "size")?.as_f64().unwrap_or(0.0) == 0.0 {
         return Ok(None);
     }
     let ab: js_sys::Function = get(&f, "arrayBuffer")?.unchecked_into();
     let p: Promise = ab.call0(&f).map_err(js_err)?.unchecked_into();
-    Ok(Some(Uint8Array::new(&await_promise(p).await?).to_vec()))
+    Ok(Some(await_promise(p).await?))
 }
+
+/// Chunk reads [`OpfsSharedChunks::get_each`] keeps going ahead of the one it hands on.
+const READ_AHEAD: usize = 64;
 
 impl BlobStore for OpfsSharedChunks {
     async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -259,7 +271,65 @@ impl BlobStore for OpfsSharedChunks {
                 }
             })
             .collect();
-        crate::snapshot::join_all(reads).await.into_iter().collect()
+        join_all(reads).await.into_iter().collect()
+    }
+
+    /// The reads started [`READ_AHEAD`] at a time and handed on in order, each as it is read, while
+    /// the ones after it go on (the browser reads them while the caller decodes; a boot snapshot's
+    /// RAM is hundreds of chunks).
+    async fn get_each(
+        &mut self,
+        keys: &[String],
+        f: &mut dyn FnMut(usize, Option<Vec<u8>>) -> Result<()>,
+    ) -> Result<()> {
+        // (shard, file name) of each; each shard's directory looked up once.
+        let targets = keys
+            .iter()
+            .map(|k| Self::names(k))
+            .collect::<Result<Vec<_>>>()?;
+        let shards: Vec<&str> = targets
+            .iter()
+            .map(|(s, _)| *s)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let found = join_all(
+            shards
+                .iter()
+                .map(|s| subdir(&self.root, s, false))
+                .collect(),
+        )
+        .await;
+        let mut dirs = std::collections::BTreeMap::new();
+        for (s, d) in shards.into_iter().zip(found) {
+            dirs.insert(s, d?);
+        }
+        let start = |(shard, name): &(&str, &str)| {
+            let (dir, name) = (dirs[shard].clone(), name.to_string());
+            wasm_bindgen_futures::future_to_promise(async move {
+                let read = match dir {
+                    Some(d) => match file(&d, &name, false).await {
+                        Ok(Some(fh)) => read_nonempty_js(&fh).await,
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(None),
+                };
+                read.map(|b| b.unwrap_or(JsValue::NULL))
+                    .map_err(|e| JsValue::from_str(&e.to_string()))
+            })
+        };
+        let mut ahead = std::collections::VecDeque::new();
+        let mut next = targets.iter();
+        ahead.extend(next.by_ref().take(READ_AHEAD).map(start));
+        let mut i = 0;
+        while let Some(p) = ahead.pop_front() {
+            let b = await_promise(p).await?;
+            ahead.extend(next.next().map(start));
+            f(i, (!b.is_null()).then(|| Uint8Array::new(&b).to_vec()))?;
+            i += 1;
+        }
+        Ok(())
     }
 
     async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
@@ -455,6 +525,13 @@ impl BlobStore for AnyBlobStore {
     }
     async fn get_many(&mut self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
         any!(self, s => s.get_many(keys).await)
+    }
+    async fn get_each(
+        &mut self,
+        keys: &[String],
+        f: &mut dyn FnMut(usize, Option<Vec<u8>>) -> Result<()>,
+    ) -> Result<()> {
+        any!(self, s => s.get_each(keys, f).await)
     }
 }
 
