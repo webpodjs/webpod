@@ -3,12 +3,13 @@
 // (OPFS sync access handles).
 //
 // host -> worker: init, attach (blk by serial, 9p by id; webpod-ws with a client: a host
-//                session), detach (a host session), fs-port, stop
+//                session), detach (a host session), detach-engine (the engine's pumps end; the
+//                next engine attaches again), fs-port, stop
 // The engine's memory (attach's of a disk or a share, snapshot-memory's, restore-memory's) comes with the first of
 // them: the next ones leave it out and use the last one this Worker got. Each would be another
 // SharedArrayBuffer object here, which JavaScriptCore counts at its whole size in this Worker's heap (1.7 GB with a
 // 512 MB pod) and lets it make that much more garbage before it collects: about 5 GB, with one per attach.
-// worker -> host: volumes, ready, detached, stopped, log, error, download
+// worker -> host: volumes, ready, detached, engine-detached, stopped, log, error, download
 // download { bytes }: all this Worker downloaded so far (the image's chunks, a boot snapshot's import, their
 // manifests), at most every 250 ms while it grows: the host times what waits on a download by its progress.
 //
@@ -128,6 +129,8 @@ let restoredSession = null;
 /** restore-memory succeeded in this Worker. */
 let ramResumed = false;
 let attached = 0;
+/** Ends the pumps of the engine's devices (detach-engine: the pod goes on, a cold boot may attach another engine). */
+let engineAbort = new AbortController();
 let stopping = false;
 const pumps = [];
 const broadcasts = [];
@@ -339,10 +342,10 @@ const p9Of = (target, msg, mem) => (target.p9FastView ? mem.keep(target.p9FastVi
 /**
  * Moves batches from the engine's request ring through `handle(batch, tx, mem)` into its reply
  * ring. The batch's requests are views of `mem` (BatchMemory), valid until the next batch, and so
- * are the replies `mem.keep` made. `signal` ends it (a host session's detach); `spinUs`: polls
- * the ring this long before sleeping.
+ * are the replies `mem.keep` made. `signal` ends it (a host session's detach; `engine`: the engine's detach-engine,
+ * whose errors are the Worker's); `spinUs`: polls the ring this long before sleeping.
  */
-async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs = 0 } = {}) {
+async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs = 0, engine = false } = {}) {
   const rx = new RingConsumer(memory, fromEngine);
   const tx = new RingProducer(memory, toEngine);
   const mem = new BatchMemory();
@@ -361,7 +364,7 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
       }
       lastActive = performance.now();
       const replies = await handle(batch, tx, mem);
-      if (!signal) {
+      if (!signal || engine) {
         for (const reply of replies) if (reply) await tx.pushAsync(reply);
         continue;
       }
@@ -369,7 +372,7 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
       for (const reply of replies) while (reply && !tx.tryPush(reply) && !ended()) await waitWritable(tx, reply.length, { signal });
     }
   } catch (e) {
-    if (!stopping) post({ type: "error", message: `${name}: ${e?.message ?? e}`, ...(signal ? { client: name } : {}) });
+    if (!stopping && !(engine && signal?.aborted)) post({ type: "error", message: `${name}: ${e?.message ?? e}`, ...(signal && !engine ? { client: name } : {}) });
   } finally {
     // Nothing writes a detached session's rings again: a wait left on them would keep them.
     releaseWaits(rx);
@@ -402,6 +405,7 @@ function relativePath(p) {
 function flushShare(sh) {
   const events = sh.fs?.takeEvents() ?? [];
   if (events.length && sh.hosts.size) toHosts(events, sh.hosts);
+  if (events.length) for (const b of sh.pages) b(events);
 }
 
 /**
@@ -642,15 +646,19 @@ async function onInit(m) {
   }
   const t0 = performance.now();
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
+  // imageUrl null (or none): no disks (a host-only pod, docs/design/host-only.md): the workspace and the shares only.
+  if (m.imageUrl == null && m.workspace === false && !m.shares?.length) throw new Error("init: no image, no workspace and no shares: nothing to serve");
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
-  volumes = await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
+  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
   const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
-  const devices = [
-    { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true, indirect: true },
-    { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
-  ];
+  const devices = volumes
+    ? [
+        { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true, indirect: true },
+        { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
+      ]
+    : [];
   let wsEphemeral = "";
   let tWorkspace = tVolumes;
   podId = m.podId;
@@ -663,7 +671,7 @@ async function onInit(m) {
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
     const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map() });
+    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map(), pages: [] });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -713,7 +721,7 @@ async function onInit(m) {
     });
   }
   const stalled = storageStalled();
-  const dataEphemeral = !volumes.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
+  const dataEphemeral = !volumes?.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
   if (stalled) {
     // In memory, then: what this tab writes is gone with it.
     const what = [dataEphemeral === "stalled" && "the data disk", wsEphemeral === "stalled" && "the workspace"].filter(Boolean);
@@ -722,15 +730,16 @@ async function onInit(m) {
   watchStalls();
   // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
   // snapshot's data disk can replace it.
-  const dataFresh = volumes.dataFresh && !m.restore;
+  const dataFresh = volumes !== null && volumes.dataFresh && !m.restore;
   // Where an init's time goes (iOS took 200-400 ms more in 0.1.3 than in 0.1.2), with
   // the sync access handles Safari refused and the retries' waits.
   const ms = (a, b) => Math.round(b - a);
   const [retries, waited] = syncHandleRetries();
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
-  log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes.openTimings ?? ""}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
-  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh });
-  if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
+  log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes?.openTimings ?? "none"}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
+  // sharePorts: fs-port serves the shares' page sides too (share: id).
+  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh, sharePorts: true });
+  if (volumes && m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
   // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.
   sweepChunks(typeof m.sweepChunksMs === "number" ? m.sweepChunksMs : 60000);
@@ -802,9 +811,10 @@ function needSnapshots() {
 
 async function takeSnapshot(name, meta = {}) {
   needSnapshots();
-  const vols = { data: await volumes.snapshotData() };
+  const vols = volumes ? { data: await volumes.snapshotData() } : {};
   if (workspace) vols.workspace = await workspace.snapshot();
-  return snapshots.save(name, Date.now(), { ...meta, image: volumes.rootManifestId }, vols);
+  // Without disks (a host-only pod) the image is NO_IMAGE: a pod with disks refuses it unless forced.
+  return snapshots.save(name, Date.now(), { ...meta, image: volumes?.rootManifestId ?? NO_IMAGE }, vols);
 }
 
 async function restoreSnapshot(name, force) {
@@ -812,11 +822,11 @@ async function restoreSnapshot(name, force) {
   if (attached > 0) throw new Error("restore needs the pod stopped (before the engine attaches)");
   const info = (await snapshots.list()).find((s) => s.name === name);
   if (!info) throw new Error(`no snapshot ${name}`);
-  if (!force && info.meta.image && info.meta.image !== volumes.rootManifestId) {
-    throw new Error(`snapshot ${name} was taken on another image`);
+  if (!force && volumes && info.meta.image && info.meta.image !== volumes.rootManifestId) {
+    throw new Error(info.meta.image !== NO_IMAGE ? `snapshot ${name} was taken on another image` : `snapshot ${name} was taken without disks (a host-only pod): it has no data disk for this one (force restores its workspace and leaves the data disk)`);
   }
   const data = await snapshots.manifest(name, "data");
-  if (data) await volumes.restoreData(data);
+  if (data && volumes) await volumes.restoreData(data);
   const ws = await snapshots.manifest(name, "workspace");
   restoredSession = null;
   if (ws && workspace) {
@@ -833,8 +843,17 @@ async function restoreSnapshot(name, force) {
  * straight from the engine's memory, the engine's device state, the data disk and the
  * workspace, plus the binding metadata the resume will be checked against.
  */
+/** A snapshot's image (its meta) when the FS Worker has no disks: it has no data disk either. */
+const NO_IMAGE = "none";
+
+/** Memory snapshots, their checks and restores need the disks (a guest). */
+function needVolumes(what) {
+  if (!volumes) throw new Error(`${what}: this FS Worker has no disks (init without an image)`);
+}
+
 async function takeMemorySnapshot(m) {
   needSnapshots();
+  needVolumes("snapshot-memory");
   const ram = new Uint8Array(engineMemoryOf(m), m.ramOffset, m.ramSize);
   const vols = {
     ram: await snapshots.snapshotRam(ram),
@@ -852,6 +871,7 @@ async function takeMemorySnapshot(m) {
 
 async function memoryMismatches(name, meta) {
   needSnapshots();
+  needVolumes("a memory snapshot");
   return snapshots.checkBinding(name, { ...meta, image: volumes.rootManifestId });
 }
 
@@ -1079,7 +1099,7 @@ function onAttach(m) {
       const replies = await Promise.all(batch.map((msg) => p9Of(fs, msg, mem)));
       if (sh.hosts.size) flushShare(sh);
       return replies;
-    }));
+    }, { signal: engineAbort.signal, engine: true }));
     attached++;
     post({ type: "ready", id });
     return;
@@ -1114,17 +1134,30 @@ function onAttach(m) {
           for (const resolve of waiting) resolve();
         }
       }
-    }));
+    }, { signal: engineAbort.signal, engine: true }));
   } else if (id === "webpod-root" || id === "webpod-data") {
+    needVolumes(`attach ${id}`);
     const tx = new RingProducer(memory, m.toEngine);
     volumes.setMaxRead(id, tx.maxMessageLen - COMPLETION_HEADER);
     volumes.setEngineMemory(memory);
-    pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch) => volumes.handle(id, batch)));
+    pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch) => volumes.handle(id, batch), { signal: engineAbort.signal, engine: true }));
   } else {
     throw new Error(`attach: unknown device ${id}`);
   }
   attached++;
   post({ type: "ready", ...(m.serial ? { serial: m.serial } : { id }) });
+}
+
+/**
+ * The engine is gone, the pod is not (its page and host processes go on with the workspace and the shares): the
+ * engine's pumps end, the next engine's attach starts new ones on its rings.
+ */
+function onDetachEngine() {
+  engineAbort.abort();
+  engineAbort = new AbortController();
+  attached = 0;
+  guestMounted = false;
+  post({ type: "engine-detached" });
 }
 
 async function onStop() {
@@ -1164,9 +1197,20 @@ self.onmessage = async ({ data: m }) => {
         return await onInit(m);
       case "attach":
         return onAttach(m);
+      case "detach-engine":
+        return onDetachEngine();
       case "detach":
         return await detachHost(String(m.client), m.id).catch((e) => post({ type: "error", client: m.client, message: `detach ${m.client}: ${e?.message ?? e}` }));
       case "fs-port":
+        if (m.share !== undefined) {
+          // A share's page side (pod.fs on /root, /tmp): its changes reach the page's watchers; no replays (the
+          // guest's v9fs sees the share's files as they are, cache=none).
+          const sh = shares.get(String(m.share));
+          if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
+          const fs = await shareFs(sh);
+          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh) }));
+          return;
+        }
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
         return;

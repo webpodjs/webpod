@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **webpod**!
 
 ## Workflow
 
-1. Fork the repository and create a branch from `main` using a descriptive prefix such as `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `perf/<topic>`, or `chore/<topic>`.
+1. Fork the repository and create a branch from `develop` (pull requests go into `develop`; `main` moves at releases) using a descriptive prefix such as `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `perf/<topic>`, or `chore/<topic>`.
 2. Keep pull requests focused and include tests for new behavior or bug fixes.
 3. Follow the licensing boundary: `webpod` host crates and packages are Apache-2.0, while `engines/qemu-wasm` is GPL-2.0 and kept strictly decoupled via `webpod-abi`.
 

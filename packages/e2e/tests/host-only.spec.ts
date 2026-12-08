@@ -1,0 +1,34 @@
+import { existsSync } from 'node:fs';
+import { test, expect } from './fixtures';
+
+//: a host-only pod (docs/design/host-only.md): Pod.boot({ guest: false }) on the real FS Worker, net Worker and
+// host-exec's node Worker, no engine. Needs packages/fs-worker/dist, packages/net-worker/dist and packages/host-exec/dist
+// (their builds; skipped without them) and the SDK's dist.
+const built = ['../../fs-worker/dist/worker.js', '../../net-worker/dist/worker.js', '../../host-exec/dist/worker.js'].every((p) => existsSync(new URL(p, import.meta.url)));
+
+test('a host-only pod: host processes, the workspace, previews, no engine', async ({ page, browserName }) => {
+  test.skip(!built, 'packages/fs-worker, net-worker and host-exec are not built');
+  test.setTimeout(120_000);
+  await page.goto(`/host-only/index.html?pod=host-only-${browserName}-${Date.now()}`);
+  const r = await page.evaluate(() => (window as unknown as { __hostOnly: Promise<Record<string, any>> }).__hostOnly);
+  expect(r.error, JSON.stringify(r.logs ?? [])).toBeUndefined();
+  expect(r.guestState).toBe('none');
+  expect(r.status).toEqual({ node: 'on', runners: ['node'] });
+  expect(r.hello).toEqual({ code: 0, stdout: 'hello v22.23.5 linux\n', stderr: '' });
+  expect(r.fetch).toBe('from host /x');
+  expect(r.refused).toBe('ECONNREFUSED');
+  expect(r.sh).toEqual({ code: 0, stdout: 'a\n2\n/tmp\n' });
+  expect(r.missing.code).toBe(127);
+  expect(r.missing.stderr).toMatch(/ls: not found/);
+  expect(r.child).toBe('ENOENT');
+  expect(r.git).toMatch(/^UNSUPPORTED: .*git needs the guest/);
+  expect(r.etc).toBe('ENOENT');
+  expect(r.home).toBe('h');
+  expect(r.homeFromPage).toBe('h');
+  expect(r.ready).toBe('UNSUPPORTED');
+  // Nothing of an engine or an image was fetched.
+  const fetched = (r.resources as { name: string; bytes: number }[]).map((x) => x.name);
+  expect(fetched.filter((n) => /engine|qemu|erofs|bzImage|initramfs/.test(n))).toEqual([]);
+  const total = (r.resources as { bytes: number }[]).reduce((t, x) => t + (x.bytes || 0), 0);
+  console.log(`[${browserName}] host-only pod: boot ${r.timing.boot} ms, first output ${r.timing.firstOutput} ms, ${(total / 1e6).toFixed(1)} MB fetched by the page (Workers' own fetches not counted)`);
+});

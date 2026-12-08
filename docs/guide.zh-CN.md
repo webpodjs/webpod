@@ -103,6 +103,21 @@ const pod = await Pod.boot({
 
 引擎选项（启动快照、日志、超时）、宿主执行模式与执行源的说明见 [packages/sdk/README.md](../packages/sdk/README.md) 与 [docs/deploy.md](deploy.md)。
 
+### guest 就绪之前（`waitFor: "host"`）
+
+`Pod.boot` 默认在 guest 启动完成后才返回。传入 `waitFor: "host"` 后，只要 pod 自身这一侧就绪（FS Worker 与工作区、net Worker、宿主进程）就会返回，引擎在后台继续启动。这样编辑器可以在 Linux 启动完成之前就显示文件树，并启动宿主进程（`node`、`npm`、Node 扩展宿主）：
+
+```js
+const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "host" });
+pod.guestState; // "booting"
+await pod.fs.readdir("/workspace"); // 立即可用：由 FS Worker 提供
+const server = pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }); // 立即可用：宿主进程
+const git = pod.exec("git", ["status"]); // 等 guest 就绪后在 guest 中运行
+await pod.ready.guest; // guest 已就绪：pod.guestState 为 "ready"
+```
+
+guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以外的命令，以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
+
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
 ---

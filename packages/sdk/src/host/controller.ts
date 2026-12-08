@@ -131,6 +131,8 @@ export interface ShareAttachment {
 
 export interface PodHostOptions {
   manifestUrl: string;
+  /** The boot's timeline so far (its start and marks): this engine's marks go on it (a pod's devices stage, an earlier engine's). */
+  timeline?: { t0: number; events: BootEvent[] };
   memoryBytes: number;
   cpus: number;
   /** Appended to the manifest's default command line. */
@@ -446,8 +448,8 @@ export class PodHost {
     if (typeof SharedArrayBuffer !== "function") {
       throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
     }
-    const t0 = now();
-    const timeline: BootEvent[] = [];
+    const t0 = options.timeline?.t0 ?? now();
+    const timeline: BootEvent[] = options.timeline?.events ?? [];
     const mark = (event: string) => {
       timeline.push({ at: Math.round(now() - t0), event });
       options.onLog?.("debug", `boot: ${event}`);

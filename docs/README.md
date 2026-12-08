@@ -32,6 +32,7 @@ How webpod works inside, and the protocols between its parts. English only.
 
 - [Engine ↔ host ABI (rings, block requests)](design/abi.md)
 - [Engine Worker interface and host topology](design/host-engine.md)
+- [Staged boot: the host side before the guest](design/staged-boot.md)
 - [Guest agent protocol](design/agent-protocol.md)
 - [Storage: disks, OPFS layout, images, snapshots](design/storage.md)
 - [Shared /workspace: transport and storage](design/workspace-fs.md)
@@ -39,6 +40,7 @@ How webpod works inside, and the protocols between its parts. English only.
 - [OPFS and the origin's quota](design/opfs-quota.md)
 - [Indirect block requests](design/blk-indirect.md)
 - [Memory and boot snapshots](design/snapshot.md)
+- [Host-only pods: host processes without a guest](design/host-only.md)
 - [L4 relay protocol](design/relay-protocol.md)
 - [CORS proxy protocol](design/cors-proxy-protocol.md)
 - [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)

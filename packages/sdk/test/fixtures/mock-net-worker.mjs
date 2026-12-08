@@ -5,12 +5,26 @@ import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.j
 
 const post = (m) => parentPort.postMessage(m);
 const peers = new Map();
+// start's fields (network, caKey, ...): an attach without a start has them itself.
+let started = null;
+const startStack = (msg) => {
+  if (msg.network?.lan) post({ type: "log", level: "info", text: `lan ${msg.network.lan.index} ${msg.network.lan.hostname} allow=${JSON.stringify(msg.network.lan.allow ?? null)}` });
+  if (msg.network) post({ type: "log", level: "info", text: `net config ${JSON.stringify(msg.network)} caKey=${msg.caKey}` });
+  if (msg.network?.relay && !msg.network.relay.token) post({ type: "relay-token-request", id: 7 });
+  started = msg;
+};
 
 parentPort.on("message", async (msg) => {
-  if (msg.type === "attach") {
-    if (msg.network?.lan) post({ type: "log", level: "info", text: `lan ${msg.network.lan.index} ${msg.network.lan.hostname} allow=${JSON.stringify(msg.network.lan.allow ?? null)}` });
-    if (msg.network) post({ type: "log", level: "info", text: `net config ${JSON.stringify(msg.network)} caKey=${msg.caKey}` });
-    if (msg.network?.relay && !msg.network.relay.token) post({ type: "relay-token-request", id: 7 });
+  if (msg.type === "start") {
+    startStack(msg);
+    post({ type: "log", level: "info", text: `net start guest=${msg.guest ?? true}` });
+    post({ type: "started" });
+  } else if (msg.type === "detach") {
+    post({ type: "log", level: "info", text: "net detach" });
+    post({ type: "detached" });
+  } else if (msg.type === "attach") {
+    if (!started) startStack(msg);
+    msg = { ...started, ...msg };
     const rx = new RingConsumer(msg.memory, msg.fromEngine);
     const tx = new RingProducer(msg.memory, msg.toEngine);
     post({ type: "ready" });

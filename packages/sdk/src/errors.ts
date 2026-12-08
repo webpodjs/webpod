@@ -7,6 +7,7 @@ export type WebPodErrorCode =
   | "EINVAL"
   | "EACCES"
   | "EPERM"
+  | "EROFS"
   | "EXDEV"
   | "EBUSY"
   | "EIO"

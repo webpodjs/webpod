@@ -126,6 +126,7 @@ const pod = await Pod.boot({
 | `tree` | npm's tree at `/`: a URL or an `ArrayBuffer`, or several, each one's entries over the ones before (default: `tree.bin` next to the Worker, if there is one); more with `pod.hostExec.addTree` (below) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
+| `wasiPool` | wasi Workers booted ahead for the next wasm programs (a wasm git, ripgrep), once one ran (a pod that runs none boots none): one kind for a program's process and one for a WASIX program's wasm thread, so that a wasix-lite program finds both; each saves its program a Worker's start (80 to 100 ms each with a pod's guest running; `git --version` from a host process: a median of 145 ms without, 112 ms with one, 85 to 98 ms with 2, Chromium). Each idle one counts as 8 MB of what `memoryBudgetMB` leaves (default 1; with `pool: 0`, 0) |
 | `poolBurst` | Workers booted ahead while processes start one right after another: when a process started within 5 s of the last finds none booted (it waits about 200 ms for one), the pool keeps this many until 5 s go by without such a miss, then ends the ones past `pool`; each idle one counts as 32 MB of what `memoryBudgetMB` leaves (default 3, 2 on phones and small devices; 0 with `pool: 0`; 0: `pool` only) |
 | `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
@@ -165,6 +166,53 @@ const pod = await bootPod({ hostExec: { node: true } });
 await pod.hostExec.addTree("https://cdn.example.com/webcode/server-1.0.0.tree.bin", { roots: ["/opt/webcode"] });
 const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
 ```
+
+### Before the guest is up
+
+With `Pod.boot({ waitFor: "host" })` (`docs/guide.md`, "Before the guest is up") host processes start before the guest has booted: `status.node` is `"on"` once `Pod.boot` resolves, and `pod.spawn` of `node`, `npm` and `npx` runs on the host at once, with the workspace, the host shares, the net Worker and the ports. Until the guest is up:
+
+- their children that run in the guest (a shell script, `git`, a native program), and a process that falls back to the guest, wait for it, then run there;
+- they route their node children by the built-in rules only: the fallback tables (the image's `/etc/webpod/host-exec.json`, the learned one in `$HOME`) are read from the guest once it is up, and apply to the processes started after that. A child the image's table would send to the guest starts on the host, and falls back by itself if it does what host mode cannot;
+- their TLS trusts the pod CA alone (`/etc/webpod/pod-ca.pem`, `SSL_CERT_FILE`), the net Worker's; the processes started once the guest installed it get its files;
+- a listen holds the port on the net Worker at once (the page and other host processes reach it), and in the guest once it is up (for the guest's own connections to it); `localhost:<port>` of a guest server is refused, as nothing listens there yet;
+- a kill of a guest pid is `ESRCH`.
+
+### Host-only pods
+
+A host-only pod loads no engine and boots no guest: only host processes run, on the FS Worker's workspace and host shares and the net Worker (`docs/design/host-only.md`). It downloads a few megabytes instead of the engine and an image (below) and is ready in a fraction of a second, for pages that need only JavaScript tooling: an agent's artifact or canvas, a playground, an editor's extension host.
+
+```js
+const pod = await Pod.boot({
+  guest: false,
+  engine: {
+    fs: { url: "../fs-worker/worker.js", init: { podId: "canvas", workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] } },
+    net: { url: "../net-worker/worker.js" },
+  },
+  hostExec: { node: true },
+});
+await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
+(await pod.exec("node", ["index.js"])).stdout; // "v22.23.5\n"
+```
+
+With the vite plugin: `bootPod({ guest: false })` (the plugin needs no `engine` or `images` then, only `hostExec`). It runs in the execution origin as any pod with host processes, and needs cross-origin isolation.
+
+- **Options**: `guest: false` needs `hostExec.node` and `engine.fs`, whose `init` has no `imageUrl` (no disks) and `workspace.localPaths: []`; `engine.net` is optional (without it no network and no `pod.fetch`). The engine's own options (`manifestUrl`, `bootSnapshot`, `snapshot`, `cmdline`, ...), `image`, `memory`, `cpus`, `network.lan`, `tools` and `backend` are refused (`EINVAL`; `tools`: `UNSUPPORTED`, the tool packages need an image with wpm).
+- **Files**: the workspace and the host shares (`/root`, `/tmp`) are the same stores as a full pod's of the same `podId`, which can later open them. `pod.fs` serves those mounts; any other path is `ENOENT` (`EROFS` to write). Fill a new workspace with `pod.fs` or `importTar`. `pod.snapshot()` takes the workspace and `$HOME` (a pod with disks refuses such a snapshot unless forced); memory snapshots are `UNSUPPORTED`.
+- **Processes**: `node`, `npm`, `npx`, and `sh -c` of the host shell's subset run on the host. A command in such a script that is no host program exits 127 (`sh: ls: not found`), and a script outside the subset says it needs the guest's sh. What a full pod would run in the guest fails at once with `UNSUPPORTED` and the reason: another program (`git`, a shell without `-c`), a `pty`, a `user`, a cwd outside the mounts, `--inspect` and the other node options host mode does not run. A host process's child that would run in the guest is `ENOENT`, as node reports a missing program; a process that falls back while it runs exits with code 70 (no rerun). `hostExec.enabled = false` is refused.
+- **Network**: `pod.fetch`, `pod.net.connect` and previews reach host processes' servers; a port nobody listens on is refused at once (`ECONNREFUSED`). Host processes' sockets go out through the net Worker's routes, CORS proxy and relay as in a full pod.
+- **State**: `pod.guestState` is `"none"`, `pod.ready.guest` rejects with `UNSUPPORTED`, `pod.console` is `UNSUPPORTED`.
+
+What a host-only pod downloads, against a full `node-fast` pod's first boot (this release's execution origin, compressed sizes as served):
+
+| | Full pod | Host-only pod |
+|---|---|---|
+| Engine (`qemu-system-x86_64.wasm`, `webpod-guest.data`: kernel and initramfs) | 2.3 MB + 22.2 MB | none |
+| Image boot snapshot (`ram.img.wpz`) and the image's chunks it reads | 26.8 MB + those chunks | none |
+| FS Worker and net Worker (wasm) | 0.5 MB + 0.5 MB | 0.5 MB + 0.5 MB |
+| host-exec (`node-lib.json`, `host-node.js`, `worker.js`) | 2.8 MB | 2.8 MB |
+| npm's tree (`tree.bin`, only for npm and the other package managers) | 17.1 MB | 17.1 MB |
+
+In Playwright (Linux, a cold cache, the tree not used) a host-only pod's `Pod.boot` took 0.13 s in Chromium, 0.43 s in WebKit and 1.3 s in Firefox, and its first `node` process's output came 0.8, 1.5 and 1.9 s after the page asked for the pod.
 
 ## The `node-fast` image
 

@@ -132,7 +132,7 @@ jobs:
         working-directory: packages/e2e
 
   # Host sockets through a real net Worker: packages/host-exec/test/net-cases.js, without the
-  # registry.npmjs.org cases (--no-internet).
+  # registry.npmjs.org cases (--no-internet); then a host-only pod (packages/e2e/tests/host-only.spec.ts).
   host-exec-net:
     name: host-exec net (${{ matrix.browser }})
     runs-on: ubuntu-latest
@@ -163,6 +163,11 @@ jobs:
       - run: node packages/host-exec/test/run.mjs --net --no-internet
         env:
           BROWSERS: ${{ matrix.browser }}
+      # A host-only pod (no engine): the SDK on the real FS Worker, net Worker and host-exec Worker.
+      - run: sh packages/fs-worker/build.sh
+      - run: npm run build -w @webpodjs/sdk
+      - run: npx playwright test host-only.spec.ts --project=${{ matrix.browser }}
+        working-directory: packages/e2e
 
   matrix:
     needs: [playwright, macos]
