@@ -94,6 +94,14 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
     lib[id] = lib[id].replace(from, to);
   }
 }
+// A data: URL's bytes as a string (isomorphicDecode, a data: URL module's source): String.fromCharCode.apply of up to
+// 65535 of them at once overflowed a Worker's stack, smaller than node's (Chromium's: VS Code's API facade module, 35 KB
+// and more): 8192 at once.
+{
+  const id = "internal/data_url", from = ["  if ((2 << 15) - 1 > length) {", "  let addition = (2 << 15) - 1;"];
+  if (from.some((f) => lib[id].split(f).length !== 2)) throw new Error(id + ": isomorphicDecode is not what scripts/build.mjs edits");
+  lib[id] = lib[id].replace(from[0], "  if (8192 > length) {").replace(from[1], "  let addition = 8192;");
+}
 // module.syncBuiltinESMExports(): a builtin's ES module is src/impl-esm.js's facade, not the ModuleWrap node's
 // syncExports updates; the facades take the exports objects' values again too.
 {
