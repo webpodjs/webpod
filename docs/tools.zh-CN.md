@@ -16,11 +16,12 @@
 
 工具在哪里运行，取决于由谁启动它：
 
-| | 在容器中启动：终端、shell 脚本、`pod.spawn("rg", ...)` | 由宿主进程启动：npm 脚本、`execSync` |
-|---|---|---|
-| 带 `hostExec: { node: true }` 的 `node-fast` | 宿主（node shim 把启动器交给宿主） | 宿主 |
-| 不带 `hostExec` 的 `node-fast` | 容器 | （不存在宿主进程） |
-| `node`，无论是否带 `hostExec` | 容器 | 容器 |
+| | 在容器中启动：终端、shell 脚本 | 由应用启动：`pod.spawn("rg", ...)` | 由宿主进程启动：npm 脚本、`execSync` |
+|---|---|---|---|
+| 带 `hostExec: { node: true }` 的 `node-fast` | 宿主（node shim 把启动器交给宿主，宿主在 WASI runner 上启动其程序） | 宿主（SDK 像容器那样在 `PATH` 上找到启动器：见 `docs/host-exec.md`“从应用启动”；`runner` 为 `"host"`） | 宿主 |
+| 不带 `hostExec` 的 `node-fast` | 容器 | 容器 | （不存在宿主进程） |
+| `node`，无论是否带 `hostExec` | 容器 | 容器 | 容器 |
+| 纯宿主 Pod（`guest: false`） | （不存在容器） | 宿主 | 宿主 |
 
 `node` 镜像不与宿主进程共享 `$HOME`（对宿主进程而言它是只读的）：在那里，wpm（无论是 `pod.tools` 调用的还是 shell 中的）会改在容器中运行自己，其工具位于容器的 `/root/.webpod`，即使由宿主进程启动，这些工具也在容器中运行，与未启用宿主模式时一样。若要在宿主上运行工具，请使用带宿主模式的 `node-fast`。
 

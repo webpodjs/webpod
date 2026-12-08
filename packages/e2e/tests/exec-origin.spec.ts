@@ -353,3 +353,39 @@ test('execution origin: host processes in a full storage quota get ENOSPC, then 
   expect(again).toMatchObject({ code: 0, out: String(1 << 20) });
   await page.evaluate(() => (window as any).__pod.dispose());
 });
+
+// pod.hostExec.addTree across the control port: an ArrayBuffer transferred to the execution origin, its files for the
+// host processes started after it.
+test('execution origin: addTree gives host processes started after it its files', async ({ page }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+  test.setTimeout(600_000);
+  await page.goto(`/pod-live/index.html?host=1&exec=1&pod=e2e-add-tree-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const r = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    const enc = new TextEncoder(), parts: Uint8Array[] = [];
+    const u32 = (n: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b; };
+    for (const [path, text] of [['/opt/added/x.js', "console.log('from the added tree')"]]) { const p = enc.encode(path), d = enc.encode(text); parts.push(u32(p.length), p, u32(0o100644), u32(d.length), d); }
+    const tree = new Uint8Array(parts.reduce((n, b) => n + b.length, 0));
+    let o = 0;
+    for (const b of parts) { tree.set(b, o); o += b.length; }
+    const run = async (file = '/opt/added/x.js') => { const p = pod.spawn('node', [file]); const [out, err, st] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]); return { runner: p.runner, code: st.code, out, ...(st.code ? { err: err.slice(0, 300) } : {}) }; };
+    const before = await run();
+    await pod.hostExec.addTree(tree.buffer, { roots: ['/opt/added'] });
+    const transferred = tree.buffer.byteLength === 0;
+    const after = await run();
+    // Several (a tree in parts), each transferred.
+    const one = (path: string, text: string) => { const p = enc.encode(path), d = enc.encode(text), b = new Uint8Array(12 + p.length + d.length), v = new DataView(b.buffer); v.setUint32(0, p.length, true); b.set(p, 4); v.setUint32(4 + p.length, 0o100644, true); v.setUint32(8 + p.length, d.length, true); b.set(d, 12 + p.length); return b; };
+    const a = one('/opt/parts/a.js', "console.log('a', require('./b.js'))"), b = one('/opt/parts/b.js', "module.exports = 'b'");
+    await pod.hostExec.addTree([a.buffer, b.buffer], { roots: ['/opt/parts'] });
+    const parts2 = { run: await run('/opt/parts/a.js'), transferred: a.buffer.byteLength === 0 && b.buffer.byteLength === 0 };
+    await pod.dispose();
+    return { before, after, transferred, parts: parts2 };
+  });
+  expect(r.before.code).not.toBe(0);
+  expect(r.after).toEqual({ runner: 'host', code: 0, out: 'from the added tree\n' });
+  expect(r.transferred).toBe(true);
+  expect(r.parts).toEqual({ run: { runner: 'host', code: 0, out: 'a b\n' }, transferred: true });
+});

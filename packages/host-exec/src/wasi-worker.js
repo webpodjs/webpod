@@ -3,7 +3,7 @@
 // memory where a host node Worker takes about 200 ms and 55 MB. The controller starts it for a child whose route is
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options?, stop? }      <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options?, stop? }      <- { type: "booted", version, protocol } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles?, wasmModules? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
@@ -19,11 +19,12 @@
 // end of a killed process is seen once the lock is free (its owner's kill, wasix-proc.js's).
 // What it writes to a pipe nobody reads any more ends it with SIGPIPE, as the kernel's default action. A trap
 // (unreachable: wasi-libc's abort(), a Rust panic) is SIGABRT. A module that cannot be instantiated here (imports
-// other than WASI preview1's and wasix-lite's: threads, the rest of WASIX) falls back: the guest runs the command
+// other than WASI preview1's, wasi-threads' and wasix-lite's: the rest of WASIX) falls back: the guest runs the command
 // instead (rerun).
-// A WASIX program (one that imports wasix_32v1: wasix-lite.js, docs/design/wasix-lite.md §4.1) runs on a thread
-// of the process: this Worker again, which the controller boots as one (sessions of its own) and starts with the port
-// to the process side; the process side (this Worker as started above) sends it the program and takes the process's
+// A WASIX program (one that imports wasix_32v1: wasix-lite.js, docs/design/wasix-lite.md §4.1), and a program of
+// wasi-threads alone (wasm32-wasip1-threads, env.memory and wasi.thread-spawn without WASIX's calls: a Rust program's
+// std threads), runs on a thread of the process: this Worker again, which the controller boots as one (sessions of its
+// own) and starts with the port to the process side; the process side (this Worker as started above) sends it the program and takes the process's
 // events meanwhile. The signals its owner sends (once the program has a signal callback it says "signals": all but
 // SIGKILL and SIGSTOP), and its pipes the owner closed, go to the thread in a SharedArrayBuffer word, looked at after
 // each call and in its waits (EINTR, or the wait goes on, as the program's callback says).
@@ -41,6 +42,8 @@
 "use strict";
 const hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 const PROTOCOL = 1;
+// This build's version (worker.js's VERSION): booted tells it.
+const VERSION = "0.0.0";
 const te = new TextEncoder(), td = new TextDecoder();
 /** Output its owner has not taken past which a write waits. */
 const OUT_WINDOW = 1 << 20;
@@ -63,7 +66,7 @@ const ERRNO = { 1: "EPERM", 2: "ENOENT", 4: "EINTR", 5: "EIO", 7: "E2BIG", 9: "E
 let booting = null, starting = null, control = null;
 self.addEventListener("message", ({ data: m }) => {
   if (m?.type === "boot") {
-    booting = boot(m).then((start) => { hostPost({ type: "booted" }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
+    booting = boot(m).then((start) => { hostPost({ type: "booted", version: VERSION, protocol: PROTOCOL }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     starting = booting.then((start) => start(m), () => {});
@@ -78,7 +81,7 @@ self.addEventListener("error", (e) => { if (e.error instanceof Stopped) e.preven
 self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Stopped) e.preventDefault(); });
 
 async function boot(m) {
-  if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
+  if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
   const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
@@ -148,6 +151,7 @@ async function boot(m) {
   const dev = devVfs({ host: { tty: proc.tty, write: (fd, b) => proc.out(fd, b.slice()) }, readTty: (buf) => (proc.tty[0] && proc.stdin ? proc.stdin.read(buf, false) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); crypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
   // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
   const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
+  for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
   const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }]);
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
@@ -433,6 +437,7 @@ async function boot(m) {
   const held = (pid, run) => holdProcLock(procLock(session, pid)).then((release) => { proc.unlock = release; return run(); });
   const start = (s) => {
     // Files of the guest's root as the controller has them now (rootFiles: the pod's CA), over the tree's.
+    for (const t of Array.isArray(s.trees) ? s.trees : []) root.addTree(t);
     if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     // The Modules compiled since this Worker booted (a Worker of the pool booted ahead of them).
     for (const [key, mod] of Object.entries(s.wasmModules ?? {})) if (!modules.has(key)) modules.set(key, mod);
@@ -855,7 +860,8 @@ async function boot(m) {
     try {
       const mod = (pollsOn(s.env) && polledOf(s.wasm)) || moduleOf(s.wasm);
       const imports = { wasi_snapshot_preview1: w.imports.wasi_snapshot_preview1, wasi_unstable: w.imports.wasi_snapshot_preview1, webpod };
-      if (WebAssembly.Module.imports(mod).some((i) => i.module === "wasix_32v1")) return wasix(mod, { ...imports, wasix_32v1: Object.fromEntries(WASIX_IMPORTS.map((n) => [n, true])) });
+      // (a program of wasi-threads alone, wasm32-wasip1-threads without WASIX's calls, has its threads there too)
+      if (WebAssembly.Module.imports(mod).some((i) => i.module === "wasix_32v1" || (i.module === "wasi" && i.name === "thread-spawn"))) return wasix(mod, { ...imports, wasix_32v1: Object.fromEntries(WASIX_IMPORTS.map((n) => [n, true])) });
       const missing = WebAssembly.Module.imports(mod).filter((i) => !(i.module in imports) || (i.kind === "function" && !(i.name in imports[i.module])));
       if (missing.length) return fallback("the wasm imports " + missing.slice(0, 3).map((i) => i.module + "." + i.name).join(", ") + (missing.length > 3 ? ", ..." : ""));
       // (its stop at each call, and in a pipe's wait: pipe.js's hook)

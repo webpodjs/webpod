@@ -1358,6 +1358,7 @@ async function run() {
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
   await hostShares(image, wsPersistent);
+  await hostOnly(wsPersistent);
   await fullShare(wsPersistent);
   await fullLog(wsPersistent);
   await storageStalls(image, wsPersistent);
@@ -1523,6 +1524,65 @@ async function hostShares(image, opfs) {
   check("shares: past webpod-tmp's maxBytes a write is ENOSPC; statfs reports its size", codes.join() === "ok,ok,ok,ok,28" && blocks === 64, { codes, blocks });
   await lw.request({ type: "stop" }, (m) => m.type === "stopped");
   lw.w.terminate();
+}
+
+// A host-only pod (docs/design/host-only.md): init without an image serves the workspace and the shares only, with
+// the page side of each share on a port of its own; its snapshots have no data disk.
+async function hostOnly(opfs) {
+  const wk = startWorker();
+  const vol = await wk.request({ type: "init", podId: "e2e-ho", imageUrl: null, workspace: { msize: 65536, localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] }, (m) => m.type === "volumes" || m.type === "error");
+  check("host-only: init without an image lists the 9P devices only", vol.type === "volumes" && vol.devices.map((d) => d.id ?? d.serial).join() === "webpod-ws,webpod-home,webpod-tmp" && vol.ephemeral.data === "" && vol.dataFresh === false, vol);
+  const r = rings();
+  const disk = await wk.request({ type: "attach", serial: "webpod-data", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+  check("host-only: a disk cannot be attached", disk.type === "error" && /no disks/.test(disk.message), disk);
+  const port = (share) => {
+    const { port1, port2 } = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: port2, ...(share ? { share } : {}) }, [port2]);
+    return createWorkspaceFs(port1, {});
+  };
+  const ws = port();
+  await ws.writeFile("/workspace/a.txt", "ws");
+  check("host-only: the workspace's page side", (await ws.readFile("/workspace/a.txt", "utf8")) === "ws");
+  const tmp = port("webpod-tmp");
+  const seen = [];
+  await tmp.watch("/tmp", (evs) => seen.push(...evs), { recursive: true });
+  await tmp.mkdir("/tmp/d");
+  await tmp.writeFile("/tmp/d/t.txt", "tmp");
+  const st = await tmp.stat("/tmp");
+  await new Promise((res) => setTimeout(res, 200));
+  check("host-only: a share's page side reads and writes it, root 1777", (await tmp.readFile("/tmp/d/t.txt", "utf8")) === "tmp" && (st.mode & 0o7777) === 0o1777, st);
+  check("host-only: a share's page side watches it", seen.some((e) => e.type === "create" && e.path === "/tmp/d/t.txt"), seen);
+  const home = port("webpod-home");
+  await home.writeFile("/root/.npmrc", "x=1");
+  check("host-only: webpod-home's page side", (await home.readFile("/root/.npmrc", "utf8")) === "x=1");
+  const stray = new MessageChannel();
+  const none = await wk.request({ type: "fs-port", port: stray.port2, share: "webpod-etc" }, (m) => m.type === "error", [stray.port2]);
+  check("host-only: fs-port of a share init did not name is refused", /no share webpod-etc/.test(none.message), none);
+  if (opfs) {
+    const snap = await wk.request({ type: "snapshot", name: "s1" }, (m) => m.type === "snapshot" || m.type === "error");
+    check("host-only: a snapshot without a data disk", snap.type === "snapshot" && snap.info?.meta?.image === "none", snap);
+    await ws.writeFile("/workspace/a.txt", "changed");
+    const mem = await wk.request({ type: "memory-snapshot-check", name: "s1", meta: {} }, (m) => m.type === "memory-snapshot-check" || m.type === "error");
+    check("host-only: memory snapshots need the disks", mem.type === "error" && /no disks/.test(mem.message), mem);
+  }
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  if (opfs) {
+    // Restored at init (as a pod restores one before it attaches), the workspace as it was.
+    const again = startWorker();
+    const v2 = await again.request({ type: "init", podId: "e2e-ho", imageUrl: null, workspace: { msize: 65536, localPaths: [] }, restore: "s1" }, (m) => m.type === "volumes" || m.type === "error");
+    const { port1, port2 } = new MessageChannel();
+    again.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+    const back = await createWorkspaceFs(port1, {}).readFile("/workspace/a.txt", "utf8");
+    check("host-only: its snapshot restores the workspace", v2.type === "volumes" && back === "ws", { v2, back });
+    await again.request({ type: "stop" }, (m) => m.type === "stopped");
+    again.w.terminate();
+    // A pod with disks refuses it unless forced.
+    const disks = startWorker();
+    const refused = await disks.request({ type: "init", podId: "e2e-ho", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536 }, restore: "s1" }, (m) => m.type === "volumes" || m.type === "error");
+    check("host-only: a pod with disks refuses its snapshot", refused.type === "error" && /without disks/.test(refused.message), refused);
+    disks.w.terminate();
+  }
 }
 
 // A full origin and webpod-home: files a host process wrote past the inline limit whose objects cannot be made

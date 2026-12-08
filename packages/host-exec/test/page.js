@@ -47,8 +47,13 @@ try {
   const results = [];
   for (const c of list) {
     // A case's missingAssets (chunk-missing): a pod of its own whose page has not got those files.
-    const key = c.missingAssets ? "missing " + c.missingAssets.join(",") : c.network;
-    if (!hosts.has(key)) hosts.set(key, await create(networks[c.network], c.missingAssets));
+    // A case's trees (addTree's, [[path, mode, text]] each): a pod of its own with them added.
+    const key = c.missingAssets ? "missing " + c.missingAssets.join(",") : c.trees ? "trees " + c.name : c.network;
+    if (!hosts.has(key)) {
+      const h = await create(networks[c.network], c.missingAssets);
+      for (const t of c.trees ?? []) h.addTree(packTree(t));
+      hosts.set(key, h);
+    }
     const host = hosts.get(key);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
@@ -68,6 +73,17 @@ try {
 } catch (e) {
   window.results = { error: String(e?.stack ?? e) };
   out.textContent = window.results.error;
+}
+
+// A read-only tree (src/ro-tree.js's format) of [path, mode, text] entries.
+function packTree(entries) {
+  const enc = new TextEncoder(), parts = [];
+  const u32 = (n) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b; };
+  for (const [path, mode, text] of entries) { const p = enc.encode(path), data = enc.encode(text); parts.push(u32(p.length), p, u32(mode), u32(data.length), data); }
+  const out = new Uint8Array(parts.reduce((n, b) => n + b.length, 0));
+  let o = 0;
+  for (const b of parts) { out.set(b, o); o += b.length; }
+  return out.buffer;
 }
 
 // dist/wpm-files.json as a read-only tree (src/ro-tree.js's format) at the npm tree's path.

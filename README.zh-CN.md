@@ -100,6 +100,7 @@ const previewUrl = await pod.net.expose(3000, preview);
 | **部署与安全隔离** | [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md) | [docs/deploy.md](docs/deploy.md) |
 | **宿主进程（快速 Node.js）** | [docs/host-exec.zh-CN.md](docs/host-exec.zh-CN.md) | [docs/host-exec.md](docs/host-exec.md) |
 | **WebAssembly 命令行工具（`wpm`）** | [docs/tools.zh-CN.md](docs/tools.zh-CN.md) | [docs/tools.md](docs/tools.md) |
+| **升级到 0.4** | [docs/upgrade-0.4.zh-CN.md](docs/upgrade-0.4.zh-CN.md) | [docs/upgrade-0.4.md](docs/upgrade-0.4.md) |
 | **升级到 0.3** | [docs/upgrade-0.3.zh-CN.md](docs/upgrade-0.3.zh-CN.md) | [docs/upgrade-0.3.md](docs/upgrade-0.3.md) |
 | **开发文档（架构与构建）** | [docs/contributing/development.zh-CN.md](docs/contributing/development.zh-CN.md) | [docs/contributing/development.md](docs/contributing/development.md) |
 | **贡献指南** | — | [CONTRIBUTING.md](CONTRIBUTING.md) |
@@ -121,7 +122,6 @@ const previewUrl = await pod.net.expose(3000, preview);
 | `crates/webpod-build` | 将 OCI 镜像转换为分块 webpod 镜像的 CLI 工具 |
 | `engines/qemu-wasm` | 可插拔 QEMU-Wasm 仿真引擎（GPL-2.0，独立分发） |
 | `packages/` | TypeScript 包：`@webpodjs/sdk`、`@webpodjs/vite-plugin`、`@webpodjs/react`、`@webpodjs/host-exec`、`@webpodjs/abi`、FS 与 Net Worker |
-| `edge/cloudflare` | Cloudflare Workers / Durable Objects L4 中继 |
 
 相关仓库：
 
@@ -131,6 +131,7 @@ const previewUrl = await pod.net.expose(3000, preview);
 | [webpod-examples](https://github.com/webpodjs/webpod-examples) | 完整示例应用（`mini-ide`、`agent-sandbox`）与 [webpod.top](https://webpod.top) 演示站 |
 | [webpod-exec](https://github.com/webpodjs/webpod-exec) | `webpodexec.top`：共享执行源（Cloudflare Worker） |
 | [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox) | `*.webpodsandbox.top`：预览源（Cloudflare Worker） |
+| [webpod-edge](https://github.com/webpodjs/webpod-edge) | Cloudflare 上的 L4 中继与 CORS 代理（Worker + Durable Objects），带 Deploy to Cloudflare 按钮 |
 | [webpod-tools](https://github.com/webpodjs/webpod-tools) | Wasm 工具包（`@webpodjs/tool-*`）的构建配方 |
 
 ## 开源许可

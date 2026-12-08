@@ -95,7 +95,7 @@ For servers without CORS (package registries, git hosts, most APIs) deploy the C
 
 | Deployment | How |
 |---|---|
-| Cloudflare (both) | `cd edge/cloudflare && npx wrangler secret put RELAY_SECRET && npx wrangler secret put CORS_SECRET && npx wrangler deploy`; `ALLOWED_ORIGINS` in `wrangler.toml`. No UDP (Workers have no UDP sockets). |
+| Cloudflare (both) | [webpod-edge](https://github.com/webpodjs/webpod-edge): its Deploy to Cloudflare button, or from a checkout `npm ci && npx wrangler secret put RELAY_SECRET && npx wrangler secret put CORS_SECRET && npm run deploy`; `ALLOWED_ORIGINS` in its `wrangler.toml`. No UDP (Workers have no UDP sockets). |
 | Self-hosted relay | `webpod-relay serve --listen 0.0.0.0:8790 --secret-env WEBPOD_RELAY_SECRET` (`crates/webpod-relay`, `Dockerfile` there) behind a TLS terminator for `wss://`; TCP and UDP |
 | Self-hosted CORS proxy | `webpod-cors-proxy --listen 0.0.0.0:8791 --secret-env WEBPOD_CORS_SECRET --allow-origin https://app.example` (`crates/webpod-cors-proxy`) |
 

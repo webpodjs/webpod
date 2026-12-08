@@ -61,10 +61,9 @@
 ### 其他目录
 
 - `engines/qemu-wasm`：QEMU-Wasm 构建脚本、补丁与引擎 Worker（GPL-2.0）。
-- `edge/cloudflare`：基于 Cloudflare Workers + Durable Objects 的边缘 L4 中继。
 - `scripts/`：发布打包脚本（`scripts/release/`）。Wasm 工具构建配方及编译器构建脚本位于 [webpod-tools](https://github.com/webpodjs/webpod-tools) 仓库。
 
-其他仓库：内置镜像（`base`、`node`、`node-fast`、`python`）在 [webpod-images](https://github.com/webpodjs/webpod-images)；示例应用（`mini-ide`、`agent-sandbox`）与 webpod.top 在 [webpod-examples](https://github.com/webpodjs/webpod-examples)；webpodexec.top 与 webpodsandbox.top 站点在 [webpod-exec](https://github.com/webpodjs/webpod-exec) 与 [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox)。
+其他仓库：内置镜像（`base`、`node`、`node-fast`、`python`）在 [webpod-images](https://github.com/webpodjs/webpod-images)；示例应用（`mini-ide`、`agent-sandbox`）与 webpod.top 在 [webpod-examples](https://github.com/webpodjs/webpod-examples)；webpodexec.top 与 webpodsandbox.top 站点在 [webpod-exec](https://github.com/webpodjs/webpod-exec) 与 [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox)；Cloudflare 上的中继与 CORS 代理（Worker + Durable Objects）在 [webpod-edge](https://github.com/webpodjs/webpod-edge)。
 
 ---
 
@@ -135,6 +134,12 @@ npm test
 
 - **Host-Exec 测试**：`packages/host-exec` 包含覆盖 Node.js API、网络及 WASI/WASIX 行为的单元测试与浏览器测试，详见 `packages/host-exec/README.md`。
 - **浏览器 E2E 测试**：`packages/e2e` 使用 Playwright 在 Chromium、Firefox 和 WebKit 上运行端到端测试（`npm run e2e -w packages/e2e`，或 `e2e:chromium`、`e2e:firefox`、`e2e:webkit`；配置见 `packages/e2e/playwright.config.ts`）。
+
+### 在 TLS 拦截代理之后测量性能
+
+Chromium 不会把带证书错误的响应存入 HTTP 缓存，即使该错误被忽略（Playwright 的 `ignoreHTTPSErrors`、`--ignore-certificate-errors`）。如果出网网关用浏览器不信任的 CA 重新签发 TLS 证书，对远程源（`webpodexec.top`、CDN）的每个请求都会重新下载：每个宿主进程的 Worker 都会重新下载 host-exec 的脚本（在这种环境中，wasm 版 `git --version` 需要 610 至 820 毫秒，缓存生效时约 100 毫秒；`node -e ''` 为 100 至 625 毫秒，对比 20 至 290 毫秒），启动时间也会失真。这样测得的耗时不能代表用户实际看到的情况。
+
+测量时，应让 Chromium 信任网关的 CA，而不是忽略证书错误：在启动参数中加入 `--ignore-certificate-errors-spki-list=<SPKI 哈希>`（`chromium.launch({ args })`，不设 `ignoreHTTPSErrors`），即网关各证书公钥的 SHA-256 的 base64（`openssl s_client -connect <host>:443 -showcerts`，然后对每个证书执行 `openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`），或者把该 CA 加入 Chromium 的 NSS 数据库（`certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n gateway -i ca.pem`）。`localhost` 上的页面不受影响。功能测试仍可使用 `ignoreHTTPSErrors`（`packages/e2e/playwright.config.ts`，host-exec 的联网用例用 `PW_IGNORE_HTTPS_ERRORS=1`）。
 
 ---
 

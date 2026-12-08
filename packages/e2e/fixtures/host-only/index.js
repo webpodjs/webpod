@@ -1,0 +1,73 @@
+//: a host-only pod (docs/design/host-only.md): Pod.boot({ guest: false }) with the real FS Worker (no disks), net Worker
+// (no guest) and host-exec's node Worker; no engine, no image. window.__hostOnly: what it did, and how long it took.
+import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+
+const params = new URLSearchParams(location.search);
+const podId = params.get("pod") ?? "host-only-" + Date.now();
+const t0 = performance.now();
+const ms = () => Math.round(performance.now() - t0);
+const timing = {};
+const logs = [];
+const onLog = (level, text) => logs.push(level + " " + text);
+
+async function run() {
+  const pod = await Pod.boot({
+    guest: false,
+    executionOrigin: false,
+    engine: {
+      fs: () => fsWorker("/pkg/fs-worker/dist/worker.js", { podId, workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] }, { onLog }),
+      net: netWorker("/pkg/net-worker/dist/worker.js", { onLog }),
+      onLog,
+    },
+    hostExec: { node: true, workerUrl: "/host-exec/dist/worker.js", onLog },
+  });
+  timing.boot = ms();
+  const out = { guestState: pod.guestState, status: pod.hostExec.status };
+  try {
+    await pod.fs.writeFile("/workspace/hello.js", "console.log('hello', process.version, require('os').platform())");
+    const first = await pod.exec("node", ["hello.js"]);
+    timing.firstOutput = ms();
+    out.hello = { code: first.code, stdout: first.stdout, stderr: first.stderr };
+    // A server on the pod's localhost, reached by the page (no guest to forward it).
+    await pod.fs.writeFile("/workspace/server.js", "require('http').createServer((q, s) => s.end('from host ' + q.url)).listen(3000, () => console.log('up'))");
+    const server = pod.spawn("node", ["server.js"]);
+    const reader = server.stdout.getReader();
+    await reader.read();
+    out.fetch = await (await pod.fetch("http://localhost:3000/x")).text();
+    out.refused = await pod.fetch("http://localhost:3001/").then(() => "answered", (e) => e.code ?? String(e));
+    await server.kill("SIGTERM");
+    await server.exit.catch(() => {});
+    // sh -c: the host shell; a command that is no host program is not found.
+    const sh = await pod.exec("sh", ["-c", "echo a && node -e 'console.log(1+1)' && cd /tmp && echo $PWD"]);
+    out.sh = { code: sh.code, stdout: sh.stdout };
+    const missing = await pod.exec("sh", ["-c", "ls /workspace"]);
+    out.missing = { code: missing.code, stderr: missing.stderr };
+    // A child that would run in the guest: ENOENT, as node reports a missing program.
+    const child = await pod.exec("node", ["-e", "require('child_process').spawn('git', ['status']).on('error', (e) => console.log(e.code))"]);
+    out.child = child.stdout.trim();
+    out.git = await pod.exec("git", ["status"]).then(() => "ran", (e) => e.code + ": " + e.message);
+    // A tool's command, its launcher in $HOME/.webpod/bin as wpm writes it (wprobe, a WASI preview1 test program): its
+    // program on the WASI runner. Written by the page: the launchers are read again once a process ended (wpm's).
+    const { wprobeTool } = await import("/host-exec/test/fixtures/wprobe/wprobe.js");
+    for (const [p, data] of Object.entries(wprobeTool())) {
+      await pod.fs.mkdir("/root/" + p.slice(0, p.lastIndexOf("/")), { recursive: true });
+      await pod.fs.writeFile("/root/" + p, data, { mode: 0o755 });
+    }
+    await pod.exec("node", ["-e", ""]);
+    const probe = pod.spawn("probe", ["args", "a", "b c"]);
+    out.tool = { runner: probe.runner, stdout: await new Response(probe.stdout).text(), code: (await probe.exit).code };
+    out.toolPwd = (await pod.exec("probe", ["pwd"], { cwd: "/tmp" })).stdout;
+    // (PWD: the WASI runner's plan sets it; the launcher as a node script would not)
+    out.toolEnv = (await pod.exec("probe", ["env", "PWD"])).stdout;
+    out.etc = await pod.fs.readFile("/etc/hosts").then(() => "read", (e) => e.code);
+    out.home = (await pod.exec("node", ["-e", "require('fs').writeFileSync(require('os').homedir() + '/.x', 'h'); console.log(require('fs').readFileSync('/root/.x', 'utf8'))"])).stdout.trim();
+    out.homeFromPage = await pod.fs.readFile("/root/.x", "utf8").catch((e) => e.code);
+    out.ready = await pod.ready.guest.then(() => "resolved", (e) => e.code);
+  } finally {
+    await pod.dispose();
+  }
+  return { ...out, timing, resources: performance.getEntriesByType("resource").map((e) => ({ name: e.name.replace(location.origin, ""), bytes: e.transferSize || e.encodedBodySize })) };
+}
+
+window.__hostOnly = run().catch((e) => ({ error: String(e?.stack ?? e), logs }));
+window.__hostOnly.then((r) => (document.getElementById("out").textContent = JSON.stringify(r, null, 2)));

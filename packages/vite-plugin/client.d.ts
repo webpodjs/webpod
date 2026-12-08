@@ -40,6 +40,11 @@ declare module "virtual:webpod" {
      * booting Linux. Default: the image's `boot`; `false` for none.
      */
     boot?: string | false;
+    /**
+     * `"always"`: resume the boot snapshot on every boot, not only the pod's first, on the snapshot's data disk again
+     * each time (what the guest changed outside `/workspace`, `$HOME` and `/tmp` is discarded). Default `"first"`.
+     */
+    bootSnapshotResume?: "first" | "always";
     /** Shared /workspace (9P, live between the page and the guest). Default true. */
     workspace?: boolean;
     /** Guest networking options; `false` for none. */
@@ -55,6 +60,8 @@ declare module "virtual:webpod" {
     hostExec?: import("@webpodjs/sdk").HostExecOptions;
     /** Pod.boot's `tools`: launchers for these tool packages, downloaded on first use (default: the image's build.json `tools`). */
     tools?: import("@webpodjs/sdk").ToolLock[];
+    /** Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on (`pod.ready.guest`). Default `"guest"`. */
+    waitFor?: "host" | "guest";
   }
 
   export function bootPod(options?: BootPodOptions): Promise<Pod>;

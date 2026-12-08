@@ -45,3 +45,22 @@ test("the tree's entries over the image's, rootFiles over both", () => {
   assert.equal(read(t, "/etc/webpod/pod-ca.pem"), "-----BEGIN CERTIFICATE-----\n");
   assert.deepEqual(t.readdir("/etc/webpod"), [["pod-ca.pem", "file"]]);
 });
+
+test("trees added over the first one: their entries over the ones before, the directories of all together", () => {
+  const t = roTree(pack([["/usr/local/lib/node_modules/npm/package.json", 0o100644, "npm"], ["/opt/a/x.js", 0o100644, "first"]]), { execPath: "/usr/local/bin/node" });
+  const shared = (entries) => { const b = pack(entries), s = new SharedArrayBuffer(b.byteLength); new Uint8Array(s).set(new Uint8Array(b)); return s; };
+  t.addTree(shared([["/opt/a/x.js", 0o100644, "second"], ["/opt/b/y.js", 0o100755, "y"], ["/opt/b/link", 0o120777, "y.js"]]));
+  assert.equal(read(t, "/opt/a/x.js"), "second");
+  assert.equal(read(t, "/usr/local/lib/node_modules/npm/package.json"), "npm");
+  assert.deepEqual(t.readdir("/opt").sort(), [["a", "dir"], ["b", "dir"]]);
+  assert.equal(t.stat("/opt/b/y.js", true).mode & 0o777, 0o755);
+  assert.equal(t.readlink("/opt/b/link"), "y.js");
+  // (a shared tree's data is copied out: TextDecoder takes no shared view)
+  const fd = t.open("/opt/b/y.js", 0);
+  assert.ok(!(t.readAll(fd).buffer instanceof SharedArrayBuffer));
+  t.close(fd);
+  // rootFiles at a start go over every tree
+  t.add([{ path: "/opt/a/x.js", mode: 0o100644, data: "root" }]);
+  assert.equal(read(t, "/opt/a/x.js"), "root");
+});
+

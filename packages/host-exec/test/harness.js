@@ -48,6 +48,9 @@ export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl 
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
+  // addTree(buf): more trees over it for the processes started from then on, as the SDK's controller's addTree: a
+  // top-level process gets them at its start (as a pool's Worker booted before), the others at their boot.
+  const addedTrees = [];
   const fsw = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
   const reply = (type, server = fsw) => new Promise((resolve, reject) => {
     const h = ({ data }) => { if (data.type === type || data.type === "error") { server.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
@@ -312,12 +315,13 @@ let chain = Promise.resolve(), nextClient = 0;
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") { detach(); unreserve(w); } });
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
+    const topLevel = spec.ppid === 1 && !spec.thread;
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
-    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, proc: true, boot: hostBoot, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, proc: true, boot: hostBoot, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), ...(addedTrees.length && !topLevel ? { trees: [...addedTrees] } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...(addedTrees.length && topLevel ? { trees: [...addedTrees] } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
@@ -586,5 +590,5 @@ let chain = Promise.resolve(), nextClient = 0;
   const requests = () => { const r = reply("requests"); fsw.postMessage({ type: "requests" }); return r.then((x) => x.n); };
   // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
   const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
-  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; } };
+  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; }, addTree: (buf) => { const s = new SharedArrayBuffer(buf.byteLength); new Uint8Array(s).set(new Uint8Array(buf)); addedTrees.push(s); } };
 }

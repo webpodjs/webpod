@@ -66,7 +66,7 @@ async function setup({ hostExec = {}, tree } = {}) {
     dispose: () => agent.dispose(),
   };
   const workers = hostWorkers();
-  const pod = await Pod.boot({ backend, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, ...(tree ? { tree } : {}), ...hostExec } });
+  const pod = await Pod.boot({ backend, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, ...(tree ? { tree } : {}), ...(typeof hostExec === "function" ? hostExec({ ws, dir }) : hostExec) } });
   const fallbacks = [];
   pod.hostExec.on("fallback", (e) => fallbacks.push(e));
   // HostExecInfo with node goes out once the pooled Worker booted.
@@ -479,6 +479,13 @@ test("HostExecInfo: runners while host processes can start, mounts with the read
     pod.hostExec.enabled = false;
     await until(() => sent.length === 3);
     assert.deepEqual(sent[2].runners, []);
+    // A tree added: its roots (given, or its packages' and files' directories) are the host's paths too.
+    pod.hostExec.enabled = true;
+    await until(() => sent.length === 4);
+    await pod.hostExec.addTree(treeBin({ "/opt/server/out/main.js": "", "/opt/server/package.json": "" }));
+    assert.deepEqual(sent[4].mounts, ["/workspace", "/root", "/tmp", "/opt/server", "/opt/tools", "/usr/local/lib/node_modules/npm"]);
+    await pod.hostExec.addTree(treeBin({ "/srv/a/b/c.js": "" }), { roots: ["/srv"] });
+    assert.deepEqual(sent[5].mounts, ["/workspace", "/root", "/tmp", "/opt/server", "/opt/tools", "/srv", "/usr/local/lib/node_modules/npm"]);
   } finally {
     await pod.dispose();
     child.kill();
@@ -536,3 +543,31 @@ function treeBin(files) {
   new Uint8Array(sab).set(buf);
   return sab;
 }
+
+test("a wpm launcher that node runs in the guest: its program on the WASI runner, no host node for the launcher", { skip }, async () => {
+  const t = await setup({ hostExec: ({ ws }) => ({ env: { PATH: `${ws}/.webpod/bin:/usr/bin:/bin` } }) });
+  try {
+    const pkg = join(t.ws, ".webpod/pkgs/wprobe@0.1.0");
+    mkdirSync(join(t.ws, ".webpod/bin"), { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(t.ws, ".webpod/bin/probe"), "#!/usr/bin/env node\n// webpod:tool ../pkgs/wprobe@0.1.0 probe\nrequire('/nowhere/run.cjs')(__filename, 'probe');\n");
+    chmodSync(join(t.ws, ".webpod/bin/probe"), 0o755);
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "wprobe", version: "0.1.0", webpod: { abi: "wasip1", commands: { probe: { wasm: "p.wasm", env: { MOCK_ACTIONS: JSON.stringify([["wasiInfo"], ["start"]]) } } } } }));
+    await t.pod.hostExec._indexTools();
+    const r = await t.sh(".webpod/bin/probe a 'b c'");
+    assert.equal(r.code, 0, r.stderr);
+    const [info, start] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(info.wasm, join(pkg, "p.wasm"));
+    assert.deepEqual(start.argv, ["probe", "a", "b c"]);
+    assert.equal(start.cwd, t.ws);
+    assert.equal(start.env.PWD, t.ws);
+    assert.equal(start.stdinDemand, true);
+    // WEBPOD_WASI=0: host node runs the launcher, as before.
+    const n = await t.sh(".webpod/bin/probe x", { env: { ...t.env, WEBPOD_WASI: "0", MOCK_ACTIONS: JSON.stringify([["start"]]) } });
+    assert.equal(n.code, 0, n.stderr);
+    assert.deepEqual(JSON.parse(n.stdout).argv, ["/usr/local/bin/node", ".webpod/bin/probe", "x"]);
+    assert.equal(t.fallbacks.length, 0);
+  } finally {
+    await t.close();
+  }
+});

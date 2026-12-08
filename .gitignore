@@ -8,3 +8,5 @@ dist-preview/
 .DS_Store
 # copied from packages/abi by packages/sdk/scripts/sync-abi.mjs
 packages/sdk/src/host/ring.ts
+# copied from packages/host-exec/src/tools/resolve.js by packages/sdk/scripts/sync-abi.mjs
+packages/sdk/src/host-exec/tool-resolve.ts

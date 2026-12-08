@@ -121,6 +121,8 @@ class ShimProcess {
   #writes: Promise<void> = Promise.resolve();
   #handled = new Set<number>();
   #entry: string | null;
+  /** A wpm launcher's program on the WASI runner (its plan), instead of host node running the launcher. */
+  #wasm = false;
 
   constructor(c: HostExecController, b: ShimBridge, m: HostSpawnMsg) {
     this.#c = c;
@@ -142,11 +144,19 @@ class ShimProcess {
     const argv = await this.#argv();
     if (this.#exit) return;
     if (typeof argv === "string") return this.#fallback(argv);
+    // A wpm launcher that node runs as it is (#!/usr/bin/env node, no option of node's: a tool's command in a terminal or
+    // a script): its program on the WASI runner where its plan can be, as pod.spawn's, without a host node for the
+    // launcher; else that node, whose runner does what the plan says.
+    const env = Object.fromEntries(m.env);
+    const plan = this.#entry && argIndex(m.argv) === 1 && c._isLauncher(this.#entry) ? await c._toolPlan(this.#entry, m.argv.slice(2), env, m.cwd).catch(() => null) : null;
+    if (this.#exit) return;
+    this.#wasm = plan !== null;
     try {
       await c._acquire();
       this.#slot = true;
       if (this.#state !== "starting" || this.#exit) return this.#end();
-      const w = await c._worker({ uid: m.uid, gid: m.gid, groups: m.groups });
+      const identity = { uid: m.uid, gid: m.gid, groups: m.groups };
+      const w = plan ? await c._wasiWorker(true, identity) : await c._worker(identity);
       if (this.#state !== "starting" || this.#exit) {
         c._retire(w);
         return this.#end();
@@ -171,8 +181,7 @@ class ShimProcess {
     this.#state = "running";
     w.w.postMessage({
       type: "start",
-      argv,
-      env: Object.fromEntries(m.env),
+      ...(plan ? { argv: plan.argv, env: plan.env, wasm: plan.module, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what: plan.what } : {}) } : { argv, env }),
       cwd: m.cwd,
       pid: m.pid,
       ppid: m.ppid,
@@ -210,7 +219,7 @@ class ShimProcess {
     const ws = c._backend().hostSessions?.workspace ?? "/workspace";
     const shared = (p: string) => [ws, ...c._sharePrefixes()].some((d) => inside(p, d));
     if (shared(entry)) return run(entry, argv);
-    const files = treeEntries(await c._tree().catch(() => undefined));
+    const files = mergedEntries(await c._trees().catch(() => []));
     if (files.get(entry) === null) return run(entry, argv);
     const bin = exec.slice(0, exec.lastIndexOf("/") + 1);
     if (files.has(entry) || entry.startsWith(bin)) {
@@ -303,7 +312,7 @@ class ShimProcess {
         // Not an install script's (npm_lifecycle_event): it runs a helper of many packages (node-gyp-build's install
         // and test, prebuild-install), whose package the table would send to the guest for all of them, while what
         // fell back was one package's addon.
-        if (this.#entry && !/^(?:pre|post)?install$/.test(this.#m.env.find(([k]) => k === "npm_lifecycle_event")?.[1] ?? "")) this.#b._learn(this.#m, this.#entry);
+        if (this.#entry && !this.#wasm && !/^(?:pre|post)?install$/.test(this.#m.env.find(([k]) => k === "npm_lifecycle_event")?.[1] ?? "")) this.#b._learn(this.#m, this.#entry);
         if (x.rerun && !this.#started) return this.#fallback(x.reason);
         return this.#fail(x.reason);
       case "error":
@@ -493,6 +502,14 @@ function treeEntries(tree: SharedArrayBuffer | ArrayBuffer | undefined): Map<str
   }
   TREES.set(tree, entries);
   return entries;
+}
+
+/** The entries of trees in order, a later one's over an earlier one's (ro-tree.js's addTree). */
+function mergedEntries(trees: SharedArrayBuffer[]): Map<string, string | null> {
+  if (trees.length === 1) return treeEntries(trees[0]);
+  const out = new Map<string, string | null>();
+  for (const t of trees) for (const [k, v] of treeEntries(t)) out.set(k, v);
+  return out;
 }
 
 /** Where a path of the tree leads, its links followed as host processes follow them (ro-tree.js: lexically). */

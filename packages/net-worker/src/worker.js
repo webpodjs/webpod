@@ -4,16 +4,20 @@
 // frames for the guest (toEngine ring). Page connections (previews, pod.fetch, pod.net.connect)
 // arrive as "inbound" MessagePorts.
 //
-// host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey?, logLevel? }, inbound { port },
+// host -> worker: start { network?, caKey?, logLevel?, guest? }, attach { memory, toEngine, fromEngine, mac, and start's
+//                 fields when not started }, detach, inbound { port },
 //                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
 //                 host-socket { id, port }, host-socket-close { id }, host-listen { req, id, port },
 //                 host-unlisten { id, port }, host-connect-guest { req, port | error }, stats, stop
-// worker -> host: ready, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
+// worker -> host: started, ready { version }, detached, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
 //                 host-listen { req, port | error }, host-connect-guest { req, port }, stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 
 const ready = init();
+// This build's version: the package's (scripts/release/version.mjs sets it for a release; the repository stays at 0.0.0),
+// which ready tells the SDK (host-exec's controller refuses another release's net Worker for host processes).
+const VERSION = "0.0.0";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 let pod = null;
@@ -66,7 +70,11 @@ const PASS_GIVE_UP_MS = 30000;
  */
 const guestConnects = new Map();
 let nextGuestConnect = 0;
+/** start's guest: false: no engine will attach. */
+let noGuest = false;
 function guestLocalhost(port) {
+  // No guest will be there (start's guest: false).
+  if (noGuest) return Promise.reject(new Error("connection refused"));
   const req = ++nextGuestConnect;
   post({ type: "host-connect-guest", req, port });
   return new Promise((resolve, reject) => {
@@ -431,28 +439,44 @@ const yieldNow = () => new Promise((r) => {
   yieldChannel.port2.postMessage(null);
 });
 
+/** The engine's rings, once attached (null: no NIC yet, or none: the stack serves host processes and the page only). */
+let rings = null;
+
+/** Until wake() or `ms` (no rings to wait on). */
+const sleepFor = (ms) => new Promise((resolve) => {
+  const t = setTimeout(() => {
+    wake = null;
+    resolve();
+  }, ms);
+  wake = () => {
+    clearTimeout(t);
+    wake = null;
+    resolve();
+  };
+});
+
 /**
  * Moves frames and runs the stack. While anything moves it polls again immediately (several
  * rounds per macrotask, yielding through MessageChannel so timers are not clamped); when idle it
  * sleeps until a frame arrives, an egress completion or page command notifies, or the stack's
- * next timer is due.
+ * next timer is due. Before the engine attaches (start), the same without frames: what the stack
+ * would send the guest is dropped.
  */
-async function pump(memory, fromEngine, toEngine) {
-  const rx = new RingConsumer(memory, fromEngine);
-  const tx = new RingProducer(memory, toEngine);
+async function pump() {
   let rounds = 0;
   try {
     while (!stopping) {
-      const batch = rx.drain(256);
+      const r = rings;
+      const batch = r ? r.rx.drain(256) : [];
       for (const f of batch) pod.push(f);
       const now = performance.now();
       const active = pod.poll(now);
       if (hostConns.size || hostListeners.size) deliverHostEvents();
       if (hostQueries.size) deliverHostDns();
       const out = pod.take();
-      for (const f of out) if (!tx.tryPush(f)) await tx.pushAsync(f);
+      if (r) for (const f of out) if (!r.tx.tryPush(f)) await r.tx.pushAsync(f);
       for (const [id, f] of pod.take_forwarded()) peers.get(id)?.postMessage(f, [f.buffer]);
-      if (batch.length || out.length || active) {
+      if (batch.length || (r && out.length) || active) {
         if (++rounds % 16 === 0) await yieldNow();
         continue;
       }
@@ -461,7 +485,8 @@ async function pump(memory, fromEngine, toEngine) {
       // this Worker's busy time at 150 MB/s of host downloads), the watchdog or the stack's next timer (the
       // sleep's bound: one timer, the wait's own).
       const d = pod.delay(performance.now());
-      await waitReadable(rx, { watchdogMs: d >= 0 ? Math.max(0, Math.min(d, idleWatchdogMs)) : idleWatchdogMs, onSleep: (end) => (wake = end) });
+      if (r) await waitReadable(r.rx, { watchdogMs: d >= 0 ? Math.max(0, Math.min(d, idleWatchdogMs)) : idleWatchdogMs, onSleep: (end) => (wake = end) });
+      else await sleepFor(d >= 0 ? d : 1000);
       wake = null;
     }
   } catch (e) {
@@ -469,20 +494,34 @@ async function pump(memory, fromEngine, toEngine) {
   }
 }
 
+/**
+ * The stack, without a NIC: host processes' sockets, the page's connections to their ports. `guest: false`: no guest
+ * will attach (host-only pods), the stack is told so. Once only; a later attach gives it the engine's rings.
+ */
+let starting = null;
+function onStart(m) {
+  return (starting ??= (async () => {
+    await ready;
+    set_logger((level, text) => log(level, text), m.logLevel ?? null);
+    noGuest = m.guest === false;
+    const network = { ...(m.network ?? {}), ...(noGuest ? { guest: false } : {}) };
+    const bundle = await withinCa("load", loadCa(m.caKey));
+    pod = new NetPod(network, bundle ?? "", requestToken, Date.now() / 1000);
+    if (bundle === "") await withinCa("save", saveCa(m.caKey, pod.ca_bundle()));
+    pod.set_notify(() => wake?.());
+    setInterval(() => pod?.set_unix_time(Date.now() / 1000), 60_000);
+    for (const p of pendingInbound.splice(0)) pod.open_inbound(p);
+    for (const p of pendingPeers.splice(0)) addPeer(p);
+    for (const h of pendingHostSockets.splice(0)) openHostSocket(h);
+    pump();
+  })());
+}
+
 async function onAttach(m) {
-  await ready;
-  set_logger((level, text) => log(level, text), m.logLevel ?? null);
-  const network = m.network ?? {};
-  const bundle = await withinCa("load", loadCa(m.caKey));
-  pod = new NetPod(network, bundle ?? "", requestToken, Date.now() / 1000);
-  if (bundle === "") await withinCa("save", saveCa(m.caKey, pod.ca_bundle()));
-  pod.set_notify(() => wake?.());
-  setInterval(() => pod?.set_unix_time(Date.now() / 1000), 60_000);
-  for (const p of pendingInbound.splice(0)) pod.open_inbound(p);
-  for (const p of pendingPeers.splice(0)) addPeer(p);
-  for (const h of pendingHostSockets.splice(0)) openHostSocket(h);
-  post({ type: "ready" });
-  pump(m.memory, m.fromEngine, m.toEngine);
+  await onStart(m);
+  rings = { rx: new RingConsumer(m.memory, m.fromEngine), tx: new RingProducer(m.memory, m.toEngine) };
+  wake?.();
+  post({ type: "ready", version: VERSION });
 }
 
 function addPeer(m) {
@@ -499,8 +538,18 @@ function addPeer(m) {
 self.onmessage = async ({ data: m }) => {
   try {
     switch (m.type) {
+      case "start":
+        await onStart(m);
+        post({ type: "started", version: VERSION });
+        break;
       case "attach":
         await onAttach(m);
+        break;
+      case "detach":
+        // The engine is gone (the pod goes on: a cold boot may attach another): its rings are not read again.
+        rings = null;
+        wake?.();
+        post({ type: "detached" });
         break;
       case "inbound":
         if (pod) {

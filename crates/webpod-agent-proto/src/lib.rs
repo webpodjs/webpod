@@ -270,6 +270,21 @@ pub struct FsEvent {
     pub path: String,
 }
 
+/// A listening TCP socket of the guest (agents with `listen-watch`, [`GuestMsg::Listening`]): opened, or closed
+/// since the last report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenEntry {
+    pub open: bool,
+    /// The address it is bound to ("0.0.0.0", "127.0.0.1", "::").
+    pub addr: String,
+    pub port: u16,
+    pub uid: u32,
+    /// Its process, 0 when not known.
+    pub pid: u32,
+    /// Its process's command line (space-separated, at most 512 bytes), empty when not known.
+    pub command: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostMsg {
     Hello {
@@ -415,6 +430,13 @@ pub enum HostMsg {
         signal: u8,
         uid: u32,
     },
+    /// Watch the guest's listening TCP sockets every `interval_ms` (0: stop watching): answered at once by
+    /// [`GuestMsg::Listening`] `{ req, full: true }`, then changes as `{ req: 0, full: false }` (agents with
+    /// `listen-watch`).
+    WatchListen {
+        req: u32,
+        interval_ms: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +549,13 @@ pub enum GuestMsg {
     Killed {
         req: u32,
         errno: i32,
+    },
+    /// The guest's listening TCP sockets: all of them (`full`, answering WatchListen `req`), or those that opened
+    /// or closed since the last report (`req` 0). The agent's own listeners are left out.
+    Listening {
+        req: u32,
+        full: bool,
+        sockets: Vec<ListenEntry>,
     },
 }
 
@@ -755,6 +784,7 @@ mod tag {
     // 0x1b-0x1f: reserved for host mode (HostChildSpawn, ...).
     pub const H_KILL: u8 = 0x20;
     pub const H_REJOIN: u8 = 0x21;
+    pub const H_WATCH_LISTEN: u8 = 0x22;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -779,6 +809,7 @@ mod tag {
     pub const G_HOST_LISTENING: u8 = 0x95;
     pub const G_HOST_CONNECTED: u8 = 0x96;
     pub const G_KILLED: u8 = 0x97;
+    pub const G_LISTENING: u8 = 0x98;
 }
 
 impl Message for HostMsg {
@@ -944,6 +975,9 @@ impl Message for HostMsg {
             } => {
                 w.u8(tag::H_KILL).u32(*req).i32(*pid).u8(*signal).u32(*uid);
             }
+            HostMsg::WatchListen { req, interval_ms } => {
+                w.u8(tag::H_WATCH_LISTEN).u32(*req).u32(*interval_ms);
+            }
         }
     }
 
@@ -1071,6 +1105,10 @@ impl Message for HostMsg {
                 pid: r.i32()?,
                 signal: r.u8()?,
                 uid: r.u32()?,
+            },
+            tag::H_WATCH_LISTEN => HostMsg::WatchListen {
+                req: r.u32()?,
+                interval_ms: r.u32()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -1378,6 +1416,20 @@ impl Message for GuestMsg {
             GuestMsg::Killed { req, errno } => {
                 w.u8(tag::G_KILLED).u32(*req).i32(*errno);
             }
+            GuestMsg::Listening { req, full, sockets } => {
+                w.u8(tag::G_LISTENING)
+                    .u32(*req)
+                    .bool(*full)
+                    .u32(sockets.len() as u32);
+                for s in sockets {
+                    w.bool(s.open)
+                        .str(&s.addr)
+                        .u16(s.port)
+                        .u32(s.uid)
+                        .u32(s.pid)
+                        .str(&s.command);
+                }
+            }
         }
     }
 
@@ -1517,6 +1569,23 @@ impl Message for GuestMsg {
                 req: r.u32()?,
                 errno: r.i32()?,
             },
+            tag::G_LISTENING => {
+                let req = r.u32()?;
+                let full = r.bool()?;
+                let n = r.len()?;
+                let mut sockets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sockets.push(ListenEntry {
+                        open: r.bool()?,
+                        addr: r.str()?,
+                        port: r.u16()?,
+                        uid: r.u32()?,
+                        pid: r.u32()?,
+                        command: r.str()?,
+                    });
+                }
+                GuestMsg::Listening { req, full, sockets }
+            }
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
@@ -1897,6 +1966,14 @@ mod tests {
                 signal: 15,
                 uid: 1000,
             },
+            HostMsg::WatchListen {
+                req: 13,
+                interval_ms: 1000,
+            },
+            HostMsg::WatchListen {
+                req: 14,
+                interval_ms: 0,
+            },
         ]
     }
 
@@ -2075,6 +2152,35 @@ mod tests {
                 port: 40123,
             },
             GuestMsg::Killed { req: 12, errno: 3 },
+            GuestMsg::Listening {
+                req: 13,
+                full: true,
+                sockets: vec![ListenEntry {
+                    open: true,
+                    addr: "0.0.0.0".into(),
+                    port: 8000,
+                    uid: 0,
+                    pid: 120,
+                    command: "python3 -m http.server".into(),
+                }],
+            },
+            GuestMsg::Listening {
+                req: 0,
+                full: false,
+                sockets: vec![ListenEntry {
+                    open: false,
+                    addr: "127.0.0.1".into(),
+                    port: 3000,
+                    uid: 1000,
+                    pid: 0,
+                    command: String::new(),
+                }],
+            },
+            GuestMsg::Listening {
+                req: 14,
+                full: true,
+                sockets: vec![],
+            },
         ]
     }
 

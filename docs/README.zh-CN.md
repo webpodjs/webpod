@@ -13,9 +13,10 @@
 | [部署与安全隔离](deploy.zh-CN.md) | [English](deploy.md) |
 | [宿主进程（快速 Node.js）](host-exec.zh-CN.md) | [English](host-exec.md) |
 | [WebAssembly 命令行工具（`wpm`）](tools.zh-CN.md) | [English](tools.md) |
+| [升级到 0.4](upgrade-0.4.zh-CN.md) | [English](upgrade-0.4.md) |
 | [升级到 0.3](upgrade-0.3.zh-CN.md) | [English](upgrade-0.3.md) |
 
-发布说明：[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
+发布说明：[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
 
 ## 参与贡献
 
@@ -32,6 +33,7 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 
 - [引擎 ↔ 宿主 ABI（环形队列、块请求）](design/abi.md)
 - [引擎 Worker 接口与宿主拓扑](design/host-engine.md)
+- [分阶段启动：guest 之前先就绪的 host 侧](design/staged-boot.md)
 - [Guest Agent 协议](design/agent-protocol.md)
 - [存储：磁盘、OPFS 布局、镜像与快照](design/storage.md)
 - [共享 /workspace：传输与存储](design/workspace-fs.md)
@@ -39,6 +41,7 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [OPFS 与源配额](design/opfs-quota.md)
 - [间接块请求](design/blk-indirect.md)
 - [内存与启动快照](design/snapshot.md)
+- [纯宿主 pod：没有客户机的宿主进程](design/host-only.md)
 - [L4 中继协议](design/relay-protocol.md)
 - [CORS 代理协议](design/cors-proxy-protocol.md)
 - [wasix-lite：WASI 程序的进程、管道、套接字与线程](design/wasix-lite.md)
