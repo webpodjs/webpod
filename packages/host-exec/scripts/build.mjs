@@ -94,6 +94,14 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
     lib[id] = lib[id].replace(from, to);
   }
 }
+// A data: URL's bytes as a string (isomorphicDecode, a data: URL module's source): String.fromCharCode.apply of up to
+// 65535 of them at once overflowed a Worker's stack, smaller than node's (Chromium's: VS Code's API facade module, 35 KB
+// and more): 8192 at once.
+{
+  const id = "internal/data_url", from = ["  if ((2 << 15) - 1 > length) {", "  let addition = (2 << 15) - 1;"];
+  if (from.some((f) => lib[id].split(f).length !== 2)) throw new Error(id + ": isomorphicDecode is not what scripts/build.mjs edits");
+  lib[id] = lib[id].replace(from[0], "  if (8192 > length) {").replace(from[1], "  let addition = 8192;");
+}
 // module.syncBuiltinESMExports(): a builtin's ES module is src/impl-esm.js's facade, not the ModuleWrap node's
 // syncExports updates; the facades take the exports objects' values again too.
 {
@@ -234,7 +242,7 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "wasix-proc.js", "wasix-sock.js", "wasix-net.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "host-sh.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "wasm-stop.js", "dev-vfs.js", "mem-report.js", "proc-lock.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "wasix-proc.js", "wasix-sock.js", "wasix-net.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "host-sh.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "wasm-stop.js", "dev-vfs.js", "proc-vfs.js", "mem-report.js", "proc-lock.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 // tools/resolve.js as well: spawn-route.js reads a tool launcher's plan with it (resolveTool).
 mkdirSync(join(dist, "tools"), { recursive: true });
 copyFileSync(join(here, "src", "tools", "resolve.js"), join(dist, "tools", "resolve.js"));

@@ -446,6 +446,105 @@ test("listen: the net Worker takes the port, the agent holds it in the guest; un
   await pod.dispose();
 });
 
+test("proc: the host processes that posted their proc-info, one of them, and their listening sockets (host-exec's /proc)", async () => {
+  const be = backend();
+  be.hostNet = { open: (id, port) => port.close(), close: () => {}, listen: async (id, port) => port, unlisten: () => {} };
+  await be.fs.mkdir("/workspace/app", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, uid: 1000, gid: 100 } });
+  const r = await pod.exec("node", js(["proc", { op: "pids" }], ["procInfo"], ["listen", "::", 5173], ["listen", "127.0.0.1", 3999], ["unlisten", 2], ["proc", { op: "pids" }], ["proc", { op: "get", pid: "self" }], ["proc", { op: "get", pid: 1 }], ["procInfo", "/workspace"], ["proc", { op: "get", pid: "self" }], ["proc", { op: "tcp" }]), { cwd: "/workspace/app", env: { A: "1" } });
+  const [none, , , pids, me, other, moved, tcp] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  // (a process that has not posted its proc-info is not there yet)
+  assert.deepEqual(none, { pids: [] });
+  const pid = pids.pids[0];
+  assert.equal(pids.pids.length, 1);
+  assert.deepEqual({ ...me.proc, argv: me.proc.argv.slice(0, 2), env: me.proc.env.A }, { pid, ppid: 1, uid: 1000, gid: 100, argv: ["/usr/local/bin/node", "-e"], env: "1", cwd: "/workspace/app", start: 1000 });
+  assert.deepEqual(other, {});
+  assert.equal(moved.proc.cwd, "/workspace");
+  assert.deepEqual(tcp, { sockets: [{ address: "::", port: 5173, pid, uid: 1000, inode: tcp.sockets[0].inode }] });
+  assert.ok(tcp.sockets[0].inode > 0);
+  const b = workers.made.find((w) => w.boot).boot;
+  assert.equal(b.proc, true);
+  assert.ok(Math.abs(b.boot - Date.now()) < 60_000);
+  await pod.dispose();
+});
+
+test("pod.net.on: host processes' listens and closes, a process's end closing its own; listening(); late listeners get the open ones", async () => {
+  const be = backend();
+  be.hostNet = { open: (id, port) => port.close(), close: () => {}, listen: async (id, port) => port || 40000, unlisten: () => {} };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok, pool: 0 } });
+  const seen = [];
+  const offListen = pod.net.on("listen", (e) => seen.push(["listen", e]));
+  const offClose = pod.net.on("close", (e) => seen.push(["close", e]));
+  const p = pod.spawn("node", js(["procInfo"], ["listen", "127.0.0.1", 5173], ["listen", "::", 0], ["unlisten", 1], ["out", 1, "up\n"], ["hang"]));
+  const reader = p.stdout.getReader();
+  await reader.read();
+  const pid = await p.pid;
+  await until(() => seen.length === 3);
+  const command = "/usr/local/bin/node " + js(["procInfo"], ["listen", "127.0.0.1", 5173], ["listen", "::", 0], ["unlisten", 1], ["out", 1, "up\n"], ["hang"]).join(" ");
+  assert.deepEqual(seen, [
+    ["listen", { port: 5173, address: "127.0.0.1", runner: "host", pid, command }],
+    ["listen", { port: 40000, address: "::", runner: "host", pid, command }],
+    ["close", { port: 5173, address: "127.0.0.1", runner: "host", pid, command }],
+  ]);
+  assert.deepEqual(await pod.net.listening(), [{ port: 40000, address: "::", runner: "host", pid, command }]);
+  // A listener that comes later gets the open ones first.
+  const late = [];
+  const offLate = pod.net.on("listen", (e) => late.push(e.port));
+  await until(() => late.length === 1);
+  assert.deepEqual(late, [40000]);
+  // The process's end closes its listens.
+  p.kill("SIGKILL");
+  await p.exit;
+  await until(() => seen.length === 4);
+  assert.deepEqual(seen[3], ["close", { port: 40000, address: "::", runner: "host", pid, command }]);
+  assert.deepEqual(await pod.net.listening(), []);
+  offListen(); offClose(); offLate();
+  assert.throws(() => pod.net.on("open", () => {}), (e) => e instanceof WebPodError && e.code === "EINVAL");
+  await pod.dispose();
+  await assert.rejects(pod.net.listening(), (e) => e instanceof WebPodError && e.code === "DISPOSED");
+});
+
+test("pod.net.on: the backend's listens (the guest's) merged with the host processes', each change once, watched only while listened to", async () => {
+  const be = backend();
+  const watchers = new Set();
+  let watches = 0;
+  const guest = [{ port: 8000, address: "0.0.0.0", runner: "guest", pid: 120, command: "python3 -m http.server" }];
+  be.listens = {
+    watch(f) {
+      watches++;
+      watchers.add(f);
+      queueMicrotask(() => guest.forEach((e) => f({ type: "listen", ...e })));
+      return () => watchers.delete(f);
+    },
+    snapshot: async () => guest,
+  };
+  const emit = (c) => watchers.forEach((f) => f(c));
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok, pool: 0 } });
+  // listening() asks once, without watching
+  assert.deepEqual(await pod.net.listening(), guest);
+  assert.equal(watches, 0);
+  const seen = [];
+  const off = pod.net.on("listen", (e) => seen.push(["listen", e.port, e.runner]));
+  const offClose = pod.net.on("close", (e) => seen.push(["close", e.port, e.runner]));
+  assert.equal(watches, 1);
+  await until(() => seen.length === 1);
+  // the same listen twice (a full snapshot again) is one; a close of what is not open is none
+  emit({ type: "listen", ...guest[0] });
+  emit({ type: "close", port: 9, address: "0.0.0.0", runner: "guest", pid: null });
+  emit({ type: "listen", port: 3000, address: "127.0.0.1", runner: "guest", pid: null });
+  emit({ type: "close", port: 3000, address: "127.0.0.1", runner: "guest", pid: null });
+  assert.deepEqual(seen, [["listen", 8000, "guest"], ["listen", 3000, "guest"], ["close", 3000, "guest"]]);
+  off();
+  assert.equal(watchers.size, 1);
+  offClose();
+  // the last listener gone: the watch ends
+  assert.equal(watchers.size, 0);
+  await pod.dispose();
+});
+
 test("listen without a net Worker that listens: ENOTSUP; without an agent that does: only the net Worker", async () => {
   const { pod } = await boot({ pool: 0 });
   assert.equal((await pod.exec("node", js(["listen", "0.0.0.0", 3000]))).stdout, JSON.stringify({ error: -95 }) + "\n");
@@ -1595,6 +1694,33 @@ test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
     await pod.dispose();
     assert.equal(idle, o.pool, JSON.stringify(o));
   }
+});
+
+test("wasiPool: once a wasm program ran, a booted wasi Worker is kept for the next one; none with pool: 0 or wasiPool: 0", async () => {
+  const run = async (hostExec) => {
+    const be = backend();
+    await be.fs.mkdir("/workspace", { recursive: true });
+    const workers = hostWorkers(), urls = [];
+    const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: (u) => (urls.push(u), workers.create()), preflight: ok, ...hostExec } });
+    const wasi = () => urls.filter((u) => u.endsWith("/wasi-worker.js")).length;
+    const child = js(["spawn", { runner: "wasi", wasm: "/workspace/t.wasm", argv: ["node", ...js(["exit", 4])] }]);
+    await pod.exec("node", js(["exit", 0]));
+    const before = wasi();
+    const counts = [];
+    for (let i = 0; i < 3; i++) {
+      assert.match((await pod.exec("node", child)).stdout, /"code":4/);
+      await new Promise((r) => setTimeout(r, 50));
+      counts.push(wasi());
+    }
+    await pod.dispose();
+    const all = workers.made.filter((_, i) => urls[i].endsWith("/wasi-worker.js"));
+    await until(() => all.every((w) => w.terminated));
+    return { before, counts };
+  };
+  // A program each, plus one ahead from the first on.
+  assert.deepEqual(await run({}), { before: 0, counts: [2, 3, 4] });
+  assert.deepEqual(await run({ pool: 0 }), { before: 0, counts: [1, 2, 3] });
+  assert.deepEqual(await run({ wasiPool: 0 }), { before: 0, counts: [1, 2, 3] });
 });
 
 // ---- pod.spawn of a wpm tool: its launcher's program on host-exec's WASI runner ----

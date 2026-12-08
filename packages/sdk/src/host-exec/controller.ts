@@ -2,11 +2,11 @@ import { STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
 import { ProcessOutput } from "../output.js";
-import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signal } from "../types.js";
+import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodListen, PodListenChange, PodListens, Signal } from "../types.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
@@ -97,6 +97,13 @@ export interface HostExecOptions {
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
+  /**
+   * Booted wasi Workers (host-exec's wasi-worker.js) kept ready for the next wasm programs, once one ran (a pod that
+   * runs none boots none): this many for a program's process, and as many for a WASIX program's wasm thread. Each saves
+   * its program a Worker's start and sessions (80 to 100 ms with a pod's guest running). Each idle one counts as 8 MB
+   * of memoryBudgetMB (none is kept when that is taken). Default 1 (with `pool: 0`, 0).
+   */
+  wasiPool?: number;
   /**
    * Booted Workers kept ready while processes start in a burst: when one started soon after another finds no
    * booted Worker (it waits for one's start, about 200 ms), up to this many are kept for the next few seconds, and the
@@ -231,6 +238,8 @@ export interface HostExecSide extends PodHostExec {
   spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null;
   /** Where the backend will run `req` when `spawn` returned null (default "guest"). */
   runnerOf?(req: BackendSpawnRequest): HostRunner;
+  /** The listening ports of the host processes it runs (`pod.net.on("listen")`). */
+  readonly listens?: PodListens;
   dispose(): Promise<void>;
 }
 
@@ -239,6 +248,8 @@ const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
 const POOL_BURST_MS = 5000;
 /** What an idle booted Worker counts as of memoryBudgetMB while the pool bursts (WebKit: 17-27 MB, Chromium: 10). */
 const IDLE_WORKER_MB = 32;
+/** What an idle booted wasi Worker counts as of memoryBudgetMB (a few MB: no node lib). */
+const IDLE_WASI_MB = 8;
 /** How long after the first Worker's boot host-node.js's chunks are fetched ahead (once the page is idle too). */
 const CHUNKS_AHEAD_MS = 2000;
 const NPM = "/usr/local/lib/node_modules/npm/bin";
@@ -278,8 +289,13 @@ export interface HostWorker {
   readonly ctl: SharedArrayBuffer;
   /** Its host socket on the net Worker, if any. */
   netId?: string;
-  /** Its listens: req -> port on the net Worker, the agent's req (null: none, or not yet: the guest is not up), and what to hold there. */
+  /**
+   * Its listens: req -> port on the net Worker, the agent's req (null: none, or not yet: the guest is not up), the
+   * address (/proc/net's) and the uid to hold it in the guest as.
+   */
   listens?: Map<number, { port: number; guest: number | null; address: string; uid: number }>;
+  /** What its process's /proc/<pid> shows (its proc-info): a process's, not a thread's. */
+  proc?: { argv?: string[]; env?: Record<string, string>; cwd?: string; start?: number };
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
   report?: (m: WorkerToPage) => void;
   /** The signals its program has handlers for (its "signals", a child's too: another process's kill reaches them). */
@@ -410,10 +426,20 @@ export class HostExecController implements HostExecSide {
    * reports.
    */
   readonly #syncKills = new Map<number, (signal: string) => boolean>();
+  /** When this controller started (epoch ms): host processes' uptime and start times count from it (BootMessage.boot). */
+  readonly #bootAt = Date.now();
   /** The first host pid (hostPidBase): any pid below is the guest's. */
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
   readonly #warm: Promise<HostWorker>[] = [];
+  /**
+   * The wasi pools (wasiPool): Workers for a wasm program's process (with its sockets), and for a WASIX program's wasm
+   * thread (none); each fills once one of its kind was taken.
+   */
+  readonly #wasiWarm: Promise<HostWorker>[] = [];
+  readonly #threadWarm: Promise<HostWorker>[] = [];
+  #wasiUsed = false;
+  #threadUsed = false;
   /** The pooled Workers that have booted (a take of one that has not is a miss). */
   readonly #ready = new WeakSet<Promise<HostWorker>>();
   /** The pool's size now: pool, or the burst's after a miss (until #burstTimer). */
@@ -450,9 +476,14 @@ export class HostExecController implements HostExecSide {
   #listenReqs = 0;
   /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
   readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
-  readonly #unixConns = new Map<number, [HostWorker, HostWorker]>();
+  /** (An end is null while a process passes it to another, a handle sent over IPC, until that one adopts it.) */
+  readonly #unixConns = new Map<number, [HostWorker | null, HostWorker | null]>();
+  /** Ends adopted before their pass came (the two come from different Workers): cid -> the adopting process. */
+  readonly #unixEarly = new Map<number, HostWorker>();
   /** UDP between host processes: the pod's host UDP ports. */
   readonly #udp = new UdpPorts<HostWorker>();
+  /** Who watches the host processes' listens (`listens`, pod.net.on("listen")). */
+  readonly #listenWatchers = new Set<(c: PodListenChange) => void>();
   #unixIds = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
@@ -811,10 +842,6 @@ export class HostExecController implements HostExecSide {
     return { module: file, argv: plan.argv, env: { ...own, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
   }
 
-  /** @internal A Worker of host-exec's wasi-worker.js for a tool's program (a wasm child's: sockets too). */
-  _wasiWorker(): Promise<HostWorker> {
-    return this.#boot(this._identity(), undefined, true, true);
-  }
 
   get status(): HostExecStatus {
     return { ...this.#status, runners: [...this.#status.runners] };
@@ -831,9 +858,11 @@ export class HostExecController implements HostExecSide {
     if (on === this.#enabled) return;
     this.#enabled = on;
     void this.#announce();
-    if (on) this.#fill();
-    else
-      for (const p of this.#warm.splice(0))
+    if (on) {
+      this.#fill();
+      this.#fillWasi();
+    } else
+      for (const p of [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)])
         void p.then(
           (w) => this.#retire(w),
           () => {},
@@ -884,7 +913,7 @@ export class HostExecController implements HostExecSide {
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
     this.#burstTimer = null;
     if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
-    const warm = this.#warm.splice(0);
+    const warm = [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)];
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
     await Promise.allSettled(warm.map((p) => p.then((w) => this.#retire(w))));
@@ -1212,7 +1241,10 @@ export class HostExecController implements HostExecSide {
       for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(w.netId, l.port);
       this.#backend.hostNet?.close(w.netId);
     }
-    for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+    for (const l of w.listens?.values() ?? []) {
+      if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+      this.#listenChange("close", w, l);
+    }
     w.listens?.clear();
     this.#unixGone(w);
     this.#udp.gone(w);
@@ -1289,6 +1321,44 @@ export class HostExecController implements HostExecSide {
       p.then(() => this.#ready.add(p), () => {});
       this.#warm.push(p);
     }
+  }
+
+  /** The wasi pools (wasiPool), those of a kind taken once, as far as the memory budget leaves room for idle Workers. */
+  #fillWasi(): void {
+    const target = this.#o.wasiPool ?? ((this.#o.pool ?? 1) === 0 ? 0 : 1);
+    const room = () => this.#memBudget - this.#memUsed >= IDLE_WASI_MB * (this.#wasiWarm.length + this.#threadWarm.length + 1);
+    for (const [used, warm, net] of [[this.#wasiUsed, this.#wasiWarm, true], [this.#threadUsed, this.#threadWarm, false]] as const) {
+      while (used && this.#enabled && !this.#disposed && warm.length < target && room()) {
+        const p = this.#boot(this._identity(), undefined, true, net);
+        p.catch(() => {});
+        warm.push(p);
+      }
+    }
+  }
+
+  /**
+   * @internal A booted wasi Worker for a wasm program (`net`: a process, with its sockets) or a WASIX program's wasm thread
+   * (without): from its wasi pool, else a new one (another identity's too); the pool is filled again after.
+   */
+  async _wasiWorker(net = true, identity?: HostIdentity): Promise<HostWorker> {
+    const own = this._identity();
+    if (identity && (identity.uid !== own.uid || identity.gid !== own.gid || (identity.groups ?? []).some((g) => g !== identity.gid))) return this.#boot(identity, undefined, true, net);
+    const warm = net ? this.#wasiWarm : this.#threadWarm;
+    if (net) this.#wasiUsed = true;
+    else this.#threadUsed = true;
+    for (let tries = 0; tries < 3 && warm.length > 0; tries++) {
+      const p = warm.shift()!;
+      this.#fillWasi();
+      try {
+        const w = await p;
+        if (!w.dead) return w;
+      } catch (e) {
+        this.#log("warn", `host-exec: pooled wasi Worker failed: ${(e as Error).message}`);
+      }
+    }
+    const w = await this.#boot(own, undefined, true, net);
+    this.#fillWasi();
+    return w;
   }
 
   /**
@@ -1390,8 +1460,10 @@ export class HostExecController implements HostExecSide {
         ctl: rec.ctl,
         pids: this.#pids,
         cpus: this.#cpus,
-        // It answers reserve.
+        // It answers reserve, and proc.
         memory: true,
+        proc: true,
+        boot: this.#bootAt,
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
@@ -1531,6 +1603,11 @@ export class HostExecController implements HostExecSide {
         return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
       case "reserve":
         return this.#reserve(rec, m.mb, m.what ?? "a host process");
+      case "proc-info":
+        rec.proc = { ...rec.proc, ...(m.argv ? { argv: m.argv } : {}), ...(m.env ? { env: m.env } : {}), ...(m.cwd !== undefined ? { cwd: m.cwd } : {}), ...(m.start !== undefined ? { start: m.start } : {}) };
+        return;
+      case "proc":
+        return void (writeCtl(rec.ctl, this.#procQuery(m)) || writeCtl(rec.ctl, {}));
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         (rec.modules ??= new Set()).add(m.key);
@@ -1564,7 +1641,11 @@ export class HostExecController implements HostExecSide {
         return this.#unixConnect(rec, m.id, m.key);
       case "unix-close":
         this.#unixConns.delete(m.cid);
+        this.#unixEarly.delete(m.cid);
         return;
+      case "unix-pass":
+      case "unix-adopt":
+        return this.#unixMove(rec, m.type, m.cid);
       case "udp-bind":
         return void writeCtl(rec.ctl, this.#udp.bind(rec, m));
       case "udp-close":
@@ -1663,8 +1744,75 @@ export class HostExecController implements HostExecSide {
       return { error: -ENOTSUP };
     }
     const req = ++this.#listenReqs;
-    (rec.listens ??= new Map()).set(req, { port, guest: held, address: m.address, uid: m.uid });
+    const l = { port, guest: held, address: m.address, uid: m.uid };
+    (rec.listens ??= new Map()).set(req, l);
+    this.#listenChange("listen", rec, l);
     return { port, req };
+  }
+
+  /**
+   * The host processes' listening ports (pod.net.on("listen"), pod.net.listening()): a watcher gets the current ones as
+   * `listen` (in a microtask), then each listen and each close, a process's end closing its own.
+   */
+  get listens(): PodListens {
+    return {
+      watch: (listener) => {
+        this.#listenWatchers.add(listener);
+        queueMicrotask(() => {
+          if (!this.#listenWatchers.has(listener)) return;
+          for (const e of this.#listening()) listener({ type: "listen", ...e });
+        });
+        return () => void this.#listenWatchers.delete(listener);
+      },
+      snapshot: async () => this.#listening(),
+    };
+  }
+
+  #listening(): PodListen[] {
+    const out: PodListen[] = [];
+    for (const w of this.#workers) if (!w.dead) for (const l of w.listens?.values() ?? []) out.push(this.#listenEntry(w, l));
+    return out;
+  }
+
+  #listenEntry(w: HostWorker, l: { port: number; address: string }): PodListen {
+    const pid = w.pid ?? w.root?.pid ?? null, argv = (w.proc ?? w.root?.proc)?.argv;
+    return { port: l.port, address: l.address, runner: "host", pid, ...(argv?.length ? { command: argv.join(" ").slice(0, 512) } : {}) };
+  }
+
+  #listenChange(type: "listen" | "close", w: HostWorker, l: { port: number; address: string }): void {
+    if (this.#listenWatchers.size === 0) return;
+    const c: PodListenChange = { type, ...this.#listenEntry(w, l) };
+    for (const f of [...this.#listenWatchers]) {
+      try {
+        f(c);
+      } catch (e) {
+        this.#log("warn", `host-exec: a listen watcher threw: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /**
+   * A read of a host process's /proc (host-exec's src/proc-vfs.js): the processes that reported their proc-info (not
+   * threads, not the guest's), one of them, or the listening sockets of every Worker (a thread's are its process's),
+   * each with an inode of its own (its listen's req).
+   */
+  #procQuery(m: Extract<WorkerToPage, { type: "proc" }>): ProcResult {
+    const procs = [...this.#workers].filter((w) => !w.dead && w.proc && w.tid === undefined && w.pid !== undefined);
+    if (m.op === "pids") return { pids: procs.map((w) => w.pid!) };
+    if (m.op === "get") {
+      const w = procs.find((x) => x.pid === m.pid);
+      if (!w) return {};
+      const p = w.proc!, o = this.#o;
+      const proc: ProcEntry = { pid: w.pid!, ppid: w.ppid ?? 1, uid: w.identity?.uid ?? o.uid ?? 0, gid: w.identity?.gid ?? o.gid ?? 0, argv: p.argv ?? [], env: p.env ?? {}, cwd: p.cwd ?? "/", ...(p.start !== undefined ? { start: p.start } : {}) };
+      return { proc };
+    }
+    const sockets = [];
+    for (const w of this.#workers) {
+      if (w.dead || !w.listens) continue;
+      const pid = w.pid ?? w.root?.pid ?? 0, uid = w.identity?.uid ?? this.#o.uid ?? 0;
+      for (const [req, l] of w.listens) sockets.push({ address: l.address, port: l.port, pid, uid, inode: 0x100000 + req });
+    }
+    return { sockets };
   }
 
   /**
@@ -1690,14 +1838,34 @@ export class HostExecController implements HostExecSide {
     post(rec, { type: "unix-connected", id, cid, port: port2 });
   }
 
+  /**
+   * A process passes its end of a connection to another (unix-pass), which adopts it (unix-adopt): the other end is
+   * told when the adopting process goes, not the one that passed it.
+   */
+  #unixMove(rec: HostWorker, type: "unix-pass" | "unix-adopt", cid: number): void {
+    const ends = this.#unixConns.get(cid);
+    if (!ends) return;
+    if (type === "unix-pass") {
+      const i = ends.indexOf(rec);
+      if (i < 0) return;
+      ends[i] = this.#unixEarly.get(cid) ?? null;
+      this.#unixEarly.delete(cid);
+      return;
+    }
+    const i = ends.indexOf(null);
+    if (i >= 0) ends[i] = rec;
+    else this.#unixEarly.set(cid, rec);
+  }
+
   /** A process's Worker is gone: its listeners with it, the other ends of its connections are told. */
   #unixGone(w: HostWorker): void {
     for (const [key, l] of this.#unixListeners) if (l.rec === w) this.#unixListeners.delete(key);
+    for (const [cid, rec] of this.#unixEarly) if (rec === w) this.#unixEarly.delete(cid);
     for (const [cid, ends] of this.#unixConns) {
       if (!ends.includes(w)) continue;
       this.#unixConns.delete(cid);
       const other = ends[0] === w ? ends[1] : ends[0];
-      if (!other.dead) other.w.postMessage({ type: "unix-gone", cid } satisfies UnixToWorker);
+      if (other && other !== w && !other.dead) other.w.postMessage({ type: "unix-gone", cid } satisfies UnixToWorker);
     }
   }
 
@@ -1705,6 +1873,7 @@ export class HostExecController implements HostExecSide {
     const l = rec.listens?.get(req);
     if (!l) return;
     rec.listens!.delete(req);
+    this.#listenChange("close", rec, l);
     if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
   }
@@ -1814,7 +1983,7 @@ export class HostExecController implements HostExecSide {
   async #wasixThread(parent: HostWorker, m: Extract<WorkerToPage, { type: "wasix-thread" }>): Promise<void> {
     let w: HostWorker;
     try {
-      w = await this.#boot(parent.identity, undefined, true);
+      w = await this._wasiWorker(false, parent.identity);
     } catch (e) {
       m.port.postMessage({ type: "error", message: (e as Error).message });
       throw e;
@@ -1908,7 +2077,7 @@ export class HostExecController implements HostExecSide {
     let w: HostWorker;
     try {
       // (a wasi one's process side has the sockets of a WASIX program)
-      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true, true) : await this._worker();
+      w = spec.runner === "wasi" ? await this._wasiWorker() : await this._worker();
     } catch (e) {
       this._release();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });
@@ -2396,7 +2565,7 @@ function ctlRoom(ctl: SharedArrayBuffer, bytes: number): boolean {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult | ProcResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (!ctlRoom(ctl, 4 + json.length)) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);

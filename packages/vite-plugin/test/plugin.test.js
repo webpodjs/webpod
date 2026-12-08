@@ -81,6 +81,29 @@ describe("dev server", () => {
     assert.match(await sw.text(), /webpod/);
   });
 
+  test("assets: revalidated by their ETag or Last-Modified, a 304 with the isolation headers; a changed file whole", async () => {
+    const f = url + "webpod/fs-worker/worker.js";
+    const first = await fetch(f);
+    const etag = first.headers.get("etag"), modified = first.headers.get("last-modified");
+    assert.equal(first.headers.get("cache-control"), "no-cache");
+    assert.match(etag, /^W\/"[0-9a-f]+-[0-9a-f]+"$/);
+    assert.ok(modified);
+    for (const h of [{ "if-none-match": etag }, { "if-none-match": '"other", ' + etag.slice(2) }, { "if-modified-since": modified }]) {
+      const r = await fetch(f, { headers: h });
+      assert.equal(r.status, 304, JSON.stringify(h));
+      assert.equal(r.headers.get("etag"), etag);
+      assert.equal(r.headers.get("cross-origin-embedder-policy"), "require-corp");
+      assert.equal(r.headers.get("cross-origin-resource-policy"), "same-origin");
+    }
+    assert.equal((await fetch(f, { headers: { "if-none-match": '"other"' } })).status, 200);
+    assert.equal((await fetch(f, { headers: { "if-modified-since": new Date(Date.parse(modified) - 60000).toUTCString() } })).status, 200);
+    writeFileSync(join(dir, "fsw/worker.js"), "// fs, changed");
+    const changed = await fetch(f, { headers: { "if-none-match": etag } });
+    assert.equal(changed.status, 200);
+    assert.equal(await changed.text(), "// fs, changed");
+    writeFileSync(join(dir, "fsw/worker.js"), "// fs");
+  });
+
   test("images: Range requests", async () => {
     const f = url + "webpod/images/base/root.erofs";
     let r = await fetch(f, { headers: { range: "bytes=100-199" } });

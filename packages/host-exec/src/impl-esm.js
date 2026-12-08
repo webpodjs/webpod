@@ -12,7 +12,8 @@
 // require(esm) (Node 22.12+) needs a module graph loaded and evaluated synchronously, which the realm's engine
 // cannot do: such graphs are run here instead (requireModule), each module compiled to a function (syncModule).
 // With loader hooks (module.registerHooks, module.register, --experimental-loader), every module of a graph is
-// resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad).
+// resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad); an import() asks
+// module.register's ahead, asynchronously (loadAhead). A module's URL is a file's, a data: URL's, or one the hooks give.
 import { impls } from "./impls.js";
 import { fastParser } from "./acorn-scopes.js";
 import { esmScan, esmSyncScan } from "./acf-scan.js";
@@ -121,6 +122,9 @@ Object.assign(impls, {
     const registered = () => customized && !hooksThread();
     const hooked = () => registered() || customization().resolveHooks.length > 0 || customization().loadHooks.length > 0;
     const cascaded = () => req("internal/modules/esm/loader").getOrInitializeCascadedLoader();
+    // A module that is no file (a data: URL, or what the hooks resolved to): node's loader loads it, the hooks' load
+    // or its default one (data: URLs, as node's getSourceSync decodes them).
+    const byLoader = (url) => hooked() || !url.startsWith("file:");
     /** url -> the format its resolution suggested (a hint for its load); url -> { format, source } as loaded. */
     const resolvedFormats = new Map(), loaded = new Map();
     const hookedLoad = (url, attributes) => {
@@ -139,11 +143,11 @@ Object.assign(impls, {
     };
     /** Module sources given as text (node --input-type=module -e, the loader's eval): no file, no load hooks. */
     const evals = new Map();
-    const formatFor = (url, attributes) => (evals.has(url) ? "module" : hooked() ? hookedLoad(url, attributes).format : formatOf(url));
+    const formatFor = (url, attributes) => (evals.has(url) ? "module" : byLoader(url) ? hookedLoad(url, attributes).format : formatOf(url));
     /** A module's text: an eval's, what the load hooks gave, else the file's; a TypeScript one's with its types stripped. */
     const textOf = (url) => {
       if (evals.has(url)) return evals.get(url);
-      const r = hooked() ? hookedLoad(url) : null;
+      const r = byLoader(url) ? hookedLoad(url) : null;
       if (r?.source != null) return TS_FORMATS.has(r.format) ? stripped(url, r.source) : r.source;
       const path = fileURLToPath(url), src = esmCompat(path, readText(path), ctx.host?.env, ctx.trace);
       return isTsPath(path) && TS_FORMATS.has(r?.format ?? formatOf(url)) ? stripped(url, src) : src;
@@ -182,9 +186,50 @@ Object.assign(impls, {
         const by = url.startsWith("file:") && url.includes("/node_modules/") ? ctx.redirectPath?.(fileURLToPath(url)) : null;
         return by ? req("internal/modules/esm/resolve").defaultResolve(by.specifier, { parentURL: pathToFileURL(by.parent).href }).url : url;
       }
-      const r = cascaded().resolveSync(specifier, parentURL, attributes ?? { __proto__: null });
+      const key = registered() ? aheadKey(specifier, parentURL, attributes) : null, ahead = key && resolvedAhead.get(key);
+      if (ahead?.error) throw ahead.error;
+      const r = ahead ?? cascaded().resolveSync(specifier, parentURL, attributes ?? { __proto__: null });
       if (r.format != null) resolvedFormats.set(r.url, r.format);
       return r.url;
+    };
+    // ---- module.register's hooks, asked ahead: an import()'s graph is resolved and loaded through them asynchronously
+    // (as node's import() asks them: this thread's event loop runs while the hooks thread answers) before the walk that
+    // rewrites it asks for each resolution synchronously, and gets these. A hook may wait for this thread (VS Code's
+    // extension host resolves import 'vscode' by asking the main thread over a MessagePort it passed in register's data):
+    // asked synchronously, it would wait forever. ----
+    /** specifier, parentURL, attributes -> { url, format } (or { error }) the hooks last gave ahead for it. */
+    const resolvedAhead = new Map();
+    const aheadKey = (specifier, parentURL, attributes) => specifier + "\0" + parentURL + "\0" + JSON.stringify(attributes ?? {});
+    // The static imports of an ES module's source: [specifier, attributes].
+    const staticImports = (url) => {
+      const syntax = syntaxFor(url);
+      if (!syntax.ast) return syntax.sources.map((x) => [x[2], x[3]]);
+      return syntax.ast.body.filter((n) => (n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source).map((n) => [n.source.value, attributesOf(n)]);
+    };
+    // seen: the requests and URLs of the walk (each asked once, a cycle walked once; another import() asks again).
+    const loadAhead = async (specifier, parentURL, attributes, seen) => {
+      const to = ctx.redirect?.(specifier, parentURL?.startsWith("file:") ? fileURLToPath(parentURL) : ctx.host.cwd + "/");
+      if (to) { specifier = to.specifier; parentURL = pathToFileURL(to.parent).href; }
+      const key = aheadKey(specifier, parentURL, attributes);
+      if (seen.has(key)) return;
+      seen.add(key);
+      let r;
+      try { r = await cascaded().resolve(specifier, parentURL, attributes ?? { __proto__: null }); } catch (error) { r = { error }; }
+      resolvedAhead.set(key, r);
+      const url = r.url;
+      if (r.error || seen.has(url) || loaded.has(url) || url.startsWith("node:")) return;
+      seen.add(url);
+      if (r.format != null) resolvedFormats.set(url, r.format);
+      let res;
+      // (a load that fails: the walk's load fails again, with its error)
+      try { res = await cascaded().load(url, { __proto__: null, format: r.format, importAttributes: attributes ?? { __proto__: null } }); } catch { return; }
+      if (res?.format == null || loaded.has(url)) return;
+      const src = res.source;
+      loaded.set(url, { format: res.format, source: src == null ? null : typeof src === "string" ? src : td.decode(src) });
+      if (res.format !== "module" && res.format !== "module-typescript") return;
+      let deps;
+      try { deps = staticImports(url); } catch { return; }
+      for (const [spec, a] of deps) await loadAhead(spec, url, a, seen);
     };
     // An import's attributes, checked as node's default load checks them: a JSON module needs with { type: "json" },
     // other attributes are refused (a builtin's too). With load hooks that load ends their chain (hookedLoad) and
@@ -199,9 +244,14 @@ Object.assign(impls, {
         checkAttributes(url, "builtin", attributes);
         return "webpod-builtin:" + url.slice(5);
       }
-      if (!url.startsWith("file:")) throw ctx.unsupported?.("import of " + url) ?? new Error("unsupported import of " + url);
+      // (other schemes: node's resolve refuses them, but where hooks resolve to them; a data: URL's or such a module's
+      // source is the loader's)
+      const file = url.startsWith("file:");
+      if (!file && !url.startsWith("data:") && !hooked()) throw ctx.unsupported?.("import of " + url) ?? new Error("unsupported import of " + url);
       const f = formatFor(url, attributes);
       checkAttributes(url, f, attributes);
+      if (!file && f === "json") return "webpod-json:" + url;
+      if (!file && f !== "module" && f !== "module-typescript") throw ctx.unsupported?.("import of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
       if (f === "module" || f === "module-typescript") {
         // A module of a cycle the realm's engine evaluates (sccStubs): its stub, but once it threw (its error again).
         const s = sync.get(url);
@@ -416,8 +466,8 @@ Object.assign(impls, {
       }
       if (!nativeStarted.has(url)) return null;
       // Suspended at a top-level await (looked for only now: rare, and a walk of the whole tree).
-      if (hasTopLevelAwait(parseModule(textOf(url)))) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(fileURLToPath(url), parentFilename);
-      throw cycleError(fileURLToPath(url), parentFilename);
+      if (hasTopLevelAwait(parseModule(textOf(url)))) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(urlToFilename(url), parentFilename);
+      throw cycleError(urlToFilename(url), parentFilename);
     };
 
     // syncModule's edits as positionMap takes them (single-line ones, in order): one that replaces line breaks with
@@ -610,7 +660,7 @@ Object.assign(impls, {
             const scanned = cov || ctx.host.env?.WEBPOD_ESM_SCAN === "0" ? null : esmSyncScan(code);
             if (scanned) {
               fn = { ...syncModule(url, code, null, false, scanned), tla: false };
-              try { made = evaluateAs(fn.code, fileURLToPath(url), fn.column); } catch (e) {
+              try { made = evaluateAs(fn.code, urlToFilename(url), fn.column); } catch (e) {
                 if (!(e instanceof SyntaxError)) throw e;
                 fn = made = undefined;
               }
@@ -654,8 +704,8 @@ Object.assign(impls, {
         }
         Object.defineProperty(scope, local, { get, set() { throw new TypeError("Assignment to constant variable."); }, enumerable: true });
       }
-      const filename = fileURLToPath(m.url);
-      const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
+      const filename = urlToFilename(m.url);
+      const meta = Object.assign(Object.create(null), m.url.startsWith("file:") ? { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename } : {}, { resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
       // Instrumented: positions of what runs -> the instrumented module's (its edits here) -> the file's.
       let map;
       if (m.covered) {
@@ -687,13 +737,13 @@ Object.assign(impls, {
       if (m.status === kEvaluated || m.status === kEvaluating) return;
       if (m.status === kErrored) throw m.error;
       if (m.pending) {
-        if (!native.has(m.url)) throw cycleError(fileURLToPath(m.url));
+        if (!native.has(m.url)) throw cycleError(urlToFilename(m.url));
         m.status = kEvaluated;
         return;
       }
       // (A module of a cycle the realm's engine is to evaluate, or after its first body, not run yet: its stub runs it, in
       // its place; the error of the graph that did not get to it.)
-      if (m.scc) throw m.scc.error ?? cycleError(fileURLToPath(m.url));
+      if (m.scc) throw m.scc.error ?? cycleError(urlToFilename(m.url));
       m.status = kEvaluating;
       try {
         for (const d of m.deps) evaluate(d);
@@ -991,8 +1041,9 @@ Object.assign(impls, {
       // On the first line, so line numbers stay as they are.
       let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
       if (out.includes("import.meta")) {
-        const filename = fileURLToPath(url);
-        pre += "import.meta.url=" + JSON.stringify(url) + ";import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";import.meta.resolve=(s,p)=>__wp_resolve(s,p," + JSON.stringify(url) + ");";
+        // (filename and dirname: a file's only, as node's initializeImportMeta)
+        const filename = url.startsWith("file:") ? fileURLToPath(url) : null;
+        pre += "import.meta.url=" + JSON.stringify(url) + ";" + (filename ? "import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";" : "") + "import.meta.resolve=(s,p)=>__wp_resolve(s,p," + JSON.stringify(url) + ");";
       }
       const bang = out.startsWith("#!");
       if (cov) {
@@ -1178,6 +1229,8 @@ Object.assign(impls, {
         const u = url.slice(16);
         return entered + namespaceFacade("__wp_required(" + JSON.stringify(u) + ")", Reflect.ownKeys(namespaceOf(sync.get(u))).filter((k) => typeof k === "string"));
       }
+      // A JSON module that is no file (data:application/json,...): its value.
+      if (url.startsWith("webpod-json:")) return entered + "export default JSON.parse(" + JSON.stringify(textOf(url.slice(12))) + ");\n";
       if (url.startsWith("webpod-esm:")) return wrapper(url.slice(11));
       watched(url);
       return rewriteCache.rewritten(url);
@@ -1273,6 +1326,7 @@ Object.assign(impls, {
       try {
         // Only with: V8 ignores assert (removed with import assertions, node 22).
         const attributes = options?.with;
+        if (registered()) await loadAhead(String(specifier), toParentURL(parent), attributes, new Set());
         const url = canonical(resolve(String(specifier), toParentURL(parent), attributes), attributes);
         // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
         if (url.startsWith("webpod-required:")) return g.__wp_required(url.slice(16));
@@ -1292,7 +1346,13 @@ Object.assign(impls, {
     const evalModule = async (text, url) => {
       evals.set(url, String(text));
       ctx.loop.ref();
-      try { return { __proto__: null, namespace: await importGraph(moduleUrl("webpod-esm:" + url)) }; } finally { ctx.loop.unref(); }
+      try {
+        if (registered()) {
+          const seen = new Set();
+          for (const [spec, a] of staticImports(url)) await loadAhead(spec, url, a, seen);
+        }
+        return { __proto__: null, namespace: await importGraph(moduleUrl("webpod-esm:" + url)) };
+      } finally { ctx.loop.unref(); }
     };
 
     // Scripts: import(x) -> __wp_import(x, <parent>), so it follows Node's rules instead of resolving against the

@@ -38,6 +38,8 @@ A `webpod` deployment consists of three parts that must share the **same release
 3. **Container images**: Built-in images (`base`, `node`, `node-fast`, `python`, released by [webpod-images](https://github.com/webpodjs/webpod-images) with the same version) or custom images created with `webpod-build`.
 
 > **Tip**: Keep the engine and images on the same release version. A released image includes a boot snapshot bound to that release's engine build, so a pod's first boot resumes in a few seconds instead of a ~20 s cold Linux boot; with another engine build it boots cold.
+>
+> Only the first boot: the pod's later boots are cold, as its data disk has changed since. With `bootSnapshotResume: "always"` (`bootPod`'s, or `engine.bootSnapshotResume`) every boot resumes, on the snapshot's data disk again each time: **what the guest changed in its root file system outside the shares (`/workspace`, `$HOME`, `/tmp`) is discarded at each boot** (`apk add`, `npm i -g`, files elsewhere). It needs a workspace without `localPaths` (as host processes have it); with some the pod boots cold.
 
 Where to download them: [docs/quickstart.md](quickstart.md) and [docs/deploy.md](deploy.md), "Release assets".
 
@@ -238,7 +240,21 @@ const url = await pod.net.expose(5173, preview);
 
 // Or call the pod's HTTP server directly from your app
 const resp = await pod.fetch("http://localhost:5173/api/health");
+
+// Withdraw that preview: its URL (in open previews too) answers 503, as a pod that is not exposed; other ports' previews stay
+pod.net.unexpose(5173);
 ```
+
+To list the ports the pod's processes listen on, and to hear when one opens or closes (for an IDE's port forwarding), use `pod.net.listening()` and `pod.net.on("listen" | "close")`:
+
+```ts
+// A new listener first gets the ports already open, then each change
+const off = pod.net.on("listen", ({ port, address, runner, pid, command }) => showPort(port, command));
+pod.net.on("close", ({ port }) => hidePort(port));
+const open = await pod.net.listening(); // [{ port: 5173, address: "::", runner: "host", pid: 32770, command: "node ..." }]
+```
+
+Host processes' ports are always reported. The guest's need an agent that watches its listeners (images with `listen-watch`), which it does only while something listens to these events.
 
 By default, previews run on an isolated preview origin, one per preview, so guest-served pages cannot access your app's DOM, cookies, or OPFS storage, and client-side routers see the paths the guest serves (see [docs/deploy.md](deploy.md), "Previews and isolation").
 

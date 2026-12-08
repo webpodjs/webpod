@@ -208,6 +208,17 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
+    // /proc (host-exec's src/proc-vfs.js): its proc-info as a Worker posts it at its start (x[0]: a cwd of its own, as
+    // after a chdir), and a read that blocks on ctl for the controller's answer (pid "self": this process's)
+    else if (op === "procInfo") parentPort.postMessage({ type: "proc-info", argv: m.argv, env: m.env, cwd: x[0] ?? m.cwd, start: 1000 });
+    else if (op === "proc") {
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "proc", ...x[0], ...(x[0].pid === "self" ? { pid: myPid } : {}) });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    }
     else if (op === "guestWhich") {
       const ctl = new Int32Array(boot.ctl, 0, 2);
       Atomics.store(ctl, 0, 0);
@@ -351,7 +362,9 @@ async function run(m) {
       parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
       env.port1.postMessage("hang");
       await new Promise((r) => env.port1.once("message", r));
-      const next = () => (relays.length ? Promise.resolve(relays.shift()) : new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      // (thread 1's answer to its drain, once it is ending, is not what this waits for: it may come before the bounce)
+      const take = async () => (relays.length ? relays.shift() : await new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      const next = async () => { for (;;) { const m = await take(); if (m.msg?.echo !== "drain") return m; } };
       for (const end of [false, true]) {
         if (end) parentPort.postMessage({ type: "thread-end", tid: 1 });
         const ch = new MessageChannel();

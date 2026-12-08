@@ -111,6 +111,8 @@ let chain = Promise.resolve(), nextClient = 0;
     await ready;
   }
   const pids = new SharedArrayBuffer(8);
+  // When this host started: what its processes' uptime and start times count from (boot's boot).
+  const hostBoot = Date.now();
   // As the SDK's (HOST_PID_BASE): above every pid the guest's kernel hands out; [1] the session, as the SDK's.
   Atomics.store(new Int32Array(pids), 0, 32768);
   Atomics.store(new Int32Array(pids), 1, (crypto.getRandomValues(new Uint32Array(1))[0] | 1) >> 0);
@@ -221,10 +223,13 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "reserve") reserve(w, ctl, m);
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
-      else if (m.type === "listen") listen(netId, m, ctl);
+      else if (m.type === "listen") listen(netId, m, ctl, w);
+      // /proc (src/proc-vfs.js), as the SDK's controller answers it
+      else if (m.type === "proc-info") { const { type, ...x } = m; w.proc = { ...w.proc, ...x }; }
+      else if (m.type === "proc") answerCtl(ctl, procQuery(m));
       else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r) || answerCtl(ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than ctl" } }));
       else if (m.type === "asset") asset(m.name).then((b) => answerCtl(ctl, { size: b.length }, b) || answerCtl(ctl, { error: "larger than ctl" }), (e) => answerCtl(ctl, { error: String(e?.message ?? e) }));
-      else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p }); }
+      else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p.port }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       // UDP between host processes (src/udp-socket.js), as the SDK's controller has it.
       else if (m.type === "udp-bind") answerCtl(ctl, udp.bind(w, m));
@@ -309,7 +314,7 @@ let chain = Promise.resolve(), nextClient = 0;
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
-    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, proc: true, boot: hostBoot, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
@@ -330,7 +335,8 @@ let chain = Promise.resolve(), nextClient = 0;
   // Unix sockets between host processes (src/unix-socket.js), as the SDK's controller has them: listeners by key,
   // a MessageChannel between the two Workers per connection, the survivor told when a process goes.
   const unixListeners = new Map(); // key -> { w, req }
-  const unixConns = new Map(); // cid -> [w, w]
+  const unixConns = new Map(); // cid -> [w, w] (null: an end passed to another process, until it adopts it)
+  const unixEarly = new Map(); // cid -> w: an adopt that came before its pass
   let nextUnix = 0;
   const unix = (w, m, ctl) => {
     if (m.type === "unix-listen") {
@@ -346,7 +352,18 @@ let chain = Promise.resolve(), nextClient = 0;
       unixConns.set(cid, [w, l.w]);
       l.w.postMessage({ type: "unix-accept", req: l.req, cid, port: ch.port1 }, [ch.port1]);
       w.postMessage({ type: "unix-connected", id: m.id, cid, port: ch.port2 }, [ch.port2]);
-    } else if (m.type === "unix-close") unixConns.delete(m.cid);
+    } else if (m.type === "unix-close") { unixConns.delete(m.cid); unixEarly.delete(m.cid); }
+    else if (m.type === "unix-pass" || m.type === "unix-adopt") {
+      const ends = unixConns.get(m.cid);
+      if (!ends) return;
+      if (m.type === "unix-pass") {
+        const i = ends.indexOf(w);
+        if (i >= 0) { ends[i] = unixEarly.get(m.cid) ?? null; unixEarly.delete(m.cid); }
+      } else {
+        const i = ends.indexOf(null);
+        if (i >= 0) ends[i] = w; else unixEarly.set(m.cid, w);
+      }
+    }
   };
   // A process's Worker ends: its listens with it, the other ends of its connections are told.
   const udp = udpPorts();
@@ -354,10 +371,11 @@ let chain = Promise.resolve(), nextClient = 0;
     if (!w) return;
     udp.gone(w);
     for (const [k, l] of unixListeners) if (l.w === w) unixListeners.delete(k);
+    for (const [cid, x] of unixEarly) if (x === w) unixEarly.delete(cid);
     for (const [cid, ends] of unixConns) {
       if (!ends.includes(w)) continue;
       unixConns.delete(cid);
-      ends.find((x) => x !== w)?.postMessage({ type: "unix-gone", cid });
+      ends.find((x) => x && x !== w)?.postMessage({ type: "unix-gone", cid });
     }
     // Its threads with it, as the SDK's controller retires them with their process (a kill, a reap).
     for (const t of w.threads?.values() ?? []) { liveThreads--; t.then((x) => x.terminate()); }
@@ -367,7 +385,7 @@ let chain = Promise.resolve(), nextClient = 0;
   // listen: only the net Worker here (no guest, no agent); the answer goes into the process's ctl.
   const listens = new Map();
   let nextListen = 0;
-  const listen = (id, m, ctl) => {
+  const listen = (id, m, ctl, w) => {
     const req = ++nextListen;
     const answer = (res) => answerCtl(ctl, res);
     if (!netw) return answer({ error: -95 });
@@ -375,11 +393,21 @@ let chain = Promise.resolve(), nextClient = 0;
       if (data.type !== "host-listen" || data.req !== req) return;
       netw.removeEventListener("message", h);
       if (data.error) return answer({ error: -98 });
-      listens.set(req, data.port);
+      listens.set(req, { port: data.port, address: m.address, w });
       answer({ port: data.port, req });
     };
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  // A read of /proc: the processes that reported their proc-info (not threads), one of them, the listening sockets.
+  const procQuery = (m) => {
+    const procs = [...kids].filter(([, k]) => k.proc && workers.has(k) && !k.spec?.thread);
+    if (m.op === "pids") return { pids: procs.map(([pid]) => pid) };
+    if (m.op === "get") {
+      const k = procs.find(([pid]) => pid === m.pid)?.[1];
+      return k ? { proc: { pid: m.pid, ppid: parents.get(m.pid) ?? 1, uid: 0, gid: 0, argv: k.proc.argv ?? [], env: k.proc.env ?? {}, cwd: k.proc.cwd ?? "/", start: k.proc.start } } : {};
+    }
+    return { sockets: [...listens].filter(([, l]) => workers.has(l.w)).map(([req, l]) => ({ address: l.address, port: l.port, pid: l.w.spec.pid, uid: 0, inode: 0x100000 + req })) };
   };
   // An asset file next to the Worker a process asks for (worker.js host.codecWasm, host-node.js's chunks: src/lazy.js),
   // as the SDK's controller fetches it.

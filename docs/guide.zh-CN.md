@@ -38,6 +38,8 @@ Pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 I
 3. **容器镜像**：内置镜像（`base`、`node`、`node-fast`、`python`，由 [webpod-images](https://github.com/webpodjs/webpod-images) 以相同版本号发布），或通过 `webpod-build` 构建的自定义镜像。
 
 > **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），Pod 首次启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
+>
+> 仅限首次启动：之后的启动是冷启动，因为数据盘此后已被改动。设置 `bootSnapshotResume: "always"`（`bootPod` 的选项，或 `engine.bootSnapshotResume`）后每次启动都从快照恢复，每次都重新使用快照的数据盘：**容器在共享目录（`/workspace`、`$HOME`、`/tmp`）之外对根文件系统的改动会在每次启动时被丢弃**（`apk add`、`npm i -g`、其他位置的文件）。它要求工作区没有 `localPaths`（与宿主进程的要求相同）；有 `localPaths` 时 Pod 冷启动。
 
 下载方式请参阅 [docs/quickstart.md](quickstart.md) 以及 [docs/deploy.md](deploy.md) 的“Release assets”一节。
 
@@ -238,7 +240,21 @@ const url = await pod.net.expose(5173, preview);
 
 // 直接从宿主页面调用容器内 HTTP 接口
 const resp = await pod.fetch("http://localhost:5173/api/health");
+
+// 撤销该端口的预览：其 URL（包括已打开的预览）返回 503，与未暴露的 Pod 相同；其他端口的预览不受影响
+pod.net.unexpose(5173);
 ```
+
+要列出 pod 中进程正在监听的端口，并在端口打开或关闭时得到通知（例如 IDE 的端口转发），可以使用 `pod.net.listening()` 和 `pod.net.on("listen" | "close")`：
+
+```ts
+// 新的监听函数会先收到所有已经打开的端口，然后是之后的每次变化
+const off = pod.net.on("listen", ({ port, address, runner, pid, command }) => showPort(port, command));
+pod.net.on("close", ({ port }) => hidePort(port));
+const open = await pod.net.listening(); // [{ port: 5173, address: "::", runner: "host", pid: 32770, command: "node ..." }]
+```
+
+宿主进程的端口总会上报。客户机中进程的端口需要一个能监视监听套接字的 agent（带 `listen-watch` 的镜像），并且只在有函数监听这些事件时才会监视。
 
 默认情况下每个预览运行在各自独立的预览源（Preview Origin）上：容器内页面无法访问宿主应用的 DOM、Cookie 或 OPFS 存储，客户端路由看到的也是容器服务的原始路径（详见 [docs/deploy.md](deploy.md) 的“Previews and isolation”一节）。
 
