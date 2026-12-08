@@ -201,13 +201,21 @@ export type { NetPortSink };
 export type NetWorkerAttachment = NetAttachment &
   NetPortSink & {
     readonly worker: DeviceWorker;
-    /** Sets the guest network options before the engine attaches the NIC (Pod.boot({ network })). */
+    /** Sets the guest network options before the Worker starts (Pod.boot({ network })). */
     configure(network: NetworkOptions, caKey?: string | null): void;
+    /**
+     * Starts the stack without a NIC (docs/design/staged-boot.md): host sockets and the page's connections to their
+     * ports work from then on, the CA is there. The Worker is the pod's then: an engine's detach takes its rings only,
+     * `release` stops it. `guest: false`: no engine will attach. Once; an attach without it starts it too.
+     */
+    start(options?: { guest?: false }): Promise<void>;
+    /** Stops a Worker the pod started (start), whatever engine is attached. */
+    release(): Promise<void>;
     /** The pod CA certificate (PEM) the guest must trust for TLS interception. */
     caCertificate(): Promise<string>;
     /**
      * Gauges of the net Worker (connections, flows, buffered bytes, queued frames, wasm memory;
-     * packages/net-worker/README.md), or null before it is attached. For soak tests and leaks.
+     * packages/net-worker/README.md), or null before it is started. For soak tests and leaks.
      */
     stats(): Promise<Record<string, number> | null>;
     /** A host process's sockets (hostExec): `port` speaks the host socket protocol until closed. */
@@ -305,7 +313,8 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       .then((token) => reply({ token: String(token) }), (e) => reply({ error: String((e as Error)?.message ?? e) }));
   };
   // A boot that ends detaches (stops) the Worker; the next attach (the cold boot after a warm
-  // resume that failed, or a new Pod with the same attachment) starts a fresh one.
+  // resume that failed, or a new Pod with the same attachment) starts a fresh one. A Worker the pod
+  // started itself (start) is the pod's: an engine's detach only takes its rings, release stops it.
   let stopped = false;
   // The guest only sees a 502 when a fetch fails, and the browser does not say why: without a
   // handler the Worker's warnings (failed fetches, TLS, relays) still reach the console.
@@ -322,13 +331,47 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   const mac = options.mac ?? "52:54:00:12:34:56";
   // The page LAN link this pod got (its index), if any.
   let lanLink: number | null = null;
-  let attached = false;
+  /** The stack is made (start, or the first attach): it has a CA, host sockets work. */
+  let started: Promise<void> | null = null;
+  let held = false;
+  let joining: { me: LanMember; lan: Map<number, LanMember> } | null = null;
   let member: { lan: Map<number, LanMember>; me: LanMember } | null = null;
   const leave = () => {
+    joining = null;
     if (!member) return;
     member.lan.delete(member.me.id);
     for (const other of member.lan.values()) other.worker.post({ type: "peer-gone", id: member.me.id });
     member = null;
+  };
+  const startStack = (fields: Record<string, unknown>): Promise<void> => {
+    try {
+      return startNow(fields);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  };
+  const startNow = (fields: Record<string, unknown>): Promise<void> => {
+    if (stopped) start();
+    const config = workerNetworkConfig(network);
+    const lanName = typeof network.lan === "string" ? network.lan : network.lan?.name;
+    if (lanName) {
+      const lan = lans.get(lanName) ?? new Map<number, LanMember>();
+      lans.set(lanName, lan);
+      const hostname = lanHostname(network, caKey);
+      const members = [...lan.values()];
+      if (members.some((m) => m.hostname === hostname)) throw new WebPodError("EINVAL", `host name ${hostname} is already on LAN ${lanName}`);
+      const me = { id: nextMember++, hostname, index: lanIndex(hostname, new Set(members.map((m) => m.index))), worker };
+      const allow = typeof network.lan === "object" ? network.lan.allow : undefined;
+      config.lan = { index: me.index, hostname, ...(allow ? { allow } : {}) };
+      joining = { me, lan };
+    }
+    lanLink = joining?.me.index ?? null;
+    const init = { ...options.init, network: config, caKey, ...fields };
+    const p = worker.request({ type: "start", ...init }, (m) => m.type === "started").then(() => {});
+    p.catch(() => {
+      if (started === p) started = null;
+    });
+    return p;
   };
   return {
     get worker() {
@@ -339,36 +382,24 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       network = n;
       if (key !== undefined) caKey = key;
     },
+    start(opts = {}) {
+      held = true;
+      return (started ??= startStack(opts.guest === false ? { guest: false } : {}));
+    },
     async attach(rings: DeviceRings) {
-      if (stopped) start();
-      const config = workerNetworkConfig(network);
-      const lanName = typeof network.lan === "string" ? network.lan : network.lan?.name;
-      let me: LanMember | null = null;
-      let lan: Map<number, LanMember> | undefined;
-      if (lanName) {
-        lan = lans.get(lanName) ?? new Map();
-        lans.set(lanName, lan);
-        const hostname = lanHostname(network, caKey);
-        const members = [...lan.values()];
-        if (members.some((m) => m.hostname === hostname)) throw new WebPodError("EINVAL", `host name ${hostname} is already on LAN ${lanName}`);
-        me = { id: nextMember++, hostname, index: lanIndex(hostname, new Set(members.map((m) => m.index))), worker };
-        const allow = typeof network.lan === "object" ? network.lan.allow : undefined;
-        config.lan = { index: me.index, hostname, ...(allow ? { allow } : {}) };
-      }
-      lanLink = me?.index ?? null;
-      const init = { ...options.init, network: config, caKey };
-      await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
-      attached = true;
-      if (me && lan) {
+      await (started ??= startStack({}));
+      await worker.request({ type: "attach", ...rings, mac }, (m) => m.type === "ready");
+      if (joining) {
         // Worker to Worker: frames between the pods never touch this thread. Both ends hold the
         // route before the guest can send anything (Pod.boot resolves after this).
-        const joined = me;
+        const { me, lan } = joining;
+        joining = null;
         const acks: Promise<unknown>[] = [];
         for (const other of lan.values()) {
           const { port1, port2 } = new MessageChannel();
           const added = (id: number) => (m: { type: string; [k: string]: unknown }) => m.type === "peer-added" && m.id === id;
           acks.push(worker.request({ type: "peer", id: other.id, hostname: other.hostname, index: other.index, port: port1 }, added(other.id), [port1]));
-          acks.push(other.worker.request({ type: "peer", id: joined.id, hostname: joined.hostname, index: joined.index, port: port2 }, added(joined.id), [port2]));
+          acks.push(other.worker.request({ type: "peer", id: me.id, hostname: me.hostname, index: me.index, port: port2 }, added(me.id), [port2]));
         }
         lan.set(me.id, me);
         await Promise.all(acks);
@@ -382,8 +413,8 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       return { name: "eth0", address: `198.19.${lanLink >> 2}.${((lanLink & 3) << 6) | 2}`, netmask: "255.255.255.192", mac };
     },
     async caCertificate() {
-      // Only an attached net Worker has a CA; one that cannot answer means no TLS interception.
-      if (!attached) return "";
+      // Only a started net Worker has a CA; one that cannot answer means no TLS interception.
+      if (!started || !(await started.then(() => true, () => false))) return "";
       const timeout = visibleDeadline(5000, () => new Error("timeout"));
       try {
         const m = await Promise.race([worker.request({ type: "ca" }, (r) => r.type === "ca"), timeout.promise]);
@@ -396,7 +427,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       }
     },
     async stats() {
-      if (!attached) return null;
+      if (!started) return null;
       const m = await worker.request({ type: "stats" }, (r) => r.type === "stats");
       return (m.stats as Record<string, number> | null) ?? null;
     },
@@ -422,8 +453,20 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       hostConnector = connect;
     },
     detach() {
+      if (held && !stopped) {
+        // The pod's: the engine's rings only.
+        hostConnector = null;
+        return worker.request({ type: "detach" }, (m) => m.type === "detached").then(() => {}, () => {});
+      }
       stopped = true;
-      attached = false;
+      started = null;
+      leave();
+      return worker.stop();
+    },
+    release() {
+      held = false;
+      stopped = true;
+      started = null;
       leave();
       return worker.stop();
     },
@@ -494,6 +537,8 @@ export interface FsWorkerAttachment {
   readonly dataFresh: boolean;
   /** Hands the FS Worker a port for page-side file access (workspace RPC). */
   openPort(port: MessagePort): void;
+  /** The same for host share `id` (an FS Worker that serves the host shares to the page). */
+  openSharePort?(id: string, port: MessagePort): void;
   /**
    * Another 9P session of the shared workspace, for one host process (`hostExec`): its own fids,
    * checked as `identity`; its changes are the page's to the guest. Fails in a tab that does not
@@ -502,6 +547,12 @@ export interface FsWorkerAttachment {
   openHostSession(client: string, identity: HostIdentity, share?: string): Promise<HostSession>;
   /** The workspace and the data disk to storage; sent at once (pagehide cannot wait). */
   flush(): void;
+  /**
+   * The pod keeps the Worker whatever engine is attached (docs/design/staged-boot.md): when the engine's volumes are
+   * detached its pumps end (detach-engine), and another engine may attach them again. `release` stops it.
+   */
+  hold(): void;
+  release(): Promise<void>;
 }
 
 /**
@@ -547,12 +598,19 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   ephemeral = (reply.ephemeral as FsEphemeral | undefined) ?? null;
   // One Worker serves every volume: stop it once no attached volume remains (detach is per volume,
   // idempotent; volumes the engine skipped detach without ever attaching).
+  // A Worker the pod holds (hold) serves its page and host processes whatever engine is attached: the engine's
+  // detach only ends its pumps then (detach-engine), and release stops it.
   const live = new Set<string>();
   let stopping: Promise<void> | undefined;
+  let held = false;
+  let engineDetach: Promise<void> | undefined;
   const detachVolume = (key: string) => () => {
-    live.delete(key);
-    if (live.size === 0) stopping ??= worker.stop();
-    return stopping ?? Promise.resolve();
+    const had = live.delete(key);
+    if (live.size > 0) return stopping ?? Promise.resolve();
+    if (!held) return (stopping ??= worker.stop());
+    if (!had) return engineDetach ?? Promise.resolve();
+    engineDetach = worker.request({ type: "detach-engine" }, (m) => m.type === "engine-detached").then(() => {}, () => {});
+    return engineDetach;
   };
   const blocks: BlockAttachment[] = [];
   const shares: ShareAttachment[] = [];
@@ -653,6 +711,13 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       return session;
     },
     flush: () => worker.post({ type: "flush" }),
+    hold() {
+      held = true;
+    },
+    release() {
+      held = false;
+      return (stopping ??= worker.stop());
+    },
     snapshots: {
       take: async (name, meta = {}) => (await worker.request({ type: "snapshot", name, meta }, (m) => m.type === "snapshot")).info as SnapshotInfo,
       list: async () => (await worker.request({ type: "snapshots" }, (m) => m.type === "snapshots")).list as SnapshotInfo[],
