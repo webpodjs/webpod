@@ -51,8 +51,11 @@ jobs:
             packages/e2e/test-results/
 
   # Real Safari and iOS Simulator on a GitHub macOS runner. Informational until
-  # validated on the team's macOS machine.
+  # validated on the team's macOS machine. Not on pull requests: macOS runners are
+  # scarce, and a pull request's checks waited for one that never came; pushes to
+  # main and develop and a manual run (workflow_dispatch) still run it.
   macos:
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
     continue-on-error: true
     defaults:
