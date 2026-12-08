@@ -80,7 +80,7 @@ Host -> Worker:
 Worker -> host:
 
 ```ts
-{ type: "ready" } // after attach
+{ type: "ready", version } // after attach: this build's version (src/worker.js VERSION, the package's for a release, 0.0.0 in the repository), which host-exec's controller compares with the SDK's
 { type: "ca", pem: string } // the CA certificate only ("" before attach)
 { type: "relay-token-request", id: number } // answered by the SDK with network.relay.getToken()
 { type: "peer-added", id: number } // the route to that peer is in place

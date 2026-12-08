@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
+import { versionMismatch } from "../dist/host-exec/controller.js";
 import { globalCommand, routeTopLevel } from "../dist/host-exec/route.js";
 import { HOST_ASSETS, HOST_CHUNKS } from "../dist/host-exec/protocol.js";
 import { PipeReader, PipeWriter, createPipe } from "../dist/host-exec/pipe.js";
@@ -1618,4 +1619,55 @@ test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
     await pod.dispose();
     assert.equal(idle, o.pool, JSON.stringify(o));
   }
+});
+
+// ---- host-exec's Workers and the net Worker of another release than the SDK's ----
+test("versionMismatch: another release, none (an older one), another protocol; an unreleased build on either side is not compared", () => {
+  assert.equal(versionMismatch("host-exec", "0.3.3", 1, "0.3.3"), null);
+  assert.equal(versionMismatch("host-exec", "0.0.0", 1, "0.3.3"), null);
+  assert.equal(versionMismatch("host-exec", "0.3.4", 1, "0.0.0"), null);
+  assert.equal(versionMismatch("host-exec", "0.3.4", 1, "0.3.3"), "host-exec is 0.3.4, not the SDK's 0.3.3");
+  assert.equal(versionMismatch("host-exec", undefined, undefined, "0.3.3"), "host-exec is of a release before the SDK's (0.3.3): it says no version");
+  assert.equal(versionMismatch("the net Worker", null, undefined, "0.0.0"), "the net Worker is of a release before the SDK's (0.0.0): it says no version");
+  assert.equal(versionMismatch("host-exec", "0.3.3", 2, "0.3.3"), "host-exec speaks protocol 2, the SDK 0.3.3 protocol 1");
+});
+
+test("a host-exec Worker of another release: status.node unavailable once it booted, the reason naming both; node runs in the guest", async () => {
+  for (const [workerData, why] of [[{ version: null }, /^host-exec is of a release before the SDK's \(0\.0\.0\): it says no version: serve host-exec of the same release \(hostExec\.workerUrl mock\)$/], [{ protocol: 9 }, /^host-exec speaks protocol 9, the SDK 0\.0\.0 protocol 1: serve host-exec/]]) {
+    const logs = [];
+    const { pod, be, workers } = await boot({ onLog: (level, t) => logs.push(level + " " + t) }, { workerData });
+    await until(() => pod.hostExec.status.node === "unavailable");
+    assert.match(pod.hostExec.status.reason, why);
+    assert.equal(pod.hostExec.enabled, false);
+    assert.ok(logs.some((l) => l.startsWith("warn host-exec: ") && why.test(l.slice(16).replace(/; node runs in the guest$/, ""))), JSON.stringify(logs));
+    // Nothing more is booted; node runs in the guest.
+    const made = workers.made.length;
+    assert.equal(pod.spawn("node", ["-e", "1"], { stdin: "" }).runner, "guest");
+    assert.equal((await pod.exec("node", ["-e", "1"])).code, 0);
+    assert.equal(be.spawned.length, 2);
+    pod.hostExec.enabled = true;
+    assert.equal(pod.hostExec.enabled, false);
+    assert.equal(workers.made.length, made);
+    await pod.dispose();
+  }
+});
+
+test("a net Worker of another release (its ready said no version): host processes unavailable from the start", async () => {
+  const be = backend();
+  be.hostNet = { open() {}, close() {}, version: () => null };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers(), logs = [];
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, onLog: (_l, t) => logs.push(t) } });
+  assert.equal(pod.hostExec.status.node, "unavailable");
+  assert.equal(pod.hostExec.status.reason, "the net Worker is of a release before the SDK's (0.0.0): it says no version: serve the net Worker of the same release");
+  assert.ok(logs.some((l) => /net Worker is of a release before/.test(l)), JSON.stringify(logs));
+  assert.equal(workers.made.length, 0);
+  await pod.dispose();
+  // One of this release: as before.
+  const be2 = backend();
+  be2.hostNet = { open() {}, close() {}, version: () => "0.0.0" };
+  await be2.fs.mkdir("/workspace", { recursive: true });
+  const again = await Pod.boot({ backend: be2, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+  assert.equal(again.hostExec.status.node, "on");
+  await again.dispose();
 });

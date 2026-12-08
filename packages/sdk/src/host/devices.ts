@@ -220,6 +220,8 @@ export type NetWorkerAttachment = NetAttachment &
     setHostConnector(connect: ((port: number) => Promise<number>) | null): void;
     /** The guest's NIC as the net Worker's DHCP sets it up: what host processes report besides loopback (os.networkInterfaces()). */
     guestInterface(): GuestInterface;
+    /** Its build's version, as its ready said it once attached: null, an older one's that says none; undefined before. */
+    version(): string | null | undefined;
   };
 
 /** A network interface of the guest (eth0), IPv4. */
@@ -323,6 +325,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   // The page LAN link this pod got (its index), if any.
   let lanLink: number | null = null;
   let attached = false;
+  let version: string | null | undefined;
   let member: { lan: Map<number, LanMember>; me: LanMember } | null = null;
   const leave = () => {
     if (!member) return;
@@ -357,7 +360,9 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       }
       lanLink = me?.index ?? null;
       const init = { ...options.init, network: config, caKey };
-      await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
+      const ready = await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
+      // (its build's, which host-exec's controller compares with the SDK's; none: an older one)
+      version = typeof ready.version === "string" ? ready.version : null;
       attached = true;
       if (me && lan) {
         // Worker to Worker: frames between the pods never touch this thread. Both ends hold the
@@ -375,6 +380,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
         member = { lan, me };
       }
     },
+    version: () => version,
     guestInterface() {
       // The gateway's DHCP lease (crates/webpod-net-wasm's pod.rs): 192.168.127.2/24, on a page LAN .2 of the pod's /26 of
       // 198.19.0.0/16.

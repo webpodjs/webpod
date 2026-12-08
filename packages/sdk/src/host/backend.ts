@@ -26,6 +26,7 @@ export interface EngineOptions {
     hostUnlisten?(id: string, port: number): void;
     setHostConnector?(connect: ((port: number) => Promise<number>) | null): void;
     guestInterface?(): import("./devices.js").GuestInterface;
+    version?(): string | null | undefined;
   };
   /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
   network?: NetworkOptions;
@@ -683,6 +684,7 @@ async function bootEngine(
               ? { listen: (id: string, port: number) => options.net!.hostListen!(id, port), unlisten: (id: string, port: number) => options.net!.hostUnlisten!(id, port) }
               : {}),
             ...(options.net.guestInterface ? { guestInterface: () => options.net!.guestInterface!() } : {}),
+            ...(options.net.version ? { version: () => options.net!.version!() } : {}),
           }
         : null,
     get hostListen() {

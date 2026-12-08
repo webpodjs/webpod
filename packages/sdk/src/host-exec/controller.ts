@@ -9,6 +9,7 @@ import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
+import { VERSION } from "../version.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
 // ended this long for its drain (#endThread).
@@ -61,6 +62,8 @@ export interface HostNet {
   unlisten?(id: string, port: number): void;
   /** The guest's NIC (eth0): host processes report it besides loopback, as the guest's processes do (os.networkInterfaces()). */
   guestInterface?(): { name: string; address: string; netmask: string; mac: string };
+  /** The net Worker's version, as its ready said it (null: it said none, an older one; undefined: not known yet). */
+  version?(): string | null | undefined;
 }
 
 /** The guest side of a host process's port (the agent's HostListen, docs/design/agent-protocol.md "Host listen"). */
@@ -476,6 +479,8 @@ export class HostExecController implements HostExecSide {
   #wanted = true;
   /** Waiting for this tab to hold the workspace (its unsubscribe). */
   #offHeld: (() => void) | null = null;
+  /** Why the Workers are not this SDK's (#incompatible), once one said. */
+  #incompatibleReason: string | null = null;
   /** Told when `status` changes (an execution origin's mirror of it). */
   readonly #statusListeners = new Set<(s: HostExecStatus) => void>();
 
@@ -528,9 +533,38 @@ export class HostExecController implements HostExecSide {
         }) ?? null;
       return c;
     }
+    // A net Worker of another release: its host sockets' protocol may be another (handles passed between processes).
+    const net = backend.hostNet?.version?.();
+    const mismatch = net === undefined ? null : versionMismatch("the net Worker", net);
+    if (mismatch) {
+      const netWrong = `${mismatch}: serve the net Worker of the same release`;
+      const c = off("unavailable", netWrong);
+      c.#log("warn", `host-exec: ${netWrong}; node runs in the guest`);
+      return c;
+    }
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
     await c.#start();
     return c;
+  }
+
+  /**
+   * A Worker of another release than the SDK's (booted's version, or its refusal of the boot's protocol): host
+   * processes start nowhere from now on (status.node "unavailable", the reason saying both versions), as their
+   * protocol may not be this one; what was to start on the host runs in the guest.
+   */
+  #incompatible(reason: string): void {
+    if (this.#incompatibleReason) return;
+    this.#incompatibleReason = reason;
+    this.#log("warn", `host-exec: ${reason}; node runs in the guest`);
+    this.#status = { node: "unavailable", reason, runners: [] };
+    this.#enabled = false;
+    this.#statusListeners.forEach((l) => l(this.status));
+    void this.#announce();
+    for (const p of this.#warm.splice(0))
+      void p.then(
+        (w) => this.#retire(w),
+        () => {},
+      );
   }
 
   /** Host processes start from now on (at create, or once this tab holds the workspace another tab held). */
@@ -1069,6 +1103,7 @@ export class HostExecController implements HostExecSide {
    * the same sessions and tree, no node lib, net or pool.
    */
   async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false, net = !wasi): Promise<HostWorker> {
+    if (this.#incompatibleReason) throw new WebPodError("UNSUPPORTED", this.#incompatibleReason);
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -1114,9 +1149,14 @@ export class HostExecController implements HostExecSide {
       rec.report = (m) => {
         if (m.type === "booted") {
           settle();
-          resolve();
+          const wrong = versionMismatch("host-exec", m.version, m.protocol);
+          if (!wrong) return resolve();
+          this.#incompatible(`${wrong}: serve host-exec of the same release (hostExec.workerUrl ${url})`);
+          reject(new WebPodError("UNSUPPORTED", this.#incompatibleReason!));
         } else if (m.type === "error") {
           settle();
+          // (one of another protocol refuses the boot)
+          if (/speaks protocol \d+, got \d+/.test(m.message)) this.#incompatible(`${m.message}: not the SDK's ${VERSION}, serve host-exec of the same release (hostExec.workerUrl ${url})`);
           reject(new Error(m.message));
         }
       };
@@ -1138,6 +1178,7 @@ export class HostExecController implements HostExecSide {
       {
         type: "boot",
         protocol: PROTOCOL,
+        sdk: VERSION,
         mounts: [mount(sessions.workspace, session), ...shareSessions.map((s, i) => mount(sessions.shares![i].prefix, s))],
       wasmModules: { ...this.#wasmModules },
         ctl: rec.ctl,
@@ -2084,6 +2125,17 @@ export class HostExecController implements HostExecSide {
 }
 
 const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
+
+/**
+ * Why a Worker's build (what its booted or ready says) is not of the SDK's release, or null: another version, or none (an
+ * older one), or another protocol. An unreleased build ("0.0.0", the repository's) on either side is not compared.
+ */
+export function versionMismatch(what: string, version: unknown, protocol?: unknown, sdk: string = VERSION): string | null {
+  if (protocol !== undefined && protocol !== PROTOCOL) return `${what} speaks protocol ${String(protocol)}, the SDK ${sdk} protocol ${PROTOCOL}`;
+  if (typeof version !== "string") return `${what} is of a release before the SDK's (${sdk}): it says no version`;
+  if (version === sdk || version === "0.0.0" || sdk === "0.0.0") return null;
+  return `${what} is ${version}, not the SDK's ${sdk}`;
+}
 
 /** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
 function wasiWorkerUrl(workerUrl: string): string {

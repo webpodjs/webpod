@@ -8,12 +8,15 @@
 //                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
 //                 host-socket { id, port }, host-socket-close { id }, host-listen { req, id, port },
 //                 host-unlisten { id, port }, host-connect-guest { req, port | error }, stats, stop
-// worker -> host: ready, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
+// worker -> host: ready { version }, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
 //                 host-listen { req, port | error }, host-connect-guest { req, port }, stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 
 const ready = init();
+// This build's version: the package's (scripts/release/version.mjs sets it for a release; the repository stays at 0.0.0),
+// which ready tells the SDK (host-exec's controller refuses another release's net Worker for host processes).
+const VERSION = "0.0.0";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 let pod = null;
@@ -481,7 +484,7 @@ async function onAttach(m) {
   for (const p of pendingInbound.splice(0)) pod.open_inbound(p);
   for (const p of pendingPeers.splice(0)) addPeer(p);
   for (const h of pendingHostSockets.splice(0)) openHostSocket(h);
-  post({ type: "ready" });
+  post({ type: "ready", version: VERSION });
   pump(m.memory, m.fromEngine, m.toEngine);
 }
 

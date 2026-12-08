@@ -30,6 +30,8 @@ fi
 
 if has workers; then
   echo "== FS and net Workers (wasm)"
+  # (the net Worker's dist takes its src/worker.js's VERSION, which version.mjs sets: before its build)
+  node scripts/release/version.mjs "$version" >/dev/null
   sh packages/fs-worker/build.sh
   sh packages/net-worker/build.sh
 fi
