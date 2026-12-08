@@ -231,3 +231,34 @@ for (const exec of [false, true]) {
     expect(r.listening).toEqual([18030]);
   });
 }
+
+// The guest's own listeners (an agent with listen-watch): a guest server's listen and close.
+test("pod.net.on: a guest process's listen and close (listen-watch)", async ({ page }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(600_000);
+  await page.goto(`/pod-live/index.html?net=1&pod=e2e-listen-guest-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const r = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    if (!/(^|\s)listen-watch(\s|$)/.test(pod.backend.agent ?? '')) return { skipped: pod.backend.agent };
+    const events: unknown[] = [];
+    const until = async (f: () => boolean) => { for (const end = Date.now() + 60000; !f() && Date.now() < end; ) await new Promise((ok) => setTimeout(ok, 50)); };
+    const offs = ['listen', 'close'].map((type) => pod.net.on(type, (e: any) => e.port === 18031 && events.push({ type, runner: e.runner, address: e.address, pid: typeof e.pid, command: e.command })));
+    const p = pod.spawn('nc', ['-l', '-p', '18031']);
+    await until(() => events.length === 1);
+    const listening = (await pod.net.listening()).some((e: any) => e.port === 18031 && e.runner === 'guest');
+    p.kill('SIGKILL');
+    await p.exit.catch(() => {});
+    await until(() => events.length === 2);
+    offs.forEach((off: () => void) => off());
+    await pod.dispose();
+    return { events, listening };
+  });
+  test.skip('skipped' in r, `the image's agent has no listen-watch (${(r as { skipped?: string }).skipped})`);
+  expect(r.listening).toBe(true);
+  expect(r.events).toEqual([
+    { type: 'listen', runner: 'guest', address: '0.0.0.0', pid: 'number', command: 'nc -l -p 18031' },
+    { type: 'close', runner: 'guest', address: '0.0.0.0', pid: 'number', command: 'nc -l -p 18031' },
+  ]);
+});
