@@ -107,6 +107,6 @@ A host-only pod (no engine) is the devices stage alone: the calls that need the 
 - `packages/sdk/src/host/controller.ts` (`PodHost`): its exit detaches the engine's rings, not the device Workers.
 - `packages/sdk/src/host-exec/controller.ts`: `create` without the agent's members, `attachGuest` at the hello (tables, CA, listens' guest holds, the shim, `pid-max`).
 - `packages/sdk/src/fs/workspace.ts`: replay batches acknowledged at once, or held, until the agent is connected.
-- `packages/sdk/src/pod.ts`, `types.ts`: `waitFor`, `pod.ready`, `pod.guest`; `exec/client.ts`, `exec/frame.ts`: the `guest` event; `vite-plugin`, `react`: pass-through.
+- `packages/sdk/src/pod.ts`, `types.ts`: `waitFor`, `pod.ready`, `pod.guestState`; `exec/client.ts`, `exec/frame.ts`: the `guest` event; `vite-plugin`, `react`: pass-through.
 - Tests: the SDK's unit tests with a test engine whose hello is held back (`waitFor: "host"`: a host `node -e`, workspace reads and writes, a guest spawn that waits and then runs, a failed engine stage and what rejects), the execution origin's (`exec.test.js`), and an e2e run of `boot-timing` with `waitFor: "host"`: `host ready` against `guest ready` in each browser, and the first host process's output.
 - Docs: `guide.md` ("Booting a Pod"), `host-exec.md` ("Turning it on"), both with their `zh-CN` pages.
