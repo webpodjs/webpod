@@ -97,9 +97,10 @@ export interface HostExecOptions {
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
   /**
-   * Booted wasi Workers (host-exec's wasi-worker.js) kept ready for the next wasm program, once one ran (a pod that
-   * runs none boots none): each saves a program its Worker's start and sessions, 40 to 60 ms. Each idle one counts as
-   * 8 MB of memoryBudgetMB (none is kept when that is taken). Default 1 (with `pool: 0`, 0).
+   * Booted wasi Workers (host-exec's wasi-worker.js) kept ready for the next wasm programs, once one ran (a pod that
+   * runs none boots none): this many for a program's process, and as many for a WASIX program's wasm thread. Each saves
+   * its program a Worker's start and sessions (80 to 100 ms with a pod's guest running). Each idle one counts as 8 MB
+   * of memoryBudgetMB (none is kept when that is taken). Default 1 (with `pool: 0`, 0).
    */
   wasiPool?: number;
   /**
