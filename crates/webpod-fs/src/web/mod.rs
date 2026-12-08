@@ -36,6 +36,8 @@ pub use workspace::{
     AnyContent, AnyLogFile, Ephemeral, OpfsContent, OpfsLogFile, WebWorkspace, now, open_workspace,
 };
 
+pub(crate) use js::{sha256, sha256_result};
+
 /// Whether OPFS synchronous access handles are exposed in this context. This is feature
 /// detection only; use [`probe_opfs_sync`] to know whether they work.
 pub fn opfs_sync_supported() -> bool {

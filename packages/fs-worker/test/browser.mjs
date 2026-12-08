@@ -1,6 +1,7 @@
 // End-to-end test of the FS Worker in real browsers (Playwright), the page acting as the engine.
 //   node test/browser.mjs [chromium|firefox|webkit]      (ONLY=packs: the packs part alone; ONLY=lastpack
-// LASTPACK=<a>,<b>: with a and b files of 40000 bytes)
+// LASTPACK=<a>,<b>: with a and b files of 40000 bytes; ONLY=prefetchram: the warm read back of a boot snapshot's
+// RAM, timed, with BOOT_DIR a published one and PROFILE=1)
 // Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

@@ -585,6 +585,30 @@ pub(crate) async fn await_promise(p: Promise) -> Result<JsValue, Error> {
     JsFuture::from(p).await.map_err(js_err)
 }
 
+/// SHA-256 of `data` by the browser (WebCrypto's `crypto.subtle.digest`, off the wasm thread):
+/// the promise of its result for [`sha256_result`], `None` where there is none (no secure
+/// context). `data` is copied as it is called.
+pub(crate) fn sha256(data: &[u8]) -> Option<Promise> {
+    let subtle = get(&get(&js_sys::global(), "crypto").ok()?, "subtle").ok()?;
+    let digest: Function = get(&subtle, "digest").ok()?.dyn_into().ok()?;
+    let alg = JsValue::from_str("SHA-256");
+    // SAFETY: the view is only read by this call (digest copies its input before it returns), and
+    // nothing allocates in wasm memory while it exists.
+    let view = unsafe { Uint8Array::view(data) };
+    digest.call2(&subtle, &alg, &view).ok()?.dyn_into().ok()
+}
+
+/// The hash a [`sha256`] promise resolves to.
+pub(crate) async fn sha256_result(p: Promise) -> Result<[u8; 32], Error> {
+    let v = Uint8Array::new(&await_promise(p).await?);
+    let mut h = [0u8; 32];
+    if v.length() != 32 {
+        return Err(Error::Io("SHA-256: not 32 bytes".into()));
+    }
+    v.copy_to(&mut h);
+    Ok(h)
+}
+
 /// Resolves when an IndexedDB request succeeds, with the request's result.
 pub(crate) async fn request_done(req: &IdbRequest) -> Result<JsValue, Error> {
     let p = Promise::new(&mut |resolve: Function, reject: Function| {

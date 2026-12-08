@@ -106,6 +106,52 @@ async function run() {
     await packs(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "prefetchram") {
+    // The read back of a boot snapshot's RAM (BOOT_DIR: a published one): imported, stored once restored
+    // (persistRam), then read by fresh Workers as a warm boot does (prefetch-memory), and copied.
+    const hdr = await (await fetch("/fixture/boot/boot.json")).json();
+    const podId = "bench";
+    let b = await boot(null, { podId });
+    let t = performance.now();
+    const imp = await b.wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot1", key: "k1" }, (m) => m.type === "boot-snapshot" || m.type === "error");
+    timings.importMs = Math.round(performance.now() - t);
+    check("imported", imp.type === "boot-snapshot", imp);
+    const mem = new SharedArrayBuffer(hdr.ram.size);
+    const meta = { ...hdr.binding };
+    t = performance.now();
+    const r0 = await b.wk.request({ type: "restore-memory", name: "boot1", memory: mem, ramOffset: 0, ramSize: hdr.ram.size, meta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+    timings.firstRestoreMs = Math.round(performance.now() - t);
+    check("restored", r0.type === "memory-restored", r0);
+    t = performance.now();
+    let ready = false;
+    for (let i = 0; i < 240 && !ready; i++) {
+      await new Promise((res) => setTimeout(res, 500));
+      ready = (await b.wk.request({ type: "boot-snapshot-ready", name: "boot1", key: "k1" }, (m) => m.type === "boot-snapshot-ready")).ready;
+    }
+    timings.persistWaitMs = Math.round(performance.now() - t);
+    check("persisted", ready);
+    await b.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    b.wk.w.terminate();
+    timings.runs = [];
+    const runs = Number(new URLSearchParams(location.search).get("runs") ?? 3);
+    for (let k = 0; k < runs; k++) {
+      t = performance.now();
+      b = await boot(null, { podId });
+      const bootMs = performance.now() - t;
+      t = performance.now();
+      const pf = await b.wk.request({ type: "prefetch-memory", name: "boot1" }, (m) => m.type === "memory-prefetched" || m.type === "error");
+      const prefetchMs = performance.now() - t;
+      check("prefetched " + k, pf.type === "memory-prefetched", pf);
+      t = performance.now();
+      const rr = await b.wk.request({ type: "restore-memory", name: "boot1", memory: mem, ramOffset: 0, ramSize: hdr.ram.size, meta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+      const copyMs = performance.now() - t;
+      check("copied " + k, rr.type === "memory-restored", rr);
+      timings.runs.push({ bootMs: Math.round(bootMs), prefetchMs: Math.round(prefetchMs), copyMs: Math.round(copyMs), bytesMiB: +(pf.bytes / 1048576).toFixed(1) });
+      await b.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+      b.wk.w.terminate();
+    }
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "lastpack") {
     await lastPack(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -1098,6 +1144,33 @@ async function run() {
   check("9P session restored with the memory snapshot", mr3.workspaceSession === true && rep.length === 2 && rread(rep[0]) === "live" && rread(rep[1]) === "orphan",
     [mr3.type === "error" ? mr3 : mr3.workspaceSession, ...rep.map(rread)]);
   timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs), prefetchMs: Math.round(prefetchMs), copyMs: Math.round(copyMs) };
+  // A RAM chunk whose stored bytes changed (they still decode, to other bytes): the read back's hash (WebCrypto's)
+  // finds it, and it is discarded, nothing resumed from it.
+  if (wsPersistent && expected.subarray(0, 256 * 1024).some((b) => b !== 0)) {
+    const hex = [...new Uint8Array(await crypto.subtle.digest("SHA-256", expected.subarray(0, 256 * 1024)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const chunks = async () => (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-snapshot-chunks");
+    // (its last byte: a literal of an lz4 block, or data of a raw one)
+    const flipped = await new Promise((resolve) => {
+      const w = new Worker(URL.createObjectURL(new Blob([`onmessage = async ({ data: hex }) => {
+        try {
+          const d = await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-snapshot-chunks")).getDirectoryHandle(hex.slice(0, 2));
+          const h = await (await d.getFileHandle(hex)).createSyncAccessHandle();
+          const b = new Uint8Array(1), at = h.getSize() - 1;
+          h.read(b, { at });
+          b[0] ^= 0x5a;
+          h.write(b, { at });
+          h.flush();
+          h.close();
+          postMessage(at + 1);
+        } catch (e) { postMessage(String(e)); }
+      };`], { type: "text/javascript" })));
+      w.onmessage = ({ data }) => (w.terminate(), resolve(data));
+      w.postMessage(hex);
+    });
+    const changed = await wk.request({ type: "prefetch-memory", name: "m1" }, (m) => m.type === "memory-prefetched" || m.type === "error");
+    const left = await (await chunks()).getDirectoryHandle(hex.slice(0, 2)).then((d) => d.getFileHandle(hex)).then(() => true, () => false);
+    check("a RAM chunk changed in the store is found by its hash and discarded", typeof flipped === "number" && changed.type === "error" && /corrupt/.test(changed.message) && !left, { flipped, changed, left });
+  }
 
   // A published boot snapshot (webpod-build snapshot output), when the server has one.
   const bootHdr = await fetch("/fixture/boot/boot.json");

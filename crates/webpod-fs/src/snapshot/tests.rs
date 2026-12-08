@@ -323,6 +323,37 @@ fn a_pod_reads_its_own_old_chunks_and_its_gc_leaves_the_shared_ones() {
 }
 
 #[test]
+fn get_each_hands_on_every_key_once_the_pods_own_chunks_too() {
+    let shared = SharedMem::default();
+    let mut s = WithSharedChunks {
+        pod: MemoryBlobStore::default(),
+        shared: shared.clone(),
+    };
+    block_on(shared.clone().put("chunks/aa", b"shared")).unwrap();
+    // (a chunk of a pod from before the shared store, and the pod's own key)
+    block_on(s.pod.put("chunks/bb", b"old")).unwrap();
+    block_on(s.pod.put("index", b"idx")).unwrap();
+    let keys: Vec<String> = ["chunks/bb", "index", "chunks/aa", "chunks/cc"]
+        .map(String::from)
+        .into();
+    let mut got = BTreeMap::new();
+    block_on(s.get_each(&keys, &mut |i, v| {
+        assert!(got.insert(i, v).is_none(), "key {i} twice");
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!(
+        got,
+        BTreeMap::from([
+            (0, Some(b"old".to_vec())),
+            (1, Some(b"idx".to_vec())),
+            (2, Some(b"shared".to_vec())),
+            (3, None),
+        ])
+    );
+}
+
+#[test]
 fn a_corrupt_shared_chunk_is_discarded() {
     let shared = SharedMem::default();
     let mut a = pod(&shared);

@@ -21,12 +21,30 @@ pub trait BlobStore {
         }
         Ok(out)
     }
+    /// [`BlobStore::get_many`] as the blobs come: `f(i, blob)` once for each key `keys[i]`, in any
+    /// order. A store that reads ahead (OPFS: the browser's I/O) keeps reading while `f` works on
+    /// the ones before; by default, [`BlobStore::get_many`] of a few at a time.
+    async fn get_each(
+        &mut self,
+        keys: &[String],
+        f: &mut dyn FnMut(usize, Option<Vec<u8>>) -> Result<()>,
+    ) -> Result<()> {
+        for (b, batch) in keys.chunks(GET_EACH_BATCH).enumerate() {
+            for (j, v) in self.get_many(batch).await?.into_iter().enumerate() {
+                f(b * GET_EACH_BATCH + j, v)?;
+            }
+        }
+        Ok(())
+    }
     /// Removes a blob found corrupt, wherever this store keeps it ([`WithSharedChunks`]: the
     /// shared copy too), so that an import fetches it again.
     async fn discard(&mut self, key: &str) -> Result<()> {
         self.delete(key).await
     }
 }
+
+/// Keys [`BlobStore::get_each`]'s default reads at once.
+const GET_EACH_BATCH: usize = 16;
 
 /// A pod's snapshot store over an origin-wide chunk store: `chunks/<hash>` is written to
 /// `shared` and read from it, or from `pod` where pods kept their chunks before; every other key
@@ -69,6 +87,29 @@ impl<P: BlobStore, S: BlobStore> BlobStore for WithSharedChunks<P, S> {
             });
         }
         Ok(out)
+    }
+    async fn get_each(
+        &mut self,
+        keys: &[String],
+        f: &mut dyn FnMut(usize, Option<Vec<u8>>) -> Result<()>,
+    ) -> Result<()> {
+        let at: Vec<usize> = (0..keys.len()).filter(|&i| is_chunk(&keys[i])).collect();
+        let chunks: Vec<String> = at.iter().map(|&i| keys[i].clone()).collect();
+        // (the chunks the shared store has not got: the pod's own, of pods before it)
+        let mut rest: Vec<usize> = (0..keys.len()).filter(|&i| !is_chunk(&keys[i])).collect();
+        self.shared
+            .get_each(&chunks, &mut |j, v| match v {
+                Some(v) => f(at[j], Some(v)),
+                None => {
+                    rest.push(at[j]);
+                    Ok(())
+                }
+            })
+            .await?;
+        for i in rest {
+            f(i, self.pod.get(&keys[i]).await?)?;
+        }
+        Ok(())
     }
     async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
         if is_chunk(key) {
@@ -252,25 +293,81 @@ pub(crate) async fn get_chunk<S: BlobStore>(
     }
 }
 
-/// [`get_chunk`] of several chunks (hash, length), read at once where the store can. Every corrupt
-/// one is discarded before the error.
+/// A chunk's SHA-256, started as it is read back and taken once all are: in a browser the browser's
+/// (WebCrypto, off the wasm thread while the next chunks are read and decoded), else computed here.
+enum Digest {
+    Done([u8; 32]),
+    #[cfg(target_arch = "wasm32")]
+    Pending(js_sys::Promise),
+}
+
+impl Digest {
+    fn start(data: &[u8]) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(p) = crate::web::sha256(data) {
+            return Self::Pending(p);
+        }
+        use sha2::{Digest as _, Sha256};
+        Self::Done(Sha256::digest(data).into())
+    }
+
+    async fn finish(self) -> Result<[u8; 32]> {
+        match self {
+            Self::Done(h) => Ok(h),
+            #[cfg(target_arch = "wasm32")]
+            Self::Pending(p) => crate::web::sha256_result(p).await,
+        }
+    }
+}
+
+/// A chunk as [`get_chunks`] read it back.
+enum ReadBack {
+    /// Not stored.
+    Absent,
+    /// Stored, but it does not decode to its length.
+    Undecodable,
+    /// Its bytes, and their digest started.
+    Decoded(Vec<u8>, Digest),
+}
+
+/// [`get_chunk`] of several chunks (hash, length), every read ahead where the store can
+/// ([`BlobStore::get_each`]), each decoded as it comes and its hash computed meanwhile ([`Digest`]).
+/// Every corrupt one is discarded before the error.
 pub(crate) async fn get_chunks<S: BlobStore>(
     store: &mut S,
     wanted: &[([u8; 32], usize)],
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let keys: Vec<String> = wanted.iter().map(|(h, _)| chunk_key(h)).collect();
+    let mut read: Vec<ReadBack> = wanted.iter().map(|_| ReadBack::Absent).collect();
+    store
+        .get_each(&keys, &mut |i, stored| {
+            read[i] = match stored.map(|s| decode_chunk(&s)) {
+                None => ReadBack::Absent,
+                Some(Ok(d)) if d.len() == wanted[i].1 => {
+                    let digest = Digest::start(&d);
+                    ReadBack::Decoded(d, digest)
+                }
+                Some(_) => ReadBack::Undecodable,
+            };
+            Ok(())
+        })
+        .await?;
     let mut out = Vec::with_capacity(wanted.len());
     let mut corrupt = 0;
-    for ((h, len), stored) in wanted.iter().zip(store.get_many(&keys).await?) {
-        match stored.map(|s| verified(&s, h, *len)) {
-            None => out.push(None),
-            Some(Some(data)) => out.push(Some(data)),
-            Some(None) => {
-                store.discard(&chunk_key(h)).await?;
-                corrupt += 1;
+    for ((h, _), r) in wanted.iter().zip(read) {
+        let data = match r {
+            ReadBack::Absent => {
                 out.push(None);
+                continue;
             }
+            ReadBack::Decoded(d, digest) => (digest.finish().await? == *h).then_some(d),
+            ReadBack::Undecodable => None,
+        };
+        if data.is_none() {
+            store.discard(&chunk_key(h)).await?;
+            corrupt += 1;
         }
+        out.push(data);
     }
     if corrupt > 0 {
         return Err(crate::Error::Io(format!(
