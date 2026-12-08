@@ -32,6 +32,7 @@ How webpod works inside, and the protocols between its parts. English only.
 
 - [Engine ↔ host ABI (rings, block requests)](design/abi.md)
 - [Engine Worker interface and host topology](design/host-engine.md)
+- [Staged boot: the host side before the guest](design/staged-boot.md)
 - [Guest agent protocol](design/agent-protocol.md)
 - [Storage: disks, OPFS layout, images, snapshots](design/storage.md)
 - [Shared /workspace: transport and storage](design/workspace-fs.md)

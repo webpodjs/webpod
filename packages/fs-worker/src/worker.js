@@ -3,12 +3,13 @@
 // (OPFS sync access handles).
 //
 // host -> worker: init, attach (blk by serial, 9p by id; webpod-ws with a client: a host
-//                session), detach (a host session), fs-port, stop
+//                session), detach (a host session), detach-engine (the engine's pumps end; the
+//                next engine attaches again), fs-port, stop
 // The engine's memory (attach's of a disk or a share, snapshot-memory's, restore-memory's) comes with the first of
 // them: the next ones leave it out and use the last one this Worker got. Each would be another
 // SharedArrayBuffer object here, which JavaScriptCore counts at its whole size in this Worker's heap (1.7 GB with a
 // 512 MB pod) and lets it make that much more garbage before it collects: about 5 GB, with one per attach.
-// worker -> host: volumes, ready, detached, stopped, log, error, download
+// worker -> host: volumes, ready, detached, engine-detached, stopped, log, error, download
 // download { bytes }: all this Worker downloaded so far (the image's chunks, a boot snapshot's import, their
 // manifests), at most every 250 ms while it grows: the host times what waits on a download by its progress.
 //
@@ -128,6 +129,8 @@ let restoredSession = null;
 /** restore-memory succeeded in this Worker. */
 let ramResumed = false;
 let attached = 0;
+/** Ends the pumps of the engine's devices (detach-engine: the pod goes on, a cold boot may attach another engine). */
+let engineAbort = new AbortController();
 let stopping = false;
 const pumps = [];
 const broadcasts = [];
@@ -339,10 +342,10 @@ const p9Of = (target, msg, mem) => (target.p9FastView ? mem.keep(target.p9FastVi
 /**
  * Moves batches from the engine's request ring through `handle(batch, tx, mem)` into its reply
  * ring. The batch's requests are views of `mem` (BatchMemory), valid until the next batch, and so
- * are the replies `mem.keep` made. `signal` ends it (a host session's detach); `spinUs`: polls
- * the ring this long before sleeping.
+ * are the replies `mem.keep` made. `signal` ends it (a host session's detach; `engine`: the engine's detach-engine,
+ * whose errors are the Worker's); `spinUs`: polls the ring this long before sleeping.
  */
-async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs = 0 } = {}) {
+async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs = 0, engine = false } = {}) {
   const rx = new RingConsumer(memory, fromEngine);
   const tx = new RingProducer(memory, toEngine);
   const mem = new BatchMemory();
@@ -361,7 +364,7 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
       }
       lastActive = performance.now();
       const replies = await handle(batch, tx, mem);
-      if (!signal) {
+      if (!signal || engine) {
         for (const reply of replies) if (reply) await tx.pushAsync(reply);
         continue;
       }
@@ -369,7 +372,7 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
       for (const reply of replies) while (reply && !tx.tryPush(reply) && !ended()) await waitWritable(tx, reply.length, { signal });
     }
   } catch (e) {
-    if (!stopping) post({ type: "error", message: `${name}: ${e?.message ?? e}`, ...(signal ? { client: name } : {}) });
+    if (!stopping && !(engine && signal?.aborted)) post({ type: "error", message: `${name}: ${e?.message ?? e}`, ...(signal && !engine ? { client: name } : {}) });
   } finally {
     // Nothing writes a detached session's rings again: a wait left on them would keep them.
     releaseWaits(rx);
@@ -1095,7 +1098,7 @@ function onAttach(m) {
       const replies = await Promise.all(batch.map((msg) => p9Of(fs, msg, mem)));
       if (sh.hosts.size) flushShare(sh);
       return replies;
-    }));
+    }, { signal: engineAbort.signal, engine: true }));
     attached++;
     post({ type: "ready", id });
     return;
@@ -1130,18 +1133,30 @@ function onAttach(m) {
           for (const resolve of waiting) resolve();
         }
       }
-    }));
+    }, { signal: engineAbort.signal, engine: true }));
   } else if (id === "webpod-root" || id === "webpod-data") {
     needVolumes(`attach ${id}`);
     const tx = new RingProducer(memory, m.toEngine);
     volumes.setMaxRead(id, tx.maxMessageLen - COMPLETION_HEADER);
     volumes.setEngineMemory(memory);
-    pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch) => volumes.handle(id, batch)));
+    pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch) => volumes.handle(id, batch), { signal: engineAbort.signal, engine: true }));
   } else {
     throw new Error(`attach: unknown device ${id}`);
   }
   attached++;
   post({ type: "ready", ...(m.serial ? { serial: m.serial } : { id }) });
+}
+
+/**
+ * The engine is gone, the pod is not (its page and host processes go on with the workspace and the shares): the
+ * engine's pumps end, the next engine's attach starts new ones on its rings.
+ */
+function onDetachEngine() {
+  engineAbort.abort();
+  engineAbort = new AbortController();
+  attached = 0;
+  guestMounted = false;
+  post({ type: "engine-detached" });
 }
 
 async function onStop() {
@@ -1181,6 +1196,8 @@ self.onmessage = async ({ data: m }) => {
         return await onInit(m);
       case "attach":
         return onAttach(m);
+      case "detach-engine":
+        return onDetachEngine();
       case "detach":
         return await detachHost(String(m.client), m.id).catch((e) => post({ type: "error", client: m.client, message: `detach ${m.client}: ${e?.message ?? e}` }));
       case "fs-port":
