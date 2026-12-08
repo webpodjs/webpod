@@ -18,7 +18,7 @@ import type {
 import { parseSize } from "./units.js";
 import { connectOverPort, fetchOverPort } from "./net/client.js";
 import type { PodSocket } from "./net/client.js";
-import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod } from "./net/preview.js";
+import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod, unexposePort } from "./net/preview.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
 
@@ -31,6 +31,12 @@ export interface PodNet {
    * previews share, or this page's origin).
    */
   expose(port: number, options?: ExposeOptions): Promise<string>;
+  /**
+   * Withdraw the preview of guest port `port` that `expose` gave: its URL, in previews already open too, is answered as
+   * that of a pod that is not exposed (503, `x-webpod-error: pod-not-running`), a WebSocket to the port from a preview
+   * fails; the pod's other ports keep their previews. `expose` serves it again, at the same URL. Again: nothing more.
+   */
+  unexpose(port: number): void;
   /** Raw TCP connection to a guest port. Rejects with ECONNREFUSED if nothing listens. */
   connect(port: number): Promise<PodSocket>;
 }
@@ -268,6 +274,7 @@ export class Pod {
     this.fs = this.#guardFs(backend.fs);
     this.net = {
       expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }),
+      unexpose: (port) => unexposePort(this.id, port),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
         withAsyncIterator(socket.readable);
