@@ -97,6 +97,13 @@ export interface HostExecOptions {
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
   /**
+   * Booted wasi Workers (host-exec's wasi-worker.js) kept ready for the next wasm programs, once one ran (a pod that
+   * runs none boots none): this many for a program's process, and as many for a WASIX program's wasm thread. Each saves
+   * its program a Worker's start and sessions (80 to 100 ms with a pod's guest running). Each idle one counts as 8 MB
+   * of memoryBudgetMB (none is kept when that is taken). Default 1 (with `pool: 0`, 0).
+   */
+  wasiPool?: number;
+  /**
    * Booted Workers kept ready while processes start in a burst: when one started soon after another finds no
    * booted Worker (it waits for one's start, about 200 ms), up to this many are kept for the next few seconds, and the
    * pool goes back to `pool` (the others ended) once none was missed for that long. Each idle Worker counts as 32 MB of memoryBudgetMB. Default
@@ -240,6 +247,8 @@ const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
 const POOL_BURST_MS = 5000;
 /** What an idle booted Worker counts as of memoryBudgetMB while the pool bursts (WebKit: 17-27 MB, Chromium: 10). */
 const IDLE_WORKER_MB = 32;
+/** What an idle booted wasi Worker counts as of memoryBudgetMB (a few MB: no node lib). */
+const IDLE_WASI_MB = 8;
 /** How long after the first Worker's boot host-node.js's chunks are fetched ahead (once the page is idle too). */
 const CHUNKS_AHEAD_MS = 2000;
 const NPM = "/usr/local/lib/node_modules/npm/bin";
@@ -422,6 +431,14 @@ export class HostExecController implements HostExecSide {
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
   readonly #warm: Promise<HostWorker>[] = [];
+  /**
+   * The wasi pools (wasiPool): Workers for a wasm program's process (with its sockets), and for a WASIX program's wasm
+   * thread (none); each fills once one of its kind was taken.
+   */
+  readonly #wasiWarm: Promise<HostWorker>[] = [];
+  readonly #threadWarm: Promise<HostWorker>[] = [];
+  #wasiUsed = false;
+  #threadUsed = false;
   /** The pooled Workers that have booted (a take of one that has not is a miss). */
   readonly #ready = new WeakSet<Promise<HostWorker>>();
   /** The pool's size now: pool, or the burst's after a miss (until #burstTimer). */
@@ -696,9 +713,11 @@ export class HostExecController implements HostExecSide {
     if (on === this.#enabled) return;
     this.#enabled = on;
     void this.#announce();
-    if (on) this.#fill();
-    else
-      for (const p of this.#warm.splice(0))
+    if (on) {
+      this.#fill();
+      this.#fillWasi();
+    } else
+      for (const p of [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)])
         void p.then(
           (w) => this.#retire(w),
           () => {},
@@ -749,7 +768,7 @@ export class HostExecController implements HostExecSide {
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
     this.#burstTimer = null;
     if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
-    const warm = this.#warm.splice(0);
+    const warm = [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)];
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
     await Promise.allSettled(warm.map((p) => p.then((w) => this.#retire(w))));
@@ -1146,6 +1165,44 @@ export class HostExecController implements HostExecSide {
       p.then(() => this.#ready.add(p), () => {});
       this.#warm.push(p);
     }
+  }
+
+  /** The wasi pools (wasiPool), those of a kind taken once, as far as the memory budget leaves room for idle Workers. */
+  #fillWasi(): void {
+    const target = this.#o.wasiPool ?? ((this.#o.pool ?? 1) === 0 ? 0 : 1);
+    const room = () => this.#memBudget - this.#memUsed >= IDLE_WASI_MB * (this.#wasiWarm.length + this.#threadWarm.length + 1);
+    for (const [used, warm, net] of [[this.#wasiUsed, this.#wasiWarm, true], [this.#threadUsed, this.#threadWarm, false]] as const) {
+      while (used && this.#enabled && !this.#disposed && warm.length < target && room()) {
+        const p = this.#boot(this._identity(), undefined, true, net);
+        p.catch(() => {});
+        warm.push(p);
+      }
+    }
+  }
+
+  /**
+   * @internal A booted wasi Worker for a wasm program (`net`: a process, with its sockets) or a WASIX program's wasm thread
+   * (without): from its wasi pool, else a new one (another identity's too); the pool is filled again after.
+   */
+  async _wasiWorker(net = true, identity?: HostIdentity): Promise<HostWorker> {
+    const own = this._identity();
+    if (identity && (identity.uid !== own.uid || identity.gid !== own.gid || (identity.groups ?? []).some((g) => g !== identity.gid))) return this.#boot(identity, undefined, true, net);
+    const warm = net ? this.#wasiWarm : this.#threadWarm;
+    if (net) this.#wasiUsed = true;
+    else this.#threadUsed = true;
+    for (let tries = 0; tries < 3 && warm.length > 0; tries++) {
+      const p = warm.shift()!;
+      this.#fillWasi();
+      try {
+        const w = await p;
+        if (!w.dead) return w;
+      } catch (e) {
+        this.#log("warn", `host-exec: pooled wasi Worker failed: ${(e as Error).message}`);
+      }
+    }
+    const w = await this.#boot(own, undefined, true, net);
+    this.#fillWasi();
+    return w;
   }
 
   /**
@@ -1770,7 +1827,7 @@ export class HostExecController implements HostExecSide {
   async #wasixThread(parent: HostWorker, m: Extract<WorkerToPage, { type: "wasix-thread" }>): Promise<void> {
     let w: HostWorker;
     try {
-      w = await this.#boot(parent.identity, undefined, true);
+      w = await this._wasiWorker(false, parent.identity);
     } catch (e) {
       m.port.postMessage({ type: "error", message: (e as Error).message });
       throw e;
@@ -1864,7 +1921,7 @@ export class HostExecController implements HostExecSide {
     let w: HostWorker;
     try {
       // (a wasi one's process side has the sockets of a WASIX program)
-      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true, true) : await this._worker();
+      w = spec.runner === "wasi" ? await this._wasiWorker() : await this._worker();
     } catch (e) {
       this._release();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });

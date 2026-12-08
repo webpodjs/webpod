@@ -126,6 +126,7 @@ const pod = await Pod.boot({
 | `tree` | `/` 处的 npm 只读树：URL 或 `ArrayBuffer`（默认：Worker 旁边的 `tree.bin`，如果有的话） |
 | `sources` | Node 的 lib，获取一次并由各 Worker 共享（默认：Worker 旁边的 `node-lib.json`） |
 | `pool` | 为后续进程预先启动的 Worker 数（默认 1） |
+| `wasiPool` | 为后续 wasm 程序（wasm 版 git、ripgrep）预先启动的 wasi Worker 数，在第一个 wasm 程序运行之后才开始（从不运行 wasm 程序的 Pod 不会启动任何一个）：程序的进程与 WASIX 程序的 wasm 线程各有一种，使 wasix-lite 程序两者都能取到；每个都为其程序省去一次 Worker 启动（客户机运行时每次 80 至 100 毫秒；宿主进程中的 `git --version`：Chromium 上不预启动时中位数 145 毫秒，1 个时 112 毫秒，2 个时 85 至 98 毫秒）。每个空闲的按 8 MB 计入 `memoryBudgetMB` 的剩余量（默认 1；`pool: 0` 时为 0） |
 | `poolBurst` | 进程接连启动时预先启动的 Worker 数：当一个在上一个进程启动后 5 秒内启动的进程找不到已启动的 Worker（它要等待约 200 毫秒），池会保持这么多个 Worker，直到 5 秒内不再出现这种未命中，然后结束超出 `pool` 的那些；每个空闲 Worker 按 32 MB 计入 `memoryBudgetMB` 的剩余量（默认 3，手机和小型设备上为 2；`pool: 0` 时为 0；0：只使用 `pool`） |
 | `maxProcesses` | 同时运行的宿主进程数；更多的进程需要等待（默认 8，手机和小型设备上为 6） |
 | `maxThreads` | 它们同时运行的 `worker_threads` 线程数；再多一个就会启动失败（默认为 `maxProcesses` 的两倍） |
