@@ -107,7 +107,26 @@ export function globalCommand(script: string, args: string[], env: Record<string
   return null;
 }
 
-export type TopRoute = { runner: "host"; argv: string[]; cwd: string } | { runner: "guest"; reason: string };
+/**
+ * A host route; `tool`: the wpm launcher it runs (`argv` runs it as the node script it is), whose program the controller
+ * starts on host-exec's WASI runner where it can (HostExecController._toolPlan).
+ */
+export type TopRoute = { runner: "host"; argv: string[]; cwd: string; tool?: string } | { runner: "guest"; reason: string };
+
+/**
+ * wpm's launchers the controller knows (HostExecController's tool index), for pod.spawn of a tool's command: what the
+ * directories of PATH have, read ahead, since a spawn is routed at once.
+ */
+export interface ToolIndex {
+  /** Directories of PATH in the workspace or a share -> the commands with a launcher there (wpm's, by its marker). */
+  launchers: Record<string, string[]>;
+  /**
+   * The other directories of PATH (the guest's) -> those of the launchers' commands they have, which come first there. A
+   * directory not listed is not known (the guest not up yet): a command PATH reaches it before a launcher runs in the
+   * guest, as before.
+   */
+  guest: Record<string, string[]>;
+}
 
 export interface RouteContext {
   execPath: string;
@@ -118,9 +137,36 @@ export interface RouteContext {
   shares?: string[];
   /** A host-only pod's (no guest): `sh -c` runs on the host too (hostShellRoute). */
   noGuest?: true;
+  /** The tool index (toolLauncher) and the PATH of a spawn without one of its own (the controller's env's). */
+  tools?: ToolIndex;
+  path?: string;
 }
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+
+/**
+ * The wpm launcher `req.command` names, as the guest's PATH lookup finds it (its own PATH, else ctx.path): a launcher of
+ * the index in the first directory that has the command; null when another program comes first, or a directory before
+ * it is not known.
+ */
+export function toolLauncher(req: BackendSpawnRequest, ctx: RouteContext): string | null {
+  const index = ctx.tools;
+  if (!index) return null;
+  if (req.command.includes("/")) {
+    const at = req.command.lastIndexOf("/"), dir = req.command.slice(0, at) || "/";
+    return req.command.startsWith("/") && index.launchers[dir]?.includes(req.command.slice(at + 1)) ? req.command : null;
+  }
+  for (const dir of (req.env?.PATH ?? ctx.path ?? "").split(":")) {
+    const here = index.launchers[dir];
+    if (here) {
+      if (here.includes(req.command)) return `${dir}/${req.command}`;
+      continue;
+    }
+    const theirs = index.guest[dir];
+    if (!theirs || theirs.includes(req.command)) return null;
+  }
+  return null;
+}
 
 /**
  * Where a process the app starts (`pod.spawn`) runs, once at its start;
@@ -129,7 +175,8 @@ const inside = (path: string, dir: string) => path === dir || path.startsWith(di
 export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopRoute | null {
   const name = req.command.includes("/") ? (req.command === ctx.execPath ? "node" : null) : req.command;
   const prefix = name === null ? undefined : ctx.commands[name];
-  if (prefix === undefined) return null;
+  const tool = prefix === undefined ? toolLauncher(req, ctx) : null;
+  if (prefix === undefined && !tool) return null;
   const guest = (reason: string): TopRoute => ({ runner: "guest", reason });
   const mode = req.env?.WEBPOD_NODE;
   if (mode === "guest") return guest("WEBPOD_NODE=guest");
@@ -140,9 +187,11 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   // node's own options come before the script (or -e / -p); npm's argv has none of node's, NODE_OPTIONS may.
   const option = guestNodeOption(name === "node" ? req.args : [], req.env?.NODE_OPTIONS);
   if (option) return guest(option);
-  const global = prefix.length > 0 ? globalCommand(prefix[0]!, req.args, req.env) : null;
+  // (a launcher is a node script: what the guest's node shim would run on the host)
+  if (tool) return { runner: "host", argv: [ctx.execPath, tool, ...req.args], cwd, tool };
+  const global = prefix!.length > 0 ? globalCommand(prefix![0]!, req.args, req.env) : null;
   if (global) return guest(global);
-  return { runner: "host", argv: [ctx.execPath, ...prefix, ...req.args], cwd };
+  return { runner: "host", argv: [ctx.execPath, ...prefix!, ...req.args], cwd };
 }
 
 /**

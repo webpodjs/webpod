@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
-import { globalCommand, routeTopLevel } from "../dist/host-exec/route.js";
+import { globalCommand, routeTopLevel, toolLauncher } from "../dist/host-exec/route.js";
 import { HOST_ASSETS, HOST_CHUNKS } from "../dist/host-exec/protocol.js";
 import { PipeReader, PipeWriter, createPipe } from "../dist/host-exec/pipe.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
@@ -1595,4 +1595,110 @@ test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
     await pod.dispose();
     assert.equal(idle, o.pool, JSON.stringify(o));
   }
+});
+
+// ---- pod.spawn of a wpm tool: its launcher's program on host-exec's WASI runner ----
+const RG_DIR = "/root/.webpod/pkgs/@webpodjs/tool-ripgrep@15.1.0-wp.1";
+const launcher = (rel, command) => "#!/usr/bin/env node\n// webpod:tool " + rel + " " + command + "\nrequire(\"/usr/local/lib/node_modules/@webpodjs/wpm/lib/run.cjs\")(__filename, " + JSON.stringify(command) + ");\n";
+async function toolPod({ manifest = {}, guestFiles = [], hostExec = {} } = {}) {
+  const be = backend();
+  const share = (prefix, id) => ({ prefix, open: async (client) => ({ client: `${client}@${id}`, memory: new SharedArrayBuffer(64), req: 0, rep: 0, close: () => {} }) });
+  be.hostSessions.shares = [share("/root", "webpod-home"), share("/tmp", "webpod-tmp")];
+  const fs = be.fs;
+  for (const d of ["/workspace", "/root/.webpod/bin", RG_DIR, "/usr/bin"]) await fs.mkdir(d, { recursive: true });
+  await fs.writeFile("/root/.webpod/bin/rg", launcher("../pkgs/@webpodjs/tool-ripgrep@15.1.0-wp.1", "rg"), { mode: 0o755 });
+  await fs.writeFile("/root/.webpod/bin/notes.txt", "not a launcher");
+  const rg = { wasm: "rg.wasm", cwd: "argv", env: { MOCK_ACTIONS: JSON.stringify([["wasiInfo"], ["start"]]) }, ...manifest };
+  await fs.writeFile(RG_DIR + "/package.json", JSON.stringify({ name: "@webpodjs/tool-ripgrep", version: "15.1.0-wp.1", webpod: { abi: "wasip1", commands: { rg } } }));
+  await fs.writeFile("/workspace/a.txt", "x");
+  for (const f of guestFiles) await fs.writeFile(f, "#!/bin/sh\n", { mode: 0o755 });
+  const workers = hostWorkers(), urls = [];
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "https://hx.test/host-exec/worker.js", createWorker: (u) => (urls.push(u), workers.create()), preflight: ok, pool: 0, ...hostExec } });
+  await pod.hostExec._indexTools();
+  return { pod, be, workers, urls };
+}
+
+test("pod.spawn of a wpm tool's command: its program on the WASI runner, as its launcher's plan says (argv, cwd, env, module)", async () => {
+  const { pod, urls } = await toolPod();
+  const p = pod.spawn("rg", ["-n", "x", "a.txt", "missing.txt"], { cwd: "/workspace" });
+  assert.equal(p.runner, "host");
+  const out = [];
+  for await (const c of p.stdout) out.push(new TextDecoder().decode(c));
+  const [info, start] = out.join("").trim().split("\n").map((l) => JSON.parse(l));
+  // (no node lib; sockets where the backend has a net Worker's, as a wasm child's)
+  assert.deepEqual(info, { wasm: RG_DIR + "/rg.wasm", wasi: null, sources: false, net: false });
+  // The plan's argv (cwd "argv": the paths of existing files made absolute), the spawn's cwd, PWD.
+  assert.deepEqual(start.argv, ["rg", "-n", "x", "/workspace/a.txt", "missing.txt"]);
+  assert.equal(start.cwd, "/workspace");
+  assert.equal(start.env.PWD, "/workspace");
+  assert.equal(start.env.HOME, "/root");
+  assert.deepEqual(urls, ["https://hx.test/host-exec/wasi-worker.js"]);
+  assert.equal((await p.exit).code, 0);
+  await pod.dispose();
+});
+
+test("pod.spawn of a tool: what the plan cannot run on the WASI runner runs its launcher on host node", async () => {
+  const node = [["start"]];
+  const argvOf = async (pod, args = ["x"], env = {}) => {
+    const r = await pod.exec("rg", args, { cwd: "/workspace", env: { MOCK_ACTIONS: JSON.stringify(node), ...env } });
+    return JSON.parse(r.stdout).argv;
+  };
+  const viaNode = ["/usr/local/bin/node", "/root/.webpod/bin/rg", "x"];
+  // A need the runner has not, an argument the manifest sends to the guest, a node program, a package not installed
+  // (its runner downloads it), WEBPOD_WASI=0.
+  for (const manifest of [{ needs: { jspi: true } }, { guest: ["x"] }, { abi: "node", main: "main.js" }]) {
+    const { pod } = await toolPod({ manifest });
+    assert.deepEqual(await argvOf(pod), viaNode, JSON.stringify(manifest));
+    await pod.dispose();
+  }
+  const { pod, be } = await toolPod();
+  assert.deepEqual(await argvOf(pod, ["x"], { WEBPOD_WASI: "0" }), viaNode);
+  await be.fs.rm(RG_DIR, { recursive: true });
+  assert.deepEqual(await argvOf(pod), viaNode);
+  await pod.dispose();
+});
+
+test("pod.spawn of a tool: PATH as the guest's lookup (a program before the launcher, a directory not known), pins, the index", async () => {
+  const { pod, be } = await toolPod({ guestFiles: ["/usr/bin/rg"] });
+  // The default PATH has /root/.webpod/bin before /usr/bin; another PATH may not.
+  assert.equal(pod.spawn("rg", [], { cwd: "/workspace" }).runner, "host");
+  assert.equal(pod.spawn("rg", [], { cwd: "/workspace", env: { PATH: "/usr/bin:/root/.webpod/bin" } }).runner, "guest");
+  assert.equal(pod.spawn("rg", [], { cwd: "/workspace", env: { PATH: "/opt/other:/root/.webpod/bin" } }).runner, "guest");
+  assert.equal(pod.spawn("/root/.webpod/bin/rg", [], { cwd: "/workspace" }).runner, "host");
+  assert.equal(pod.spawn("notes.txt", [], { cwd: "/workspace" }).runner, "guest");
+  // What runs a node program in the guest runs a launcher there too.
+  assert.equal(pod.spawn("rg", [], { cwd: "/workspace", env: { WEBPOD_NODE: "guest" } }).runner, "guest");
+  assert.equal(pod.spawn("rg", [], { cwd: "/etc" }).runner, "guest");
+  assert.equal(pod.spawn("rg", [], { cwd: "/workspace", pty: true }).runner, "guest");
+  // A launcher written later: once the index is read again (a process's end, pod.tools' changes).
+  assert.equal(pod.spawn("jq", [], { cwd: "/workspace" }).runner, "guest");
+  await be.fs.writeFile("/root/.webpod/bin/jq", launcher("../pkgs/@webpodjs/tool-jq@1.8.1-wp.1", "jq"), { mode: 0o755 });
+  await pod.hostExec._indexTools();
+  assert.equal(pod.spawn("jq", [], { cwd: "/workspace" }).runner, "host");
+  // The project's .webpod/tools.json pins another version: that one's module.
+  const other = RG_DIR.replace("15.1.0-wp.1", "14.1.1-wp.2");
+  await be.fs.mkdir(other, { recursive: true });
+  await be.fs.writeFile(other + "/package.json", JSON.stringify({ name: "@webpodjs/tool-ripgrep", version: "14.1.1-wp.2", webpod: { abi: "wasip1", commands: { rg: { wasm: "bin/rg.wasm", env: { MOCK_ACTIONS: JSON.stringify([["wasiInfo"]]) } } } } }));
+  await be.fs.mkdir("/workspace/app", { recursive: true });
+  await be.fs.mkdir("/workspace/.webpod", { recursive: true });
+  await be.fs.writeFile("/workspace/.webpod/tools.json", JSON.stringify({ tools: { rg: "14.1.1-wp.2" } }));
+  const r = await pod.exec("rg", [], { cwd: "/workspace/app" });
+  assert.equal(JSON.parse(r.stdout).wasm, other + "/bin/rg.wasm");
+  await pod.dispose();
+});
+
+test("toolLauncher: the first directory of PATH with the command, a launcher there; a guest's or an unknown one first: none", () => {
+  const tools = { launchers: { "/root/.webpod/bin": ["rg"], "/root/.webpod/bin-low": ["ls", "rg2"] }, guest: { "/usr/bin": ["ls"], "/bin": [] } };
+  const ctx = { execPath: "/usr/local/bin/node", commands: {}, workspace: "/workspace", shares: ["/root"], tools, path: "/root/.webpod/bin:/usr/bin:/bin:/root/.webpod/bin-low" };
+  const at = (command, PATH) => toolLauncher({ command, args: [], ...(PATH ? { env: { PATH } } : {}) }, ctx);
+  assert.equal(at("rg"), "/root/.webpod/bin/rg");
+  assert.equal(at("rg2"), "/root/.webpod/bin-low/rg2");
+  assert.equal(at("ls"), null);
+  assert.equal(at("cat"), null);
+  assert.equal(at("rg", "/opt:/root/.webpod/bin"), null);
+  assert.equal(at("/root/.webpod/bin/rg"), "/root/.webpod/bin/rg");
+  assert.equal(at("./rg"), null);
+  assert.deepEqual(routeTopLevel({ command: "rg", args: ["x"], cwd: "/workspace" }, ctx), { runner: "host", argv: ["/usr/local/bin/node", "/root/.webpod/bin/rg", "x"], cwd: "/workspace", tool: "/root/.webpod/bin/rg" });
+  assert.deepEqual(routeTopLevel({ command: "rg", args: [], cwd: "/workspace", user: "u" }, ctx), { runner: "guest", reason: "user" });
+  assert.equal(routeTopLevel({ command: "rg", args: [] }, { ...ctx, tools: undefined }), null);
 });

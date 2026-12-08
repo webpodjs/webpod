@@ -64,7 +64,7 @@ Routing at the start (`routeTopLevel` and host-exec's `spawn-route.js`) is uncha
 |---|---|---|
 | `pod.spawn` of `node`, `npm`, `npx` | host | host |
 | `pod.spawn("sh", ["-c", script])` | guest | host shell subset (`host-sh.js`'s runner, a host node process, as a host process's `sh -c` child is now), however many of its commands are not host programs (the "more in the guest than on the host" rule is off); such a command exits 127 (`sh: <cmd>: not found`); a script outside the subset is `UNSUPPORTED` (next rows) |
-| `pod.spawn` of a wasm program or a tool launcher | guest (its launcher) | not yet: `UNSUPPORTED` until the app's spawns of wasm programs are routed to the host (planned for full pods too); a host process's wasm children run as wasi processes |
+| `pod.spawn` of a tool's command (a wpm launcher on `PATH`) | host: its program on the WASI runner, else its launcher as host node (`docs/host-exec.md`, "From the app"); guest without host mode | host, the same; a host process's wasm children run as wasi processes |
 | `pod.spawn` of anything else (`git` without a wasm build, `ls`, `/bin/sh` interactive) | guest | `exit` rejects with `UNSUPPORTED`: `<cmd> needs the guest (this pod has none: guest: false)` |
 | Start-time fallbacks: `pty`, `user`, a cwd outside the mounts, `--inspect*` and the other node options host mode does not run, `WEBPOD_NODE=guest`, `npm -g` | guest (`fallback` event) | `exit` rejects with `UNSUPPORTED` and the same reason; no `fallback` event |
 | Run-time fallback (a native addon without a wasm build, an API not there) | rerun in the guest if nothing visible happened, else exit 70 | always exit 70 with `webpod: <reason>; this program needs the guest, which this pod does not have` |
