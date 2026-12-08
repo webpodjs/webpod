@@ -1100,6 +1100,29 @@ test("SIGPIPE to a node host process does nothing, as node ignores it", async ()
   await pod.dispose();
 });
 
+test("the app's host process gets the signals it has handlers for (p.kill(), another process's kill); any other, and SIGKILL, end it", async () => {
+  const { pod } = await boot({ pool: 0 });
+  try {
+    // Its handlers are known once the output it wrote after them came (a Worker's messages come in order).
+    const p = pod.spawn("node", js(["signals", [2, 15]], ["out", 1, "ready\n"], ["await"], ["await"], ["exit", 7]));
+    const lines = await outputLines(p, 1);
+    assert.deepEqual(lines.got, ["ready"]);
+    await p.kill("SIGINT");
+    await pod.exec("node", js(["killPid", await p.pid, 15]));
+    // Each to its handler; it exits when it likes, as natively.
+    assert.deepEqual((await lines.rest()).map((l) => JSON.parse(l)), [{ type: "signal", signal: 2 }, { type: "signal", signal: 15 }]);
+    assert.deepEqual(await p.exit, { code: 7, signal: null });
+    for (const sig of ["SIGINT", "SIGKILL"]) {
+      const q = pod.spawn("node", js(["signals", [15, 9]], ["out", 1, "ready\n"], ["hang"]));
+      await outputLines(q, 1);
+      await q.kill(sig);
+      assert.deepEqual(await q.exit, { code: null, signal: sig });
+    }
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("a child killed before its Worker was up: kill(pid, 0) is ESRCH after its parent's kill; another's kill tells its parent", async () => {
   const { pod } = await boot({ pool: 0 });
   const hang = ["node", "-e", JSON.stringify([["hang"]])];
@@ -1784,6 +1807,30 @@ test("wasiPool: once a wasm program ran, booted wasi Workers are kept for the ne
 
 // ---- pod.spawn of a wpm tool: its launcher's program on host-exec's WASI runner ----
 const RG_DIR = "/root/.webpod/pkgs/@webpodjs/tool-ripgrep@15.1.0-wp.1";
+/** The first n lines of p's stdout; rest(): the lines after them, until it ends. */
+async function outputLines(p, n) {
+  const reader = p.stdout.getReader(), td = new TextDecoder();
+  let text = "";
+  while (text.split("\n").length <= n) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += td.decode(value);
+  }
+  const all = text.split("\n");
+  return {
+    got: all.slice(0, n),
+    async rest() {
+      let more = all.slice(n).join("\n");
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        more += td.decode(value);
+      }
+      return more.split("\n").filter(Boolean);
+    },
+  };
+}
+
 const launcher = (rel, command) => "#!/usr/bin/env node\n// webpod:tool " + rel + " " + command + "\nrequire(\"/usr/local/lib/node_modules/@webpodjs/wpm/lib/run.cjs\")(__filename, " + JSON.stringify(command) + ");\n";
 async function toolPod({ manifest = {}, guestFiles = [], hostExec = {} } = {}) {
   const be = backend();
@@ -1820,6 +1867,21 @@ test("pod.spawn of a wpm tool's command: its program on the WASI runner, as its 
   assert.deepEqual(urls, ["https://hx.test/host-exec/wasi-worker.js"]);
   assert.equal((await p.exit).code, 0);
   await pod.dispose();
+});
+
+test("pod.spawn of a tool: p.kill()'s signal goes to its program when it has a handler for it (a WASIX program's callback)", async () => {
+  // (as git's: its handler removes what a clone it did not finish left, then raises the signal again)
+  const actions = [["signals", [1, 2, 15]], ["out", 1, "ready\n"], ["await"], ["exit", 143]];
+  const { pod } = await toolPod({ manifest: { env: { MOCK_ACTIONS: JSON.stringify(actions) } } });
+  try {
+    const p = pod.spawn("rg", ["x"], { cwd: "/workspace" });
+    const lines = await outputLines(p, 1);
+    await p.kill("SIGTERM");
+    assert.deepEqual((await lines.rest()).map((l) => JSON.parse(l)), [{ type: "signal", signal: 15 }]);
+    assert.deepEqual(await p.exit, { code: 143, signal: null });
+  } finally {
+    await pod.dispose();
+  }
 });
 
 test("pod.spawn of a tool: what the plan cannot run on the WASI runner runs its launcher on host node", async () => {

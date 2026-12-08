@@ -295,6 +295,7 @@ const te = new TextEncoder();
 
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
 const SIGPIPE = 13;
+const SIGKILL = 9;
 
 /** A booted node Worker with its 9P sessions. */
 export interface HostWorker {
@@ -2841,8 +2842,8 @@ class HostProcess implements BackendProcess {
       abort: () => this.#closeStdin(),
     });
     this.exit = new Promise((r) => (this.#resolveExit = r));
-    // (another process's SIGPIPE does nothing to it: node ignores it)
-    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => signum === SIGPIPE });
+    // (another process's signal: to its handler, as kill() gives it; SIGPIPE does nothing to it: node ignores it)
+    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE });
     void this.#start({ ...DEFAULT_ENV, ...o.env, ...req.env }, cwd);
   }
 
@@ -2988,10 +2989,19 @@ class HostProcess implements BackendProcess {
   async kill(signal: Signal = "SIGTERM"): Promise<void> {
     if (this.#state === "done") return;
     if (this.#state === "guest" && this.#guest) return this.#guest.kill(signal);
-    // Worker processes take the default action of every signal: node's of SIGPIPE is to ignore
-    // it.
-    if ((signal as string) === "SIGPIPE") return;
+    // A signal its program has a handler for goes to the handler, which may end it or not (as natively); any other
+    // takes its default action, the end, but SIGPIPE, which node ignores.
+    if (this.#signal(SIGNAL_NUMBERS[signal] ?? 0) || (signal as string) === "SIGPIPE") return;
     this.#finish({ code: null, signal });
+  }
+
+  /** A signal to the program's handler, as a host process's child gets it: false when it has none for it (or no Worker yet). */
+  #signal(signum: number): boolean {
+    const w = this.#worker;
+    if (this.#state !== "running" || !w || w.dead || signum === SIGKILL || !w.handled?.has(signum)) return false;
+    markSignal(w.sigWord, signum);
+    w.w.postMessage({ type: "signal", signal: signum });
+    return true;
   }
 
   async resize(): Promise<void> {
