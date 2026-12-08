@@ -97,6 +97,10 @@ parentPort.on("message", async (msg) => {
     writeFileSync(`${SNAP_DIR}/${msg.name}.ram`, ram);
     const { ram: _r, deviceState: _d, ...info } = snaps.get(msg.name);
     post({ type: "snapshot-memory", info });
+  } else if (msg.type === "boot-snapshot-ready") {
+    // workerData.bootReady: the key a complete import left (a later boot's).
+    post({ type: "log", level: "info", text: `fs boot-snapshot-ready ${msg.name} key=${msg.key?.split("\n")[0]}` });
+    post({ type: "boot-snapshot-ready", ready: workerData?.bootReady === true && existsSync(`${SNAP_DIR}/${msg.name}.json`) });
   } else if (msg.type === "fetch-boot-snapshot") {
     // A published boot snapshot: the memory snapshot workerData.bootFrom stands in for it.
     post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}` });

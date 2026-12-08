@@ -321,6 +321,8 @@ function withLastStep(e: unknown, host: PodHost): unknown {
 type BootEngineOptions = EngineOptions & { kernelCmdline?: string };
 
 interface PublishedBoot {
+  /** Its boot.json as published: what a complete import of it in the pod's store is kept under (boot-snapshot-ready). */
+  key: string;
   memoryBytes?: number;
   cpus?: number;
   kernelCmdline?: string;
@@ -333,9 +335,10 @@ async function loadPublishedBoot(url: string, onLog?: (level: string, text: stri
   try {
     const res = await fetch(`${url}boot.json`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const boot = ((await res.json()) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string; devices?: { class?: string; id?: string }[] } }).boot ?? {};
+    const key = await res.text();
+    const boot = (JSON.parse(key) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string; devices?: { class?: string; id?: string }[] } }).boot ?? {};
     const hostShares = Array.isArray(boot.devices) ? boot.devices.filter((d) => d?.class === "9p" && d.id !== "webpod-ws").map((d) => String(d.id)) : undefined;
-    return { memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline, ...(hostShares ? { hostShares } : {}) };
+    return { key: `${url}\n${key}`, memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline, ...(hostShares ? { hostShares } : {}) };
   } catch (e) {
     onLog?.("warn", `boot snapshot ${url}: ${(e as Error).message}; booting without it`);
     return undefined;
@@ -542,11 +545,18 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       const bootFs = fs;
       // Imported while the engine starts (it takes longer); the devices attach once it is done.
       const imported = (async () => {
-        // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s).
-        const r = await bootFs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000 });
-        options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
+        // Complete in the pod's store already (a later boot, bootSnapshotResume "always"): no import, which would read
+        // its whole RAM back before the devices attach; prefetch-memory reads it while they do.
+        if (!fs?.dataFresh && (await bootSnapshotReady(bootFs, published.key))) mark("boot snapshot in the store");
+        else {
+          // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s).
+          const r = await bootFs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT, key: published.key }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000 });
+          options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
+          mark("boot snapshot imported");
+        }
         // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach.
         await bootFs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
+        mark("data disk restored");
       })();
       imported.catch(() => {}); // fails the boot that waits for it
       try {
@@ -823,6 +833,21 @@ function hostSessionsOf(fs: FsWorkerAttachment, hostShares: { id: string; mountP
     held: () => fs.ephemeral?.workspace !== "shared",
     onHeld: (listener: () => void) => fs.onWorkspaceHeld?.(listener) ?? (() => {}),
   };
+}
+
+/** How long a boot waits for the FS Worker's boot-snapshot-ready (an older one does not answer it): then it imports. */
+const BOOT_READY_MS = 2000;
+
+/** Whether the boot snapshot of `key` is complete in the FS Worker's store (it said so after an import of it). */
+async function bootSnapshotReady(fs: FsWorkerAttachment, key: string): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), BOOT_READY_MS)));
+  try {
+    const asked = fs.worker.request({ type: "boot-snapshot-ready", name: BOOT_SNAPSHOT, key }, (m) => m.type === "boot-snapshot-ready").then((m) => m.ready === true, () => false);
+    return await Promise.race([asked, late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** What the engine stage takes from the devices stage. */

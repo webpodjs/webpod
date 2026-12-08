@@ -86,7 +86,14 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // workspaceSession: the guest's 9P session came back with
                                          // them, so /workspace stays mounted as it was, else the
                                          // host mounts it again)
-{ type: "fetch-boot-snapshot", url, name } // -> { type: "boot-snapshot", info, fetchedBytes }: imports a
+{ type: "boot-snapshot-ready", name, key } // -> { type: "boot-snapshot-ready", ready }: whether the boot
+                                         // snapshot of key (the host's: its boot.json) is complete in the
+                                         // store, so that a later boot restores it without importing it
+                                         // again (which reads its whole RAM back): an import of it that
+                                         // downloaded nothing, or whose RAM was stored since, said so
+                                         // (webpod-pods/<pod>/boot-snapshot.key; cleared when an import
+                                         // starts, a restore of it fails, or it is deleted)
+{ type: "fetch-boot-snapshot", url, name, key? } // -> { type: "boot-snapshot", info, fetchedBytes }: imports a
                                          // published boot snapshot (`webpod-build snapshot` output at url)
                                          // as snapshot name; downloads only the chunks the store lacks
                                          // (its RAM, downloaded or read back from the store, stays in
