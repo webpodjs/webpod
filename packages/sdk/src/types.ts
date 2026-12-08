@@ -307,6 +307,13 @@ export interface BootOptions {
    * waits for it (`pod.ready.guest`, `pod.guestState`). The same for a backend without stages.
    */
   waitFor?: "host" | "guest";
+  /**
+   * `false`: a host-only pod (docs/design/host-only.md): no engine and no guest, host processes only (node, npm, npx,
+   * `sh -c` of the host shell's subset, wasm programs) on the FS Worker's workspace and host shares and the net Worker.
+   * Needs `hostExec.node` and `engine.fs` (with a workspace, its init without an image); `engine.net` for networking.
+   * What needs the guest fails at once with `UNSUPPORTED`. Default true.
+   */
+  guest?: boolean;
 }
 
 export interface PodConfig {
@@ -317,4 +324,6 @@ export interface PodConfig {
   mode: IsolationMode;
   /** Values the caller left to their defaults (an engine boot snapshot may supply them). */
   defaults?: { memory?: boolean; cpus?: boolean };
+  /** false: a host-only pod (BootOptions.guest). */
+  guest?: false;
 }

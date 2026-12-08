@@ -11,7 +11,7 @@ import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
 import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner } from "../host-exec/controller.js";
-import { type RouteContext, routeTopLevel } from "../host-exec/route.js";
+import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
 
 /** What `pod.backend` is for a pod in an execution origin. */
@@ -122,6 +122,7 @@ class RemoteHostExec implements HostExecSide {
   runnerOf(req: BackendSpawnRequest): HostRunner {
     const { route } = this.#state;
     if (!this.#state.enabled || !route) return "guest";
+    if (route.noGuest && hostShellRoute(req, route) && !("reason" in hostShellRoute(req, route)!)) return "host";
     return routeTopLevel(req, route)?.runner === "host" ? "host" : "guest";
   }
 

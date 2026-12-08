@@ -61,6 +61,26 @@ fn inbound(
 }
 
 #[test]
+fn without_a_guest_a_port_nobody_listens_on_is_refused_at_once() {
+    let cfg = NetConfig {
+        guest: false,
+        ..NetConfig::default()
+    };
+    let mut h = Harness::with_config(cfg, Router::default());
+    let id = h.stack.inbound_connect(3000);
+    assert_eq!(h.stack.inbound_events(), vec![InboundEvent::Reset(id)]);
+    // A host process's port is still joined to it.
+    assert_eq!(h.stack.host_listen(5173), Ok(5173));
+    let id = h.stack.inbound_connect(5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let mut iev = Vec::new();
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Connected(id))
+    });
+}
+
+#[test]
 fn page_connections_reach_the_host_listener() {
     let mut h = Harness::new(Router::default());
     assert_eq!(h.stack.host_listen(5173), Ok(5173));

@@ -15,8 +15,13 @@ import { type WorkspaceFs, createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
 export interface EngineOptions {
-  /** URL of the engine build's manifest (docs/design/host-engine.md §2). */
-  manifestUrl: string;
+  /** URL of the engine build's manifest (docs/design/host-engine.md §2). Required unless `guest` is false. */
+  manifestUrl?: string;
+  /**
+   * false: a host-only pod (docs/design/host-only.md): the devices stage only, no engine and no guest; what needs the
+   * guest fails at once with UNSUPPORTED. The FS Worker then serves no disks (its init without an image).
+   */
+  guest?: false;
   cmdline?: string;
   /** E.g. `netWorker(url)`; when it can take page connections (`openPort`), `backend.net` exposes it. */
   net?: NetAttachment & Partial<NetPortSink> & {
@@ -330,13 +335,19 @@ async function loadPublishedBoot(url: string, onLog?: (level: string, text: stri
 }
 
 /** Where a staged backend's guest is (docs/design/staged-boot.md). */
-export type GuestState = "booting" | "ready" | "failed";
+/** "none": a host-only pod's (EngineOptions.guest false). */
+export type GuestState = "booting" | "ready" | "failed" | "none";
+
+/** What a host-only pod's calls that need the guest fail with. */
+export const NO_GUEST = "this pod has no guest (guest: false)";
 
 /**
  * An engine backend handed out after its devices stage (docs/design/staged-boot.md): the FS Worker, the net Worker,
  * the workspace and the host sessions serve at once; what needs the guest waits for it (`guest`).
  */
-export interface StagedEngineBackend extends Omit<EngineBackend, "bootedFrom"> {
+export interface StagedEngineBackend extends Omit<EngineBackend, "bootedFrom" | "console"> {
+  /** The guest console; none in a host-only pod. */
+  readonly console?: ByteChannel;
   /** Resolves once the guest is up (its listeners, onGuest, done first); rejects with why it is not. */
   readonly guest: Promise<void>;
   readonly guestState: GuestState;
@@ -369,6 +380,8 @@ const EARLY_CHANGES = 10000;
  */
 export async function startEngineBackend(config: PodConfig, engineOptions: EngineOptions): Promise<StagedEngineBackend> {
   let options: BootEngineOptions = engineOptions;
+  const noGuest = options.guest === false;
+  if (!noGuest && !options.manifestUrl) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine.manifestUrl");
   const timeline = { t0: performance.now(), events: [] as BootEvent[] };
   const mark = (event: string) => {
     timeline.events.push({ at: Math.round(performance.now() - timeline.t0), event });
@@ -376,12 +389,12 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   };
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
-  const bootUrl = options.bootSnapshot && !options.snapshot ? (options.bootSnapshot.endsWith("/") ? options.bootSnapshot : `${options.bootSnapshot}/`) : undefined;
+  const bootUrl = !noGuest && options.bootSnapshot && !options.snapshot ? (options.bootSnapshot.endsWith("/") ? options.bootSnapshot : `${options.bootSnapshot}/`) : undefined;
   // The FS Worker opens its volumes while boot.json loads; the engine waits for it (its machine).
   const opening = typeof options.fs === "function" ? options.fs() : undefined;
   opening?.catch(() => {}); // reported below
   // The net Worker's stack starts meanwhile too (host sockets, the CA): the pod's from now on.
-  const netStarted = options.net?.start?.();
+  const netStarted = options.net?.start?.(noGuest ? { guest: false } : undefined);
   netStarted?.catch(() => {}); // reported below
   const published = bootUrl ? await loadPublishedBoot(bootUrl, options.onLog) : undefined;
   if (published) {
@@ -392,8 +405,8 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   }
   const tbSize = options.tbSize ?? (constrainedDevice() ? 128 : 256);
   const prepare = (): Promise<PreparedEngine> | undefined => {
-    if (options.prepare === false) return undefined;
-    const p = PodHost.prepare({ manifestUrl: options.manifestUrl, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest });
+    if (options.prepare === false || noGuest) return undefined;
+    const p = PodHost.prepare({ manifestUrl: options.manifestUrl!, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest });
     p.catch(() => {}); // reported by the boot that awaits it
     return p;
   };
@@ -422,7 +435,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
 
   // The guest's parts, once it is up.
   let agent: AgentBackend | null = null;
-  let guestState: GuestState = "booting";
+  let guestState: GuestState = noGuest ? "none" : "booting";
   let disposed = false;
   let engine: PodHost | null = null;
   let bootedFrom: "cold" | "snapshot" | null = null;
@@ -438,6 +451,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   const withGuest = async (): Promise<AgentBackend> => {
     if (agent) return agent;
     if (disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
+    if (noGuest) throw new WebPodError("UNSUPPORTED", NO_GUEST);
     return agentReady;
   };
 
@@ -469,7 +483,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   for (const s of fs?.shares ?? []) {
     for (const p of s.mountPoint ? (s.localPaths ?? []) : []) mounts[`${s.mountPoint}/${p}`] = null;
   }
-  const podFs = createFsRouter(deferredFs(() => withGuest().then((a) => a.fs)), mounts);
+  const podFs = createFsRouter(noGuest ? noGuestRoot(Object.keys(mounts)) : deferredFs(() => withGuest().then((a) => a.fs)), mounts);
   const hostShares = options.hostShares === true ? (fs?.hostShares ?? []) : [];
   const podCa = (async () => ((await options.net?.caCertificate?.()) || ""))();
   podCa.catch(() => {});
@@ -500,8 +514,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
 
   mark("host ready");
 
-  // The engine stage, in the background.
+  // The engine stage, in the background (none in a host-only pod).
   const engineStage = (async (): Promise<GuestUp> => {
+    if (noGuest) throw new WebPodError("UNSUPPORTED", NO_GUEST);
     const devices: StageDevices = { fs, mounts: {}, workspaceFs, onEngine, timeline, isDisposed: () => disposed };
     // The site's storage did not answer the FS Worker, which went on in memory: no snapshots there.
     const stalled = fs?.ephemeral?.data === "stalled" || fs?.ephemeral?.workspace === "stalled";
@@ -578,9 +593,11 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       await Promise.all([...guestListeners].map(async (l) => l()));
     },
     (e) => {
-      guestState = "failed";
       const error = disposed ? new WebPodError("DISPOSED", "pod has been disposed") : e;
       rejectGuest(error);
+      // A host-only pod: no engine ever ran, none exits.
+      if (noGuest) throw error;
+      guestState = "failed";
       resolveExit({ reason: "error", message: (e as Error)?.message ?? String(e) });
       throw error;
     },
@@ -609,6 +626,8 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   const snapshots: PodSnapshots | null = snapshotFs
     ? {
         async take(name, meta) {
+          // A host-only pod: no data disk to freeze, the FS Worker's volumes (the workspace, the home share) only.
+          if (noGuest) return snapshotFs.snapshots.take(name, meta);
           const ready = await withGuest();
           // The agent restarting meanwhile: its next process thaws the data disk, the snapshot may be torn.
           let restarted = false;
@@ -670,7 +689,10 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       return caInstalled;
     },
     fs: podFs,
-    spawn: (req) => (agent ? agent.spawn(req) : deferredProcess(withGuest().then((a) => a.spawn(req)))),
+    spawn: (req) =>
+      agent
+        ? agent.spawn(req)
+        : deferredProcess(noGuest ? Promise.reject(new WebPodError("UNSUPPORTED", `${req.command}${req.pty ? " with a pty" : ""} needs the guest; ${NO_GUEST}`)) : withGuest().then((a) => a.spawn(req))),
     hostSessions: fs?.workspaceMount
       ? hostSessionsOf(fs, hostShares)
       : null,
@@ -753,7 +775,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     get host() {
       return engineNow();
     },
-    console: { readable: consoleOut.readable, writable: consoleIn.writable },
+    ...(noGuest ? {} : { console: { readable: consoleOut.readable, writable: consoleIn.writable } }),
     exited,
     get timeline() {
       return timeline.events;
@@ -806,6 +828,68 @@ interface GuestUp {
   caInstalled: Promise<void> | null;
   /** The FS Worker restored the guest's 9P session with a memory snapshot: its mounts (and watchers) stayed. */
   workspaceSession: boolean;
+}
+
+/**
+ * A host-only pod's file system outside its mounts: nothing there (ENOENT), nothing can be made (EROFS); `/` lists
+ * the mount points' first components.
+ */
+function noGuestRoot(mountPoints: string[]): PodFs {
+  const tops = [...new Set(mountPoints.map((m) => m.split("/")[1]).filter((n): n is string => !!n))].sort();
+  const absent = (path: string) => new WebPodError("ENOENT", `${path}: no such file or directory (${NO_GUEST}: only ${mountPoints.join(", ")})`);
+  const readOnly = (path: string) => new WebPodError("EROFS", `${path}: read-only file system (${NO_GUEST}: only ${mountPoints.join(", ")})`);
+  const isRoot = (path: string) => path.replace(/\/+$/, "") === "";
+  const rootStat = { type: "dir" as const, size: 0, mode: 0o40755, mtime: 0 };
+  return {
+    readFile: (async (path: string) => {
+      throw isRoot(path) ? new WebPodError("EISDIR", `${path}: is a directory`) : absent(path);
+    }) as PodFs["readFile"],
+    createReadStream: (path) =>
+      new ReadableStream({
+        start(c) {
+          c.error(absent(path));
+        },
+      }),
+    writeFile: async (path) => {
+      throw readOnly(path);
+    },
+    readdir: async (path) => {
+      if (isRoot(path)) return tops.map((name) => ({ name, type: "dir" as const }));
+      throw absent(path);
+    },
+    mkdir: async (path, o) => {
+      if (isRoot(path) && o?.recursive) return;
+      throw readOnly(path);
+    },
+    rm: async (path, o) => {
+      if (o?.force && !isRoot(path)) return;
+      throw isRoot(path) ? readOnly(path) : absent(path);
+    },
+    stat: async (path) => {
+      if (isRoot(path)) return rootStat;
+      throw absent(path);
+    },
+    lstat: async (path) => {
+      if (isRoot(path)) return rootStat;
+      throw absent(path);
+    },
+    rename: async (from) => {
+      throw absent(from);
+    },
+    chmod: async (path) => {
+      throw isRoot(path) ? readOnly(path) : absent(path);
+    },
+    symlink: async (_target, path) => {
+      throw readOnly(path);
+    },
+    readlink: async (path) => {
+      throw absent(path);
+    },
+    watch: async (path) => {
+      throw absent(path);
+    },
+    sync: async () => {},
+  };
 }
 
 /** A PodFs whose calls wait for `get` (the agent's, once the guest is up), and reject with what it rejects with. */
@@ -917,7 +1001,7 @@ async function bootEngine(
   const host = await PodHost.start({
     prepared,
     incoming: snapshot !== undefined,
-    manifestUrl: options.manifestUrl,
+    manifestUrl: options.manifestUrl!,
     memoryBytes: config.memoryBytes,
     cpus: config.cpus,
     cmdline: options.cmdline,

@@ -68,6 +68,9 @@ test("spawn-route.js: sh -c of the subset is its runner, a host node process", (
   assert.equal(r("rm -rf dist && vite build").kind, "node"); // one in the guest, one on the host
   assert.equal(r("rm -rf dist && mkdir dist").kind, "guest"); // more in the guest: its sh
   assert.equal(r("rm -rf dist").kind, "guest");
+  // without a guest: the runner, however many of its commands are no host programs
+  assert.equal(r("rm -rf dist && mkdir dist", { noGuest: true }).kind, "node");
+  assert.equal(r("tsc | vite build", { noGuest: true }).kind, "guest"); // (not the subset: the caller says it needs the guest)
   assert.deepEqual(r("vite build").argv, [execPath, "/w/node_modules/.bin/vite", "build"]); // one simple command: itself
   assert.equal(r("tsc && vite build", { shell: false }).kind, "guest"); // (a child with an IPC channel, fds above 2)
   assert.equal(r("tsc && vite build", {}, env, "/bin/bash").kind, "guest");

@@ -7,7 +7,7 @@ import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
-import { type RouteContext, routeTopLevel } from "./route.js";
+import { type RouteContext, hostShellRoute, routeTopLevel } from "./route.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
@@ -545,6 +545,11 @@ export class HostExecController implements HostExecSide {
   }
 
   /** The backend's guest is still booting (a staged boot, docs/design/staged-boot.md): what comes from it comes later. */
+  /** A host-only pod (docs/design/host-only.md): no guest will ever run what host mode cannot. */
+  _noGuest(): boolean {
+    return this.#backend.guestState === "none";
+  }
+
   #guestBooting(): boolean {
     return this.#backend.guestState === "booting";
   }
@@ -673,7 +678,7 @@ export class HostExecController implements HostExecSide {
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
   get routeContext(): RouteContext | null {
-    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes() } : null;
+    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes(), ...(this._noGuest() ? { noGuest: true as const } : {}) } : null;
   }
 
   get status(): HostExecStatus {
@@ -685,6 +690,7 @@ export class HostExecController implements HostExecSide {
   }
 
   set enabled(on: boolean) {
+    if (on !== true && this._noGuest()) throw new WebPodError("EINVAL", "hostExec.enabled = false: a host-only pod (guest: false) runs nothing anywhere else");
     this.#wanted = on === true;
     on = on === true && this.#status.node === "on";
     if (on === this.#enabled) return;
@@ -709,8 +715,15 @@ export class HostExecController implements HostExecSide {
   spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
     const route = routeTopLevel(req, { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
+    if (!route && this._noGuest()) {
+      // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
+      const shell = hostShellRoute(req, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
+      if (shell && "reason" in shell) return refusedProcess(`${req.command}: ${shell.reason} needs the guest; this pod has none (guest: false)`);
+      if (shell) return new HostProcess(this, { ...req, env: shell.env }, shell.argv, shell.cwd);
+    }
     if (!route) return null;
     if (route.runner === "guest") {
+      if (this._noGuest()) return refusedProcess(`${req.command}: ${route.reason} needs the guest; this pod has none (guest: false)`);
       this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }
@@ -1246,6 +1259,7 @@ export class HostExecController implements HostExecSide {
         options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
         ...(thread ? { thread } : {}),
         ...(wasi ? {} : { wasi: true }),
+        ...(this._noGuest() ? { guest: false } : {}),
         ...(rec.stop ? { stop: rec.stop.buffer as SharedArrayBuffer } : {}),
       },
       [...(netPort ? [netPort] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
@@ -1372,6 +1386,7 @@ export class HostExecController implements HostExecSide {
       case "kill-pid":
         return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
       case "guest-which":
+        if (this._noGuest()) return void writeCtl(rec.ctl, { found: false });
         return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
       case "reserve":
         return this.#reserve(rec, m.mb, m.what ?? "a host process");
@@ -2047,8 +2062,8 @@ export class HostExecController implements HostExecSide {
     }
     const killPid = this.#backend.killPid;
     if (pid >= this.#pidBase) return ESRCH;
-    // Before the guest is up no guest process can be there.
-    if (!killPid) return this.#guestBooting() ? ESRCH : 0;
+    // Before the guest is up (or in a pod without one) no guest process can be there.
+    if (!killPid) return this.#guestBooting() || this._noGuest() ? ESRCH : 0;
     return killPid(m.pid, m.signum, caller.identity?.uid ?? 0).catch(() => ESRCH);
   }
 
@@ -2144,9 +2159,9 @@ export class HostExecController implements HostExecSide {
     const fellBack = (x: { reason: string; rerun: boolean }) => {
       if (done) return;
       this.#table.get(m.pid)?.kill("SIGKILL");
-      if (!x.rerun) {
+      if (!x.rerun || this._noGuest()) {
         const s2 = m.stdio[2], kind = s2 === "pipe" ? 2 : s2 === "inherit" ? -2 : typeof s2 === "object" ? -s2.fd : 0;
-        if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; this program needs regular node (WEBPOD_NODE=guest)\n`)]);
+        if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; ${needsNode(this._noGuest())}\n`)]);
         return finish(EXIT_FALLBACK, null);
       }
       runner = "guest";
@@ -2373,6 +2388,29 @@ function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8
 }
 
 /** A top-level host process (`pod.spawn`), with the PodProcess surface of a guest one. */
+/** What a host process that falls back after its start says it needs. */
+const needsNode = (noGuest: boolean) => (noGuest ? "this program needs regular node, in the guest, which this pod does not have (guest: false)" : "this program needs regular node (WEBPOD_NODE=guest)");
+
+/** A process a host-only pod cannot start: its exit rejects with UNSUPPORTED, saying why. */
+function refusedProcess(why: string): BackendProcess & { runner: HostRunner } {
+  const error = new WebPodError("UNSUPPORTED", why);
+  const exit = Promise.reject(error);
+  exit.catch(() => {});
+  const pid = Promise.reject(error);
+  pid.catch(() => {});
+  const closed = () => new ReadableStream<Uint8Array>({ start: (c) => c.close() });
+  return {
+    runner: "host",
+    pid,
+    stdin: new WritableStream<Uint8Array>(),
+    stdout: closed(),
+    stderr: closed(),
+    exit,
+    kill: async () => {},
+    resize: async () => {},
+  };
+}
+
 class HostProcess implements BackendProcess {
   readonly runner: HostRunner = "host";
   readonly pid: Promise<number>;
@@ -2442,8 +2480,9 @@ class HostProcess implements BackendProcess {
       for (const k of Object.keys(ca)) if (!(k in own)) env[k] = ca[k];
       w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._startFields(w) });
     } catch (e) {
-      // Nothing ran on the host: the guest runs it from the start.
-      if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
+      // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
+      if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);
+      else if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
       else this.#end();
     }
   }
@@ -2455,7 +2494,7 @@ class HostProcess implements BackendProcess {
       this.#out[m.fd - 1]?.push(m.data, () => outTaken(this.#credit, n));
     } else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
     else if (m.type === "fallback") {
-      if (m.rerun && this.#replay) this.#toGuest(m.reason);
+      if (m.rerun && this.#replay && !this.#c._noGuest()) this.#toGuest(m.reason);
       else this.#fail(m.reason);
     } else if (m.type === "error") this.#fail(`host process failed: ${m.message}`);
   }
@@ -2504,7 +2543,7 @@ class HostProcess implements BackendProcess {
   /** A runtime fallback after visible effects: cannot rerun. */
   #fail(reason: string): void {
     this.#c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
-    this.#out[1].push(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
+    this.#out[1].push(te.encode(`webpod: ${reason}; ${needsNode(this.#c._noGuest())}\n`));
     this.#finish({ code: EXIT_FALLBACK, signal: null });
   }
 

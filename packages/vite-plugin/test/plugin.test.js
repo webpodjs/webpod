@@ -404,6 +404,27 @@ describe("host processes", () => {
   });
 });
 
+describe("host-only pods", () => {
+  test("no engine: needs hostExec; the build has no engine, bootPod({ guest: false }) boots without one", async () => {
+    fixture();
+    try {
+      assert.throws(() => webpod({ fsWorker: join(dir, "fsw") }).configResolved?.({ root: join(dir, "app"), base: "/", command: "build", logger: { warn() {} } }), /set engine, or hostExec/);
+      const outDir = join(dir, "out-ho");
+      const execDir = join(dir, "exec-ho");
+      const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
+      const plugins = [webpod({ fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), executionOrigin, hostExec: { dir: join(dir, "hostx"), tree: join(dir, "tree/npm.bin") } })];
+      await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins, build: { outDir, emptyOutDir: true } });
+      assert.ok(!existsSync(join(outDir, "webpod/engine")) && !existsSync(join(execDir, "engine")));
+      assert.ok(existsSync(join(execDir, "host-exec/worker.js")) && existsSync(join(execDir, "fs-worker/worker.js")));
+      const bundle = readdirSync(join(outDir, "assets")).map((f) => readFileSync(join(outDir, "assets", f), "utf8")).join("");
+      assert.match(bundle, /engineManifest:\s*null/);
+      assert.match(bundle, /guest:\s*!1|guest:\s*false/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("build", () => {
   before(fixture);
   after(() => rmSync(dir, { recursive: true, force: true }));
