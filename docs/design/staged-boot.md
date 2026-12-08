@@ -15,7 +15,9 @@ This page splits the boot in two stages, lets an app take the pod after the firs
 
 Both start at once: the engine is still prepared while the FS Worker opens, and nothing in the engine stage waits for more of the devices stage than it waits for now (the FS Worker's attachment). The devices stage costs nothing the boot did not already do, except the net Worker's stack being made before the engine's channels exist rather than at its attach.
 
-What the split saves is the engine stage after the FS Worker is open: the engine's download and compile when not cached, the resume or cold boot of the guest, the agent's hello, the CA install and the mounts. Host-only work starts that much earlier; `boot-timing` reports both marks, so each browser's gain is measured there.
+What the split saves is the engine stage after the FS Worker is open: the engine's download and compile when not cached, the resume or cold boot of the guest, the agent's hello, the CA install and the mounts. Host-only work starts that much earlier.
+
+Measured with `packages/e2e/tests/staged-boot.spec.ts` (headless Chromium 159 on a shared 4-vCPU Linux machine, 0.3.3's engine and `node-fast`, the pod in the page, a new pod each run, 4 runs; the guest's boot varied a lot there): `Pod.boot` resolved in 0.18–0.61 s with `waitFor: "host"` against 6.2–13.7 s for a cold boot and 3.3–10.7 s from the boot snapshot, and a host `node` process (the first, its Worker booting meanwhile) printed its output 1.2–4.1 s (cold) and 2.2–2.5 s (boot snapshot) after the page called it, against 6.3–13.8 s and 3.4–10.8 s. The agent's hello came as late as without it (cold: 6.0–17.2 s against 6.1–13.6 s): the host processes' start competes with the guest's boot for the CPU, which the runs' spread hides.
 
 **Devices belong to the pod, not to the engine.** Today the engine's exit detaches every device Worker (`PodHost`'s `detachAll`). With staged boot the engine's end detaches only its rings: the FS Worker and the net Worker keep serving the page and the host processes until `pod.dispose()`. A guest that crashes (or never boots) leaves a pod whose host side still works (section 5).
 
