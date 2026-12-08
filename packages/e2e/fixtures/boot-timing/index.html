@@ -8,7 +8,8 @@
   // Else boots a pod (the staged images/base, data disk as its boot snapshot's) and reports, in ms since
   // Pod.boot: the FS Worker's init (factory called, volumes), the engine Worker (created, prepared, channels,
   // started), the host's timeline and agent hello. &boot=1: from the image's boot snapshot (made with webpod-build
-  // snapshot's defaults: 2 GiB data disk, a NIC, the image's host shares); &pod=<id>.
+  // snapshot's defaults: 2 GiB data disk, a NIC, the image's host shares); &resume=always: on every boot
+  // (engine.bootSnapshotResume, with the whole workspace shared); &pod=<id>.
   import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
@@ -30,7 +31,7 @@
     const t0 = performance.now();
     const ms = () => Math.round(performance.now() - t0);
     const t = {};
-    const init = { podId: q.get("pod") ?? "boot-timing", imageUrl: "/images/base/root.erofs", manifestUrl: "/images/base/root.erofs.wpim", dataSize: Number(q.get("data") ?? 2 ** 31), workspace: {},
+    const init = { podId: q.get("pod") ?? "boot-timing", imageUrl: "/images/base/root.erofs", manifestUrl: "/images/base/root.erofs.wpim", dataSize: Number(q.get("data") ?? 2 ** 31), workspace: q.get("resume") === "always" ? { localPaths: [] } : {},
       // As the image declares them (build.json shares): its boot snapshot's device layout.
       shares: await fetch("/images/base/build.json").then((r) => (r.ok ? r.json() : {})).then((b) => b.shares ?? [], () => []) };
     const fs = () => {
@@ -49,7 +50,7 @@
       const pod = await Pod.boot({
         executionOrigin: false,
         // The NIC too: boot snapshots are taken with one (bootPod's default).
-        engine: { manifestUrl: "/engine/engine-manifest.json", fs, createWorker, net: netWorker("/net-worker/worker.js"), onLog: (l, x) => (l === "warn" || l === "info") && (t.log ??= []).push(x), ...(q.get("boot") === "1" ? { bootSnapshot: "/images/base/boot/" } : {}) },
+        engine: { manifestUrl: "/engine/engine-manifest.json", fs, createWorker, net: netWorker("/net-worker/worker.js"), onLog: (l, x) => (l === "warn" || l === "info") && (t.log ??= []).push(x), ...(q.get("boot") === "1" ? { bootSnapshot: "/images/base/boot/" } : {}), ...(q.get("resume") ? { bootSnapshotResume: q.get("resume") } : {}) },
       });
       t.agentHello = ms();
       const r = { ok: true, bootedFrom: pod.backend.bootedFrom, t, timeline: pod.backend.timeline, echo: (await pod.exec("echo", ["up"])).stdout };

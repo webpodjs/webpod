@@ -57,6 +57,13 @@ export interface EngineOptions {
    */
   bootSnapshot?: string;
   /**
+   * When the pod resumes from `bootSnapshot`: `"first"` (default) on its first boot only, later boots are cold;
+   * `"always"` on every boot: the data disk is the snapshot's again each time, which discards what the guest changed
+   * in its root file system outside the shares (`apk add`, `npm i -g`, files outside `/workspace`, `$HOME` and
+   * `/tmp`). Needs a workspace without `localPaths` (they live on the data disk); with some it boots cold.
+   */
+  bootSnapshotResume?: "first" | "always";
+  /**
    * Resume from this memory snapshot (taken with `pod.backend.snapshotMemory(name)`); the FS
    * Worker must be created with `restore: name` for the matching disks. Falls back to a cold boot
    * unless `snapshotFallback` is false.
@@ -380,6 +387,9 @@ const EARLY_CHANGES = 10000;
  */
 export async function startEngineBackend(config: PodConfig, engineOptions: EngineOptions): Promise<StagedEngineBackend> {
   let options: BootEngineOptions = engineOptions;
+  if (options.bootSnapshotResume !== undefined && options.bootSnapshotResume !== "first" && options.bootSnapshotResume !== "always") {
+    throw new WebPodError("EINVAL", `engine.bootSnapshotResume: "first" or "always", not ${String(options.bootSnapshotResume)}`);
+  }
   const noGuest = options.guest === false;
   if (!noGuest && !options.manifestUrl) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine.manifestUrl");
   const timeline = { t0: performance.now(), events: [] as BootEvent[] };
@@ -424,9 +434,15 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   }
   // The pod's from now on: an engine's end takes only its rings, the pod's dispose the Workers.
   fs?.hold?.();
-  if (published?.hostShares && fs?.dataFresh) {
-    // The snapshot's device layout has to be the pod's (snapshot.md `2): say why it will not resume.
-    const served = fs.hostShares.map((h) => h.id);
+  // A pod that resumes on every boot takes the snapshot's data disk again: what is on it now goes.
+  const always = options.bootSnapshotResume === "always" && !!published && !!fs && !fs.dataFresh;
+  const local = always ? fs!.shares.filter((s) => !s.host).flatMap((s) => (s.localPaths ?? []).map((p) => `${s.mountPoint}/${p}`)) : [];
+  if (local.length) options.onLog?.("warn", `bootSnapshotResume "always" needs a workspace without localPaths (${local.join(", ")} live on the data disk): booting cold`);
+  const resume = !!fs?.dataFresh || (always && local.length === 0);
+  if (always && resume) options.onLog?.("info", "boot snapshot: resuming it again (bootSnapshotResume \"always\"): the data disk becomes the snapshot's");
+  if (published?.hostShares && resume) {
+    // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
+    const served = fs!.hostShares.map((h) => h.id);
     const missing = published.hostShares.filter((id) => !served.includes(id));
     const extra = served.filter((id) => !published.hostShares!.includes(id));
     if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
@@ -520,8 +536,8 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     const devices: StageDevices = { fs, mounts: {}, workspaceFs, onEngine, timeline, isDisposed: () => disposed };
     // The site's storage did not answer the FS Worker, which went on in memory: no snapshots there.
     const stalled = fs?.ephemeral?.data === "stalled" || fs?.ephemeral?.workspace === "stalled";
-    if (published && bootUrl && fs?.dataFresh && stalled) options.onLog?.("warn", "boot snapshot: the site's storage did not answer; booting cold");
-    else if (published && bootUrl && fs?.dataFresh) {
+    if (published && bootUrl && resume && stalled) options.onLog?.("warn", "boot snapshot: the site's storage did not answer; booting cold");
+    else if (published && bootUrl && resume && fs) {
       const bootFs = fs;
       // Imported while the engine starts (it takes longer); the devices attach once it is done.
       const imported = (async () => {
