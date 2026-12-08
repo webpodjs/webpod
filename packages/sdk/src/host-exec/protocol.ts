@@ -349,6 +349,9 @@ export type WorkerToPage =
   | { type: "unix-unlisten"; req: number }
   | { type: "unix-connect"; id: number; key: string }
   | { type: "unix-close"; cid: number }
+  /** The process passes its end of connection cid to another (a handle sent over IPC); that one adopts it. */
+  | { type: "unix-pass"; cid: number }
+  | { type: "unix-adopt"; cid: number }
   /**
    * UDP between host processes (host-exec's src/udp-socket.js): a socket bound where host processes reach it (the
    * wildcard or the loopback; port 0: an ephemeral one), blocking on ctl for a UdpBindResult; its close; a datagram to

@@ -453,7 +453,10 @@ export class HostExecController implements HostExecSide {
   #listenReqs = 0;
   /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
   readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
-  readonly #unixConns = new Map<number, [HostWorker, HostWorker]>();
+  /** (An end is null while a process passes it to another, a handle sent over IPC, until that one adopts it.) */
+  readonly #unixConns = new Map<number, [HostWorker | null, HostWorker | null]>();
+  /** Ends adopted before their pass came (the two come from different Workers): cid -> the adopting process. */
+  readonly #unixEarly = new Map<number, HostWorker>();
   /** UDP between host processes: the pod's host UDP ports. */
   readonly #udp = new UdpPorts<HostWorker>();
   #unixIds = 0;
@@ -1319,7 +1322,11 @@ export class HostExecController implements HostExecSide {
         return this.#unixConnect(rec, m.id, m.key);
       case "unix-close":
         this.#unixConns.delete(m.cid);
+        this.#unixEarly.delete(m.cid);
         return;
+      case "unix-pass":
+      case "unix-adopt":
+        return this.#unixMove(rec, m.type, m.cid);
       case "udp-bind":
         return void writeCtl(rec.ctl, this.#udp.bind(rec, m));
       case "udp-close":
@@ -1469,14 +1476,34 @@ export class HostExecController implements HostExecSide {
     post(rec, { type: "unix-connected", id, cid, port: port2 });
   }
 
+  /**
+   * A process passes its end of a connection to another (unix-pass), which adopts it (unix-adopt): the other end is
+   * told when the adopting process goes, not the one that passed it.
+   */
+  #unixMove(rec: HostWorker, type: "unix-pass" | "unix-adopt", cid: number): void {
+    const ends = this.#unixConns.get(cid);
+    if (!ends) return;
+    if (type === "unix-pass") {
+      const i = ends.indexOf(rec);
+      if (i < 0) return;
+      ends[i] = this.#unixEarly.get(cid) ?? null;
+      this.#unixEarly.delete(cid);
+      return;
+    }
+    const i = ends.indexOf(null);
+    if (i >= 0) ends[i] = rec;
+    else this.#unixEarly.set(cid, rec);
+  }
+
   /** A process's Worker is gone: its listeners with it, the other ends of its connections are told. */
   #unixGone(w: HostWorker): void {
     for (const [key, l] of this.#unixListeners) if (l.rec === w) this.#unixListeners.delete(key);
+    for (const [cid, rec] of this.#unixEarly) if (rec === w) this.#unixEarly.delete(cid);
     for (const [cid, ends] of this.#unixConns) {
       if (!ends.includes(w)) continue;
       this.#unixConns.delete(cid);
       const other = ends[0] === w ? ends[1] : ends[0];
-      if (!other.dead) other.w.postMessage({ type: "unix-gone", cid } satisfies UnixToWorker);
+      if (other && other !== w && !other.dead) other.w.postMessage({ type: "unix-gone", cid } satisfies UnixToWorker);
     }
   }
 

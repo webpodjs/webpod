@@ -805,18 +805,34 @@ async function boot(m) {
     return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
   };
   const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
-  // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
-  // What arrives before node binds it waits; once either side ended it, writes are dropped.
+  // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data, handle? } and { type: "ipc-end" } both
+  // ways. What arrives before node binds it waits; once either side ended it, writes are dropped. A message with a
+  // handle (send's sendHandle) goes once the handle is ready to go (pass(send): send(handle, transfer)), and what is
+  // written after it waits for it, so the messages keep their order.
   const ipcChannel = (post) => {
     let peer = null, sentEnd = false, gotEnd = false, early = [];
+    /** Messages behind one whose handle is not ready yet: [message, transfer] (message null: that one's place). */
+    const waiting = [];
+    const send = (m, t) => { if (waiting.length) waiting.push([m, t]); else post(m, t); };
     const take = (m) => {
       if (gotEnd) return;
-      if (m.type === "ipc") peer.ondata(m.data);
+      if (m.type === "ipc") peer.ondata(m.data, m.handle);
       else { gotEnd = true; peer.onend(); }
     };
     return {
-      write: (b) => { if (!sentEnd && !gotEnd) { const copy = copyBytes(b); post({ type: "ipc", data: copy }, [copy.buffer]); } },
-      end: () => { if (!sentEnd) { sentEnd = true; post({ type: "ipc-end" }); } },
+      write: (b, pass) => {
+        if (sentEnd || gotEnd) return;
+        const copy = copyBytes(b);
+        if (!pass) return send({ type: "ipc", data: copy }, [copy.buffer]);
+        const slot = [null, null];
+        waiting.push(slot);
+        pass((handle, transfer = []) => {
+          slot[0] = { type: "ipc", data: copy, handle };
+          slot[1] = [copy.buffer, ...transfer];
+          while (waiting.length && waiting[0][0]) { const [m, t] = waiting.shift(); post(m, t); }
+        });
+      },
+      end: () => { if (!sentEnd) { sentEnd = true; send({ type: "ipc-end" }); } },
       bind: (p) => { peer = p; for (const m of early) take(m); early = null; },
       // From the other side.
       receive: (m) => (peer ? take(m) : early.push(m)),

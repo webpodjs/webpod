@@ -5,7 +5,8 @@
 // controller makes between the two processes' Workers: the bytes go straight from one to the other. Only host
 // processes take part: a guest's socket file is there, but no host listens behind it.
 //   <- unix-listen { key } (blocks on ctl for { req } | { error }), unix-unlisten { req }, unix-connect { id, key },
-//      unix-close { cid }
+//      unix-close { cid }, unix-pass { cid } (this process passes its end to another, a handle sent over IPC),
+//      unix-adopt { cid } (this process took an end another passed: its peer's gone goes here now)
 //   -> unix-accept { req, cid, port }, unix-connected { id, cid, port } | { id, error }, unix-gone { cid }
 // On a connection's port: { type: "data", data }, { type: "ack", bytes } (the reader took them), { type: "end" } (FIN:
 // the other way stays open), { type: "reset" }, { type: "held", on } (the writer has bytes waiting for the window).
@@ -32,14 +33,15 @@ export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTi
   const real = (path) => { try { return vfs.realpath(path); } catch { return path; } };
   const keyOf = (name) => { if (name.startsWith("\0")) return { key: name }; const path = abs(name); return { key: real(path), path }; };
 
-  function connection(cid, port, ev) {
+  // A connection's end, on its port; from (an end another process passed, below): its state there.
+  function connection(cid, port, ev, from = null) {
     /** What arrived and the reader has not taken: bytes, or END. */
-    const queue = [];
+    const queue = from ? from.queue : [];
     const END = null;
     /** Writes waiting for the window: [bytes | END, done?]. */
-    const held = [];
+    const held = from ? from.held.map((d) => [d]) : [];
     // Paused until the handle reads (uv_read_start): what was not taken is not acknowledged.
-    let paused = true, closed = false, ended = false, gotEnd = false, unacked = 0, peerHeld = false, heldSaid = false;
+    let paused = true, closed = false, ended = !!from?.ended, gotEnd = !!from?.gotEnd, unacked = from?.unacked ?? 0, peerHeld = !!from?.peerHeld, heldSaid = !!from?.heldSaid;
     const send = (data) => { unacked += data.length; port.postMessage({ type: "data", data }, [data.buffer]); };
     const pump = () => {
       while (held.length && !closed) {
@@ -90,6 +92,19 @@ export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTi
       // This process ends: as close(2) of each of its connections.
       bye: () => c.stream.close(),
       stream: {
+        // To another process (a handle sent over IPC): { state, transfer }, the port with what it has not delivered
+        // (its messages go with it) and this end's state, adopted there (adopt below). Writes waiting for the window go
+        // with it, done here, as written into the socket's buffer.
+        pass: () => {
+          if (closed) return null;
+          closed = true;
+          conns.delete(cid);
+          port.onmessage = null;
+          post({ type: "unix-pass", cid });
+          const state = { cid, port, queue: queue.splice(0), held: held.map(([d]) => d), ended, gotEnd, unacked, peerHeld, heldSaid };
+          for (const [, done] of held.splice(0)) done?.(0);
+          return { state, transfer: [port] };
+        },
         // false: written; true: waiting for the window, done(status) when it went (or was cancelled).
         write: (bytes, done) => {
           if (closed) return false;
@@ -182,6 +197,11 @@ export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTi
       const id = next++;
       connecting.set(id, cb);
       post({ type: "unix-connect", id, key });
+    },
+    /** An end another process passed to this one (stream.pass's state): its stream, events as connect's. */
+    adopt(state, ev) {
+      post({ type: "unix-adopt", cid: state.cid });
+      return connection(state.cid, state.port, ev, state);
     },
     /** The process ends: as close(2) of its connections, before it is gone. */
     bye() { for (const c of [...conns.values()]) c.bye(); },
