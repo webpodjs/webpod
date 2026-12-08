@@ -46,6 +46,13 @@ export interface EngineOptions {
    */
   bootSnapshot?: string;
   /**
+   * When the pod resumes from `bootSnapshot`: `"first"` (default) on its first boot only, later boots are cold;
+   * `"always"` on every boot: the data disk is the snapshot's again each time, which discards what the guest changed
+   * in its root file system outside the shares (`apk add`, `npm i -g`, files outside `/workspace`, `$HOME` and
+   * `/tmp`). Needs a workspace without `localPaths` (they live on the data disk); with some it boots cold.
+   */
+  bootSnapshotResume?: "first" | "always";
+  /**
    * Resume from this memory snapshot (taken with `pod.backend.snapshotMemory(name)`); the FS
    * Worker must be created with `restore: name` for the matching disks. Falls back to a cold boot
    * unless `snapshotFallback` is false.
@@ -326,6 +333,9 @@ async function loadPublishedBoot(url: string, onLog?: (level: string, text: stri
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
 export async function createEngineBackend(config: PodConfig, engineOptions: EngineOptions): Promise<EngineBackend> {
   let options: BootEngineOptions = engineOptions;
+  if (options.bootSnapshotResume !== undefined && options.bootSnapshotResume !== "first" && options.bootSnapshotResume !== "always") {
+    throw new WebPodError("EINVAL", `engine.bootSnapshotResume: "first" or "always", not ${String(options.bootSnapshotResume)}`);
+  }
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
   const bootUrl = options.bootSnapshot && !options.snapshot ? (options.bootSnapshot.endsWith("/") ? options.bootSnapshot : `${options.bootSnapshot}/`) : undefined;
@@ -357,7 +367,13 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
   };
   const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
   const fs = await openFs(prepared, opening);
-  if (published?.hostShares && fs?.dataFresh) {
+  // A pod that resumes on every boot takes the snapshot's data disk again: what is on it now goes.
+  const always = options.bootSnapshotResume === "always" && !!published && !!fs && !fs.dataFresh;
+  const local = always ? fs!.shares.filter((s) => !s.host).flatMap((s) => (s.localPaths ?? []).map((p) => `${s.mountPoint}/${p}`)) : [];
+  if (local.length) options.onLog?.("warn", `bootSnapshotResume "always" needs a workspace without localPaths (${local.join(", ")} live on the data disk): booting cold`);
+  const resume = !!fs?.dataFresh || (always && local.length === 0);
+  if (always && resume) options.onLog?.("info", "boot snapshot: resuming it again (bootSnapshotResume \"always\"): the data disk becomes the snapshot's");
+  if (published?.hostShares && resume) {
     // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
     const served = fs.hostShares.map((h) => h.id);
     const missing = published.hostShares.filter((id) => !served.includes(id));
@@ -367,8 +383,8 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
   }
   // The site's storage did not answer the FS Worker, which went on in memory: no snapshots there.
   const stalled = fs?.ephemeral?.data === "stalled" || fs?.ephemeral?.workspace === "stalled";
-  if (published && bootUrl && fs?.dataFresh && stalled) options.onLog?.("warn", "boot snapshot: the site's storage did not answer; booting cold");
-  else if (published && bootUrl && fs?.dataFresh) {
+  if (published && bootUrl && resume && stalled) options.onLog?.("warn", "boot snapshot: the site's storage did not answer; booting cold");
+  else if (published && bootUrl && resume) {
     if (typeof options.fs !== "function") {
       options.onLog?.("warn", "boot snapshot needs engine.fs as a factory (to cold boot if it fails); booting cold");
     } else {

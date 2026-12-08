@@ -38,6 +38,8 @@ A `webpod` deployment consists of three parts that must share the **same release
 3. **Container images**: Built-in images (`base`, `node`, `node-fast`, `python`, released by [webpod-images](https://github.com/webpodjs/webpod-images) with the same version) or custom images created with `webpod-build`.
 
 > **Tip**: Keep the engine and images on the same release version. A released image includes a boot snapshot bound to that release's engine build, so a pod's first boot resumes in a few seconds instead of a ~20 s cold Linux boot; with another engine build it boots cold.
+>
+> Only the first boot: the pod's later boots are cold, as its data disk has changed since. With `bootSnapshotResume: "always"` (`bootPod`'s, or `engine.bootSnapshotResume`) every boot resumes, on the snapshot's data disk again each time: **what the guest changed in its root file system outside the shares (`/workspace`, `$HOME`, `/tmp`) is discarded at each boot** (`apk add`, `npm i -g`, files elsewhere). It needs a workspace without `localPaths` (as host processes have it); with some the pod boots cold.
 
 Where to download them: [docs/quickstart.md](quickstart.md) and [docs/deploy.md](deploy.md), "Release assets".
 
