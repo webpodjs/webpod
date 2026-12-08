@@ -466,7 +466,41 @@ let chain = Promise.resolve(), nextClient = 0;
     netw.postMessage({ type: "inbound", port: ch.port2 }, [ch.port2]);
     return ch.port1;
   };
+  // A program on a terminal of the guest's (spec.pty, node-pty's substitute): no guest here either, so a stand-in for
+  // the cases, as a shell on a terminal would answer: a prompt, its input echoed and taken by lines ("size": rows and
+  // columns, a resize's too; "flood <n>": n bytes of output, sent as the owner takes them, at most 64 KB ahead of its
+  // out-acks, then the most it was ahead; "exit <n>"), CR LF line ends; a kill ends it by the signal.
+  const ptyGuest = (spec, port) => {
+    let { cols, rows } = spec.pty, ahead = 0, most = 0, done = false, line = "";
+    const takes = [];
+    const ptd = new TextDecoder();
+    const send = (s) => { if (done) return; const data = te.encode(s); ahead += data.length; most = Math.max(most, ahead); port.postMessage({ type: "out", fd: 1, data }); };
+    const end = (code, signal = null) => { if (done) return; done = true; for (const t of takes.splice(0)) t(); port.postMessage({ type: "exit", code, signal }); };
+    const flood = async (n) => {
+      most = ahead;
+      for (let sent = 0; sent < n && !done; sent += 4096) {
+        while (ahead >= 65536 && !done) await new Promise((r) => takes.push(r));
+        send("x".repeat(Math.min(4096, n - sent)));
+      }
+      send("\r\nflooded " + n + ", at most " + (most <= 65536 + 4096 ? "the window" : most) + " ahead\r\n$ ");
+    };
+    const command = (l) => {
+      const [c, a] = l.trim().split(" ");
+      if (c === "size") send(rows + " " + cols + "\r\n$ ");
+      else if (c === "exit") end(Number(a));
+      else if (c === "flood") void flood(Number(a));
+      else send("sh: " + c + ": not found\r\n$ ");
+    };
+    port.onmessage = ({ data: x }) => {
+      if (x.type === "out-ack") { ahead -= x.bytes; for (const t of takes.splice(0)) t(); }
+      else if (x.type === "resize") { cols = x.cols; rows = x.rows; }
+      else if (x.type === "kill") end(null, x.signal);
+      else if (x.type === "stdin") for (const ch of ptd.decode(x.data)) { if (ch === "\r" || ch === "\n") { send("\r\n"); command(line); line = ""; } else { line += ch; send(ch); } }
+    };
+    send("$ ");
+  };
   const guest = (spec, port) => {
+    if (spec.pty) return ptyGuest(spec, port);
     // No guest here: what sh says for a missing command.
     const send = (m) => port.postMessage(m);
     send({ type: "out", fd: 2, data: te.encode("sh: " + spec.file + ": not found" + (spec.reason ? " (host: " + spec.reason + ")" : "") + "\n") });

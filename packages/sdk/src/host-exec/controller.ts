@@ -2266,7 +2266,7 @@ export class HostExecController implements HostExecSide {
   #guestChild(spec: ChildSpec, port: MessagePort): void {
     let p: BackendProcess;
     try {
-      p = this.#backend.spawn({ command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env });
+      p = this.#backend.spawn({ command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) });
     } catch (e) {
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
       port.postMessage({ type: "exit", code: 127, signal: null });
@@ -2293,7 +2293,7 @@ export class HostExecController implements HostExecSide {
       for (const wake of credit.splice(0)) wake();
     };
     port.onmessage = ({ data }) => {
-      const x = data as { type: string; data?: Uint8Array; signal?: string; bytes?: number; ack?: boolean };
+      const x = data as { type: string; data?: Uint8Array; signal?: string; bytes?: number; ack?: boolean; cols?: number; rows?: number };
       // (ack: the owner's write waits until this one is the guest's)
       if (x.type === "stdin" && x.data)
         stdinChain = stdinChain
@@ -2304,6 +2304,8 @@ export class HostExecController implements HostExecSide {
           });
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
       else if (x.type === "kill") signal(signalName(x.signal));
+      // (its terminal's: node-pty's resize)
+      else if (x.type === "resize" && spec.pty && !ended) void p.resize({ cols: x.cols! | 0, rows: x.rows! | 0 }).catch(() => {});
       else if (x.type === "out-ack") {
         ahead -= x.bytes ?? 0;
         for (const wake of credit.splice(0)) wake();
