@@ -126,6 +126,7 @@ const pod = await Pod.boot({
 | `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
+| `wasiPool` | wasi Workers booted ahead for the next wasm programs (a wasm git, ripgrep), once one ran (a pod that runs none boots none): one kind for a program's process and one for a WASIX program's wasm thread, so that a wasix-lite program finds both; each saves its program a Worker's start (80 to 100 ms each with a pod's guest running; `git --version` from a host process: a median of 145 ms without, 112 ms with one, 85 to 98 ms with 2, Chromium). Each idle one counts as 8 MB of what `memoryBudgetMB` leaves (default 1; with `pool: 0`, 0) |
 | `poolBurst` | Workers booted ahead while processes start one right after another: when a process started within 5 s of the last finds none booted (it waits about 200 ms for one), the pool keeps this many until 5 s go by without such a miss, then ends the ones past `pool`; each idle one counts as 32 MB of what `memoryBudgetMB` leaves (default 3, 2 on phones and small devices; 0 with `pool: 0`; 0: `pool` only) |
 | `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
