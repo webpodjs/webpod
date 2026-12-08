@@ -148,6 +148,19 @@ pub fn connect(port: u16) -> (i32, u16) {
     (0, via)
 }
 
+/// The inodes of the agent's own listening sockets (HostListen's, HostConnect's offers): ports.rs leaves them out.
+pub fn own_inodes() -> std::collections::HashSet<u64> {
+    let st = STATE.lock().unwrap();
+    st.listeners
+        .values()
+        .filter_map(|l| {
+            // SAFETY: fstat(2) of a socket we own, into a zeroed stat.
+            let mut s: libc::stat = unsafe { std::mem::zeroed() };
+            (unsafe { libc::fstat(l.as_raw_fd(), &mut s) } == 0).then_some(s.st_ino)
+        })
+        .collect()
+}
+
 /// HostUnlisten: the socket is closed; connections forwarded already go on.
 pub fn unlisten(req: u32) {
     let l = STATE.lock().unwrap().listeners.remove(&req);

@@ -79,6 +79,8 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.deepEqual((await pod.fs.readdir("/")).map((e) => e.name), ["workspace"]);
     assert.throws(() => pod.console, (e) => e.code === "UNSUPPORTED");
     assert.throws(() => (pod.hostExec.enabled = false), /host-only pod/);
+    // Listening ports: the host processes' only, no guest to watch.
+    assert.deepEqual(await pod.net.listening(), []);
   } finally {
     await pod.dispose();
   }

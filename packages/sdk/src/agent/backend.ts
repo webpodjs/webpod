@@ -1,7 +1,7 @@
 import { WebPodError } from "../errors.js";
 import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
-import type { AgentRestart, BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
+import type { AgentRestart, BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PodListen, PodListenChange, PodListens, PtySize, Signal } from "../types.js";
 import { hiddenNote, progressTimeout, visibleDeadline, visibleTimeout } from "../timers.js";
 import { ProcessOutput } from "../output.js";
 import { AgentFs, errnoError } from "./fs.js";
@@ -13,6 +13,7 @@ import {
   type FsReply,
   type GuestHostModeMsg,
   type GuestMsg,
+  type ListenEntryMsg,
   type HostModeMsg,
   type HostMsg,
   MAX_CHUNK,
@@ -346,6 +347,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     connectRequests.clear();
     for (const r of killRequests.values()) r.reject(error);
     killRequests.clear();
+    for (const r of listenSnapshots.values()) r.reject(error);
+    listenSnapshots.clear();
     for (const r of caRequests.values()) {
       r.installed.reject(error);
       r.settled.reject(error);
@@ -366,6 +369,66 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   let caPem: string | undefined;
   let hostExecInfo: HostMsg | undefined;
   const held = new Map<number, { addr: string; port: number; uid: number }>();
+  // The guest's listening sockets (listens, below): the watch (its WatchListen and its first full answer), the table,
+  // the one-time snapshots asked.
+  const LISTEN_POLL_MS = 1000;
+  let listenWatch: { req: number; full: Deferred<void> } | null = null;
+  const listenWatchers = new Set<(c: PodListenChange) => void>();
+  const guestListens = new Map<string, { entry: PodListen; n: number }>();
+  const listenSnapshots = new Map<number, Deferred<PodListen[]>>();
+  const guestListen = (e: ListenEntryMsg): PodListen => ({ port: e.port, address: e.addr, runner: "guest", pid: e.pid || null, ...(e.command ? { command: e.command } : {}) });
+  const listenChange = (type: "listen" | "close", entry: PodListen) => {
+    for (const f of [...listenWatchers]) {
+      try {
+        f({ type, ...entry });
+      } catch (err) {
+        log("warn", `a listen watcher threw: ${(err as Error).message}`);
+      }
+    }
+  };
+  const watchListens = () => {
+    const req = nextReq++;
+    listenWatch = { req, full: new Deferred<void>() };
+    void send({ type: "watchListen", req, intervalMs: LISTEN_POLL_MS }).catch(() => {});
+  };
+  const onListening = (msg: Extract<GuestMsg, { type: "listening" }>) => {
+    const one = listenSnapshots.get(msg.req);
+    if (msg.full && one) {
+      listenSnapshots.delete(msg.req);
+      return one.resolve(msg.sockets.filter((s) => s.open).map(guestListen));
+    }
+    if (!listenWatch || (msg.full ? msg.req !== listenWatch.req : msg.req !== 0)) return;
+    const key = (s: ListenEntryMsg) => s.addr + "|" + s.port;
+    if (msg.full) {
+      const next = new Map<string, { entry: PodListen; n: number }>();
+      for (const s of msg.sockets) {
+        const had = next.get(key(s));
+        if (had) had.n++;
+        else next.set(key(s), { entry: guestListens.get(key(s))?.entry ?? guestListen(s), n: 1 });
+      }
+      for (const [k, x] of guestListens) if (!next.has(k)) listenChange("close", x.entry);
+      const opened = [...next].filter(([k]) => !guestListens.has(k));
+      guestListens.clear();
+      for (const [k, x] of next) guestListens.set(k, x);
+      for (const [, x] of opened) listenChange("listen", x.entry);
+      listenWatch.full.resolve();
+      return;
+    }
+    for (const s of msg.sockets) {
+      const had = guestListens.get(key(s));
+      if (s.open) {
+        if (had) had.n++;
+        else {
+          const entry = guestListen(s);
+          guestListens.set(key(s), { entry, n: 1 });
+          listenChange("listen", entry);
+        }
+      } else if (had && --had.n === 0) {
+        guestListens.delete(key(s));
+        listenChange("close", had.entry);
+      }
+    }
+  };
   const restartListeners = new Set<(e: AgentRestart) => void>();
   const emitRestart = (e: AgentRestart) => {
     for (const l of [...restartListeners]) {
@@ -427,6 +490,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       );
     }
     if (hostExecInfo) void send(hostExecInfo).catch(() => {});
+    // The guest's listeners again (its full answer replaces the table: what is gone closes)
+    if (listenWatch) watchListens();
     for (const [req, l] of held) {
       const pending = new Deferred<{ req: number; port: number } | { errno: number }>();
       listenRequests.set(req, pending);
@@ -502,6 +567,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       killRequests.delete(msg.req);
       return;
     }
+    if (msg.type === "listening") return onListening(msg);
     if (msg.type === "hostConnected") {
       const pending = connectRequests.get(msg.req);
       connectRequests.delete(msg.req);
@@ -755,6 +821,43 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       }
     : null;
 
+  // The guest's listening sockets (agents with listen-watch, docs/design/listen-events.md): watched while someone
+  // watches them (pod.net.on), the table by address and port (a count: two sockets may share one, SO_REUSEPORT)
+  // replaced by each full answer, changed by the agent's reports between.
+  const listens: PodListens | null = /(^|\s)listen-watch(\s|$)/.test(agent)
+    ? {
+        watch(listener) {
+          listenWatchers.add(listener);
+          if (listenWatchers.size === 1) watchListens();
+          else {
+            const open = [...guestListens.values()].map((x) => x.entry);
+            queueMicrotask(() => open.forEach((e) => listenWatchers.has(listener) && listener({ type: "listen", ...e })));
+          }
+          return () => {
+            if (!listenWatchers.delete(listener) || listenWatchers.size > 0) return;
+            // Interval 0 ends the watch; its full answer is nobody's.
+            listenWatch = null;
+            guestListens.clear();
+            void send({ type: "watchListen", req: nextReq++, intervalMs: 0 }).catch(() => {});
+          };
+        },
+        async snapshot() {
+          if (listenWatch) {
+            await listenWatch.full.promise;
+            return [...guestListens.values()].map((x) => ({ ...x.entry }));
+          }
+          const req = nextReq++;
+          const pending = new Deferred<PodListen[]>();
+          listenSnapshots.set(req, pending);
+          send({ type: "watchListen", req, intervalMs: 0 }).catch((e) => {
+            listenSnapshots.delete(req);
+            pending.reject(e);
+          });
+          return pending.promise;
+        },
+      }
+    : null;
+
   const killPid = /(^|\s)kill(\s|$)/.test(agent)
     ? (pid: number, signal: number, uid: number) => {
         const req = nextReq++;
@@ -794,6 +897,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     onAgentRestart,
     hostListen,
     hostMode,
+    listens,
     killPid,
     installCa,
     caSettled,

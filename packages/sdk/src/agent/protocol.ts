@@ -78,6 +78,8 @@ export type HostMsg =
   | { type: "hostConnect"; req: number; port: number }
   /** kill(2) in the guest as user uid (agents with `kill`): answered by killed. */
   | { type: "kill"; req: number; pid: number; signal: number; uid: number }
+  /** Watch the guest's listening TCP sockets every intervalMs (0: answer once, stop watching; agents with `listen-watch`). */
+  | { type: "watchListen"; req: number; intervalMs: number }
   | HostModeMsg;
 
 /** Host mode (agents with `host-exec`, docs/design/agent-protocol.md "Host mode"): host -> guest. */
@@ -146,7 +148,19 @@ export type GuestMsg =
   | { type: "hostListening"; req: number; errno: number; port: number }
   | { type: "hostConnected"; req: number; errno: number; port: number }
   | { type: "killed"; req: number; errno: number }
+  /** The guest's listening sockets: all (full, answering watchListen req) or what opened and closed since (req 0). */
+  | { type: "listening"; req: number; full: boolean; sockets: ListenEntryMsg[] }
   | GuestHostModeMsg;
+
+/** A listening socket of the guest (listening): pid 0 and command "" when not known. */
+export interface ListenEntryMsg {
+  open: boolean;
+  addr: string;
+  port: number;
+  uid: number;
+  pid: number;
+  command: string;
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -297,6 +311,9 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "kill":
       w.u8(0x20).u32(msg.req).i32(msg.pid).u8(msg.signal).u32(msg.uid);
+      break;
+    case "watchListen":
+      w.u8(0x22).u32(msg.req).u32(msg.intervalMs);
       break;
     case "hostExecInfo":
       w.u8(0x11).strs(msg.runners).strs(msg.mounts).strs(msg.excludes);
@@ -535,6 +552,11 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       return r.finish({ type: "hostConnected", req: r.u32(), errno: r.i32(), port: r.u16() });
     case 0x97:
       return r.finish({ type: "killed", req: r.u32(), errno: r.i32() });
+    case 0x98: {
+      const req = r.u32(), full = r.bool();
+      const sockets = Array.from({ length: r.len() }, () => ({ open: r.bool(), addr: r.str(), port: r.u16(), uid: r.u32(), pid: r.u32(), command: r.str() }));
+      return r.finish({ type: "listening", req, full, sockets });
+    }
     case 0x8b: {
       const req = r.u32();
       const warnings = Array.from({ length: r.len() }, () => r.str());

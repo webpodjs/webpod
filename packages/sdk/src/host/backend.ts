@@ -1,5 +1,5 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
-import type { AgentRestart, BackendProcess, PodBackend, PodConfig, PodFs } from "../types.js";
+import type { AgentRestart, BackendProcess, PodBackend, PodConfig, PodFs, PodListens } from "../types.js";
 import { createFsRouter } from "../fs-router.js";
 import type { HostSessions } from "../host-exec/controller.js";
 import type { ByteChannel } from "./channel.js";
@@ -471,6 +471,23 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     if (noGuest) throw new WebPodError("UNSUPPORTED", NO_GUEST);
     return agentReady;
   };
+  // The guest's listening ports (pod.net.on("listen")): its agent's (with listen-watch), once it is up; none before.
+  const guestListens: PodListens = {
+    watch(listener) {
+      let stop: (() => void) | undefined;
+      let stopped = false;
+      const start = (a: AgentBackend) => {
+        if (!stopped) stop = a.listens?.watch(listener);
+      };
+      if (agent) start(agent);
+      else agentReady.then(start, () => {});
+      return () => {
+        stopped = true;
+        stop?.();
+      };
+    },
+    snapshot: async () => (agent?.listens ? agent.listens.snapshot() : []),
+  };
 
   // The page's workspace, from the FS Worker: served before the guest. Its changes are replayed in the guest for its
   // watchers; before the agent none can watch, but in a guest resumed with its 9P session those of the snapshot can.
@@ -699,6 +716,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
         restartListeners.delete(listener);
       };
     },
+    listens: noGuest ? null : guestListens,
     get caSettled() {
       return caSettled;
     },

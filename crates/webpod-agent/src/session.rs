@@ -24,6 +24,7 @@ use crate::image;
 use crate::leftovers;
 use crate::listen;
 use crate::ops;
+use crate::ports;
 use crate::sys;
 
 /// Output credit granted by the host for one stream.
@@ -174,6 +175,7 @@ pub fn run<R: Read, W: Write + Send + 'static>(
 
     hostexec::reset(true);
     listen::reset();
+    ports::reset();
     watches.stop_all();
     for proc in procs.lock().unwrap().values() {
         // Its group: a shell's children too (`npm run dev`'s node, holding its port).
@@ -245,8 +247,7 @@ fn skip_to_rejoin<R: Read>(reader: &mut R, session: u64, out: &Out) -> io::Resul
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/design/agent-protocol.md).
-const FEATURES: &str =
-    "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin listen-watch";
 
 /// The session's Hello: `session=<hex>` for the host's Rejoin; `resumed` when it answers a Resume.
 fn hello(session: u64, resumed: bool) -> GuestMsg {
@@ -332,11 +333,13 @@ fn handle(msg: HostMsg, session: u64, procs: &Procs, watches: &Watches, out: &Ou
             reset(procs, watches);
             hostexec::reset(false);
             listen::reset();
+            ports::reset();
             out.send(hello(session, true)).ok();
         }
         HostMsg::Spawn(req) => {
             // Messages after it (stdin, ...) wait too: they refer to the process.
             wait_ca_installed(std::time::Duration::from_secs(30));
+            ports::boost();
             spawn(req, procs, out)
         }
         HostMsg::Stdin { id, data } => {
@@ -461,6 +464,7 @@ fn handle(msg: HostMsg, session: u64, procs: &Procs, watches: &Watches, out: &Ou
             out.send(GuestMsg::HostListening { req, errno, port }).ok();
         }
         HostMsg::HostUnlisten { req } => listen::unlisten(req),
+        HostMsg::WatchListen { req, interval_ms } => ports::watch(req, interval_ms, out),
         HostMsg::Kill {
             req,
             pid,

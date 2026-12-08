@@ -1,6 +1,6 @@
 # Listening ports (`pod.net.on("listen" | "close")`)
 
-Status: the API, the host processes' side and the execution origin's relay are implemented. The guest's side (the agent's `listen-watch`) is not yet.
+Status: implemented (the API, the host processes' side, the execution origin's relay, the agent's `listen-watch`). The kernel notification below is a follow-up.
 
 An IDE that forwards ports automatically (VS Code's port forwarding, a preview list) has to know when a program in the pod starts listening on a TCP port, and when it stops. The app can't see that today: the net Worker knows a port only once something connects to it, and a guest's own `/proc/net/tcp` would have to be read by a process the app starts. This document describes events for it, and what each side of the pod has to do.
 
@@ -53,7 +53,7 @@ The guest's own programs (a server started in a terminal or by `pod.spawn` of a 
 
 The guest kernel has `CONFIG_INET_DIAG=y` and `CONFIG_INET_TCP_DIAG=y`, and no IPv6. The agent uses the sock_diag dump, and falls back to `/proc/net/tcp` where the dump fails (another kernel). The kernel notification is a follow-up: it removes the polling, but needs a kernel build. The agent would use it where present (`/proc/net/webpod_listen_gen`, say) and poll otherwise.
 
-**Polling.** The interval is 1 s while the host watches, and 250 ms for 5 s after the agent starts a process (Spawn, a shim's guest node), since that is when a server usually starts. A terminal's own commands are not seen by the agent, so they get the 1 s interval: VS Code scans every 2 s at the least. The guest's kernel is tickless when idle (`CONFIG_NO_HZ_IDLE`), so a poll is a wakeup that would not otherwise happen. One dump of a few listening sockets is a few syscalls. Its cost under the emulator (CPU time per poll in the engine, idle CPU with and without the watch) will be measured before this lands. A pod nobody watches does not poll at all.
+**Polling.** The interval is 1 s while the host watches, and 250 ms for 5 s after the agent starts a process (Spawn, a shim's guest node), since that is when a server usually starts. A terminal's own commands are not seen by the agent, so they get the 1 s interval: VS Code scans every 2 s at the least. The guest's kernel is tickless when idle (`CONFIG_NO_HZ_IDLE`), so a poll is a wakeup that would not otherwise happen. One dump of a few listening sockets is a few syscalls. Measured natively (x86-64 Linux, 20 listeners open, `cargo test --release bench_poll -- --ignored` in `crates/webpod-agent`): a sock_diag dump takes 32 µs, `/proc/net/tcp` 870 µs, and a whole poll (the dump, leaving out the agent's own sockets, nothing new) 26 µs. Under the emulator's TCG that is expected to be 10 to 50 times as much, about 0.3 to 1.5 ms of the engine's time per second while watched. The in-pod figure (the engine's idle CPU with and without a watch) is still to be measured on a booted pod. A pod nobody watches does not poll at all.
 
 **What is reported.** The agent leaves out its own sockets: its HostListen listeners (those are the host's, above) and HostConnect's one-time listeners, by their inodes (`fstat` of its fds). For a socket it has not seen before, it finds the process by the inode (`/proc/[0-9]*/fd/*` links `socket:[inode]`, once per new socket, not per poll) and reads its `/proc/<pid>/cmdline`. If the socket is gone first, or the process belongs to another user's namespace, `pid` is null.
 
@@ -75,7 +75,7 @@ New tags (`listen-watch` in Hello):
 - `Pod.net.on` and `listening()` merge the sources of listening ports, each a `PodListens` (`watch(listener)`: the open ones as `listen`, then each change; `snapshot()`): the host side, `HostExecSide.listens` (the controller's listen table), and the backend's, `PodBackend.listens` (the agent backend's guest watch). They keep one table keyed as above, and emit only changes.
 - The first `on` subscriber makes the backend send WatchListen, and the last unsubscribe stops it.
 - **Execution origin.** The pod runs in the frame, so the frame's Pod does the merging. The app's `pod.net.on` sends `net.watch` over the frame's RPC, the frame forwards the events as `netListen` (as `agentRestart` is forwarded), and `listening()` is an RPC call. The app's own host-exec side (`RemoteHostExec`) adds nothing, so nothing is counted twice.
-- **Before the guest is ready** (host processes first): host events come at once. The guest's snapshot comes once the agent is ready, if someone watches by then.
+- **Before the guest is ready** (host processes first): host events come at once. The guest's snapshot comes once the agent is ready, if someone watches by then; `listening()` before then has the host's only.
 - **Without a guest** (pure host mode): host events only.
 
 ## Tests
