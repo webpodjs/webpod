@@ -765,9 +765,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       unlisten();
       rejectGuest(new WebPodError("DISPOSED", "pod has been disposed"));
       if (agent) await agent.dispose().catch(() => {});
-      await engine?.stop().catch(() => {});
-      // The engine stage, if it was still going, ends at its next step.
-      await engineStage.catch(() => {});
+      // The engine stage, if it is still going, ends at its next step (an engine starting is stopped once it has).
       await engine?.stop().catch(() => {});
       await Promise.all([fs ? (fs.release?.() ?? fs.worker.stop()) : null, options.net?.release?.()].map((p) => p?.catch(() => {})));
     },
@@ -942,6 +940,12 @@ async function bootEngine(
     stall.off();
     throw e;
   });
+  // The pod was disposed while the engine started: it goes too.
+  if (devices.isDisposed()) {
+    stall.off();
+    await host.stop();
+    throw new WebPodError("DISPOSED", "pod has been disposed");
+  }
   // Watch the console from the first byte: boot milestones (first output, "webpod: ..." lines from
   // the initramfs) until the agent says hello, and onConsole for as long as it is set.
   const [mine, theirs] = host.console.readable.tee();
@@ -1006,11 +1010,6 @@ async function bootEngine(
       await host.stop();
       throw e;
     }
-  }
-  if (devices.isDisposed()) {
-    stall.off();
-    await host.stop();
-    throw new WebPodError("DISPOSED", "pod has been disposed");
   }
   let agent: AgentBackend | undefined;
   const workspaceFs = devices.workspaceFs;
