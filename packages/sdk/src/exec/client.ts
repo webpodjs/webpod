@@ -8,9 +8,9 @@ import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, Engin
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
 import type { PodSnapshots } from "../host/backend.js";
 import { visibleTimeout } from "../timers.js";
-import { type CallbackPath, splitBootOptions } from "./options.js";
+import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
-import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner } from "../host-exec/controller.js";
+import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
 import { type RouteContext, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, readableFromPort, writableToPort } from "./wire.js";
 
@@ -54,11 +54,24 @@ class RemoteHostExec implements HostExecSide {
   #state: RemoteHostExecState;
   readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
   readonly #memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>;
+  readonly #addTree: (tree: ArrayBuffer | string, options: { roots?: string[] }) => Promise<void>;
 
-  constructor(state: RemoteHostExecState, setEnabled: (on: boolean) => Promise<RemoteHostExecState>, memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>) {
+  constructor(
+    state: RemoteHostExecState,
+    setEnabled: (on: boolean) => Promise<RemoteHostExecState>,
+    memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>,
+    addTree: (tree: ArrayBuffer | string, options: { roots?: string[] }) => Promise<void>,
+  ) {
     this.#state = state;
     this.#setEnabled = setEnabled;
     this.#memReport = memReport;
+    this.#addTree = addTree;
+  }
+
+  /** The execution origin's controller's addTree: an ArrayBuffer moves there (transferred, no copy), a URL is fetched there. */
+  async addTree(tree: HostTree, options: { roots?: string[] } = {}): Promise<void> {
+    if (typeof SharedArrayBuffer === "function" && tree instanceof SharedArrayBuffer) throw new WebPodError("UNSUPPORTED", `addTree in execution-origin mode: ${HINTS["hostExec.tree"]}`);
+    return this.#addTree(tree as ArrayBuffer | string, options);
   }
 
   /** @internal The execution origin's controller's _memReport. */
@@ -449,6 +462,7 @@ function remoteBackend(
     reply.hostExec,
     (on) => call<RemoteHostExecState>("hostExec.enabled", [on]),
     (options) => call<HostMemReport>("hostExec.memReport", [options ?? {}]),
+    (tree, options) => call<void>("hostExec.addTree", [tree, options], tree instanceof ArrayBuffer ? [tree] : []),
   );
   return {
     executionOrigin: frame.url,

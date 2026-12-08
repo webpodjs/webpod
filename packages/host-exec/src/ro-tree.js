@@ -31,14 +31,14 @@ const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/"
 // The guest's root has more than the tree (npm's): the image's platform files (guest-files.js:
 // /etc/alpine-release, /etc/os-release) are there too, under the tree's own; add(files) puts more over them all
 // ([{ path, mode, data }], data a Uint8Array or a string), as a process starts (the controller's start message:
-// rootFiles).
+// rootFiles). More trees go over it in their order (boot's trees, start's: the app's addTree), each one's entries
+// over the ones before, the directories of all of them together.
 const te = new TextEncoder();
 export function roTree(buf, { execPath, onWrite }) {
-  const tree = new Map(), dirs = new Set(["/"]), shared = typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
+  const tree = new Map(), dirs = new Set(["/"]);
   const put = (list) => { for (const f of list) { tree.set(f.path, { mode: f.mode, data: typeof f.data === "string" ? te.encode(f.data) : f.data }); parents(f.path, dirs); } };
-  put(GUEST_FILES);
-  if (buf) {
-    const dv = new DataView(buf), u8 = new Uint8Array(buf);
+  const addTree = (b) => {
+    const dv = new DataView(b), u8 = new Uint8Array(b);
     for (let o = 0; o < u8.length;) {
       const pl = dv.getUint32(o, true), p = td.decode(u8.slice(o + 4, o + 4 + pl));
       o += 4 + pl;
@@ -48,7 +48,9 @@ export function roTree(buf, { execPath, onWrite }) {
       o += dl;
       parents(p, dirs);
     }
-  }
+  };
+  put(GUEST_FILES);
+  if (buf) addTree(buf);
   if (!tree.has(execPath) || !tree.get(execPath).data.length) { tree.set(execPath, { mode: 0o100755, data: EXEC_ELF }); parents(execPath, dirs); }
   const now = Date.now();
   const base = { dev: 2, nlink: 1, uid: 0, gid: 0, rdev: 0, blksize: 4096, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now };
@@ -93,7 +95,7 @@ export function roTree(buf, { execPath, onWrite }) {
     },
     // TextDecoder and node's Buffer take no shared views: file data is copied out of a shared tree, and out of files
     // added on a SharedArrayBuffer (the controller's rootFiles: one copy for every process).
-    readAll: (fd) => { const d = tree.get(fds.get(fd).path).data; return shared || d.buffer instanceof SharedArrayBuffer ? d.slice() : d; },
+    readAll: (fd) => { const d = tree.get(fds.get(fd).path).data; return typeof SharedArrayBuffer !== "undefined" && d.buffer instanceof SharedArrayBuffer ? d.slice() : d; },
     // (a child's stdio of one of its files: worker.js)
     tell: (fd) => fds.get(fd).pos, seek: (fd, pos) => { fds.get(fd).pos = pos; }, reopen: (fd) => ({ path: fds.get(fd).path, flags: 0 }),
     readdir: (p) => {
@@ -107,5 +109,6 @@ export function roTree(buf, { execPath, onWrite }) {
     unlink: change, rmdir: change, chmod: change, chown: change, utimes: change, rename: (a, b) => (exists(a) ? rofs(b) : E("ENOENT", -2)),
     write: () => rofs(), fchmod: () => rofs(), fchown: () => rofs(), futimes: () => rofs(), ftruncate: () => rofs(), fsync() {},
     add: put,
+    addTree,
   };
 }

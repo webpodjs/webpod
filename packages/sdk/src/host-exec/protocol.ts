@@ -89,6 +89,8 @@ export interface BootMessage {
   ifaces?: { name: string; address: string; netmask: string; mac: string }[];
   /** Read-only tree mounted at "/" (npm-tree.bin format). */
   tree?: SharedArrayBuffer | ArrayBuffer;
+  /** More trees over it, in order (more of hostExec.tree's, addTree's): a later one's entries over an earlier one's. */
+  trees?: SharedArrayBuffer[];
   /** node-lib.json's UTF-8 bytes, one copy for every Worker (else the Worker fetches it). */
   sources?: SharedArrayBuffer;
   /** The process's sockets: a port the net Worker serves (`host-socket`). */
@@ -172,6 +174,8 @@ export interface StartMessage {
    * SharedArrayBuffer for every process.
    */
   rootFiles?: RootFile[];
+  /** Trees added since its boot (addTree's: a Worker of the pool booted ahead), over its boot's, before rootFiles. */
+  trees?: SharedArrayBuffer[];
   /** wasm Modules compiled since its boot (BootMessage.wasmModules'), by the same keys: a Worker of the pool booted ahead. */
   wasmModules?: Record<string, WebAssembly.Module>;
 }

@@ -123,7 +123,7 @@ const pod = await Pod.boot({
 |---|---|
 | `node` | `true`：`node`、`npm` 和 `npx` 在宿主上运行（默认 false） |
 | `workerUrl` | `@webpodjs/host-exec` 的 `dist/worker.js`：在应用页面中使用 `node` 时必填；在执行源中默认为其 `host-exec/worker.js` |
-| `tree` | `/` 处的 npm 只读树：URL 或 `ArrayBuffer`（默认：Worker 旁边的 `tree.bin`，如果有的话） |
+| `tree` | `/` 处的 npm 只读树：URL 或 `ArrayBuffer`，也可以是多棵，后面的条目覆盖前面的（默认：Worker 旁边的 `tree.bin`，如果有的话）；之后还可以用 `pod.hostExec.addTree` 添加（见下文） |
 | `sources` | Node 的 lib，获取一次并由各 Worker 共享（默认：Worker 旁边的 `node-lib.json`） |
 | `pool` | 为后续进程预先启动的 Worker 数（默认 1） |
 | `poolBurst` | 进程接连启动时预先启动的 Worker 数：当一个在上一个进程启动后 5 秒内启动的进程找不到已启动的 Worker（它要等待约 200 毫秒），池会保持这么多个 Worker，直到 5 秒内不再出现这种未命中，然后结束超出 `pool` 的那些；每个空闲 Worker 按 32 MB 计入 `memoryBudgetMB` 的剩余量（默认 3，手机和小型设备上为 2；`pool: 0` 时为 0；0：只使用 `pool`） |
@@ -151,6 +151,20 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 - **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--inspect*`、`--prof`、`--cpu-prof`、`--jitless` 等）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。
 - **在运行时**，当它做了宿主模式无法完成的事（没有 wasm 构建的原生插件、尚未实现的 API）：如果尚未产生任何可见效果（没有输出、文件修改、子进程或套接字），它就在客户机中从头重新运行，并重放 stdin（`rerun: true`）；否则它以退出码 70 结束，并在 stderr 上输出 `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)`（`rerun: false`）。
+
+**更多只读树**（应用自己给宿主进程用的文件，例如不在工作区中的服务端包）：`pod.hostExec.addTree(tree, { roots? })`，树的格式与 `tree.bin` 相同（`packages/host-exec/src/ro-tree.js`；可以用 `packages/host-exec/test/npm-tree.mjs` 生成）。树可以是 `ArrayBuffer`、`SharedArrayBuffer`，或者一个 URL，在 pod 运行的地方获取（使用执行源时在执行源中获取）。
+
+- 它 resolve 之后启动的进程能看到它的文件，叠加在之前的树之上：先是 `hostExec.tree` 的，再是之前添加的。两棵树有相同路径时以后加的为准，目录取并集。已在运行的进程看不到它。
+- `roots` 是客户机中启动的 `node` 会交给宿主运行的那些树内路径（`HostExecInfo`）。默认是树中各个包的目录以及各文件所在的目录，与 npm 树相同。
+- 每棵树只保存一份，放在所有 Worker 共享的 `SharedArrayBuffer` 上。`ArrayBuffer` 会被复制一次到这样的缓冲区上（使用执行源时先转移到执行源，不复制）。带 `Content-Length` 的 URL 会边下载边写入。
+- `hostExec.tree` 也可以是多棵树（`[npmTree, serverTree]`），页面无需先把它们拼接起来。
+
+```js
+const pod = await bootPod({ hostExec: { node: true } });
+// IDE 的服务端，与 pod 和页面并行下载
+await pod.hostExec.addTree("https://cdn.example.com/webcode/server-1.0.0.tree.bin", { roots: ["/opt/webcode"] });
+const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
+```
 
 ## `node-fast` 镜像
 

@@ -1,7 +1,7 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, sources?, net?, options?, proc?, boot? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, trees?, sources?, net?, options?, proc?, boot? }   <- { type: "booted" } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
@@ -539,6 +539,8 @@ async function boot(m) {
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
   const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
+  // More trees over it (the app's addTree), in their order.
+  for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
   // /proc (proc-vfs.js): this process's own from here, the other host processes' and the sockets from the controller
   // (where its boot says it answers proc); its start's argv and environment, as Linux's cmdline and environ.
   host.procStart = { argv: [EXEC_PATH], env: {}, at: Date.now() };
@@ -1374,6 +1376,8 @@ async function boot(m) {
     for (const [key, mod] of Object.entries(s.wasmModules ?? {})) if (!modules.has(key)) { labelModule(mod, key); modules.set(key, mod); }
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
     // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
+    // Trees added since this Worker booted (a pool's), then the guest's root files over them all.
+    for (const t of Array.isArray(s.trees) ? s.trees : []) root.addTree(t);
     if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     memWho = { ...memWho, pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv };
     host.procStart = { argv: [...(s.argv ?? [])], env: { ...(s.env ?? {}) }, at: Date.now() };

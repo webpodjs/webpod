@@ -210,7 +210,7 @@ class ShimProcess {
     const ws = c._backend().hostSessions?.workspace ?? "/workspace";
     const shared = (p: string) => [ws, ...c._sharePrefixes()].some((d) => inside(p, d));
     if (shared(entry)) return run(entry, argv);
-    const files = treeEntries(await c._tree().catch(() => undefined));
+    const files = mergedEntries(await c._trees().catch(() => []));
     if (files.get(entry) === null) return run(entry, argv);
     const bin = exec.slice(0, exec.lastIndexOf("/") + 1);
     if (files.has(entry) || entry.startsWith(bin)) {
@@ -493,6 +493,14 @@ function treeEntries(tree: SharedArrayBuffer | ArrayBuffer | undefined): Map<str
   }
   TREES.set(tree, entries);
   return entries;
+}
+
+/** The entries of trees in order, a later one's over an earlier one's (ro-tree.js's addTree). */
+function mergedEntries(trees: SharedArrayBuffer[]): Map<string, string | null> {
+  if (trees.length === 1) return treeEntries(trees[0]);
+  const out = new Map<string, string | null>();
+  for (const t of trees) for (const [k, v] of treeEntries(t)) out.set(k, v);
+  return out;
 }
 
 /** Where a path of the tree leads, its links followed as host processes follow them (ro-tree.js: lexically). */

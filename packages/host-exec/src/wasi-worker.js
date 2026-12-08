@@ -148,6 +148,7 @@ async function boot(m) {
   const dev = devVfs({ host: { tty: proc.tty, write: (fd, b) => proc.out(fd, b.slice()) }, readTty: (buf) => (proc.tty[0] && proc.stdin ? proc.stdin.read(buf, false) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); crypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
   // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
   const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
+  for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
   const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }]);
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
@@ -433,6 +434,7 @@ async function boot(m) {
   const held = (pid, run) => holdProcLock(procLock(session, pid)).then((release) => { proc.unlock = release; return run(); });
   const start = (s) => {
     // Files of the guest's root as the controller has them now (rootFiles: the pod's CA), over the tree's.
+    for (const t of Array.isArray(s.trees) ? s.trees : []) root.addTree(t);
     if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     // The Modules compiled since this Worker booted (a Worker of the pool booted ahead of them).
     for (const [key, mod] of Object.entries(s.wasmModules ?? {})) if (!modules.has(key)) modules.set(key, mod);
