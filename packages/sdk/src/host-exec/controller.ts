@@ -277,8 +277,8 @@ export interface HostWorker {
   readonly ctl: SharedArrayBuffer;
   /** Its host socket on the net Worker, if any. */
   netId?: string;
-  /** Its listens: req -> port on the net Worker, and the agent's req. */
-  listens?: Map<number, { port: number; guest: number | null }>;
+  /** Its listens: req -> port on the net Worker, the agent's req (null: none, or not yet: the guest is not up), and what to hold there. */
+  listens?: Map<number, { port: number; guest: number | null; address: string; uid: number }>;
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
   report?: (m: WorkerToPage) => void;
   /** The signals its program has handlers for (its "signals", a child's too: another process's kill reaches them). */
@@ -469,6 +469,8 @@ export class HostExecController implements HostExecSide {
   #wanted = true;
   /** Waiting for this tab to hold the workspace (its unsubscribe). */
   #offHeld: (() => void) | null = null;
+  /** Waiting for the backend's guest (a staged boot; its unsubscribe). */
+  #offGuest: (() => void) | null = null;
   /** Told when `status` changes (an execution origin's mirror of it). */
   readonly #statusListeners = new Set<(s: HostExecStatus) => void>();
 
@@ -508,6 +510,7 @@ export class HostExecController implements HostExecSide {
       // Another tab of the pod holds the workspace (shareTabs), which serves host sessions to none other: node runs in
       // the guest here until this tab takes it over.
       const c = new HostExecController(backend, options, { node: "unavailable", reason: HELD_BY_ANOTHER_TAB, runners: [] });
+      c.#watchGuest();
       c.#log("info", `host-exec: ${HELD_BY_ANOTHER_TAB}: node runs in the guest until this tab takes it over`);
       if (backend.hostMode) {
         c.#shim = new ShimBridge(c, backend.hostMode);
@@ -522,8 +525,80 @@ export class HostExecController implements HostExecSide {
       return c;
     }
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
+    c.#watchGuest();
     await c.#start();
     return c;
+  }
+
+  /** The backend's guest is still booting (a staged boot, docs/design/staged-boot.md): what comes from it comes later. */
+  #guestBooting(): boolean {
+    return this.#backend.guestState === "booting";
+  }
+
+  /** What host processes take from the guest, once it is up (at once when it is). */
+  #watchGuest(): void {
+    if (this.#backend.onGuest && this.#guestBooting()) this.#offGuest = this.#backend.onGuest(() => this.#onGuest());
+  }
+
+  /**
+   * The guest is up (after a staged boot's devices stage): its pid_max, the fallback tables and the pod CA it has, the
+   * holds in its port space of the listens made before it, and its node shim.
+   */
+  async #onGuest(): Promise<void> {
+    this.#offGuest = null;
+    if (this.#disposed) return;
+    const base = hostPidBase(this.#backend, (level, text) => this.#log(level, text));
+    if (base > this.#pidBase) {
+      if (this.#table.size > 0) this.#log("warn", `host-exec: host processes started before the guest have pids below its pid_max (${base})`);
+      this.#pidBase = base;
+      if (this.#pids && Atomics.load(new Int32Array(this.#pids), 0) < base) Atomics.store(new Int32Array(this.#pids), 0, base);
+    }
+    this.#holdListens();
+    const hostMode = this.#backend.hostMode;
+    if (hostMode && !this.#shim) this.#shim = new ShimBridge(this, hostMode);
+    if (this.#status.node === "on") {
+      await this._reloadTables();
+      this.#watchCa();
+      if (hostMode) this.#probeShim();
+    } else if (hostMode) void this.#announce();
+  }
+
+  /** The guest's holds of the listens made before it was up (the agent's HostListen). */
+  #holdListens(): void {
+    const guest = this.#backend.hostListen;
+    if (!guest) return;
+    for (const w of this.#workers) {
+      for (const [req, l] of w.listens ?? []) {
+        if (l.guest !== null) continue;
+        void guest.listen(l.address, l.port, l.uid).then(
+          (g) => {
+            if ("errno" in g) return this.#log("warn", `host-exec: port ${l.port} could not be held in the guest too (errno ${g.errno}): the guest's own connections to it do not reach the host process`);
+            if (w.dead || w.listens?.get(req) !== l) return guest.unlisten(g.req);
+            l.guest = g.req;
+          },
+          () => {},
+        );
+      }
+    }
+  }
+
+  /** The pod's CA for host processes: read now, and again once the agent installed it and once it settled. */
+  #watchCa(): void {
+    const ca = this.#backend as { caInstalled?: Promise<unknown> | null; caSettled?: Promise<unknown> | null };
+    void this.#loadCa();
+    for (const p of [ca.caInstalled, ca.caSettled]) void p?.then(() => this.#loadCa(), () => {});
+  }
+
+  /** Until a Worker has booted with its session (the workspace may be another tab's), the shim runs guest node. */
+  #probeShim(): void {
+    const first = this.#warm[0] ?? this.#sessions!.open("probe", this._identity()).then((s) => s.close());
+    void Promise.resolve(first).then(
+      () => this.#setHostOk(true),
+      (e) => {
+        this.#log("warn", `host-exec: the guest's node shim runs regular node: ${(e as Error).message}`);
+        this.#setHostOk(false);
+      },
+    );
   }
 
   /** Host processes start from now on (at create, or once this tab holds the workspace another tab held). */
@@ -536,26 +611,31 @@ export class HostExecController implements HostExecSide {
       this.#statusListeners.forEach((l) => l(this.status));
     }
     if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
-    await this._reloadTables();
-    // The pod's CA for host processes: read now (a pod booted with it), and again once the agent installed it and
-    // once it settled (its hash directory then).
-    const ca = this.#backend as { caInstalled?: Promise<unknown> | null; caSettled?: Promise<unknown> | null };
-    void this.#loadCa();
-    for (const p of [ca.caInstalled, ca.caSettled]) void p?.then(() => this.#loadCa(), () => {});
+    // The fallback tables and the pod CA are the guest's: before it is up (a staged boot), host processes start with
+    // none and the net Worker's CA, and get them once it is (#onGuest).
+    if (this.#guestBooting()) void this.#loadEarlyCa();
+    else {
+      await this._reloadTables();
+      this.#watchCa();
+    }
     this.#fill();
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
       this.#shim ??= new ShimBridge(this, hostMode);
-      // Until a Worker has booted with its session (the workspace may be another tab's), the shim runs guest node.
-      const first = this.#warm[0] ?? this.#sessions!.open("probe", this._identity()).then((s) => s.close());
-      void Promise.resolve(first).then(
-        () => this.#setHostOk(true),
-        (e) => {
-          this.#log("warn", `host-exec: the guest's node shim runs regular node: ${(e as Error).message}`);
-          this.#setHostOk(false);
-        },
-      );
+      this.#probeShim();
     }
+  }
+
+  /**
+   * Before the guest has the pod CA installed: the net Worker's certificate alone, at the file the guest will have it
+   * at, for host processes' own TLS (a WASIX program's: what they reach through the net Worker's interception).
+   */
+  async #loadEarlyCa(): Promise<void> {
+    const pem = await this.#backend.podCa?.catch(() => "");
+    if (!pem || this.#ca || !this.#guestBooting()) return;
+    const data = new Uint8Array(new SharedArrayBuffer(te.encode(pem).length));
+    data.set(te.encode(pem));
+    this.#ca = { files: [{ path: POD_CA_FILE, mode: 0o100644, data }], env: { SSL_CERT_FILE: POD_CA_FILE, CURL_CA_BUNDLE: POD_CA_FILE }, key: "early" };
   }
 
   #setHostOk(ok: boolean): void {
@@ -634,6 +714,7 @@ export class HostExecController implements HostExecSide {
     this.#disposed = true;
     this.#enabled = false;
     this.#offHeld?.();
+    this.#offGuest?.();
     this.#statusListeners.clear();
     await this.#announce();
     this.#shim?.close();
@@ -1407,7 +1488,7 @@ export class HostExecController implements HostExecSide {
       return { error: -ENOTSUP };
     }
     const req = ++this.#listenReqs;
-    (rec.listens ??= new Map()).set(req, { port, guest: held });
+    (rec.listens ??= new Map()).set(req, { port, guest: held, address: m.address, uid: m.uid });
     return { port, req };
   }
 
@@ -1850,7 +1931,8 @@ export class HostExecController implements HostExecSide {
     }
     const killPid = this.#backend.killPid;
     if (pid >= this.#pidBase) return ESRCH;
-    if (!killPid) return 0;
+    // Before the guest is up no guest process can be there.
+    if (!killPid) return this.#guestBooting() ? ESRCH : 0;
     return killPid(m.pid, m.signum, caller.identity?.uid ?? 0).catch(() => ESRCH);
   }
 

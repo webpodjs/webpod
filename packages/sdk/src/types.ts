@@ -186,6 +186,15 @@ export interface PodBackend {
   readonly killPid?: ((pid: number, signal: number, uid: number) => Promise<number>) | null;
   /** `pod.on("agent-restart")`, for backends with a guest agent: unsubscribes when called. */
   onAgentRestart?(listener: (event: AgentRestart) => void): () => void;
+  /**
+   * A backend handed out before its guest is up (a staged boot, docs/design/staged-boot.md): where the guest is, a
+   * listener for when it is up (`guest` waits for what it returns), and that promise. Absent: the guest is up.
+   */
+  readonly guestState?: "booting" | "ready" | "failed" | "none";
+  onGuest?(listener: () => unknown): () => void;
+  readonly guest?: Promise<void>;
+  /** The pod CA certificate, before the guest has it installed ("" without one). */
+  readonly podCa?: Promise<string>;
   dispose(): Promise<void>;
 }
 
@@ -260,6 +269,12 @@ export interface BootOptions {
   backend?: PodBackend | ((config: PodConfig) => PodBackend | Promise<PodBackend>);
   /** `SpawnOptions.outputBuffer` of this pod's processes unless their spawn says otherwise. Default 1 MiB. */
   outputBuffer?: number;
+  /**
+   * When `Pod.boot` resolves (docs/design/staged-boot.md): `"guest"` (default) once the guest is up; `"host"` once the
+   * pod's devices are (the workspace in `pod.fs`, host processes, their ports), the guest booting on: what needs it
+   * waits for it (`pod.ready.guest`, `pod.guestState`). The same for a backend without stages.
+   */
+  waitFor?: "host" | "guest";
 }
 
 export interface PodConfig {
