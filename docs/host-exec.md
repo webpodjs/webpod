@@ -152,6 +152,16 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 - **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, ...), a `pty`, a `user`, a cwd outside `/workspace` and the shares, or `WEBPOD_NODE: "guest"` in its `env`.
 - **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an API not there yet): with nothing visible done yet (no output, file change, child or socket) it runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with exit code 70 and `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)` on stderr (`rerun: false`).
 
+### Before the guest is up
+
+With `Pod.boot({ waitFor: "host" })` (`docs/guide.md`, "Before the guest is up") host processes start before the guest has booted: `status.node` is `"on"` once `Pod.boot` resolves, and `pod.spawn` of `node`, `npm` and `npx` runs on the host at once, with the workspace, the host shares, the net Worker and the ports. Until the guest is up:
+
+- their children that run in the guest (a shell script, `git`, a native program), and a process that falls back to the guest, wait for it, then run there;
+- they route their node children by the built-in rules only: the fallback tables (the image's `/etc/webpod/host-exec.json`, the learned one in `$HOME`) are read from the guest once it is up, and apply to the processes started after that. A child the image's table would send to the guest starts on the host, and falls back by itself if it does what host mode cannot;
+- their TLS trusts the pod CA alone (`/etc/webpod/pod-ca.pem`, `SSL_CERT_FILE`), the net Worker's; the processes started once the guest installed it get its files;
+- a listen holds the port on the net Worker at once (the page and other host processes reach it), and in the guest once it is up (for the guest's own connections to it); `localhost:<port>` of a guest server is refused, as nothing listens there yet;
+- a kill of a guest pid is `ESRCH`.
+
 ## The `node-fast` image
 
 `node-fast` is the `node` image (the same `node:22-alpine`) with host mode: a `node` started anywhere in the guest runs on the host when the pod has `hostExec: { node: true }`, and in the guest otherwise. Without `hostExec` it behaves as `node` (`webpod-images/README.md`).

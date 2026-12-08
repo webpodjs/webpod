@@ -152,6 +152,16 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 - **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--inspect*`、`--prof`、`--cpu-prof`、`--jitless` 等）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。
 - **在运行时**，当它做了宿主模式无法完成的事（没有 wasm 构建的原生插件、尚未实现的 API）：如果尚未产生任何可见效果（没有输出、文件修改、子进程或套接字），它就在客户机中从头重新运行，并重放 stdin（`rerun: true`）；否则它以退出码 70 结束，并在 stderr 上输出 `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)`（`rerun: false`）。
 
+### 客户机就绪之前
+
+使用 `Pod.boot({ waitFor: "host" })`（`docs/guide.zh-CN.md` 的“guest 就绪之前”）时，宿主进程可以在客户机启动完成之前就开始运行：`Pod.boot` 返回时 `status.node` 已经是 `"on"`，`pod.spawn` 的 `node`、`npm` 和 `npx` 立即在宿主上运行，可以使用工作区、宿主共享、net Worker 和端口。在客户机就绪之前：
+
+- 它们在客户机中运行的子进程（shell 脚本、`git`、原生程序），以及回退到客户机的进程，会等待客户机就绪后在其中运行；
+- 它们只按内置规则决定 node 子进程的去向：回退表（镜像的 `/etc/webpod/host-exec.json`，以及 `$HOME` 中学到的那张）要等客户机就绪后才从客户机读取，并作用于此后启动的进程。镜像回退表本应送往客户机的子进程会先在宿主上启动，如果它做了宿主模式无法完成的事，会自行回退；
+- 它们的 TLS 只信任 pod CA（`/etc/webpod/pod-ca.pem`，`SSL_CERT_FILE`），即 net Worker 的 CA；客户机安装好 CA 之后启动的进程会拿到客户机中的那些文件；
+- listen 会立即在 net Worker 上占用端口（页面和其他宿主进程可以连接），客户机就绪后再在客户机中占用（供客户机自己的连接使用）；连接客户机服务器的 `localhost:<port>` 会被拒绝，因为那里还没有程序在监听；
+- kill 客户机的 pid 返回 `ESRCH`。
+
 ## `node-fast` 镜像
 
 `node-fast` 是带宿主模式的 `node` 镜像（同样是 `node:22-alpine`）：当 pod 有 `hostExec: { node: true }` 时，在客户机中任何地方启动的 `node` 都在宿主上运行，否则在客户机中运行。没有 `hostExec` 时，它的行为与 `node` 相同（`webpod-images/README.md`）。

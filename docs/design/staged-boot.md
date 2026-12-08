@@ -1,6 +1,6 @@
 # Staged boot: the host side before the guest
 
-Status: proposed (0.4). Shares its boot split with host-only pods (no engine at all), which are the same devices stage without an engine stage.
+Status: implemented (0.4). Shares its boot split with host-only pods (no engine at all), which are the same devices stage without an engine stage.
 
 A pod's boot today resolves once the guest is up: the FS Worker opens its volumes, the engine starts (or resumes a snapshot), the guest agent says hello, the CA is installed and the shares are mounted, and only then does `Pod.boot` start the host-exec controller and return. But host processes and the page's view of `/workspace` need none of the guest: they run on the FS Worker's 9P sessions and the net Worker's host sockets. An app that only needs those first (an editor's file tree, a Node extension host, a dev server under `hostExec`) waits for the guest for nothing.
 
@@ -61,9 +61,9 @@ await pod.ready.guest; // the guest is up: everything else
 ## 4. The workspace before the guest
 
 - `pod.fs` is the same router as now (`createAgentBackend`'s `mounts`): the workspace mount is the FS Worker's `PodFs` from the start; the rest of the tree is a deferred `AgentFs` whose calls wait for the agent.
-- **Replays.** Page changes are replayed in the guest so that its inotify watchers see them (`workspace-fs.md` §3). Before the agent is connected:
-  - after a cold boot or a boot snapshot's resume nothing in the guest can watch yet (the shares are mounted after the hello): the batches are acknowledged as replayed at once (the FS Worker's `replayed`), so the first guest spawn's `settle()` does not wait out the 2 s the FS Worker gives a replay without progress;
-  - after a memory snapshot's resume with its 9P session (`workspaceSession`), the guest's watchers are those of the snapshot: the batches wait in the workspace's queue (merged by path, as when the guest is slow to replay) and go out after the hello.
+- **Replays.** Page changes are replayed in the guest so that its inotify watchers see them (`workspace-fs.md` §3). The FS Worker tracks a replay only once the guest speaks 9P to the workspace, so nothing (the first guest spawn's `settle()`) waits for the replay of a change made before. The SDK holds the batches made before the agent is connected:
+  - after a cold boot or a boot snapshot's resume nothing in the guest can watch yet (the shares are mounted after the hello): they are dropped;
+  - after a memory snapshot's resume with its 9P session (`workspaceSession`), the guest's watchers are those of the snapshot: they are sent after the hello. At most 10,000 changes are held; past that they are dropped, with a warning (a watcher's rescan finds them).
 - Host processes write the workspace through their own 9P sessions, as now; the guest sees their changes through 9P (`cache=none`), its watchers through the FS Worker's events once it mounts the share.
 
 ## 5. Host processes before the guest
@@ -72,7 +72,7 @@ The controller starts in the devices stage with what it needs from there (`hostS
 
 - **Host shares in `pod.fs`.** When the FS Worker serves page ports for the host shares (`openSharePort`), the devices stage mounts them in `pod.fs` too (`$HOME`, `/tmp`), and they stay so after the guest is up; otherwise those paths wait for the guest.
 - **Fallback tables.** The image's `/etc/webpod/host-exec.json` and the learned `$HOME/.cache/webpod/host-exec-fallback.json` are read through `pod.fs`, which serves them from the guest: before it, host processes route their node children with no table, and the tables are read at `agent hello`. A child the image's table sends to the guest starts on the host then, and falls back by itself if it does what host mode cannot (a rerun when nothing visible happened yet, else exit code 70), as an unknown package does. Follow-up: the image's table published next to the image (its `build.json`), so that the devices stage has it.
-- **The pod CA.** Host processes' root files (`/etc/webpod/pod-ca.pem`, the system bundle, the hash directory) and variables are read from the guest once the agent installed them. Before that the controller takes the CA certificate from the net Worker (`caCertificate()`, available once its stack is started) and gives host processes `/etc/webpod/pod-ca.pem` alone, with `SSL_CERT_FILE` pointing to it: every TLS connection of theirs that leaves through the net Worker's interception is signed by it. Processes started after the guest's install get its files as now.
+- **The pod CA.** Host processes' root files (`/etc/webpod/pod-ca.pem`, the system bundle, the hash directory) and variables are read from the guest once the agent installed them. Before that the controller takes the CA certificate from the net Worker (`caCertificate()`, available once its stack is started) and gives host processes `/etc/webpod/pod-ca.pem` alone, with `SSL_CERT_FILE` and `CURL_CA_BUNDLE` pointing to it: every TLS connection of theirs that leaves through the net Worker's interception is signed by it. Processes started after the guest's install get its files as now.
 - **Ports.** A host process's listen holds the port on the net Worker at once (the page and other host processes reach it); its hold in the guest (the agent's HostListen, for the guest's own `curl localhost:<port>`) is made at `agent hello` for every listen still open. After a cold boot or a boot snapshot nothing in the guest can hold the port first; after a memory snapshot's resume a guest server of the snapshot may: then the guest hold fails, the host listen stays, and the controller warns.
 - **pids**: host pids start at 32768 (`HOST_PID_BASE`), above the guest kernel's `pid_max`. An agent that names a larger `pid-max` in its hello moves the base for later processes and warns that earlier ones are below it.
 - **`kill`** of a pid below the base before the guest: `ESRCH` (no such process).
@@ -85,14 +85,14 @@ The controller starts in the devices stage with what it needs from there (`hostS
 ## 7. Snapshots and fallbacks
 
 - A boot snapshot is imported, and a memory snapshot restored, by the FS Worker in the engine stage, on the data disk; the workspace and the host shares are other volumes, served meanwhile.
-- **A failed resume boots cold.** Today that stops the FS Worker and opens a new one (`openFs` again). With staged boot the FS Worker serves the page and host processes already, so it is kept: the engine's volumes are detached from it and attached to the new engine. The data disk is what the failed attempt left, as the new Worker gets now (a boot snapshot's import is finished first; a memory snapshot's FS Worker was opened with `restore`, which a new one would be too). This needs the FS Worker to detach a volume from one engine and attach it to another without being stopped (it stops once no volume is attached, today); if that turns out not to hold for a volume, the fallback replaces the Worker as now, its host processes are ended (`exit` rejects with `EIO`) and workspace calls in flight fail with `EIO`.
+- **A failed resume boots cold.** Today that stops the FS Worker and opens a new one (`openFs` again). With staged boot the FS Worker serves the page and host processes already, so it is kept: the engine's volumes are detached from it and attached to the new engine. The data disk is what the failed attempt left, as the new Worker gets now (a boot snapshot's import is finished first; a memory snapshot's FS Worker was opened with `restore`, which a new one would be too). The FS Worker is held by the pod (`hold()`): when the failed engine's volumes are detached it ends that engine's pumps (`detach-engine`) instead of stopping, and the next engine attaches them again; `release()` at `pod.dispose()` stops it. The net Worker likewise (`detach` takes its rings, `attach` gives it the next engine's). A restore that fails halfway leaves the data disk as it left it, as a new Worker would find it in storage.
 - `waitFor: "guest"` boots behave as now.
 
 ## 8. Errors
 
 - The devices stage fails (the FS Worker cannot open its volumes, the net Worker does not start): `Pod.boot` rejects, whatever `waitFor`.
 - The engine stage fails (download, engine, the agent's hello, the mounts), or the engine exits later: `pod.ready.guest` rejects (`pod.guestState` `"failed"`), every waiting and later call that needs the guest rejects with the same code and message, and the host side goes on: host processes keep running, `pod.fs` on the workspace keeps working. The app decides whether to `dispose()`. With `waitFor: "guest"` the boot rejects as now and the pod is disposed.
-- `pod.dispose()` during the engine stage stops it; waiting calls reject with `DISPOSED`.
+- `pod.dispose()` during the engine stage stops it (an engine start in progress is stopped once it has started); waiting calls reject with `DISPOSED`.
 - The follow-up for the image's fallback table (section 5) is outside this change: it needs the image build to publish it.
 
 ## 9. Host-only pods
@@ -101,12 +101,11 @@ A host-only pod (no engine) is the devices stage alone: the calls that need the 
 
 ## 10. Implementation
 
-- `packages/net-worker/src/worker.js`: a `start` message (`network`, `caKey`): makes the stack and runs the pump without rings; `attach` gives a started stack its rings (and starts it first if it was not). `detach` of the engine's side stops the frames only.
-- `packages/sdk/src/host/devices.ts`: `netWorker(...).start()`; the engine's detach separated from the Worker's stop (`release()` at dispose) for both Workers.
-- `packages/sdk/src/host/backend.ts`: `createEngineBackend` split into the devices stage (`openDevices`) and the engine stage (`bootGuest`), with an `EngineBackend` whose agent-backed members are deferred on `guest` (a `Promise<AgentBackend>`); the cold-boot fallbacks keep the FS Worker.
-- `packages/sdk/src/host/controller.ts` (`PodHost`): its exit detaches the engine's rings, not the device Workers.
-- `packages/sdk/src/host-exec/controller.ts`: `create` without the agent's members, `attachGuest` at the hello (tables, CA, listens' guest holds, the shim, `pid-max`).
-- `packages/sdk/src/fs/workspace.ts`: replay batches acknowledged at once, or held, until the agent is connected.
-- `packages/sdk/src/pod.ts`, `types.ts`: `waitFor`, `pod.ready`, `pod.guestState`; `exec/client.ts`, `exec/frame.ts`: the `guest` event; `vite-plugin`, `react`: pass-through.
-- Tests: the SDK's unit tests with a test engine whose hello is held back (`waitFor: "host"`: a host `node -e`, workspace reads and writes, a guest spawn that waits and then runs, a failed engine stage and what rejects), the execution origin's (`exec.test.js`), and an e2e run of `boot-timing` with `waitFor: "host"`: `host ready` against `guest ready` in each browser, and the first host process's output.
-- Docs: `guide.md` ("Booting a Pod"), `host-exec.md` ("Turning it on"), both with their `zh-CN` pages.
+- `packages/net-worker/src/worker.js`: `start` (`network`, `caKey`, `guest`) makes the stack and runs the pump without rings; `attach` gives it the engine's rings (starting it first if it was not); `detach` takes them. `netWorker()` in `packages/sdk/src/host/devices.ts`: `start()` (the Worker is the pod's from then on: an engine's `detach` takes its rings only) and `release()`.
+- `packages/fs-worker/src/worker.js`: `detach-engine` ends the engine's pumps. `fsWorker()`: `hold()` (the engine's detach of the last volume sends `detach-engine` instead of stopping the Worker) and `release()`.
+- `packages/sdk/src/host/backend.ts`: `startEngineBackend` runs the devices stage and returns a `StagedEngineBackend` (`guest`, `guestState`, `onGuest`, `podCa`) whose agent-backed members wait for the guest (a deferred `PodFs` under the router, deferred processes) and whose engine stage (`bootEngine`, its fallbacks) goes on in the background; `createEngineBackend` is `startEngineBackend` and its `guest`.
+- `packages/sdk/src/host/controller.ts` (`PodHost`): `PodHostOptions.timeline`, so that the engine's marks follow the devices stage's.
+- `packages/sdk/src/host-exec/controller.ts`: the controller starts without the guest's members and takes them in `onGuest` (pid_max, tables, CA, the listens' guest holds, the shim).
+- `packages/sdk/src/pod.ts`, `types.ts`: `waitFor`, `pod.ready`, `pod.guestState`; `PodBackend`'s optional `guestState`, `onGuest`, `guest`, `podCa`. `exec/client.ts`, `exec/frame.ts`: the boot reply's `guestState` and the `guest` event (`EXEC_PROTOCOL` 2). `vite-plugin`'s `bootPod` passes `waitFor`.
+- Tests: `packages/sdk/test/staged.test.js` (the mock engine with its channels held back, a real agent: the workspace at once, a guest spawn and `pod.fs` that wait, a failed engine stage, a dispose while the guest boots), `host-exec-staged.test.js` (host processes before the guest: no tables, the net Worker's CA, `ESRCH`, the guest hold of an earlier listen), and `host.test.js`' fallbacks on the kept Workers.
+- Docs: `guide.md` ("Before the guest is up"), `host-exec.md` (the same), `packages/sdk/README.md`, with their `zh-CN` pages.
