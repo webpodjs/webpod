@@ -1,7 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::ram_pack::{index, pack_key};
 use crate::error::Result;
-use crate::image::ZERO_HASH;
+use crate::image::{Manifest, ZERO_HASH};
+
+/// [`BlobStore::with_blob`]'s reader of the blob: a copy of `len` bytes at `offset`, `None` past its
+/// end.
+pub type ReadRange<'a> = &'a dyn Fn(u64, usize) -> Option<Vec<u8>>;
 
 /// A key -> bytes store (an OPFS directory tree in the browser). Keys are `/`-separated paths
 /// of `[A-Za-z0-9._-]` components.
@@ -41,6 +46,28 @@ pub trait BlobStore {
     async fn discard(&mut self, key: &str) -> Result<()> {
         self.delete(key).await
     }
+    /// A blob read whole and handed out in ranges: `f(size, read)`, `read(offset, len)` a copy of
+    /// that range (`None` past its end), the blob held where the store keeps it (OPFS: the
+    /// browser's memory, not wasm's) while `f` runs. False when there is none.
+    async fn with_blob(
+        &mut self,
+        key: &str,
+        f: &mut dyn FnMut(u64, ReadRange<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(b) = self.get(key).await? else {
+            return Ok(false);
+        };
+        f(b.len() as u64, &|o, n| {
+            let o = usize::try_from(o).ok()?;
+            b.get(o..o.checked_add(n)?).map(<[u8]>::to_vec)
+        })?;
+        Ok(true)
+    }
+    /// Stores the RAM pack of `m` ([`super::ram_pack`]) from its chunk blobs in this store; false
+    /// when one is not there (or the store keeps no packs). By default read and written whole.
+    async fn put_ram_pack(&mut self, m: &Manifest) -> Result<bool> {
+        super::ram_pack::put_ram_pack_whole(self, m).await
+    }
 }
 
 /// Keys [`BlobStore::get_each`]'s default reads at once.
@@ -60,6 +87,11 @@ pub struct WithSharedChunks<P, S> {
 
 fn is_chunk(key: &str) -> bool {
     key.starts_with("chunks/")
+}
+
+/// A RAM pack's key ([`super::ram_pack`]): in the shared store alone, as its chunks are.
+fn is_pack(key: &str) -> bool {
+    key.starts_with("packs/")
 }
 
 impl<P: BlobStore, S: BlobStore> BlobStore for WithSharedChunks<P, S> {
@@ -112,11 +144,28 @@ impl<P: BlobStore, S: BlobStore> BlobStore for WithSharedChunks<P, S> {
         Ok(())
     }
     async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
-        if is_chunk(key) {
+        if is_chunk(key) || is_pack(key) {
             self.shared.put(key, data).await
         } else {
             self.pod.put(key, data).await
         }
+    }
+    async fn with_blob(
+        &mut self,
+        key: &str,
+        f: &mut dyn FnMut(u64, ReadRange<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        if is_pack(key) {
+            return self.shared.with_blob(key, f).await;
+        }
+        if is_chunk(key) && self.shared.with_blob(key, f).await? {
+            return Ok(true);
+        }
+        self.pod.with_blob(key, f).await
+    }
+    /// From the shared chunks (a pod's own old ones make none).
+    async fn put_ram_pack(&mut self, m: &Manifest) -> Result<bool> {
+        self.shared.put_ram_pack(m).await
     }
     async fn contains(&mut self, key: &str) -> Result<bool> {
         Ok(is_chunk(key) && self.shared.contains(key).await? || self.pod.contains(key).await?)
@@ -128,7 +177,7 @@ impl<P: BlobStore, S: BlobStore> BlobStore for WithSharedChunks<P, S> {
         self.pod.list(prefix).await
     }
     async fn discard(&mut self, key: &str) -> Result<()> {
-        if is_chunk(key) {
+        if is_chunk(key) || is_pack(key) {
             self.shared.delete(key).await?;
         }
         self.pod.delete(key).await
@@ -154,7 +203,8 @@ impl<P: BlobStore, S: BlobStore> WithSharedChunks<P, S> {
     }
 }
 
-/// Adds the chunk keys the snapshots in `snaps` reference to `live`.
+/// Adds the chunk keys the snapshots in `snaps` reference to `live`, and the keys of their
+/// volumes' RAM packs ([`super::ram_pack`]: a RAM's, where one was written).
 pub async fn referenced_chunks<P: BlobStore>(
     snaps: &mut super::Snapshots<P>,
     live: &mut BTreeSet<String>,
@@ -162,6 +212,7 @@ pub async fn referenced_chunks<P: BlobStore>(
     for s in snaps.list().await? {
         for id in s.volumes.values() {
             let m = snaps.manifest(id).await?;
+            live.insert(pack_key(&m));
             for i in 0..m.chunk_count() {
                 if *m.hash(i) != ZERO_HASH {
                     live.insert(chunk_key(m.hash(i)));
@@ -172,7 +223,7 @@ pub async fn referenced_chunks<P: BlobStore>(
     Ok(())
 }
 
-/// Deletes the chunks among `keys` (some of `shared.list("chunks")`) that are not in `live` (every pod's
+/// Deletes the chunks among `keys` (some of `shared.list("chunks")`, or of its `"packs"`) that are not in `live` (every pod's
 /// [`referenced_chunks`], taken while nothing adds snapshots); returns (kept, deleted).
 pub async fn sweep_shared<S: BlobStore>(
     shared: &mut S,
@@ -375,6 +426,70 @@ pub(crate) async fn get_chunks<S: BlobStore>(
         )));
     }
     Ok(out)
+}
+
+/// What [`get_chunks_packed`] found of a RAM pack.
+enum Packed {
+    /// None whole (none, or one cut short: its header is written last).
+    Absent,
+    /// One whole, but a chunk of it does not decode to its length.
+    Wrong,
+    /// Its chunks decoded, their digests started.
+    Read(Vec<(Vec<u8>, Digest)>),
+}
+
+/// [`get_chunks`] of the chunks of `m` in `wanted` from `m`'s RAM pack ([`super::ram_pack`]), read in
+/// one: each decoded and its digest checked as there. `None` when `store` has no pack that is
+/// `m`'s, whole and right: the chunks are to be read one by one then (their blobs are the store's
+/// own; a pack is only a cache of them).
+pub(crate) async fn get_chunks_packed<S: BlobStore>(
+    store: &mut S,
+    m: &Manifest,
+    wanted: &[([u8; 32], usize)],
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let mut found = Packed::Absent;
+    store
+        .with_blob(&pack_key(m), &mut |size, read| {
+            let Some(at) = index(read, size, m) else {
+                return Ok(());
+            };
+            let mut got = Vec::with_capacity(wanted.len());
+            for (h, len) in wanted {
+                let Some(d) = at
+                    .get(h)
+                    .and_then(|&(o, n)| read(o, n as usize))
+                    .and_then(|s| decode_chunk(&s).ok())
+                    .filter(|d| d.len() == *len)
+                else {
+                    found = Packed::Wrong;
+                    return Ok(());
+                };
+                let digest = Digest::start(&d);
+                got.push((d, digest));
+            }
+            found = Packed::Read(got);
+            Ok(())
+        })
+        .await?;
+    let mut out = Vec::with_capacity(wanted.len());
+    match found {
+        Packed::Absent => return Ok(None),
+        Packed::Wrong => {}
+        Packed::Read(got) => {
+            for ((h, _), (d, digest)) in wanted.iter().zip(got) {
+                if digest.finish().await? != *h {
+                    break;
+                }
+                out.push(d);
+            }
+        }
+    }
+    if out.len() < wanted.len() {
+        // A pack whole (its header is written last) but wrong: gone, for one to be written again.
+        store.discard(&pack_key(m)).await?;
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 /// Reads back the distinct non-zero chunks of `m` that `store` has, but those in `fresh` (just

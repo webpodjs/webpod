@@ -354,6 +354,31 @@ fn get_each_hands_on_every_key_once_the_pods_own_chunks_too() {
 }
 
 #[test]
+fn a_ram_pack_is_shared_and_swept_with_its_snapshot() {
+    let shared = SharedMem::default();
+    let mut a = pod(&shared);
+    let mut ram: Vec<u8> = (0..1usize << 20).map(|i| (i / 4096) as u8).collect();
+    let m = block_on(snapshot_ram(&mut ram, 1 << 20, a.store(), CS, None)).unwrap();
+    block_on(a.save(info("a1"), &[("ram", &m)])).unwrap();
+    assert!(block_on(a.store().put_ram_pack(&m)).unwrap());
+    let packs = block_on(shared.clone().list("packs")).unwrap();
+    assert_eq!(packs.len(), 1, "in the shared store");
+    assert!(block_on(LoadedRam::load(&m, a.store())).unwrap().packed());
+    // Kept while a snapshot has the RAM, swept with the chunks once none has.
+    assert_eq!(
+        sweep(&shared, &live(&mut [&mut a])),
+        (shared.0.borrow().blobs.len() - 1, 0)
+    );
+    let l = live(&mut [&mut a]);
+    let mut s = shared.clone();
+    assert_eq!(block_on(sweep_shared(&mut s, &l, &packs)).unwrap(), (1, 0));
+    assert!(block_on(a.delete("a1")).unwrap());
+    let l = live(&mut [&mut a]);
+    assert_eq!(block_on(sweep_shared(&mut s, &l, &packs)).unwrap(), (0, 1));
+    assert!(block_on(shared.clone().list("packs")).unwrap().is_empty());
+}
+
+#[test]
 fn a_corrupt_shared_chunk_is_discarded() {
     let shared = SharedMem::default();
     let mut a = pod(&shared);

@@ -943,15 +943,19 @@ async function restoreMemory(m) {
   return { name: m.name, bytes, deviceState, workspaceSession: restoredSession === m.name };
 }
 
-/** Reads a memory snapshot's RAM and device state ahead of restore-memory (while the engine starts). */
+/**
+ * Reads a memory snapshot's RAM and device state ahead of restore-memory (while the engine starts); packed: the RAM
+ * came from its pack, in one read.
+ */
 let prefetchedState = null;
 async function prefetchMemory(name) {
   needSnapshots();
   const ram = await snapshots.manifest(name, "ram");
   if (!ram) throw new Error(`no memory snapshot ${name}`);
   const bytes = await snapshots.prefetchRam(ram);
+  const packed = snapshots.prefetchedFromPack;
   prefetchedState = { name, deviceState: await snapshots.readBytes(await snapshots.manifest(name, "devstate")) };
-  return { name, bytes };
+  return { name, bytes, packed };
 }
 
 /** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
@@ -1291,9 +1295,11 @@ self.onmessage = async ({ data: m }) => {
         });
         post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
         // A boot snapshot's RAM is stored once the pod is up (import kept it in memory), a few chunks at a time when
-        // the devices are quiet (an npm install right after the boot first).
+        // the devices are quiet (an npm install right after the boot first); then its pack, one file of its chunks
+        // that the next warm boot reads in one (a RAM read chunk by chunk gets one too).
         ramResumed = true;
-        setTimeout(() => snapshots?.persistRam(quiet).then(bootKeyAfterPersist, (e) => log("warn", `persist RAM: ${e?.message ?? e}`)), 3000);
+        setTimeout(() => snapshots?.persistRam(quiet).then(bootKeyAfterPersist, (e) => log("warn", `persist RAM: ${e?.message ?? e}`))
+          .then(() => snapshots?.packRam(quiet)).catch((e) => log("warn", `RAM pack: ${e?.message ?? e}`)), 3000);
         return;
       }
       case "fetch-boot-snapshot": {
