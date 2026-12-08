@@ -55,6 +55,8 @@ declare module "virtual:webpod" {
     hostExec?: import("@webpodjs/sdk").HostExecOptions;
     /** Pod.boot's `tools`: launchers for these tool packages, downloaded on first use (default: the image's build.json `tools`). */
     tools?: import("@webpodjs/sdk").ToolLock[];
+    /** Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on (`pod.ready.guest`). Default `"guest"`. */
+    waitFor?: "host" | "guest";
   }
 
   export function bootPod(options?: BootPodOptions): Promise<Pod>;

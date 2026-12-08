@@ -116,6 +116,8 @@ export interface RouteContext {
   /** Where host processes may run: the shared workspace's mount point, and the other shares' (`$HOME`, /tmp). */
   workspace: string;
   shares?: string[];
+  /** A host-only pod's (no guest): `sh -c` runs on the host too (hostShellRoute). */
+  noGuest?: true;
 }
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
@@ -141,4 +143,29 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   const global = prefix.length > 0 ? globalCommand(prefix[0]!, req.args, req.env) : null;
   if (global) return guest(global);
   return { runner: "host", argv: [ctx.execPath, ...prefix, ...req.args], cwd };
+}
+
+/**
+ * What a host-only pod's host processes evaluate for `sh -c` (host-exec's host-sh.js, SHELL_EVAL there): the runner's
+ * source its Worker has. The script is its last argument.
+ */
+export const SHELL_RUNNER_EVAL = 'eval(globalThis[Symbol.for("webpod.host")].shell)';
+
+const SHELLS = new Set(["sh", "/bin/sh", "/usr/bin/sh", "ash", "/bin/ash"]);
+
+/**
+ * `sh -c <script>` in a host-only pod (no guest's sh): the host shell's runner, a host node process, whose commands
+ * that are no host programs are not found (127) and which says so of a script outside its subset; null when it is not
+ * `sh -c`; a reason when it cannot run on the host at all (a pty, a user, a cwd outside the mounts).
+ */
+export function hostShellRoute(req: BackendSpawnRequest, ctx: Omit<RouteContext, "commands">): { argv: string[]; cwd: string; env: Record<string, string> } | { reason: string } | null {
+  if (!SHELLS.has(req.command) || req.args[0] !== "-c" || req.args.length < 2) return null;
+  if (req.pty) return { reason: "a pty" };
+  if (req.user !== undefined) return { reason: "a user" };
+  const cwd = req.cwd ?? ctx.workspace;
+  if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return { reason: `a cwd outside ${ctx.workspace}` };
+  // node's own variables are not the runner's: its commands get them back (host-sh.js).
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(req.env ?? {})) env[k.startsWith("NODE_") ? `WEBPOD_SH_${k}` : k] = v;
+  return { argv: [ctx.execPath, "-e", SHELL_RUNNER_EVAL, "--", req.args[1]!], cwd, env };
 }

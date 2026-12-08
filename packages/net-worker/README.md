@@ -65,9 +65,11 @@ Privacy: the names go to the relay's operator and to the upstream resolver, whic
 Host -> Worker:
 
 ```ts
+{ type: "start", network?: object /* workerNetworkConfig(NetworkOptions): no functions */, caKey?: string | null,
+  logLevel?: "error" | "warn" | "info" | "debug" | "trace" /* default warn */, guest?: false /* none will attach */ }
 { type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number, mac?: string,
-  network?: object /* workerNetworkConfig(NetworkOptions): no functions */, caKey?: string | null,
-  logLevel?: "error" | "warn" | "info" | "debug" | "trace" /* default warn */ }
+  /* and start's fields, when it was not started */ }
+{ type: "detach" } // the engine is gone: its rings are not read again; the stack goes on
 { type: "inbound", port: MessagePort } // transferred; docs: packages/sdk/src/net/protocol.ts
 { type: "ca" }
 { type: "relay-token", id: number, token?: string, error?: string }
@@ -80,14 +82,18 @@ Host -> Worker:
 Worker -> host:
 
 ```ts
-{ type: "ready", version } // after attach: this build's version (src/worker.js VERSION, the package's for a release, 0.0.0 in the repository), which host-exec's controller compares with the SDK's
-{ type: "ca", pem: string } // the CA certificate only ("" before attach)
+{ type: "started", version } // after start: this build's version (src/worker.js VERSION, the package's for a release, 0.0.0 in the repository), which host-exec's controller compares with the SDK's
+{ type: "ready", version } // after attach
+{ type: "detached" }
+{ type: "ca", pem: string } // the CA certificate only ("" before start)
 { type: "relay-token-request", id: number } // answered by the SDK with network.relay.getToken()
 { type: "peer-added", id: number } // the route to that peer is in place
-{ type: "stats", stats: Stats | null } // null before attach
+{ type: "stats", stats: Stats | null } // null before start
 { type: "stopped" }
 { type: "log", level: string, text: string } | { type: "error", message: string }
 ```
+
+`start` makes the stack (and loads or makes the CA) without a NIC: host processes' sockets and the page's connections to their ports work from then on, and what the stack would send the guest is dropped until `attach` gives it the engine's rings; an `attach` without a `start` does both. The SDK starts it with the pod's devices, before the engine (`docs/design/staged-boot.md`), and a pod keeps it across engines: `detach` when one goes, `attach` again for the next.
 
 `netWorker()` in the SDK implements the host side, including the token round trip (a function cannot be sent to a Worker). Without an `onLog` it prints warnings and errors with `console.warn`: a failed `fetch()` is logged with the request's method and origin (the guest only gets a 502 whose status line and body carry the reason, and browsers do not say why a fetch failed).
 
@@ -137,7 +143,7 @@ TLS is not done in the process (design §7.1): after `tls`, the connection carri
 
 ## The pod CA
 
-Generated on first attach (P-256, valid 10 years) and kept **inside the Worker**: with a `caKey` it is saved as `webpod-net/<caKey>.ca.pem` in the Worker's OPFS and reloaded next boot, so the fingerprint, and every trust store the guest already wrote, survive reboots. The page only ever receives the certificate (`ca` message). Without OPFS (e.g. WebKit with a temporary profile) a new CA is generated each boot and a warning is logged.
+Generated on the first start (P-256, valid 10 years) and kept **inside the Worker**: with a `caKey` it is saved as `webpod-net/<caKey>.ca.pem` in the Worker's OPFS and reloaded next boot, so the fingerprint, and every trust store the guest already wrote, survive reboots. The page only ever receives the certificate (`ca` message). Without OPFS (e.g. WebKit with a temporary profile) a new CA is generated each boot and a warning is logged.
 
 ## Scheduling
 

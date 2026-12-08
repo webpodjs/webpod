@@ -165,6 +165,10 @@ impl NetPod {
         if let Some(mtu) = get(&network, "mtu").as_f64() {
             config.mtu = mtu as usize;
         }
+        // A host-only pod's net Worker: no guest on the link.
+        if get(&network, "guest").as_bool() == Some(false) {
+            config.guest = false;
+        }
         let none = get_str(&network, "mode").as_deref() == Some("none");
         // Page LAN (NET-506): { index, hostname, allow? } from the SDK.
         let lan = get(&network, "lan");

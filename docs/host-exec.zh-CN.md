@@ -126,6 +126,7 @@ const pod = await Pod.boot({
 | `tree` | `/` 处的 npm 只读树：URL 或 `ArrayBuffer`（默认：Worker 旁边的 `tree.bin`，如果有的话） |
 | `sources` | Node 的 lib，获取一次并由各 Worker 共享（默认：Worker 旁边的 `node-lib.json`） |
 | `pool` | 为后续进程预先启动的 Worker 数（默认 1） |
+| `wasiPool` | 为后续 wasm 程序（wasm 版 git、ripgrep）预先启动的 wasi Worker 数，在第一个 wasm 程序运行之后才开始（从不运行 wasm 程序的 Pod 不会启动任何一个）：程序的进程与 WASIX 程序的 wasm 线程各有一种，使 wasix-lite 程序两者都能取到；每个都为其程序省去一次 Worker 启动（客户机运行时每次 80 至 100 毫秒；宿主进程中的 `git --version`：Chromium 上不预启动时中位数 145 毫秒，1 个时 112 毫秒，2 个时 85 至 98 毫秒）。每个空闲的按 8 MB 计入 `memoryBudgetMB` 的剩余量（默认 1；`pool: 0` 时为 0） |
 | `poolBurst` | 进程接连启动时预先启动的 Worker 数：当一个在上一个进程启动后 5 秒内启动的进程找不到已启动的 Worker（它要等待约 200 毫秒），池会保持这么多个 Worker，直到 5 秒内不再出现这种未命中，然后结束超出 `pool` 的那些；每个空闲 Worker 按 32 MB 计入 `memoryBudgetMB` 的剩余量（默认 3，手机和小型设备上为 2；`pool: 0` 时为 0；0：只使用 `pool`） |
 | `maxProcesses` | 同时运行的宿主进程数；更多的进程需要等待（默认 8，手机和小型设备上为 6） |
 | `maxThreads` | 它们同时运行的 `worker_threads` 线程数；再多一个就会启动失败（默认为 `maxProcesses` 的两倍） |
@@ -151,6 +152,53 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 - **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--inspect*`、`--prof`、`--cpu-prof`、`--jitless` 等）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。
 - **在运行时**，当它做了宿主模式无法完成的事（没有 wasm 构建的原生插件、尚未实现的 API）：如果尚未产生任何可见效果（没有输出、文件修改、子进程或套接字），它就在客户机中从头重新运行，并重放 stdin（`rerun: true`）；否则它以退出码 70 结束，并在 stderr 上输出 `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)`（`rerun: false`）。
+
+### 客户机就绪之前
+
+使用 `Pod.boot({ waitFor: "host" })`（`docs/guide.zh-CN.md` 的“guest 就绪之前”）时，宿主进程可以在客户机启动完成之前就开始运行：`Pod.boot` 返回时 `status.node` 已经是 `"on"`，`pod.spawn` 的 `node`、`npm` 和 `npx` 立即在宿主上运行，可以使用工作区、宿主共享、net Worker 和端口。在客户机就绪之前：
+
+- 它们在客户机中运行的子进程（shell 脚本、`git`、原生程序），以及回退到客户机的进程，会等待客户机就绪后在其中运行；
+- 它们只按内置规则决定 node 子进程的去向：回退表（镜像的 `/etc/webpod/host-exec.json`，以及 `$HOME` 中学到的那张）要等客户机就绪后才从客户机读取，并作用于此后启动的进程。镜像回退表本应送往客户机的子进程会先在宿主上启动，如果它做了宿主模式无法完成的事，会自行回退；
+- 它们的 TLS 只信任 pod CA（`/etc/webpod/pod-ca.pem`，`SSL_CERT_FILE`），即 net Worker 的 CA；客户机安装好 CA 之后启动的进程会拿到客户机中的那些文件；
+- listen 会立即在 net Worker 上占用端口（页面和其他宿主进程可以连接），客户机就绪后再在客户机中占用（供客户机自己的连接使用）；连接客户机服务器的 `localhost:<port>` 会被拒绝，因为那里还没有程序在监听；
+- kill 客户机的 pid 返回 `ESRCH`。
+
+### 纯宿主 pod
+
+纯宿主 pod 不加载引擎，也不启动客户机：只运行宿主进程，使用 FS Worker 的工作区和宿主共享，以及 net Worker（`docs/design/host-only.md`）。它只需下载几 MB，而不是引擎和镜像（见下表），不到一秒即可就绪，适合只需要 JavaScript 工具链的页面：Agent 的 artifact 或 canvas、在线演练场、编辑器的扩展宿主。
+
+```js
+const pod = await Pod.boot({
+  guest: false,
+  engine: {
+    fs: { url: "../fs-worker/worker.js", init: { podId: "canvas", workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] } },
+    net: { url: "../net-worker/worker.js" },
+  },
+  hostExec: { node: true },
+});
+await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
+(await pod.exec("node", ["index.js"])).stdout; // "v22.23.5\n"
+```
+
+使用 vite 插件时：`bootPod({ guest: false })`（此时插件不需要 `engine` 或 `images`，只需要 `hostExec`）。它和其他带宿主进程的 pod 一样运行在执行源中，并且需要跨源隔离。
+
+- **选项**：`guest: false` 需要 `hostExec.node` 和 `engine.fs`，后者的 `init` 不带 `imageUrl`（没有磁盘）并且 `workspace.localPaths: []`；`engine.net` 可选（没有它就没有网络，也没有 `pod.fetch`）。引擎自身的选项（`manifestUrl`、`bootSnapshot`、`snapshot`、`cmdline` 等）、`image`、`memory`、`cpus`、`network.lan`、`tools` 和 `backend` 会被拒绝（`EINVAL`；`tools` 为 `UNSUPPORTED`，工具包需要带 wpm 的镜像）。
+- **文件**：工作区和宿主共享（`/root`、`/tmp`）与同一 `podId` 的完整 pod 使用相同的存储，完整 pod 之后可以打开它们。`pod.fs` 提供这些挂载点；其他路径为 `ENOENT`（写入为 `EROFS`）。新工作区用 `pod.fs` 或 `importTar` 填充。`pod.snapshot()` 保存工作区和 `$HOME`（带磁盘的 pod 默认拒绝恢复这种快照，除非强制）；内存快照为 `UNSUPPORTED`。
+- **进程**：`node`、`npm`、`npx`，以及宿主 shell 子集内的 `sh -c` 在宿主上运行。这类脚本中不是宿主程序的命令以 127 退出（`sh: ls: not found`），子集之外的脚本会说明它需要客户机的 sh。完整 pod 会放到客户机中运行的东西会立即以 `UNSUPPORTED` 失败并给出原因：其他程序（`git`、不带 `-c` 的 shell）、`pty`、`user`、挂载点之外的 cwd、`--inspect` 以及宿主模式不支持的其他 node 选项。宿主进程中本应在客户机运行的子进程为 `ENOENT`，与 node 报告程序不存在一致；运行中发生回退的进程以退出码 70 结束（不会重跑）。`hostExec.enabled = false` 会被拒绝。
+- **网络**：`pod.fetch`、`pod.net.connect` 和预览可以访问宿主进程的服务器；没有程序监听的端口会立即被拒绝（`ECONNREFUSED`）。宿主进程的 socket 与完整 pod 一样经 net Worker 的路由、CORS 代理和 relay 出站。
+- **状态**：`pod.guestState` 为 `"none"`，`pod.ready.guest` 以 `UNSUPPORTED` reject，`pod.console` 为 `UNSUPPORTED`。
+
+纯宿主 pod 与完整 `node-fast` pod 首次启动的下载量对比（本版本的执行源，按实际传输的压缩大小）：
+
+| | 完整 pod | 纯宿主 pod |
+|---|---|---|
+| 引擎（`qemu-system-x86_64.wasm`、`webpod-guest.data`：内核与 initramfs） | 2.3 MB + 22.2 MB | 无 |
+| 镜像的启动快照（`ram.img.wpz`）及其读取的镜像分块 | 26.8 MB + 这些分块 | 无 |
+| FS Worker 与 net Worker（wasm） | 0.5 MB + 0.5 MB | 0.5 MB + 0.5 MB |
+| host-exec（`node-lib.json`、`host-node.js`、`worker.js`） | 2.8 MB | 2.8 MB |
+| npm 的树（`tree.bin`，只有 npm 等包管理器需要） | 17.1 MB | 17.1 MB |
+
+在 Playwright（Linux，冷缓存，未使用 npm 的树）中，纯宿主 pod 的 `Pod.boot` 在 Chromium、WebKit、Firefox 中分别耗时 0.13 s、0.43 s 和 1.3 s，第一个 `node` 进程的输出分别在页面请求 pod 之后 0.8、1.5 和 1.9 s 到达。
 
 ## `node-fast` 镜像
 

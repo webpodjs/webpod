@@ -842,10 +842,15 @@ impl NetStack {
 
     /// Open a TCP connection from the gateway to `port` on the guest, or to the host process
     /// listening on `port` ([`Self::host_listen`]). Progress is reported by
-    /// [`Self::inbound_events`] after the next polls.
+    /// [`Self::inbound_events`] after the next polls. Without a guest ([`NetConfig::guest`]) a
+    /// port nobody listens on is reset at once.
     pub fn inbound_connect(&mut self, port: u16) -> InboundId {
         let id = InboundId(self.next_id);
         self.next_id += 1;
+        if !self.config.guest && !self.host_listeners.contains(&port) {
+            self.inbound_events.push(InboundEvent::Reset(id));
+            return id;
+        }
         if self.host_listeners.contains(&port) {
             let conn = HostConnId(self.next_id);
             self.next_id += 1;
