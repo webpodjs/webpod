@@ -61,10 +61,9 @@
 ### 其他目录
 
 - `engines/qemu-wasm`：QEMU-Wasm 构建脚本、补丁与引擎 Worker（GPL-2.0）。
-- `edge/cloudflare`：基于 Cloudflare Workers + Durable Objects 的边缘 L4 中继。
 - `scripts/`：发布打包脚本（`scripts/release/`）。Wasm 工具构建配方及编译器构建脚本位于 [webpod-tools](https://github.com/webpodjs/webpod-tools) 仓库。
 
-其他仓库：内置镜像（`base`、`node`、`node-fast`、`python`）在 [webpod-images](https://github.com/webpodjs/webpod-images)；示例应用（`mini-ide`、`agent-sandbox`）与 webpod.top 在 [webpod-examples](https://github.com/webpodjs/webpod-examples)；webpodexec.top 与 webpodsandbox.top 站点在 [webpod-exec](https://github.com/webpodjs/webpod-exec) 与 [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox)。
+其他仓库：内置镜像（`base`、`node`、`node-fast`、`python`）在 [webpod-images](https://github.com/webpodjs/webpod-images)；示例应用（`mini-ide`、`agent-sandbox`）与 webpod.top 在 [webpod-examples](https://github.com/webpodjs/webpod-examples)；webpodexec.top 与 webpodsandbox.top 站点在 [webpod-exec](https://github.com/webpodjs/webpod-exec) 与 [webpod-sandbox](https://github.com/webpodjs/webpod-sandbox)；Cloudflare 上的中继与 CORS 代理（Worker + Durable Objects）在 [webpod-edge](https://github.com/webpodjs/webpod-edge)。
 
 ---
 
