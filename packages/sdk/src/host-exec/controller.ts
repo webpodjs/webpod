@@ -2106,8 +2106,8 @@ export class HostExecController implements HostExecSide {
     }
     const killPid = this.#backend.killPid;
     if (pid >= this.#pidBase) return ESRCH;
-    // Before the guest is up no guest process can be there.
-    if (!killPid) return this.#guestBooting() ? ESRCH : 0;
+    // Before the guest is up (or in a pod without one) no guest process can be there.
+    if (!killPid) return this.#guestBooting() || this._noGuest() ? ESRCH : 0;
     return killPid(m.pid, m.signum, caller.identity?.uid ?? 0).catch(() => ESRCH);
   }
 
