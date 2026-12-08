@@ -452,7 +452,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     fs!.openPort(port2);
     workspaceFs = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
       onPageChanges: (events) => {
-        if (agent) return void agent.notifyChanges(events).catch(() => false);
+        if (agent) return agent.notifyChanges(events).catch(() => false);
         if (earlyChanges && earlyChanges.length + events.length <= EARLY_CHANGES) earlyChanges.push(...events);
         else earlyChanges = null;
       },

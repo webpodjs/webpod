@@ -22,9 +22,19 @@ test('waitFor host: host processes and the workspace before the guest; guest pro
       expect(r.t.guestLs).toContain('a.js');
       if (wait === 'host') {
         expect(r.t.guestStateAtBoot).toBe('booting');
-        expect(r.timeline.indexOf('host ready')).toBe(-1); // (marks carry their time: host ready@<ms>)
         expect(r.timeline.findIndex((e: string) => e.startsWith('host ready@'))).toBe(0);
       } else expect(r.t.guestStateAtBoot).toBe('ready');
     }
   }
+  // In an execution origin: the frame answers the boot before the guest, its guest event brings the rest.
+  await page.goto(`/staged-boot/index.html?pod=staged-${browserName}-exec-${Date.now()}&wait=host&exec=1${boot ? '&boot=1' : ''}`);
+  const r = await page.evaluate(() => (window as any).__staged);
+  console.log(browserName, 'host', 'execution origin', JSON.stringify(r));
+  expect(r.ok, r.error).toBe(true);
+  expect(r.t.guestStateAtBoot).toBe('booting');
+  expect(r.t.hostNodeOut).toMatch(/^v22\.\d+\.\d+ linux$/);
+  expect(r.t.echo).toBe('up\n');
+  expect(r.agent).toMatch(/webpod-agent/);
+  expect(r.bootedFrom).toBe(boot ? 'snapshot' : 'cold');
+  expect(r.timeline.some((e: string) => e.startsWith('guest ready@'))).toBe(true);
 });
