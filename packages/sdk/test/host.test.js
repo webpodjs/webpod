@@ -765,6 +765,22 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
     assert.equal(pod.backend.host.boot.memory, "256M");
     assert.ok(!logs.some((l) => l.startsWith("fs fetch-boot-snapshot")));
     await pod.dispose();
+    // bootSnapshotResume "always": a later boot resumes too, the data disk the snapshot's again.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: false, bootFrom: "published" }), bootSnapshot, bootSnapshotResume: "always", onLog }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(logs.includes("fs restore boot") && logs.some((l) => /resuming it again \(bootSnapshotResume "always"\)/.test(l)), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["again"])).stdout, "again\n");
+    await pod.dispose();
+    // ... but not with local paths on the data disk: warned, cold.
+    logs.length = 0;
+    const withLocal = () => fsWorker("mock-fs-worker.mjs", { podId: "p8", workspace: { localPaths: ["node_modules"] } }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, dataFresh: false, bootFrom: "published" }), onLog });
+    pod = await Pod.boot({ engine: engine({ fs: withLocal, bootSnapshot, bootSnapshotResume: "always", onLog }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /bootSnapshotResume "always" needs a workspace without localPaths \(\/workspace\/node_modules/.test(l)), JSON.stringify(logs));
+    assert.ok(!logs.includes("fs restore boot"));
+    await pod.dispose();
+    await assert.rejects(Pod.boot({ engine: engine({ fs: fsFactory({}), bootSnapshot, bootSnapshotResume: "sometimes" }) }), (e) => e.code === "EINVAL" && /bootSnapshotResume/.test(e.message));
     // The import fails: cold boot.
     pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true }), bootSnapshot, onLog }) });
     assert.equal(pod.backend.bootedFrom, "cold");
