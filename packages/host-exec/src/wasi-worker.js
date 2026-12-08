@@ -4,7 +4,7 @@
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options?, stop? }      <- { type: "booted", version, protocol } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles?, wasmModules? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles?, wasmModules?, marks? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
 // <- { type: "reserve", mb, what } (blocks on ctl for { granted, over? } | { error }: then exit 75)
@@ -64,9 +64,11 @@ const ERRNO = { 1: "EPERM", 2: "ENOENT", 4: "EINTR", 5: "EIO", 7: "E2BIG", 9: "E
 
 // (the start waits for its process's lock: the process's events after it)
 let booting = null, starting = null, control = null;
+// (ms from this Worker's creation to its boot's end: WEBPOD_HOST_STATS's marks.boot)
+let bootedAt = 0;
 self.addEventListener("message", ({ data: m }) => {
   if (m?.type === "boot") {
-    booting = boot(m).then((start) => { hostPost({ type: "booted", version: VERSION, protocol: PROTOCOL }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
+    booting = boot(m).then((start) => { bootedAt = Math.round(performance.now()); hostPost({ type: "booted", version: VERSION, protocol: PROTOCOL }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     starting = booting.then((start) => start(m), () => {});
@@ -174,12 +176,20 @@ async function boot(m) {
     try { return vfs.readAll(fd); } finally { vfs.close(fd); }
   };
   const bytesAt = (path, mod) => bytesOf.get(mod) ?? readBytes(path);
+  // WEBPOD_HOST_STATS: the phases of the program's start (start's marks, the controller's; then its module's read,
+  // rewrite and compile here, none when the page had it, and its instantiation), for its stats trace.
+  let marks = null;
+  const timed = (k, f) => {
+    if (!marks) return f();
+    const t = performance.now();
+    try { return f(); } finally { marks[k] = (marks[k] ?? 0) + Math.round(performance.now() - t); }
+  };
   const moduleOf = (path, bytes) => {
     const st = vfs.stat(path, true), key = path + ":" + st.size + ":" + st.mtimeMs;
     let mod = modules.get(key);
     if (mod) return mod;
-    bytes ??= readBytes(path);
-    mod = new WebAssembly.Module(bytes);
+    bytes ??= timed("read", () => readBytes(path));
+    mod = timed("compile", () => new WebAssembly.Module(bytes));
     bytesOf.set(mod, bytes);
     modules.set(key, mod);
     hostPost({ type: "wasm-module", key, module: mod });
@@ -196,11 +206,11 @@ async function boot(m) {
     const st = vfs.stat(path, true), key = path + ":" + st.size + ":" + st.mtimeMs + ":stop-poll";
     let pm = modules.get(key);
     if (pm) return pm;
-    const bytes = readBytes(path);
+    const bytes = timed("read", () => readBytes(path));
     try { if (memoryImport(bytes)) return null; } catch { return null; }
     let rb = null;
-    try { rb = stopLoops(bytes); } catch {}
-    if (rb) try { pm = new WebAssembly.Module(rb); } catch {}
+    try { rb = timed("rewrite", () => stopLoops(bytes)); } catch {}
+    if (rb) try { pm = timed("compile", () => new WebAssembly.Module(rb)); } catch {}
     pm ??= moduleOf(path, bytes);
     modules.set(key, pm);
     hostPost({ type: "wasm-module", key, module: pm });
@@ -490,6 +500,7 @@ async function boot(m) {
     const stdio = wasiStdio({ stdin: proc.stdin, want: stdinDemand ? (bytes) => sink({ type: "stdin-want", bytes }) : undefined, write: proc.out, tty: proc.tty, pipe });
     const argv = s.argv ?? [], env = {};
     for (const [k, v] of Object.entries(s.env ?? {})) env[k] = String(v);
+    marks = env.WEBPOD_HOST_STATS ? { ...(s.marks ?? {}), boot: bootedAt } : null;
     // The owner host-lock.js names this process's locks by (<pid>.<thread id>.<session>), for a WASI program that takes
     // the same dot-file locks ( sqlite3; impl-wasi.js gives node:wasi's the same): this process's,
     // not an inherited one.
@@ -505,12 +516,13 @@ async function boot(m) {
     // (a sleep on its stop, which ends it)
     const wait = stopWord ?? new Int32Array(new SharedArrayBuffer(4));
     const w = createWasi({ args: argv, env, cwd: s.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep: (ns) => { waitGC(wait, 0, 0, Number(ns) / 1e6); checkStop(); } });
-    // WEBPOD_HOST_STATS (as worker.js's): a WASIX program's end as a stats trace: its wasm memory, its threads.
+    // WEBPOD_HOST_STATS (as worker.js's): the program's end as a stats trace: its wasm memory, a WASIX program's threads,
+    // the phases of its start (marks).
     const t0 = performance.now();
     const statsTrace = (x, more) => {
       if (!env.WEBPOD_HOST_STATS) return;
       const mb = (b) => Math.round((b ?? 0) / 2 ** 20 * 10) / 10;
-      hostPost({ type: "trace", pid: proc.pid, text: "stats " + JSON.stringify({ pid: proc.pid, argv: argv.slice(0, 3).join(" ").slice(0, 80), code: x.code ?? null, signal: x.signal ?? null, wallMs: Math.round(performance.now() - t0), wasm: { memoryMB: mb(x.memoryBytes), ...more } }) });
+      hostPost({ type: "trace", pid: proc.pid, text: "stats " + JSON.stringify({ pid: proc.pid, argv: argv.slice(0, 3).join(" ").slice(0, 80), code: x.code ?? null, signal: x.signal ?? null, wallMs: Math.round(performance.now() - t0), wasm: { memoryMB: mb(x.memoryBytes), ...more }, ...(marks ? { marks } : {}) }) });
     };
     // The signals its program has a handler for (its thread's callback): to its owner, and a child's to the controller
     // too, so that another process's kill of it reaches the handler (kill-pid) rather than ending it.
@@ -870,7 +882,7 @@ async function boot(m) {
         imports.wasi_snapshot_preview1 = imports.wasi_unstable = p1;
         setWaitHook(checkStop);
       }
-      instance = new WebAssembly.Instance(mod, imports);
+      instance = timed("instantiate", () => new WebAssembly.Instance(mod, imports));
       if (typeof instance.exports._start !== "function") return fallback(s.wasm + " is no WASI command (no _start)");
     } catch (e) {
       // Not there, not a module: as exec(2) of it, 127 and 126 from a shell.
@@ -879,6 +891,7 @@ async function boot(m) {
       return fallback("instantiating " + s.wasm + ": " + (e?.message ?? e));
     }
     let code;
+    const memoryBytes = () => instance.exports.memory?.buffer.byteLength;
     try { code = w.start(instance); }
     catch (e) {
       if (e instanceof Ended || e instanceof Stopped || stopped()) return;
@@ -886,9 +899,11 @@ async function boot(m) {
       else {
         // A trap: what the kernel does to a program that aborts.
         try { sink({ type: "out", fd: 2, data: te.encode((argv[0] ?? "wasm") + ": wasm trap: " + (e?.message ?? e) + "\n") }); } catch {}
+        statsTrace({ signal: "SIGABRT", memoryBytes: memoryBytes() });
         return exit(null, "SIGABRT");
       }
     }
+    statsTrace({ code: code >>> 0 & 0xff, memoryBytes: memoryBytes() });
     exit(code >>> 0 & 0xff);
   };
   return (s) => (s.wasixThread ? start(s) : held(s.pid, () => start(s)));

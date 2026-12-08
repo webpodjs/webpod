@@ -475,7 +475,7 @@ The process's owner and the controller get the word with the signals it has hand
 
 `WEBPOD_HOST_DIAG=1` in a host process's environment (`hostExec.env`, a spawn's `env`, or exported in the guest) makes the process post traces, which the SDK logs as warnings (`host-exec [pid] diag...`): its state every 2 s (its last file system operations, event loop, mounts, sockets and children), each blocking wait past 5 s (a 9P reply, `spawnSync`, the controller, stdin), and each wasm compilation and instantiation before and after. In its Worker, `self.__webpodDiag()` returns that state while the event loop is free. `WEBPOD_NAPI_DEBUG=1` prints the messages between a napi-rs substitute and its Web Worker threads.
 
-`WEBPOD_HOST_STATS=1` posts one trace at the process's exit (`host-exec [pid] stats {...}`): its wall and busy time, its 9P calls and waits, its mounts' caches (`vfs`: stat hits and misses, directory listings read, lookups answered from them), the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms; for ES modules acorn's part, reads, and the rewrite cache's hits and stores). A WASIX program's: its wall time from its Worker's start, its wasm memory at its end (`wasm.memoryMB`; a threads build's maximum, `maxMemoryMB`) and the most threads it had at once (`threadsMax`). `WEBPOD_HOST_PROFILE=1` makes the process `console.profile` from its start to its exit, for a DevTools client attached to its Worker.
+`WEBPOD_HOST_STATS=1` posts one trace at the process's exit (`host-exec [pid] stats {...}`): its wall and busy time, its 9P calls and waits, its mounts' caches (`vfs`: stat hits and misses, directory listings read, lookups answered from them), the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms; for ES modules acorn's part, reads, and the rewrite cache's hits and stores). A wasm program's on the WASI runner (a WASIX one's too): its wall time from its start, its wasm memory at its end (`wasm.memoryMB`; a threads build's maximum, `maxMemoryMB`), the most threads a WASIX program had at once (`threadsMax`), and where its start went (`marks`, ms: the wait for a process's slot, `queued`; a tool's plan, `plan`, for `pod.spawn` of a tool's command; the wait for a booted wasi Worker, `worker`; that Worker's boot, `boot`; its module's `read`, `rewrite` (WebKit's loop polls, `src/wasm-stop.js`) and `compile`, none of them when the page had the Module compiled already; `instantiate`). `WEBPOD_HOST_PROFILE=1` makes the process `console.profile` from its start to its exit, for a DevTools client attached to its Worker.
 
 `await pod.hostExec._memReport({ timeoutMs })` (a debugging aid; not a stable API) asks every host Worker what its memory is (`src/mem-report.js`) and sums the answers: each Worker's pid, argv (a thread's id and name), its `WebAssembly.Memory` objects alive (made with `new WebAssembly.Memory`, a module's own, or imported from another Worker: their limits, bytes now, whether shared, and who made them: the package from the stack, else the script, else the module's; on WebKit a package's code has no location in its stacks), its napi-rs and light thread Web Workers, and the page's SharedArrayBuffers for it (its `ctl`, its 9P sessions' rings). A Worker busy in a long task or blocked does not answer in `timeoutMs` (1 s): it is listed with its last answer, `stuck`. No engine reports a Worker's JS heap there (`heap` is null; Chromium's DevTools protocol has it per Worker, `Runtime.getHeapUsage`). It goes through an execution origin's frame to the controller there.
 
@@ -588,7 +588,7 @@ Playwright's Firefox, its own build (Juggler's), captures async stacks for every
 
 Chromium the same session: spawn → first render 4.1–5.4 s, HMR 43–58 ms, `npm ci` 3.9 s, `tsc` 1.4 s, `pnpm install` 9.4 s.
 
-Memory: npm install, npm ci, vite dev with HMR, vitest, then vite dev and vitest at once peak at 3.4–4.1 GB with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle host process costs 17–27 MB on WebKit, 10 MB on Chromium: the page's Workers share one indexed copy of Node's lib, and each decodes the modules its process compiles. Host processes give their memory back when they exit; on WebKit the guest's keeps growing with the processes it runs.
+Memory: npm install, npm ci, vite dev with HMR, vitest, then vite dev and vitest at once peak at 3.4–4.1 GB with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle host process costs about 25 MB on WebKit and 20 MB on Chromium (Memory, below): the page's Workers share one indexed copy of Node's lib, and each decodes the modules its process compiles. Host processes give their memory back when they exit; on WebKit the guest's keeps growing with the processes it runs.
 
 AsyncLocalStorage across `await` (Chromium on the Linux machine above, 0.2.0-rc.0's engine and `node-fast`, host processes in an execution origin, a cold pod per run with the cases one after the other; runs here vary by up to 15 %). Package managers and tsc run without it (`ACF_SKIP`), as fast as with `WEBPOD_ACF=0` (medians of 5 runs):
 
@@ -626,3 +626,35 @@ A directory's walk and a WASI program's files (the test harness's processes, `ru
 What is left of git's and rg's 9P traffic is mostly a round trip per file opened and git add's writes of its objects (a temporary file written, linked to its name, unlinked: three waits each). `npm ci` and vite dev's cold start are as before.
 
 Stats of a directory's entries that come all at once, as rimraf's `fs.promises.rm(path, { recursive: true })` makes them (npm ci removes an existing node_modules so, each top-level entry's at once), fetch each stat once: a stat of an entry a prefetch asked for already, its answer still on its way, prefetches nothing more. Each of them fetched the next entries again: about 40 9P requests a file, a million for the 16k files of an Angular app's node_modules, 128 s in Chromium (WebKit and Firefox make as many: the case below); 100k and 3.6 s now. The case rm-concurrent-prefetch (960 files) made 81,422 requests, 6,755 now.
+
+### Memory
+
+What host processes hold in the browser, for setting a pod's limits on phones and tablets. On iOS and iPadOS the app's page, the execution origin's frame and every Worker (the engine's, the FS and net Workers, host processes) share one WebContent process, and with it the tab's memory limit; desktop Chromium runs the execution origin, another site, in a renderer process of its own.
+
+The content process's resident memory for each more process or idle Worker (Playwright on Linux, Chromium 159, Firefox 159 and WebKit 27.2; a host-only pod on the real FS and net Workers, with npm's tree and node's lib loaded; 8 more at once after 2 already running; 2 or 3 runs; MB):
+
+| | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| a node process at rest (`node -e` with a timer) | 20–21 | 9–18 | 24–26 |
+|... with npm's modules loaded (`require` of npm's `lib/npm.js`) | 24–26 | 9–13 | 46–49 |
+| an idle Worker of the pool (`pool`, `poolBurst`) | 19 | 13–16 | 28–30 |
+| a wasm program on the WASI runner, waiting on stdin | 6–7 | 1–2 | 11–12 |
+| an idle wasi Worker (`wasiPool`) | 6 | 2 | 10–11 |
+
+Firefox frees its Workers' memory later than the others, hence its ranges. What a program allocates comes on top, as in native node: a dev server, a language server or an editor's extension host takes tens to hundreds of MB.
+
+What the page holds for them, besides their JavaScript:
+
+- **Once per page**: node's lib (`node-lib.json`, 8.6 MB), on one SharedArrayBuffer that every node Worker of the page reads (the page's pods with the same URL share it), instead of a copy each. wasi Workers do not load it.
+- **Once per pod**: its read-only trees, each on one SharedArrayBuffer for all its Workers: npm's (`tree.bin`, 17 MB) and those of `hostExec.tree` and `addTree` (an IDE's server package: its size). Each pod has its own, also when two pods of a page name the same URL. A URL is read into its SharedArrayBuffer as it downloads; an `ArrayBuffer` is copied onto one once (in an execution origin it is transferred there first).
+- **Per Worker** (a process, a `worker_threads` thread, an idle Worker of a pool), SharedArrayBuffers the page makes for it: its 9P sessions, a ring of 1 MiB each way for the workspace and for each host share (`$HOME` and `/tmp` in `node-fast`: 6 MiB in all), resident as far as its traffic has gone round them; `ctl`, for its synchronous answers (a `spawnSync`'s output, WebCrypto, assets), 1 MiB that grows up to `syncBufferBytes` (16 MiB) for an answer that needs it where the browser has growable SharedArrayBuffers, else all of it from the start, resident as far as answers have written it (a wasi Worker's: 4 KiB); its process's stdin pipe, `stdinBytes` (64 KiB). A node Worker compiles host-node.js (1.1 MB) and runs node's bootstrap; a wasi Worker loads wasi-worker.js and its modules, its program's Module is compiled once for the page, and its wasm memory is the program's.
+
+`_memReport()` (Diagnostics) lists each Worker's buffers and wasm memories.
+
+The defaults on phones and small devices (`maxProcesses` 6, `pool` 1 with `poolBurst` 2, `wasiPool` 1, `memoryBudgetMB` 768) favour the next process's start. Where memory counts more:
+
+- `pool: 0` boots no node Worker ahead (`poolBurst` and `wasiPool` default to 0 then): each process boots its own (100 to 150 ms more for each start), and none sits idle. An IDE with its server took 280 MB less with it on the iOS 26 Simulator.
+- `wasiPool: 1` next to `pool: 0`, when wasm tools run often (git, ripgrep): a wasi Worker costs a few MB.
+- `maxProcesses: 4` caps the processes running at once, the others waiting for a slot: count 25 to 50 MB each at rest in WebKit, plus what their programs allocate.
+- `memoryBudgetMB` bounds only the processes that declare their memory (a tool's `memoryMB`) and, while they burst, the pools' idle Workers (32 MB each, 8 for a wasi Worker); a node process's own memory is not in it, only `maxProcesses` limits those.
+- Large trees as URLs: no copy in the app's page, and none in the execution origin's beyond their SharedArrayBuffer.

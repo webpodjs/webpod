@@ -475,7 +475,7 @@ wpm 在 pod 中运行：它的请求是宿主进程的请求（经过 net Worker
 
 在宿主进程的环境中设置 `WEBPOD_HOST_DIAG=1`（`hostExec.env`、spawn 的 `env`，或在客户机中 export），会让进程发出跟踪信息，SDK 把它们记录为警告（`host-exec [pid] diag...`）：每 2 秒一次它的状态（最近的文件系统操作、事件循环、挂载点、套接字和子进程），每次超过 5 秒的阻塞等待（9P 应答、`spawnSync`、控制器、stdin），以及每次 wasm 编译和实例化的前后。在它的 Worker 中，`self.__webpodDiag()` 会在事件循环空闲时返回该状态。`WEBPOD_NAPI_DEBUG=1` 打印 napi-rs 替代品与其 Web Worker 线程之间的消息。
 
-`WEBPOD_HOST_STATS=1` 在进程退出时发出一条跟踪信息（`host-exec [pid] stats {...}`）：它的墙钟时间和忙碌时间、9P 调用和等待、挂载点的缓存（`vfs`：stat 命中和未命中、读取的目录列表、由它们应答的查找）、AsyncLocalStorage 重写的工作量（`acf`）、启动的各个阶段（`marks`：从其 Worker 创建，即 `timeOrigin` 起，到 host-node.js 加载完成、boot 消息、node 的 lib、node 的引导、start 消息、主模块、退出的毫秒数），以及它编译的内容（`lib`：node 自己的模块，`cjs`，`esm`：数量、长度、毫秒数；对于 ES 模块还有 acorn 所占部分、读取次数，以及重写缓存的命中和存储）。WASIX 程序的统计：从其 Worker 启动起的墙钟时间、结束时的 wasm 内存（`wasm.memoryMB`；线程构建的最大值 `maxMemoryMB`）以及同时拥有的最多线程数（`threadsMax`）。`WEBPOD_HOST_PROFILE=1` 让进程从启动到退出执行 `console.profile`，供附加到其 Worker 的 DevTools 客户端使用。
+`WEBPOD_HOST_STATS=1` 在进程退出时发出一条跟踪信息（`host-exec [pid] stats {...}`）：它的墙钟时间和忙碌时间、9P 调用和等待、挂载点的缓存（`vfs`：stat 命中和未命中、读取的目录列表、由它们应答的查找）、AsyncLocalStorage 重写的工作量（`acf`）、启动的各个阶段（`marks`：从其 Worker 创建，即 `timeOrigin` 起，到 host-node.js 加载完成、boot 消息、node 的 lib、node 的引导、start 消息、主模块、退出的毫秒数），以及它编译的内容（`lib`：node 自己的模块，`cjs`，`esm`：数量、长度、毫秒数；对于 ES 模块还有 acorn 所占部分、读取次数，以及重写缓存的命中和存储）。WASI 运行器上的 wasm 程序（包括 WASIX 程序）的统计：从其启动起的墙钟时间、结束时的 wasm 内存（`wasm.memoryMB`；线程构建的最大值 `maxMemoryMB`）、WASIX 程序同时拥有的最多线程数（`threadsMax`），以及启动时间花在了哪里（`marks`，毫秒：等待进程名额 `queued`；工具的执行计划 `plan`，用于 `pod.spawn` 工具的命令；等待已启动的 wasi Worker `worker`；该 Worker 的启动 `boot`；其模块的读取 `read`、重写 `rewrite`（WebKit 的循环轮询，`src/wasm-stop.js`）与编译 `compile`，页面已有编译好的 Module 时这三项都没有；实例化 `instantiate`）。`WEBPOD_HOST_PROFILE=1` 让进程从启动到退出执行 `console.profile`，供附加到其 Worker 的 DevTools 客户端使用。
 
 `await pod.hostExec._memReport({ timeoutMs })`（调试辅助功能；不是稳定的 API）询问每个宿主 Worker 的内存情况（`src/mem-report.js`）并汇总应答：每个 Worker 的 pid、argv（线程的 id 和名称）、存活的 `WebAssembly.Memory` 对象（由 `new WebAssembly.Memory` 创建、模块自己的，或从另一个 Worker 导入的：它们的限制、当前字节数、是否共享，以及创建者：从调用栈得到的包，否则为脚本，否则为模块的；在 WebKit 上，包的代码在调用栈中没有位置信息）、它的 napi-rs 和轻量线程 Web Worker，以及页面为它分配的 SharedArrayBuffer（它的 `ctl`、其 9P 会话的环形缓冲区）。忙于长任务或被阻塞的 Worker 不会在 `timeoutMs`（1 秒）内应答：它会带着上一次的应答被列出，并标记为 `stuck`。没有引擎在那里报告 Worker 的 JS 堆（`heap` 为 null；Chromium 的 DevTools 协议按 Worker 提供它，即 `Runtime.getHeapUsage`）。它会经由执行源的 iframe 到达那里的控制器。
 
@@ -588,7 +588,7 @@ Playwright 的 Firefox 是它自己的构建（Juggler 的），会为每个页�
 
 同一会话中的 Chromium：spawn → 首次渲染 4.1–5.4 秒，HMR 43–58 毫秒，`npm ci` 3.9 秒，`tsc` 1.4 秒，`pnpm install` 9.4 秒。
 
-内存：依次执行 npm install、npm ci、带 HMR 的 vite dev、vitest，然后同时运行 vite dev 和 vitest，使用宿主模式时峰值为 3.4–4.1 GB，使用客户机的 node 时为 8.3 GB（Chromium：2.7 和 3.7 GB）。一个空闲的宿主进程在 WebKit 上占用 17–27 MB，在 Chromium 上占用 10 MB：页面中的各 Worker 共享 Node lib 的一份带索引的副本，每个 Worker 只解码其进程编译的模块。宿主进程退出时会归还其内存；在 WebKit 上，客户机的内存会随它运行的进程不断增长。
+内存：依次执行 npm install、npm ci、带 HMR 的 vite dev、vitest，然后同时运行 vite dev 和 vitest，使用宿主模式时峰值为 3.4–4.1 GB，使用客户机的 node 时为 8.3 GB（Chromium：2.7 和 3.7 GB）。一个空闲的宿主进程在 WebKit 上约占用 25 MB，在 Chromium 上约 20 MB（见下文“内存”）：页面中的各 Worker 共享 Node lib 的一份带索引的副本，每个 Worker 只解码其进程编译的模块。宿主进程退出时会归还其内存；在 WebKit 上，客户机的内存会随它运行的进程不断增长。
 
 跨 `await` 的 AsyncLocalStorage（上面那台 Linux 机器上的 Chromium，0.2.0-rc.0 的引擎和 `node-fast`，宿主进程运行在执行源中，每次运行一个冷 pod，各用例依次执行；这里各次运行之间的差异最多可达 15%）。包管理器和 tsc 不使用它运行（`ACF_SKIP`），速度与 `WEBPOD_ACF=0` 时相同（5 次运行的中位数）：
 
@@ -626,3 +626,35 @@ Playwright 的 Firefox 是它自己的构建（Juggler 的），会为每个页�
 git 和 rg 剩下的 9P 流量主要是每打开一个文件一次往返，以及 git add 写入其对象（写一个临时文件、链接到其名称、取消链接：每次三次等待）。`npm ci` 和 vite dev 的冷启动与之前相同。
 
 同时到来的对一个目录中各条目的 stat，如 rimraf 的 `fs.promises.rm(path, { recursive: true })` 所发出的（npm ci 就是这样删除已有的 node_modules 的，每个顶层条目的 stat 同时发出），每个 stat 只获取一次：对预取已经请求过、应答仍在途中的条目的 stat，不会再预取更多内容。之前它们每个都会重新获取后续条目：每个文件约 40 个 9P 请求，对一个 Angular 应用 node_modules 中的 16k 个文件就是一百万个请求，Chromium 中需要 128 秒（WebKit 和 Firefox 发出的请求一样多：见下面的用例）；现在是 10 万个请求、3.6 秒。用例 rm-concurrent-prefetch（960 个文件）原来发出 81,422 个请求，现在是 6,755 个。
+
+### 内存
+
+宿主进程在浏览器中占用的内存，供在手机和平板上设定 Pod 的上限时参考。在 iOS 和 iPadOS 上，应用页面、执行源的 frame 以及所有 Worker（引擎的、FS 与 net Worker、宿主进程）都在同一个 WebContent 进程中，共用标签页的内存上限；桌面版 Chromium 则把执行源（另一个站点）放在它自己的渲染进程中。
+
+每多一个进程或空闲 Worker，内容进程常驻内存的增量（Linux 上的 Playwright，Chromium 159、Firefox 159、WebKit 27.2；纯宿主 Pod，使用真实的 FS 与 net Worker，已加载 npm 的树和 node 的 lib；已有 2 个在运行时再同时启动 8 个；2 到 3 次运行；MB）：
+
+| | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| 静止的 node 进程（带定时器的 `node -e`） | 20–21 | 9–18 | 24–26 |
+|……已加载 npm 的模块（`require` npm 的 `lib/npm.js`） | 24–26 | 9–13 | 46–49 |
+| 池中空闲的 Worker（`pool`、`poolBurst`） | 19 | 13–16 | 28–30 |
+| WASI 运行器上等待 stdin 的 wasm 程序 | 6–7 | 1–2 | 11–12 |
+| 空闲的 wasi Worker（`wasiPool`） | 6 | 2 | 10–11 |
+
+Firefox 释放其 Worker 内存的时机比另外两者晚，因此范围较大。程序自己分配的内存另计，与原生 node 相同：开发服务器、语言服务器或编辑器的扩展宿主会占用几十到几百 MB。
+
+除它们的 JavaScript 之外，页面还为它们持有：
+
+- **每个页面一份**：node 的 lib（`node-lib.json`，8.6 MB），放在一个 SharedArrayBuffer 上，页面中所有 node Worker 都读取它（页面中使用同一 URL 的 Pod 共用它），而不是每个 Worker 一份。wasi Worker 不加载它。
+- **每个 Pod 一份**：它的只读树，每棵树一个 SharedArrayBuffer，供其所有 Worker 共用：npm 的（`tree.bin`，17 MB），以及 `hostExec.tree` 和 `addTree` 的（例如 IDE 的服务端包：其大小）。每个 Pod 各有一份，即使页面中的两个 Pod 使用同一 URL 也是如此。URL 会边下载边读入其 SharedArrayBuffer；`ArrayBuffer` 会被复制一次（使用执行源时先转移到执行源）。
+- **每个 Worker**（一个进程、一个 `worker_threads` 线程、池中的一个空闲 Worker）由页面为它创建的 SharedArrayBuffer：它的 9P 会话，工作区与每个宿主共享目录各有一对每个方向 1 MiB 的环形缓冲区（`node-fast` 中的 `$HOME` 与 `/tmp`：共 6 MiB），其流量在环中走过多少就常驻多少；`ctl`，用于同步应答（`spawnSync` 的输出、WebCrypto、资源文件）：1 MiB，在支持可增长 SharedArrayBuffer 的浏览器中按应答所需增长到 `syncBufferBytes`（16 MiB），否则一开始就是全部大小，应答写到多少就常驻多少（wasi Worker 的：4 KiB）；其进程的 stdin 管道 `stdinBytes`（64 KiB）。node Worker 会编译 host-node.js（1.1 MB）并运行 node 的引导过程；wasi Worker 只加载 wasi-worker.js 及其模块，其程序的 Module 在页面中只编译一次，其 wasm 内存属于程序本身。
+
+`_memReport()`（诊断）列出每个 Worker 的缓冲区和 wasm 内存。
+
+手机和小型设备上的默认值（`maxProcesses` 6，`pool` 1 且 `poolBurst` 2，`wasiPool` 1，`memoryBudgetMB` 768）偏向于加快下一个进程的启动。内存更重要时：
+
+- `pool: 0` 不预先启动 node Worker（此时 `poolBurst` 和 `wasiPool` 默认为 0）：每个进程启动自己的 Worker（每次启动多 100 到 150 ms），没有空闲的 Worker。一个带服务端的 IDE 在 iOS 26 模拟器上因此少用 280 MB。
+- 在 `pool: 0` 之外设置 `wasiPool: 1`，适用于经常运行 wasm 工具（git、ripgrep）的应用：一个 wasi Worker 只占几 MB。
+- `maxProcesses: 4` 限制同时运行的进程数，其余的等待空位：在 WebKit 中每个静止时按 25 到 50 MB 计，另加其程序分配的内存。
+- `memoryBudgetMB` 只约束声明了内存的进程（工具的 `memoryMB`）以及突发期间各池中的空闲 Worker（每个 32 MB，wasi Worker 8 MB）；node 进程本身的内存不计入其中，只有 `maxProcesses` 限制它们。
+- 大的树用 URL 提供：应用页面中没有副本，执行源中除其 SharedArrayBuffer 外也没有。

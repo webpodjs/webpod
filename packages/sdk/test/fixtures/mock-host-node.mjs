@@ -114,7 +114,7 @@ async function run(m) {
   for (const a of JSON.parse(actions)) {
     const [op, ...x] = a;
     if (op === "out") out(x[0], x[1]);
-    else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env }) + "\n");
+    else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env, marks: m.marks }) + "\n");
     else if (op === "signals" || op === "tty") {
       report(op === "signals" ? { type: "signals", signals: x[0] } : { type: "tty", fd: x[0], raw: x[1] });
       // (a child's to the controller too, as host-exec's worker.js host.onSignals: another process's kill reaches them)
