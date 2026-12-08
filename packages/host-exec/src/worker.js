@@ -575,7 +575,8 @@ async function boot(m) {
     HostNode.stackSources.set(b, { name: u, column: 0 });
     return b;
   };
-  const esmNode = (u) => u.startsWith("webpod-esm:") || u.startsWith("file:");
+  // (a module body: a file's, or one of another scheme, data:)
+  const esmNode = (u) => u.startsWith("webpod-esm:") || !u.startsWith("webpod-");
   const forget = (us) => { for (const u of us) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); } };
   // kept: the URLs of the blobs it makes.
   const blobOf = (root, source, kept = []) => {

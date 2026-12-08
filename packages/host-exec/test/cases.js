@@ -559,6 +559,44 @@ export const cases = [
     args: ["--import", "./register.mjs", "main.ts"],
     stdout: "hello thread hooks\n",
   },
+  // module.register of a data: URL, and modules of data: URLs: one its resolve hook gives, a JSON one (with), one imported directly (import.meta: no filename, no dirname)
+  {
+    name: "esm-hooks-register-data",
+    files: {
+      "main.mjs": "import { register } from 'node:module';\nregister('data:text/javascript;base64,' + Buffer.from(\"export async function resolve(specifier, context, next) {\\n  if (specifier === 'virtual:api') return { url: 'data:text/javascript,' + encodeURIComponent('export const n = 42; export const meta = [typeof import.meta.filename, typeof import.meta.dirname, import.meta.url.slice(0, 5)].join(\\\" \\\");'), shortCircuit: true };\\n  return next(specifier, context);\\n}\\n\").toString('base64'), import.meta.url);\nconst { n, meta } = await import('virtual:api');\nconst j = await import('data:application/json,{\"x\":[1,2]}', { with: { type: 'json' } });\nconst d = await import('data:text/javascript,export default import.meta.url.length');\nconsole.log(n, meta, j.default.x.join(), d.default);\n",
+    },
+    args: ["main.mjs"],
+    stdout: "42 undefined undefined data: 1,2 58\n",
+  },
+  // data: URL modules without hooks: ES and JSON ones; a relative import in one and a type other than JavaScript's or JSON's fail as in node
+  {
+    name: "esm-data-url",
+    files: {
+      "main.mjs": "import d, { x } from 'data:text/javascript,export const x = 1; export default \"d\";';\nimport j from 'data:application/json,{\"y\":2}' with { type: 'json' };\nconst codes = [];\nfor (const s of ['data:text/javascript,import \"./rel.mjs\"', 'data:text/plain,x']) { try { await import(s); codes.push('ok'); } catch (e) { codes.push(e.code); } }\nconsole.log(d, x, j.y, codes.join(' '));\n",
+    },
+    args: ["main.mjs"],
+    stdout: "d 1 2 ERR_UNSUPPORTED_RESOLVE_REQUEST ERR_UNKNOWN_MODULE_FORMAT\n",
+  },
+  // ... a MessagePort passed to the hooks' initialize in register's data (transferList)
+  {
+    name: "esm-hooks-register-port",
+    files: {
+      "main.cjs": "const { register } = require('node:module');\nconst { port1, port2 } = new MessageChannel();\nport1.onmessage = ({ data }) => { console.log('main got', data); if (data === 'hello') port1.postMessage('ping'); else port1.close(); };\nregister('data:text/javascript,' + encodeURIComponent(\"export async function initialize({ port, greeting }) {\\n  port.postMessage(greeting);\\n  port.onmessage = ({ data }) => port.postMessage('echo ' + data);\\n}\\n\"), { parentURL: 'file:///', data: { port: port2, greeting: 'hello' }, transferList: [port2] });\nconsole.log('registered');\n",
+    },
+    args: ["main.cjs"],
+    stdout: "registered\nmain got hello\nmain got echo ping\n",
+  },
+  // ... a resolve hook that waits for the main thread (VS Code's extension host): import() asks the hooks asynchronously
+  {
+    name: "esm-hooks-register-vscode",
+    files: {
+      "main.cjs": "// As VS Code's extension host (NodeModuleESMInterceptor): a hooks module as a data: URL, a MessagePort in register's\n// data, and import 'vscode' resolved by asking this thread, which answers with a data: URL module per extension.\nconst { register } = require('node:module');\nconst { pathToFileURL } = require('node:url');\nconst dataUri = (s) => 'data:text/javascript;base64,' + Buffer.from(s).toString('base64');\nglobalThis.__api = (key) => ({ version: '1.0', show: (m) => m + ' from ' + key.split('/').slice(-2).join('/') });\nconst { port1, port2 } = new MessageChannel();\nlet asked = 0;\nport1.onmessage = ({ data }) => {\n  asked++;\n  port1.postMessage({ id: data.id, url: dataUri('const api = globalThis.__api(' + JSON.stringify(data.url) + ');\\nexport const version = api.version;\\nexport const show = api.show;\\nexport default api;\\n') });\n};\nregister(dataUri(\"let lookup;\\nexport async function initialize({ port }) {\\n  const pending = new Map();\\n  let ids = 0;\\n  port.onmessage = ({ data }) => pending.get(data.id)?.(data.url);\\n  lookup = (url) => new Promise((resolve) => { const id = ids++; pending.set(id, resolve); port.postMessage({ id, url }); });\\n}\\nexport async function resolve(specifier, context, nextResolve) {\\n  if (specifier !== 'vscode' || !context.parentURL) return nextResolve(specifier, context);\\n  return { url: await lookup(context.parentURL), shortCircuit: true };\\n}\\n\"), { parentURL: pathToFileURL(__filename).href, data: { port: port2 }, transferList: [port2] });\n(async () => {\n  for (const ext of ['./a/ext.mjs', './b/ext.mjs']) console.log(await (await import(ext)).activate());\n  console.log('asked', asked);\n  port1.close();\n})();\n",
+      "a/ext.mjs": "import * as vscode from 'vscode';\nimport { show } from 'vscode';\nexport function activate() { return vscode.version + ' ' + show('hi'); }\n",
+      "b/ext.mjs": "export async function activate() { const vscode = await import('vscode'); return vscode.default.show('lazy'); }\n",
+    },
+    args: ["main.cjs"],
+    stdout: "1.0 hi from a/ext.mjs\nlazy from b/ext.mjs\nasked 2\n",
+  },
   // ---- ES module cycles: blob: URLs cannot express one, so such a graph is linked and run by the synchronous loader ----
   {
     name: "esm-cycle",
