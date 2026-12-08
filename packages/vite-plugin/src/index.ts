@@ -636,6 +636,7 @@ export async function bootPod(options = {}) {
   if (exec) {
     return Pod.boot({
       executionOrigin,
+      waitFor: options.waitFor,
       memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
       cpus: options.cpus,
       persist: id,
@@ -656,6 +657,7 @@ export async function bootPod(options = {}) {
   }
   return Pod.boot({
     executionOrigin: false,
+    waitFor: options.waitFor,
     // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
     memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
     cpus: options.cpus,
@@ -664,7 +666,7 @@ export async function bootPod(options = {}) {
     network: options.network || undefined,
     engine: {
       manifestUrl: urls.engineManifest,
-      // A factory: a snapshot that does not resume falls back to a cold boot on a new FS Worker.
+      // A factory: the FS Worker opens while the engine starts (and a boot snapshot's boot.json loads).
       fs: () => fsWorker(urls.fsWorker, init, log),
       net: noNet ? undefined : netWorker(urls.netWorker, log),
       bootSnapshot,
