@@ -46,23 +46,48 @@ export function parseRange(header: string | undefined, size: number): [number, n
   return start > end || start >= size ? "bad" : [start, end];
 }
 
-/** Serves `file` (already resolved) with Range support. Returns false if it is not a file. */
+/**
+ * Whether the browser's copy (its If-None-Match, else its If-Modified-Since) is the file's: `etag`, or not modified since
+ * `mtimeMs` (to the second, an HTTP date's).
+ */
+function unchanged(req: IncomingMessage, etag: string, mtimeMs: number): boolean {
+  const match = req.headers["if-none-match"];
+  if (match !== undefined) return match.split(",").some((t) => t.trim() === "*" || t.trim().replace(/^W\//, "") === etag.replace(/^W\//, ""));
+  const since = Date.parse(req.headers["if-modified-since"] ?? "");
+  return !Number.isNaN(since) && Math.floor(mtimeMs / 1000) * 1000 <= since;
+}
+
+/**
+ * Serves `file` (already resolved) with Range support. Returns false if it is not a file. Validators (ETag, Last-Modified)
+ * with `no-cache`: each use of a file asks whether it changed, and what did not is a 304 (each host process's Worker
+ * loads host-exec's scripts again: without them every one of its files was downloaded whole each time).
+ */
 export function sendFile(req: IncomingMessage, res: ServerResponse, file: string, extra: Record<string, string> = {}): boolean {
-  let size: number;
+  let size: number, mtimeMs: number;
   try {
     const st = statSync(file);
     if (!st.isFile()) return false;
     size = st.size;
+    mtimeMs = st.mtimeMs;
   } catch {
     return false;
   }
+  const etag = `W/"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
   const headers: Record<string, string | number> = {
     ...ASSET_HEADERS,
     ...extra,
     "Content-Type": TYPES[extname(file)] ?? "application/octet-stream",
     "Accept-Ranges": "bytes",
     "Cache-Control": "no-cache",
+    ETag: etag,
+    "Last-Modified": new Date(mtimeMs).toUTCString(),
   };
+  // (with the isolation headers too: WebKit takes a Worker script's from the 304)
+  if (unchanged(req, etag, mtimeMs)) {
+    const { "Content-Type": _, "Accept-Ranges": __, ...kept } = headers;
+    res.writeHead(304, kept).end();
+    return true;
+  }
   const range = parseRange(req.headers.range, size);
   if (range === "bad") {
     res.writeHead(416, { ...headers, "Content-Range": `bytes */${size}` }).end();
