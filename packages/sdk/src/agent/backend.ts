@@ -282,11 +282,11 @@ function helloWait(ms: number, downloads: AgentBackendOptions["helloDownloads"])
   const from = worker.downloaded;
   let reject!: (e: Error) => void;
   const promise = new Promise<never>((_, r) => (reject = r));
-  const watch = progressTimeout(ms, stallMs, (hidden) => {
+  const watch = progressTimeout(ms, stallMs, (hidden, busy) => {
     unsubscribe();
     const got = worker.downloaded - from;
     const note = got > 0 ? ` (the FS Worker downloaded ${(got / 1e6).toFixed(1)} MB meanwhile, nothing for the last ${Math.round(stallMs / 1000)} s)` : "";
-    reject(new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}${hiddenNote(hidden)}`));
+    reject(new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}${hiddenNote(hidden, busy)}`));
   });
   const unsubscribe = worker.onDownload(watch.progress);
   return {
@@ -697,8 +697,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     const req = nextReq++;
     const pending = new Deferred<void>();
     opRequests.set(req, pending);
-    const cancel = visibleTimeout(timeoutMs, (hidden) => {
-      if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)${hiddenNote(hidden)}`));
+    const cancel = visibleTimeout(timeoutMs, (hidden, busy) => {
+      if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)${hiddenNote(hidden, busy)}`));
     });
     void pending.promise.finally(cancel).catch(() => {});
     send(build(req)).catch((e) => {

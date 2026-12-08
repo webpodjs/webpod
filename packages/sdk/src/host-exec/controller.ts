@@ -2,7 +2,7 @@ import { STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
 import { ProcessOutput } from "../output.js";
-import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signal } from "../types.js";
+import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodListen, PodListenChange, PodListens, Signal } from "../types.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
@@ -230,6 +230,8 @@ export interface HostExecSide extends PodHostExec {
   spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null;
   /** Where the backend will run `req` when `spawn` returned null (default "guest"). */
   runnerOf?(req: BackendSpawnRequest): HostRunner;
+  /** The listening ports of the host processes it runs (`pod.net.on("listen")`). */
+  readonly listens?: PodListens;
   dispose(): Promise<void>;
 }
 
@@ -462,6 +464,8 @@ export class HostExecController implements HostExecSide {
   readonly #unixEarly = new Map<number, HostWorker>();
   /** UDP between host processes: the pod's host UDP ports. */
   readonly #udp = new UdpPorts<HostWorker>();
+  /** Who watches the host processes' listens (`listens`, pod.net.on("listen")). */
+  readonly #listenWatchers = new Set<(c: PodListenChange) => void>();
   #unixIds = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
@@ -1049,7 +1053,10 @@ export class HostExecController implements HostExecSide {
       for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(w.netId, l.port);
       this.#backend.hostNet?.close(w.netId);
     }
-    for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+    for (const l of w.listens?.values() ?? []) {
+      if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+      this.#listenChange("close", w, l);
+    }
     w.listens?.clear();
     this.#unixGone(w);
     this.#udp.gone(w);
@@ -1509,8 +1516,51 @@ export class HostExecController implements HostExecSide {
       return { error: -ENOTSUP };
     }
     const req = ++this.#listenReqs;
-    (rec.listens ??= new Map()).set(req, { port, guest: held, address: m.address, uid: m.uid });
+    const l = { port, guest: held, address: m.address, uid: m.uid };
+    (rec.listens ??= new Map()).set(req, l);
+    this.#listenChange("listen", rec, l);
     return { port, req };
+  }
+
+  /**
+   * The host processes' listening ports (pod.net.on("listen"), pod.net.listening()): a watcher gets the current ones as
+   * `listen` (in a microtask), then each listen and each close, a process's end closing its own.
+   */
+  get listens(): PodListens {
+    return {
+      watch: (listener) => {
+        this.#listenWatchers.add(listener);
+        queueMicrotask(() => {
+          if (!this.#listenWatchers.has(listener)) return;
+          for (const e of this.#listening()) listener({ type: "listen", ...e });
+        });
+        return () => void this.#listenWatchers.delete(listener);
+      },
+      snapshot: async () => this.#listening(),
+    };
+  }
+
+  #listening(): PodListen[] {
+    const out: PodListen[] = [];
+    for (const w of this.#workers) if (!w.dead) for (const l of w.listens?.values() ?? []) out.push(this.#listenEntry(w, l));
+    return out;
+  }
+
+  #listenEntry(w: HostWorker, l: { port: number; address: string }): PodListen {
+    const pid = w.pid ?? w.root?.pid ?? null, argv = (w.proc ?? w.root?.proc)?.argv;
+    return { port: l.port, address: l.address, runner: "host", pid, ...(argv?.length ? { command: argv.join(" ").slice(0, 512) } : {}) };
+  }
+
+  #listenChange(type: "listen" | "close", w: HostWorker, l: { port: number; address: string }): void {
+    if (this.#listenWatchers.size === 0) return;
+    const c: PodListenChange = { type, ...this.#listenEntry(w, l) };
+    for (const f of [...this.#listenWatchers]) {
+      try {
+        f(c);
+      } catch (e) {
+        this.#log("warn", `host-exec: a listen watcher threw: ${(e as Error).message}`);
+      }
+    }
   }
 
   /**
@@ -1595,6 +1645,7 @@ export class HostExecController implements HostExecSide {
     const l = rec.listens?.get(req);
     if (!l) return;
     rec.listens!.delete(req);
+    this.#listenChange("close", rec, l);
     if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
   }

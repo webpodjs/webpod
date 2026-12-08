@@ -53,8 +53,9 @@ const startRetryOf = (o: ExposeOptions) => (o.startRetry === false ? 0 : typeof 
 
 type Container = ServiceWorkerContainer;
 
-/** Per-page registry of pods whose previews this page serves on its own origin. */
+/** Per-page registry of pods whose previews this page serves on its own origin, and the preview worker of each. */
 const owned = new Map<string, NetPortSink>();
+const ownedBy = new Map<string, ServiceWorkerRegistration>();
 let listening = false;
 
 /**
@@ -78,11 +79,33 @@ function keepAlive(reg: ServiceWorkerRegistration): void {
   }, KEEPALIVE_MS);
 }
 
+/**
+ * Ports of a pod whose preview was withdrawn (unexposePort), until they are exposed again: a request for one, by whatever
+ * serves the pod's previews (a preview page's WebSocket to it too), is answered `not-exposed`, which the preview worker
+ * shows as it shows a pod that is not exposed (503, x-webpod-error: pod-not-running). A worker that restarted and
+ * forgot what it knew still asks this page.
+ */
+const withdrawn = new Map<string, Set<number>>();
+
+/** Hands a preview worker's request for `port` (an older worker's: undefined) of `podId` to the pod, unless withdrawn. */
+function openPreviewPort(podId: string, port: unknown, sink: NetPortSink, channel: MessagePort): void {
+  if (typeof port === "number" && withdrawn.get(podId)?.has(port)) {
+    channel.postMessage({ t: "error", code: "not-exposed", message: `port ${port} of pod ${podId} is not exposed` });
+    channel.close();
+    return;
+  }
+  sink.openPort(channel);
+}
+
 function onMessage(event: MessageEvent): void {
-  const d = event.data as { type?: string; podId?: string } | null;
+  const d = event.data as { type?: string; podId?: string; port?: unknown } | null;
   if (!d || typeof d.podId !== "string") return;
   const sink = owned.get(d.podId);
-  if (d.type === "webpod-open-port" && sink && event.ports[0]) sink.openPort(event.ports[0]);
+  if (d.type === "webpod-open-port" && event.ports[0]) {
+    // (a pod this page no longer serves, the worker not told yet: as one not running)
+    if (sink) openPreviewPort(d.podId, d.port, sink, event.ports[0]);
+    else event.ports[0].postMessage({ t: "error", code: "pod-not-running", message: `pod ${d.podId} is not running` });
+  }
   if (d.type === "webpod-ping") event.ports[0]?.postMessage({ owner: sink !== undefined });
 }
 
@@ -133,6 +156,10 @@ const relays = new Map<string, Promise<Relay>>();
 const attached = new Map<string, Relay>();
 /** Counts unexposePod calls by pod: an exposePort that awaited across one registers nothing. */
 const generations = new Map<string, number>();
+/** The ports of a pod this page exposed, and the relay each one's preview goes through (its URL; null: this origin). */
+const exposures = new Map<string, Map<number, string | null>>();
+/** Counts unexposePort calls by "<podId>:<port>": an exposePort that awaited across one is withdrawn again. */
+const portGenerations = new Map<string, number>();
 
 /** Resolves once the preview worker knows the owner (`registered`), or after `ms` (older workers). */
 function confirmed(register: (done: () => void) => void, ms: number): Promise<void> {
@@ -224,7 +251,7 @@ function attachRelay(url: string): Promise<Relay> {
       if ((event.data as { type?: string } | null)?.type !== "webpod-relay-loaded") return;
       removeEventListener("message", onLoaded);
       const { port1, port2 } = new MessageChannel();
-      port1.onmessage = (e: MessageEvent<{ type: string; podId?: string; scope?: string; root?: boolean; message?: string }>) => {
+      port1.onmessage = (e: MessageEvent<{ type: string; podId?: string; port?: number; scope?: string; root?: boolean; message?: string }>) => {
         const m = e.data;
         if (m.type === "ready") {
           let scope: URL | null = null;
@@ -245,7 +272,7 @@ function attachRelay(url: string): Promise<Relay> {
           // Only pods this page registered through this relay: whatever runs on the preview
           // origin cannot reach other pods. Any port of such a pod is the guest's own.
           const sink = pods.get(m.podId);
-          if (sink) sink.openPort(e.ports[0]);
+          if (sink) openPreviewPort(m.podId, m.port, sink, e.ports[0]);
           else e.ports[0].postMessage({ t: "error", message: `pod ${m.podId} is not running` });
         }
       };
@@ -257,9 +284,30 @@ function attachRelay(url: string): Promise<Relay> {
   });
 }
 
+const checkPort = (port: number) => {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new WebPodError("EINVAL", `invalid port: ${port}`);
+};
+
 /** Registers `podId` with the preview worker and returns the preview base URL for `port`. */
 export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}): Promise<string> {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new WebPodError("EINVAL", `invalid port: ${port}`);
+  checkPort(port);
+  const key = `${podId}:${port}`, generation = generations.get(podId) ?? 0, portGeneration = portGenerations.get(key) ?? 0;
+  const { url, via } = await register(podId, sink, port, options);
+  if ((generations.get(podId) ?? 0) !== generation) return url;
+  let ports = exposures.get(podId);
+  if (!ports) exposures.set(podId, (ports = new Map()));
+  ports.set(port, via);
+  if ((portGenerations.get(key) ?? 0) !== portGeneration) {
+    // Unexposed while it registered.
+    release(podId, port);
+    throw new WebPodError("ABORTED", `port ${port} of pod ${podId} was unexposed while it was being exposed`);
+  }
+  withdrawn.get(podId)?.delete(port);
+  return url;
+}
+
+/** exposePort's registration: the preview's URL, and the relay it goes through (its URL; null: this origin). */
+async function register(podId: string, sink: NetPortSink, port: number, options: ExposeOptions): Promise<{ url: string; via: string | null }> {
   if (options.relay) {
     const rooted = perPreviewOrigin(options.relay);
     let url = options.relay.replaceAll("{id}", previewId(podId, port));
@@ -282,13 +330,13 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
       relay.registering.set(podId, done);
       relay.bridge.postMessage({ type: "register", podId, port, startRetry: startRetryOf(options) });
     }, 5000);
-    if (rooted && relay.root) return new URL("/", relay.scope).href;
+    if (rooted && relay.root) return { url: new URL("/", relay.scope).href, via: url };
     if (rooted && !warnedPrefix) {
       // An older relay, or its worker not allowed at the root (Service-Worker-Allowed: /).
       warnedPrefix = true;
       console.warn(`webpod: preview relay ${url} does not serve previews at its origin's root: they keep the ${PREVIEW_SEGMENT}/ prefix`);
     }
-    return new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, relay.scope).href;
+    return { url: new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, relay.scope).href, via: url };
   }
   const c = container();
   if (!listening) {
@@ -298,6 +346,7 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
   }
   owned.set(podId, sink);
   const reg = await registration(c, options);
+  if (owned.has(podId)) ownedBy.set(podId, reg);
   keepAlive(reg);
   const active = reg.active;
   if (active) {
@@ -310,20 +359,65 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
       active.postMessage({ type: "webpod-register", podId, port, startRetry: startRetryOf(options) }, [ch.port2]);
     }, 1000);
   }
-  return new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, reg.scope).href;
+  return { url: new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, reg.scope).href, via: null };
+}
+
+/**
+ * Withdraws the preview of `podId`'s `port` from this page (pod.net.unexpose): its requests are answered as those of a
+ * pod that is not exposed, its other ports' previews stay. Again: nothing more.
+ */
+export function unexposePort(podId: string, port: number): void {
+  checkPort(port);
+  const key = `${podId}:${port}`;
+  portGenerations.set(key, (portGenerations.get(key) ?? 0) + 1);
+  let ports = withdrawn.get(podId);
+  if (!ports) withdrawn.set(podId, (ports = new Set()));
+  ports.add(port);
+  release(podId, port);
+}
+
+/**
+ * Forgets port's exposure of podId; what served only that preview stops serving the pod: its relay (one of its own, an
+ * origin per preview), or this origin's worker once no other port of the pod is served through it.
+ */
+function release(podId: string, port: number): void {
+  const ports = exposures.get(podId);
+  const via = ports?.get(port);
+  if (!ports || via === undefined) return;
+  ports.delete(port);
+  if (!ports.size) exposures.delete(podId);
+  if ([...ports.values()].includes(via)) return;
+  if (via === null) return unregisterOwned(podId);
+  const relay = attached.get(via);
+  if (!relay?.pods.delete(podId)) return;
+  relay.registering.delete(podId);
+  relay.bridge.postMessage({ type: "unregister", podId });
+  if (!relay.pods.size) dropRelay(via, relay);
 }
 
 /** Stops serving previews of `podId` from this page. */
 export function unexposePod(podId: string): void {
   generations.set(podId, (generations.get(podId) ?? 0) + 1);
+  exposures.delete(podId);
+  withdrawn.delete(podId);
+  for (const key of portGenerations.keys()) if (key.startsWith(podId + ":")) portGenerations.delete(key);
   for (const [url, relay] of attached) {
     if (!relay.pods.delete(podId)) continue;
     relay.registering.delete(podId);
     relay.bridge.postMessage({ type: "unregister", podId });
     if (!relay.pods.size) dropRelay(url, relay);
   }
+  unregisterOwned(podId);
+}
+
+/** Stops serving previews of `podId` from this origin's preview worker. */
+function unregisterOwned(podId: string): void {
   if (!owned.delete(podId)) return;
   const c = (globalThis.navigator as Navigator | undefined)?.serviceWorker;
+  // Its worker's scope need not contain this page (ExposeOptions.scope, a worker served from elsewhere).
+  const reg = ownedBy.get(podId);
+  ownedBy.delete(podId);
+  reg?.active?.postMessage({ type: "webpod-unregister", podId });
   c?.controller?.postMessage({ type: "webpod-unregister", podId });
-  void c?.getRegistration().then((r) => r?.active?.postMessage({ type: "webpod-unregister", podId }));
+  void c?.getRegistration().then((r) => (r && r !== reg ? r.active?.postMessage({ type: "webpod-unregister", podId }) : undefined));
 }
