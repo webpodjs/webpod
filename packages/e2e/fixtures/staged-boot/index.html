@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: staged boot (waitFor)</title>
+<pre id="out"></pre>
+<script type="module">
+  // Boots a pod of the staged images/base (node-fast: its host shares, a NIC) with host processes, waitFor "host"
+  // (?wait=guest: as before), and reports in ms since Pod.boot: its return, a page write to the workspace, a host
+  // node process's output, a guest process's (started at once, it waits for the guest), and pod.ready.guest.
+  // &boot=1: from the image's boot snapshot; &pod=<id>.
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const out = document.getElementById("out");
+  window.__staged = (async () => {
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const t = {};
+    const shares = await fetch("/images/base/build.json").then((r) => (r.ok ? r.json() : {})).then((b) => b.shares ?? [], () => []);
+    const init = { podId: q.get("pod") ?? "staged", imageUrl: "/images/base/root.erofs", manifestUrl: "/images/base/root.erofs.wpim", dataSize: 2 ** 31, workspace: { localPaths: [] }, shares };
+    try {
+      const pod = await Pod.boot({
+        executionOrigin: false,
+        waitFor: q.get("wait") ?? "host",
+        engine: {
+          manifestUrl: "/engine/engine-manifest.json",
+          fs: () => fsWorker("/fs-worker/worker.js", init),
+          net: netWorker("/net-worker/worker.js"),
+          onLog: (l, x) => (l === "warn") && (t.log ??= []).push(x),
+          ...(q.get("boot") === "1" ? { bootSnapshot: "/images/base/boot/" } : {}),
+        },
+        hostExec: { node: true, workerUrl: "/host-exec/dist/worker.js", tree: "/tree.bin" },
+      });
+      t.boot = ms();
+      t.guestStateAtBoot = pod.guestState;
+      t.hostExec = pod.hostExec.status.node;
+      await pod.fs.writeFile("/workspace/a.js", "console.log(process.version, require('os').platform())");
+      t.workspaceWrite = ms();
+      const node = pod.exec("node", ["/workspace/a.js"], { cwd: "/workspace" }).then((r) => ((t.hostNode = ms()), (t.hostNodeOut = r.stdout.trim()), (t.hostNodeGuestState = pod.guestState)));
+      const echo = pod.exec("echo", ["up"]).then((r) => ((t.guestEcho = ms()), (t.echo = r.stdout)));
+      await pod.ready.guest;
+      t.guestReady = ms();
+      await Promise.all([node, echo]);
+      t.guestLs = (await pod.exec("ls", ["/workspace"])).stdout.trim();
+      const r = { ok: true, t, bootedFrom: pod.backend.bootedFrom, timeline: pod.backend.timeline.map((e) => e.event + "@" + e.at) };
+      await pod.dispose();
+      out.textContent = JSON.stringify(r, null, 2);
+      return r;
+    } catch (e) {
+      return { ok: false, error: String(e?.message ?? e), t };
+    }
+  })();
+</script>
