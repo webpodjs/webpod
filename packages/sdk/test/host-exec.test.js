@@ -1740,7 +1740,7 @@ test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
   }
 });
 
-test("wasiPool: once a wasm program ran, a booted wasi Worker is kept for the next one; none with pool: 0 or wasiPool: 0", async () => {
+test("wasiPool: once a wasm program ran, booted wasi Workers are kept for the next ones (2 by default); none with pool: 0 or wasiPool: 0", async () => {
   const run = async (hostExec) => {
     const be = backend();
     await be.fs.mkdir("/workspace", { recursive: true });
@@ -1761,8 +1761,9 @@ test("wasiPool: once a wasm program ran, a booted wasi Worker is kept for the ne
     await until(() => all.every((w) => w.terminated));
     return { before, counts };
   };
-  // A program each, plus one ahead from the first on.
-  assert.deepEqual(await run({}), { before: 0, counts: [2, 3, 4] });
+  // A program each, plus 2 ahead (by default; wasiPool: 1, one) from the first on.
+  assert.deepEqual(await run({}), { before: 0, counts: [3, 4, 5] });
+  assert.deepEqual(await run({ wasiPool: 1 }), { before: 0, counts: [2, 3, 4] });
   assert.deepEqual(await run({ pool: 0 }), { before: 0, counts: [1, 2, 3] });
   assert.deepEqual(await run({ wasiPool: 0 }), { before: 0, counts: [1, 2, 3] });
 });
