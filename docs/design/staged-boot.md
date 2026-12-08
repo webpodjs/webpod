@@ -29,7 +29,7 @@ await pod.ready.guest; // the guest is up: everything else
 
 - **`BootOptions.waitFor`**: `"guest"` (default: `Pod.boot` resolves once both stages are done, as in 0.3) or `"host"` (it resolves at `host ready`; the engine stage goes on). Rejections of `Pod.boot` are the devices stage's only with `"host"`; the engine stage's go to `pod.ready.guest`.
 - **`pod.ready`**: `{ host: Promise<void>; guest: Promise<void> }`, both resolved already after a `"guest"` boot. `ready.guest` rejects with the engine stage's error (the `WebPodError` a `"guest"` boot would have rejected with, its last step included). The SDK attaches a handler of its own, so an app that never awaits it gets no unhandled rejection.
-- **`pod.guest`**: `"booting" | "ready" | "failed"`, synchronously.
+- **`pod.guestState`**: `"booting" | "ready" | "failed"` (`"none"` for a host-only pod), synchronously.
 - A backend that has no stages (`options.backend`, an agent backend) resolves both at once: `waitFor` makes no difference there.
 - **Execution origin**: the frame boots with the same `waitFor`, its boot reply comes at `host ready`, and a `guest` event (ready, or failed with the error) brings what the reply could not have yet (`agent`, `bootedFrom`, the timeline, `console` and `snapshots`). `EXEC_PROTOCOL` goes up by one (app and frame are the same SDK version).
 - `bootPod` of `virtual:webpod` and `<PodProvider>` pass `waitFor` through.
@@ -56,7 +56,7 @@ await pod.ready.guest; // the guest is up: everything else
 | `pod.backend.snapshotMemory` | | waits |
 | `pod.on("agent-restart")` | subscribes | events once the agent is up |
 
-**Waiting rather than failing**: a call that needs the guest gets the result it would have got after a `"guest"` boot, only later; an app that would rather not wait reads `pod.guest` or races `pod.ready.guest`. A waiting call keeps no timeout of its own: the engine stage has its timeouts (`engineTimeoutMs`, `bootTimeoutMs`, `downloadStallMs`), and when it fails every waiting call rejects with its error.
+**Waiting rather than failing**: a call that needs the guest gets the result it would have got after a `"guest"` boot, only later; an app that would rather not wait reads `pod.guestState`, or races `pod.ready.guest` against a timeout of its own. A waiting call keeps no timeout of its own: the engine stage has its timeouts (`engineTimeoutMs`, `bootTimeoutMs`, `downloadStallMs`), and when it fails every waiting call rejects with its error.
 
 ## 4. The workspace before the guest
 
@@ -70,6 +70,7 @@ await pod.ready.guest; // the guest is up: everything else
 
 The controller starts in the devices stage with what it needs from there (`hostSessions`, `hostNet`); what comes from the agent is handed to it at `agent hello` (`attachGuest`): `hostListen`, `hostMode` (the node shim), `killPid`, the agent's `pid-max`.
 
+- **Host shares in `pod.fs`.** When the FS Worker serves page ports for the host shares (`openSharePort`), the devices stage mounts them in `pod.fs` too (`$HOME`, `/tmp`), and they stay so after the guest is up; otherwise those paths wait for the guest.
 - **Fallback tables.** The image's `/etc/webpod/host-exec.json` and the learned `$HOME/.cache/webpod/host-exec-fallback.json` are read through `pod.fs`, which serves them from the guest: before it, host processes route their node children with no table, and the tables are read at `agent hello`. A child the image's table sends to the guest starts on the host then, and falls back by itself if it does what host mode cannot (a rerun when nothing visible happened yet, else exit code 70), as an unknown package does. Follow-up: the image's table published next to the image (its `build.json`), so that the devices stage has it.
 - **The pod CA.** Host processes' root files (`/etc/webpod/pod-ca.pem`, the system bundle, the hash directory) and variables are read from the guest once the agent installed them. Before that the controller takes the CA certificate from the net Worker (`caCertificate()`, available once its stack is started) and gives host processes `/etc/webpod/pod-ca.pem` alone, with `SSL_CERT_FILE` pointing to it: every TLS connection of theirs that leaves through the net Worker's interception is signed by it. Processes started after the guest's install get its files as now.
 - **Ports.** A host process's listen holds the port on the net Worker at once (the page and other host processes reach it); its hold in the guest (the agent's HostListen, for the guest's own `curl localhost:<port>`) is made at `agent hello` for every listen still open. After a cold boot or a boot snapshot nothing in the guest can hold the port first; after a memory snapshot's resume a guest server of the snapshot may: then the guest hold fails, the host listen stays, and the controller warns.
@@ -90,12 +91,13 @@ The controller starts in the devices stage with what it needs from there (`hostS
 ## 8. Errors
 
 - The devices stage fails (the FS Worker cannot open its volumes, the net Worker does not start): `Pod.boot` rejects, whatever `waitFor`.
-- The engine stage fails (download, engine, the agent's hello, the mounts), or the engine exits later: `pod.ready.guest` rejects (`pod.guest` `"failed"`), every waiting and later call that needs the guest rejects with the same code and message, and the host side goes on: host processes keep running, `pod.fs` on the workspace keeps working. The app decides whether to `dispose()`. With `waitFor: "guest"` the boot rejects as now and the pod is disposed.
+- The engine stage fails (download, engine, the agent's hello, the mounts), or the engine exits later: `pod.ready.guest` rejects (`pod.guestState` `"failed"`), every waiting and later call that needs the guest rejects with the same code and message, and the host side goes on: host processes keep running, `pod.fs` on the workspace keeps working. The app decides whether to `dispose()`. With `waitFor: "guest"` the boot rejects as now and the pod is disposed.
 - `pod.dispose()` during the engine stage stops it; waiting calls reject with `DISPOSED`.
+- The follow-up for the image's fallback table (section 5) is outside this change: it needs the image build to publish it.
 
 ## 9. Host-only pods
 
-A host-only pod (no engine) is the devices stage alone: the calls that need the guest reject at once with `UNSUPPORTED` instead of waiting (how `pod.ready.guest` and `pod.guest` read there is that mode's own design). The split (devices stage, deferred agent, `attachGuest`, the net Worker's start without a NIC) is shared code.
+A host-only pod (no engine) is the devices stage alone: the calls that need the guest reject at once with `UNSUPPORTED` instead of waiting (`pod.guestState` is `"none"`, `pod.ready.guest` rejects with `UNSUPPORTED`). The split (devices stage, deferred agent, `attachGuest`, the net Worker's start without a NIC) is shared code.
 
 ## 10. Implementation
 
