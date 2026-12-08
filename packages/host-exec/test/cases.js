@@ -597,6 +597,16 @@ export const cases = [
     args: ["main.cjs"],
     stdout: "1.0 hi from a/ext.mjs\nlazy from b/ext.mjs\nasked 2\n",
   },
+  // module.registerHooks (VS Code 1.149's extension host): import 'vscode' resolved to a data: URL module of the API's names, longer than a regular expression of the dependencies' URLs may be
+  {
+    name: "esm-register-hooks-vscode-data",
+    files: {
+      "main.mjs": "import { registerHooks } from 'node:module';\n// As VS Code 1.149's extension host: module.registerHooks, import 'vscode' resolved to a data: URL module of the API's\n// names (about 35 KB in base64 for VS Code's; this one ~70 KB).\nconst names = Array.from({ length: 1500 }, (_, i) => 'api_member_' + i);\nglobalThis._VSCODE_IMPORT_VSCODE_API = () => Object.fromEntries(names.map((n, i) => [n, i]));\nconst facade = \"const _vscodeInstance = globalThis._VSCODE_IMPORT_VSCODE_API('ext');\\n\\n\" + names.map((n) => 'export const ' + n + \" = _vscodeInstance['\" + n + \"'];\").join('\\n');\nconst url = 'data:text/javascript;base64,' + Buffer.from(facade).toString('base64');\nregisterHooks({ resolve(specifier, context, nextResolve) { return specifier === 'vscode' ? { url, shortCircuit: true } : nextResolve(specifier, context); } });\nconst ext = await import('./ext.mjs');\nconsole.log(ext.activate(), url.length > 60000);\n",
+      "ext.mjs": "import * as vscode from 'vscode';\nimport { api_member_7, api_member_1499 } from 'vscode';\nimport { readFileSync } from 'node:fs';\nexport function activate() { return [vscode.api_member_0, api_member_7, api_member_1499, Object.keys(vscode).length, typeof readFileSync].join(' '); }\n",
+    },
+    args: ["main.mjs"],
+    stdout: "0 7 1499 1500 function true\n",
+  },
   // ---- ES module cycles: blob: URLs cannot express one, so such a graph is linked and run by the synchronous loader ----
   {
     name: "esm-cycle",

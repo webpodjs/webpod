@@ -580,9 +580,24 @@ async function boot(m) {
   // rewrite fingerprint: begin
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   // rewrite fingerprint: end
-  // u's blob of text, its dependencies' URLs ds (as the rewrite wrote them, JSON strings) -> their blobs', in one pass.
+  const LONG_URL = 1024;
+  // u's blob of text, its dependencies' URLs ds (as the rewrite wrote them, JSON strings) -> their blobs', in one pass;
+  // long ones first, each by its places (a regular expression of a data: URL's, VS Code's API facade of 35 KB and more,
+  // was too large for Chromium's). One JSON string is no part of another.
   const made = (u, text, ds) => {
     const to = new Map(ds.map((d) => [JSON.stringify(d), JSON.stringify(blobs.get(d))]));
+    const long = [...to].filter(([k]) => k.length > LONG_URL);
+    if (long.length) {
+      const at = [];
+      for (const [k, v] of long) for (let i = text.indexOf(k); i >= 0; i = text.indexOf(k, i + k.length)) at.push([i, k.length, v]);
+      at.sort((a, b) => a[0] - b[0]);
+      const parts = [];
+      let end = 0;
+      for (const [i, n, v] of at) { parts.push(text.slice(end, i), v); end = i + n; }
+      parts.push(text.slice(end));
+      text = parts.join("");
+      for (const [k] of long) to.delete(k);
+    }
     if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
     const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
