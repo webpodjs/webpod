@@ -23,7 +23,7 @@ export interface NetWorkerSpec {
 export const CALLBACKS = ["engine.onLog", "engine.onConsole", "engine.fs.options.onLog", "engine.net.options.onLog", "network.relay.getToken", "hostExec.onLog"] as const;
 export type CallbackPath = (typeof CALLBACKS)[number];
 
-const HINTS: Record<string, string> = {
+export const HINTS: Record<string, string> = {
   "engine.fs": "pass engine.fs as { url, init, options } (the arguments of fsWorker()); the FS Worker is created in the execution origin, url relative to its page",
   "engine.net": "pass engine.net as { url, options } (the arguments of netWorker()); the net Worker is created in the execution origin, url relative to its page",
   "engine.prepared": "PodHost.prepare runs in the app's page; leave engine.prepared out (the frame prepares the engine itself, engine.prepare)",
@@ -71,7 +71,8 @@ export function splitBootOptions(options: BootOptions, origin: string): { spec: 
   for (const key of ["prepared", "blocks", "mounts"]) {
     if (engine?.[key] !== undefined) throw new WebPodError("UNSUPPORTED", `engine.${key} ${where}: ${HINTS[`engine.${key}`]}`);
   }
-  if (typeof SharedArrayBuffer === "function" && options.hostExec?.tree instanceof SharedArrayBuffer) throw new WebPodError("UNSUPPORTED", `hostExec.tree ${where}: ${HINTS["hostExec.tree"]}`);
+  const trees = options.hostExec?.tree;
+  if (typeof SharedArrayBuffer === "function" && (Array.isArray(trees) ? trees : [trees]).some((t) => t instanceof SharedArrayBuffer)) throw new WebPodError("UNSUPPORTED", `hostExec.tree ${where}: ${HINTS["hostExec.tree"]}`);
   if (options.hostExec?.sources === false) throw new WebPodError("UNSUPPORTED", `hostExec.sources: false ${where}: ${HINTS["hostExec.sources"]}`);
   const callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>> = {};
   const walk = (value: unknown, path: string, seen: Set<unknown>): unknown => {

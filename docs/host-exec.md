@@ -123,7 +123,7 @@ const pod = await Pod.boot({
 |---|---|
 | `node` | `true`: `node`, `npm` and `npx` run on the host (default false) |
 | `workerUrl` | `@webpodjs/host-exec`'s `dist/worker.js`: required with `node` in the app's page; in an execution origin, its `host-exec/worker.js` by default |
-| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
+| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer`, or several, each one's entries over the ones before (default: `tree.bin` next to the Worker, if there is one); more with `pod.hostExec.addTree` (below) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
 | `wasiPool` | wasi Workers booted ahead for the next wasm programs (a wasm git, ripgrep), once one ran (a pod that runs none boots none): one kind for a program's process and one for a WASIX program's wasm thread, so that a wasix-lite program finds both; each saves its program a Worker's start (80 to 100 ms each with a pod's guest running; `git --version` from a host process: a median of 145 ms without, 112 ms with one, 85 to 98 ms with 2, Chromium). Each idle one counts as 8 MB of what `memoryBudgetMB` leaves (default 1; with `pool: 0`, 0) |
@@ -152,6 +152,20 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 - **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, ...), a `pty`, a `user`, a cwd outside `/workspace` and the shares, or `WEBPOD_NODE: "guest"` in its `env`.
 - **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an API not there yet): with nothing visible done yet (no output, file change, child or socket) it runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with exit code 70 and `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)` on stderr (`rerun: false`).
+
+**More read-only trees** (an app's own files for host processes, such as a server package that is not in the workspace): `pod.hostExec.addTree(tree, { roots? })`, with a tree in `tree.bin`'s format (`packages/host-exec/src/ro-tree.js`; `packages/host-exec/test/npm-tree.mjs` makes one). The tree is an `ArrayBuffer`, a `SharedArrayBuffer`, or a URL that is fetched where the pod runs (in an execution origin, there).
+
+- Processes started once it resolves see its files over the trees before it: `hostExec.tree`'s, then the trees added earlier. Where two trees have the same path, the later one's entry wins; their directories are merged. Running processes do not see it.
+- `roots` are the paths of the tree that a `node` started in the guest is handed to the host for (`HostExecInfo`). By default these are the tree's packages' directories and its files' directories, as for npm's tree.
+- Each tree is kept once, on a `SharedArrayBuffer` that every Worker shares. An `ArrayBuffer` is copied once onto one (in an execution origin it is transferred there first, not copied). A URL with a `Content-Length` is read into one as it downloads.
+- `hostExec.tree` takes several trees too (`[npmTree, serverTree]`), so the page does not have to join them.
+
+```js
+const pod = await bootPod({ hostExec: { node: true } });
+// the IDE's server, fetched while the pod and the page load
+await pod.hostExec.addTree("https://cdn.example.com/webcode/server-1.0.0.tree.bin", { roots: ["/opt/webcode"] });
+const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
+```
 
 ### Before the guest is up
 

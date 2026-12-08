@@ -82,11 +82,12 @@ export interface HostExecOptions {
    */
   workerUrl?: string;
   /**
-   * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. Default: tree.bin
-   * next to `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node
-   * runs and npm does not.
+   * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from; several, each one's
+   * entries over the ones before (npm's, then an app's: no need to join them in the page). Default: tree.bin next to
+   * `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node runs and npm
+   * does not. An ArrayBuffer is copied once onto a SharedArrayBuffer, which every Worker shares.
    */
-  tree?: SharedArrayBuffer | ArrayBuffer | string;
+  tree?: HostTree | HostTree[];
   /**
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
    * fetching and holding its own copy. Default: node-lib.json next to `workerUrl` (if the page cannot
@@ -188,10 +189,20 @@ export interface HostExecFallback {
 }
 
 /** `pod.hostExec`. */
+/** A read-only tree for host processes (npm-tree.bin's format, packages/host-exec/src/ro-tree.js), or a URL to fetch it from. */
+export type HostTree = SharedArrayBuffer | ArrayBuffer | string;
+
 export interface PodHostExec {
   readonly status: HostExecStatus;
   /** false: processes started from now on run in the guest; running ones are not affected. */
   enabled: boolean;
+  /**
+   * Adds a read-only tree over the ones host processes have (hostExec.tree's, then the ones added before): processes
+   * started once it resolves see its files, its entries over the earlier trees' at the same paths; running ones do
+   * not. `roots`: the paths of it the guest's node shim hands to the host (default: its packages' directories and its
+   * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there).
+   */
+  addTree(tree: HostTree, options?: { roots?: string[] }): Promise<void>;
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
   /**
    * @internal A debugging aid: what each host Worker's memory is, asked of all of them (HostMemReport). Not a
@@ -293,6 +304,8 @@ export interface HostWorker {
    * address (/proc/net's) and the uid to hold it in the guest as.
    */
   listens?: Map<number, { port: number; guest: number | null; address: string; uid: number }>;
+  /** How many of the controller's trees it has (its boot's, its starts'): a start gives it the rest. */
+  trees?: number;
   /** What its process's /proc/<pid> shows (its proc-info): a process's, not a thread's. */
   proc?: { argv?: string[]; env?: Record<string, string>; cwd?: string; start?: number };
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
@@ -484,7 +497,11 @@ export class HostExecController implements HostExecSide {
   /** Who watches the host processes' listens (`listens`, pod.net.on("listen")). */
   readonly #listenWatchers = new Set<(c: PodListenChange) => void>();
   #unixIds = 0;
-  #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
+  /** hostExec.tree's trees (each on a SharedArrayBuffer), once asked for; then what they are, once loaded. */
+  #baseTrees: Promise<SharedArrayBuffer[]> | undefined;
+  #baseLoaded: SharedArrayBuffer[] | null = null;
+  /** The trees addTree added, in order, with their roots for the shim (none: treeRoots). */
+  readonly #added: { buf: SharedArrayBuffer; roots?: string[] }[] = [];
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
   /** Whether host processes can start (a Worker booted with its session): null until known. */
@@ -688,9 +705,22 @@ export class HostExecController implements HostExecSide {
     const shim = this.#shim;
     if (!shim) return;
     const node = this.#enabled && !this.#disposed && this.#hostOk === true;
-    const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
+    const trees = node ? await this.#loadTrees().catch(() => []) : [];
     const s = this.#sessions!;
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    const roots = trees.flatMap((t) => this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath));
+    const sorted = [...new Set(roots)].sort();
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+  }
+
+  async addTree(tree: HostTree, options: { roots?: string[] } = {}): Promise<void> {
+    if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
+    const roots = options.roots;
+    if (roots !== undefined && (!Array.isArray(roots) || roots.some((r) => typeof r !== "string" || !r.startsWith("/")))) throw new WebPodError("EINVAL", "addTree: roots are absolute paths");
+    const buf = await sharedTree(tree);
+    // (after hostExec.tree's: the Workers booted from now on get them in order)
+    await this.#loadTrees().catch(() => {});
+    this.#added.push({ buf, ...(roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {}) });
+    await this.#announce();
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
@@ -867,10 +897,14 @@ export class HostExecController implements HostExecSide {
    * @internal What a start to `w` carries besides its process: rootFiles (the pod's CA), when there are some; the wasm
    * Modules compiled since it booted (wasmModules), which a Worker of the pool booted ahead has not got.
    */
-  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module> } {
+  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: SharedArrayBuffer[] } {
     const fresh = Object.keys(this.#wasmModules).filter((k) => !w.modules?.has(k));
     for (const k of fresh) (w.modules ??= new Set()).add(k);
-    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}) };
+    // The trees added since it booted (a pool's Worker).
+    const trees = [...(this.#baseLoaded ?? []), ...this.#added.map((a) => a.buf)];
+    const more = trees.slice(w.trees ?? trees.length);
+    w.trees = trees.length;
+    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more } : {}) };
   }
 
   /** @internal The pod's CA variables, for a host process's environment (its own win). */
@@ -940,9 +974,9 @@ export class HostExecController implements HostExecSide {
     return this.#execPath;
   }
 
-  /** @internal The read-only tree, if any. */
-  _tree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
-    return this.#loadTree();
+  /** @internal The read-only trees, in their order (a later one's entries over an earlier one's). */
+  _trees(): Promise<SharedArrayBuffer[]> {
+    return this.#loadTrees();
   }
 
   /** @internal */
@@ -1234,10 +1268,10 @@ export class HostExecController implements HostExecSide {
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
     let all: HostSession[];
-    let tree: SharedArrayBuffer | ArrayBuffer | undefined;
+    let trees: SharedArrayBuffer[];
     let sources: SharedArrayBuffer | undefined;
     try {
-      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), wasi ? undefined : this.#loadSources()]);
+      [all, trees, sources] = await Promise.all([Promise.all(opened), this.#loadTrees(), wasi ? undefined : this.#loadSources()]);
     } catch (e) {
       for (const p of opened) void p.then((s) => s.close(), () => {});
       throw e;
@@ -1250,7 +1284,7 @@ export class HostExecController implements HostExecSide {
     const url = wasi ? wasiWorkerUrl(this.#o.workerUrl!) : this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
-    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false, trees: trees.length };
     if (wasi) rec.stop = new Int32Array(new SharedArrayBuffer(4));
     // (the Modules its boot hands over: a start gives it the ones compiled after, _startFields)
     rec.modules = new Set(Object.keys(this.#wasmModules));
@@ -1309,7 +1343,9 @@ export class HostExecController implements HostExecSide {
         proc: true,
         boot: this.#bootAt,
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
-        ...(tree ? { tree } : {}),
+        // npm's tree, and the trees over it (more of hostExec.tree's, addTree's)
+        ...(trees.length ? { tree: trees[0] } : {}),
+        ...(trees.length > 1 ? { trees: trees.slice(1) } : {}),
         ...(sources ? { sources } : {}),
         ...(netPort ? { net: netPort } : {}),
         // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
@@ -1375,25 +1411,32 @@ export class HostExecController implements HostExecSide {
     return p;
   }
 
-  #loadTree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
+  /** Every tree, hostExec.tree's (loaded once, each on a SharedArrayBuffer: one copy for every Worker) and then addTree's. */
+  async #loadTrees(): Promise<SharedArrayBuffer[]> {
+    this.#baseTrees ??= this.#loadBaseTrees().then((b) => (this.#baseLoaded = b));
+    const base = await this.#baseTrees;
+    return [...base, ...this.#added.map((a) => a.buf)];
+  }
+
+  #loadBaseTrees(): Promise<SharedArrayBuffer[]> {
     const t = this.#o.tree;
-    if (t !== undefined && typeof t !== "string") return Promise.resolve(t);
     if (t === undefined) {
       // The default: tree.bin next to the Worker, if there is one.
       let url: string;
       try {
         url = new URL("tree.bin", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
       } catch {
-        return Promise.resolve(undefined);
+        return Promise.resolve([]);
       }
-      this.#tree ??= fetchShared(url, "tree").catch((e) => {
-        this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
-        return undefined;
-      });
-      return this.#tree;
+      return fetchShared(url, "tree").then(
+        (b) => [b],
+        (e) => {
+          this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
+          return [];
+        },
+      );
     }
-    this.#tree ??= fetchShared(t, "tree");
-    return this.#tree;
+    return Promise.all((Array.isArray(t) ? t : [t]).map(sharedTree));
   }
 
   /**
@@ -2328,13 +2371,47 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
 }
 
 /** One copy of a resource that every process reads. */
+/**
+ * A URL's bytes on a SharedArrayBuffer. With a Content-Length (and no Content-Encoding, which the length would be the
+ * encoded one of) the body is read into one of that size as it comes: no second copy of a big tree meanwhile.
+ */
 async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
   const r = await fetch(url);
   if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
-  const bytes = new Uint8Array(await r.arrayBuffer());
+  const length = Number(r.headers.get("content-length") ?? NaN);
+  const encoded = (r.headers.get("content-encoding") ?? "identity") !== "identity";
+  if (r.body && Number.isSafeInteger(length) && length > 0 && !encoded) {
+    const sab = new SharedArrayBuffer(length), out = new Uint8Array(sab);
+    const reader = r.body.getReader();
+    let at = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (at + value.length > length) {
+        await reader.cancel().catch(() => {});
+        throw new WebPodError("EIO", `host-exec ${what} ${url}: more than its Content-Length (${length} bytes)`);
+      }
+      out.set(value, at);
+      at += value.length;
+    }
+    if (at !== length) throw new WebPodError("EIO", `host-exec ${what} ${url}: ${at} of its ${length} bytes`);
+    return sab;
+  }
+  return toShared(new Uint8Array(await r.arrayBuffer()));
+}
+
+function toShared(bytes: Uint8Array): SharedArrayBuffer {
   const sab = new SharedArrayBuffer(bytes.length);
   new Uint8Array(sab).set(bytes);
   return sab;
+}
+
+/** A tree on a SharedArrayBuffer: a URL fetched, an ArrayBuffer copied once (each Worker would get a copy of its own). */
+function sharedTree(t: HostTree): Promise<SharedArrayBuffer> {
+  if (typeof t === "string") return fetchShared(t, "tree");
+  if (typeof SharedArrayBuffer === "function" && t instanceof SharedArrayBuffer) return Promise.resolve(t);
+  if (t instanceof ArrayBuffer) return Promise.resolve(toShared(new Uint8Array(t)));
+  return Promise.reject(new WebPodError("EINVAL", "a tree is a SharedArrayBuffer, an ArrayBuffer or a URL"));
 }
 
 const WEBCRYPTO_OPS = new Set(["importKey", "exportKey", "generateKey", "sign", "verify", "encrypt", "decrypt", "deriveBits"]);

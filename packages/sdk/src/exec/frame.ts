@@ -134,6 +134,10 @@ function serve(port: MessagePort, appOrigin: string): void {
       return hostExecState(p);
     },
     //
+    // A tree for its host processes (pod.hostExec.addTree): an ArrayBuffer transferred here, or a URL fetched here.
+    "hostExec.addTree"([key, tree, options]) {
+      return (pod(key).hostExec as HostExecController).addTree(tree as ArrayBuffer | string, (options ?? {}) as { roots?: string[] });
+    },
     "hostExec.memReport"([key, options]) {
       return (pod(key).hostExec as HostExecController)._memReport((options ?? {}) as { timeoutMs?: number });
     },

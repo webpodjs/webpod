@@ -1491,6 +1491,49 @@ test("npm's tree: tree.bin next to the Worker by default, if there is one; a giv
   await c.pod.dispose();
 });
 
+test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each, at the boot of a Worker booted later, at the start of one booted before", async (t) => {
+  const real = globalThis.fetch;
+  t.after(() => (globalThis.fetch = real));
+  const { createServer } = await import("node:http");
+  // A tree server: /len (Content-Length: read as it comes), /chunked (no length), /missing (404).
+  const server = createServer((req, res) => {
+    if (req.url === "/missing") return res.writeHead(404).end();
+    const body = Buffer.from([req.url === "/len" ? 7 : 8, 1, 2, 3]);
+    if (req.url === "/len") res.writeHead(200, { "content-length": body.length }).end(body);
+    else { res.writeHead(200); res.write(body.subarray(0, 2)); res.end(body.subarray(2)); }
+  }).listen(0, "127.0.0.1");
+  await new Promise((r) => server.once("listening", r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const ab = (first) => new Uint8Array([first, 0, 0]).buffer;
+  const { pod, workers } = await boot({ tree: [ab(1), ab(2)], pool: 1 });
+  const info = async () => JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+  const first = await info();
+  assert.deepEqual(first.trees, [[true, 1], [true, 2]]);
+  assert.equal(first.bootTrees, 1);
+  // The pool's Worker booted before the addTree: the new tree at its start; the Worker booted after: at its boot.
+  await until(() => workers.made.length >= 2 && workers.made.at(-1).boot);
+  await pod.hostExec.addTree(ab(3), { roots: ["/opt/server/"] });
+  const second = await info();
+  assert.deepEqual(second.trees, [[true, 1], [true, 2], [true, 3]]);
+  assert.equal(second.startTrees, 1);
+  const third = await info();
+  assert.deepEqual(third.trees, [[true, 1], [true, 2], [true, 3]]);
+  assert.equal(third.bootTrees, 2);
+  assert.equal(third.startTrees, 0);
+  // The SharedArrayBuffers are shared: one copy of each ArrayBuffer for every Worker.
+  const bufs = workers.made.filter((w) => w.boot?.tree).map((w) => w.boot.tree);
+  assert.ok(bufs.length >= 2 && bufs.every((b) => b === bufs[0]));
+  // A URL: fetched into a SharedArrayBuffer of its Content-Length as it comes, or whole without one; a failed one rejects with it.
+  await pod.hostExec.addTree(base + "/len");
+  await pod.hostExec.addTree(base + "/chunked");
+  assert.deepEqual((await info()).trees.slice(3), [[true, 7], [true, 8]]);
+  await assert.rejects(pod.hostExec.addTree(base + "/missing"), (e) => e instanceof WebPodError && e.message.includes(base + "/missing") && /HTTP 404/.test(e.message));
+  await assert.rejects(pod.hostExec.addTree(ab(9), { roots: ["relative"] }), (e) => e instanceof WebPodError && e.code === "EINVAL");
+  await pod.dispose();
+  await assert.rejects(pod.hostExec.addTree(ab(9)), (e) => e instanceof WebPodError && e.code === "DISPOSED");
+});
+
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {
   const { pod, be, workers } = await boot({ pool: 1 });
   await until(() => be.list.length === 1 && typeof be.list[0].onerror === "function");
