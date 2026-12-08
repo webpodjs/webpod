@@ -18,7 +18,7 @@ Where a tool runs, by who starts it:
 
 | | Started in the guest: a terminal, a shell script | Started by the app: `pod.spawn("rg", ...)` | Started by a host process: an npm script, `execSync` |
 |---|---|---|---|
-| `node-fast` with `hostExec: { node: true }` | host (the node shim hands the launcher to the host) | host (the SDK finds the launcher on `PATH` as the guest would: `docs/host-exec.md`, "From the app"; `runner` is `"host"`) | host |
+| `node-fast` with `hostExec: { node: true }` | host (the node shim hands the launcher to the host, which starts its program on the WASI runner) | host (the SDK finds the launcher on `PATH` as the guest would: `docs/host-exec.md`, "From the app"; `runner` is `"host"`) | host |
 | `node-fast` without `hostExec` | guest | guest | (there are none) |
 | `node`, with or without `hostExec` | guest | guest | guest |
 | a host-only pod (`guest: false`) | (there is none) | host | host |
