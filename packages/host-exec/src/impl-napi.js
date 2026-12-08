@@ -186,6 +186,12 @@ impls.process_methods = (ctx, b, ref) => {
       module.exports = lazy("node-sqlite3").nodeSqlite3Binding(ctx);
       return;
     }
+    // @vscode/sqlite3 5.1.x-vscode: 5.1.7's lib/ and API.
+    if (sub.loader === "vscode-sqlite3") {
+      if (!/^5\.1\./.test(sub.version ?? "")) throw fail(filename, "@vscode/sqlite3 " + sub.version + "'s binding (5.1.x only)");
+      module.exports = lazy("node-sqlite3").nodeSqlite3Binding(ctx, { extended: true });
+      return;
+    }
     // nx's own wasm32-wasi build.
     if (sub.loader === "nx") {
       const path = nxWasiOf(module, filename);

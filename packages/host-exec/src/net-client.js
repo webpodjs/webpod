@@ -6,6 +6,9 @@
 // Servers: listen goes through the controller (it asks the guest's agent about the port, then the net Worker,
 // README.md "Listening"): `listen(address, port)` -> { port, req } | { error: errno }, synchronous as in libuv.
 // The net Worker hands each connection to the port over as { type: "accept", id, port } (negative ids).
+// A connection passed to another process (a handle sent over IPC, impl-proc.js): stream.pass detaches it here
+// ({ type: "pass", id }, answered { type: "passed", id, token } once nothing more comes for it), the other process's
+// adopt takes it with that token ({ type: "adopt", id, token }), with what had arrived here and was not read.
 const UV = { ECONNREFUSED: -111, ECONNRESET: -104 };
 // The realm's: node replaces globalThis.queueMicrotask with its own (and its timers).
 const hostQueueMicrotask = globalThis.queueMicrotask;
@@ -49,6 +52,16 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     }
     const c = conns.get(m.id);
     if (!c) return;
+    if (m.type === "passed") {
+      conns.delete(m.id);
+      c.finish();
+      const cb = c.passing;
+      c.passing = null;
+      cb({ token: m.token ?? null, items: c.queue.splice(0) });
+      return;
+    }
+    // Passing: what comes until "passed" goes with the connection.
+    if (c.passing && (m.type === "data" || m.type === "end" || m.type === "reset")) { c.queue.push(m); return; }
     if (m.type === "connected") {
       c.connected = true;
       c.ev.onconnect(0);
@@ -95,6 +108,22 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
       queries.set(id, done);
       post({ type: "query", id, name: String(name), qtype });
     },
+    /**
+     * A connection another process passed to this one (stream.pass's token and items): its stream, connected, events
+     * as connect's but onconnect. Its items come first: what had arrived there and was not read (acknowledged here
+     * as this process takes it, as all that comes after).
+     */
+    adopt(token, items, peer, ev) {
+      const id = next++;
+      const c = conn(id, peer?.address ?? "127.0.0.1", peer?.port ?? 0, ev);
+      c.connected = true;
+      c.queue.push(...items);
+      // Gone before it was passed: what it had, then a reset unless it ended.
+      if (token === null) { if (!items.some((m) => m.type === "end" || m.type === "reset")) c.queue.push({ type: "reset" }); }
+      else post({ type: "adopt", id, token });
+      c.paused = true;
+      return c.stream;
+    },
     /** A connection: events onconnect(status), ondata(bytes), onend(), onerror(errno). */
     connect(address, portNo, ev) {
       const id = next++;
@@ -138,13 +167,15 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     let first = false, done = false;
     const finish = () => { if (done) return; done = true; st.open--; st.total.push(now() - t0); };
     const c = {
-      address, port: portNo, ev, connected: false, paused: false, queue: [], tlsCb: null, alpn: false,
+      address, port: portNo, ev, connected: false, paused: false, queue: [], tlsCb: null, alpn: false, passing: null, finish,
       // Delivers what arrived while not paused, acknowledging data as the process takes it (the net Worker
       // holds back what does not fit its window, so a paused reader throttles the download).
       flush() {
-        while (!c.paused && c.queue.length && conns.get(id) === c) {
+        while (!c.paused && !c.passing && c.queue.length && conns.get(id) === c) {
           const m = c.queue.shift();
           if (m.type === "end") { finish(); ev.onend(); continue; }
+          // (a reset that came while the connection was being passed)
+          if (m.type === "reset") { conns.delete(id); finish(); ev.onerror(c.connected ? UV.ECONNRESET : UV.ECONNREFUSED); return; }
           if (!first) { first = true; st.ttfb.push(now() - t0); }
           st.bytesIn += m.data.length;
           ev.ondata(m.data);
@@ -164,6 +195,13 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
         post({ type: "close", id });
       },
       pause: () => { c.paused = true; },
+      // To another process: cb({ token, items }) once the net Worker sent the last of it here (token null: it was
+      // gone already). Nothing of it reaches this process's events from now on.
+      pass: (cb) => {
+        if (conns.get(id) !== c) return hostQueueMicrotask(() => cb({ token: null, items: c.queue.splice(0) }));
+        c.passing = cb;
+        post({ type: "pass", id });
+      },
       // As uv_read_start, nothing is read before resume() returns: what was held goes to the process from a microtask
       // of its own. Handed over at once, it reached JS in the middle of the read() that resumed the socket, and the
       // tick queue ran there too when that JS was a microtask's (outside any callback:, undici's parser re-entered).

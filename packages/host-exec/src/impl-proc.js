@@ -51,6 +51,8 @@ Object.assign(impls, {
         super.deliver(item);
       }
       emitRead(item) {
+        const h = this.handles?.get(item);
+        if (h) { this.handles.delete(item); this.pendingHandle = h; }
         super.emitRead(item);
         const took = this.takers?.get(item);
         if (took) { this.takers.delete(item); took(item.length); }
@@ -64,8 +66,18 @@ Object.assign(impls, {
       // An IPC pipe (fork, stdio 'ipc'): the parent's end of the child's channel, or the child's own (open(fd)).
       attachIpc(channel) {
         this.ipc = channel;
-        // Nothing reaches a closed handle (libuv): after this side disconnected, the peer's end is not an EOF.
-        channel.bind({ ondata: (bytes) => ctx.loop.callback(() => { if (!this.closed) this.deliver(bytes); }), onend: () => ctx.loop.callback(() => { this.ipcEnded = true; if (!this.closed) this.deliver(-4095); }) });
+        // Nothing reaches a closed handle (libuv): after this side disconnected, the peer's end is not an EOF. A message
+        // with a handle: the handle made here, node's pendingHandle when that message is read (the message is a read of
+        // its own, as one with SCM_RIGHTS is).
+        channel.bind({
+          ondata: (bytes, passed) => ctx.loop.callback(() => {
+            const h = passed ? ctx.adoptHandle(passed) : null;
+            if (this.closed) return h?.close();
+            if (h) (this.handles ??= new Map()).set(bytes, h);
+            this.deliver(bytes);
+          }),
+          onend: () => ctx.loop.callback(() => { this.ipcEnded = true; if (!this.closed) this.deliver(-4095); }),
+        });
       }
       // The parent's end of a child's fd: its stdin, or a pipe at fd 3 and up (both ways), takes writes.
       sinkClosed() {
@@ -98,8 +110,43 @@ Object.assign(impls, {
         this.writeQueueSize = this.sock.waiting;
         return waits;
       }
-      writeBuffer(req, buf, handle) { if (handle) throw noHandles(); return super.writeBuffer(req, buf); }
-      writeUtf8String(req, s, handle) { if (handle) throw noHandles(); return super.writeUtf8String(req, s); }
+      writeBuffer(req, buf, handle) { return handle ? this.writeHandle(req, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), handle) : super.writeBuffer(req, buf); }
+      writeUtf8String(req, s, handle) { return handle ? this.writeHandle(req, ctx.requireBuiltin("buffer").Buffer.from(s, "utf8"), handle) : super.writeUtf8String(req, s); }
+      // An IPC message with a handle (send's sendHandle: a socket's, net.Native's): the handle passes to the process at
+      // the other end, which makes its own of it (adoptHandle); the write completes when it went.
+      writeHandle(req, bytes, handle) {
+        if (!this.ipc) throw noHandles("a handle over a pipe that is no IPC channel");
+        const pass = handle.passOut?.();
+        if (!pass) throw noHandles(handle.passWhy?.() ?? "a handle of this kind (" + (handle.constructor?.name ?? typeof handle) + ")");
+        const s = ctx.streamBaseState ?? ctx.internalBinding("stream_wrap").streamBaseState;
+        s[2] = bytes.length; s[3] = 0;
+        if (this.sinkClosed()) return UV_EPIPE;
+        this.bytesWritten += bytes.length;
+        this.pending++; this.live();
+        s[3] = 1;
+        this.ipc.write(bytes, (send) => pass((state, transfer) => {
+          send(state, transfer);
+          // (later: node sets req.oncomplete once this returned)
+          later(() => { this.pending--; this.live(); req?.oncomplete?.(0); });
+        }));
+        return 0;
+      }
+      // This handle to another process (writeHandle): null when it cannot go (passWhy says why), else pass(cb), cb(state,
+      // transfer) once it is ready to go. Only a unix socket's connection; once passed, nothing of it reaches this handle.
+      passOut() {
+        if (!this.sock?.pass || this.closed || this.kept()) return null;
+        const pre = this.queue.splice(0);
+        const out = this.sock.pass();
+        if (!out) return null;
+        this.passed = true;
+        return (cb) => cb({ kind: "unix", pre, state: out.state }, out.transfer);
+      }
+      passWhy() {
+        if (this.kept()) return "a handle kept open after it was sent (send's keepOpen)";
+        return this.sock ? null : this.server ? "a unix socket server (net.Server)" : "a pipe that is no unix socket connection";
+      }
+      // Still its socket's (send's keepOpen): it would be this process's and the other's at once.
+      kept() { return ctx.keptOpen(this); }
       readStart() { this.reading = true; this.live(); this.sock?.resume(); if (this.queue.length) later(() => this.flush()); if (this.stdio && this.fdNo > 2) this.pull(); return 0; }
       // An fd of 3 and up the parent gave this process (open(fd)): what its pipe has, while reading; at EOF the stream's
       // end. An empty pipe is waited for off the thread (as tty_wrap's stdin).
@@ -195,7 +242,19 @@ Object.assign(impls, {
       fchmod() { return 0; }
       setPendingInstances() {}
     }
-    const noHandles = () => ctx.unsupported?.("sending handles over IPC (send's sendHandle)") ?? new Error("sending handles over IPC is not supported in host mode");
+    const noHandles = (what) => ctx.unsupported?.("sending " + what + " over IPC (send's sendHandle)") ?? new Error("sending " + what + " over IPC is not supported in host mode");
+    // A handle another process passed to this one over IPC (writeHandle there): this process's own of it.
+    const adopters = (ctx.handleAdopters ??= {});
+    adopters.unix = (passed) => {
+      const p = new Pipe(0);
+      p.queue.push(...passed.pre);
+      p.sock = ctx.host.unix.adopt(passed.state, events(p));
+      return p;
+    };
+    ctx.adoptHandle = (passed) => {
+      if (passed.kind === "tcp" && !adopters.tcp) ctx.internalBinding("tcp_wrap");
+      return adopters[passed.kind](passed);
+    };
     class PipeConnectWrap {}
     return { Pipe, PipeConnectWrap, constants: b.constants };
   },

@@ -1,7 +1,7 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, sources?, net?, options?, proc?, boot? }   <- { type: "booted" } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
@@ -10,6 +10,8 @@
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
+//   <- proc-info { argv?, env?, cwd?, start? } (its /proc/<pid> for other processes), proc { op, pid? } (a read of /proc,
+//      blocks on ctl for the answer; with boot's proc, src/proc-vfs.js)
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
 //   <- thread { tid, name, env, execArgv, nodeOptions?, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds,
 //      bcPrefix, shareEnv? } / thread-end { tid, terminated? }
@@ -179,8 +181,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -250,7 +252,8 @@ async function boot(m) {
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
     // The guest's: the image's libc (node-version.json), so that npm installs what the guest's node can load too.
     // ifaces: the guest's network interfaces besides loopback (the SDK's: its NIC, when the pod has one).
-    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" }, ...(m.cpus > 0 ? { cpus: m.cpus } : {}), ...(Array.isArray(m.ifaces) ? { ifaces: m.ifaces } : {}) },
+    // boot: when the pod's host started (epoch ms), what os.uptime() and /proc count from; else this Worker's start.
+    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" }, ...(m.cpus > 0 ? { cpus: m.cpus } : {}), ...(Array.isArray(m.ifaces) ? { ifaces: m.ifaces } : {}), boot: m.boot > 0 ? m.boot : workerOrigin },
     // debug: "post" sends the trace to the controller ({ type: "trace" }; consoles of Workers are not always visible).
     trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
       : opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
@@ -536,10 +539,22 @@ async function boot(m) {
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
   const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }], stdio);
+  // /proc (proc-vfs.js): this process's own from here, the other host processes' and the sockets from the controller
+  // (where its boot says it answers proc); its start's argv and environment, as Linux's cmdline and environ.
+  host.procStart = { argv: [EXEC_PATH], env: {}, at: Date.now() };
+  const proc = procVfs({
+    self: () => ({ pid: host.pid, ppid: host.ppid, uid: host.uid, gid: host.gid, umask: host.umask, argv: host.procStart.argv, env: host.procStart.env, cwd: host.cwd, start: host.procStart.at, cpuMs: stats.busyMs }),
+    query: m.proc ? (msg) => ctlCall(msg) : null,
+    os: () => host.os,
+    mounts: () => host.vfs.mounts.map((x) => x.prefix).sort((a, b) => (a === "/" ? -1 : b === "/" ? 1 : a < b ? -1 : 1)),
+    execPath: EXEC_PATH,
+  });
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: proc }, { prefix: "/", vfs: root }], stdio);
+  // The controller's /proc of this process (proc-info): at its start and when its cwd changes (impls.js chdir).
+  host.cwdChanged = () => { if (m.proc && !host.thread) hostPost({ type: "proc-info", cwd: host.cwd }); };
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
   // (the read-only tree's onWrite comes before its EROFS). /dev's devices change nothing (a write of /dev/tty is output,
-  // host.write's).
+  // host.write's), nor does /proc (nothing there opens for writing).
   const devFd = (fd) => host.vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
@@ -549,7 +564,7 @@ async function boot(m) {
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
   host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags) && !devFd(fd)) host.effects = true; return fd; };
-  host.vfs.begin = function (op, a0, a1) { if ((op === "open" && writing(a1) && !/^\/dev\/[^/]+$/.test(a0)) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.apply(this, arguments); };
+  host.vfs.begin = function (op, a0, a1) { if ((op === "open" && writing(a1) && !/^\/(?:dev\/[^/]+|proc(?:\/.*)?)$/.test(a0)) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.apply(this, arguments); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
@@ -575,7 +590,8 @@ async function boot(m) {
     HostNode.stackSources.set(b, { name: u, column: 0 });
     return b;
   };
-  const esmNode = (u) => u.startsWith("webpod-esm:") || u.startsWith("file:");
+  // (a module body: a file's, or one of another scheme, data:)
+  const esmNode = (u) => u.startsWith("webpod-esm:") || !u.startsWith("webpod-");
   const forget = (us) => { for (const u of us) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); } };
   // kept: the URLs of the blobs it makes.
   const blobOf = (root, source, kept = []) => {
@@ -789,18 +805,34 @@ async function boot(m) {
     return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
   };
   const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
-  // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
-  // What arrives before node binds it waits; once either side ended it, writes are dropped.
+  // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data, handle? } and { type: "ipc-end" } both
+  // ways. What arrives before node binds it waits; once either side ended it, writes are dropped. A message with a
+  // handle (send's sendHandle) goes once the handle is ready to go (pass(send): send(handle, transfer)), and what is
+  // written after it waits for it, so the messages keep their order.
   const ipcChannel = (post) => {
     let peer = null, sentEnd = false, gotEnd = false, early = [];
+    /** Messages behind one whose handle is not ready yet: [message, transfer] (message null: that one's place). */
+    const waiting = [];
+    const send = (m, t) => { if (waiting.length) waiting.push([m, t]); else post(m, t); };
     const take = (m) => {
       if (gotEnd) return;
-      if (m.type === "ipc") peer.ondata(m.data);
+      if (m.type === "ipc") peer.ondata(m.data, m.handle);
       else { gotEnd = true; peer.onend(); }
     };
     return {
-      write: (b) => { if (!sentEnd && !gotEnd) { const copy = copyBytes(b); post({ type: "ipc", data: copy }, [copy.buffer]); } },
-      end: () => { if (!sentEnd) { sentEnd = true; post({ type: "ipc-end" }); } },
+      write: (b, pass) => {
+        if (sentEnd || gotEnd) return;
+        const copy = copyBytes(b);
+        if (!pass) return send({ type: "ipc", data: copy }, [copy.buffer]);
+        const slot = [null, null];
+        waiting.push(slot);
+        pass((handle, transfer = []) => {
+          slot[0] = { type: "ipc", data: copy, handle };
+          slot[1] = [copy.buffer, ...transfer];
+          while (waiting.length && waiting[0][0]) { const [m, t] = waiting.shift(); post(m, t); }
+        });
+      },
+      end: () => { if (!sentEnd) { sentEnd = true; send({ type: "ipc-end" }); } },
       bind: (p) => { peer = p; for (const m of early) take(m); early = null; },
       // From the other side.
       receive: (m) => (peer ? take(m) : early.push(m)),
@@ -1329,6 +1361,8 @@ async function boot(m) {
     // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
     if (Array.isArray(s.rootFiles)) root.add(s.rootFiles);
     memWho = { ...memWho, pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv };
+    host.procStart = { argv: [...(s.argv ?? [])], env: { ...(s.env ?? {}) }, at: Date.now() };
+    if (m.proc && !host.thread) hostPost({ type: "proc-info", argv: host.procStart.argv, env: host.procStart.env, cwd: host.cwd, start: host.procStart.at });
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
     if (host.env.WEBPOD_HOST_DIAG) installDiag();
