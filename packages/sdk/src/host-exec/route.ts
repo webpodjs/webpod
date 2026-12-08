@@ -116,6 +116,8 @@ export interface RouteContext {
   /** Where host processes may run: the shared workspace's mount point, and the other shares' (`$HOME`, /tmp). */
   workspace: string;
   shares?: string[];
+  /** A host-only pod's (no guest): `sh -c` runs on the host too (hostShellRoute). */
+  noGuest?: true;
 }
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);

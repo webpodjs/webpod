@@ -664,7 +664,7 @@ export class HostExecController implements HostExecSide {
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
   get routeContext(): RouteContext | null {
-    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes() } : null;
+    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes(), ...(this._noGuest() ? { noGuest: true as const } : {}) } : null;
   }
 
   get status(): HostExecStatus {
