@@ -258,7 +258,7 @@ async function until(done: () => boolean, ms: number): Promise<void> {
 
 async function qmpUntil(host: PodHost, command: string, done: (r: { status?: string }) => boolean, timeoutMs = 30000): Promise<{ status?: string }> {
   let expired: string | undefined;
-  const cancel = visibleTimeout(timeoutMs, (hidden) => (expired = hiddenNote(hidden)));
+  const cancel = visibleTimeout(timeoutMs, (hidden, busy) => (expired = hiddenNote(hidden, busy)));
   try {
     for (;;) {
       const r = await host.qmp!.execute<{ status?: string }>(command);

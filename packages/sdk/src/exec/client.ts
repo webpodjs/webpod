@@ -274,8 +274,13 @@ async function openFrame(url: string): Promise<Frame> {
 /** Pings the frame; one that stops answering (crashed, hung, removed) fails its pods. */
 function watchFrame(frame: Frame): () => void {
   let lastPong = performance.now();
+  let lastTick = performance.now();
   let hiddenAt = 0;
   const timer = setInterval(() => {
+    // A tick this late found the page's main thread busy (a long task): the frame's pong, which waits for this thread
+    // too, may be queued behind it. That time does not count, as hidden time does not.
+    const late = performance.now() - lastTick - PING_EVERY;
+    lastTick = performance.now();
     const hidden = globalThis.document?.visibilityState === "hidden";
     if (hidden) {
       hiddenAt ||= performance.now();
@@ -285,7 +290,7 @@ function watchFrame(frame: Frame): () => void {
       // Hidden time does not count: the frame may have been throttled or frozen with the page.
       lastPong += performance.now() - hiddenAt;
       hiddenAt = 0;
-    }
+    } else if (late > PING_EVERY / 2) lastPong += late;
     if (performance.now() - lastPong > DEAD_AFTER) return void killFrame(frame, new WebPodError("ENGINE_UNAVAILABLE", `execution origin ${frame.url} stopped answering (crashed or hung)`));
     frame.rpc.call("ping").then(() => (lastPong = performance.now()), () => {});
   }, PING_EVERY);

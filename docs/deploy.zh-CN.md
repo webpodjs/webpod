@@ -197,9 +197,9 @@ const pod = await Pod.boot({
 - **URL** 在执行源中解析（由其页面解析；镜像 URL 由 FS Worker 相对其脚本的 URL 解析）：Worker 脚本必须属于执行源（Worker 与其页面同源）。镜像和启动快照可以放在带 CORS 和 `Cross-Origin-Resource-Policy: cross-origin` 的 CDN 上；此时 iframe 的 CSP 必须在 `connect-src` 中列出它们（boot.json 由页面获取，镜像块由 FS Worker 获取）。
 - `pod.backend` 是一个 `RemoteBackend`：包含 `config`、`agent`、`bootedFrom`、`storage`、`timeline`（`refreshTimeline()`）、`snapshots`、`snapshotMemory()`、`caCertificate()`、`exited`，以及 `host`，它是引擎启动时所用内容（`boot`、`devices`、`manifest`）的副本：`PodHost` 本身位于 iframe 中。
 - **每个 `executionOrigin` URL 一个 iframe**，由用它启动的 pod 共享，随最后一个 pod 一起移除。同一 LAN（`network.lan`）上的 pod 必须共享它：与该 LAN 其他 pod 不在同一位置的 pod 会被拒绝（`EINVAL`）。
-- **iframe 停止响应**（崩溃、内存耗尽、被导航走）会使其 pod 失败：20 秒无应答后，它们的调用和流以 `ENGINE_UNAVAILABLE` 拒绝（按可见时间计算：隐藏页面的时间不计入）。
+- **iframe 停止响应**（崩溃、内存耗尽、被导航走）会使其 pod 失败：20 秒无应答后，它们的调用和流以 `ENGINE_UNAVAILABLE` 拒绝（按页面可见且应用主线程空闲的时间计算：页面隐藏和应用的长任务都不计入）。
 - **页面离开**（重新加载、关闭）：iframe 同样会收到 `pagehide`，FS Worker 在那时刷新数据，与顶层页面中相同。
-- **主线程繁忙。** 引擎和各个 Worker 不在主线程上运行，但 SDK 与客户机 agent 和引擎（QMP）通信的一侧，运行在启动 pod 的页面的主线程上：使用 `executionOrigin: false` 时（对于没有 `hostExec` 的 pod，未设置 `executionOrigin` 时也是如此）就是应用自己的页面。那里的长任务（大型应用的启动，例如 IDE 的 workbench 解析和执行数 MB 的脚本）会把每个应答都推迟到它结束之后。客户机在此期间继续运行，但启动或启动快照的恢复要依次等待许多应答，会被拖慢同样长的时间。它们的期限（QMP 命令和恢复的各个步骤为 30 秒，agent 的 hello，hello 之后 60 秒）计算的是页面可见的时间，而不是主线程繁忙的时间，因此页面繁忙足够久时，恢复可能以 `EIO` 失败，启动可能以 `ENGINE_UNAVAILABLE` 失败。在会把跨站 iframe 放进独立进程的浏览器中（站点隔离：桌面版 Chromium 和 Firefox），执行源会让 pod 拥有自己的主线程：页面负载重的应用应在执行源中启动 pod（使用 `hostExec` 时默认如此）。在其他浏览器中（Safari；Android 上的 Chrome 只隔离部分站点），iframe 与页面共用主线程：请在应用的繁重工作开始之前或结束之后启动 pod。
+- **主线程繁忙。** 引擎和各个 Worker 不在主线程上运行，但 SDK 与客户机 agent 和引擎（QMP）通信的一侧，运行在启动 pod 的页面的主线程上：使用 `executionOrigin: false` 时（对于没有 `hostExec` 的 pod，未设置 `executionOrigin` 时也是如此）就是应用自己的页面。那里的长任务（大型应用的启动，例如 IDE 的 workbench 解析和执行数 MB 的脚本）会把每个应答都推迟到它结束之后。客户机在此期间继续运行，但启动或启动快照的恢复要依次等待许多应答，会被拖慢同样长的时间。它们的期限（QMP 命令和恢复的各个步骤为 30 秒，agent 的 hello，hello 之后 60 秒）既不计页面隐藏的时间，也不计主线程繁忙的时间：长任务会让期限顺延，长任务期间到达的应答会先于落在其中的期限处理（真正超时的错误信息会说明页面隐藏或繁忙了多久）。因此繁忙的页面只会拖慢 pod 的启动，不会使它失败。在会把跨站 iframe 放进独立进程的浏览器中（站点隔离：桌面版 Chromium 和 Firefox），执行源会让 pod 拥有自己的主线程：页面负载重的应用应在执行源中启动 pod（使用 `hostExec` 时默认如此）。在其他浏览器中（Safari；Android 上的 Chrome 只隔离部分站点），iframe 与页面共用主线程：请在应用的繁重工作开始之前或结束之后启动 pod。
 
 ### 宿主进程
 
