@@ -194,3 +194,40 @@ test('host processes listen as node does, and the guest, the page and previews r
   expect(r.halfOpen).toEqual({ guest: 'got hi after end', host: 'got hi after end', page: 'got hi after end' });
   expect(r.preview.said).toBe(new URL(r.preview.url).pathname + 'pv from host');
 });
+
+// pod.net.on("listen" | "close") and pod.net.listening() (docs/design/listen-events.md): a host process's server, in the
+// page and in an execution origin (the events cross its control port).
+for (const exec of [false, true]) {
+  test(`pod.net.on: a host process's listen and close${exec ? ' [execution origin]' : ''}`, async ({ page }) => {
+    test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+    test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+    test.setTimeout(600_000);
+    await page.goto(`/pod-live/index.html?host=1&net=1${exec ? '&exec=1' : ''}&pod=e2e-listen-events-${exec ? 'exec' : 'page'}-${Date.now()}`);
+    const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+    expect(ready.error, ready.log).toBeUndefined();
+    const r = await page.evaluate(async () => {
+      const pod = (window as any).__pod;
+      const events: unknown[] = [];
+      const until = async (f: () => boolean) => { for (const end = Date.now() + 60000; !f() && Date.now() < end; ) await new Promise((ok) => setTimeout(ok, 50)); };
+      const offs = ['listen', 'close'].map((type) => pod.net.on(type, (e: any) => e.runner === 'host' && events.push({ type, port: e.port, address: e.address, pid: typeof e.pid, command: e.command })));
+      const p = pod.spawn('node', ['-e', "require('http').createServer().listen(18030, '127.0.0.1', () => console.log('up'))"]);
+      const reader = p.stdout.getReader();
+      await reader.read();
+      await until(() => events.length === 1);
+      const listening = (await pod.net.listening()).filter((e: any) => e.runner === 'host').map((e: any) => e.port);
+      p.kill('SIGTERM');
+      await p.exit.catch(() => {});
+      await until(() => events.length === 2);
+      offs.forEach((off: () => void) => off());
+      await pod.dispose();
+      return { runner: p.runner, events, listening };
+    });
+    expect(r.runner).toBe('host');
+    const command = "/usr/local/bin/node -e require('http').createServer().listen(18030, '127.0.0.1', () => console.log('up'))";
+    expect(r.events).toEqual([
+      { type: 'listen', port: 18030, address: '127.0.0.1', pid: 'number', command },
+      { type: 'close', port: 18030, address: '127.0.0.1', pid: 'number', command },
+    ]);
+    expect(r.listening).toEqual([18030]);
+  });
+}

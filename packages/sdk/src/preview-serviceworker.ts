@@ -28,7 +28,7 @@
     | { t: "head"; status: number; statusText: string; headers: HeaderList }
     | { t: "data"; chunk: ArrayBuffer | Uint8Array }
     | { t: "end" }
-    | { t: "error"; message: string };
+    | { t: "error"; message: string; code?: string };
 
   const coep = new URL(sw.location.href).searchParams.get("coep") ?? "require-corp";
   const corp = new URL(sw.location.href).searchParams.get("corp") === "cross-origin" ? "cross-origin" : "same-origin";
@@ -77,7 +77,7 @@
       const list = protocols === undefined ? [] : [].concat(protocols);
       ch.port1.postMessage({ t: "ws", port: r.port, target: r.target, protocols: list, headers: [["origin", "http://localhost:" + r.port]] });
       const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
-      if (sw) sw.postMessage({ type: "webpod-ws", podId: pod }, [ch.port2]);
+      if (sw) sw.postMessage({ type: "webpod-ws", podId: pod, port: r.port }, [ch.port2]);
       else setTimeout(() => this._on({ t: "error", message: "no service worker controls this preview" }));
     }
     _emit(type, init) {
@@ -167,10 +167,11 @@
     if (d.type === "webpod-ws" && event.ports[0]) {
       // A preview document's WebSocket (shim): hand its port to the page that owns the pod.
       const port = event.ports[0];
-      const podId = d.podId;
+      const podId = d.podId, to = (d as { port?: unknown }).port;
       event.waitUntil(
         findOwner(podId).then((owner) => {
-          if (owner) owner.postMessage({ type: "webpod-open-port", podId }, [port]);
+          // (its guest port: the page answers not-exposed for one whose preview was withdrawn)
+          if (owner) owner.postMessage({ type: "webpod-open-port", podId, port: to }, [port]);
           else port.postMessage({ t: "error", message: `pod ${podId} is not running` });
         }),
       );
@@ -404,7 +405,7 @@
     local.postMessage({ t: "http", port: Number(port), method: request.method, target, headers, bodyLength: body.byteLength });
     if (body.byteLength > 0) local.postMessage({ t: "body", chunk: body.buffer }, [body.buffer]);
     local.postMessage({ t: "end" });
-    owner.postMessage({ type: "webpod-open-port", podId }, [ch.port2]);
+    owner.postMessage({ type: "webpod-open-port", podId, port: Number(port) }, [ch.port2]);
 
     // WebKit keeps a Response's body stream alive from native code, and the stream's callbacks
     // share this scope: nothing reachable from here may lead back to the Response, or the cycle is
@@ -489,7 +490,10 @@
         finish();
         if (settle) {
           clearTimeout(timer);
-          settle(page(502, "Guest service unavailable", m.message));
+          // A port whose preview was withdrawn (pod.net.unexpose): as a pod that is not exposed.
+          if (m.code === "not-exposed") settle(page(503, "Preview not exposed", `Port ${port} of pod ${podId} is not exposed. Expose it again to restore the preview.`));
+          else if (m.code === "pod-not-running") settle(page(503, "Pod not running", `No open page runs pod ${podId}: it was closed or reloaded. Start the pod again to restore the preview.`));
+          else settle(page(502, "Guest service unavailable", m.message));
           settle = null;
         } else {
           controller?.error(new Error(m.message));

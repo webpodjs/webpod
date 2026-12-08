@@ -65,8 +65,9 @@
     const d = event.data as { type?: string; podId?: string } | null;
     if (!d || typeof d.podId !== "string") return;
     if (d.type === "webpod-open-port" && event.ports[0]) {
-      if (bridge && pods.has(d.podId)) bridge.postMessage({ type: "open-port", podId: d.podId }, [event.ports[0]]);
-      else event.ports[0].postMessage({ t: "error", message: `pod ${d.podId} is not running` });
+      // (its guest port: the page answers not-exposed for one whose preview was withdrawn)
+      if (bridge && pods.has(d.podId)) bridge.postMessage({ type: "open-port", podId: d.podId, port: (d as { port?: unknown }).port }, [event.ports[0]]);
+      else event.ports[0].postMessage({ t: "error", code: "pod-not-running", message: `pod ${d.podId} is not running` });
     }
     if (d.type === "webpod-ping") event.ports[0]?.postMessage({ owner: bridge !== null && pods.has(d.podId) });
   });

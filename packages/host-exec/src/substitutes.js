@@ -81,7 +81,10 @@ export const NAPI = [
   [/\/@swc\/html-[^/]+\/swc-html\.[^/]+\.node$/, "@swc/html-wasm", "wasm.js", "swc-html"],
   // @parcel/watcher: no wasm build of its binding (@parcel/watcher-wasm is the wrapped API on an fs of its own): the
   // binding on host mode's fs.watch (impl-napi.js parcelWatcherBinding), nothing to fetch.
+  // The same binding for a source build of the package (node-gyp at install, without the prebuilt platform package:
+  // its index.js then loads build/Release/watcher.node, or build/Debug/; VS Code ships @parcel/watcher that way).
   [/\/@parcel\/watcher-[^/]+\/watcher\.node$/, null, null, "parcel-watcher"],
+  [/\/@parcel\/watcher\/build\/(?:Release|Debug)\/watcher\.node$/, null, null, "parcel-watcher"],
   // parcel 2's other addons of gatsby's way (it compiles gatsby-config and gatsby-node with parcel 2.8): @parcel/fs-search
   // and @parcel/hash (XXH3-64) on JS of host mode's, @parcel/source-map on the package's own wasm build
   // (parcel_sourcemap_wasm), all behind their napi bindings' interfaces (impl-parcel.js); nothing to fetch.
@@ -105,6 +108,9 @@ export const NAPI = [
   // node-pre-gyp; on the host a placeholder, spawn-route.js sqlite3Install): its binding on SQLite's wasm build too
   // (impl-node-sqlite3.js).
   [/\/sqlite3\/(?:build\/(?:Release|Debug)|lib\/binding\/napi-v\d+-[^/]+)\/node_sqlite3\.node$/, null, null, "sqlite3"],
+  // @vscode/sqlite3 (VS Code's fork of 5.1.x, always built from source: build/Release/vscode-sqlite3.node): the same
+  // binding with the fork's extended result codes.
+  [/\/@vscode\/sqlite3\/build\/(?:Release|Debug)\/vscode-sqlite3\.node$/, null, null, "vscode-sqlite3"],
   // lmdb (node-gyp prebuilds of LMDB and lmdb-js's C++, no wasm build): its binding on a store of host mode's own
   // (impl-lmdb.js), below the package's JS; impl-napi.js also takes a copy of such a prebuild (gatsby's engines) as it.
   [/\/@lmdb\/lmdb-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null, null, "lmdb"],

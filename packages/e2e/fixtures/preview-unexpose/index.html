@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>preview unexpose</title>
+<iframe id="a" style="width: 400px; height: 120px" sandbox="allow-scripts allow-same-origin"></iframe>
+<iframe id="b" style="width: 400px; height: 120px" sandbox="allow-scripts allow-same-origin"></iframe>
+<pre id="log"></pre>
+<script type="module">
+  // pod.net.unexpose(port) of a pod whose guest is simulated (memory backend, as preview-root's): ports 8000 and 8001
+  // exposed (?relay=<url of preview-relay.html>, {id} allowed; without: this origin's preview worker), each preview open
+  // in a frame that reports what it gets for its own URL (probe) and for a WebSocket to its host (ws).
+  const q = new URLSearchParams(location.search);
+  const logEl = document.getElementById("log");
+  const log = (s) => (logEl.textContent += s + "\n");
+  const SPA = '<!doctype html><title>spa</title><script>' +
+    'const post = (m) => parent.postMessage({ spa: m }, "*");' +
+    'post({ type: "load", path: location.pathname });' +
+    'addEventListener("message", async (e) => {' +
+    '  const c = e.data && e.data.cmd;' +
+    '  if (c === "probe") {' +
+    '    try { const r = await fetch(location.href, { cache: "no-store" }); const t = await r.text(); post({ type: "probe", status: r.status, error: r.headers.get("x-webpod-error"), spa: t.includes("<title>spa</title>") }); }' +
+    '    catch (err) { post({ type: "probe", failed: String(err) }); }' +
+    '  }' +
+    '  if (c === "ws") {' +
+    '    const ws = new WebSocket("ws://" + location.host + "/");' +
+    '    ws.onopen = () => ws.send("ping");' +
+    '    ws.onmessage = (m) => { post({ type: "ws", data: m.data }); ws.close(); };' +
+    '    ws.onerror = () => post({ type: "ws", error: true });' +
+    '  }' +
+    '});' +
+    '<\/script>';
+  const enc = (s) => new TextEncoder().encode(s).buffer;
+  const sink = {
+    openPort(port) {
+      let req = null;
+      const reply = (m, t) => port.postMessage(m, t ?? []);
+      port.onmessage = ({ data: m }) => {
+        if (m.t === "http") req = m;
+        else if (m.t === "end" && req) {
+          reply({ t: "head", status: 200, statusText: "OK", headers: [["content-type", "text/html; charset=utf-8"], ["cache-control", "no-store"]] });
+          const b = enc(SPA);
+          reply({ t: "data", chunk: b }, [b]);
+          reply({ t: "end" });
+        } else if (m.t === "ws") reply({ t: "open", protocol: "" });
+        else if (m.t === "send") reply({ t: "message", text: "pong " + m.text });
+        else if (m.t === "close") reply({ t: "closed", code: 1000, reason: "" });
+      };
+      port.start();
+    },
+  };
+
+  const within = (p, ms, what) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(what + ": timeout")), ms))]);
+  window.__previewUnexpose = (async () => {
+    const r = {};
+    try {
+      const [{ Pod }, { createMemoryBackend }] = await Promise.all([import("/sdk/index.js"), import("/sdk/testing/index.js")]);
+      const pod = await Pod.boot({ backend: createMemoryBackend({ net: sink }) });
+      const options = q.get("relay") ? { relay: q.get("relay") } : { serviceWorker: "/sdk/preview-serviceworker.js", relay: false };
+      const frames = { 8000: document.getElementById("a"), 8001: document.getElementById("b") };
+      const messages = [];
+      const waiters = [];
+      addEventListener("message", (e) => {
+        const port = Object.keys(frames).find((p) => frames[p].contentWindow === e.source);
+        if (!port || !e.data?.spa) return;
+        messages.push({ port, ...e.data.spa });
+        log(port + " " + JSON.stringify(e.data.spa));
+        for (const w of waiters.splice(0)) w();
+      });
+      const next = (port, type, ms = 20000) => within((async () => {
+        for (;;) {
+          const i = messages.findIndex((m) => m.port === String(port) && m.type === type);
+          if (i >= 0) { const { port: _, type: __, ...m } = messages.splice(i, 1)[0]; return m; }
+          await new Promise((ok) => waiters.push(ok));
+        }
+      })(), ms, port + " " + type);
+      const ask = (port, cmd) => { frames[port].contentWindow.postMessage({ cmd }, "*"); return next(port, cmd); };
+      const both = async () => ({ 8000: await ask(8000, "probe"), 8001: await ask(8001, "probe") });
+      r.urls = {};
+      for (const port of [8000, 8001]) {
+        r.urls[port] = await within(pod.net.expose(port, options), 30000, "expose " + port);
+        frames[port].src = r.urls[port];
+        await next(port, "load", 30000);
+      }
+      r.before = await both();
+      pod.net.unexpose(8000);
+      pod.net.unexpose(8000);
+      r.withdrawn = { ...(await both()), ws: { 8000: await ask(8000, "ws"), 8001: await ask(8001, "ws") } };
+      r.again = await within(pod.net.expose(8000, options), 30000, "expose 8000 again");
+      r.exposedAgain = await both();
+      pod.net.unexpose(8000);
+      pod.net.unexpose(8001);
+      r.none = await both();
+      try { pod.net.unexpose(0); } catch (e) { r.invalid = e.code; }
+      // What a pod that is not exposed (disposed) answers: the same.
+      await pod.net.expose(8001, options);
+      await pod.dispose();
+      r.disposed = await ask(8001, "probe");
+    } catch (e) {
+      r.error = String(e?.message ?? e);
+    }
+    return r;
+  })();
+</script>

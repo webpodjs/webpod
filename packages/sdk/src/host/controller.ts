@@ -248,12 +248,12 @@ function bootClock(bootMs: number, stallMs: number, step: () => string) {
   const mb = (n: number) => (n / 1e6).toFixed(1);
   const deadline = () => {
     stop?.();
-    stop = visibleTimeout(bootMs, (hidden) => reject(new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${step()}${hiddenNote(hidden)}`)));
+    stop = visibleTimeout(bootMs, (hidden, busy) => reject(new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${step()}${hiddenNote(hidden, busy)}`)));
   };
   const stall = () => {
     stop?.();
     const got = last.total ? `${mb(last.loaded)} / ${mb(last.total)} MB` : `${mb(last.loaded)} MB`;
-    stop = visibleTimeout(stallMs, (hidden) => reject(new WebPodError("ENGINE_UNAVAILABLE", `downloading the engine (${got}) made no progress for ${Math.round(stallMs / 1000)} s${hiddenNote(hidden)}`)));
+    stop = visibleTimeout(stallMs, (hidden, busy) => reject(new WebPodError("ENGINE_UNAVAILABLE", `downloading the engine (${got}) made no progress for ${Math.round(stallMs / 1000)} s${hiddenNote(hidden, busy)}`)));
   };
   return {
     promise,
@@ -368,9 +368,9 @@ export class PodHost {
     if (this.#stopped) return Promise.reject(new WebPodError("DISPOSED", "engine stopped"));
     const id = this.#nextFsId++;
     return new Promise((resolve, reject) => {
-      const cancel = visibleTimeout(30000, (hidden) => {
+      const cancel = visibleTimeout(30000, (hidden, busy) => {
         this.#fsWaiters.delete(id);
-        reject(new WebPodError("EIO", `engine fs ${op} ${path}: no answer${hiddenNote(hidden)}`));
+        reject(new WebPodError("EIO", `engine fs ${op} ${path}: no answer${hiddenNote(hidden, busy)}`));
       });
       this.#fsWaiters.set(id, {
         resolve: (d) => (cancel(), resolve(d)),

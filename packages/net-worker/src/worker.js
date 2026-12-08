@@ -52,6 +52,14 @@ const loopbackConns = new Map();
 const hostListeners = new Map();
 /** Local ids of accepted connections are this Worker's: negative, apart from the ids processes pick. */
 let nextAccepted = 0;
+/**
+ * Connections a process passed to another (a handle sent over IPC): token -> { conn, events, graceful, timer }, the
+ * stack's events for it held until the other process adopts it. Its owner in hostConns meanwhile: [null, token].
+ */
+const passes = new Map();
+let nextPass = 0;
+/** One not adopted after this is aborted (the process it went to never took it). */
+const PASS_GIVE_UP_MS = 30000;
 
 /**
  * The guest's localhost:port for a host process: the host asks the guest's agent (HostConnect), which connects there
@@ -97,7 +105,8 @@ function hostUnlisten(id, port) {
 
 function openHostSocket({ id, port }) {
   closeHostSocket(id);
-  const hs = { port, conns: new Map(), bye: false, closing: null };
+  // graceful: the local ids of connections that close as accepted ones do at the process's end (adopted ones of those).
+  const hs = { port, conns: new Map(), graceful: new Set(), bye: false, closing: null };
   hostSockets.set(id, hs);
   const reply = (m, transfer) => port.postMessage(m, transfer);
   port.onmessage = ({ data: m }) => {
@@ -185,10 +194,49 @@ function openHostSocket({ id, port }) {
         if (conn !== undefined) {
           pod.host_abort(conn);
           hs.conns.delete(m.id);
+          hs.graceful.delete(m.id);
           hostConns.delete(conn);
           loopbackConns.delete(conn);
         }
         break;
+      // The process passes the connection to another one: nothing more of it goes to this process ("passed" is the
+      // last), its events wait for the other's adopt.
+      case "pass": {
+        if (conn === undefined) {
+          reply({ type: "passed", id: m.id, token: null });
+          break;
+        }
+        const token = ++nextPass;
+        const timer = setTimeout(() => {
+          const p = passes.get(token);
+          if (!p) return;
+          passes.delete(token);
+          hostConns.delete(p.conn);
+          loopbackConns.delete(p.conn);
+          pod?.host_abort(p.conn);
+          wake?.();
+        }, PASS_GIVE_UP_MS);
+        passes.set(token, { conn, events: [], graceful: m.id < 0 || hs.graceful.has(m.id), timer });
+        hs.conns.delete(m.id);
+        hs.graceful.delete(m.id);
+        hostConns.set(conn, [null, token]);
+        reply({ type: "passed", id: m.id, token });
+        break;
+      }
+      case "adopt": {
+        const p = passes.get(m.token);
+        if (!p) {
+          reply({ type: "reset", id: m.id, reason: "the connection passed to this process is gone" });
+          break;
+        }
+        passes.delete(m.token);
+        clearTimeout(p.timer);
+        hs.conns.set(m.id, p.conn);
+        if (p.graceful) hs.graceful.add(m.id);
+        hostConns.set(p.conn, [id, m.id]);
+        for (const [kind, payload] of p.events) hostEvent(p.conn, kind, payload);
+        break;
+      }
     }
     wake?.();
   };
@@ -224,7 +272,7 @@ function closeHostSocket(id) {
   hostSockets.delete(id);
   unlistenAll(id);
   for (const [local, c] of hs.conns) {
-    if (local < 0) pod?.host_end(c);
+    if (local < 0 || hs.graceful.has(local)) pod?.host_end(c);
     pod?.host_abort(c);
     hostConns.delete(c);
     loopbackConns.delete(c);
@@ -249,17 +297,27 @@ function deliverHostEvents() {
       hs.port.postMessage({ type: "accept", id: local, port: payload });
       continue;
     }
-    const owner = hostConns.get(c);
-    if (!owner) continue;
-    const hs = hostSockets.get(owner[0]);
-    if (kind === "data") hs?.port.postMessage({ type: "data", id: owner[1], data: payload }, [payload.buffer]);
-    else if (kind === "end") hs?.port.postMessage({ type: "end", id: owner[1] });
-    else {
-      hs?.port.postMessage({ type: "reset", id: owner[1], reason: payload });
-      hs?.conns.delete(owner[1]);
-      hostConns.delete(c);
-      loopbackConns.delete(c);
-    }
+    hostEvent(c, kind, payload);
+  }
+}
+
+/** A host connection's data, end or reset, to its process (held while it is being passed to another). */
+function hostEvent(c, kind, payload) {
+  const owner = hostConns.get(c);
+  if (!owner) return;
+  if (owner[0] === null) {
+    passes.get(owner[1])?.events.push([kind, payload]);
+    return;
+  }
+  const hs = hostSockets.get(owner[0]);
+  if (kind === "data") hs?.port.postMessage({ type: "data", id: owner[1], data: payload }, [payload.buffer]);
+  else if (kind === "end") hs?.port.postMessage({ type: "end", id: owner[1] });
+  else {
+    hs?.port.postMessage({ type: "reset", id: owner[1], reason: payload });
+    hs?.conns.delete(owner[1]);
+    hs?.graceful.delete(owner[1]);
+    hostConns.delete(c);
+    loopbackConns.delete(c);
   }
 }
 

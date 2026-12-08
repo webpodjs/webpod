@@ -139,17 +139,17 @@ export class DeviceWorker {
       const stallMs = options.downloadStallMs;
       let cancel: () => void;
       if (stallMs === undefined) {
-        cancel = visibleTimeout(this.#timeoutMs, (hidden) => {
+        cancel = visibleTimeout(this.#timeoutMs, (hidden, busy) => {
           this.#waiters.delete(waiter);
           const step = this.#step ? ` (its last step: ${this.#step})` : "";
-          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${type}${step}${hiddenNote(hidden)}`));
+          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${type}${step}${hiddenNote(hidden, busy)}`));
         });
       } else {
         const from = this.#downloaded;
-        const watch = progressTimeout(stallMs, stallMs, (hidden) => {
+        const watch = progressTimeout(stallMs, stallMs, (hidden, busy) => {
           unsubscribe();
           this.#waiters.delete(waiter);
-          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: ${type}: its download made no progress for ${Math.round(stallMs / 1000)} s (${mb(this.#downloaded - from)} MB downloaded)${hiddenNote(hidden)}`));
+          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: ${type}: its download made no progress for ${Math.round(stallMs / 1000)} s (${mb(this.#downloaded - from)} MB downloaded)${hiddenNote(hidden, busy)}`));
         });
         const unsubscribe = this.onDownload(watch.progress);
         cancel = () => {

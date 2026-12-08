@@ -152,6 +152,22 @@ Object.assign(impls, {
       setBlocking() { return 0; }
       setSimultaneousAccepts() {}
       open() { return UV_EINVAL; }
+      // To another process over IPC (pipe_wrap's writeHandle): a connection, taken off this process's at once (nothing
+      // more of it reaches this handle), with what had arrived and was not read; pass(cb), cb(state) once the net Worker
+      // gave the last of it here. null when it cannot go (passWhy).
+      passOut() {
+        if (this.passWhy()) return null;
+        const pre = this.queue.splice(0), stream = this.stream;
+        this.passed = true;
+        return (cb) => stream.pass(({ token, items }) => cb({ kind: "tcp", token, items, pre, peer: this.peer, bound: this.bound ?? null }));
+      }
+      passWhy() {
+        if (ctx.keptOpen(this)) return "a handle kept open after it was sent (send's keepOpen)";
+        if (this.server) return "a TCP server (net.Server)";
+        if (this.tls) return "a TLS socket";
+        if (!this.stream?.pass || this.live.closed || this.passed) return "a TCP socket that is not connected";
+        return null;
+      }
       // Servers (design §7.2): host.net.listen registers the port where the page's connections (preview, HMR,
       // pod.fetch) arrive; each one becomes a TCP handle handed to onconnection.
       bind(address, port) { this.bound = { address, port, family: "IPv4" }; return 0; }
@@ -186,6 +202,21 @@ Object.assign(impls, {
     }
     class TCPConnectWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     ctx.TCPStreamBase = StreamBase;
+    // A handle given to send() that its socket still has: send's keepOpen (without it node takes it off the socket first).
+    ctx.keptOpen = (handle) => handle[ctx.requireBuiltin("internal/async_hooks").symbols.owner_symbol]?._handle === handle;
+    // A connection another process passed to this one (passOut there): a handle of this process's on it.
+    (ctx.handleAdopters ??= {}).tcp = (passed) => {
+      const c = new TCP(0);
+      c.peer = passed.peer;
+      if (passed.bound) c.bound = passed.bound;
+      c.queue.push(...passed.pre);
+      c.stream = net().adopt(passed.token, passed.items, passed.peer, {
+        ondata: (bytes) => ctx.loop.callback(() => c.target().deliver(bytes)),
+        onend: () => ctx.loop.callback(() => c.target().deliver(UV_EOF)),
+        onerror: (errno) => ctx.loop.callback(() => c.target().deliver(errno)),
+      });
+      return c;
+    };
     return { TCP, TCPConnectWrap, constants: b.constants };
   },
 

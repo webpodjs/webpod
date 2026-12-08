@@ -103,6 +103,10 @@ export interface BootMessage {
    * ends at its next call or in its wait (Chromium lets a Worker that does not return to its event loop run 2 s more).
    */
   stop?: SharedArrayBuffer;
+  /** The controller answers proc (the process's /proc of other processes and of the sockets): host-exec's src/proc-vfs.js. */
+  proc?: boolean;
+  /** When the pod's host started, in epoch ms: what os.uptime(), /proc/uptime and a process's start time count from. */
+  boot?: number;
 }
 
 /**
@@ -304,6 +308,16 @@ export type WorkerToPage =
    * `what` names it in that error. Only when the boot said `memory`.
    */
   | { type: "reserve"; mb: number; what?: string }
+  /**
+   * What the process's /proc/<pid> shows (host-exec's src/proc-vfs.js), posted once it starts (argv, env as it started,
+   * cwd, start in epoch ms) and again when its cwd changes (cwd alone). Not a thread's.
+   */
+  | { type: "proc-info"; argv?: string[]; env?: Record<string, string>; cwd?: string; start?: number }
+  /**
+   * A read of /proc, blocking on ctl for a ProcResult: the host processes' pids, one of them (`pid`), or the listening
+   * sockets (`tcp`). Only when the boot said `proc`.
+   */
+  | { type: "proc"; op: "pids" | "get" | "tcp"; pid?: number }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -335,6 +349,9 @@ export type WorkerToPage =
   | { type: "unix-unlisten"; req: number }
   | { type: "unix-connect"; id: number; key: string }
   | { type: "unix-close"; cid: number }
+  /** The process passes its end of connection cid to another (a handle sent over IPC); that one adopts it. */
+  | { type: "unix-pass"; cid: number }
+  | { type: "unix-adopt"; cid: number }
   /**
    * UDP between host processes (host-exec's src/udp-socket.js): a socket bound where host processes reach it (the
    * wildcard or the loopback; port 0: an ephemeral one), blocking on ctl for a UdpBindResult; its close; a datagram to
@@ -467,6 +484,21 @@ export type KillResult = { errno: number };
 
 /** guest-which's answer: whether the guest has one of the candidates (a file with an x bit). */
 export type WhichResult = { found: boolean };
+
+/** A host process as /proc shows it (proc-info's, with the controller's pid, ppid and identity). */
+export interface ProcEntry {
+  pid: number;
+  ppid: number;
+  uid: number;
+  gid: number;
+  argv: string[];
+  env: Record<string, string>;
+  cwd: string;
+  start?: number;
+}
+
+/** proc's answer: `pids`; `get`: the process, none when it is not a host process; `tcp`: the listening sockets. */
+export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] };
 
 /** A reserve's answer: granted (over: alone above the budget), or why not. */
 export type ReserveResult = { granted: true; over?: boolean } | { error: string };

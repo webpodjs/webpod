@@ -1,4 +1,5 @@
-// node-sqlite3's native addon (sqlite3 5.x: build/Release/node_sqlite3.node, prebuild-install or node-gyp at install)
+// node-sqlite3's native addon (sqlite3 5.x: build/Release/node_sqlite3.node, prebuild-install or node-gyp at install;
+// @vscode/sqlite3's build/Release/vscode-sqlite3.node, VS Code's fork of 5.1, the same with extended result codes)
 // in host mode: the binding below the package's lib/ (its src/*.cc: Database, Statement, with their queues, argument
 // checks, errors and conversions) mirrored here on SQLite's official wasm build, the instance node:sqlite has
 // (sqlite-wasm.js). The package's own lib/ runs as it is (EventEmitter, cached, map, verbose's traces).
@@ -15,7 +16,9 @@ const OPEN_READONLY = 1, OPEN_READWRITE = 2, OPEN_CREATE = 4, OPEN_URI = 0x40, O
 const TRANSIENT = -1;
 const TRACE_STMT = 1, TRACE_PROFILE = 2;
 const CODES = ["OK", "ERROR", "INTERNAL", "PERM", "ABORT", "BUSY", "LOCKED", "NOMEM", "READONLY", "INTERRUPT", "IOERR", "CORRUPT", "NOTFOUND", "FULL", "CANTOPEN", "PROTOCOL", "EMPTY", "SCHEMA", "TOOBIG", "CONSTRAINT", "MISMATCH", "MISUSE", "NOLFS", "AUTH", "FORMAT", "RANGE", "NOTADB"];
-const codeString = (c) => (c >= 0 && c < CODES.length ? "SQLITE_" + CODES[c] : c === ROW ? "SQLITE_ROW" : c === DONE ? "SQLITE_DONE" : "UNKNOWN");
+// @vscode/sqlite3 (VS Code's fork of 5.1.x) turns extended result codes on and names them (its sqlite_code_string).
+const EXTENDED = { 257: "ERROR_MISSING_COLLSEQ", 513: "ERROR_RETRY", 266: "IOERR_READ", 522: "IOERR_SHORT_READ", 778: "IOERR_WRITE", 1034: "IOERR_FSYNC", 1290: "IOERR_DIR_FSYNC", 1546: "IOERR_TRUNCATE", 1802: "IOERR_FSTAT", 2058: "IOERR_UNLOCK", 2314: "IOERR_RDLOCK", 2570: "IOERR_DELETE", 2826: "IOERR_BLOCKED", 3082: "IOERR_NOMEM", 3338: "IOERR_ACCESS", 3594: "IOERR_CHECKRESERVEDLOCK", 3850: "IOERR_LOCK", 4106: "IOERR_CLOSE", 4362: "IOERR_DIR_CLOSE", 4618: "IOERR_SHMOPEN", 4874: "IOERR_SHMSIZE", 5130: "IOERR_SHMLOCK", 5386: "IOERR_SHMMAP", 5642: "IOERR_SEEK", 5898: "IOERR_DELETE_NOENT", 6154: "IOERR_MMAP", 6410: "IOERR_GETTEMPPATH", 6666: "IOERR_CONVPATH", 6922: "IOERR_VNODE", 7178: "IOERR_AUTH", 7434: "IOERR_BEGIN_ATOMIC", 7690: "IOERR_COMMIT_ATOMIC", 7946: "IOERR_ROLLBACK_ATOMIC", 262: "LOCKED_SHAREDCACHE", 518: "LOCKED_VTAB", 261: "BUSY_RECOVERY", 517: "BUSY_SNAPSHOT", 270: "CANTOPEN_NOTEMPDIR", 526: "CANTOPEN_ISDIR", 782: "CANTOPEN_FULLPATH", 1038: "CANTOPEN_CONVPATH", 267: "CORRUPT_VTAB", 523: "CORRUPT_SEQUENCE", 264: "READONLY_RECOVERY", 520: "READONLY_CANTLOCK", 776: "READONLY_ROLLBACK", 1032: "READONLY_DBMOVED", 1288: "READONLY_CANTINIT", 1544: "READONLY_DIRECTORY", 516: "ABORT_ROLLBACK", 275: "CONSTRAINT_CHECK", 531: "CONSTRAINT_COMMITHOOK", 787: "CONSTRAINT_FOREIGNKEY", 1043: "CONSTRAINT_FUNCTION", 1299: "CONSTRAINT_NOTNULL", 1555: "CONSTRAINT_PRIMARYKEY", 1811: "CONSTRAINT_TRIGGER", 2067: "CONSTRAINT_UNIQUE", 2323: "CONSTRAINT_VTAB", 2579: "CONSTRAINT_ROWID", 283: "NOTICE_RECOVER_WAL", 539: "NOTICE_RECOVER_ROLLBACK", 284: "WARNING_AUTOINDEX", 279: "AUTH_USER", 256: "OK_LOAD_PERMANENTLY" };
+const codeString = (c, extended = false) => (c >= 0 && c < CODES.length ? "SQLITE_" + CODES[c] : c === ROW ? "SQLITE_ROW" : c === DONE ? "SQLITE_DONE" : extended && EXTENDED[c] ? "SQLITE_" + EXTENDED[c] : "UNKNOWN");
 const AUTHORIZER = { 18: "insert", 23: "update", 9: "delete" };
 const isInt = (n) => n === (n | 0);
 
@@ -48,8 +51,11 @@ function glueOf(w, x) {
   return g;
 }
 
-/** node-sqlite3's addon object: { Database, Statement, Backup } and its constants. */
-export function nodeSqlite3Binding(ctx) {
+/**
+ * node-sqlite3's addon object: { Database, Statement, Backup } and its constants. extended: @vscode/sqlite3's, whose
+ * Database turns SQLite's extended result codes on at open (errno and code are the extended ones).
+ */
+export function nodeSqlite3Binding(ctx, { extended = false } = {}) {
   const { Buffer } = ctx.requireBuiltin("buffer");
   const unsupported = (what) => ctx.unsupported?.("sqlite3's " + what) ?? new Error("webpod: sqlite3's " + what + " is not supported in host mode");
   let w = null, x = null, g = null, heap = null;
@@ -68,7 +74,7 @@ export function nodeSqlite3Binding(ctx) {
   const withStr = (s, f) => { const [p, n] = utf8(s); try { return f(p, n); } finally { x.sqlite3_free(p); } };
   const later = (f) => setImmediate(f);
   // EXCEPTION(msg, errno): "SQLITE_X: msg", with errno and code.
-  const exception = (msg, errno) => Object.assign(new Error(codeString(errno) + ": " + msg), { errno, code: codeString(errno) });
+  const exception = (msg, errno) => Object.assign(new Error(codeString(errno, extended) + ": " + msg), { errno, code: codeString(errno, extended) });
   const call = (fn, self, ...a) => fn.apply(self, a);
   const isFn = (f) => typeof f === "function";
   const emit = (obj, ...a) => obj.emit(...a);
@@ -100,11 +106,13 @@ export function nodeSqlite3Binding(ctx) {
           st.handle = u32(pp);
         } finally { x.sqlite3_free(pp); }
         if (status !== OK) {
+          if (extended) status = x.sqlite3_extended_errcode(st.handle);
           message = str(x.sqlite3_errmsg(st.handle));
           x.sqlite3_close_v2(st.handle);
           st.handle = 0;
         } else {
           x.sqlite3_busy_timeout(st.handle, 1000);
+          if (extended) x.sqlite3_extended_result_codes(st.handle, 1);
           st.id = g.next++;
           g.dbs.set(st.id, st);
           st.onTrace = (mask, p, xp) => {
