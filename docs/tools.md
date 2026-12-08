@@ -16,11 +16,12 @@ This page is for app authors and for anyone who types commands in a pod. How it 
 
 Where a tool runs, by who starts it:
 
-| | Started in the guest: a terminal, a shell script, `pod.spawn("rg", ...)` | Started by a host process: an npm script, `execSync` |
-|---|---|---|
-| `node-fast` with `hostExec: { node: true }` | host (the node shim hands the launcher to the host) | host |
-| `node-fast` without `hostExec` | guest | (there are none) |
-| `node`, with or without `hostExec` | guest | guest |
+| | Started in the guest: a terminal, a shell script | Started by the app: `pod.spawn("rg", ...)` | Started by a host process: an npm script, `execSync` |
+|---|---|---|---|
+| `node-fast` with `hostExec: { node: true }` | host (the node shim hands the launcher to the host) | host (the SDK finds the launcher on `PATH` as the guest would: `docs/host-exec.md`, "From the app"; `runner` is `"host"`) | host |
+| `node-fast` without `hostExec` | guest | guest | (there are none) |
+| `node`, with or without `hostExec` | guest | guest | guest |
+| a host-only pod (`guest: false`) | (there is none) | host | host |
 
 The `node` image does not share `$HOME` with host processes (it is read-only to them): wpm, `pod.tools`'s and the shell's, runs itself in the guest there, its tools are in the guest's `/root/.webpod`, and they run in the guest even when a host process starts them, as without host mode. For tools on the host, use `node-fast` with host mode.
 

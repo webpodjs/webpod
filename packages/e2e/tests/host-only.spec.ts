@@ -22,13 +22,17 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.missing.stderr).toMatch(/ls: not found/);
   expect(r.child).toBe('ENOENT');
   expect(r.git).toMatch(/^UNSUPPORTED: .*git needs the guest/);
+  expect(r.tool).toEqual({ runner: 'host', stdout: 'a|b c\n', code: 0 });
+  expect(r.toolPwd).toBe('/tmp\n');
+  expect(r.toolEnv).toBe('/workspace\n');
   expect(r.etc).toBe('ENOENT');
   expect(r.home).toBe('h');
   expect(r.homeFromPage).toBe('h');
   expect(r.ready).toBe('UNSUPPORTED');
   // Nothing of an engine or an image was fetched.
   const fetched = (r.resources as { name: string; bytes: number }[]).map((x) => x.name);
-  expect(fetched.filter((n) => /engine|qemu|erofs|bzImage|initramfs/.test(n))).toEqual([]);
+  // (host-exec's own chunks, fetched ahead once the page is idle, are no engine's: host-node-prisma-engine.js)
+  expect(fetched.filter((n) => !n.startsWith('/host-exec/') && /engine|qemu|erofs|bzImage|initramfs/.test(n))).toEqual([]);
   const total = (r.resources as { bytes: number }[]).reduce((t, x) => t + (x.bytes || 0), 0);
   console.log(`[${browserName}] host-only pod: boot ${r.timing.boot} ms, first output ${r.timing.firstOutput} ms, ${(total / 1e6).toFixed(1)} MB fetched by the page (Workers' own fetches not counted)`);
 });

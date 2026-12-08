@@ -20,7 +20,7 @@
 
 宿主进程有两种启动方式：
 
-- **从应用启动**：对 `node`、`npm` 或 `npx` 调用 `pod.spawn` 和 `pod.exec`，cwd 位于 `/workspace` 之下（默认）或某个宿主共享中。进程的 `runner` 为 `"host"` 或 `"guest"`。
+- **从应用启动**：对 `node`、`npm` 或 `npx` 调用 `pod.spawn` 和 `pod.exec`，cwd 位于 `/workspace` 之下（默认）或某个宿主共享中。进程的 `runner` 为 `"host"` 或 `"guest"`。工具的命令（`docs/tools.md`）也是如此：若 `PATH`（该次 spawn 的 `env` 中的，否则 `hostExec.env` 中的，否则镜像的）在找到客户机中同名程序之前先找到位于工作区或某个共享中的 wpm 启动器，则该启动器的程序运行在轻量 WASI Worker 上，与宿主进程的子进程相同（项目的 `.webpod/tools.json`、清单的 `argv0`、`args`、`env`、`cwd` 与内存）；启动器的运行器原本会做的其他事情（先下载用 `pod.tools.register` 登记的包、node 程序、清单要求交给客户机的参数）则以宿主 node 进程运行该启动器；SDK 不了解的 `PATH` 目录（客户机就绪前客户机的目录、相对路径）会让该命令交给客户机。SDK 预先读取 `PATH` 上的启动器（启动时，以及每当有宿主进程结束时再次读取：已退出的 `wpm install`，包括 `pod.tools.install` 的，会被下一次 spawn 看到）。
 - **从客户机启动**，使用带宿主模式的镜像（`node-fast`，见下文）：在那里启动的 `node`（终端、npm 脚本、`#!/usr/bin/env node` 的可执行文件）通过镜像的 node shim 在宿主上运行，其终端、stdin、信号和退出码都会被转发。
 
 只读树中还有少量镜像自己的文件，即那些告诉程序它运行在什么平台上的文件，使程序做出与在客户机中相同的选择：`/etc/alpine-release`、`/etc/os-release`（指向 `/usr/lib/os-release` 的链接，与镜像中相同）以及 `/usr/lib` 中镜像 OpenSSL 库的名称（`libssl.so.3`、`libcrypto.so.3`）。node-gyp-build 4.x 通过 `/etc/alpine-release` 判断预构建针对哪个 libc（没有它时宿主进程会选 glibc 的），prisma 通过 `/etc/os-release` 和这些名称确定其二进制目标（它曾选择 Debian 的 `debian-openssl-1.1.x`，并警告找不到 OpenSSL）。这些库属于客户机：它们的名称是指向 `/.webpod/guest-only/...` 的链接，而该路径并不存在，因此打开其中任何一个都会以 ENOENT 失败（宿主进程用不到它们）。在客户机中它们是普通文件：列出 `/usr/lib` 后对每个名称执行 stat 或 open、且不接受 ENOENT 的程序（自己实现的扫描、`fs.cpSync("/usr/lib",...)`）在宿主上会抛出异常，而在客户机中不会。这些文件由镜像生成（由 `scripts/guest-files.mjs` 生成 `packages/host-exec/src/guest-files.js`），当 `node-version.json` 指定了另一个镜像时构建会失败（当 webpod-images 的 `node-fast/source` 或 `node/source` 不是 `node-version.json` 中的镜像时，其发布也会失败，见 `check-sources.mjs`）：新镜像需要重新生成它们。

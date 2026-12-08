@@ -7,7 +7,8 @@ import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
-import { type RouteContext, hostShellRoute, routeTopLevel } from "./route.js";
+import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
+import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
@@ -519,8 +520,16 @@ export class HostExecController implements HostExecSide {
   #offHeld: (() => void) | null = null;
   /** Waiting for the backend's guest (a staged boot; its unsubscribe). */
   #offGuest: (() => void) | null = null;
-  /** Told when `status` changes (an execution origin's mirror of it). */
+  /** Told when `status` changes (an execution origin's mirror of it), and the tool index. */
   readonly #statusListeners = new Set<(s: HostExecStatus) => void>();
+  /** wpm's launchers on PATH (#indexTools), for pod.spawn of a tool; null until read. */
+  #tools: ToolIndex | null = null;
+  /** Launchers read (path -> whether it is one), and the index's reading: under way, and wanted again after it. */
+  readonly #launcherCache = new Map<string, boolean>();
+  /** The guest's directories of PATH: their names, read once. */
+  readonly #guestDirs = new Map<string, Set<string>>();
+  #indexing: Promise<void> | null = null;
+  #indexAgain = false;
 
   private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
     this.#backend = backend;
@@ -607,6 +616,8 @@ export class HostExecController implements HostExecSide {
       if (this.#pids && Atomics.load(new Int32Array(this.#pids), 0) < base) Atomics.store(new Int32Array(this.#pids), 0, base);
     }
     this.#holdListens();
+    // (the guest's directories of PATH, before the launchers' there: known now)
+    void this._indexTools();
     const hostMode = this.#backend.hostMode;
     if (hostMode && !this.#shim) this.#shim = new ShimBridge(this, hostMode);
     if (this.#status.node === "on") {
@@ -672,6 +683,7 @@ export class HostExecController implements HostExecSide {
       this.#watchCa();
     }
     this.#fill();
+    void this._indexTools();
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
       this.#shim ??= new ShimBridge(this, hostMode);
@@ -725,8 +737,141 @@ export class HostExecController implements HostExecSide {
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
   get routeContext(): RouteContext | null {
-    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes(), ...(this._noGuest() ? { noGuest: true as const } : {}) } : null;
+    return this.#sessions ? { ...this.#route(), ...(this._noGuest() ? { noGuest: true as const } : {}) } : null;
   }
+
+  /** What routeTopLevel routes the app's spawns with. */
+  #route(): RouteContext {
+    return { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions!.workspace, shares: this._sharePrefixes(), ...(this.#tools ? { tools: this.#tools, path: this.#path() } : {}) };
+  }
+
+  /** PATH of a spawn without one of its own. */
+  #path(): string {
+    return { ...DEFAULT_ENV, ...this.#o.env }.PATH;
+  }
+
+  /**
+   * @internal Reads the tool index again (at the start, once the guest is up, after a process ended: a wpm install
+   * there; pod.tools' changes wait for it): wpm's launchers in the directories of PATH in the workspace and the shares,
+   * and which of their commands the other directories of PATH (the guest's) have. Resolves once it is read.
+   */
+  _indexTools(): Promise<void> {
+    if (this.#indexing) {
+      this.#indexAgain = true;
+      return this.#indexing;
+    }
+    const run = async (): Promise<void> => {
+      do {
+        this.#indexAgain = false;
+        await this.#indexToolsOnce().catch((e) => this.#log("warn", `host-exec: the tool index: ${(e as Error).message}`));
+      } while (this.#indexAgain && !this.#disposed);
+      this.#indexing = null;
+    };
+    return (this.#indexing = run());
+  }
+
+  async #indexToolsOnce(): Promise<void> {
+    if (this.#disposed || !this.#sessions) return;
+    const fs = this.#backend.fs;
+    const roots = [this.#sessions.workspace, ...this._sharePrefixes()];
+    const dirs = [...new Set(this.#path().split(":"))].filter((d) => d.startsWith("/"));
+    const mine = (d: string) => roots.some((r) => inside(d, r));
+    const launchers: Record<string, string[]> = {};
+    await Promise.all(
+      dirs.filter(mine).map(async (dir) => {
+        const entries = await fs.readdir(dir).catch(() => []);
+        const names = await Promise.all(
+          entries.map(async (e) => {
+            if (e.type !== "file" && e.type !== "symlink") return null;
+            const path = `${dir}/${e.name}`;
+            let known = this.#launcherCache.get(path);
+            if (known === undefined) {
+              const text = await fs.readFile(path, "utf8").catch(() => "");
+              this.#launcherCache.set(path, (known = readMarker(text.slice(0, 4096)) !== null));
+            }
+            return known ? e.name : null;
+          }),
+        );
+        const found = names.filter((n): n is string => n !== null);
+        if (found.length) launchers[dir] = found;
+      }),
+    );
+    const commands = new Set(Object.values(launchers).flat());
+    const guest: Record<string, string[]> = {};
+    // A host-only pod's have nothing; a guest that is not up yet, not known. Read once (the image's: they seldom change).
+    if (this._noGuest()) for (const d of dirs.filter((x) => !mine(x))) guest[d] = [];
+    else if (!this.#guestBooting())
+      await Promise.all(
+        dirs
+          .filter((d) => !mine(d))
+          .map(async (dir) => {
+            let names = this.#guestDirs.get(dir);
+            if (!names) {
+              const entries = await fs.readdir(dir).then(
+                (list) => list,
+                (e: unknown) => (["ENOENT", "ENOTDIR"].includes((e as { code?: string })?.code ?? "") ? [] : null),
+              );
+              if (!entries) return;
+              this.#guestDirs.set(dir, (names = new Set(entries.map((e) => e.name))));
+            }
+            guest[dir] = [...commands].filter((c) => names.has(c));
+          }),
+      );
+    const index = { launchers, guest };
+    if (JSON.stringify(index) === JSON.stringify(this.#tools)) return;
+    this.#tools = index;
+    this.#statusListeners.forEach((l) => l(this.status));
+  }
+
+  /**
+   * @internal What the launcher `launcher` runs for args (wpm's plan, host-exec's tools/resolve.js), on host-exec's WASI
+   * runner: its module, argv, environment and memory, as host-exec's spawn-route.js wasiLauncher has it for a host
+   * process's child; null where its runner would do something else (a package to download first, a node program, an
+   * argument the manifest sends to the guest, a need the runner has not), or the module is outside what host processes
+   * see: the launcher runs then as the node script it is, on the host.
+   */
+  async _toolPlan(launcher: string, args: string[], env: Record<string, string>, cwd: string): Promise<{ module: string; argv: string[]; env: Record<string, string>; memoryMB?: number; what?: string } | null> {
+    if (env.WEBPOD_WASI === "0") return null;
+    const fs = this.#backend.fs;
+    // Its real path: what the marker's package directory is relative to.
+    let real = launcher;
+    for (let i = 0; i < 8; i++) {
+      const st = await fs.lstat(real).catch(() => null);
+      if (st?.type !== "symlink") break;
+      const to = await fs.readlink(real);
+      real = to.startsWith("/") ? to : `${real.slice(0, real.lastIndexOf("/"))}/${to}`;
+    }
+    // resolveTool reads synchronously: it runs again with what the last run asked for and had not got, until it has all.
+    const texts = new Map<string, string | null>(), exists = new Map<string, boolean>();
+    let plan: ToolPlan | null = null;
+    for (let round = 0; round < 16; round++) {
+      const wantText: string[] = [], wantExists: string[] = [];
+      plan = (resolveTool as unknown as ResolveTool)(
+        { launcher: real, args, env, cwd },
+        {
+          text: (p: string) => (texts.has(p) ? texts.get(p)! : (wantText.push(p), null)),
+          exists: (p: string) => (exists.has(p) ? exists.get(p)! : (wantExists.push(p), false)),
+        },
+      );
+      if (!wantText.length && !wantExists.length) break;
+      await Promise.all([
+        ...wantText.map(async (p) => texts.set(p, await fs.readFile(p, "utf8").catch(() => null))),
+        ...wantExists.map(async (p) => exists.set(p, await fs.stat(p).then(() => true, () => false))),
+      ]);
+      plan = null;
+    }
+    const can = plan?.abi ? RUNNER_NEEDS[plan.abi] : undefined;
+    if (!plan || plan.error || plan.missing || plan.guest || !can || !plan.pkg || !plan.file || !plan.argv) return null;
+    if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
+    const file = plan.file, roots = [this.#sessions!.workspace, ...this._sharePrefixes()];
+    if (!roots.some((r) => inside(file, r))) return null;
+    const marker = readMarker(texts.get(real) ?? "");
+    const what = `${marker?.command ?? launcher} (${plan.pkg.name}@${plan.pkg.version})`;
+    // (WEBPOD_WASIX_RUN: wpm's runner's, not the program's)
+    const { WEBPOD_WASIX_RUN: _, ...own } = env;
+    return { module: file, argv: plan.argv, env: { ...own, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
+  }
+
 
   get status(): HostExecStatus {
     return { ...this.#status, runners: [...this.#status.runners] };
@@ -763,7 +908,7 @@ export class HostExecController implements HostExecSide {
   /** Starts `req` as a host process, or returns null: it runs in the guest. */
   spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
-    const route = routeTopLevel(req, { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
+    const route = routeTopLevel(req, this.#route());
     if (!route && this._noGuest()) {
       // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
       const shell = hostShellRoute(req, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
@@ -776,7 +921,7 @@ export class HostExecController implements HostExecSide {
       this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }
-    return new HostProcess(this, req, route.argv, route.cwd);
+    return new HostProcess(this, req, route.argv, route.cwd, route.tool);
   }
 
   /** @internal `status` changed (an execution origin's mirror); returns the unsubscribe. */
@@ -1020,6 +1165,17 @@ export class HostExecController implements HostExecSide {
   /** @internal */
   _unregister(pid: number): void {
     this.#table.delete(pid);
+    // (what it did may be a wpm install: its launchers)
+    if (this.#tools) void this._indexTools();
+  }
+
+  /**
+   * @internal Once the tool index read since the last process ended is in (a second at most): a top-level process's exit
+   * waits for it, so that a spawn after a wpm install that exited finds its launchers.
+   */
+  _toolsRead(): Promise<void> {
+    const reading = this.#indexing;
+    return reading ? Promise.race([reading, new Promise<void>((r) => setTimeout(r, 1000))]) : Promise.resolve();
   }
 
   /**
@@ -2336,6 +2492,25 @@ export class HostExecController implements HostExecSide {
 
 const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
 
+/** host-exec's tools/resolve.js resolveTool's plan, what _toolPlan takes of it. */
+interface ToolPlan {
+  pkg: { name: string; version: string; dir: string } | null;
+  abi: string | null;
+  file: string | null;
+  argv: string[] | null;
+  env: Record<string, string> | null;
+  needs: Record<string, boolean>;
+  guest: string | null;
+  memoryMB: number;
+  missing: unknown;
+  error: unknown;
+}
+type ResolveTool = (req: { launcher: string; args: string[]; env: Record<string, string>; cwd: string }, fs: { text(path: string): string | null; exists(path: string): boolean }) => ToolPlan;
+
+const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+/** What host-exec's WASI runner gives a tool's program, by its abi (host-exec's spawn-route.js RUNNER_NEEDS). */
+const RUNNER_NEEDS: Record<string, Set<string>> = { wasip1: new Set(["stdin"]), "wasix-lite": new Set(["stdin", "spawn", "net", "threads"]) };
+
 /** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
 function wasiWorkerUrl(workerUrl: string): string {
   try {
@@ -2570,11 +2745,14 @@ class HostProcess implements BackendProcess {
   #guestStdin: WritableStreamDefaultWriter<Uint8Array> | null = null;
   #stdinClosed = false;
   #slot = false;
+  /** The wpm launcher it runs (TopRoute.tool): its program on the WASI runner where it can be, else `argv` (host node). */
+  readonly #tool: string | undefined;
 
-  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string) {
+  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string) {
     this.#c = c;
     this.#req = req;
     this.#argv = argv;
+    this.#tool = tool;
     this.#pidValue = c._pid();
     this.pid = Promise.resolve(this.#pidValue);
     const o = c._options();
@@ -2599,7 +2777,10 @@ class HostProcess implements BackendProcess {
       await c._acquire();
       this.#slot = true;
       if (this.#state !== "starting") return this.#end();
-      const w = await c._worker();
+      // A tool's program on the WASI runner (none: its launcher on host node).
+      const wasm = this.#tool ? await c._toolPlan(this.#tool, this.#req.args, env, cwd).catch(() => null) : null;
+      if (this.#state !== "starting") return this.#end();
+      const w = wasm ? await c._wasiWorker() : await c._worker();
       if (this.#state !== "starting") {
         c._retire(w);
         return this.#end();
@@ -2609,10 +2790,11 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
+      const program = wasm ? { argv: wasm.argv, env: wasm.env, wasm: wasm.module, ...(wasm.memoryMB ? { memoryMB: wasm.memoryMB, what: wasm.what } : {}) } : { argv: this.#argv, env };
       // (the pod's CA variables it has not got, as the guest's processes have them from the agent; its files)
       const ca = c._caEnv(), own = { ...o.env, ...this.#req.env };
-      for (const k of Object.keys(ca)) if (!(k in own)) env[k] = ca[k];
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._startFields(w) });
+      for (const k of Object.keys(ca)) if (!(k in own) && !(wasm && k in wasm.env)) program.env[k] = ca[k];
+      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._startFields(w) });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
       if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);
@@ -2688,7 +2870,7 @@ class HostProcess implements BackendProcess {
     for (const o of this.#out) o.end();
     this.#writer.close();
     this.#c._unregister(this.#pidValue);
-    this.#resolveExit(status);
+    void this.#c._toolsRead().then(() => this.#resolveExit(status));
   }
 
   /** The host side of the process is over: its Worker, session, slot and children. */
