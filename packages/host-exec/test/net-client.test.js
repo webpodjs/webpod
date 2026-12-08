@@ -25,3 +25,47 @@ test("accepted connections come from loopback, each on a port of its own in the 
   }
   assert.equal(new Set(peers.map((p) => p.port)).size, 3);
 });
+
+test("a connection passed to another process: what came until passed goes with it, the adopter acknowledges it", async (t) => {
+  const a = new MessageChannel(), b = new MessageChannel();
+  t.after(() => { a.port1.close(); a.port2.close(); b.port1.close(); b.port2.close(); });
+  const fromA = [], fromB = [];
+  a.port2.onmessage = ({ data }) => fromA.push(data);
+  b.port2.onmessage = ({ data }) => fromB.push(data);
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+  const ca = netClient(a.port1), cb = netClient(b.port1);
+  const got = [];
+  const s = ca.connect("10.0.0.1", 80, { onconnect() {}, ondata: (d) => got.push("a:" + Buffer.from(d)), onend() {}, onerror() {} });
+  await tick();
+  const id = fromA.find((m) => m.type === "connect").id;
+  a.port2.postMessage({ type: "connected", id });
+  a.port2.postMessage({ type: "data", id, data: new TextEncoder().encode("one") });
+  await tick();
+  s.pause();
+  let passed = null;
+  s.pass((x) => (passed = x));
+  // In flight when the net Worker took the pass: held for the other process, not delivered here.
+  a.port2.postMessage({ type: "data", id, data: new TextEncoder().encode("two") });
+  await tick();
+  assert.deepEqual(fromA.filter((m) => m.type === "pass"), [{ type: "pass", id }]);
+  assert.equal(passed, null);
+  a.port2.postMessage({ type: "passed", id, token: 7 });
+  await tick();
+  assert.equal(passed.token, 7);
+  assert.deepEqual(passed.items.map((m) => Buffer.from(m.data).toString()), ["two"]);
+  // After passed: nothing of it here, its close sends nothing.
+  s.close();
+  await tick();
+  assert.equal(fromA.filter((m) => m.type === "close" || m.type === "end").length, 0);
+  const s2 = cb.adopt(passed.token, passed.items, { address: "127.0.0.1", port: 3000 }, { ondata: (d) => got.push("b:" + Buffer.from(d)), onend: () => got.push("b:end"), onerror() {} });
+  await tick();
+  const adopt = fromB.find((m) => m.type === "adopt");
+  assert.equal(adopt.token, 7);
+  s2.resume();
+  b.port2.postMessage({ type: "data", id: adopt.id, data: new TextEncoder().encode("three") });
+  b.port2.postMessage({ type: "end", id: adopt.id });
+  await tick();
+  assert.deepEqual(got, ["a:one", "b:two", "b:three", "b:end"]);
+  assert.deepEqual(fromB.filter((m) => m.type === "ack").map((m) => [m.id, m.bytes]), [[adopt.id, 3], [adopt.id, 5]]);
+});
+

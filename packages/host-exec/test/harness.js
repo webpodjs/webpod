@@ -330,7 +330,8 @@ let chain = Promise.resolve(), nextClient = 0;
   // Unix sockets between host processes (src/unix-socket.js), as the SDK's controller has them: listeners by key,
   // a MessageChannel between the two Workers per connection, the survivor told when a process goes.
   const unixListeners = new Map(); // key -> { w, req }
-  const unixConns = new Map(); // cid -> [w, w]
+  const unixConns = new Map(); // cid -> [w, w] (null: an end passed to another process, until it adopts it)
+  const unixEarly = new Map(); // cid -> w: an adopt that came before its pass
   let nextUnix = 0;
   const unix = (w, m, ctl) => {
     if (m.type === "unix-listen") {
@@ -346,7 +347,18 @@ let chain = Promise.resolve(), nextClient = 0;
       unixConns.set(cid, [w, l.w]);
       l.w.postMessage({ type: "unix-accept", req: l.req, cid, port: ch.port1 }, [ch.port1]);
       w.postMessage({ type: "unix-connected", id: m.id, cid, port: ch.port2 }, [ch.port2]);
-    } else if (m.type === "unix-close") unixConns.delete(m.cid);
+    } else if (m.type === "unix-close") { unixConns.delete(m.cid); unixEarly.delete(m.cid); }
+    else if (m.type === "unix-pass" || m.type === "unix-adopt") {
+      const ends = unixConns.get(m.cid);
+      if (!ends) return;
+      if (m.type === "unix-pass") {
+        const i = ends.indexOf(w);
+        if (i >= 0) { ends[i] = unixEarly.get(m.cid) ?? null; unixEarly.delete(m.cid); }
+      } else {
+        const i = ends.indexOf(null);
+        if (i >= 0) ends[i] = w; else unixEarly.set(m.cid, w);
+      }
+    }
   };
   // A process's Worker ends: its listens with it, the other ends of its connections are told.
   const udp = udpPorts();
@@ -354,10 +366,11 @@ let chain = Promise.resolve(), nextClient = 0;
     if (!w) return;
     udp.gone(w);
     for (const [k, l] of unixListeners) if (l.w === w) unixListeners.delete(k);
+    for (const [cid, x] of unixEarly) if (x === w) unixEarly.delete(cid);
     for (const [cid, ends] of unixConns) {
       if (!ends.includes(w)) continue;
       unixConns.delete(cid);
-      ends.find((x) => x !== w)?.postMessage({ type: "unix-gone", cid });
+      ends.find((x) => x && x !== w)?.postMessage({ type: "unix-gone", cid });
     }
     // Its threads with it, as the SDK's controller retires them with their process (a kill, a reap).
     for (const t of w.threads?.values() ?? []) { liveThreads--; t.then((x) => x.terminate()); }

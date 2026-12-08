@@ -233,6 +233,12 @@ export const netCases = (origin) => threadsToo([
   { name: "net-listen-reopen", args: ["-e", script(listenReopen)], stdout: "again\n", page: [{ http: { port: 3003, target: "/" } }], pageOut: "200 second" },
   { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
   { name: "net-listen-after-kill", args: ["-e", script(listenAfterKill)], stdout: "first listening\nfirst killed SIGTERM\nsecond listening\nsecond exited 0\n" },
+  // A socket sent over IPC (send's sendHandle): a connection of the pod's localhost the parent accepted (paused), to a
+  // forked child, with what its client sent first; cluster's round-robin over TCP (each connection a handle to a
+  // worker in turn); a page's connection (pod.fetch's, a preview's) the parent hands to a child's HTTP server.
+  { name: "net-ipc-send-socket", files: ipcSendFiles, args: ["parent.js"], stdout: "sent null false\nclient got pong:ping 127.0.0.1 3021 true\nchild exit 0\n" },
+  { name: "net-ipc-cluster-http", files: { "cl.js": script(clusterHttp) }, args: ["cl.js"], stdout: "responses 6 workers 2 true\nworker exit SIGTERM\nworker exit SIGTERM\n" },
+  { name: "net-ipc-page-socket", files: ipcPageFiles, args: ["parent.js"], stdout: "listening 3023\nchild exit 0\n", page: [{ http: { port: 3023, target: "/a" } }], pageOut: "200 child GET /a" },
   { name: "net-loopback-host", args: ["-e", script(loopbackHost)], stdout: "200 from the pod's localhost\n" },
   // A kept-alive socket reused by the next request: node's agent guards a free socket's onread (freeSocketOnReadGuard)
   // and takes the guard off by identity when it hands the socket out.
@@ -421,6 +427,43 @@ function listenAfterKill() {
 }
 
 // A host process connects to the pod's localhost where a host process listens (here, itself): joined in the net Worker.
+// A connection the parent accepted, sent to a forked child (net-ipc-send-socket).
+const ipcSendFiles = {
+  "parent.js": "const net = require('net'), cp = require('child_process');\nconst child = cp.fork('child.js');\nconst srv = net.createServer({ pauseOnConnect: true }, (c) => setTimeout(() => child.send('sock', c, (e) => console.log('sent', e ?? null, c.destroyed)), 200));\nsrv.listen(3021, '127.0.0.1', () => {\n  const c = net.connect(3021, '127.0.0.1', () => c.write('ping'));\n  let got = '';\n  c.on('data', (d) => (got += d)).on('end', () => { console.log('client got', got); srv.close(); });\n});\nchild.on('exit', (code) => console.log('child exit', code));\n",
+  "child.js": "const net = require('net');\nprocess.on('message', (m, sock) => {\n  let s = '';\n  sock.on('data', (d) => { s += d; if (s === 'ping') sock.end('pong:' + s + ' ' + sock.remoteAddress + ' ' + sock.localPort + ' ' + (sock instanceof net.Socket)); });\n  sock.on('close', () => process.disconnect());\n});\n",
+};
+
+// cluster's workers on one port: the primary accepts, the workers serve (net-ipc-cluster-http).
+function clusterHttp() {
+  const cluster = require("cluster"), http = require("http");
+  if (!cluster.isPrimary) return http.createServer((q, r) => r.end("w" + cluster.worker.id)).listen(3022);
+  cluster.schedulingPolicy = cluster.SCHED_RR;
+  const ws = [cluster.fork(), cluster.fork()];
+  let up = 0;
+  cluster.on("exit", (w, code, sig) => console.log("worker exit", sig));
+  cluster.on("listening", () => {
+    if (++up < 2) return;
+    const seen = [];
+    const one = () => http.get("http://127.0.0.1:3022/", { agent: false }, (r) => {
+      let s = "";
+      r.on("data", (d) => (s += d)).on("end", () => {
+        seen.push(s);
+        if (seen.length < 6) return one();
+        console.log("responses", seen.length, "workers", new Set(seen).size, seen[0] !== seen[1]);
+        for (const w of ws) w.kill();
+      });
+    });
+    one();
+  });
+}
+
+// The page's connection to the parent's server, served by a child's HTTP server (net-ipc-page-socket): as an IDE's
+// server hands its client's connection to its extension host.
+const ipcPageFiles = {
+  "parent.js": "const net = require('net'), cp = require('child_process');\nconst child = cp.fork('child.js');\nconst srv = net.createServer({ pauseOnConnect: true }, (c) => child.send('sock', c));\nsrv.listen(3023, () => console.log('listening', srv.address().port));\nchild.on('exit', (code) => { console.log('child exit', code); srv.close(); });\n",
+  "child.js": "const http = require('http');\nconst srv = http.createServer((q, r) => { r.setHeader('connection', 'close'); r.end('child ' + q.method + ' ' + q.url); process.disconnect(); });\nprocess.on('message', (m, sock) => { srv.emit('connection', sock); sock.resume(); });\n",
+};
+
 function loopbackHost() {
   const http = require("http");
   const s = http.createServer((q, r) => r.end("from the pod's localhost")).listen(3010, () => {
