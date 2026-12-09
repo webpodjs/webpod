@@ -249,7 +249,7 @@ const pod = await Pod.boot({
 
 pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。
 
-**Safari 会删除跨站执行源的存储**：WebKit 的跟踪防护（ITP）会在其网站数据清除时（至多每小时一次）删除用户未以第一方身份交互过的站点（数周的浏览器使用期间没有交互，或从未交互）的所有脚本写入的存储（OPFS、IndexedDB、localStorage 等）。跨站执行源正是这样的站点：用户只会在 iframe 中看到它。因此其中的每个 pod，在每个应用之下，都会被删除，而应用自己的存储仍然保留；在标签页中打开着的 pod 会继续在内存中运行，但其存储已不存在。在 iOS 26（模拟器）上，这发生在约一小时没有点击之后的第一次重新加载时，以及 Safari 结束并重新启动之后（ITP 的记录显示了每一次清除）。所有 Safari（macOS、iOS、iPadOS）以及 iOS 和 iPadOS 上的所有浏览器（都基于 WebKit）都是如此。这些 pod 之后会以空的状态启动，如同新的 pod。默认执行源 `webpodexec.top` 对任何应用而言都是另一个站点。需要在 Safari 中持久保存的 pod，请使用同站执行源（`Pod.allowSameSiteExecutionOrigin`，见上文“托管执行源”），其站点就是应用的站点，用户会与之交互；或者在应用页面中运行 pod（`executionOrigin: false`：仅用于你信任的代码，见上文“宿主进程”）。
+**Safari 会删除跨站执行源的存储**：WebKit 的跟踪防护（ITP）会删除用户未以第一方身份交互过的站点（数周的浏览器使用期间没有交互，或从未交互）的所有脚本写入的存储（OPFS、IndexedDB、localStorage、Cache Storage），而且是在每个分区中删除。这发生在它的网站数据清除时：至多每小时一次，由导航以及浏览器启动触发。跨站执行源正是这样的站点，因为用户只会在 iframe 中看到它：其中的每个 pod，在每个应用之下，都会被删除，而应用自己的存储仍然保留；在标签页中打开着的 pod 只能凭它内存中的内容继续运行。在 iOS 26（模拟器）上，这发生在约一小时没有点击之后的第一次重新加载时，以及 Safari 结束并重新启动之后（ITP 的记录显示了每一次清除）。所有 Safari（macOS、iOS、iPadOS）以及 iOS 和 iPadOS 上的所有浏览器（都基于 WebKit）都是如此。这些 pod 之后会以空的状态启动，如同新的 pod。默认执行源 `webpodexec.top` 对任何应用而言都是另一个站点。需要在 Safari 中持久保存的 pod，请使用同站执行源（`Pod.allowSameSiteExecutionOrigin`，见上文“托管执行源”），其站点就是应用的站点，用户会与之交互；或者在应用页面中运行 pod（`executionOrigin: false`：仅用于你信任的代码，见上文“宿主进程”）。
 
 **WebKit 给跨源 iframe 的配额只有顶层源的十分之一**：在 Safari 和 iOS 上为若干 GB，在 Linux 上的 Playwright WebKit 中为 100 MB。在小容量 iPhone 上，存储量大的 pod（镜像、快照、大数据磁盘）可能比应用本身更早达到上限。源的存储满了会报 `ENOSPC`，无论在客户机中（`No space left on device`）还是对 `pod.fs`，而不是 `EIO`，在写入许多小文件时（npm）也是如此：找不到空间的那次写入或创建会立即得到它，工作区继续正常工作（删除文件后重新写入；在此之前刚被接受的少数文件会在下次同步时写入）。
 
