@@ -51,12 +51,17 @@
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
+//   webpod-trees: the read-only trees of host processes (hostExec.tree, addTree), for the guest only (src/trees.js;
+//                 docs/design/agent-protocol.md "Read-only trees in the guest"): served from the SharedArrayBuffers
+//                 tree-add hands over, each over the ones before; no host sessions, no page port, nothing in storage.
+//                 Its volume has no mountPoint (trees: true): the SDK mounts it once there is a tree for the guest.
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setChunkCacheReserve, setLargeQuota, setLogReserve, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
 import { STORAGE_ADVICE, stalledStorageCalls, watchStorage } from "./storage-watch.js";
 import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
+import { TreeShare } from "./trees.js";
 
 // This Worker's calls to the origin's storage, from the start: which one does not answer.
 watchStorage();
@@ -184,6 +189,7 @@ let wsOwner = { uid: 0, gid: 0 };
 const SHARES = {
   "webpod-home": { mountPoint: "/root", store: "webpod-home", mode: 0o700 },
   "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777, maxBytes: 512 << 20 },
+  "webpod-trees": { trees: true },
 };
 /** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, hosts }. */
 const shares = new Map();
@@ -500,8 +506,9 @@ function warnUnpacked(name, fs) {
   if (packsMode === "unpack" && fs?.storeVersion === 2) log("warn", `${name}: packs: false could not take it back to the format releases before packs read (EIO there); it opens here as it is (docs/design/workspace-packs.md)`);
 }
 
-/** A share's WorkspaceFs, opened at first use. */
+/** A share's WorkspaceFs, opened at first use (webpod-trees': its TreeShare, there from init on). */
 function shareFs(sh) {
+  if (sh.trees) return Promise.resolve(sh.fs);
   sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
     if (sh.store) limitBuffered(fs);
     warnUnpacked(sh.id, fs);
@@ -743,7 +750,7 @@ async function onInit(m) {
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
     const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
+    shares.set(id, { id, ...def, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -776,7 +783,7 @@ async function onInit(m) {
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
-  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, mountPoint: sh.mountPoint });
+  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, ...(sh.trees ? { trees: true } : { mountPoint: sh.mountPoint }) });
   // Their events reach their host sessions after each request; what no session takes is dropped here.
   if (shares.size && !workspace) setInterval(() => flushEvents(), 30);
   // webpod-home's (a share kept in OPFS), as the workspace's.
@@ -1126,6 +1133,7 @@ async function attachHost(m, sh) {
   const client = String(m.client);
   const sessions = sh ? sh.hosts : hosts;
   if (sessions.has(client)) throw new Error("session already open");
+  if (sh?.trees) throw new Error(`${sh.id} serves the guest only`);
   if (!sh && typeof workspace?.forHost !== "function") throw new Error("host sessions need the tab that holds the workspace");
   // Taken before the share opens: a second attach of the client fails at once.
   sessions.set(client, null);
@@ -1339,6 +1347,7 @@ self.onmessage = async ({ data: m }) => {
           // guest's v9fs sees the share's files as they are, cache=none).
           const sh = shares.get(String(m.share));
           if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
+          if (sh.trees) throw new Error(`fs-port: ${sh.id} serves the guest only`);
           const fs = await shareFs(sh);
           sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh, false) }));
           return;
@@ -1346,6 +1355,17 @@ self.onmessage = async ({ data: m }) => {
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
         return;
+      case "tree-add": {
+        // A tree for the guest (webpod-trees): its SharedArrayBuffer itself, over the trees before.
+        const sh = shares.get(String(m.share ?? "webpod-trees"));
+        if (!sh?.trees) return post({ type: "tree-added", req: m.req, error: `no share ${m.share ?? "webpod-trees"} (init.shares)` });
+        try {
+          sh.fs.add(m.tree);
+        } catch (e) {
+          return post({ type: "tree-added", req: m.req, error: e?.message ?? String(e) });
+        }
+        return post({ type: "tree-added", req: m.req });
+      }
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null, migrated: { ...migrated } });
       case "snapshot":

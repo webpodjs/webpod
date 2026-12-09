@@ -1,7 +1,7 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { AgentRestart, BackendProcess, PodBackend, PodConfig, PodFs, PodListens } from "../types.js";
 import { createFsRouter } from "../fs-router.js";
-import type { HostSessions } from "../host-exec/controller.js";
+import type { HostGuestTrees, HostSessions } from "../host-exec/controller.js";
 import type { ByteChannel } from "./channel.js";
 import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine, type ShareAttachment, lastStep } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
@@ -186,6 +186,8 @@ const STATE_FILE = "/tmp/webpod-snapshot.state";
  */
 async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean, resumedHost: boolean): Promise<void> {
   for (const s of shares) {
+    // The trees' share is mounted with its first tree (guestTrees).
+    if (s.trees && resumedHost) await detachTrees(agent, s.id);
     if (!s.mountPoint) continue;
     // A guest resumed from a memory snapshot without its 9P session (taken before the FS Worker
     // saved sessions) may still have the share mounted on the snapshot's session, whose fids this
@@ -254,6 +256,65 @@ async function installPodCa(agent: AgentBackend, pem: string, host: PodHost): Pr
   host.mark("ca installed");
   result.settled.then((ws) => ws.forEach((w) => console.warn(`webpod-agent: CA: ${w}`))).catch(() => {});
   return { settled: result.settled };
+}
+
+/** Where the guest mounts the read-only trees' share (docs/design/agent-protocol.md "Read-only trees in the guest"). */
+const TREES_MOUNT = "/run/webpod/trees";
+
+/**
+ * The read-only trees in the guest: a tree goes to the FS Worker's share (over the ones before), the share is mounted on
+ * TREES_MOUNT at the first, and each root of the tree that the guest does not have or has empty is bound from it (a
+ * root inside one bound already is there with it: the share is all the trees at once). A root the guest has with files
+ * in it is left to them.
+ */
+function guestTrees(share: NonNullable<FsWorkerAttachment["treesShare"]>, agent: AgentBackend): HostGuestTrees {
+  let mounted: Promise<void> | null = null;
+  const bound: string[] = [];
+  const inside = (p: string, dir: string) => p === dir || p.startsWith(dir === "/" ? "/" : `${dir}/`);
+  return {
+    async add(tree, roots) {
+      await share.add(tree);
+      mounted ??= agent.mount(share.id, TREES_MOUNT, "9p", `ro,trans=virtio,version=9p2000.L,msize=${share.msize},cache=none,access=client`).catch((e) => {
+        mounted = null;
+        throw e;
+      });
+      await mounted;
+      const kept: string[] = [];
+      for (const root of [...new Set(roots)].sort()) {
+        if (bound.some((b) => inside(root, b))) continue;
+        let empty: boolean;
+        try {
+          const st = await agent.fs.stat(root);
+          empty = st.type === "dir" && (await agent.fs.readdir(root)).length === 0;
+        } catch (e) {
+          if ((e as WebPodError).code !== "ENOENT") throw e;
+          empty = true;
+        }
+        if (!empty) {
+          kept.push(root);
+          continue;
+        }
+        // (the agent makes the directory in the guest's root file system)
+        await agent.mount(`${TREES_MOUNT}${root === "/" ? "" : root}`, root, "bind");
+        bound.push(root);
+      }
+      return { kept };
+    },
+  };
+}
+
+/**
+ * A guest resumed from a memory snapshot may have the trees' share mounted (and bound) on the snapshot's 9P session,
+ * whose fids this FS Worker does not know: every mount of it goes (lazily, the innermost first), and is made again
+ * when the trees are added.
+ */
+async function detachTrees(agent: AgentBackend, id: string): Promise<void> {
+  const bb = "/.webpod/bin/busybox";
+  const script = `b=${bb}; $b awk -v id="$1" '$1 == id { print $2 }' /proc/mounts | $b sort -r | while read -r m; do $b umount -l "$m"; done`;
+  const p = agent.spawn({ command: bb, args: ["sh", "-c", script, "sh", id], cwd: "/", user: "0:0" });
+  void p.stdout.cancel().catch(() => {});
+  void p.stderr.cancel().catch(() => {});
+  await p.exit.catch(() => {});
 }
 
 /** Lazily unmounts `mountPoint` in the guest; false when nothing was mounted there. */
@@ -471,7 +532,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   if (always && resume) options.onLog?.("info", "boot snapshot: resuming it again (bootSnapshotResume \"always\"): the data disk becomes the snapshot's");
   if (published?.hostShares && resume) {
     // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
-    const served = fs!.hostShares.map((h) => h.id);
+    const served = fs!.shares.filter((s) => s.host || s.trees).map((s) => s.id);
     const missing = published.hostShares.filter((id) => !served.includes(id));
     const extra = served.filter((id) => !published.hostShares!.includes(id));
     if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
@@ -480,6 +541,8 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
 
   // The guest's parts, once it is up.
   let agent: AgentBackend | null = null;
+  /** The read-only trees in the guest (hostTrees), for this agent's guest. */
+  let trees: { agent: AgentBackend; trees: HostGuestTrees } | null = null;
   let guestState: GuestState = noGuest ? "none" : "booting";
   let disposed = false;
   let engine: PodHost | null = null;
@@ -783,6 +846,11 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     },
     get hostUnix() {
       return agent?.hostUnix ?? null;
+    },
+    get hostTrees() {
+      if (!agent || !fs?.treesShare || !/(^|\s)mount-bind(\s|$)/.test(agent.agent)) return null;
+      if (trees?.agent !== agent) trees = { agent, trees: guestTrees(fs.treesShare, agent) };
+      return trees.trees;
     },
     get hostMode() {
       return agent?.hostMode ?? null;

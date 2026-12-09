@@ -108,6 +108,18 @@ export interface HostUnixConn {
   onmessage: ((m: HostUnixEvent) => void) | null;
 }
 
+/**
+ * The read-only trees in the guest (an image whose boot snapshot has the `webpod-trees` share;
+ * docs/design/agent-protocol.md "Read-only trees in the guest"): a tree the FS Worker serves there, bound at its roots.
+ */
+export interface HostGuestTrees {
+  /**
+   * Adds `tree` over the ones before, and binds each of `roots` that the guest does not have, or has empty, from the
+   * share: the roots left to the guest's own files.
+   */
+  add(tree: SharedArrayBuffer, roots: string[]): Promise<{ kept: string[] }>;
+}
+
 /** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */
 export interface HostExecOptions {
   /** Host node for `pod.spawn("node" | "npm" | "npx", ...)`. Default false. */
@@ -588,6 +600,9 @@ export class HostExecController implements HostExecSide {
   #baseLoaded: SharedArrayBuffer[] | null = null;
   /** The trees addTree added, in order, with their roots for the shim (none: treeRoots). */
   readonly #added: { buf: SharedArrayBuffer; roots?: string[] }[] = [];
+  /** The trees handed to the guest (the backend's hostTrees), and the last of those hand-overs (one at a time). */
+  readonly #treesInGuest = new Set<SharedArrayBuffer>();
+  #treesToGuestDone: Promise<void> = Promise.resolve();
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
   /** Whether host processes can start (a Worker booted with its session): null until known. */
@@ -733,6 +748,7 @@ export class HostExecController implements HostExecSide {
     }
     this.#holdListens();
     for (const [key, l] of this.#unixListeners) if (!l.rec.dead) void this.#unixHold(key, l);
+    void this.#treesToGuest();
     // (the guest's directories of PATH, before the launchers' there: known now)
     void this._indexTools();
     const hostMode = this.#backend.hostMode;
@@ -805,11 +821,38 @@ export class HostExecController implements HostExecSide {
     let wait: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([this._indexTools(), new Promise<void>((resolve) => (wait = setTimeout(resolve, FIRST_INDEX_MS)))]);
     clearTimeout(wait);
+    if (!this.#guestBooting()) void this.#treesToGuest();
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
       this.#shim ??= new ShimBridge(this, hostMode);
       this.#probeShim();
     }
+  }
+
+  /**
+   * The read-only trees in the guest (the backend's hostTrees: an image whose snapshot has the webpod-trees share),
+   * for processes that fall back to the guest and the guest's children of host processes: every tree but npm's (the
+   * guest has its own npm there), at its roots, once the guest is up; one added later as it is added.
+   */
+  #treesToGuest(): Promise<void> {
+    this.#treesToGuestDone = this.#treesToGuestDone.then(async () => {
+      const guest = this.#backend.hostTrees;
+      if (!guest || this.#disposed || this.#guestBooting()) return;
+      const trees = await this.#loadTrees().catch(() => [] as SharedArrayBuffer[]);
+      const npm = this.#baseLoaded?.[0];
+      for (const t of trees) {
+        if (t === npm || this.#treesInGuest.has(t)) continue;
+        this.#treesInGuest.add(t);
+        const roots = this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath);
+        try {
+          const { kept } = await guest.add(t, roots);
+          if (kept.length) this.#log("info", `host-exec: the guest has files of its own at ${kept.join(", ")}: a tree's files there are the host processes' only`);
+        } catch (e) {
+          this.#log("warn", `host-exec: a tree is not in the guest (${(e as Error).message}): processes that fall back there do not find its files`);
+        }
+      }
+    });
+    return this.#treesToGuestDone;
   }
 
   /**
@@ -857,7 +900,7 @@ export class HostExecController implements HostExecSide {
     await this.#loadTrees().catch(() => {});
     const kept = roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {};
     for (const buf of bufs) this.#added.push({ buf, ...kept });
-    await this.#announce();
+    await Promise.all([this.#announce(), this.#treesToGuest()]);
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */

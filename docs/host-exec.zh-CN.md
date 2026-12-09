@@ -160,6 +160,7 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 - `roots` 是客户机中启动的 `node` 会交给宿主运行的那些树内路径（`HostExecInfo`）。默认是树中各个包的目录以及各文件所在的目录，与 npm 树相同。
 - 每棵树只保存一份，放在所有 Worker 共享的 `SharedArrayBuffer` 上。`ArrayBuffer` 会被复制一次到这样的缓冲区上（使用执行源时先转移到执行源，不复制）。带 `Content-Length` 的 URL 会边下载边写入。
 - `hostExec.tree` 也可以是多棵树（`[npmTree, serverTree]`），页面无需先把它们拼接起来；`addTree` 同样可以：`addTree([url1, url2, ...], { roots })`，即分成几部分的一棵树，每部分本身都是一棵合法的树（按条目切分，而不是按字节）。它们在 Pod 运行的地方并行下载（在执行源中由其 frame 下载：页面从不持有它们），全部到齐后按顺序作为一次变更添加；其中任何一个失败，则一个也不添加。
+- **客户机中也有**：镜像的启动快照带有 `webpod-trees` 共享时（`webpod-build build --share webpod-trees`，build.json 的 `shares`），除 npm 的树之外（`hostExec.tree` 的第一棵，或默认的 `tree.bin`：客户机有自己的 npm），每棵树都会从它的 `SharedArrayBuffer` 以只读方式提供给客户机（FS Worker 的 `webpod-trees`，挂载在 `/run/webpod/trees`），并在 `addTree` resolve 之前绑定到客户机中不存在或为空的各个 `roots` 上。回退到客户机的进程，或宿主进程在客户机中的子进程，会在相同路径看到相同的文件（js-debug 的 bootloader、服务端包运行的脚本）；在那里写入会以 `EROFS` 失败。客户机中已有文件的根目录仍归客户机所有（日志会说明）。没有这个共享时（其他镜像），这些树只有宿主进程能看到。
 
 ```js
 const pod = await bootPod({ hostExec: { node: true } });
