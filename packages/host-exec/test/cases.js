@@ -426,6 +426,11 @@ export const cases = [
   // a codec's wasm the page has not got (zstd.wasm: offline, not deployed): its stream's constructor throws, which a
   // program catches without a fallback (npm's packuments kept as gzip then: the npm patch's webpodCodec)
   { name: "codec-missing-caught", hostOnly: true, missingAssets: ["zstd.wasm"], args: ["-e", "const zlib = require('zlib'); let codec; try { zlib.createZstdCompress().close(); codec = 'zstd'; } catch (e) { codec = 'gzip ' + e.code; } console.log(codec, zlib.gunzipSync(zlib.gzipSync('x'.repeat(1000), { level: 1 })).length)"], stdout: "gzip ERR_WEBPOD_HOST_UNSUPPORTED 1000\n" },
+  // node-lib.json's chunks (scripts/build.mjs LIB_CHUNKS): their modules compile from the chunk, which the page fetches
+  // when a process first needs one; one the page has not got (a deployment that left it out) falls back before any
+  // effect as a host-node.js chunk does
+  { name: "lib-chunks", args: ["-e", "const repl = require('repl'), test = require('node:test'), m = require('module'); console.log(typeof repl.start, typeof test.describe, m.builtinModules.includes('repl'), m.isBuiltin('node:test'))"], stdout: "function function true true\n" },
+  { name: "lib-chunk-missing", hostOnly: true, missingAssets: ["node-lib-typescript.json"], files: { "a.ts": "const x: number = 1;\nconsole.log(x);\n" }, args: ["a.ts"], fallback: { rerun: true, reason: /^host mode's node-lib-typescript\.json \(http:\/\/[^ ]+\/node-lib-typescript\.json: HTTP 404\) is not supported in host mode$/ }, stdout: "" },
   // nothing runs after process.exit(), whenever the controller ends the Worker (the SDK's: a child's after its parent heard)
   { name: "exit-stops-program", files: { "child.js": "const fs = require('fs');\nfs.writeFileSync('before', '');\nprocess.exit(3);\nfs.writeFileSync('after', '');\n", "main.js": "const fs = require('fs'), r = require('child_process').spawnSync(process.execPath, ['child.js']);\nsetTimeout(() => console.log(r.status, fs.existsSync('before'), fs.existsSync('after')), 300);\n" }, args: ["main.js"], stdout: "3 true false\n" },
   { name: "exit-code-property", args: ["-e", "process.exitCode = 4; setTimeout(() => console.log('later'), 10)"], stdout: "later\n", code: 4 },

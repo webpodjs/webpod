@@ -121,7 +121,34 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
   }
   console.log("async context frames: " + n + " of node's lib modules rewritten");
 }
-writeFileSync(join(dist, "node-lib.json"), JSON.stringify(lib));
+// Node's lib in parts: node-lib.json, which every node Worker has before it boots, and chunks of what few processes
+// compile (LIB_CHUNKS), each a file node-lib-<name>.json that a process loads when it first compiles one of its modules.
+// In node-lib.json such a module is { "chunk": "node-lib-<name>.json" } in its place, so the ids keep Node's order
+// (builtinIds: require("module").builtinModules). What a first node -e 0, npm --version and npm install, and a vite dev
+// server (a React app, its first transforms) compiled is all in node-lib.json: 3.8 of its 4.2 MB.
+const LIB_CHUNKS = [
+  // TypeScript's type stripping (amaro: swc as wasm), 3.4 MB: a .ts file
+  ["typescript", (id) => id.startsWith("internal/deps/amaro/")],
+  // the REPL's, and the message of a failed assert(value) (internal/errors/error_source)
+  ["acorn", (id) => id.startsWith("internal/deps/acorn/")],
+  // the REPL, and node inspect's debugger
+  ["repl", (id) => id === "repl" || id === "internal/repl" || id.startsWith("internal/repl/") || id === "internal/main/repl" || id.startsWith("internal/debugger/") || id === "internal/main/inspect"],
+  // node --test, node:test
+  ["test", (id) => id === "test" || id.startsWith("test/") || id.startsWith("internal/test_runner/") || id === "internal/main/test_runner"],
+  // node:quic (--experimental-quic)
+  ["quic", (id) => id === "quic" || id.startsWith("internal/quic/")],
+];
+const coreLib = {}, libChunks = {};
+for (const [id, text] of Object.entries(lib)) {
+  const name = LIB_CHUNKS.find(([, test]) => test(id))?.[0];
+  if (!name) { coreLib[id] = text; continue; }
+  const file = "node-lib-" + name + ".json";
+  (libChunks[file] ??= {})[id] = text;
+  coreLib[id] = { chunk: file };
+}
+for (const [name] of LIB_CHUNKS) if (!libChunks["node-lib-" + name + ".json"]) console.warn("warning: LIB_CHUNKS' " + name + " has no module of node v" + pin.version + "'s lib");
+writeFileSync(join(dist, "node-lib.json"), JSON.stringify(coreLib));
+for (const [file, part] of Object.entries(libChunks)) writeFileSync(join(dist, file), JSON.stringify(part));
 
 // 3. Third-party code the bindings use: pako's port of zlib (internalBinding('zlib'): the chunk "pako", below) and
 // llhttp as wasm, the build undici ships inside Node (internalBinding('http_parser')).
@@ -296,4 +323,5 @@ for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, 
 copyFileSync(join(src, "LICENSE"), join(dist, "LICENSE.node"));
 cpSync(join(here, "THIRD_PARTY_NOTICES.md"), join(dist, "THIRD_PARTY_NOTICES.md"));
 const mb = (f) => (statSync(join(dist, f)).size / 1e6).toFixed(1) + " MB";
-console.log("built dist/ for node v" + pin.version + ": node-lib.json " + Object.keys(lib).length + " modules " + mb("node-lib.json") + ", host-node.js " + mb("host-node.js"));
+const chunked = Object.entries(libChunks).map(([file, part]) => file.slice(9, -5) + " " + Object.keys(part).length + " " + mb(file)).join(", ");
+console.log("built dist/ for node v" + pin.version + ": node-lib.json " + Object.keys(lib).length + " modules " + mb("node-lib.json") + " (its chunks: " + chunked + "), host-node.js " + mb("host-node.js"));

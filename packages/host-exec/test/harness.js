@@ -23,16 +23,16 @@ const te = new TextEncoder();
 const EXEC = "/usr/local/bin/node";
 
 // The SDK's indexSources (packages/sdk/src/host-exec/controller.ts): "WPNL", u32 count, u32 offset and length of each
-// module's id and source, the UTF-8 bytes.
+// module's id and source, the UTF-8 bytes; a chunk's module ({ chunk }) the chunk's file, its length's top bit set.
 function indexSources(bytes) {
-  const parts = Object.entries(JSON.parse(new TextDecoder().decode(bytes))).flatMap(([id, src]) => [te.encode(id), te.encode(src)]);
+  const parts = Object.entries(JSON.parse(new TextDecoder().decode(bytes))).flatMap(([id, src]) => [te.encode(id), typeof src === "string" ? te.encode(src) : Object.assign(te.encode(src.chunk), { inChunk: true })]);
   const head = 8 + parts.length * 8;
   const sab = new SharedArrayBuffer(head + parts.reduce((t, p) => t + p.length, 0));
   const u8 = new Uint8Array(sab), dv = new DataView(sab);
   u8.set(te.encode("WPNL"));
   dv.setUint32(4, parts.length / 2, true);
   let at = head;
-  parts.forEach((p, i) => { dv.setUint32(8 + i * 8, at, true); dv.setUint32(12 + i * 8, p.length, true); u8.set(p, at); at += p.length; });
+  parts.forEach((p, i) => { dv.setUint32(8 + i * 8, at, true); dv.setUint32(12 + i * 8, (p.inChunk ? 0x80000000 : 0) + p.length, true); u8.set(p, at); at += p.length; });
   return sab;
 }
 
@@ -232,6 +232,8 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "proc") answerCtl(ctl, procQuery(m));
       else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r) || answerCtl(ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than ctl" } }));
       else if (m.type === "asset") asset(m.name).then((b) => answerCtl(ctl, { size: b.length }, b) || answerCtl(ctl, { error: "larger than ctl" }), (e) => answerCtl(ctl, { error: String(e?.message ?? e) }));
+      // node-lib.json's chunks, as the SDK's controller answers them (in the form of the boot's sources)
+      else if (m.type === "lib-chunk") asset(m.name).then((b) => { const x = indexed ? new Uint8Array(indexSources(b)) : b; return answerCtl(ctl, { size: x.length }, x) || answerCtl(ctl, { error: "larger than ctl" }); }, (e) => answerCtl(ctl, { error: String(e?.message ?? e) }));
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p.port }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       // UDP between host processes (src/udp-socket.js), as the SDK's controller has it.
@@ -413,11 +415,11 @@ let chain = Promise.resolve(), nextClient = 0;
     }
     return { sockets: [...listens].filter(([, l]) => workers.has(l.w)).map(([req, l]) => ({ address: l.address, port: l.port, pid: l.w.spec.pid, uid: 0, inode: 0x100000 + req })) };
   };
-  // An asset file next to the Worker a process asks for (worker.js host.codecWasm, host-node.js's chunks: src/lazy.js),
-  // as the SDK's controller fetches it.
+  // An asset file next to the Worker a process asks for (worker.js host.codecWasm, host-node.js's chunks: src/lazy.js,
+  // node-lib.json's), as the SDK's controller fetches it.
   const assets = new Map();
   const asset = (name) => {
-    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name) && !/^host-node-[a-z0-9-]+\.js$/.test(name)) return Promise.reject(new Error("not an asset of host-exec's"));
+    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name) && !/^host-node-[a-z0-9-]+\.js$/.test(name) && !/^node-lib-[a-z0-9-]+\.json$/.test(name)) return Promise.reject(new Error("not an asset of host-exec's"));
     const url = new URL(name, new URL(workerUrl, import.meta.url)).href;
     // missingAssets: files a deployment left out (the chunk-missing cases)
     if (missingAssets.includes(name)) return Promise.reject(new Error(url + ": HTTP 404"));

@@ -1417,6 +1417,49 @@ test("node-lib.json: fetched once for the Workers; the default one may fail (eac
   await c.pod.dispose();
 });
 
+test("node-lib.json's chunks: next to it, once for the page when a process asks (never another file), then given to the Workers booted or started later, and fetched ahead once a Worker booted", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  const lib = { a: "core a", b: { chunk: "node-lib-x.json" }, c: { chunk: "node-lib-y.json" } };
+  const files = { "node-lib.json": lib, "node-lib-x.json": { b: "chunk b" }, "node-lib-y.json": { c: "chunk c" } };
+  globalThis.fetch = async (url, init) => {
+    const u = String(url), name = u.slice(u.lastIndexOf("/") + 1);
+    asked.push([u, init?.priority]);
+    return u.startsWith("https://x.example/lib/") && files[name] ? new Response(JSON.stringify(files[name])) : new Response("", { status: 404 });
+  };
+  t.after(() => (globalThis.fetch = real));
+  const chunks = (u) => asked.filter(([x]) => /node-lib-/.test(x) && x.startsWith(u));
+  // (sources elsewhere than the Worker: the chunks are next to node-lib.json)
+  const { pod, workers } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: "https://x.example/lib/node-lib.json", pool: 1, chunksAheadMs: 60_000 });
+  const run = async (...actions) => (await pod.exec("node", js(...actions))).stdout.trim().split("\n");
+  assert.deepEqual(JSON.parse((await run(["libChunks"]))[0]), { boot: [], start: [], shared: true, lib: "a=core a,b@node-lib-x.json,c@node-lib-y.json" });
+  assert.deepEqual(await run(["lib-chunk", "node-lib-x.json"], ["lib-chunk", "node-lib-x.json"], ["lib-chunk", "../hx/worker.js"], ["lib-chunk", "https://evil.example/node-lib-x.json"], ["lib-chunk", "node-lib-z.json"]), [
+    JSON.stringify({ size: 32 }) + " b=chunk b",
+    JSON.stringify({ size: 32 }) + " b=chunk b",
+    JSON.stringify({ error: "../hx/worker.js: not a chunk of node-lib.json" }),
+    JSON.stringify({ error: "https://evil.example/node-lib-x.json: not a chunk of node-lib.json" }),
+    JSON.stringify({ error: "ENGINE_UNAVAILABLE: host-exec sources https://x.example/lib/node-lib-z.json: HTTP 404" }),
+  ]);
+  assert.deepEqual(chunks("https://"), [["https://x.example/lib/node-lib-x.json", "high"], ["https://x.example/lib/node-lib-z.json", "high"]]);
+  // The Workers after it have it, booted with it or given it at their start (the pool's, booted before), shared.
+  for (let i = 0; i < 2; i++) {
+    const seen = JSON.parse((await run(["libChunks"]))[0]);
+    assert.deepEqual([...seen.boot, ...seen.start], ["node-lib-x.json"]);
+    assert.equal(seen.shared, true);
+  }
+  assert.ok(workers.made.some((w) => w.boot.libChunks?.["node-lib-x.json"] instanceof SharedArrayBuffer));
+  assert.equal(chunks("https://").length, 2);
+  await pod.dispose();
+  // Fetched ahead (low priority) once a Worker booted, those of node-lib.json; with sources: false, none (none known).
+  asked.length = 0;
+  const ahead = await boot({ workerUrl: "https://x.example/lib/worker.js", pool: 0, chunksAheadMs: 50 });
+  await ahead.pod.exec("node", js(["exit", 0]));
+  await until(() => chunks("https://").length === 1);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(chunks("https://"), [["https://x.example/lib/node-lib-y.json", "low"]]);
+  await ahead.pod.dispose();
+});
+
 test("unix sockets: listeners by key, a MessagePort between the two processes, ECONNREFUSED, the other end told when one goes", async () => {
   const { pod } = await boot({ pool: 0 });
   const td = new TextDecoder();
