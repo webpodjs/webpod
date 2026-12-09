@@ -64,10 +64,10 @@
 
 ## 工作区打包（0.3.1 中需主动开启，自 0.3.2 起在 Safari、iOS 与 Firefox 上默认开启）
 
-`workspace: { packs }`（[0.3.1](release-notes/0.3.1.zh-CN.md) 与 [0.3.2](release-notes/0.3.2.zh-CN.md) 的发布说明，`docs/design/workspace-packs.md`）：容器或宿主进程关闭的小文件（超过内联上限，最大 256 KiB）会放进一个打包文件，它只按实际字节占用源的配额，而不是 WebKit 对未使用 `createWritable` 写入的每个对象收取的 1 MiB（iOS 18），并且 Firefox 中处理打包文件比处理独立文件更快。0.3.1 只在设置 `packs: true` 时、且只在 WebKit 中打包。自 0.3.2 起，未设置时在 Firefox 中打包，在新文件通过同步访问句柄写入的 WebKit 中打包（Safari、iOS：配额为 2 GiB 或以上，或没有 `createWritable`），而在配额较小的 WebKit（Linux）与 Chromium 中不打包；`true` 在所有浏览器中打包，`false` 在所有浏览器中都不打包。
+`workspace: { packs }`（[0.3.1](release-notes/0.3.1.zh-CN.md) 与 [0.3.2](release-notes/0.3.2.zh-CN.md) 的发布说明，`docs/design/workspace-packs.md`）：容器或宿主进程关闭的小文件（超过内联上限，最大 256 KiB）会放进一个打包文件，它只按实际字节占用源的配额，而不是 WebKit 对未使用 `createWritable` 写入的每个对象收取的 1 MiB（iOS 18），并且 Firefox 中处理打包文件比处理独立文件更快。0.3.1 只在设置 `packs: true` 时、且只在 WebKit 中打包。自 0.3.2 起，未设置时在 Firefox 中打包，在新文件通过同步访问句柄写入的 WebKit 中打包（Safari、iOS：配额为 2 GiB 或以上，或没有 `createWritable`），而在配额较小的 WebKit（Linux）与 Chromium 中不打包；`true` 在所有浏览器中打包，`false` 在所有浏览器中都不打包。自 0.5 起，Chromium 也默认打包。
 
 - **含有打包文件的 Pod 使用 0.3.0 及更早版本无法识别的新格式**：`Pod.boot` 以 `EIO: init: EIO: <pod>` 拒绝，Pod 的 OPFS 内容不会被改动；0.3.1 及以后版本可原样打开。
-- **如需回退到 0.3.0，请先发布 `workspace: { packs: false }`**，即使应用从未设置过 `packs`（Safari、iOS 与 Firefox 默认打包）：在 Pod 下次打开时，它会把打包的文件写回独立文件，并把存储转回 0.3.0 可读的格式（在 iOS 18 上每个文件会再次占用 1 MiB）。无法完成时（源已满），FS Worker 会发出警告，该 Pod 仍需要支持打包的版本。在默认不打包的地方不会生成新的打包文件，但已打包的文件保持不变。`exportTar` 与快照在两种格式下相同。
+- **如需回退到 0.3.0，请先发布 `workspace: { packs: false }`**，即使应用从未设置过 `packs`（Safari、iOS 与 Firefox 默认打包，Chromium 自 0.5 起）：在 Pod 下次打开时，它会把打包的文件写回独立文件，并把存储转回 0.3.0 可读的格式（在 iOS 18 上每个文件会再次占用 1 MiB）。无法完成时（源已满），FS Worker 会发出警告，该 Pod 仍需要支持打包的版本。在默认不打包的地方不会生成新的打包文件，但已打包的文件保持不变。`exportTar` 与快照在两种格式下相同。
 - **两个版本的标签页**：仍开着的 0.3.0 标签页连接到由启用打包的标签页持有的 Pod 时，由持有方为其提供服务；持有方关闭后，旧标签页无法接管该 Pod，其请求得不到应答（不会丢失任何数据）。部署后请重新加载旧标签页。
 
 ## 回退到 0.2.6 或 0.2.7
@@ -82,4 +82,4 @@
 4. 在进程运行期间读取其输出，或使用 `pod.exec` / `outputBuffer`。
 5. 为以快速模式运行的 next 项目添加 `@next/swc-wasm-nodejs`。
 6. 将 `/workspace/.webpod/cache/` 排除在导出与仓库之外；提交项目的 `.webpod/tools.json`。
-7. 任何回退到 0.3.0 之前，先发布 `workspace: { packs: false }`（自 0.3.2 起 Safari、iOS 与 Firefox 默认打包）。
+7. 任何回退到 0.3.0 之前，先发布 `workspace: { packs: false }`（自 0.3.2 起 Safari、iOS 与 Firefox 默认打包，自 0.5 起 Chromium 也默认打包）。

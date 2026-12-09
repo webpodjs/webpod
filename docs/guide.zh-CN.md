@@ -21,7 +21,7 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ### 浏览器兼容性
 
-- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步访问句柄、JSPI、宿主执行模式）。
+- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步访问句柄、JSPI、宿主执行模式；自 0.5 起默认开启工作区小文件打包）。
 - **Firefox**：完整支持（OPFS；Firefox 153 起支持 JSPI；默认开启工作区小文件打包）。
 - **Safari / WebKit（macOS & iOS）**：支持，Safari 与 iOS 上默认开启工作区小文件打包。WebKit 下容器的 CPU 仿真明显较慢，Node.js 场景建议使用宿主执行模式（`node-fast` 镜像并启用 `hostExec`）。WebKit 的存储配额行为有所不同，详见 [docs/deploy.md](deploy.md) 的“Storage”一节。
 
@@ -120,7 +120,7 @@ const git = pod.exec("git", ["status"]); // 等 guest 就绪后在 guest 中运�
 await pod.ready.guest; // guest 已就绪：pod.guestState 为 "ready"
 ```
 
-guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以外的命令，以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
+guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以及 wpm 工具以外的命令，后者由镜像对其 `PATH` 的清单路由到宿主：见 [host-exec.zh-CN.md](host-exec.zh-CN.md) 的“客户机就绪之前”；以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
 
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
@@ -192,6 +192,15 @@ const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
 await importTar(other.fs, tar, "/workspace");
 ```
 
+要跟踪变更（例如编辑器的文件树、构建），可以用 `pod.fs.watch`，它按批调用监听函数。`/workspace` 和宿主共享目录（`/root`、`/tmp`）大约每 30 ms 最多送出一批，无论变更来自页面、客户机进程、宿主进程还是其他标签页。`exclude` 可以排除不需要的路径，例如依赖目录。其中的 glob 相对于被监视的路径，与 VS Code 的 `files.watcherExclude` 一致：
+
+```ts
+const watcher = await pod.fs.watch("/workspace", (events) => {
+  for (const { type, path } of events) console.log(type, path); // "create" | "modify" | "delete" | "overflow"
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
+await watcher.close();
+```
+
 ### 快照保存与恢复
 
 ```ts
@@ -204,6 +213,18 @@ const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { r
 ```
 
 快照与拍摄时的镜像绑定：在其他镜像上恢复会被拒绝。
+
+### 列出与删除 Pod
+
+Pod 的存储会一直留在浏览器中，直到被删除。`Pod.listStorage` 列出有存储的 Pod：它们的 id、此刻是否有标签页在使用，以及（传入 `sizes: true` 时）大约占用多少字节。`Pod.deleteStorage` 删除一个 Pod 的存储：数据盘、工作区、主目录、快照和 pod CA。之后用这个 id 启动会从空开始。Pod 正在使用中时（在本页或其他标签页中）它会拒绝（`EBUSY`），除非传入 `wait: true`。请先 dispose 该 Pod。对于在执行源中运行过的 Pod（`hostExec`），请传入它启动时使用的同一个 `executionOrigin`：
+
+```ts
+import { Pod } from "@webpodjs/sdk";
+
+const pods = await Pod.listStorage({ sizes: true }); // [{ id: "my-workspace", inUse: false, bytes: 52428800 }, ...]
+await pod.dispose();
+await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspace", "webpod-ws/my-workspace", ...] }
+```
 
 更多关于配额管理、工作区小文件打包与 IndexedDB 回退的细节，请参阅 [docs/design/storage.md](design/storage.md)。
 

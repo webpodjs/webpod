@@ -714,3 +714,63 @@ fn no_compaction_without_room_for_it() {
         assert_eq!(&read(&mut ws, &format!("b{i}")), d, "b{i}");
     }
 }
+
+#[test]
+fn small_files_with_objects_of_their_own_move_into_packs_a_step_at_a_time() {
+    // A store written with packs off: files past the inline limit have objects of their own.
+    let mut ws = open(new_store(), PackMode::Off);
+    let files: Vec<(String, Vec<u8>)> = (0..10)
+        .map(|i| {
+            (
+                format!("f{i}"),
+                bytes(INLINE_MAX as usize + 1 + 100 * i, i as u8),
+            )
+        })
+        .collect();
+    for (name, data) in &files {
+        put(&mut ws, name, data);
+    }
+    let big = bytes(PACK_MAX as usize + 1, 9);
+    put(&mut ws, "big", &big);
+    let open_data = bytes(INLINE_MAX as usize + 7, 4);
+    let held = put(&mut ws, "held", &open_data);
+    ws.pin(held).unwrap();
+    block_on(ws.sync()).unwrap();
+    assert_eq!(
+        block_on(ws.migrate_step(4, u64::MAX)),
+        Ok(0),
+        "packs off: none"
+    );
+    assert_eq!(ws.content().objects.len(), 12);
+    let mut ws = open(close(ws, false), PackMode::On);
+    ws.pin(held).unwrap();
+    // 4 at a time, and no more bytes than asked (one file at least).
+    assert_eq!(block_on(ws.migrate_step(100, INLINE_MAX)), Ok(1));
+    let mut steps = Vec::new();
+    loop {
+        let n = block_on(ws.migrate_step(4, u64::MAX)).unwrap();
+        block_on(ws.sync()).unwrap();
+        if n == 0 {
+            break;
+        }
+        steps.push(n);
+    }
+    assert_eq!(steps, [4, 4, 1]);
+    // The big one and the open one keep their objects.
+    let mut objects: Vec<Ino> = ws.content().objects.keys().copied().collect();
+    objects.sort_unstable();
+    let big_ino = ws.lookup(ROOT_INO, b"big").unwrap().ino;
+    assert_eq!(objects, [big_ino, held]);
+    for (name, data) in &files {
+        assert_eq!(read(&mut ws, name), *data, "{name}");
+    }
+    // After a restart; with packs off too (where a release does not pack, it reads packs).
+    for packs in [PackMode::On, PackMode::Off] {
+        ws = open(close(ws, false), packs);
+        for (name, data) in &files {
+            assert_eq!(read(&mut ws, name), *data, "{name}");
+        }
+        assert_eq!(read(&mut ws, "big"), big);
+        assert_eq!(read(&mut ws, "held"), open_data);
+    }
+}

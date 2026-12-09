@@ -245,7 +245,7 @@ const pod = await Pod.boot({
 
 ### 执行源中的存储
 
-pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。
+pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。`Pod.listStorage({ executionOrigin })` 和 `Pod.deleteStorage(id, { executionOrigin })` 在 iframe 中运行，因此能找到这些 pod；0.5 之前部署的执行源对它们回答 `UNSUPPORTED`。
 
 **WebKit 给跨源 iframe 的配额只有顶层源的十分之一**：在 Safari 和 iOS 上为若干 GB，在 Linux 上的 Playwright WebKit 中为 100 MB。在小容量 iPhone 上，存储量大的 pod（镜像、快照、大数据磁盘）可能比应用本身更早达到上限。源的存储满了会报 `ENOSPC`，无论在客户机中（`No space left on device`）还是对 `pod.fs`，而不是 `EIO`，在写入许多小文件时（npm）也是如此：找不到空间的那次写入或创建会立即得到它，工作区继续正常工作（删除文件后重新写入；在此之前刚被接受的少数文件会在下次同步时写入）。
 

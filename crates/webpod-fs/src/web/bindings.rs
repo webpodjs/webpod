@@ -872,6 +872,18 @@ impl WorkspaceFs {
         })
     }
 
+    /// A step of moving small files with objects of their own into packs, where packs are on
+    /// (`Workspace::migrate_step`): resolves to how many went (0: none left, or no room).
+    #[wasm_bindgen(js_name = migrateStep)]
+    pub fn migrate_step(&self, max_files: u32, max_bytes: f64) -> Promise {
+        op!(self, self.page(), |ws| async {
+            ws.migrate_step(max_files as usize, max_bytes as u64)
+                .await
+                .map(|n| JsValue::from(n as u32))
+                .map_err(|e| js_error(e, "migrate"))
+        })
+    }
+
     /// Dumps the whole workspace into the pod's snapshot store; resolves to the manifest bytes
     /// of the dump. Page and guest requests wait meanwhile.
     pub fn snapshot(&self) -> Promise {

@@ -1449,3 +1449,160 @@ fn that_compaction_without_room_leaves_the_log_as_it_was() {
     let f0 = crashed.lookup(ROOT_INO, b"f0").unwrap().ino;
     assert_eq!(read_all(&mut crashed, f0), vec![0u8; 12 << 10]);
 }
+
+/// A content store whose writes reach storage at a flush (OpfsContent's objects made in the
+/// background, their bytes held until then): `stored` is what a state rebuilt from storage has.
+#[derive(Default)]
+struct Unflushed {
+    inner: MemoryContent,
+    stored: MemoryContent,
+}
+
+impl ContentStore for Unflushed {
+    async fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        self.inner.read(ino, offset, buf).await
+    }
+    async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> crate::Result<()> {
+        self.inner.write(ino, offset, data).await
+    }
+    async fn truncate(&mut self, ino: Ino, size: u64) -> crate::Result<()> {
+        self.stored.truncate(ino, size).await?;
+        self.inner.truncate(ino, size).await
+    }
+    async fn remove(&mut self, ino: Ino) -> crate::Result<()> {
+        self.stored.remove(ino).await?;
+        self.inner.remove(ino).await
+    }
+    async fn flush(&mut self, ino: Ino) -> crate::Result<()> {
+        match self.inner.objects.get(&ino) {
+            Some(o) => self.stored.objects.insert(ino, o.clone()),
+            None => self.stored.objects.remove(&ino),
+        };
+        Ok(())
+    }
+    async fn list(&mut self) -> crate::Result<Vec<Ino>> {
+        self.inner.list().await
+    }
+}
+
+/// The state another FS Worker opens from the log's records (all of them written: a tab taking
+/// the workspace over, a page that crashed) and what reached storage: what no sync logged is not
+/// there.
+fn rebuilt(ws: &mut Workspace<Unflushed, MemoryLogFile>) -> Ws {
+    let logs = ws.log_files_mut().each_ref().map(|f| MemoryLogFile {
+        data: f.data.clone(),
+        durable: f.data.clone(),
+    });
+    block_on(Workspace::open(ws.content().stored.clone(), logs, opts())).unwrap()
+}
+
+fn unflushed() -> Workspace<Unflushed, MemoryLogFile> {
+    block_on(Workspace::open(
+        Unflushed::default(),
+        Default::default(),
+        opts(),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_file_truncated_and_written_is_logged_at_its_last_close() {
+    // How npm writes package.json (open with O_TRUNC, write, close): inline, and with an object.
+    let mut ws = unflushed();
+    let mut files = Vec::new();
+    for (name, old, new) in [
+        (
+            "package.json",
+            b"{}".to_vec(),
+            b"{\"name\":\"new\"}".to_vec(),
+        ),
+        (
+            "package-lock.json",
+            vec![1; 2 * INLINE_MAX as usize],
+            vec![7; 3 * INLINE_MAX as usize],
+        ),
+    ] {
+        let a = block_on(ws.create(ROOT_INO, name.as_bytes(), Kind::File, 0o644, 0, 0, 0)).unwrap();
+        block_on(ws.write(a.ino, 0, &old)).unwrap();
+        files.push((a.ino, name, new));
+    }
+    block_on(ws.sync()).unwrap();
+    for (ino, _, new) in &files {
+        ws.pin(*ino).unwrap();
+        let size_0 = SetAttr {
+            size: Some(0),
+            ..Default::default()
+        };
+        block_on(ws.setattr(*ino, size_0)).unwrap();
+        block_on(ws.write(*ino, 0, new)).unwrap();
+        // (another fid: logged at the last close)
+        ws.pin(*ino).unwrap();
+        block_on(ws.unpin(*ino)).unwrap();
+        assert!(ws.is_dirty(*ino));
+        block_on(ws.unpin(*ino)).unwrap();
+        assert!(!ws.is_dirty(*ino));
+    }
+    let mut other = rebuilt(&mut ws);
+    for (_, name, new) in &files {
+        let f = other
+            .resolve(format!("/workspace/{name}").as_bytes(), true)
+            .unwrap();
+        assert_eq!(read_all(&mut other, f), *new, "{name}");
+    }
+}
+
+#[test]
+fn a_new_file_written_is_logged_at_the_next_sync() {
+    // npm install's thousands of new files: no commit at each close.
+    let mut ws = unflushed();
+    let a = block_on(ws.create(ROOT_INO, b"new.js", Kind::File, 0o644, 0, 0, 0)).unwrap();
+    ws.pin(a.ino).unwrap();
+    block_on(ws.write(a.ino, 0, b"module.exports = 1\n")).unwrap();
+    block_on(ws.unpin(a.ino)).unwrap();
+    assert!(ws.is_dirty(a.ino));
+    let other = rebuilt(&mut ws);
+    let f = other.resolve(b"/workspace/new.js", true).unwrap();
+    assert_eq!(other.getattr(f).unwrap().size, 0);
+    block_on(ws.sync()).unwrap();
+    let mut other = rebuilt(&mut ws);
+    let f = other.resolve(b"/workspace/new.js", true).unwrap();
+    assert_eq!(read_all(&mut other, f), b"module.exports = 1\n");
+}
+
+#[test]
+fn a_rename_over_a_file_logs_its_source_first() {
+    // write-file-atomic (package-lock.json): a temp file written and closed, renamed over the file.
+    let mut ws = unflushed();
+    let old =
+        block_on(ws.create(ROOT_INO, b"package-lock.json", Kind::File, 0o644, 0, 0, 0)).unwrap();
+    block_on(ws.write(old.ino, 0, &vec![1; 2 * INLINE_MAX as usize])).unwrap();
+    block_on(ws.sync()).unwrap();
+    let new = vec![9; 3 * INLINE_MAX as usize];
+    let tmp = block_on(ws.create(
+        ROOT_INO,
+        b"package-lock.json.1a2b",
+        Kind::File,
+        0o644,
+        0,
+        0,
+        0,
+    ))
+    .unwrap();
+    ws.pin(tmp.ino).unwrap();
+    block_on(ws.write(tmp.ino, 0, &new)).unwrap();
+    block_on(ws.unpin(tmp.ino)).unwrap();
+    block_on(ws.rename(
+        ROOT_INO,
+        b"package-lock.json.1a2b",
+        ROOT_INO,
+        b"package-lock.json",
+    ))
+    .unwrap();
+    assert!(!ws.is_dirty(tmp.ino));
+    let mut other = rebuilt(&mut ws);
+    let f = other
+        .resolve(b"/workspace/package-lock.json", true)
+        .unwrap();
+    assert_eq!(read_all(&mut other, f), new);
+    assert_eq!(names(&other, ROOT_INO), ["package-lock.json"]);
+}

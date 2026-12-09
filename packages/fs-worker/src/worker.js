@@ -138,7 +138,19 @@ let attached = 0;
 let engineAbort = new AbortController();
 let stopping = false;
 const pumps = [];
+/** The page ports of the workspace (serveWorkspace's event broadcast of each). */
 const broadcasts = [];
+/**
+ * Events for the pages: posted at once after PAGE_MS without any, else PAGE_MS after the last post (by the next
+ * flush, the interval's at the latest) or PAGE_BATCH at a time. A host process that writes files one by one made one
+ * message per change, and one call of each page watcher (20,000 files: 40,000 of each). Taken (replays.record), not
+ * posted yet: pageEvents, and a share's `later`. Host sessions get every batch's at once (their fs.watch, their
+ * generation words), and what waits for the page's replays posts them first (settle, clearOf).
+ */
+const PAGE_MS = 30;
+const PAGE_BATCH = 4096;
+let pageEvents = [];
+let pagePostedAt = -Infinity;
 /** Host sessions by client: { origin, view, gen, events, seq, abort }. */
 const hosts = new Map();
 /** 9P requests that reach paths by name (P9Server::paths): walk, lcreate, symlink, mknod, rename, link, mkdir, renameat, unlinkat, remove. */
@@ -213,6 +225,51 @@ const log = (level, text) => post({ type: "log", level, text });
 
 /** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */
 let constrainedHint;
+
+/**
+ * The small files a store has as objects of their own (written while packs were off: Chromium's stores before 0.5,
+ * Firefox's before 0.3.2) go into packs in the background where packs are on (WorkspaceFs.migrateStep): only while the
+ * devices are quiet (QUIET_MS without a request) and no object is being removed (in Firefox an object's open waits for
+ * the removals: 16 files took 600 ms instead of 60), in steps of about MIGRATE_STEP_MS (MIGRATE_FILES at most: each
+ * file's object is opened to be read) with a turn of the event loop between them (a request that comes waits for one
+ * step at most), MIGRATE_SLICE_MS of steps a second at most, until none is left. A moved file is logged at the next
+ * sync, its object removed after that. Not in WebKit, which gives the quota of what is removed back only once the page
+ * is gone (docs/design/workspace-packs.md §3).
+ */
+const MIGRATE_FILES = 16;
+const MIGRATE_BYTES = 1 << 20;
+const MIGRATE_STEP_MS = 15;
+const MIGRATE_SLICE_MS = 250;
+/** Files moved into packs so far, by store (the stats' `migrated`). */
+const migrated = {};
+function migrator(name, store) {
+  let busy = false, done = false, files = MIGRATE_FILES;
+  // (contentStats: undefined while a request holds the store)
+  const ready = (s) => performance.now() - lastActive >= QUIET_MS && s.contentStats()?.removing === 0;
+  return () => {
+    const s = store();
+    if (!s?.migrateStep || busy || done || packsMode !== "on" || isWebKit() || !ready(s)) return;
+    busy = true;
+    (async () => {
+      const until = performance.now() + MIGRATE_SLICE_MS;
+      while (performance.now() < until && ready(s)) {
+        const t = performance.now();
+        const n = await s.migrateStep(files, MIGRATE_BYTES);
+        if (!n) {
+          done = true;
+          if (migrated[name]) log("info", `${name}: ${migrated[name]} small files moved into packs`);
+          break;
+        }
+        migrated[name] = (migrated[name] ?? 0) + n;
+        files = Math.max(1, Math.min(MIGRATE_FILES, Math.floor((MIGRATE_STEP_MS * n) / Math.max(performance.now() - t, 0.1))));
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    })().catch((e) => {
+      done = true;
+      log("warn", `${name}: moving small files into packs: ${e?.message ?? e}`);
+    }).finally(() => (busy = false));
+  };
+}
 
 /** The longest wait before a store's periodic sync is tried again after it failed (ms). */
 const SYNC_RETRY_MAX_MS = 10000;
@@ -407,11 +464,17 @@ function relativePath(p) {
   return parts.length && !parts.includes("..") ? parts.join("/") : null;
 }
 
-/** A share's changes to its host sessions (else dropped: nobody else sees them). */
-function flushShare(sh) {
+/** A share's changes to its host sessions and its page ports (else dropped: nobody else sees them); `pages`: false, to these as pageEvents go. */
+function flushShare(sh, pages = true) {
   const events = sh.fs?.takeEvents() ?? [];
   if (events.length && sh.hosts.size) toHosts(events, sh.hosts);
-  if (events.length) for (const b of sh.pages) b(events);
+  if (!sh.pages.length) return;
+  for (const e of events) sh.later.push(e);
+  if (!sh.later.length || (!pages && sh.later.length < PAGE_BATCH && performance.now() - sh.postedAt < PAGE_MS)) return;
+  sh.postedAt = performance.now();
+  const out = sh.later;
+  sh.later = [];
+  for (const b of sh.pages) b(out);
 }
 
 /**
@@ -426,14 +489,16 @@ let packsMode = "off";
  * Where packs are on unless init's workspace.packs says otherwise: in WebKit where new files go through sync
  * access handles (a large quota: Safari, iOS 26; iOS 18, without createWritable), each of which it charges at least
  * 1 MiB of the quota until it measures the origin's files again, and in Firefox, which makes an OPFS file slowly
- * (nuxt's npm install from npm's cache took 39 s instead of 54). Not in WebKit with a small quota (Linux: Playwright,
- * GNOME Web, 1000 MiB), which charges createWritable's files their bytes (packs would only save time there, 23 s
- * instead of 27, while the bytes of files written again or deleted stay in their pack until it has no file left or
- * the next open), nor in Chromium (22 s against 23).
+ * (nuxt's npm install from npm's cache took 39 s instead of 54), and in Chromium, where reading a file that has an
+ * object of its own opens an OPFS handle for it, about 1 ms (30,000 files of a repository's sizes read in 2.4 s instead
+ * of 7.3, written in 7.3 s instead of 11.3; nuxt's npm install 47 s either way). Not in WebKit with a small quota
+ * (Linux: Playwright, GNOME Web, 1000 MiB), which charges createWritable's files their bytes (packs would only save
+ * time there, 23 s instead of 27, while the bytes of files written again or deleted stay in their pack until it has no
+ * file left or the next open).
  */
 function packsByDefault() {
   if (isWebKit()) return !webkit?.writable;
-  return /Firefox\//.test(self.navigator?.userAgent ?? "");
+  return true;
 }
 
 /** packs: false that could not take a store back (a full origin): releases before packs still refuse it. */
@@ -454,8 +519,9 @@ function shareFs(sh) {
   return sh.opening;
 }
 
-function flushEvents() {
-  for (const sh of shares.values()) flushShare(sh);
+/** The changes made so far to the host sessions, the other tabs and the pages; `pages`: false, to the pages at most every PAGE_MS (pageEvents). */
+function flushEvents(pages = true) {
+  for (const sh of shares.values()) flushShare(sh, pages);
   if (!workspace) return;
   const all = workspace.takeEvents();
   if (all.length && hosts.size) toHosts(all);
@@ -465,7 +531,13 @@ function flushEvents() {
   // processes' (host:<client>), whose replays only become pending once the guest starts them (replays.js).
   const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page", ...(e.origin.startsWith("host:") ? { host: true } : {}) }));
   const events = replays.record(local, guestMounted);
-  if (events.length) for (const b of broadcasts) b(events, replays.seq);
+  if (!broadcasts.length) return;
+  for (const e of events) pageEvents.push(e);
+  if (!pageEvents.length || (!pages && pageEvents.length < PAGE_BATCH && performance.now() - pagePostedAt < PAGE_MS)) return;
+  pagePostedAt = performance.now();
+  const out = pageEvents;
+  pageEvents = [];
+  for (const b of broadcasts) b(out, replays.seq);
 }
 
 /** Workspace (or a share's) events to its host sessions: their generation words, then their event ports (unless quiet). */
@@ -479,12 +551,12 @@ function toHosts(events, sessions = hosts) {
 
 /** With host sessions, every change reaches them before its request is answered. */
 function flushForHosts() {
-  if (hosts.size) flushEvents();
+  if (hosts.size) flushEvents(false);
 }
 
 /** Serves this tab's workspace to the pod's other tabs on `channel`. */
 function startHost(podId, channel) {
-  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: flushEvents, log });
+  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: () => flushEvents(), log });
 }
 
 /**
@@ -678,7 +750,7 @@ async function onInit(m) {
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
     const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [] });
+    shares.set(id, { id, ...def, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -705,16 +777,18 @@ async function onInit(m) {
     hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
     // Also gives up replays without progress, waking what waits for them.
-    setInterval(flushEvents, 30);
+    setInterval(() => flushEvents(), 30);
     setInterval(periodicSync("workspace", () => workspace), 1000);
+    setInterval(migrator("workspace", () => workspace), 1000);
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
   for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, ...(sh.trees ? { trees: true } : { mountPoint: sh.mountPoint }) });
   // Their events reach their host sessions after each request; what no session takes is dropped here.
-  if (shares.size && !workspace) setInterval(flushEvents, 30);
+  if (shares.size && !workspace) setInterval(() => flushEvents(), 30);
   // webpod-home's (a share kept in OPFS), as the workspace's.
   for (const sh of shares.values()) if (sh.store) setInterval(periodicSync(sh.id, () => sh.fs), 1000);
+  for (const sh of shares.values()) if (sh.store) setInterval(migrator(sh.id, () => sh.fs), 1000);
   if (isWebKit()) setInterval(() => performance.now() - lastActive < IDLE_GC_MS && (gcLitter = new ArrayBuffer(4096)), 1000);
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
   snapshots = storageStalled() ? null : await initStep("snapshots", () => SnapshotStore.open(m.podId)).catch((e) => {
@@ -1033,7 +1107,8 @@ const REPLAY_RETRIES = 16;
 async function retryReplayed(view, batch, replies) {
   const first = replies.findIndex((r, i) => replayFailed(batch[i], r));
   if (first < 0) return;
-  flushEvents();
+  // (the guest's changes taken: a replay it has begun is pending now; the pages get theirs as usual, or from the wait)
+  flushEvents(false);
   if (!replays.busy) return;
   let retried = false;
   for (let i = first; i < batch.length; i++) {
@@ -1084,7 +1159,7 @@ async function attachHost(m, sh) {
   if (sh) {
     pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       const replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
-      flushShare(sh);
+      flushShare(sh, false);
       return replies;
     }, { signal: abort.signal, spinUs }));
     post({ type: "ready", id: sh.id, client });
@@ -1094,7 +1169,7 @@ async function attachHost(m, sh) {
     // The guest's changes first (guestIdle): a replay it has just begun (a deleted path made again, which a host
     // process must not open and write: the agent removes it after) makes this batch take the replays' way.
     await guestIdle();
-    flushEvents();
+    flushEvents(false);
     let replies;
     if (!replays.busy) replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
     else {
@@ -1117,7 +1192,7 @@ async function attachHost(m, sh) {
       }
     }
     await retryReplayed(view, batch, replies);
-    flushEvents();
+    flushEvents(false);
     return replies;
   }, { signal: abort.signal, spinUs }));
   post({ type: "ready", id: "webpod-ws", client });
@@ -1162,7 +1237,7 @@ function onAttach(m) {
     pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       const fs = sh.fs ?? (await shareFs(sh));
       const replies = await Promise.all(batch.map((msg) => p9Of(fs, msg, mem)));
-      if (sh.hosts.size) flushShare(sh);
+      if (sh.hosts.size) flushShare(sh, false);
       return replies;
     }, { signal: engineAbort.signal, engine: true }));
     attached++;
@@ -1190,7 +1265,7 @@ function onAttach(m) {
           return reply instanceof Promise ? reply.catch((e) => failed(msg, e)) : reply;
         }));
         // A replay may just have finished; host sessions see the guest's changes at once.
-        if (replays.busy || hosts.size) flushEvents();
+        if (replays.busy || hosts.size) flushEvents(false);
         return replies;
       } finally {
         if (making && --guestInFlight === 0) {
@@ -1274,7 +1349,7 @@ self.onmessage = async ({ data: m }) => {
           if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
           if (sh.trees) throw new Error(`fs-port: ${sh.id} serves the guest only`);
           const fs = await shareFs(sh);
-          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh) }));
+          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh, false) }));
           return;
         }
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
@@ -1292,7 +1367,7 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "tree-added", req: m.req });
       }
       case "stats":
-        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null });
+        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null, migrated: { ...migrated } });
       case "snapshot":
         return post({ type: "snapshot", info: await addingChunks(() => takeSnapshot(m.name, m.meta)) });
       case "restore":

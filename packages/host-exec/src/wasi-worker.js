@@ -85,7 +85,7 @@ self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Sto
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
@@ -114,12 +114,14 @@ async function boot(m) {
   // ---- 9P mounts: one session each, a request ring and a reply ring (worker.js's, without the asynchronous batches:
   // a WASI program's calls are all synchronous) ----
   const drains = [];
+  const clientSpin = (opt.clientSpinUs ?? CLIENT_SPIN_US) / 1000;
   const p9mount = ({ prefix, session: s, dev }, index) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
     const posted = [];
     const nextReply = (block) => {
       let r = rx.tryPop();
       if (r || !block) return r;
+      if (clientSpin) { const until = performance.now() + clientSpin; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
       for (;;) {
         r = rx.tryPop();
         if (r) return r;

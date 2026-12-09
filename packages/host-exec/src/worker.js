@@ -184,7 +184,7 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
@@ -329,7 +329,7 @@ async function boot(m) {
   host.clearTimeout = (t) => hostClearTimeout(t);
 
   // ---- 9P mounts: one session each, a request ring and a reply ring with Atomics.wait ----
-  const clientSpin = (opt.clientSpinUs ?? 0) / 1000;
+  const clientSpin = (opt.clientSpinUs ?? CLIENT_SPIN_US) / 1000;
   const drains = [];
   // Batches of asynchronous fs calls complete without blocking (whenDrained below) where Atomics.waitAsync wakes this
   // thread; without it a batch waits for its replies (options.asyncBatches: false, the same everywhere).
@@ -445,19 +445,37 @@ async function boot(m) {
   host.fdIn = (fd) => fdPipes.get(fd)?.sab ?? null;
   host.fdBlocked = (fd) => { const p = fdPipes.get(fd); return !!p && p.available() === 0 && !p.closed(); };
   host.readFd = (fd, buf) => fdPipes.get(fd)?.read(buf, true) ?? 0;
+  // cb once ready(): Atomics.waitAsync on a pipe's write word i, raced by a poll (WebKit sometimes never settles a
+  // waitAsync, notified or timed out). One wait and one poll at a time: a wake-up that finds it not ready starts again
+  // only the one that is not pending. (Each wake-up starting both made them multiply while nothing came: a terminal's
+  // stdin that nobody typed into took the page's memory within a minute.) The poll backs off while the word stays as it
+  // was, from 2 ms to 20 (2 ms without waitAsync): a wait that ends soon ends at once, a long one costs a timer every
+  // 20 ms. With a poll of 20 ms from the start, Firefox in a page that had run many processes took 16 s instead of 11
+  // for 81 forks and their IPC: there a hop often waited for the poll.
+  const whenWord = (i, ready, cb) => {
+    let done = false, waiting = false, polling = false, delay = 2, seen = Atomics.load(i, 0);
+    const check = () => {
+      if (done) return;
+      const w = Atomics.load(i, 0);
+      if (ready()) { done = true; return cb(); }
+      if (w !== seen) { seen = w; delay = 2; }
+      if (!waiting && Atomics.waitAsync) {
+        const x = Atomics.waitAsync(i, 0, w, 1000);
+        if (x.async) { waiting = true; x.value.then(() => { waiting = false; check(); }); }
+      }
+      if (!polling) {
+        polling = true;
+        const ms = delay;
+        if (Atomics.waitAsync) delay = Math.min(2 * delay, 20);
+        hostSetTimeout(() => { polling = false; check(); }, ms);
+      }
+    };
+    check();
+  };
   host.whenFd = (fd, cb) => {
     const p = fdPipes.get(fd);
     if (!p) return cb();
-    const i = new Int32Array(p.sab, 0, 4);
-    let done = false;
-    const check = () => {
-      if (done) return;
-      if (!host.fdBlocked(fd)) { done = true; return cb(); }
-      const x = Atomics.waitAsync ? Atomics.waitAsync(i, 0, Atomics.load(i, 0), 1000) : null;
-      if (x?.async) x.value.then(check);
-      hostSetTimeout(check, x?.async ? 20 : 2);
-    };
-    check();
+    whenWord(new Int32Array(p.sab, 0, 4), () => !host.fdBlocked(fd), cb);
   };
   host.endFd = (fd) => { if (fdPipes.has(fd) && !fdEnded.has(fd)) { fdEnded.add(fd); sink({ type: "fd-end", fd }); } };
   // A close is that and more: what the owner writes there goes nowhere now (its writes fail with EPIPE: fd-closed).
@@ -479,19 +497,8 @@ async function boot(m) {
   host.stdinPipe = () => stdinPipe;
   host.wantStdin = wantStdin;
   host.whenStdin = (cb, bytes = 65536) => {
-    const i = new Int32Array(host.stdin, 0, 4);
     if (host.stdinBlocked()) wantStdin(bytes);
-    // Atomics.waitAsync, raced by a short poll: WebKit sometimes never settles a waitAsync, notified or timed out.
-    let done = false;
-    const check = () => {
-      if (done) return;
-      const w = Atomics.load(i, 0);
-      if (!host.stdinBlocked()) { done = true; return cb(); }
-      const x = Atomics.waitAsync ? Atomics.waitAsync(i, 0, w, 1000) : null;
-      if (x?.async) x.value.then(check);
-      hostSetTimeout(check, x?.async ? 20 : 2);
-    };
-    check();
+    whenWord(new Int32Array(host.stdin, 0, 4), () => !host.stdinBlocked(), cb);
   };
   const now = Date.now();
   const stdio = {

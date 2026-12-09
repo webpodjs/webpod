@@ -111,6 +111,19 @@ export interface FsWatcher {
   close(): Promise<void>;
 }
 
+export interface FsWatchOptions {
+  /** Changes in subdirectories too. */
+  recursive?: boolean;
+  /**
+   * Globs of paths whose changes the listener is not called with: a change is left out when its path relative to the
+   * watched one (the absolute path for a glob that starts with `/`), or one of its directories, matches one. `*`
+   * and `?` match within a path segment (names starting with `.` too), a `**` segment any number of segments,
+   * `[abc]` / `[!abc]` one character, `{a,b}` either. A `**` segment then `node_modules` leaves out every
+   * node_modules tree; the SDK's README has examples.
+   */
+  exclude?: string[];
+}
+
 /** Guest file system. Paths are absolute guest paths. */
 export interface PodFs {
   readFile(path: string): Promise<Uint8Array>;
@@ -134,8 +147,11 @@ export interface PodFs {
   chmod(path: string, mode: number): Promise<void>;
   symlink(target: string, path: string): Promise<void>;
   readlink(path: string): Promise<string>;
-  /** Calls `listener` with batches of coalesced changes under `path`. */
-  watch(path: string, listener: (events: FsEvent[]) => void, options?: { recursive?: boolean }): Promise<FsWatcher>;
+  /**
+   * Calls `listener` with batches of coalesced changes under `path`. The shared workspace and the host shares
+   * deliver a batch at most every 30 ms or so, however many changes it holds.
+   */
+  watch(path: string, listener: (events: FsEvent[]) => void, options?: FsWatchOptions): Promise<FsWatcher>;
   /**
    * Everything written so far on storage: a barrier after writes with `durable: false`
    * (`importTar` writes so, then syncs once). Optional: a PodFs without it writes durably.

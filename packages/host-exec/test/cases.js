@@ -1315,6 +1315,19 @@ export const cases = [
   { name: "fs-procs-rename-open", files: PROCS_FS_FILES, args: ["procs.js", "open"], stdout: "ok | ok | ok; tmp 0; 1 files, 0 bad\n" },
   { name: "fs-procs-append", files: PROCS_FS_FILES, args: ["procs.js", "append"], stdout: "ok | ok | ok; tmp 0; 120 lines, 0 bad\n" },
 
+  // ping-pong over a child's pipes, one byte each way at a time, after a pause (a reply that comes later than at once):
+  // each hop is a read that waits for the other's write (whenFd, whenStdin) and is woken by it. Woken only by a 20 ms
+  // poll, 100 round trips would take 4 s.
+  {
+    name: "pipe-pingpong",
+    files: {
+      "parent.js": "const c = require('child_process').spawn(process.execPath, ['child.js'], { stdio: ['pipe', 'pipe', 'inherit'] });\nlet n = 0, t0 = 0;\nc.stdout.on('data', (d) => {\n  n += d.length;\n  if (n < 100) return void c.stdin.write('p');\n  console.log('100 round trips', n === 100, 'under 2 s', Date.now() - t0 < 2000);\n  c.stdin.end();\n});\nsetTimeout(() => { t0 = Date.now(); c.stdin.write('p'); }, 300);\n",
+      "child.js": "process.stdin.on('data', (d) => process.stdout.write(d));\n",
+    },
+    args: ["parent.js"],
+    stdout: "100 round trips true under 2 s true\n",
+  },
+
   // ---- child_process.fork / stdio 'ipc' (the channel's bytes over the child's port, framed by node's lib) ----
   {
     name: "fork-json",
@@ -1655,6 +1668,9 @@ export const cases = [
   { name: "shim-tty", hostOnly: true, shim: { tty: [true, true, true], size: { cols: 100, rows: 30 } }, args: ["-e", "console.log(process.stdout.isTTY, process.stdin.isTTY, require('tty').isatty(1), process.stdout.columns, process.stdout.rows); process.stdin.setRawMode(true); process.stdin.setRawMode(false)"], stdout: "true true true 100 30\n", events: [{ type: "tty", fd: 0, raw: true }, { type: "tty", fd: 0, raw: false }] },
   { name: "shim-no-tty", hostOnly: true, shim: { tty: [false, false, false] }, args: ["-e", "console.log(!!process.stdout.isTTY, !!process.stdin.isTTY, require('tty').isatty(0))"], stdout: "false false false\n", absent: ["tty"] },
   { name: "shim-tty-stdin", hostOnly: true, shim: { tty: [true, true, true], size: { cols: 80, rows: 24 }, stdinDemand: true }, stdin: "x", args: ["-e", "process.stdin.setRawMode(true); process.stdin.once('data', (d) => { console.log(JSON.stringify(String(d))); process.stdin.setRawMode(false); process.stdin.pause() })"], stdout: "\"x\"\n", events: [{ type: "tty", raw: true }, { type: "stdin-want" }, { type: "tty", raw: false }] },
+  // a terminal's stdin that nothing comes on for seconds: the read waits without its wake-ups multiplying (they took
+  // the page's memory: Vite's shortcuts, a prompt), and the process's timers keep their time
+  { name: "shim-tty-stdin-idle", hostOnly: true, shim: { tty: [true, true, true], size: { cols: 80, rows: 24 }, stdinOpen: true }, stdin: "", files: { "t.js": "process.stdin.setRawMode(true);\nprocess.stdin.on('data', () => {});\nconst t0 = Date.now();\nlet late = 0;\nconst tick = setInterval(() => { if (Date.now() - t0 > 3000) late++; }, 100);\nsetTimeout(() => {\n  clearInterval(tick);\n  console.log('ticks after 3 s', late >= 10, 'on time', Date.now() - t0 < 6500);\n  process.stdin.setRawMode(false);\n  process.stdin.pause();\n}, 5000);\n" }, args: ["t.js"], stdout: "ticks after 3 s true on time true\n", events: [{ type: "tty", raw: true }, { type: "tty", raw: false }] },
   { name: "shim-stdin-demand", hostOnly: true, shim: { stdinDemand: true }, stdin: "abc", args: ["-e", "setTimeout(() => process.stdin.once('data', (d) => { console.log('read', String(d)); process.exit(0) }), 20)"], stdout: "read abc\n", events: [{ type: "stdin-want" }] },
   { name: "shim-stdin-sync", hostOnly: true, shim: { stdinDemand: true }, stdin: "a\nb", args: ["-e", "console.log(require('fs').readFileSync(0, 'utf8').split('\\n').length)"], stdout: "2\n", events: [{ type: "stdin-want" }] },
   { name: "shim-stdin-unread", hostOnly: true, shim: { stdinDemand: true }, stdin: "never read", args: ["-e", "console.log('no stdin')"], stdout: "no stdin\n", absent: ["stdin-want"] },

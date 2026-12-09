@@ -188,6 +188,8 @@ interface Layout {
   shares: Record<string, string[]>;
   /** Tool packages an image's pods get launchers for (build.json `tools`, `webpod-build build --tools`). */
   tools: Record<string, unknown[]>;
+  /** What an image's PATH directories hold (build.json `guestPath`): hostExec routes with it before the guest is up. */
+  guestPath: Record<string, Record<string, string[]>>;
   /** Vite's base, ending in "/": the preview service worker's scope. */
   root: string;
   /** URL prefix, ending in "/". */
@@ -258,12 +260,17 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   // build.json's shares: the 9P devices of the image's boot snapshot besides the workspace (webpod-home, webpod-tmp,
   // webpod-trees).
   // build.json's tools: wpm's launchers for its pods (bootPod's tools).
-  const shares: Record<string, string[]> = {}, tools: Record<string, unknown[]> = {};
+  // build.json's guestPath: its PATH directories' names (hostExec's routes before the guest is up).
+  const shares: Record<string, string[]> = {}, tools: Record<string, unknown[]> = {}, guestPath: Record<string, Record<string, string[]>> = {};
   for (const [name, dir] of Object.entries(o.images ?? {})) {
     try {
-      const b = JSON.parse(readFileSync(join(resolve(config.root, dir), "build.json"), "utf8")) as { shares?: unknown; tools?: unknown };
+      const b = JSON.parse(readFileSync(join(resolve(config.root, dir), "build.json"), "utf8")) as { shares?: unknown; tools?: unknown; guestPath?: unknown };
       if (Array.isArray(b.shares) && b.shares.length) shares[name] = b.shares.filter((x): x is string => typeof x === "string");
       if (Array.isArray(b.tools) && b.tools.length) tools[name] = b.tools;
+      if (b.guestPath && typeof b.guestPath === "object" && !Array.isArray(b.guestPath)) {
+        const g = Object.entries(b.guestPath).filter(([d, n]) => d.startsWith("/") && Array.isArray(n) && n.every((x) => typeof x === "string"));
+        if (g.length) guestPath[name] = Object.fromEntries(g) as Record<string, string[]>;
+      }
     } catch {
       // no build.json: no shares
     }
@@ -273,6 +280,7 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
     bootVariants,
     shares,
     tools,
+    guestPath,
     root,
     prefix,
     mounts,
@@ -527,6 +535,7 @@ function client(l: Layout): string {
         ...(l.bootVariants[n] ? { bootVariants: l.bootVariants[n].map((v) => `${l.prefix}images/${n}/${v}/`) } : {}),
         ...(l.shares[n] ? { shares: l.shares[n] } : {}),
         ...(l.tools[n] ? { tools: l.tools[n] } : {}),
+        ...(l.guestPath[n] ? { guestPath: l.guestPath[n] } : {}),
       },
     ]),
   );
@@ -612,6 +621,8 @@ export async function bootPod(options = {}) {
   const hostExec = (options.hostExec || hostOnly) && {
     ...(urls.hostExec ? { workerUrl: at(urls.hostExec), ...(urls.hostExecTree ? { tree: at(urls.hostExecTree) } : {}) } : {}),
     ...(hostOnly ? { node: true } : {}),
+    // (what the image's PATH holds: a wpm tool spawned before the guest is up is routed as once it is)
+    ...(image?.guestPath ? { guestPath: image.guestPath } : {}),
     ...log,
     ...options.hostExec,
   };

@@ -35,10 +35,12 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                     // in memory here (false; ephemeral.workspace "locked")
   packs?: true | false }, // small files closed through 9P go into packs (the workspace and
                                     // webpod-home; docs/design/workspace-packs.md; releases before 0.3.1
-                                    // then refuse the pod, EIO): unset, in Firefox and in WebKit where new
-                                    // files go through sync access handles (Safari, iOS; not a quota under
-                                    // 2 GiB, Linux); true: in every browser; false: none, and a pod with
-                                    // packs back to the format they read
+                                    // then refuse the pod, EIO): unset, in Chromium, Firefox and in WebKit
+                                    // where new files go through sync access handles (Safari, iOS; not a
+                                    // quota under 2 GiB, Linux), and outside WebKit small files a pod has
+                                    // as files of their own move into packs in the background; true: in
+                                    // every browser; false: none, and a pod with packs back to the format
+                                    // they read
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)

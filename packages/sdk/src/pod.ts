@@ -1,5 +1,6 @@
 import { withAsyncIterator } from "./streams.js";
 import { WebPodError } from "./errors.js";
+import { excluder } from "./fs/glob.js";
 import { ProcessOutput } from "./output.js";
 import type {
   AgentRestart,
@@ -135,7 +136,8 @@ function randomId(): string {
 import { startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { bootRemote } from "./exec/client.js";
+import { bootRemote, deleteRemoteStorage, listRemoteStorage } from "./exec/client.js";
+import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
 import { VERSION } from "./version.js";
 import { podTools, type PodTools } from "./tools.js";
 
@@ -410,6 +412,27 @@ export class Pod {
     return fetchOverPort(this.#netSink(), input, init);
   }
 
+  /**
+   * The pods that have storage in this origin (or, with `executionOrigin`, in that one's frame): their ids (the FS
+   * Worker's `init.podId`), whether a tab or worker has them now, and with `sizes` what their files hold.
+   */
+  static async listStorage(options: ListStorageOptions = {}): Promise<PodStorageInfo[]> {
+    const { executionOrigin, ...rest } = options;
+    return typeof executionOrigin === "string" ? listRemoteStorage(executionOrigin, rest) : listLocalStorage(rest);
+  }
+
+  /**
+   * Deletes what pod `podId` keeps in this origin (or in `executionOrigin`'s): its data disk, snapshot store (its
+   * imported boot snapshot too), workspace, home share and pod CA; the next boot of the id is a first boot. Fails
+   * with `EBUSY` while the pod is in use (booted in this page or another tab, or still closing) unless `wait`.
+   * Chunks shared by the origin's pods (snapshot chunks, RAM packs, the image cache) stay; the FS Worker's sweep
+   * removes those no pod refers to. Resolves to the stores it removed.
+   */
+  static async deleteStorage(podId: string, options: DeleteStorageOptions = {}): Promise<{ removed: string[] }> {
+    const { executionOrigin, ...rest } = options;
+    return typeof executionOrigin === "string" ? deleteRemoteStorage(executionOrigin, podId, rest) : deleteLocalStorage(podId, rest);
+  }
+
   static async boot(options: BootOptions = {}): Promise<Pod> {
     const pod = await Pod.#boot(options);
     // Launchers for the tools the app (or its image's build.json) names, downloaded on first use.
@@ -635,7 +658,23 @@ export class Pod {
       chmod: guard(fs.chmod),
       symlink: guard(fs.symlink),
       readlink: guard(fs.readlink),
-      watch: guard(fs.watch),
+      watch: async (path, listener, options) => {
+        check();
+        const exclude = options?.exclude;
+        if (exclude !== undefined && !(Array.isArray(exclude) && exclude.every((g) => typeof g === "string"))) {
+          throw new WebPodError("EINVAL", "watch: exclude must be an array of glob strings");
+        }
+        const excluded = excluder(path, exclude);
+        if (!excluded) return fs.watch(path, listener, options);
+        return fs.watch(
+          path,
+          (events) => {
+            const kept = events.filter((e) => !excluded(e.path));
+            if (kept.length) listener(kept);
+          },
+          options,
+        );
+      },
       ...(fs.sync ? { sync: guard(fs.sync) } : {}),
     };
   }

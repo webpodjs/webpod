@@ -7,6 +7,7 @@ import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, Di
 import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
 import type { PodSnapshots } from "../host/backend.js";
+import type { PodStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
@@ -365,6 +366,50 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
   return backend;
+}
+
+/**
+ * Calls `op` of the execution origin `url`'s frame outside any pod (Pod.listStorage, Pod.deleteStorage): a frame
+ * opened for it goes once no pod uses it. A frame from before the op: UNSUPPORTED.
+ */
+async function frameCall<T>(url: string, op: string, args: unknown[], transfer: Transferable[] = []): Promise<T> {
+  const frame = await attachFrame(url);
+  const key = `s${nextKey++}`;
+  frame.pods.set(key, { callbacks: {}, exited: () => {} });
+  try {
+    return await frame.rpc.call<T>(op, args, transfer);
+  } catch (e) {
+    if (e instanceof WebPodError && e.code === "PROTOCOL" && e.message.includes(`unknown op ${op}`)) {
+      throw new WebPodError("UNSUPPORTED", `the execution origin ${url} is older than this SDK: it has no ${op} (update its deployment)`);
+    }
+    throw e;
+  } finally {
+    release(frame, key);
+  }
+}
+
+/** Pod.listStorage of the pods that ran in execution origin `url`. */
+export function listRemoteStorage(url: string, options: { sizes?: boolean }): Promise<PodStorageInfo[]> {
+  return frameCall(url, "storage.list", [{ sizes: options.sizes === true }]);
+}
+
+/** Pod.deleteStorage of a pod that ran in execution origin `url`: the frame deletes it (its storage partition). */
+export async function deleteRemoteStorage(url: string, podId: string, options: { wait?: boolean; signal?: AbortSignal; caKey?: string | null }): Promise<{ removed: string[] }> {
+  const { signal } = options;
+  if (signal?.aborted) throw new WebPodError("ABORTED", `deleteStorage ${podId}: aborted`);
+  const transfer: Transferable[] = [];
+  let onAbort: (() => void) | undefined;
+  if (signal) {
+    const { port1, port2 } = new MessageChannel();
+    onAbort = () => port1.postMessage("abort");
+    signal.addEventListener("abort", onAbort, { once: true });
+    transfer.push(port2);
+  }
+  try {
+    return await frameCall(url, "storage.delete", [podId, { wait: options.wait === true, ...(options.caKey === undefined ? {} : { caKey: options.caKey }) }], transfer);
+  } finally {
+    if (onAbort) signal!.removeEventListener("abort", onAbort);
+  }
 }
 
 function release(frame: Frame, key: string): void {

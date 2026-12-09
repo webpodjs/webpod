@@ -101,7 +101,7 @@ Controller -> Worker:
   - `net`: a MessagePort to the net Worker (transferred), whose other end the controller gave the net Worker as `{ type: "host-socket", id, port }`; without it sockets are unsupported.
   - `wasi`: true when the controller starts children of runner `"wasi"` (below): the process's wasm children may route there.
   - `guest`: false in a pod without a guest (`docs/design/host-only.md`): a child that would run in the guest is not found (`ENOENT`; the shell subset's 127), but one a node option or `WEBPOD_NODE=guest` sends there, which is unsupported (a fallback); the fallback tables are not read, and `sh -c` of the subset is always its runner.
-  - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
+  - `options`: `msize`, `pipeline` (default true), `clientSpinUs` (how long a blocking wait for a 9P reply spins before it sleeps, default 50; 0: it sleeps at once), `batchTurns`, `debug`.
   - `stop`: a wasi Worker's (above), an Int32 set to 1 before the controller terminates it.
   - `proc`: true when the controller answers `proc` (below): the process's `/proc` (`src/proc-vfs.js`) then has the other host processes and the listening sockets; without it, only the process itself.
   - `boot`: when the pod's host mode started (epoch ms), what `os.uptime()`, `/proc/uptime` and a process's start time in `/proc/<pid>/stat` count from; without it, the Worker's own start.

@@ -135,9 +135,11 @@ for await (const chunk of pod.fs.createReadStream("/var/log/x")) { /*... */ }
 await pod.fs.lstat("/l"); await pod.fs.symlink("t", "/l"); await pod.fs.readlink("/l");
 await pod.fs.rename("/a", "/b"); await pod.fs.chmod("/b", 0o755);
 const w = await pod.fs.watch("/workspace", (events) => { // [{ type: "create" | "modify" | "delete" | "overflow", path }]
-});
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
 await w.close();
 ```
+
+`pod.fs.watch` calls its listener with batches of changes. The shared workspace and the host shares deliver one every 30 ms or so at most, whoever made the changes. `exclude` takes globs. A change is left out when its path relative to the watched one matches a glob, or one of the path's directories does; a glob that starts with `/` is matched against the absolute path. `*` and `?` match within a segment, names starting with `.` included. A `**` segment matches any number of segments, `[abc]` and `[!abc]` match one character, and `{a,b}` matches either alternative (not nested). VS Code's `files.watcherExclude` globs work as they are. A batch with nothing left calls nobody. The SDK filters before the listener, in the execution origin when there is one, so excluded changes never cross to the embedding page.
 
 Tar archives of any `PodFs` tree (POSIX ustar with pax headers: modes, mtimes, symlinks, long and UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or a copy into another pod:
 
@@ -207,6 +209,16 @@ Each member gets a stable /26 in 198.19.0.0/16 from its host name (packages/net-
 With an FS Worker (`engine.fs`), `pod.snapshot(name, meta?)` freezes the guest's data file system (`engine.freezePaths`, default `["/data"]`), snapshots the data disk and `/workspace` (content addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / export(name)` (one `File`) `/ import(file, name?)`. Restore by booting with `fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
 
 A published boot snapshot (`<image>/boot/`, `webpod-build snapshot`) makes even a pod's first boot warm: `engine: { bootSnapshot: "/images/base/boot/", fs: () => fsWorker(url, spec) }`. When the FS Worker reports a data disk never written, the SDK imports the snapshot (only the chunks it lacks), restores the data disk from it and resumes; any failure boots cold with a fresh FS Worker. `bootSnapshot` may list an image's variants (`["…/boot/", "…/boot-384m/"]`, other guest RAMs): their `boot.json`s are read and one is taken, the one of `memory` when the app gives it, else the one of the least memory on a constrained device (`navigator.deviceMemory` at most 4, a phone or a tablet), the first elsewhere. Later boots are cold (the data disk has changed since), unless `engine.bootSnapshotResume` is `"always"`: then every boot restores the snapshot's data disk again and resumes, which discards what the guest changed in its root file system outside the shares (`/workspace`, `$HOME`, `/tmp`); a workspace with `localPaths` (on the data disk) boots cold then, with a warning. Memory, vCPUs and the kernel command line left to their defaults come from its `boot.json` on every boot of the pod; the data disk must be at least as large as the snapshot's, and the devices the same (NIC: `engine.net`; workspace share: needs a snapshot with it).
+
+## A pod's storage
+
+`Pod.listStorage(options?)` lists the pods that have storage in this origin: `[{ id, inUse, bytes? }]`, by the id their FS Worker was given (`init.podId`; `bootPod`'s `id`). `inUse` means a tab or worker holds one of the pod's locks: it is booted somewhere, or still closing. `sizes: true` adds `bytes`, the sizes of the pod's files added up, which reads each file's metadata (slower for a workspace of many files). `Pod.deleteStorage(id, options?)` deletes what the pod keeps: its data disk, its snapshot store (the import of its boot snapshot too), its workspace, its home share, its pod CA (`caKey`, default the id; `null` keeps it) and its IndexedDB stores. The next boot of the id is a first boot. It resolves to the stores it removed (`{ removed: ["webpod-ws/<id>", ...] }`) and fails with `EBUSY` while the pod is in use, unless `wait: true` (abort it with `signal`). It takes the pod's locks first, so nothing can open the pod while it deletes. Chunks the origin's pods share (snapshot chunks, RAM packs, the image cache) stay; the FS Worker's sweep removes those no pod refers to. A pod that ran in an execution origin keeps its storage there: pass the same `executionOrigin` as its `Pod.boot` (a pod with `hostExec.node` and no `executionOrigin` ran in `Pod.defaultExecutionOrigin`), and the frame does it. An execution origin deployed before 0.5 answers `UNSUPPORTED`.
+
+```ts
+for (const p of await Pod.listStorage({ executionOrigin, sizes: true })) console.log(p.id, p.inUse, p.bytes);
+await pod.dispose();
+await Pod.deleteStorage("my-project", { executionOrigin }); // { removed: [...] }
+```
 
 ## Tests
 
