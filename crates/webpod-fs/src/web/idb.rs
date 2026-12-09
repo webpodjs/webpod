@@ -1,9 +1,9 @@
-use js_sys::Uint8Array;
+use js_sys::{Array, Function, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{IdbDatabase, IdbKeyRange, IdbObjectStore, IdbRequest, IdbTransactionMode};
 
-use super::js::{indexed_db, js_err, request_done, transaction_done};
+use super::js::{await_promise, indexed_db, js_err, request_done, transaction_done};
 use crate::chunk::{ChunkSpan, split};
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
@@ -14,6 +14,27 @@ const STORE: &str = "chunks";
 /// Fallback for contexts without OPFS synchronous access handles. Missing chunks read as zeros;
 /// all-zero chunks are deleted rather than stored. Every write commits its own transaction, so
 /// `flush` has nothing left to do.
+/// Whether the IndexedDB database `name` exists, by `indexedDB.databases()`, which makes none (an
+/// open would). False where the browser has no such call (Firefox before 126): nothing to tell.
+pub(crate) async fn idb_exists(name: &str) -> Result<bool> {
+    let factory = indexed_db()?;
+    let Ok(databases) = Reflect::get(&factory, &"databases".into())
+        .map_err(js_err)?
+        .dyn_into::<Function>()
+    else {
+        return Ok(false);
+    };
+    let list: Array = await_promise(databases.call0(&factory).map_err(js_err)?.unchecked_into())
+        .await?
+        .unchecked_into();
+    Ok(list.iter().any(|d| {
+        Reflect::get(&d, &"name".into())
+            .ok()
+            .and_then(|n| n.as_string())
+            .is_some_and(|n| n == name)
+    }))
+}
+
 pub struct IdbBlockDevice {
     db: IdbDatabase,
     geometry: Geometry,
