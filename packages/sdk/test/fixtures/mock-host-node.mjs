@@ -453,8 +453,11 @@ async function run(m) {
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
       const stdin = c.runner === "node" || c.runner === "wasi" ? createPipe(1 << 12) : null;
-      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}), ...(c.signals ? { signals: c.signals } : {}) }, [ch.port2]);
-      if (c.input !== undefined) {
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}), ...(c.signals ? { signals: c.signals } : {}), ...(c.pty ? { pty: c.pty } : {}) }, [ch.port2]);
+      // (a terminal's: its resize after c.resize.after ms; its input after c.inputAfter ms, not ended)
+      if (c.resize) setTimeout(() => ch.port1.postMessage({ type: "resize", cols: c.resize.cols, rows: c.resize.rows }), c.resize.after);
+      if (c.inputAfter !== undefined) setTimeout(() => ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }), c.inputAfter);
+      else if (c.input !== undefined) {
         if (stdin) { const w = new PipeWriter(stdin); await w.write(te.encode(c.input)); w.close(); }
         else { ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }); ch.port1.postMessage({ type: "stdin-end" }); }
       } else if (stdin) new PipeWriter(stdin).close();

@@ -1,8 +1,9 @@
 // Child processes: process_wrap, pipe_wrap, spawn_sync on ctx.host.spawn / spawnSync. In the browser
 // the host routes each child (src/spawn-route.js, design §8.1): node -> another host node, an executable
 // with a wasm build -> the WASI runner, the rest -> the guest. In the vm spike they are native processes.
-//   host.spawn({ file, args, cwd, env, stdio: ["pipe"|"ignore"|"inherit"|"ipc", ...], detached }, events)
-//     -> { pid, write(fd, bytes), end(fd), kill(signal), ipc? } | { error: errno }
+//   host.spawn({ file, args, cwd, env, stdio: ["pipe"|"ignore"|"inherit"|"ipc", ...], detached, pty? }, events)
+//     -> { pid, write(fd, bytes), end(fd), kill(signal), resize(cols, rows), ipc? } | { error: errno }
+//     pty ({ cols, rows }): the program on a terminal of the guest's, its output at fd 1 (node-pty's substitute)
 //     events: ondata(fd, bytes), onend(fd), onexit(code, signal)
 //   host.ipc(fd) -> the channel of a child started with one at fd (NODE_CHANNEL_FD), or null
 //     An IPC channel (child.ipc, host.ipc): { write(bytes), end(), bind({ ondata(bytes), onend() }) }: bytes both ways,

@@ -836,6 +836,47 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
   }
 });
 
+test("an image's boot snapshot variants: the first by default, the one of the app's memory, the least memory on a constrained device", { skip }, async () => {
+  const { createServer } = await import("node:http");
+  const server = createServer((req, res) => {
+    const memory = { "/img/boot/boot.json": "256M", "/img/boot-small/boot.json": "128M" }[req.url];
+    if (!memory) return res.writeHead(404).end();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ kind: "boot", boot: { memory, cpus: 1 } }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const at = `http://127.0.0.1:${server.address().port}/img`;
+  const bootSnapshot = [`${at}/boot`, `${at}/boot-small/`];
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  // (no snapshot behind them: the import fails, the pod boots cold on the chosen one's machine)
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "p-var" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { dataFresh: true }), onLog });
+  const boot = async (extra = {}) => {
+    const pod = await Pod.boot({ ...extra, engine: engine({ fs, bootSnapshot, onLog }) });
+    const memory = pod.backend.host.boot.memory;
+    await pod.dispose();
+    return memory;
+  };
+  try {
+    assert.equal(await boot(), "256M");
+    assert.equal(await boot({ memory: "128MiB" }), "128M");
+    const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1" } });
+    let memory;
+    try {
+      logs.length = 0;
+      memory = await boot();
+    } finally {
+      if (nav) Object.defineProperty(globalThis, "navigator", nav);
+      else delete globalThis.navigator;
+    }
+    assert.equal(memory, "128M");
+    assert.ok(logs.some((l) => l.includes("boot-small/, the image's of the least memory (a constrained device)")), JSON.stringify(logs));
+  } finally {
+    server.close();
+  }
+});
+
 test("a boot snapshot with host shares the FS Worker does not serve (or the other way): said, before the cold boot", { skip }, async () => {
   const { createServer } = await import("node:http");
   const logs = [];

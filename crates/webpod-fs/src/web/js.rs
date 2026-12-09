@@ -462,6 +462,82 @@ async fn write_once(fh: &FileSystemFileHandle, data: Option<&JsValue>) -> Result
     stream_call(&stream, "close", None).await.map(|_| ())
 }
 
+/// Replaces `fh`'s contents with `blob` through a `FileSystemWritableFileStream` (a swap file, in
+/// place at `close`; aborted, the file is left as it was): the browser copies it, nothing of it
+/// in wasm memory. Past [`SPAN_MIN`] in a few writes ([`spans`]: what WebKit counts and holds, as
+/// [`write_whole_from`]'s). A failure is ENOSPC when the origin is full.
+pub(crate) async fn write_blob(
+    fh: &FileSystemFileHandle,
+    blob: &web_sys::Blob,
+) -> Result<(), Error> {
+    let len = blob.size() as usize;
+    let r = async {
+        if len <= SPAN_MIN {
+            return write_once(fh, Some(&blob.clone().into())).await;
+        }
+        let stream = open_stream(fh).await?;
+        for (start, size) in spans(len) {
+            let part = blob
+                .slice_with_f64_and_f64(start as f64, (start + size) as f64)
+                .map_err(js_err)?;
+            if let Err(e) = stream_call(&stream, "write", Some(&part.into())).await {
+                abort(&stream).await;
+                return Err(e);
+            }
+        }
+        stream_call(&stream, "close", None).await.map(|_| ())
+    };
+    match r.await {
+        Ok(()) => Ok(()),
+        Err(e) => Err(no_space_if_full(e).await),
+    }
+}
+
+/// `fh`'s contents made `blob` through one sync access handle, read a piece at a time
+/// (`FileReaderSync`: workers only) and written as it is (nothing of it in wasm memory), its first
+/// `head` bytes last: written in place, a file cut short has no head. Emptied if it fails.
+pub(crate) async fn write_blob_header_last(
+    fh: &FileSystemFileHandle,
+    blob: &web_sys::Blob,
+    head: usize,
+) -> Result<(), Error> {
+    let h = sync_access_handle(fh).await?;
+    let len = blob.size() as usize;
+    let r = (|| -> Result<(), JsValue> {
+        let reader = web_sys::FileReaderSync::new()?;
+        h.truncate_with_f64(0.0)?;
+        let o = web_sys::FileSystemReadWriteOptions::new();
+        let put = |start: usize, end: usize| -> Result<(), JsValue> {
+            let part = blob.slice_with_f64_and_f64(start as f64, end as f64)?;
+            let bytes = Uint8Array::new(&reader.read_as_array_buffer(&part)?.into());
+            o.set_at(start as f64);
+            if (h.write_with_buffer_source_and_options(&bytes, &o)? as usize) < end - start {
+                let e = js_sys::Error::new("OPFS write made no progress");
+                e.set_name("QuotaExceededError");
+                return Err(e.into());
+            }
+            Ok(())
+        };
+        let mut at = head;
+        while at < len {
+            let end = (at + WRITE_CHUNK).min(len);
+            put(at, end)?;
+            at = end;
+        }
+        put(0, head.min(len))?;
+        h.flush()
+    })()
+    .map_err(js_err);
+    if r.is_err() {
+        let _ = h.truncate_with_f64(0.0);
+    }
+    h.close();
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) => Err(no_space_if_full(e).await),
+    }
+}
+
 /// [`write_whole_from`]'s `len` bytes past [`SPAN_MIN`], in one stream's writes of [`spans`]
 /// (one swap file, as for one write), each a Blob of its [`pieces`] copied when it goes: a change
 /// meanwhile is the caller's to see, as during one write. `None` when `copy` gives up (the
@@ -583,6 +659,30 @@ pub(crate) fn opfs_sync_supported() -> bool {
 
 pub(crate) async fn await_promise(p: Promise) -> Result<JsValue, Error> {
     JsFuture::from(p).await.map_err(js_err)
+}
+
+/// SHA-256 of `data` by the browser (WebCrypto's `crypto.subtle.digest`, off the wasm thread):
+/// the promise of its result for [`sha256_result`], `None` where there is none (no secure
+/// context). `data` is copied as it is called.
+pub(crate) fn sha256(data: &[u8]) -> Option<Promise> {
+    let subtle = get(&get(&js_sys::global(), "crypto").ok()?, "subtle").ok()?;
+    let digest: Function = get(&subtle, "digest").ok()?.dyn_into().ok()?;
+    let alg = JsValue::from_str("SHA-256");
+    // SAFETY: the view is only read by this call (digest copies its input before it returns), and
+    // nothing allocates in wasm memory while it exists.
+    let view = unsafe { Uint8Array::view(data) };
+    digest.call2(&subtle, &alg, &view).ok()?.dyn_into().ok()
+}
+
+/// The hash a [`sha256`] promise resolves to.
+pub(crate) async fn sha256_result(p: Promise) -> Result<[u8; 32], Error> {
+    let v = Uint8Array::new(&await_promise(p).await?);
+    let mut h = [0u8; 32];
+    if v.length() != 32 {
+        return Err(Error::Io("SHA-256: not 32 bytes".into()));
+    }
+    v.copy_to(&mut h);
+    Ok(h)
 }
 
 /// Resolves when an IndexedDB request succeeds, with the request's result.

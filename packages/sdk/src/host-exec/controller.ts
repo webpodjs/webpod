@@ -295,6 +295,7 @@ const te = new TextEncoder();
 
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
 const SIGPIPE = 13;
+const SIGKILL = 9;
 
 /** A booted node Worker with its 9P sessions. */
 export interface HostWorker {
@@ -965,6 +966,8 @@ export class HostExecController implements HostExecSide {
     if (!route) return null;
     if (route.runner === "guest") {
       if (this._noGuest()) return refusedProcess(`${req.command}: ${route.reason} needs the guest; this pod has none (guest: false)`);
+      // (said in the log too, where an app that does not listen for fallback events sees it; WEBPOD_NODE=guest asked for it)
+      this.#log(route.reason === "WEBPOD_NODE=guest" ? "info" : "warn", `host-exec: ${req.command} runs in the guest: ${route.reason}`);
       this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }
@@ -2266,7 +2269,7 @@ export class HostExecController implements HostExecSide {
   #guestChild(spec: ChildSpec, port: MessagePort): void {
     let p: BackendProcess;
     try {
-      p = this.#backend.spawn({ command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env });
+      p = this.#backend.spawn({ command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) });
     } catch (e) {
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
       port.postMessage({ type: "exit", code: 127, signal: null });
@@ -2293,7 +2296,7 @@ export class HostExecController implements HostExecSide {
       for (const wake of credit.splice(0)) wake();
     };
     port.onmessage = ({ data }) => {
-      const x = data as { type: string; data?: Uint8Array; signal?: string; bytes?: number; ack?: boolean };
+      const x = data as { type: string; data?: Uint8Array; signal?: string; bytes?: number; ack?: boolean; cols?: number; rows?: number };
       // (ack: the owner's write waits until this one is the guest's)
       if (x.type === "stdin" && x.data)
         stdinChain = stdinChain
@@ -2304,6 +2307,8 @@ export class HostExecController implements HostExecSide {
           });
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
       else if (x.type === "kill") signal(signalName(x.signal));
+      // (its terminal's: node-pty's resize)
+      else if (x.type === "resize" && spec.pty && !ended) void p.resize({ cols: x.cols! | 0, rows: x.rows! | 0 }).catch(() => {});
       else if (x.type === "out-ack") {
         ahead -= x.bytes ?? 0;
         for (const wake of credit.splice(0)) wake();
@@ -2841,8 +2846,8 @@ class HostProcess implements BackendProcess {
       abort: () => this.#closeStdin(),
     });
     this.exit = new Promise((r) => (this.#resolveExit = r));
-    // (another process's SIGPIPE does nothing to it: node ignores it)
-    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => signum === SIGPIPE });
+    // (another process's signal: to its handler, as kill() gives it; SIGPIPE does nothing to it: node ignores it)
+    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE });
     void this.#start({ ...DEFAULT_ENV, ...o.env, ...req.env }, cwd);
   }
 
@@ -2988,10 +2993,19 @@ class HostProcess implements BackendProcess {
   async kill(signal: Signal = "SIGTERM"): Promise<void> {
     if (this.#state === "done") return;
     if (this.#state === "guest" && this.#guest) return this.#guest.kill(signal);
-    // Worker processes take the default action of every signal: node's of SIGPIPE is to ignore
-    // it.
-    if ((signal as string) === "SIGPIPE") return;
+    // A signal its program has a handler for goes to the handler, which may end it or not (as natively); any other
+    // takes its default action, the end, but SIGPIPE, which node ignores.
+    if (this.#signal(SIGNAL_NUMBERS[signal] ?? 0) || (signal as string) === "SIGPIPE") return;
     this.#finish({ code: null, signal });
+  }
+
+  /** A signal to the program's handler, as a host process's child gets it: false when it has none for it (or no Worker yet). */
+  #signal(signum: number): boolean {
+    const w = this.#worker;
+    if (this.#state !== "running" || !w || w.dead || signum === SIGKILL || !w.handled?.has(signum)) return false;
+    markSignal(w.sigWord, signum);
+    w.w.postMessage({ type: "signal", signal: signum });
+    return true;
   }
 
   async resize(): Promise<void> {

@@ -196,6 +196,34 @@ fn host_connect_reaches_the_guests_localhost() {
     );
 }
 
+#[test]
+fn a_host_connection_idle_for_longer_than_the_offer_timeout_goes_on() {
+    let mut a = Agent::start();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    a.send(HostMsg::HostConnect { req: 8, port });
+    let via = match a.recv() {
+        GuestMsg::HostConnected {
+            req: 8,
+            errno: 0,
+            port,
+        } => port,
+        m => panic!("expected HostConnected, got {m:?}"),
+    };
+    let (mut inside, _) = server.accept().unwrap();
+    inside.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut gw = TcpStream::connect(("127.0.0.1", via)).unwrap();
+    gw.set_read_timeout(Some(TIMEOUT)).unwrap();
+    gw.write_all(b"one").unwrap();
+    assert_eq!(read_n(&mut inside, 3), b"one");
+    // Idle past the offer's 10 s (an inspector paused at a breakpoint), then both ways again.
+    thread::sleep(Duration::from_secs(12));
+    gw.write_all(b"two").unwrap();
+    assert_eq!(read_n(&mut inside, 3), b"two");
+    inside.write_all(b"three").unwrap();
+    assert_eq!(read_n(&mut gw, 5), b"three");
+}
+
 fn refused_on(port: u16) {
     let start = Instant::now();
     loop {
