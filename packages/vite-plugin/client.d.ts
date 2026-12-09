@@ -12,8 +12,11 @@ declare module "virtual:webpod" {
     /** The preview service worker (pod.net.expose), scope `base`. */
     serviceWorker: string;
   };
-  /** Images configured in the plugin, by name (`boot`: their boot snapshot, when built). */
-  export const images: Record<string, { imageUrl: string; manifestUrl: string; boot?: string }>;
+  /**
+   * Images configured in the plugin, by name (`boot`: their boot snapshot, when built; `bootVariants`: its variants of
+   * other guest RAMs, the image's `boot-<ram>/` directories).
+   */
+  export const images: Record<string, { imageUrl: string; manifestUrl: string; boot?: string; bootVariants?: string[] }>;
   /**
    * Options for `pod.net.expose(port, preview)`: the SDK's default preview origin, or with the plugin's
    * `previewOrigin` the relay of that preview origin; with `previewOrigin: false` (or an unreleased SDK, whose
@@ -37,9 +40,10 @@ declare module "virtual:webpod" {
     cmdline?: string;
     /**
      * A new pod resumes this boot snapshot (a `webpod-build snapshot` directory URL) instead of
-     * booting Linux. Default: the image's `boot`; `false` for none.
+     * booting Linux. Default: the image's `boot` and its variants (the SDK takes the one of `memory`, or on a phone or
+     * tablet the one of the least memory); several URLs: those variants; `false` for none.
      */
-    boot?: string | false;
+    boot?: string | string[] | false;
     /**
      * `"always"`: resume the boot snapshot on every boot, not only the pod's first, on the snapshot's data disk again
      * each time (what the guest changed outside `/workspace`, `$HOME` and `/tmp` is discarded). Default `"first"`.

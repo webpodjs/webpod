@@ -9,7 +9,7 @@
 // - `previewOrigin`: previews on an origin of their own (the SDK's preview relay), served next to
 //   the dev and preview servers and written apart from the build.
 import { createHmac } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { ServerOptions as HttpsOptions } from "node:https";
@@ -182,6 +182,8 @@ const PREVIEW_FILES = ["preview-relay.html", "preview-relay.js", "preview-servic
 interface Layout {
   /** Images that have a boot snapshot (`<dir>/boot/boot.json`, `webpod-build snapshot`). */
   bootSnapshots: string[];
+  /** The images' boot snapshot variants (boot-<ram>/ directories next to boot/). */
+  bootVariants: Record<string, string[]>;
   /** Host shares an image declares (build.json `shares`, `webpod-build build --share`): its FS Worker serves them. */
   shares: Record<string, string[]>;
   /** Tool packages an image's pods get launchers for (build.json `tools`, `webpod-build build --tools`). */
@@ -243,6 +245,16 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   const bootSnapshots = Object.entries(o.images ?? {})
     .filter(([, dir]) => existsSync(join(resolve(config.root, dir), "boot", "boot.json")))
     .map(([name]) => name);
+  // Its variants (webpod-images' boot-<ram>/: another guest RAM), which the SDK chooses among (a constrained device's).
+  const bootVariants: Record<string, string[]> = {};
+  for (const name of bootSnapshots) {
+    const dir = resolve(config.root, o.images![name]);
+    const variants = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^boot-[A-Za-z0-9._-]+$/.test(e.name) && existsSync(join(dir, e.name, "boot.json")))
+      .map((e) => e.name)
+      .sort();
+    if (variants.length) bootVariants[name] = variants;
+  }
   // build.json's shares: the 9P devices of the image's boot snapshot besides the workspace (webpod-home, webpod-tmp).
   // build.json's tools: wpm's launchers for its pods (bootPod's tools).
   const shares: Record<string, string[]> = {}, tools: Record<string, unknown[]> = {};
@@ -257,6 +269,7 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   }
   return {
     bootSnapshots,
+    bootVariants,
     shares,
     tools,
     root,
@@ -367,7 +380,7 @@ function writeExecutionOrigin(l: Layout, config: ResolvedConfig, images: boolean
   cpSync(sdk, join(out, "sdk"), { recursive: true, dereference: true, filter: (src) => !src.endsWith(".map") && !src.endsWith(".d.ts") });
   for (const [m, dir] of l.mounts) {
     if (!images && m.startsWith("images/")) continue;
-    const filter = (src: string) => !(/[\\/]boot[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
+    const filter = (src: string) => !(/[\\/]boot(-[^\\/]+)?[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
     if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
   }
   for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(out, p), { dereference: true });
@@ -510,6 +523,7 @@ function client(l: Layout): string {
         imageUrl: `${l.prefix}images/${n}/root.erofs`,
         manifestUrl: `${l.prefix}images/${n}/root.erofs.wpim`,
         ...(l.bootSnapshots.includes(n) ? { boot: `${l.prefix}images/${n}/boot/` } : {}),
+        ...(l.bootVariants[n] ? { bootVariants: l.bootVariants[n].map((v) => `${l.prefix}images/${n}/${v}/`) } : {}),
         ...(l.shares[n] ? { shares: l.shares[n] } : {}),
         ...(l.tools[n] ? { tools: l.tools[n] } : {}),
       },
@@ -616,7 +630,8 @@ export async function bootPod(options = {}) {
   };
   // A new pod of an image with a boot snapshot resumes it instead of booting Linux (the SDK boots
   // cold if anything does not match: engine, memory, cmdline, devices, image).
-  const bootSnapshot = (options.boot ?? (image.boot && at(image.boot))) || undefined;
+  // The image's boot snapshot and its variants (the SDK chooses: the app's memory, a constrained device's).
+  const bootSnapshot = (options.boot ?? (image.boot && (image.bootVariants ? [image.boot, ...image.bootVariants].map(at) : at(image.boot)))) || undefined;
   const noNet = options.network === false || !urls.netWorker;
   // The image's tools (build.json): their launchers, downloaded on first use; options.tools replaces them.
   const tools = options.tools ?? image.tools;
@@ -737,7 +752,7 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
         if (!images && m.startsWith("images/")) continue;
         // A boot snapshot's raw RAM and data disk are sparse (GiBs once copied) and only a fallback
         // for their packs.
-        const filter = (src: string) => !(/[\\/]boot[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
+        const filter = (src: string) => !(/[\\/]boot(-[^\\/]+)?[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
         if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
       }
       for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(out, p), { dereference: true });

@@ -39,6 +39,8 @@ Pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 I
 
 > **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），Pod 首次启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
 >
+> 在手机与平板上，如果镜像提供了小内存的启动快照（webpod-images 的 `node-fast` 与 `node`：`boot-384m/`，guest 内存 384 MiB 而不是 1 GiB；guest 内存是 Pod 占用的大头，而这些设备上页面可用的内存很少），Pod 会使用它：SDK 在 `bootSnapshot` 的多个 URL 中选择，应用给出 `memory` 时选与之相同的那个。
+>
 > 仅限首次启动：之后的启动是冷启动，因为数据盘此后已被改动。设置 `bootSnapshotResume: "always"`（`bootPod` 的选项，或 `engine.bootSnapshotResume`）后每次启动都从快照恢复，每次都重新使用快照的数据盘：**容器在共享目录（`/workspace`、`$HOME`、`/tmp`）之外对根文件系统的改动会在每次启动时被丢弃**（`apk add`、`npm i -g`、其他位置的文件）。它要求工作区没有 `localPaths`（与宿主进程的要求相同）；有 `localPaths` 时 Pod 冷启动。
 
 下载方式请参阅 [docs/quickstart.md](quickstart.md) 以及 [docs/deploy.md](deploy.md) 的“Release assets”一节。
