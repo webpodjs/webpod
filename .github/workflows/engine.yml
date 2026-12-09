@@ -36,7 +36,8 @@ jobs:
         run: |
           npm install
           (cd packages/abi && npx tsc -p .)
-          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i playwright@1 && npx playwright install --with-deps chromium
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i playwright@1
+          npx playwright install --with-deps chromium || { sleep 10; npx playwright install --with-deps chromium; }
           cp "$GITHUB_WORKSPACE/engines/qemu-wasm/demo/boot-test.mjs" /tmp/pw/
           cd "$GITHUB_WORKSPACE"
           node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist --mount /abi=packages/abi/dist &
