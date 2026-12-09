@@ -15,15 +15,16 @@ use webpod_fs::image::{Manifest, hash_chunk};
 const USAGE: &str = "usage:
   webpod-build build <source> -o OUT_DIR [--platform os/arch] [--creds user:pass]
                      [--chunk-size BYTES] [--compress lz4|lz4hc|...] [--add DIR]...
-                     [--mkfs PATH] [--keep-tar] [--share webpod-home|webpod-tmp]...
+                     [--mkfs PATH] [--keep-tar] [--share webpod-home|webpod-tmp|webpod-trees]...
                      [--env KEY=VALUE]... [--tools FILE]
       Build a webpod image from an OCI image. <source> is a registry reference
       (alpine:3.20, ghcr.io/org/img@sha256:...), oci:DIR (OCI image layout) or
       docker-archive:FILE (docker save). Writes OUT_DIR/root.erofs, root.erofs.wpim,
       image.json and build.json. --add puts a host directory on top of the image
-      (root-owned). --share declares a host share (build.json \"shares\"): its pods attach
+      (root-owned). --share declares a share (build.json \"shares\"): its pods attach
       that 9P device after the workspace's and its boot snapshot has it (host processes'
-      $HOME and /tmp with hostExec). --env sets a variable of the image's environment
+      $HOME and /tmp with hostExec; webpod-trees: host processes' read-only trees for
+      the guest). --env sets a variable of the image's environment
       (image.json, over its OCI config's). --tools FILE (a JSON list of { name, version,
       integrity, commands }) is build.json \"tools\": tool packages its pods get wpm's launchers
       for, downloaded on first use. Needs mkfs.erofs (erofs-utils >= 1.7). Registry

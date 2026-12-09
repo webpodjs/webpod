@@ -162,9 +162,10 @@ pub fn set_env(image_json: &mut Value, env: &[(String, String)]) {
     }
 }
 
-/// The host shares an image may declare: host processes' `$HOME` and
-/// `/tmp`, served by the FS Worker (`init.shares`) and mounted in the guest with `hostExec` only.
-pub const HOST_SHARES: [&str; 2] = ["webpod-home", "webpod-tmp"];
+/// The shares an image may declare, served by the FS Worker (`init.shares`): host processes' `$HOME` and
+/// `/tmp`, mounted in the guest with `hostExec` only, and the read-only trees of host processes
+/// (`webpod-trees`), mounted in the guest once there is a tree for it.
+pub const HOST_SHARES: [&str; 3] = ["webpod-home", "webpod-tmp", "webpod-trees"];
 
 /// A tar layer from a host directory: sorted walk, root ownership, `mtime` for everything.
 pub fn dir_layer(dir: &Path, mtime: u64) -> Result<Vec<u8>> {
