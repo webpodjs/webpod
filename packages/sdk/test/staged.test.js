@@ -139,6 +139,105 @@ test("waitFor: host, disposed while the guest boots: what waits rejects with DIS
   await assert.rejects(echo, (e) => e.code === "DISPOSED");
 });
 
+/** The page side of the mock FS Worker's workspace port, with a watch that records what it was asked. */
+function watchingWorkspaceFs(watches) {
+  return (port, opts) => ({
+    ...stubWorkspaceFs(port, opts),
+    watch: async (path, listener, options) => {
+      watches.push({ path, recursive: options?.recursive === true });
+      queueMicrotask(() => listener([{ type: "create", path: `${path}/new` }]));
+      return { close: async () => {} };
+    },
+  });
+}
+
+test("waitFor: workspace: pod.fs on the workspace (watch too) at once; the net Worker started once the FS Worker opened; processes, pod.net and hostExec wait for the host stage", { skip }, async () => {
+  const mountPoint = `/tmp/webpod-staged-ws3-${process.pid}`;
+  mkdirSync(mountPoint, { recursive: true });
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  // (the order of the FS Worker's open and the net Worker's start: the start once the FS Worker is open, whose
+  // downloads the net Worker's would share)
+  const order = [];
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "s3", workspace: { mountPoint } }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog }).then((a) => (order.push("fs opened"), a));
+  const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", { startMs: 400 }), onLog });
+  const start = net.start;
+  net.start = (...a) => (order.push("net start"), start(...a));
+  const watches = [];
+  const pod = await Pod.boot({ waitFor: "workspace", executionOrigin: false, hostExec: { node: true, workerUrl: "host-exec.js" }, engine: engine({ fs, net, onLog, createWorkspaceFs: watchingWorkspaceFs(watches), createWorker: nodeWorker({ channelsMs: 300 }) }) });
+  try {
+    assert.deepEqual(order, ["fs opened", "net start"]);
+    assert.equal(await settledIn(pod.ready.workspace, 0), "resolved");
+    assert.equal(await settledIn(pod.ready.host, 0), "pending");
+    assert.equal(pod.hostExec.status.node, "starting");
+    assert.equal(pod.guestState, "booting");
+    // The workspace: the FS Worker's, now; a recursive watch there too.
+    assert.equal((await pod.fs.stat(`${mountPoint}/x`)).size, 42);
+    const seen = [];
+    await pod.fs.watch(mountPoint, (events) => seen.push(...events), { recursive: true });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(watches, [{ path: mountPoint, recursive: true }]);
+    assert.deepEqual(seen.map((e) => e.path), [`${mountPoint}/new`]);
+    // A process and a connection: once the host stage is done (the process then routed: the guest here).
+    const echo = pod.exec("echo", ["early"]);
+    const p = pod.spawn("true");
+    assert.equal(p.runner, undefined);
+    const conn = pod.net.connect(8080);
+    echo.catch(() => {});
+    conn.catch(() => {});
+    assert.equal(await settledIn(conn, 100), "pending");
+    await pod.ready.host;
+    // (the controller's status: no cross-origin isolation in node)
+    assert.equal(pod.hostExec.status.node, "unavailable");
+    assert.ok((await conn).readable);
+    assert.equal((await echo).stdout, "early\n");
+    assert.equal(p.runner, "guest");
+    await p.exit;
+    const events = pod.backend.timeline.map((e) => e.event);
+    assert.ok(events.indexOf("workspace ready") < events.indexOf("host ready") && events.indexOf("host ready") < events.indexOf("guest ready"), JSON.stringify(events));
+  } finally {
+    await pod.dispose();
+    rmSync(mountPoint, { recursive: true, force: true });
+  }
+});
+
+test("waitFor: workspace, the net Worker does not start: ready.host rejects, so do waiting processes and connections (and the guest); the workspace goes on", { skip }, async () => {
+  const mountPoint = `/tmp/webpod-staged-ws4-${process.pid}`;
+  mkdirSync(mountPoint, { recursive: true });
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "s4", workspace: { mountPoint } }, { createWorker: deviceWorker("mock-fs-worker.mjs") });
+  const net = () => netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", { failStart: true }) });
+  const pod = await Pod.boot({ waitFor: "workspace", executionOrigin: false, hostExec: { node: true, workerUrl: "host-exec.js" }, engine: engine({ fs, net: net(), createWorkspaceFs: stubWorkspaceFs, createWorker: nodeWorker() }) });
+  try {
+    const echo = pod.exec("echo", ["never"]);
+    const conn = pod.net.connect(8080);
+    echo.catch(() => {});
+    conn.catch(() => {});
+    const refused = (e) => e instanceof WebPodError && /mock net Worker refused to start/.test(e.message);
+    await assert.rejects(pod.ready.host, refused);
+    await assert.rejects(echo, refused);
+    await assert.rejects(conn, (e) => /mock net Worker refused to start/.test(e.message));
+    assert.equal(pod.hostExec.status.node, "unavailable");
+    assert.match(pod.hostExec.status.reason, /mock net Worker refused to start/);
+    await assert.rejects(pod.ready.guest);
+    assert.equal((await pod.fs.stat(`${mountPoint}/y`)).size, 42);
+  } finally {
+    await pod.dispose();
+  }
+  // waitFor: host: the boot itself rejects.
+  await assert.rejects(Pod.boot({ waitFor: "host", engine: engine({ fs, net: net(), createWorkspaceFs: stubWorkspaceFs, createWorker: nodeWorker() }) }), (e) => /mock net Worker refused to start/.test(e.message));
+  rmSync(mountPoint, { recursive: true, force: true });
+});
+
+test("waitFor: workspace, disposed during the host stage: what waits rejects with DISPOSED", { skip }, async () => {
+  const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", { startMs: 500 }) });
+  const pod = await Pod.boot({ waitFor: "workspace", engine: engine({ net, createWorker: nodeWorker() }) });
+  const echo = pod.exec("echo", ["never"]);
+  echo.catch(() => {});
+  await pod.dispose();
+  await assert.rejects(pod.ready.host, (e) => e.code === "DISPOSED");
+  await assert.rejects(echo, (e) => e.code === "DISPOSED");
+});
+
 test("waitFor: anything else is EINVAL", async () => {
   await assert.rejects(Pod.boot({ waitFor: "soon", engine: engine() }), (e) => e.code === "EINVAL" && /waitFor/.test(e.message));
 });

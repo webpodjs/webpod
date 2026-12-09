@@ -230,7 +230,8 @@ export interface HostExecOptions {
 export type HostRunner = "guest" | "host";
 
 export interface HostExecStatus {
-  node: "on" | "off" | "unavailable";
+  /** `"starting"`: the boot's host stage is not done (`waitFor: "workspace"`): processes wait for it. */
+  node: "on" | "off" | "unavailable" | "starting";
   /** Why `node` is "unavailable". */
   reason?: string;
   runners: "node"[];
@@ -303,10 +304,13 @@ export interface HostMemReport {
 
 /** What a Pod drives: the controller itself, or its proxy for a pod in an execution origin. */
 export interface HostExecSide extends PodHostExec {
-  /** Starts `req` as a host process here, or null (the backend runs it: the guest, or the execution origin). */
-  spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null;
-  /** Where the backend will run `req` when `spawn` returned null (default "guest"). */
-  runnerOf?(req: BackendSpawnRequest): HostRunner;
+  /**
+   * Starts `req` as a host process here, or null (the backend runs it: the guest, or the execution origin). Before the
+   * host stage is done (`waitFor: "workspace"`), one that waits for it, its `runner` once routed.
+   */
+  spawn(req: BackendSpawnRequest): BackendProcess | null;
+  /** Where the backend will run `req` when `spawn` returned null (default "guest"; undefined: not known yet). */
+  runnerOf?(req: BackendSpawnRequest): HostRunner | undefined;
   /** The listening ports of the host processes it runs (`pod.net.on("listen")`). */
   readonly listens?: PodListens;
   dispose(): Promise<void>;

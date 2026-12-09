@@ -451,6 +451,8 @@ export interface StagedEngineBackend extends Omit<EngineBackend, "bootedFrom" | 
   onGuest(listener: () => unknown): () => void;
   /** The pod CA certificate of the net Worker, before the guest has it installed ("" without one). */
   readonly podCa: Promise<string>;
+  /** The host stage: the net Worker started (resolved already unless the boot asked for the workspace first). */
+  readonly hostStage: Promise<void>;
   /** How the guest booted; null until it is up. */
   readonly bootedFrom: "cold" | "snapshot" | null;
 }
@@ -471,10 +473,11 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
 const EARLY_CHANGES = 10000;
 
 /**
- * The devices stage, then the engine stage in the background (docs/design/staged-boot.md): resolves once the FS
- * Worker, the net Worker and the workspace serve, with a backend whose guest parts arrive at `guest`.
+ * The workspace and host stages, then the engine stage in the background (docs/design/staged-boot.md): resolves once
+ * the FS Worker, the net Worker and the workspace serve (`workspaceFirst`: once the FS Worker and the workspace do,
+ * the net Worker's start at `hostStage`), with a backend whose guest parts arrive at `guest`.
  */
-export async function startEngineBackend(config: PodConfig, engineOptions: EngineOptions): Promise<StagedEngineBackend> {
+export async function startEngineBackend(config: PodConfig, engineOptions: EngineOptions, stages: { workspaceFirst?: boolean } = {}): Promise<StagedEngineBackend> {
   let options: BootEngineOptions = engineOptions;
   if (options.bootSnapshotResume !== undefined && options.bootSnapshotResume !== "first" && options.bootSnapshotResume !== "always") {
     throw new WebPodError("EINVAL", `engine.bootSnapshotResume: "first" or "always", not ${String(options.bootSnapshotResume)}`);
@@ -493,9 +496,13 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   // The FS Worker opens its volumes while boot.json loads; the engine waits for it (its machine).
   const opening = typeof options.fs === "function" ? options.fs() : undefined;
   opening?.catch(() => {}); // reported below
-  // The net Worker's stack starts meanwhile too (host sockets, the CA): the pod's from now on.
-  const netStarted = options.net?.start?.(noGuest ? { guest: false } : undefined);
+  // The net Worker's stack starts meanwhile too (host sockets, the CA): the pod's from now on. With the workspace first,
+  // once the FS Worker is open: their downloads would share the network, and the workspace come no earlier.
+  let startNet: (() => void) | undefined;
+  const net = options.net;
+  const netStarted = net?.start ? new Promise<void>((resolve, reject) => (startNet = () => net.start!(noGuest ? { guest: false } : undefined).then(resolve, reject))) : undefined;
   netStarted?.catch(() => {}); // reported below
+  if (!stages.workspaceFirst) startNet?.();
   const chosen = bootUrls.length ? await chooseBootSnapshot(bootUrls, config, options.onLog) : undefined;
   const bootUrl = chosen?.url;
   const published = chosen?.boot;
@@ -517,7 +524,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   let fs: FsWorkerAttachment | undefined;
   try {
     fs = typeof options.fs === "function" ? await opening : options.fs;
-    await netStarted;
+    if (!stages.workspaceFirst) await netStarted;
   } catch (e) {
     void prepared?.then((p) => p.terminate(), () => {});
     void opening?.then((a) => a.release?.() ?? a.worker.stop(), () => {});
@@ -612,6 +619,15 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   }
   const podFs = createFsRouter(noGuest ? noGuestRoot(Object.keys(mounts)) : deferredFs(() => withGuest().then((a) => a.fs)), mounts);
   const hostShares = options.hostShares === true ? (fs?.hostShares ?? []) : [];
+  mark("workspace ready");
+  // The host stage: the net Worker's (at once, unless the workspace came first).
+  if (stages.workspaceFirst) startNet?.();
+  const hostStage = (async () => {
+    await netStarted;
+    mark("host ready");
+  })();
+  hostStage.catch(() => {});
+  if (!stages.workspaceFirst) await hostStage;
   const podCa = (async () => ((await options.net?.caCertificate?.()) || ""))();
   podCa.catch(() => {});
 
@@ -638,8 +654,6 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     consoleTo.writable = channel.writable;
     void channel.readable.pipeTo(consoleOut.writable, { preventClose: true, preventAbort: true, preventCancel: true }).catch(() => {});
   };
-
-  mark("host ready");
 
   // The engine stage, in the background (none in a host-only pod).
   const engineStage = (async (): Promise<GuestUp> => {
@@ -925,7 +939,20 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     get timeline() {
       return timeline.events;
     },
-    net: options.net?.openPort ? { openPort: (port) => options.net!.openPort!(port) } : null,
+    // (before the host stage is done, a connection waits for the net Worker, and fails with what failed it)
+    net: options.net?.openPort
+      ? {
+          openPort: (port) =>
+            void hostStage.then(
+              () => options.net!.openPort!(port),
+              (e) => {
+                port.postMessage({ t: "error", message: String((e as Error)?.message ?? e) });
+                port.close();
+              },
+            ),
+        }
+      : null,
+    hostStage,
     async dispose() {
       if (disposed) return;
       disposed = true;
@@ -1097,7 +1124,7 @@ function deferredFs(get: () => Promise<PodFs>): PodFs {
  * A process that starts once `started` resolves (a guest one, before the guest is up): its pid, output and exit
  * come from it then; what is written to its stdin meanwhile waits; a kill before it started is sent once it has.
  */
-function deferredProcess(started: Promise<BackendProcess>): BackendProcess {
+export function deferredProcess(started: Promise<BackendProcess>): BackendProcess {
   const stdin = new TransformStream<Uint8Array, Uint8Array>();
   const stdout = new TransformStream<Uint8Array, Uint8Array>();
   const stderr = new TransformStream<Uint8Array, Uint8Array>();

@@ -70,8 +70,11 @@ declare module "virtual:webpod" {
      * `"https://exec.example.net/webpod/v0.4.1/sdk/exec-frame.html"`), chosen at run time. Default: the plugin's.
      */
     executionOrigin?: false | string;
-    /** Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on (`pod.ready.guest`). Default `"guest"`. */
-    waitFor?: "host" | "guest";
+    /**
+     * Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on
+     * (`pod.ready.guest`); `"workspace"` once the workspace is, host processes starting on (`pod.ready.host`). Default `"guest"`.
+     */
+    waitFor?: "workspace" | "host" | "guest";
     /** Pod.boot's `ephemeral`: nothing of the pod is kept (its data disk, workspace and $HOME in memory); `id` names no storage then. */
     ephemeral?: boolean | { maxBytes?: number; cache?: boolean };
   }

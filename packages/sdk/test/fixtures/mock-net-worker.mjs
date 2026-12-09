@@ -16,6 +16,9 @@ const startStack = (msg) => {
 
 parentPort.on("message", async (msg) => {
   if (msg.type === "start") {
+    // (workerData.startMs: a slow start, as a download on a slow network; failStart: one that fails)
+    if (workerData?.startMs) await new Promise((r) => setTimeout(r, workerData.startMs));
+    if (workerData?.failStart) return post({ type: "error", message: "start: mock net Worker refused to start" });
     startStack(msg);
     post({ type: "log", level: "info", text: `net start guest=${msg.guest ?? true}` });
     post({ type: "started", version: "0.0.0" });

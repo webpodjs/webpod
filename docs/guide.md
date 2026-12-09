@@ -122,6 +122,17 @@ await pod.ready.guest; // the guest is up: pod.guestState is "ready"
 
 Until the guest is up, what needs it waits for it: `pod.fs` outside the workspace, processes that run in the guest (any command but node, npm and npx, and a wpm tool's, which the image's listing of its `PATH` routes to the host: [host-exec.md](host-exec.md), "Before the guest is up"; a `pty`), snapshots. A connection to a port only the guest could serve is refused (`ECONNREFUSED`). If the guest does not come up, `pod.ready.guest` rejects with the error `Pod.boot` would have rejected with, `pod.guestState` is `"failed"`, every call that needs the guest rejects with the same error, and the workspace and host processes go on until `pod.dispose()`. A waiting call has no timeout of its own: race `pod.ready.guest` against one if you need it. Details: [design/staged-boot.md](design/staged-boot.md).
 
+**The workspace first** (`waitFor: "workspace"`): `Pod.boot` resolves once the FS Worker serves the workspace (and `$HOME` and `/tmp`, when it serves them), before the net Worker and host processes. On a slow network the editor's file tree then shows up sooner, because the net Worker's download no longer shares the link with the FS Worker's: about 1.4 s sooner at 10 Mbit/s and 6 s sooner at 2 Mbit/s, while host processes come about as late as with `"host"`. `pod.fs` on the workspace works at once, `watch` included. Processes, `pod.net` and `pod.tools` wait for `pod.ready.host`, and `pod.hostExec.status.node` is `"starting"` until then. A process spawned meanwhile starts once the host stage is done; its `runner` is `undefined` until then.
+
+```js
+const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "workspace" });
+await pod.fs.readdir("/workspace"); // now
+pod.hostExec.status.node; // "starting"
+await pod.ready.host; // host processes, pod.net: as after waitFor "host"
+```
+
+If the host stage fails (the net Worker does not start), `pod.ready.host` rejects with its error. So do the processes and connections waiting for it, and `pod.ready.guest`. The workspace goes on, so an app can say "terminal unavailable" and keep its editor. An execution origin from before 0.5 cannot boot this way: `Pod.boot` rejects at once with `UNSUPPORTED` (its message starts `UNSUPPORTED: waitFor "workspace":`), and `waitFor: "host"` boots there.
+
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
 ---

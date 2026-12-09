@@ -25,7 +25,7 @@ Cross-Origin-Embedder-Policy: require-corp
 
 在控制台中检查：`crossOriginIsolated === true`。
 
-请通过 **HTTP/2 或 HTTP/3** 提供这些资源，并使用会按优先级调度响应的服务器（Cloudflare 以及大多数 CDN 都会）：pod 的客户机下载（引擎、镜像、启动快照）以低优先级进行，宿主进程的文件（node 的库、npm 的树、node Worker 的脚本）以高优先级进行。这样在慢速网络上宿主进程会先启动，而客户机就绪的时间与之前相同（Chromium，10 Mbit/s：第一个宿主进程在启动后 11 秒运行，此前为 37–41 秒）。在 HTTP/1.1 上，优先级的作用很小。
+请通过 **HTTP/2 或 HTTP/3** 提供这些资源，并使用会按优先级调度响应的服务器（Cloudflare 以及大多数 CDN 都会）：pod 的客户机下载（引擎、镜像、启动快照）以低优先级进行，宿主进程的文件（node 的库、npm 的树、node Worker 的脚本）以高优先级进行。这样在慢速网络上宿主进程会先启动，而客户机就绪的时间与之前相同（Chromium，10 Mbit/s：第一个宿主进程在启动后 11 秒运行，此前为 37–41 秒）。在 HTTP/1.1 上，优先级的作用很小。自建的服务器只有在其套接字中待发送的数据很少时才能按优先级调度：请把 `TCP_NOTSENT_LOWAT` 设得较低（Linux 上 `net.ipv4.tcp_notsent_lowat = 16384`，Cloudflare 就是这样设置的）。否则已经排进套接字的低优先级数据会先发出：在 2 Mbit/s 的链路上，FS Worker 的 21 KB 镜像清单在引擎的数据之后等了 11 秒。
 
 **两个大文件带有 gzip 副本**（自 0.5 起），首次打开时会改为获取它们：引擎的客户机包（`engine/webpod-guest.data.gz`：22.2 MB 中的 5.9 MB，位于引擎的 dist 中，并在其 `engine-manifest.json` 中列为 `dataGzip`），以及宿主进程使用的 npm 只读树（`host-exec/tree.bin.gz`：17.1 MB 中的 4.0 MB）。CDN 会压缩文本，但不压缩 `application/octet-stream`，因此在浏览器支持 `DecompressionStream` 时，引擎和 SDK 会获取这些副本并边下载边解码（只读树直接解码进它的 `SharedArrayBuffer`）。请按原样提供它们，使用 `application/octet-stream`（或 `application/gzip`），**不要带 `Content-Encoding`**：浏览器解码后交出的副本不会被采用，文件本身会被重新获取。没有副本时会直接获取文件本身（只读树在其副本返回 404 之后）。`vite build` 会随 `hostExec.tree` 写出只读树的副本；以其他方式提供 host-exec 时，可用 `gzip -9 -k tree.bin` 生成，或使用 vite 插件的 `gzipCopy`，后者还会把只读树的大小写进 gzip 头，页面因此无需多一次复制即可解码。在 10 Mbit/s 下（HTTP/1.1，Chromium），首次打开一个带宿主进程的 `node-fast` Pod 下载了 64.2 MB（原为 93.5 MB），第一个宿主进程在 49 s 时运行（原为 71 s），客户机在 53 s 时就绪（原为 76 s）。
 

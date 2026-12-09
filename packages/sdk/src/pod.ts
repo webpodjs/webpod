@@ -135,6 +135,7 @@ function randomId(): string {
 }
 import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
+import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
 import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
@@ -277,7 +278,7 @@ function bytesOption(name: string, value: unknown): number {
  * What pod.spawn returns for a backend's process: its output is taken from the backend's streams at once while
  * nothing reads them, the last `limit` bytes of each kept, and at the reader's pace once something does.
  */
-function podProcess(proc: BackendProcess, runner: "guest" | "host", stdin: WritableStream<Uint8Array>, limit: number, command: string): PodProcess {
+function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undefined, stdin: WritableStream<Uint8Array>, limit: number, command: string): PodProcess {
   let warned = false;
   const onDrop = () => {
     if (warned) return;
@@ -317,7 +318,9 @@ function podProcess(proc: BackendProcess, runner: "guest" | "host", stdin: Writa
     },
     kill: (signal) => proc.kill(signal),
     resize: (size) => proc.resize(size),
-    runner: proc.runner ?? runner,
+    get runner() {
+      return proc.runner ?? runner();
+    },
   };
 }
 
@@ -372,11 +375,12 @@ export class Pod {
   /** Identifies this pod in preview URLs. */
   readonly id = randomId();
   /**
-   * The boot's stages (docs/design/staged-boot.md): `host` (the workspace, host processes, their ports), `guest` (the
-   * guest is up: everything). Both resolved after a boot with `waitFor: "guest"` (the default); after `"host"`,
-   * `guest` resolves later, or rejects with why the guest did not come up (the pod has a handler of its own for it).
+   * The boot's stages (docs/design/staged-boot.md): `workspace` (the workspace and the host shares in `pod.fs`), `host`
+   * (host processes, their ports, `pod.net`), `guest` (the guest is up: everything). All resolved after a boot with
+   * `waitFor: "guest"` (the default); after `"host"`, `guest` resolves later, after `"workspace"` `host` too, or they
+   * reject with why that stage did not come up (the pod has handlers of its own for them).
    */
-  readonly ready: { readonly host: Promise<void>; readonly guest: Promise<void> };
+  readonly ready: { readonly workspace: Promise<void>; readonly host: Promise<void>; readonly guest: Promise<void> };
   #backend: PodBackend;
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
@@ -422,7 +426,9 @@ export class Pod {
     this.fs = this.#guardFs(backend.fs);
     const guest = backend.guest ?? Promise.resolve();
     guest.catch(() => {});
-    this.ready = { host: Promise.resolve(), guest };
+    const host = Promise.all([backend.hostStage, hostExec instanceof PendingHostExec ? hostExec.up : null]).then(() => {});
+    host.catch(() => {});
+    this.ready = { workspace: Promise.resolve(), host, guest };
     this.#listens = new ListenTable(() => [this.#hostExec.listens, this.#backend.listens].filter((s): s is PodListens => !!s));
     this.net = {
       on: (event, listener) => (this.#disposed ? () => {} : this.#listens.on(event, listener)),
@@ -482,7 +488,7 @@ export class Pod {
   }
 
   static async #boot(options: BootOptions): Promise<Pod> {
-    if (options.waitFor !== undefined && options.waitFor !== "host" && options.waitFor !== "guest") throw new WebPodError("EINVAL", `waitFor: "host" or "guest", not ${String(options.waitFor)}`);
+    if (options.waitFor !== undefined && options.waitFor !== "workspace" && options.waitFor !== "host" && options.waitFor !== "guest") throw new WebPodError("EINVAL", `waitFor: "workspace", "host" or "guest", not ${String(options.waitFor)}`);
     const outputBuffer = options.outputBuffer === undefined ? DEFAULT_OUTPUT_BUFFER : bytesOption("outputBuffer", options.outputBuffer);
     checkHostOnly(options);
     // Host processes run in an execution origin unless the app says where (false: this page).
@@ -517,7 +523,7 @@ export class Pod {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
       else if (options.engine) {
         // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
-        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine, ephemeral ? { ephemeral } : undefined), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) });
+        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine, ephemeral ? { ephemeral } : undefined), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) }, { workspaceFirst: options.waitFor === "workspace" });
         // A factory or an attachment of the app's: its init has to say so.
         if (ephemeral && (backend as StagedEngineBackend).storage?.pod !== true) {
           await backend.dispose().catch(() => {});
@@ -530,15 +536,25 @@ export class Pod {
       throw e;
     }
     backend = withRelease(backend, release);
-    let hostExec: HostExecController;
-    try {
-      hostExec = await HostExecController.create(backend, options.hostExec);
-    } catch (e) {
-      await backend.dispose().catch(() => {});
-      throw e;
+    // The host stage: the net Worker (the backend's), then the controller of host processes.
+    const staged = backend;
+    const hostUp = (async () => {
+      await staged.hostStage;
+      return HostExecController.create(staged, options.hostExec);
+    })();
+    let hostExec: HostExecSide;
+    if (options.waitFor === "workspace") hostExec = new PendingHostExec(hostUp, { node: options.hostExec?.node === true, backend });
+    else {
+      try {
+        hostExec = await hostUp;
+      } catch (e) {
+        await backend.dispose().catch(() => {});
+        throw e;
+      }
     }
-    // The devices stage is done: with waitFor "host" the pod is handed out now, the guest comes later.
-    if (options.waitFor !== "host" && backend.guest && backend.guestState !== "none") {
+    // The host stage is done (or, with waitFor "workspace", goes on): the pod is handed out now with "host", the guest
+    // comes later.
+    if (options.waitFor !== "host" && options.waitFor !== "workspace" && backend.guest && backend.guestState !== "none") {
       try {
         await backend.guest;
       } catch (e) {
@@ -623,7 +639,11 @@ export class Pod {
     const req = { command, args, cwd: options.cwd, env, pty, user: options.user };
     const host = this.#hostExec.spawn(req);
     const proc: BackendProcess = host ?? this.#backend.spawn(req);
-    const runner = host ? "host" : (this.#hostExec.runnerOf?.(req) ?? "guest");
+    // (one spawned before the host stage is done has its runner once it is routed)
+    const side = this.#hostExec;
+    const routed = host ? () => host.runner : side.runnerOf ? () => side.runnerOf!(req) : () => "guest" as const;
+    const first = routed();
+    const runner = first === undefined ? routed : () => first;
     if (options.stdin === undefined) return podProcess(proc, runner, proc.stdin, limit, command);
     toStream(options.stdin)
       .pipeTo(proc.stdin)

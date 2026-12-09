@@ -62,7 +62,7 @@ Privacy: the names go to the relay's operator and to the upstream resolver, whic
 
 ## Messages
 
-Host -> Worker:
+Host -> Worker (its wasm is fetched by the first of `start`, `attach` and `ca`: the SDK sends `start` once the FS Worker is open when the boot asks for the workspace first):
 
 ```ts
 { type: "start", network?: object /* workerNetworkConfig(NetworkOptions): no functions */, caKey?: string | null,

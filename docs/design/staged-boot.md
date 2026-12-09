@@ -1,19 +1,22 @@
 # Staged boot: the host side before the guest
 
-Status: implemented (0.4). Shares its boot split with host-only pods (no engine at all), which are the same devices stage without an engine stage.
+Status: implemented (0.4; the workspace stage first, `waitFor: "workspace"`, 0.5). Shares its boot split with host-only pods (no engine at all), which are the same workspace and host stages without an engine stage.
 
 A pod's boot today resolves once the guest is up: the FS Worker opens its volumes, the engine starts (or resumes a snapshot), the guest agent says hello, the CA is installed and the shares are mounted, and only then does `Pod.boot` start the host-exec controller and return. But host processes and the page's view of `/workspace` need none of the guest: they run on the FS Worker's 9P sessions and the net Worker's host sockets. An app that only needs those first (an editor's file tree, a Node extension host, a dev server under `hostExec`) waits for the guest for nothing.
 
-This page splits the boot in two stages, lets an app take the pod after the first, and says what each API does before the second is done.
+An editor's file tree needs even less: the FS Worker alone. The net Worker and host-exec's controller can come after it, and on a slow network they otherwise share the link with it (section 1, "The workspace first").
+
+This page splits the boot in three stages, lets an app take the pod after the first or the second, and says what each API does before the others are done.
 
 ## 1. Stages
 
 | Stage | What | Ends with (`timeline` mark) |
 |---|---|---|
-| devices | the FS Worker opens (or restores) its volumes: data disk, workspace, host shares; the net Worker starts its stack without a NIC; the page's workspace `PodFs` is opened on the FS Worker's port; the host-exec controller starts (its Worker pool boots, npm's tree and node's lib are fetched) | `host ready` |
+| workspace | the FS Worker opens (or restores) its volumes: data disk, workspace, host shares; the page's workspace `PodFs` (and the host shares' ones) are opened on the FS Worker's port | `workspace ready` |
+| host | the net Worker starts its stack without a NIC (with `waitFor: "workspace"`, once the FS Worker is open); the host-exec controller starts (its Worker pool boots, npm's tree and node's lib are fetched) | `host ready` |
 | engine | the engine is prepared (meanwhile, as now) and started; devices attach to it (the net Worker gets its rings, the FS Worker's volumes their virtqueues); the guest boots cold or resumes a snapshot; the agent says hello; the pod CA is installed, the shares are mounted, the agent's host-mode channels are handed to the controller | `agent hello` (as now), then `guest ready` |
 
-Both start at once: the engine is still prepared while the FS Worker opens, and nothing in the engine stage waits for more of the devices stage than it waits for now (the FS Worker's attachment). The devices stage costs nothing the boot did not already do, except the net Worker's stack being made before the engine's channels exist rather than at its attach.
+The workspace and host stages are 0.4's devices stage, split. Unless the boot asks for the workspace first they go together, and their two marks come at once. The engine is still prepared while the FS Worker opens, and nothing in the engine stage waits for more of the other two than it waits for now (the FS Worker's attachment; the net Worker's start, for its attach). The devices cost nothing the boot did not already do, except the net Worker's stack being made before the engine's channels exist rather than at its attach.
 
 What the split saves is the engine stage after the FS Worker is open: the engine's download and compile when not cached, the resume or cold boot of the guest, the agent's hello, the CA install and the mounts. Host-only work starts that much earlier.
 
@@ -23,6 +26,16 @@ Measured with `packages/e2e/tests/staged-boot.spec.ts` (headless Chromium 159 on
 
 **Fewer bytes** (0.5). The two largest files CDNs leave as they are (`application/octet-stream`) have gzip copies that the engine Worker and the controller fetch first where the browser has `DecompressionStream`, decoding them as they come: the guest package (`webpod-guest.data.gz`, 5.9 MB of 22.2; engine-manifest.json's `dataGzip`, `engines/qemu-wasm/gzip-data.sh`) and npm's tree (`tree.bin.gz`, 4.0 MB of 17.1; the vite plugin's `gzipCopy`, straight into the tree's SharedArrayBuffer: the gzip header carries its size, subfield `WP`). A copy that is missing, not gzip or broken leaves the file itself to be fetched. Measured through one 10 Mbit/s budget over HTTP/1.1 (a TCP proxy), the `node-fast` image's boot snapshot with `hostExec` and `waitFor: "host"`, a cold profile each run: Chromium fetched 64.2 MB instead of 93.5, `Pod.boot` resolved at 5.2–5.4 s as before (5.5–5.6), the first host process ran at 49 s instead of 71 s and the guest was up at 53 s instead of 76 s.
 
+**The workspace first** (0.5, `waitFor: "workspace"`). The FS Worker's files (its script and its 1.7 MB wasm) and the net Worker's (1.6 MB) used to download together, and `Pod.boot` resolved once both were in. With the workspace first, the net Worker's `start` is sent once the FS Worker is open. The net Worker fetches its wasm at its first message that needs it (`start`, `attach`, `ca`); its script still loads when it is made. The FS Worker then has the link to itself. Measured with nghttpx as above (TCP_NOTSENT_LOWAT 16 KiB, as a CDN that schedules by priority), Chromium, the pod in the page with a net Worker and `hostExec`, the base image's boot snapshot:
+
+| | 10 Mbit/s | 2 Mbit/s |
+|---|---|---|
+| `waitFor: "host"`: `Pod.boot` (the workspace and host processes) | 3.5 s | 14.8 s |
+| `waitFor: "workspace"`: `Pod.boot` (the workspace) | 2.1 s | 8.4 s |
+| `waitFor: "workspace"`: `ready.host` | 3.7 s | 16.2 s |
+
+Host processes come about as late as with `"host"` (the same bytes, one after the other). Making the net Worker itself later instead would not do: a Worker's script is loaded at low priority, behind the guest's downloads that began meanwhile (`ready.host` came at 28–30 s at 10 Mbit/s, and timed out at 2 Mbit/s).
+
 **Devices belong to the pod, not to the engine.** Today the engine's exit detaches every device Worker (`PodHost`'s `detachAll`). With staged boot the engine's end detaches only its rings: the FS Worker and the net Worker keep serving the page and the host processes until `pod.dispose()`. A guest that crashes (or never boots) leaves a pod whose host side still works (section 5).
 
 ## 2. API
@@ -31,13 +44,17 @@ Measured with `packages/e2e/tests/staged-boot.spec.ts` (headless Chromium 159 on
 const pod = await Pod.boot({ ...options, waitFor: "host" });
 // pod.fs on /workspace, host processes (pod.spawn("node", ...)), pod.net to host listeners: now
 await pod.ready.guest; // the guest is up: everything else
+
+const pod = await Pod.boot({ ...options, waitFor: "workspace" });
+// pod.fs on /workspace (and $HOME, /tmp when the FS Worker serves them): now
+await pod.ready.host; // host processes, pod.net
 ```
 
-- **`BootOptions.waitFor`**: `"guest"` (default: `Pod.boot` resolves once both stages are done, as in 0.3) or `"host"` (it resolves at `host ready`; the engine stage goes on). Rejections of `Pod.boot` are the devices stage's only with `"host"`; the engine stage's go to `pod.ready.guest`.
-- **`pod.ready`**: `{ host: Promise<void>; guest: Promise<void> }`, both resolved already after a `"guest"` boot. `ready.guest` rejects with the engine stage's error (the `WebPodError` a `"guest"` boot would have rejected with, its last step included). The SDK attaches a handler of its own, so an app that never awaits it gets no unhandled rejection.
+- **`BootOptions.waitFor`**: `"guest"` (default: `Pod.boot` resolves once every stage is done, as in 0.3), `"host"` (it resolves at `host ready`; the engine stage goes on) or `"workspace"` (0.5: it resolves at `workspace ready`; the host and engine stages go on, section 3, "Before the host stage"). Rejections of `Pod.boot` are the stages' it waited for only; the host stage's then go to `pod.ready.host`, the engine stage's to `pod.ready.guest`.
+- **`pod.ready`**: `{ workspace: Promise<void>; host: Promise<void>; guest: Promise<void> }`, all resolved already after a `"guest"` boot (`workspace` always is once `Pod.boot` resolved). `ready.host` rejects with the host stage's error (the net Worker's start, or the controller's), with the same handler of the SDK's as `ready.guest`. `ready.guest` rejects with the engine stage's error (the `WebPodError` a `"guest"` boot would have rejected with, its last step included). The SDK attaches a handler of its own, so an app that never awaits it gets no unhandled rejection.
 - **`pod.guestState`**: `"booting" | "ready" | "failed"` (`"none"` for a host-only pod), synchronously.
 - A backend that has no stages (`options.backend`, an agent backend) resolves both at once: `waitFor` makes no difference there.
-- **Execution origin**: the frame boots with the same `waitFor`, its boot reply comes at `host ready`, and a `guest` event (ready, or failed with the error) brings what the reply could not have yet (`agent`, `bootedFrom`, the timeline, `console` and `snapshots`). `EXEC_PROTOCOL` goes up by one (app and frame are the same SDK version).
+- **Execution origin**: the frame boots with the same `waitFor`, its boot reply comes at `host ready` (`"workspace"`: at `workspace ready`, with `hostState: "starting"` and `pod.hostExec`'s status `"starting"`), and a `guest` event (ready, or failed with the error) brings what the reply could not have yet (`agent`, `bootedFrom`, the timeline, `console` and `snapshots`). `EXEC_PROTOCOL` went up by one in 0.4 (app and frame are the same SDK version). With `"workspace"` a `host` event (ready, or failed with the error) settles the app's `ready.host`, after the `hostExecState` event of the controller's status; events that come before the boot's reply are kept for it. A frame of 0.5 or later lists `waitFor:workspace` in its ready message's `features`. The app refuses `"workspace"` with one that does not, before it boots: `UNSUPPORTED: waitFor "workspace": the execution origin <url> is of an SDK before 0.5, which boots to "host" at the earliest` (the app may boot with `"host"` instead).
 - `bootPod` of `virtual:webpod` and `<PodProvider>` pass `waitFor` through.
 
 ## 3. What works when
@@ -61,6 +78,15 @@ await pod.ready.guest; // the guest is up: everything else
 | `pod.snapshots.list` / `delete` / `export` / `import` | yes (the FS Worker) | |
 | `pod.backend.snapshotMemory` | | waits |
 | `pod.on("agent-restart")` | subscribes | events once the agent is up |
+
+**Before the host stage** (`waitFor: "workspace"`), what the table's "devices stage" column says works needs the host stage too, but for the FS Worker's part:
+- `pod.fs` on the workspace and on the host shares the FS Worker serves, `watch` included, works at once. `pod.snapshots.list`, `delete`, `export` and `import` work too.
+- `pod.spawn` and `pod.exec` return the process at once. It starts once the host stage is done, routed then as above (a host process, or the guest's, which waits for it). Its `runner` is `undefined` until then. What is written to its `stdin` meanwhile waits.
+- `pod.hostExec.status.node` is `"starting"` (with `hostExec.node`), then the controller's. `enabled` set meanwhile is applied to it, `addTree` waits for it, and `on("fallback")` subscribes at once.
+- `pod.net.expose`, `connect` and `fetch` wait for the net Worker: a connection opened meanwhile is handed to it once it started. `pod.net.on("listen")` gets the host processes' listens from then on.
+- `pod.tools` waits (it runs commands).
+
+If the host stage fails, all of these reject with its error, and so does `ready.guest` (the engine needs the net Worker). The workspace goes on.
 
 **Waiting rather than failing**: a call that needs the guest gets the result it would have got after a `"guest"` boot, only later; an app that would rather not wait reads `pod.guestState`, or races `pod.ready.guest` against a timeout of its own. A waiting call keeps no timeout of its own: the engine stage has its timeouts (`engineTimeoutMs`, `bootTimeoutMs`, `downloadStallMs`), and when it fails every waiting call rejects with its error.
 
@@ -87,7 +113,7 @@ The controller starts in the devices stage with what it needs from there (`hostS
 ## 6. Tabs (`shareTabs`)
 
 - The tab that holds the workspace: as above.
-- Another tab: its FS Worker forwards to the holder, so `pod.fs` on the workspace works in its devices stage too (the most an editor's second tab needs first). Host processes are unavailable there until it takes the workspace over, as now; a takeover during its devices stage starts them as now.
+- Another tab: its FS Worker forwards to the holder, so `pod.fs` on the workspace works in its workspace stage too (the most an editor's second tab needs first). Host processes are unavailable there until it takes the workspace over, as now; a takeover during its workspace or host stage starts them as now (the controller, when it starts, sees which tab holds the workspace).
 
 ## 7. Snapshots and fallbacks
 
@@ -97,22 +123,24 @@ The controller starts in the devices stage with what it needs from there (`hostS
 
 ## 8. Errors
 
-- The devices stage fails (the FS Worker cannot open its volumes, the net Worker does not start): `Pod.boot` rejects, whatever `waitFor`.
+- The workspace stage fails (the FS Worker cannot open its volumes): `Pod.boot` rejects, whatever `waitFor`.
+- The host stage fails (the net Worker does not start: its Worker does not load, or its `start` gets no reply in 30 s, the device Worker's timeout): `Pod.boot` rejects with `"host"` and `"guest"`; with `"workspace"` `pod.ready.host` rejects (`pod.hostExec.status.node` `"unavailable"`, its reason the error's), the calls that waited for it reject with the same error, and so does `pod.ready.guest`. `pod.fs` on the workspace goes on. `pod.dispose()` during the host stage disposes the controller once it comes; what waits rejects with `DISPOSED`.
 - The engine stage fails (download, engine, the agent's hello, the mounts), or the engine exits later: `pod.ready.guest` rejects (`pod.guestState` `"failed"`), every waiting and later call that needs the guest rejects with the same code and message, and the host side goes on: host processes keep running, `pod.fs` on the workspace keeps working. The app decides whether to `dispose()`. With `waitFor: "guest"` the boot rejects as now and the pod is disposed.
 - `pod.dispose()` during the engine stage stops it (an engine start in progress is stopped once it has started); waiting calls reject with `DISPOSED`.
 - The follow-up for the image's fallback table (section 5) is outside this change: it needs the image build to publish it.
 
 ## 9. Host-only pods
 
-A host-only pod (no engine) is the devices stage alone: the calls that need the guest reject at once with `UNSUPPORTED` instead of waiting (`pod.guestState` is `"none"`, `pod.ready.guest` rejects with `UNSUPPORTED`). The split (devices stage, deferred agent, `attachGuest`, the net Worker's start without a NIC) is shared code.
+A host-only pod (no engine) is the workspace and host stages alone (`waitFor: "workspace"` splits them as for any pod): the calls that need the guest reject at once with `UNSUPPORTED` instead of waiting (`pod.guestState` is `"none"`, `pod.ready.guest` rejects with `UNSUPPORTED`). The split (the workspace and host stages, deferred agent, `attachGuest`, the net Worker's start without a NIC) is shared code.
 
 ## 10. Implementation
 
-- `packages/net-worker/src/worker.js`: `start` (`network`, `caKey`, `guest`) makes the stack and runs the pump without rings; `attach` gives it the engine's rings (starting it first if it was not); `detach` takes them. `netWorker()` in `packages/sdk/src/host/devices.ts`: `start()` (the Worker is the pod's from then on: an engine's `detach` takes its rings only) and `release()`.
+- `packages/net-worker/src/worker.js`: `start` (`network`, `caKey`, `guest`) makes the stack and runs the pump without rings; `attach` gives it the engine's rings (starting it first if it was not); `detach` takes them. Its wasm is fetched by the first message that needs it (`start`, `attach`, `ca`). `netWorker()` in `packages/sdk/src/host/devices.ts`: `start()` (the Worker is the pod's from then on: an engine's `detach` takes its rings only) and `release()`.
 - `packages/fs-worker/src/worker.js`: `detach-engine` ends the engine's pumps. `fsWorker()`: `hold()` (the engine's detach of the last volume sends `detach-engine` instead of stopping the Worker) and `release()`.
-- `packages/sdk/src/host/backend.ts`: `startEngineBackend` runs the devices stage and returns a `StagedEngineBackend` (`guest`, `guestState`, `onGuest`, `podCa`) whose agent-backed members wait for the guest (a deferred `PodFs` under the router, deferred processes) and whose engine stage (`bootEngine`, its fallbacks) goes on in the background; `createEngineBackend` is `startEngineBackend` and its `guest`.
+- `packages/sdk/src/host/backend.ts`: `startEngineBackend` runs the workspace and host stages (`workspaceFirst`: it resolves at `workspace ready`, the net Worker's start sent then, `hostStage` its end; the backend's `net` sink hands connections over once it is done) and returns a `StagedEngineBackend` (`guest`, `guestState`, `onGuest`, `podCa`, `hostStage`) whose agent-backed members wait for the guest (a deferred `PodFs` under the router, deferred processes) and whose engine stage (`bootEngine`, its fallbacks) goes on in the background; `createEngineBackend` is `startEngineBackend` and its `guest`.
 - `packages/sdk/src/host/controller.ts` (`PodHost`): `PodHostOptions.timeline`, so that the engine's marks follow the devices stage's.
 - `packages/sdk/src/host-exec/controller.ts`: the controller starts without the guest's members and takes them in `onGuest` (pid_max, tables, CA, the listens' guest holds, the shim).
-- `packages/sdk/src/pod.ts`, `types.ts`: `waitFor`, `pod.ready`, `pod.guestState`; `PodBackend`'s optional `guestState`, `onGuest`, `guest`, `podCa`. `exec/client.ts`, `exec/frame.ts`: the boot reply's `guestState` and the `guest` event (`EXEC_PROTOCOL` 2). `vite-plugin`'s `bootPod` passes `waitFor`.
-- Tests: `packages/sdk/test/staged.test.js` (the mock engine with its channels held back, a real agent: the workspace at once, a guest spawn and `pod.fs` that wait, a failed engine stage, a dispose while the guest boots), `host-exec-staged.test.js` (host processes before the guest: no tables, the net Worker's CA, `ESRCH`, the guest hold of an earlier listen), and `host.test.js`' fallbacks on the kept Workers.
+- `packages/sdk/src/host-exec/pending.ts`: `PendingHostExec`, `pod.hostExec` until the controller is up (`waitFor: "workspace"`): status `"starting"`, what is set or subscribed handed to the controller, processes that wait for it (`deferredProcess`) and are routed by it.
+- `packages/sdk/src/pod.ts`, `types.ts`: `waitFor`, `pod.ready`, `pod.guestState`; `PodBackend`'s optional `guestState`, `onGuest`, `guest`, `podCa`, `hostStage`. A process's `runner` is a getter (routed later, before the host stage). `exec/client.ts`, `exec/frame.ts`: the boot reply's `guestState` and the `guest` event (`EXEC_PROTOCOL` 2); the boot reply's `hostState`, the `host` event, the frame's `features` (`exec/protocol.ts`). `vite-plugin`'s `bootPod` passes `waitFor`.
+- Tests: `packages/sdk/test/staged.test.js` (the mock engine with its channels held back, a real agent: the workspace at once, a guest spawn and `pod.fs` that wait, a failed engine stage, a dispose while the guest boots; with `"workspace"` and the mock net Worker's start held back: the net Worker started once the FS Worker opened, a recursive watch at once, a process and a connection that wait, a net Worker that does not start, a dispose during the host stage), `packages/e2e/tests/pod-workspace-stage.spec.ts` (the real FS Worker, net Worker and host-exec, in the page and in an execution origin, three browsers), `host-exec-staged.test.js` (host processes before the guest: no tables, the net Worker's CA, `ESRCH`, the guest hold of an earlier listen), and `host.test.js`' fallbacks on the kept Workers.
 - Docs: `guide.md` ("Before the guest is up"), `host-exec.md` (the same), `packages/sdk/README.md`, with their `zh-CN` pages.
