@@ -2854,6 +2854,9 @@ async function crashNpm(opfs) {
         steps &&= ok(await exchange(ws, [p9(72, T(), u32(0), "proj", u32(0o755), u32(0))]));
         steps &&= await inDir(ws, "proj/node_modules", (f) => [p9(72, T(), u32(f), "node_modules", u32(0o755), u32(0))]);
         for (const [i, f] of files.entries()) steps &&= await atomic(ws, f, bytes(f, 1, sizes[i]), 1);
+        // (a project's files from before: logged by the sync after their burst, a new file's creation being logged
+        // with its bytes)
+        await sleep(300);
       }
       for (let k = 0; k < 60; k++) steps &&= await write(ws, `proj/node_modules/p${round}-${k}.js`, bytes("p" + k, round, 1000 + ((k * 977) % 15000)));
       for (let k = 0; k < 120; k++) {
