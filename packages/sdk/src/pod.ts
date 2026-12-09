@@ -139,6 +139,8 @@ import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
 import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
+import { forgetStorage, noteStorage, originOf } from "./storage-registry.js";
+import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
 import { podTools, type PodTools } from "./tools.js";
 
@@ -230,6 +232,25 @@ function ephemeralOf(options: BootOptions): { maxBytes?: number; cache?: boolean
   return out;
 }
 
+/**
+ * After a boot, in the app's page: the pod noted where its storage is (`at`: an execution origin's page, or this page),
+ * `storage.lost` set when a boot there found it before and this one none (storage-registry.ts). Where it was noted.
+ */
+function noteBoot(options: BootOptions, at: string | undefined, podId: unknown, storage: FsEphemeral | null | undefined): { origin: string; name: string } | null {
+  const origin = originOf(at);
+  const name = options.persist ?? (typeof podId === "string" && podId !== "" ? podId : undefined);
+  if (!origin || !name || !storage) return null;
+  const onLog = options.engine?.onLog;
+  noteStorage(origin, name, storage, (text) => {
+    try {
+      if (onLog) onLog("warn", text);
+      else console.warn(`webpod: ${text}`);
+    } catch {
+      // (the app's onLog threw: the boot goes on)
+    }
+  });
+  return { origin, name };
+}
 
 /** `backend` with `release` run once it is disposed (same object, its dispose wrapped). */
 function withRelease<B extends PodBackend>(backend: B, release: (() => void) | null): B {
@@ -470,7 +491,12 @@ export class Pod {
    */
   static async deleteStorage(podId: string, options: DeleteStorageOptions = {}): Promise<{ removed: string[] }> {
     const { executionOrigin, ...rest } = options;
-    return typeof executionOrigin === "string" ? deleteRemoteStorage(executionOrigin, podId, rest) : deleteLocalStorage(podId, rest);
+    const remote = typeof executionOrigin === "string";
+    const done = remote ? await deleteRemoteStorage(executionOrigin, podId, rest) : await deleteLocalStorage(podId, rest);
+    // (this page's note of it: under its persist name, which caKey is, or its id)
+    const origin = originOf(remote ? executionOrigin : undefined);
+    if (origin) forgetStorage(origin, typeof rest.caKey === "string" ? [podId, rest.caKey] : [podId]);
+    return done;
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
@@ -500,7 +526,9 @@ export class Pod {
         if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", options.guest === false ? "guest: false: needs engine.fs" : "no engine configured: pass options.engine (manifestUrl)");
         // hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
         const backend = await bootRemote({ ...options, executionOrigin: execution });
-        return new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
+        const pod = new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
+        pod.#stored = noteBoot(options, execution, (options.engine as { fs?: { init?: { podId?: unknown } } }).fs?.init?.podId, backend.storage);
+        return pod;
       } catch (e) {
         release?.();
         if (defaulted && e instanceof WebPodError && e.code !== "DISPOSED") {
@@ -535,6 +563,7 @@ export class Pod {
       release?.();
       throw e;
     }
+    const stored = noteBoot(options, undefined, (backend as Partial<StagedEngineBackend>).podId, (backend as Partial<StagedEngineBackend>).storage);
     backend = withRelease(backend, release);
     // The host stage: the net Worker (the backend's), then the controller of host processes.
     const staged = backend;
@@ -563,7 +592,9 @@ export class Pod {
         throw e;
       }
     }
-    return new Pod(config, backend, hostExec, outputBuffer);
+    const pod = new Pod(config, backend, hostExec, outputBuffer);
+    pod.#stored = stored;
+    return pod;
   }
 
   /** Tool packages (wpm): command-line tools built for WebAssembly, run on the host with hostExec. */
@@ -692,11 +723,16 @@ export class Pod {
     await this.#hostExec.dispose();
     const remote = typeof (this.#backend as Partial<RemoteBackend>).executionOrigin === "string";
     await this.#backend.dispose(remote && del ? { deleteStorage: true } : undefined);
-    if (remote && del) this.#storageDeleted = true;
+    if (remote && del) {
+      this.#storageDeleted = true;
+      if (this.#stored) forgetStorage(this.#stored.origin, [this.#stored.name]);
+    }
     if (del && !remote) await this.#deleteStorage(true);
   }
 
   #storageDeleted = false;
+  /** Where Pod.boot noted the pod's storage (storage-registry.ts). */
+  #stored: { origin: string; name: string } | null = null;
 
   /** dispose's deleteStorage in this origin (an execution origin's backend does it there). */
   async #deleteStorage(disposed: boolean): Promise<void> {
@@ -706,6 +742,7 @@ export class Pod {
     if (!podId) throw new WebPodError("EINVAL", "deleteStorage: this pod has no FS Worker storage (a custom backend)");
     await deleteLocalStorage(podId, { caKey: this.config.persist ?? null });
     this.#storageDeleted = true;
+    if (this.#stored) forgetStorage(this.#stored.origin, [this.#stored.name]);
   }
 
   #netSink(): NetPortSink {
