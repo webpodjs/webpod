@@ -51,6 +51,7 @@ Explicit options: `--device PATH`, `--vsock-connect CID:PORT`, `--vsock-listen P
 | 0x20 | Kill | req u32, pid i32, signal u8, uid u32 (`kill`, below) |
 | 0x21 | Rejoin | version u16, session u64 — the host's Hello to a Hello with `session=` (`rejoin`, above) |
 | 0x22 | WatchListen | req u32, interval_ms u32 (0: once, and stop watching) (`listen-watch`, below) |
+| 0x23–0x29 | Unix* | proposed (`host-unix`, below) |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -78,6 +79,7 @@ Explicit options: `--device PATH`, `--vsock-connect CID:PORT`, `--vsock-listen P
 | 0x96 | HostConnected | req u32, errno i32 (0 = ok), port u16 |
 | 0x97 | Killed | req u32, errno i32 (0 = ok) |
 | 0x98 | Listening | req u32, full bool, [(open bool, addr str, port u16, uid u32, pid u32 (0: not known), command str)] (`listen-watch`, below) |
+| 0x99–0x9f | Unix* | proposed (`host-unix`, below) |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
 
@@ -116,6 +118,45 @@ A host process (host mode, or any process the host runs in the page) that listen
 - When the host goes or a Resume replaces it, every listener and forwarded connection is closed.
 - Without `host-listen` (an older agent) the host's listen only registers on the net Worker: the guest neither sees the port taken nor reaches it.
 - **HostConnect** `{ req, port }`, the other way: a host process connects to the pod's localhost and no host process listens there (the net Worker joins those itself), so it is the guest's. The agent connects to `127.0.0.1:port` in the guest (a server bound to the guest's loopback is reached as from the guest), then offers that connection on a one-time listener (`0.0.0.0`, a port the kernel picks) and answers **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111); before the guest's lease it waits for its default route up to 10 s first (ENETUNREACH 101 without one). The net Worker dials it from the gateway; the first connection whose source is the default gateway is joined to the guest's (another pod of the page LAN may reach the address too), then the listener closes. Nobody within 10 s: the offer and the connection end. A Resume or the host's going ends them as the listeners. HostConnect and HostListen both come with `host-listen`, from agent 0.1.4 on.
+
+## Host unix sockets (`host-unix`) — proposed (0.5), not implemented
+
+Host processes' unix sockets reach the guest's processes, and the other way round, at the same paths. Host processes' sockets live in the controller's registry (`packages/host-exec/src/unix-socket.js`: a listener by its path, a connection a MessagePort pair between two Workers), so a guest process (a host process's child that runs in the guest, one that fell back there, the guest's shell) finds the socket file but no listener behind it, and a host process cannot connect to a guest program's socket at all (ECONNREFUSED, "host processes cannot connect to the guest's unix sockets"). js-debug needs the first: its launch, child-process following, JavaScript Debug Terminal and auto-attach start the debuggee with the path of an IPC socket the extension host (a host process) listens on in `os.tmpdir()`, and a debuggee that runs in the guest (one with `--inspect`, which host mode does not run) connects to it; so does VS Code's `code` CLI in a guest terminal, to `VSCODE_IPC_HOOK_CLI`.
+
+The guest's kernel keeps unix sockets on the 9P shares as on a local file system (`/workspace`, `$HOME` and `/tmp`: a server and a client of the guest's on one path talk), so the agent can hold a host listener's path in the guest. The bytes go over this channel, as a process's stdio does: no net Worker in between (a pod without a network has unix sockets too), with the same credit.
+
+- **UnixListen** `{ req, path, uid, gid, umask }` (host -> guest): the agent binds a SOCK_STREAM unix socket on `path` (absolute; a name starting with `\0` is the abstract namespace) as `uid`/`gid` (`setfsuid`/`setfsgid` around the bind: the socket file is theirs, its mode 0777 & ~umask, as the host process's own bind made it), listens (backlog 511) and answers **UnixListening** `{ req, errno }` (0, or bind(2)'s errno: EADDRINUSE 98 when a guest program holds the path, EACCES 13, ENOENT 2 without the directory). A socket file already there that no guest socket is bound to (the host process's own bind made it on the share, or one left by a process that died) is replaced, as the host process's bind replaced it; anything else there is EADDRINUSE.
+- **UnixAccepted** `{ req, conn }` (guest -> host): a guest process connected to that listener; `conn` (u32, the agent's, unique within the session) names the connection from then on.
+- **UnixConnect** `{ req, path, uid, gid }` (host -> guest): a host process connects to a path no host process listens on; the agent connects as `uid`/`gid` (the socket file's permission is checked as theirs) and answers **UnixConnected** `{ req, errno, conn }` (0, or connect(2)'s errno: ECONNREFUSED 111, ENOENT 2, EACCES 13).
+- **UnixData** `{ conn, data }` both ways (at most 64 KiB a frame), **UnixAck** `{ conn, bytes }` both ways (the reader took them: at most 256 KiB of UnixData unacknowledged per direction and connection; the agent stops reading the socket meanwhile, as for Output, and a host side that does not read holds the guest's writer back), **UnixEnd** `{ conn }` both ways (the writer's shutdown: the other direction stays open), **UnixClose** `{ conn }` both ways (closed or reset: the other side's end goes too; no answer).
+- **UnixUnlisten** `{ req }` (host -> guest, no answer): closes the listener and removes its socket file when it is still the one the agent bound (its inode); connections accepted already go on.
+- **Order.** The host answers a host process's listen once UnixListening came (a guest client right after the listen finds it), unless the guest is not up (a staged boot): then the listen succeeds at once and UnixListen goes when the guest is. A host process's close sends UnixUnlisten before its socket file is removed on the share.
+- **Lifetime.** A Resume or the host's going closes every listener and connection of the session (the listeners' socket files removed), as `host-listen`'s; the host sends UnixListen again for the listeners still open once the next session is up.
+- **Not carried.** SCM_RIGHTS and SCM_CREDENTIALS (a fd or credentials sent on such a connection: the message's bytes go, its ancillary data not), SOCK_DGRAM and SOCK_SEQPACKET sockets, socket files outside what the guest and host processes share (a host process cannot bind outside the workspace and the shares anyway).
+- Hello names `host-unix`; without it (an older agent) host processes' unix sockets stay theirs, as before.
+- **Host side** (SDK, `HostGuestUnix` next to `HostGuestPorts`): the controller sends UnixListen for every host process's unix listen, and bridges each connection between the agent's `conn` and the process's end of a MessagePort pair in unix-socket.js's protocol (`data`, `ack`, `end`, `reset`), an accepted one as `unix-accept`, a host process's connect to a path no host process listens on through UnixConnect (then `unix-connected`).
+
+| Tag | Direction | Message |
+|---|---|---|
+| 0x23 | host -> guest | UnixListen `{ req u32, path str, uid u32, gid u32, umask u32 }` |
+| 0x24 | host -> guest | UnixUnlisten `{ req u32 }` |
+| 0x25 | host -> guest | UnixConnect `{ req u32, path str, uid u32, gid u32 }` |
+| 0x26 | both | UnixData `{ conn u32, data bytes }` (0x9c the other way) |
+| 0x27 | both | UnixAck `{ conn u32, bytes u32 }` (0x9d) |
+| 0x28 | both | UnixEnd `{ conn u32 }` (0x9e) |
+| 0x29 | both | UnixClose `{ conn u32 }` (0x9f) |
+| 0x99 | guest -> host | UnixListening `{ req u32, errno i32 }` |
+| 0x9a | guest -> host | UnixAccepted `{ req u32, conn u32 }` |
+| 0x9b | guest -> host | UnixConnected `{ req u32, errno i32, conn u32 }` |
+
+## Read-only trees in the guest — proposed (0.5), not implemented
+
+The read-only trees host processes see at `/` (`hostExec.tree`, `pod.hostExec.addTree`: an IDE's server package at `/opt/webcode-server`) are the page's, not the guest's: a process that falls back to the guest and reruns there, or a guest child of a host process, does not find them (js-debug's bootloader and `terminateProcess.sh` are files of the server package). They come to the guest as a 9P share of their own, served read-only from the trees' SharedArrayBuffers, and bind-mounted at the trees' roots. No new agent message: Mount (`9p`) and Mount `bind` (`mount-bind`) do it.
+
+- **The share.** `webpod-trees`, a 9P device after the other shares, which an image declares as it does `webpod-home` and `webpod-tmp` (`webpod-build build --share webpod-trees`, build.json `shares`): its boot snapshot's device layout has it, and an image without it has no trees in the guest (an FS Worker serving one that the snapshot has not boots the pod cold: "extra" shares). The FS Worker serves it from the trees the controller hands it (`{ type: "tree-add", share: "webpod-trees", tree: SharedArrayBuffer }`, answered `tree-added`; the SharedArrayBuffer itself, no copy), each over the ones before as for host processes (a later tree's entry over an earlier one's, directories merged): stat, readdir, read and readlink from the trees' entries (modes theirs, owner root, times the tree's addition), every change EROFS. It keeps nothing in OPFS, and nothing of it is in a disk or memory snapshot.
+- **Which trees.** Every tree but npm's (the first of `hostExec.tree`, or the default `tree.bin`: the guest has its own npm at those paths), at its roots: `addTree`'s `roots`, else its packages' and files' directories (`treeRoots`, as the guest's node shim gets them).
+- **Mounts.** Once the guest is up and a tree is added, the SDK mounts the share on `/run/webpod/trees` (Mount `webpod-trees`, `9p`, `ro,trans=virtio,version=9p2000.L,cache=none`), then each root that the guest does not have or has empty (an Fs Stat and ReadDir first) with Mount `bind` from `/run/webpod/trees<root>` (the directory made in the guest's root file system if missing). A root the guest has with files in it is left to the guest's, and the log says so. A tree added later gets its roots bound when it is added; a resumed guest keeps its mounts, and the trees are handed to the FS Worker again at every boot.
+- **What the guest sees.** The same files at the same paths as host processes, read-only: a fallen-back process that reads its package's files, or runs a script there (`terminateProcess.sh` with its mode), works; one that writes there fails with EROFS, as it would on the host.
 
 ## Listening sockets (`listen-watch`)
 
