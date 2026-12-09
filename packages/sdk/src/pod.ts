@@ -395,7 +395,8 @@ export class Pod {
         this.#check();
         return this.#listens.listening();
       },
-      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }),
+      // (a persistent pod's preview ids are kept by its persist name: the same preview origins after a reload)
+      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }, this.config.persist ? `persist:${this.config.persist}` : this.id),
       unexpose: (port) => unexposePort(this.id, port),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
