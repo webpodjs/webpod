@@ -607,10 +607,11 @@ export async function bootPod(options = {}) {
   // Host processes: the plugin's Worker and tree, where the pod runs. In this page only when the
   // app says so (executionOrigin: false here or in the plugin's options): code npm installs would
   // run with the app's privileges.
-  // (a host-only pod's are node's at once)
+  // (a host-only pod's are node's at once; host-exec's logs onLog's too, unless hostExec has an onLog of its own)
   const hostExec = (options.hostExec || hostOnly) && {
     ...(urls.hostExec ? { workerUrl: at(urls.hostExec), ...(urls.hostExecTree ? { tree: at(urls.hostExecTree) } : {}) } : {}),
     ...(hostOnly ? { node: true } : {}),
+    ...log,
     ...options.hostExec,
   };
   if (hostExec?.node && !exec && options.executionOrigin !== false && !${l.hostInPage}) {

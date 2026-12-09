@@ -873,7 +873,8 @@ test("stdin is a pipe: written data arrives, close is EOF", async () => {
 });
 
 test("routing: what the host cannot run goes to the guest with a fallback event", async () => {
-  const { pod } = await boot();
+  const logs = [];
+  const { pod } = await boot({ onLog: (level, text) => logs.push([level, text]) });
   const events = [];
   pod.hostExec.on("fallback", (e) => events.push(e));
   assert.equal(pod.spawn("node", ["--inspect", "x.js"]).runner, "guest");
@@ -884,6 +885,9 @@ test("routing: what the host cannot run goes to the guest with a fallback event"
   assert.equal(pod.spawn("echo", ["x"]).runner, "guest");
   assert.deepEqual(events.map((e) => e.reason), ["node option --inspect", "pty", "cwd outside /workspace", "WEBPOD_NODE=guest", "user"]);
   assert.ok(events.every((e) => e.pid === null && e.rerun === false));
+  // ... and in the log, with the reason (WEBPOD_NODE=guest, asked for, as info)
+  const said = logs.filter(([, t]) => / runs in the guest: /.test(t));
+  assert.deepEqual(said, [["warn", "host-exec: node runs in the guest: node option --inspect"], ["warn", "host-exec: node runs in the guest: pty"], ["warn", "host-exec: node runs in the guest: cwd outside /workspace"], ["info", "host-exec: node runs in the guest: WEBPOD_NODE=guest"], ["warn", "host-exec: node runs in the guest: user"]]);
   // runtime switch
   pod.hostExec.enabled = false;
   assert.equal(pod.spawn("node", js(["exit", 0])).runner, "guest");
@@ -1098,6 +1102,29 @@ test("SIGPIPE to a node host process does nothing, as node ignores it", async ()
   await p.kill();
   assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
   await pod.dispose();
+});
+
+test("the app's host process gets the signals it has handlers for (p.kill(), another process's kill); any other, and SIGKILL, end it", async () => {
+  const { pod } = await boot({ pool: 0 });
+  try {
+    // Its handlers are known once the output it wrote after them came (a Worker's messages come in order).
+    const p = pod.spawn("node", js(["signals", [2, 15]], ["out", 1, "ready\n"], ["await"], ["await"], ["exit", 7]));
+    const lines = await outputLines(p, 1);
+    assert.deepEqual(lines.got, ["ready"]);
+    await p.kill("SIGINT");
+    await pod.exec("node", js(["killPid", await p.pid, 15]));
+    // Each to its handler; it exits when it likes, as natively.
+    assert.deepEqual((await lines.rest()).map((l) => JSON.parse(l)), [{ type: "signal", signal: 2 }, { type: "signal", signal: 15 }]);
+    assert.deepEqual(await p.exit, { code: 7, signal: null });
+    for (const sig of ["SIGINT", "SIGKILL"]) {
+      const q = pod.spawn("node", js(["signals", [15, 9]], ["out", 1, "ready\n"], ["hang"]));
+      await outputLines(q, 1);
+      await q.kill(sig);
+      assert.deepEqual(await q.exit, { code: null, signal: sig });
+    }
+  } finally {
+    await pod.dispose();
+  }
 });
 
 test("a child killed before its Worker was up: kill(pid, 0) is ESRCH after its parent's kill; another's kill tells its parent", async () => {
@@ -1497,11 +1524,17 @@ test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each
   t.after(() => (globalThis.fetch = real));
   const { createServer } = await import("node:http");
   // A tree server: /len (Content-Length: read as it comes), /chunked (no length), /missing (404).
+  // (inFlight: the requests answered at once, each after 50 ms)
+  const inFlight = { now: 0, max: 0 };
   const server = createServer((req, res) => {
     if (req.url === "/missing") return res.writeHead(404).end();
-    const body = Buffer.from([req.url === "/len" ? 7 : 8, 1, 2, 3]);
-    if (req.url === "/len") res.writeHead(200, { "content-length": body.length }).end(body);
-    else { res.writeHead(200); res.write(body.subarray(0, 2)); res.end(body.subarray(2)); }
+    inFlight.max = Math.max(inFlight.max, ++inFlight.now);
+    setTimeout(() => {
+      inFlight.now--;
+      const body = Buffer.from([req.url === "/len" ? 7 : 8, 1, 2, 3]);
+      if (req.url === "/len") res.writeHead(200, { "content-length": body.length }).end(body);
+      else { res.writeHead(200); res.write(body.subarray(0, 2)); res.end(body.subarray(2)); }
+    }, 50);
   }).listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   t.after(() => server.close());
@@ -1530,6 +1563,14 @@ test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each
   await pod.hostExec.addTree(base + "/chunked");
   assert.deepEqual((await info()).trees.slice(3), [[true, 7], [true, 8]]);
   await assert.rejects(pod.hostExec.addTree(base + "/missing"), (e) => e instanceof WebPodError && e.message.includes(base + "/missing") && /HTTP 404/.test(e.message));
+  // Several (a tree in parts): fetched at once, added in order once all are in; one that fails adds none.
+  inFlight.max = 0;
+  await pod.hostExec.addTree([base + "/len", ab(5), base + "/chunked"]);
+  assert.deepEqual((await info()).trees.slice(5), [[true, 7], [true, 5], [true, 8]]);
+  assert.equal(inFlight.max, 2);
+  await assert.rejects(pod.hostExec.addTree([ab(6), base + "/missing"]), (e) => /HTTP 404/.test(e.message));
+  assert.equal((await info()).trees.length, 8);
+  await assert.rejects(pod.hostExec.addTree([]), (e) => e instanceof WebPodError && e.code === "EINVAL");
   await assert.rejects(pod.hostExec.addTree(ab(9), { roots: ["relative"] }), (e) => e instanceof WebPodError && e.code === "EINVAL");
   await pod.dispose();
   await assert.rejects(pod.hostExec.addTree(ab(9)), (e) => e instanceof WebPodError && e.code === "DISPOSED");
@@ -1740,7 +1781,7 @@ test("pool: poolBurst 0, or pool 0, keeps the pool as it is", async () => {
   }
 });
 
-test("wasiPool: once a wasm program ran, a booted wasi Worker is kept for the next one; none with pool: 0 or wasiPool: 0", async () => {
+test("wasiPool: once a wasm program ran, booted wasi Workers are kept for the next ones (2 by default); none with pool: 0 or wasiPool: 0", async () => {
   const run = async (hostExec) => {
     const be = backend();
     await be.fs.mkdir("/workspace", { recursive: true });
@@ -1761,14 +1802,39 @@ test("wasiPool: once a wasm program ran, a booted wasi Worker is kept for the ne
     await until(() => all.every((w) => w.terminated));
     return { before, counts };
   };
-  // A program each, plus one ahead from the first on.
-  assert.deepEqual(await run({}), { before: 0, counts: [2, 3, 4] });
+  // A program each, plus 2 ahead (by default; wasiPool: 1, one) from the first on.
+  assert.deepEqual(await run({}), { before: 0, counts: [3, 4, 5] });
+  assert.deepEqual(await run({ wasiPool: 1 }), { before: 0, counts: [2, 3, 4] });
   assert.deepEqual(await run({ pool: 0 }), { before: 0, counts: [1, 2, 3] });
   assert.deepEqual(await run({ wasiPool: 0 }), { before: 0, counts: [1, 2, 3] });
 });
 
 // ---- pod.spawn of a wpm tool: its launcher's program on host-exec's WASI runner ----
 const RG_DIR = "/root/.webpod/pkgs/@webpodjs/tool-ripgrep@15.1.0-wp.1";
+/** The first n lines of p's stdout; rest(): the lines after them, until it ends. */
+async function outputLines(p, n) {
+  const reader = p.stdout.getReader(), td = new TextDecoder();
+  let text = "";
+  while (text.split("\n").length <= n) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += td.decode(value);
+  }
+  const all = text.split("\n");
+  return {
+    got: all.slice(0, n),
+    async rest() {
+      let more = all.slice(n).join("\n");
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        more += td.decode(value);
+      }
+      return more.split("\n").filter(Boolean);
+    },
+  };
+}
+
 const launcher = (rel, command) => "#!/usr/bin/env node\n// webpod:tool " + rel + " " + command + "\nrequire(\"/usr/local/lib/node_modules/@webpodjs/wpm/lib/run.cjs\")(__filename, " + JSON.stringify(command) + ");\n";
 async function toolPod({ manifest = {}, guestFiles = [], hostExec = {} } = {}) {
   const be = backend();
@@ -1805,6 +1871,21 @@ test("pod.spawn of a wpm tool's command: its program on the WASI runner, as its 
   assert.deepEqual(urls, ["https://hx.test/host-exec/wasi-worker.js"]);
   assert.equal((await p.exit).code, 0);
   await pod.dispose();
+});
+
+test("pod.spawn of a tool: p.kill()'s signal goes to its program when it has a handler for it (a WASIX program's callback)", async () => {
+  // (as git's: its handler removes what a clone it did not finish left, then raises the signal again)
+  const actions = [["signals", [1, 2, 15]], ["out", 1, "ready\n"], ["await"], ["exit", 143]];
+  const { pod } = await toolPod({ manifest: { env: { MOCK_ACTIONS: JSON.stringify(actions) } } });
+  try {
+    const p = pod.spawn("rg", ["x"], { cwd: "/workspace" });
+    const lines = await outputLines(p, 1);
+    await p.kill("SIGTERM");
+    assert.deepEqual((await lines.rest()).map((l) => JSON.parse(l)), [{ type: "signal", signal: 15 }]);
+    assert.deepEqual(await p.exit, { code: 143, signal: null });
+  } finally {
+    await pod.dispose();
+  }
 });
 
 test("pod.spawn of a tool: what the plan cannot run on the WASI runner runs its launcher on host node", async () => {
@@ -1854,6 +1935,32 @@ test("pod.spawn of a tool: PATH as the guest's lookup (a program before the laun
   await be.fs.writeFile("/workspace/.webpod/tools.json", JSON.stringify({ tools: { rg: "14.1.1-wp.2" } }));
   const r = await pod.exec("rg", [], { cwd: "/workspace/app" });
   assert.equal(JSON.parse(r.stdout).wasm, other + "/bin/rg.wasm");
+  await pod.dispose();
+});
+
+test("pod.spawn of a tool: its plan reads what the program sees on the host, not the guest's root (a pin there is the guest's)", async () => {
+  const { pod, be } = await toolPod();
+  await be.fs.mkdir("/.webpod", { recursive: true });
+  await be.fs.writeFile("/.webpod/tools.json", JSON.stringify({ tools: { rg: "14.1.1-wp.2" } }));
+  const asked = [];
+  for (const k of ["readFile", "stat", "lstat", "readlink"]) {
+    const f = be.fs[k].bind(be.fs);
+    be.fs[k] = (p, ...a) => (asked.push(p), f(p, ...a));
+  }
+  const r = await pod.exec("rg", [], { cwd: "/workspace" });
+  assert.equal(JSON.parse(r.stdout.split("\n")[0]).wasm, RG_DIR + "/rg.wasm");
+  assert.ok(asked.includes("/workspace/.webpod/tools.json"), JSON.stringify(asked));
+  assert.deepEqual(asked.filter((p) => !/^\/(workspace|root|tmp)(\/|$)/.test(p)), []);
+  await pod.dispose();
+});
+
+test("pod.spawn of a tool with WEBPOD_HOST_STATS: its start says where the time before it went (marks)", async () => {
+  const { pod } = await toolPod();
+  const start = async (env) => JSON.parse((await pod.exec("rg", [], { cwd: "/workspace", env })).stdout.trim().split("\n")[1]);
+  assert.equal((await start({})).marks, undefined);
+  const { marks } = await start({ WEBPOD_HOST_STATS: "1" });
+  assert.deepEqual(Object.keys(marks), ["queued", "plan", "worker"]);
+  assert.ok(Object.values(marks).every((v) => Number.isInteger(v) && v >= 0), JSON.stringify(marks));
   await pod.dispose();
 });
 

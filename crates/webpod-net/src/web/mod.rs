@@ -1018,7 +1018,9 @@ async fn read_body(shared: &Shared, id: ExchangeId, state: &Rc<ExState>, resp: &
         loop {
             Credit(state.clone()).await;
             if state.cancelled.get() {
-                let _ = reader.cancel();
+                // The abort (http_cancel) errored the stream, so cancel() rejects: awaited, its
+                // rejection is handled (dropped, it would be an unhandled rejection in the net Worker).
+                let _ = JsFuture::from(reader.cancel()).await;
                 return;
             }
             let r = match JsFuture::from(reader.read()).await {
@@ -1053,7 +1055,7 @@ async fn read_body(shared: &Shared, id: ExchangeId, state: &Rc<ExState>, resp: &
                 }
                 if state.cancelled.get() {
                     shared.unhold(len - off);
-                    let _ = reader.cancel();
+                    let _ = JsFuture::from(reader.cancel()).await;
                     return;
                 }
                 let n = (len - off).min(state.budget.get().clamp(MIN_PIECE, MAX_PIECE));

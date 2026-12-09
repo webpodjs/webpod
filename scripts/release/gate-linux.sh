@@ -6,7 +6,7 @@
 # engine, the npm tarballs), with webpodjs/webpod-images' release of the version (its release.sh's output: the images
 # with their boot snapshots, the npm tree, images.json, and its SHA256SUMS as SHA256SUMS.images). Items (default: all,
 # in this order):
-#   sums         the assets against SHA256SUMS and SHA256SUMS.images
+#   sums         the assets against SHA256SUMS and SHA256SUMS.images (the images' file assets only where they are there)
 #   versions     the sites' versions (webpodjs/webpod-sandbox's and webpodjs/webpod-exec's): every SDK version npm has
 #                (a release, from the oldest listed on) is listed, as a deploy rebuilds each site from its list (and
 #                would stop serving one it lacks)
@@ -162,7 +162,9 @@ tool_pkgs() {
 
 item_sums() {
   l=$out/sums.log
-  (cd "$assets" && for s in SHA256SUMS SHA256SUMS.images; do [ ! -f "$s" ] || sha256sum -c "$s" || exit 1; done) > "$l" 2>&1 && record sums pass "$(grep -c ': OK$' "$l") files OK" "$l" || record sums fail "$(grep -vc ': OK$' "$l") not OK" "$l"
+  # (the images' files as assets of their own, webpod-image-<name>-<version>--<path>, from 0.4.0: the .tar.zst have them
+  # too, so a directory without them is checked without them)
+  (cd "$assets" && for s in SHA256SUMS SHA256SUMS.images; do [ ! -f "$s" ] || { grep -v '  webpod-image-[^ ]*--' "$s"; for f in $(sed -n 's/^[0-9a-f]*  \(webpod-image-[^ ]*--[^ ]*\)$//p' "$s"); do [ -f "$f" ] && grep "  $f\$" "$s"; done; } | sha256sum -c - || exit 1; done) > "$l" 2>&1 && record sums pass "$(grep -c ': OK$' "$l") files OK" "$l" || record sums fail "$(grep -vc ': OK$' "$l") not OK" "$l"
 }
 
 item_versions() {

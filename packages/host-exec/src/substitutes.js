@@ -98,6 +98,10 @@ export const NAPI = [
   // @electron-internal/extract-zip (napi-rs, all its prebuilds in the package, no wasm build): its binding on the
   // process's fs and zlib (impl-extract-zip.js), nothing to fetch. electron's postinstall extracts its download with it.
   [/\/@electron-internal\/extract-zip\/index\.[^/]+\.node$/, null, null, "extract-zip"],
+  // node-pty (node-gyp: build/Release/pty.node from its install, or a release's prebuilds/<platform>-<arch>/pty.node;
+  // VS Code ships it in its own node_modules, which extensions load; the prebuilt-multiarch forks the same): its binding
+  // on a terminal of the guest's (impl-node-pty.js), under the package's own lib/; nothing to fetch.
+  [/\/(?:@[^/]+\/)?node-pty(?:-prebuilt-multiarch)?\/(?:build\/(?:Release|Debug)|prebuilds\/[^/]+)\/pty\.node$/, null, null, "node-pty"],
   // bcrypt (node-gyp: 6.x's prebuilds/<target>/bcrypt[.<libc>].node, 5.x's lib/binding/napi-v3/bcrypt_lib.node, a source
   // build's build/Release/bcrypt_lib.node) and argon2 (0.40 and up: prebuilds/<target>/argon2[.<tags>].node, a source
   // build's build/Release/argon2.node): their bindings on PASSWORD_HASH's packages (impl-password-hash.js).

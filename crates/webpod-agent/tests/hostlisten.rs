@@ -196,6 +196,34 @@ fn host_connect_reaches_the_guests_localhost() {
     );
 }
 
+#[test]
+fn a_host_connection_idle_for_longer_than_the_offer_timeout_goes_on() {
+    let mut a = Agent::start();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    a.send(HostMsg::HostConnect { req: 8, port });
+    let via = match a.recv() {
+        GuestMsg::HostConnected {
+            req: 8,
+            errno: 0,
+            port,
+        } => port,
+        m => panic!("expected HostConnected, got {m:?}"),
+    };
+    let (mut inside, _) = server.accept().unwrap();
+    inside.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut gw = TcpStream::connect(("127.0.0.1", via)).unwrap();
+    gw.set_read_timeout(Some(TIMEOUT)).unwrap();
+    gw.write_all(b"one").unwrap();
+    assert_eq!(read_n(&mut inside, 3), b"one");
+    // Idle past the offer's 10 s (an inspector paused at a breakpoint), then both ways again.
+    thread::sleep(Duration::from_secs(12));
+    gw.write_all(b"two").unwrap();
+    assert_eq!(read_n(&mut inside, 3), b"two");
+    inside.write_all(b"three").unwrap();
+    assert_eq!(read_n(&mut gw, 5), b"three");
+}
+
 fn refused_on(port: u16) {
     let start = Instant::now();
     loop {
@@ -395,4 +423,75 @@ fn resume_and_disconnect_close_every_listener() {
     assert_eq!(a.listen(2, GUEST, port, 0).0, 0);
     a.tx = None;
     refused_soon(port);
+}
+
+/// WatchListen (`listen-watch`): the whole table at once, then a listener that opened and closed (with its process),
+/// but never the agent's own (a HostListen's); interval 0 answers once and ends the watch.
+#[test]
+fn watch_listen_reports_listeners_but_the_agents_own() {
+    let mut a = Agent::start();
+    let (errno, held) = a.listen(1, "127.0.0.1", 0, 0);
+    assert_eq!(errno, 0);
+    // The next Listening, of req (0: a change).
+    let listening = |a: &Agent, want: u32| -> (bool, Vec<webpod_agent_proto::ListenEntry>) {
+        let until = Instant::now() + TIMEOUT;
+        while Instant::now() < until {
+            if let Ok(GuestMsg::Listening { req, full, sockets }) = a.rx.recv_timeout(TIMEOUT) {
+                if req == want {
+                    return (full, sockets);
+                }
+            }
+        }
+        panic!("no Listening {want}");
+    };
+    a.send(HostMsg::WatchListen {
+        req: 2,
+        interval_ms: 100,
+    });
+    let (full, table) = listening(&a, 2);
+    assert!(full);
+    assert!(!table.iter().any(|e| e.port == held), "{table:?}");
+    // The table's sockets are not reported again as opened (other tests' listeners may come and go meanwhile).
+    thread::sleep(Duration::from_millis(350));
+    let again: Vec<_> =
+        a.rx.try_iter()
+            .flat_map(|m| match m {
+                GuestMsg::Listening { sockets, .. } => sockets,
+                _ => vec![],
+            })
+            .filter(|e| e.open && table.iter().any(|t| (&t.addr, t.port) == (&e.addr, e.port)))
+            .collect();
+    assert!(again.is_empty(), "{again:?}");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let opened = loop {
+        let (full, changes) = listening(&a, 0);
+        assert!(!full);
+        if let Some(e) = changes.into_iter().find(|e| e.port == port) {
+            break e;
+        }
+    };
+    assert!(opened.open);
+    assert_eq!(opened.addr, "127.0.0.1");
+    assert_eq!(opened.pid, std::process::id());
+    assert!(opened.command.contains("hostlisten"), "{}", opened.command);
+    drop(l);
+    let closed = loop {
+        if let Some(e) = listening(&a, 0).1.into_iter().find(|e| e.port == port) {
+            break e;
+        }
+    };
+    assert!(!closed.open);
+    // Interval 0: one more full answer, then nothing.
+    a.send(HostMsg::WatchListen {
+        req: 3,
+        interval_ms: 0,
+    });
+    assert!(listening(&a, 3).0);
+    let _l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        a.rx.try_iter()
+            .all(|m| !matches!(m, GuestMsg::Listening { .. }))
+    );
 }

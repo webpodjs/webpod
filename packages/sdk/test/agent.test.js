@@ -40,6 +40,29 @@ test("hello and exec", { skip }, () =>
     assert.deepEqual(r, { code: 3, signal: null, stdout: "out\n", stderr: "err\n" });
   }));
 
+test("pod.net.on: the guest's listeners from the agent (listen-watch): listen, then close when the process ends; listening() once", { skip }, () =>
+  withPod(async (pod, backend) => {
+    assert.match(backend.agent, /(^|\s)listen-watch(\s|$)/);
+    const p = pod.spawn("node", ["-e", "require('net').createServer().listen(0, '127.0.0.1', function () { console.log(this.address().port) })"]);
+    const reader = p.stdout.getReader();
+    const port = Number(new TextDecoder().decode((await reader.read()).value).trim());
+    const pid = await p.pid;
+    // asked once, without a watch
+    const once = await pod.net.listening();
+    assert.deepEqual(once.find((e) => e.port === port), { port, address: "127.0.0.1", runner: "guest", pid, command: once.find((e) => e.port === port)?.command });
+    assert.match(once.find((e) => e.port === port).command, /^\S*node -e /);
+    const seen = [];
+    const offs = ["listen", "close"].map((type) => pod.net.on(type, (e) => e.port === port && seen.push([type, e.runner, e.pid])));
+    const until = async (f) => { for (const end = Date.now() + 10000; !f() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20)); };
+    await until(() => seen.length === 1);
+    assert.deepEqual(seen, [["listen", "guest", pid]]);
+    p.kill("SIGTERM");
+    await p.exit;
+    await until(() => seen.length === 2);
+    assert.deepEqual(seen[1], ["close", "guest", pid]);
+    offs.forEach((off) => off());
+  }));
+
 test("an agent that starts a new session: what waits for the old one fails with AGENT_RESTARTED", async () => {
   // A fake agent: its hello, a spawn it starts (Spawned), then another hello (a new session: it restarted).
   const te = new TextEncoder();

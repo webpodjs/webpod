@@ -393,6 +393,8 @@ describe("host processes", () => {
     assert.match(js, /hostExec: base \+ "host-exec\/worker\.js"/);
     assert.match(js, /hostExecTree: base \+ "host-exec\/tree\.bin"/);
     assert.match(js, /workerUrl: at\(urls\.hostExec\)/);
+    // bootPod's onLog is host-exec's too, unless hostExec has one
+    assert.match(js, /\.\.\.log,\s*\.\.\.options\.hostExec,/);
     assert.match(js, /if \(hostExec\?\.node && !exec && options\.executionOrigin !== false && !false\)/);
   });
 

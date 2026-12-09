@@ -876,6 +876,59 @@ async function memoryMismatches(name, meta) {
 }
 
 /** Fills the (fresh) guest RAM from a memory snapshot and returns the device state. */
+/**
+ * The boot snapshot complete in this pod's snapshot store (its RAM and data disk stored, verified by an import that
+ * downloaded nothing or stored by persistRam): the key the host gave its import (the published boot.json), in
+ * webpod-pods/<pod>/boot-snapshot.key. A later boot of the same key skips the import (boot-snapshot-ready). Cleared
+ * when an import starts and when a restore of the snapshot fails.
+ */
+const BOOT_KEY_FILE = "boot-snapshot.key";
+/** The key of the import in progress or done in this Worker, written once its snapshot is complete. */
+let bootKey = null;
+async function bootKeyDir() {
+  const root = await navigator.storage.getDirectory();
+  return (await root.getDirectoryHandle("webpod-pods", { create: true })).getDirectoryHandle(podId, { create: true });
+}
+async function readBootKey() {
+  try {
+    return await (await (await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE)).getFile()).text();
+  } catch {
+    return null;
+  }
+}
+async function writeBootKey(key) {
+  if (typeof key !== "string" || !podId) return;
+  try {
+    const h = await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE, { create: true });
+    if (typeof h.createWritable === "function") {
+      const w = await h.createWritable();
+      await w.write(key);
+      await w.close();
+    } else {
+      const s = await h.createSyncAccessHandle();
+      try {
+        const bytes = new TextEncoder().encode(key);
+        s.truncate(0);
+        s.write(bytes, { at: 0 });
+        s.flush();
+      } finally {
+        s.close();
+      }
+    }
+  } catch (e) {
+    log("warn", `boot snapshot: its key not kept (${e?.message ?? e}): the next boot imports it again`);
+  }
+}
+async function clearBootKey() {
+  try {
+    await (await bootKeyDir()).removeEntry(BOOT_KEY_FILE);
+  } catch {
+    // none
+  }
+}
+/** Once the imported RAM is stored: the snapshot is complete. */
+const bootKeyAfterPersist = () => (bootKey !== null ? writeBootKey(bootKey) : undefined);
+
 async function restoreMemory(m) {
   const mismatches = await memoryMismatches(m.name, m.meta ?? {});
   if (mismatches.length && !m.force) throw new Error(`snapshot ${m.name} does not match this machine: ${mismatches.join("; ")}`);
@@ -890,15 +943,19 @@ async function restoreMemory(m) {
   return { name: m.name, bytes, deviceState, workspaceSession: restoredSession === m.name };
 }
 
-/** Reads a memory snapshot's RAM and device state ahead of restore-memory (while the engine starts). */
+/**
+ * Reads a memory snapshot's RAM and device state ahead of restore-memory (while the engine starts); packed: the RAM
+ * came from its pack, in one read.
+ */
 let prefetchedState = null;
 async function prefetchMemory(name) {
   needSnapshots();
   const ram = await snapshots.manifest(name, "ram");
   if (!ram) throw new Error(`no memory snapshot ${name}`);
   const bytes = await snapshots.prefetchRam(ram);
+  const packed = snapshots.prefetchedFromPack;
   prefetchedState = { name, deviceState: await snapshots.readBytes(await snapshots.manifest(name, "devstate")) };
-  return { name, bytes };
+  return { name, bytes, packed };
 }
 
 /** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
@@ -1169,7 +1226,7 @@ async function onStop() {
   await Promise.allSettled(pumps);
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
   // follows; the next import downloads what the store lacks).
-  if (ramResumed) await snapshots?.persistRam().catch(() => {});
+  if (ramResumed) await snapshots?.persistRam().then(bootKeyAfterPersist, () => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
   for (const h of hosts.values()) h?.events?.close();
@@ -1219,7 +1276,10 @@ self.onmessage = async ({ data: m }) => {
       case "snapshot":
         return post({ type: "snapshot", info: await addingChunks(() => takeSnapshot(m.name, m.meta)) });
       case "restore":
-        return post({ type: "restored", info: await restoreSnapshot(m.name, m.force === true) });
+        return post({ type: "restored", info: await restoreSnapshot(m.name, m.force === true).catch(async (e) => {
+          if (m.name === "boot") await clearBootKey();
+          throw e;
+        }) });
       case "snapshot-memory":
         return post({ type: "snapshot-memory", info: await addingChunks(() => takeMemorySnapshot(m)) });
       case "memory-snapshot-check": {
@@ -1229,23 +1289,40 @@ self.onmessage = async ({ data: m }) => {
       case "prefetch-memory":
         return post({ type: "memory-prefetched", ...(await prefetchMemory(m.name)) });
       case "restore-memory": {
-        const r = await restoreMemory(m);
+        const r = await restoreMemory(m).catch(async (e) => {
+          if (m.name === "boot") await clearBootKey();
+          throw e;
+        });
         post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
         // A boot snapshot's RAM is stored once the pod is up (import kept it in memory), a few chunks at a time when
-        // the devices are quiet (an npm install right after the boot first).
+        // the devices are quiet (an npm install right after the boot first); then its pack, one file of its chunks
+        // that the next warm boot reads in one (a RAM read chunk by chunk gets one too).
         ramResumed = true;
-        setTimeout(() => snapshots?.persistRam(quiet).catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`)), 3000);
+        setTimeout(() => snapshots?.persistRam(quiet).then(bootKeyAfterPersist, (e) => log("warn", `persist RAM: ${e?.message ?? e}`))
+          .then(() => snapshots?.packRam(quiet)).catch((e) => log("warn", `RAM pack: ${e?.message ?? e}`)), 3000);
         return;
       }
       case "fetch-boot-snapshot": {
         needSnapshots();
+        // Until it is complete again, no later boot skips the import.
+        await clearBootKey();
+        bootKey = typeof m.key === "string" ? m.key : null;
         const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name));
+        // Nothing downloaded: every chunk was in the store, and verified.
+        if (Number(r.fetchedBytes ?? 0) === 0) await writeBootKey(bootKey);
         return post({ type: "boot-snapshot", ...r });
+      }
+      case "boot-snapshot-ready": {
+        // The boot snapshot of this key is complete in the store: the host may restore it without importing it.
+        const ready = !!snapshots && typeof m.key === "string" && (await readBootKey()) === m.key && (await snapshots.list()).some((s) => s.name === m.name);
+        if (ready) bootKey = m.key;
+        return post({ type: "boot-snapshot-ready", ready });
       }
       case "snapshots":
         return post({ type: "snapshots", list: snapshots ? await snapshots.list() : [] });
       case "delete-snapshot": {
         needSnapshots();
+        if (m.name === "boot") await clearBootKey();
         const deleted = await snapshots.delete(m.name);
         if (deleted) sweepChunks(0);
         return post({ type: "snapshot-deleted", name: m.name, deleted });

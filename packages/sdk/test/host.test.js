@@ -772,6 +772,13 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
     assert.ok(logs.includes("fs restore boot") && logs.some((l) => /resuming it again \(bootSnapshotResume "always"\)/.test(l)), JSON.stringify(logs));
     assert.equal((await pod.exec("echo", ["again"])).stdout, "again\n");
     await pod.dispose();
+    // ... and with the snapshot complete in the store (an import of it said so): restored without an import.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: false, bootReady: true }), bootSnapshot, bootSnapshotResume: "always", onLog }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(logs.includes(`fs boot-snapshot-ready boot key=${bootSnapshot}/`) && !logs.some((l) => l.startsWith("fs fetch-boot-snapshot")) && logs.includes("fs restore boot"), JSON.stringify(logs));
+    assert.ok(pod.backend.timeline.some((e) => e.event === "boot snapshot in the store"));
+    await pod.dispose();
     // ... but not with local paths on the data disk: warned, cold.
     logs.length = 0;
     const withLocal = () => fsWorker("mock-fs-worker.mjs", { podId: "p8", workspace: { localPaths: ["node_modules"] } }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, dataFresh: false, bootFrom: "published" }), onLog });

@@ -1,13 +1,21 @@
 use std::io;
 
 use js_sys::{AsyncIterator, Promise, Reflect, Uint8Array};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, made, make_file, make_subdir, subdir};
-use super::js::{await_promise, get, js_err, large_quota, storage, writable_create, write_whole};
+use super::js::{
+    await_promise, get, js_err, large_quota, room_for, storage, writable_create, write_blob,
+    write_blob_header_last, write_whole,
+};
 use crate::error::{Error, Result};
-use crate::snapshot::{BlobStore, Snapshots, WithSharedChunks, referenced_chunks, sweep_shared};
+use crate::image::Manifest;
+use crate::snapshot::{
+    BlobStore, ReadRange, Snapshots, WithSharedChunks, join_all, ram_pack_chunks,
+    ram_pack_head_len, ram_pack_header, ram_pack_index, ram_pack_key, referenced_chunks,
+    sweep_shared,
+};
 
 /// A [`BlobStore`] in an OPFS directory: key `a/b/c` is file `c` in subdirectory `a/b`.
 /// Writes use sync access handles (dedicated worker), or `createWritable` where WebKit would count
@@ -220,24 +228,79 @@ impl OpfsSharedChunks {
         key: &str,
         create: bool,
     ) -> Result<Option<web_sys::FileSystemFileHandle>> {
+        if key.starts_with("packs/") {
+            return self.pack_handle(key, create).await;
+        }
         let (shard, name) = Self::names(key)?;
         let Some(d) = subdir(&self.root, shard, create).await? else {
             return Ok(None);
         };
         file(&d, name, create).await
     }
+
+    /// The file name of a RAM pack's key, `packs/<manifest id>` (`webpod-snapshot-chunks/packs/`).
+    fn pack_name(key: &str) -> Result<&str> {
+        key.strip_prefix("packs/")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| Error::Io(format!("bad pack key {key:?}")))
+    }
+
+    async fn pack_handle(
+        &self,
+        key: &str,
+        create: bool,
+    ) -> Result<Option<web_sys::FileSystemFileHandle>> {
+        let name = Self::pack_name(key)?;
+        let Some(d) = subdir(&self.root, PACKS_DIR, create).await? else {
+            return Ok(None);
+        };
+        file(&d, name, create).await
+    }
+
+    /// Whether `fh` is `m`'s pack whole: its header and index (written last) are there and
+    /// `m`'s, every chunk within the file.
+    async fn pack_complete(fh: &web_sys::FileSystemFileHandle, m: &Manifest) -> Result<bool> {
+        let f: web_sys::File = await_promise(fh.get_file()).await?.unchecked_into();
+        let size = f.size() as u64;
+        let head = ram_pack_head_len(m) as u64;
+        if size < head {
+            return Ok(false);
+        }
+        let part = f.slice_with_f64_and_f64(0.0, head as f64).map_err(js_err)?;
+        let ab: js_sys::Function = get(&part, "arrayBuffer")?.unchecked_into();
+        let p: Promise = ab.call0(&part).map_err(js_err)?.unchecked_into();
+        let bytes = Uint8Array::new(&await_promise(p).await?).to_vec();
+        let read = |o: u64, n: usize| {
+            let o = usize::try_from(o).ok()?;
+            bytes.get(o..o.checked_add(n)?).map(<[u8]>::to_vec)
+        };
+        Ok(ram_pack_index(&read, size, m).is_some())
+    }
 }
+
+/// The directory of the RAM packs in [`OpfsSharedChunks`]'s, beside the chunks' shards.
+const PACKS_DIR: &str = "packs";
 
 /// A file's bytes, `None` when it is empty.
 async fn read_nonempty(fh: &web_sys::FileSystemFileHandle) -> Result<Option<Vec<u8>>> {
+    Ok(read_nonempty_js(fh)
+        .await?
+        .map(|b| Uint8Array::new(&b).to_vec()))
+}
+
+/// [`read_nonempty`] as the ArrayBuffer the browser read.
+async fn read_nonempty_js(fh: &web_sys::FileSystemFileHandle) -> Result<Option<JsValue>> {
     let f = await_promise(fh.get_file()).await?;
     if get(&f, "size")?.as_f64().unwrap_or(0.0) == 0.0 {
         return Ok(None);
     }
     let ab: js_sys::Function = get(&f, "arrayBuffer")?.unchecked_into();
     let p: Promise = ab.call0(&f).map_err(js_err)?.unchecked_into();
-    Ok(Some(Uint8Array::new(&await_promise(p).await?).to_vec()))
+    Ok(Some(await_promise(p).await?))
 }
+
+/// Chunk reads [`OpfsSharedChunks::get_each`] keeps going ahead of the one it hands on.
+const READ_AHEAD: usize = 64;
 
 impl BlobStore for OpfsSharedChunks {
     async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -259,7 +322,136 @@ impl BlobStore for OpfsSharedChunks {
                 }
             })
             .collect();
-        crate::snapshot::join_all(reads).await.into_iter().collect()
+        join_all(reads).await.into_iter().collect()
+    }
+
+    /// The reads started [`READ_AHEAD`] at a time and handed on in order, each as it is read, while
+    /// the ones after it go on (the browser reads them while the caller decodes; a boot snapshot's
+    /// RAM is hundreds of chunks).
+    async fn get_each(
+        &mut self,
+        keys: &[String],
+        f: &mut dyn FnMut(usize, Option<Vec<u8>>) -> Result<()>,
+    ) -> Result<()> {
+        // (shard, file name) of each; each shard's directory looked up once.
+        let targets = keys
+            .iter()
+            .map(|k| Self::names(k))
+            .collect::<Result<Vec<_>>>()?;
+        let shards: Vec<&str> = targets
+            .iter()
+            .map(|(s, _)| *s)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let found = join_all(
+            shards
+                .iter()
+                .map(|s| subdir(&self.root, s, false))
+                .collect(),
+        )
+        .await;
+        let mut dirs = std::collections::BTreeMap::new();
+        for (s, d) in shards.into_iter().zip(found) {
+            dirs.insert(s, d?);
+        }
+        let start = |(shard, name): &(&str, &str)| {
+            let (dir, name) = (dirs[shard].clone(), name.to_string());
+            wasm_bindgen_futures::future_to_promise(async move {
+                let read = match dir {
+                    Some(d) => match file(&d, &name, false).await {
+                        Ok(Some(fh)) => read_nonempty_js(&fh).await,
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(None),
+                };
+                read.map(|b| b.unwrap_or(JsValue::NULL))
+                    .map_err(|e| JsValue::from_str(&e.to_string()))
+            })
+        };
+        let mut ahead = std::collections::VecDeque::new();
+        let mut next = targets.iter();
+        ahead.extend(next.by_ref().take(READ_AHEAD).map(start));
+        let mut i = 0;
+        while let Some(p) = ahead.pop_front() {
+            let b = await_promise(p).await?;
+            ahead.extend(next.next().map(start));
+            f(i, (!b.is_null()).then(|| Uint8Array::new(&b).to_vec()))?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// The file read whole as the browser's ArrayBuffer, its ranges copied out as `f` asks (a
+    /// RAM pack's chunks one at a time: no copy of it all in wasm memory).
+    async fn with_blob(
+        &mut self,
+        key: &str,
+        f: &mut dyn FnMut(u64, ReadRange<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(fh) = self.handle(key, false).await? else {
+            return Ok(false);
+        };
+        let Some(b) = read_nonempty_js(&fh).await? else {
+            return Ok(false);
+        };
+        let a = Uint8Array::new(&b);
+        let size = u64::from(a.length());
+        f(size, &|o, n| {
+            let end = o.checked_add(n as u64).filter(|&e| e <= size)?;
+            Some(a.subarray(o as u32, end as u32).to_vec())
+        })?;
+        Ok(true)
+    }
+
+    /// From the chunks' files as they are, one Blob of them after the header and index, which the
+    /// browser copies into the pack (nothing of them in wasm memory): one stream's writes
+    /// (`createWritable`, a swap file, in place at `close`) where chunks are written so, else one
+    /// sync access handle's, the header last (a pack cut short has none, and is read past). Not
+    /// when the origin has no room for it; one already whole is kept.
+    async fn put_ram_pack(&mut self, m: &Manifest) -> Result<bool> {
+        let key = ram_pack_key(m);
+        if let Some(fh) = self.pack_handle(&key, false).await?
+            && Self::pack_complete(&fh, m).await?
+        {
+            return Ok(true);
+        }
+        let chunks = ram_pack_chunks(m);
+        let (mut files, mut sizes) = (
+            Vec::with_capacity(chunks.len()),
+            Vec::with_capacity(chunks.len()),
+        );
+        for (h, _) in &chunks {
+            let Some(fh) = self.handle(&crate::snapshot::chunk_key(h), false).await? else {
+                return Ok(false);
+            };
+            let f: web_sys::File = await_promise(fh.get_file()).await?.unchecked_into();
+            if f.size() == 0.0 {
+                return Ok(false);
+            }
+            sizes.push((*h, f.size() as u32));
+            files.push(f);
+        }
+        let head = ram_pack_header(m, &sizes);
+        let total = head.len() as u64 + sizes.iter().map(|(_, n)| u64::from(*n)).sum::<u64>();
+        if !room_for(total).await {
+            return Ok(false);
+        }
+        let parts = js_sys::Array::new();
+        parts.push(&Uint8Array::from(&head[..]));
+        for f in &files {
+            parts.push(f);
+        }
+        let blob = web_sys::Blob::new_with_blob_sequence(&parts).map_err(js_err)?;
+        let dir = make_subdir(&self.root, PACKS_DIR).await?;
+        let fh = make_file(&dir, Self::pack_name(&key)?).await?;
+        if !large_quota() && get(&fh, "createWritable").is_ok_and(|f| f.is_function()) {
+            write_blob(&fh, &blob).await?;
+        } else {
+            write_blob_header_last(&fh, &blob, head.len()).await?;
+        }
+        Ok(true)
     }
 
     async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
@@ -268,8 +460,11 @@ impl BlobStore for OpfsSharedChunks {
         let r = if atomic {
             write_whole(&fh, data).await
         } else {
-            let (shard, name) = Self::names(key)?;
-            let d = make_subdir(&self.root, shard).await?;
+            let (dir, name) = match key.strip_prefix("packs/") {
+                Some(_) => (PACKS_DIR, Self::pack_name(key)?),
+                None => Self::names(key)?,
+            };
+            let d = make_subdir(&self.root, dir).await?;
             write_file(&d, name, data).await
         };
         match r {
@@ -288,8 +483,11 @@ impl BlobStore for OpfsSharedChunks {
     }
 
     async fn delete(&mut self, key: &str) -> Result<()> {
-        let (shard, name) = Self::names(key)?;
-        let Some(d) = subdir(&self.root, shard, false).await? else {
+        let (dir, name) = match key.strip_prefix("packs/") {
+            Some(_) => (PACKS_DIR, Self::pack_name(key)?),
+            None => Self::names(key)?,
+        };
+        let Some(d) = subdir(&self.root, dir, false).await? else {
             return Ok(());
         };
         match await_promise(d.remove_entry(name)).await {
@@ -299,13 +497,31 @@ impl BlobStore for OpfsSharedChunks {
         }
     }
 
-    /// `chunks`: every chunk (each shard's files).
+    /// `chunks`: every chunk (each shard's files); `packs`: every RAM pack.
     async fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+        if prefix == "packs" {
+            let Some(d) = subdir(&self.root, PACKS_DIR, false).await? else {
+                return Ok(Vec::new());
+            };
+            let mut out: Vec<String> = entry_names(&d)
+                .await?
+                .into_iter()
+                .filter(|n| Self::pack_name(&format!("packs/{n}")).is_ok())
+                .map(|n| format!("packs/{n}"))
+                .collect();
+            out.sort();
+            return Ok(out);
+        }
         if prefix != "chunks" {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for shard in entry_names(&self.root).await? {
+        // (a shard is two hex digits: not the packs' directory)
+        for shard in entry_names(&self.root)
+            .await?
+            .into_iter()
+            .filter(|s| s.len() == 2)
+        {
             let Ok(Some(d)) = subdir(&self.root, &shard, false).await else {
                 continue; // not a directory
             };
@@ -384,7 +600,9 @@ pub async fn gc_shared_chunks(mut gate: impl AsyncFnMut() -> bool) -> Result<Sha
         }
     }
     let mut shared = OpfsSharedChunks::open().await?;
-    let keys = shared.list("chunks").await?;
+    // (the RAM packs with the chunks: one whose RAM no snapshot has goes)
+    let mut keys = shared.list("packs").await?;
+    keys.extend(shared.list("chunks").await?);
     for batch in keys.chunks(SWEEP_BATCH) {
         if !gate().await {
             gc.stopped = true;
@@ -455,6 +673,27 @@ impl BlobStore for AnyBlobStore {
     }
     async fn get_many(&mut self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
         any!(self, s => s.get_many(keys).await)
+    }
+    async fn get_each(
+        &mut self,
+        keys: &[String],
+        f: &mut dyn FnMut(usize, Option<Vec<u8>>) -> Result<()>,
+    ) -> Result<()> {
+        any!(self, s => s.get_each(keys, f).await)
+    }
+    async fn with_blob(
+        &mut self,
+        key: &str,
+        f: &mut dyn FnMut(u64, ReadRange<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        any!(self, s => s.with_blob(key, f).await)
+    }
+    /// OPFS's; IndexedDB (where OPFS's sync access handles do not work) keeps none.
+    async fn put_ram_pack(&mut self, m: &Manifest) -> Result<bool> {
+        match self {
+            AnyBlobStore::Opfs(s) => s.put_ram_pack(m).await,
+            AnyBlobStore::Idb(_) => Ok(false),
+        }
     }
 }
 

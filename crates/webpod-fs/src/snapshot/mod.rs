@@ -12,6 +12,7 @@ mod export;
 mod fetch;
 mod index;
 mod memory;
+mod ram_pack;
 mod store;
 mod stream;
 #[cfg(test)]
@@ -29,9 +30,17 @@ pub use memory::{
 #[cfg(all(target_arch = "wasm32", feature = "bindings"))]
 pub(crate) use store::put_chunk;
 pub use store::{
-    BlobStore, MemoryBlobStore, WithSharedChunks, decode_chunk, discard_corrupt, encode_chunk,
-    referenced_chunks, sweep_shared,
+    BlobStore, MemoryBlobStore, ReadRange, WithSharedChunks, decode_chunk, discard_corrupt,
+    encode_chunk, referenced_chunks, sweep_shared,
 };
 pub use stream::{ChunkSink, ChunkSource};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use {
+    ram_pack::{
+        chunks_of as ram_pack_chunks, head_len as ram_pack_head_len, header as ram_pack_header,
+        index as ram_pack_index, pack_key as ram_pack_key,
+    },
+    store::chunk_key,
+};
 
 pub use crate::image::Manifest;

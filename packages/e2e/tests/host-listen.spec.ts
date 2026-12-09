@@ -231,3 +231,72 @@ for (const exec of [false, true]) {
     expect(r.listening).toEqual([18030]);
   });
 }
+
+// A host process's connection to a guest server, idle for 30 s (js-debug's inspector connection while the program is
+// paused): it goes on both ways. The agent's HostConnect forwarder ended it after 10 s (its offer's receive timeout).
+test("a host process's connection to a guest server stays open while idle", async ({ page }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+  test.setTimeout(600_000);
+  await page.goto(`/pod-live/index.html?host=1&net=1&pod=e2e-idle-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const r = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    const echo = pod.spawn('sh', ['-c', `WEBPOD_NODE=guest exec node -e "require('net').createServer((c) => c.pipe(c)).listen(18050, '127.0.0.1', () => console.log('listening'))"`], { stdin: '' });
+    const reader = echo.stdout.getReader();
+    let up = '';
+    while (!up.includes('listening')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      up += new TextDecoder().decode(value);
+    }
+    const client = pod.spawn('node', ['-e', `
+      const c = require('net').connect(18050, 'localhost'), got = [], t0 = Date.now();
+      c.on('data', (d) => got.push(String(d)));
+      c.on('close', () => console.log('closed at ' + Math.round((Date.now() - t0) / 1000) + ' s'));
+      c.on('error', (e) => console.log('error ' + e.code));
+      c.write('one');
+      setTimeout(() => c.write('two'), 30000);
+      setTimeout(() => { console.log(got.join('|')); c.destroy(); }, 31500);`], { stdin: '' });
+    const [out, st] = await Promise.all([new Response(client.stdout).text(), client.exit]);
+    echo.kill();
+    await pod.dispose();
+    return { runner: client.runner, code: st.code, lines: out.trim().split('\n') };
+  });
+  expect(r.runner).toBe('host');
+  expect(r.code).toBe(0);
+  // (an early end prints its close first)
+  expect(r.lines[0]).toBe('one|two');
+});
+
+// The guest's own listeners (an agent with listen-watch): a guest server's listen and close.
+test("pod.net.on: a guest process's listen and close (listen-watch)", async ({ page }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(600_000);
+  await page.goto(`/pod-live/index.html?net=1&pod=e2e-listen-guest-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const r = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    if (!/(^|\s)listen-watch(\s|$)/.test(pod.backend.agent ?? '')) return { skipped: pod.backend.agent };
+    const events: unknown[] = [];
+    const until = async (f: () => boolean) => { for (const end = Date.now() + 60000; !f() && Date.now() < end; ) await new Promise((ok) => setTimeout(ok, 50)); };
+    const offs = ['listen', 'close'].map((type) => pod.net.on(type, (e: any) => e.port === 18031 && events.push({ type, runner: e.runner, address: e.address, pid: typeof e.pid, command: e.command })));
+    const p = pod.spawn('nc', ['-l', '-p', '18031']);
+    await until(() => events.length === 1);
+    const listening = (await pod.net.listening()).some((e: any) => e.port === 18031 && e.runner === 'guest');
+    p.kill('SIGKILL');
+    await p.exit.catch(() => {});
+    await until(() => events.length === 2);
+    offs.forEach((off: () => void) => off());
+    await pod.dispose();
+    return { events, listening };
+  });
+  test.skip('skipped' in r, `the image's agent has no listen-watch (${(r as { skipped?: string }).skipped})`);
+  expect(r.listening).toBe(true);
+  expect(r.events).toEqual([
+    { type: 'listen', runner: 'guest', address: '0.0.0.0', pid: 'number', command: 'nc -l -p 18031' },
+    { type: 'close', runner: 'guest', address: '0.0.0.0', pid: 'number', command: 'nc -l -p 18031' },
+  ]);
+});

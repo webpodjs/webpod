@@ -141,11 +141,30 @@ pub fn connect(port: u16) -> (i32, u16) {
         stop(&offer);
         STATE.lock().unwrap().listeners.remove(&id);
         match accepted {
-            Some(s) => splice(s, upstream),
+            // The accepted socket has the offer's SO_RCVTIMEO (Linux copies it): without clearing it, a connection
+            // idle for OFFER_TIMEOUT would end (its read times out, and an error ends both directions).
+            Some(s) if s.set_read_timeout(None).is_ok() => splice(s, upstream),
+            Some(s) => {
+                reset_stream(&s);
+                reset_stream(&upstream);
+            }
             None => reset_stream(&upstream),
         }
     });
     (0, via)
+}
+
+/// The inodes of the agent's own listening sockets (HostListen's, HostConnect's offers): ports.rs leaves them out.
+pub fn own_inodes() -> std::collections::HashSet<u64> {
+    let st = STATE.lock().unwrap();
+    st.listeners
+        .values()
+        .filter_map(|l| {
+            // SAFETY: fstat(2) of a socket we own, into a zeroed stat.
+            let mut s: libc::stat = unsafe { std::mem::zeroed() };
+            (unsafe { libc::fstat(l.as_raw_fd(), &mut s) } == 0).then_some(s.st_ino)
+        })
+        .collect()
 }
 
 /// HostUnlisten: the socket is closed; connections forwarded already go on.
