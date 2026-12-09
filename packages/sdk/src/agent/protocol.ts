@@ -80,7 +80,32 @@ export type HostMsg =
   | { type: "kill"; req: number; pid: number; signal: number; uid: number }
   /** Watch the guest's listening TCP sockets every intervalMs (0: answer once, stop watching; agents with `listen-watch`). */
   | { type: "watchListen"; req: number; intervalMs: number }
+  | HostUnixMsg
   | HostModeMsg;
+
+/**
+ * Host unix sockets (agents with `host-unix`, docs/design/agent-protocol.md "Host unix sockets"): host -> guest. A host
+ * process's listener bound in the guest (a leading "\0": abstract), a host process's connect to a guest socket, and
+ * the connections' bytes (at most MAX_CHUNK a frame, DEFAULT_WINDOW unacknowledged).
+ */
+export type HostUnixMsg =
+  | { type: "unixListen"; req: number; path: string; uid: number; gid: number; umask: number }
+  | { type: "unixUnlisten"; req: number }
+  | { type: "unixConnect"; req: number; path: string; uid: number; gid: number }
+  | { type: "unixData"; conn: number; data: Uint8Array }
+  | { type: "unixAck"; conn: number; bytes: number }
+  | { type: "unixEnd"; conn: number }
+  | { type: "unixClose"; conn: number };
+
+/** Host unix sockets: guest -> host. */
+export type GuestUnixMsg =
+  | { type: "unixListening"; req: number; errno: number }
+  | { type: "unixAccepted"; req: number; conn: number }
+  | { type: "unixConnected"; req: number; errno: number; conn: number }
+  | { type: "unixData"; conn: number; data: Uint8Array }
+  | { type: "unixAck"; conn: number; bytes: number }
+  | { type: "unixEnd"; conn: number }
+  | { type: "unixClose"; conn: number };
 
 /** Host mode (agents with `host-exec`, docs/design/agent-protocol.md "Host mode"): host -> guest. */
 export type HostModeMsg =
@@ -150,6 +175,7 @@ export type GuestMsg =
   | { type: "killed"; req: number; errno: number }
   /** The guest's listening sockets: all (full, answering watchListen req) or what opened and closed since (req 0). */
   | { type: "listening"; req: number; full: boolean; sockets: ListenEntryMsg[] }
+  | GuestUnixMsg
   | GuestHostModeMsg;
 
 /** A listening socket of the guest (listening): pid 0 and command "" when not known. */
@@ -314,6 +340,27 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "watchListen":
       w.u8(0x22).u32(msg.req).u32(msg.intervalMs);
+      break;
+    case "unixListen":
+      w.u8(0x23).u32(msg.req).str(msg.path).u32(msg.uid).u32(msg.gid).u32(msg.umask);
+      break;
+    case "unixUnlisten":
+      w.u8(0x24).u32(msg.req);
+      break;
+    case "unixConnect":
+      w.u8(0x25).u32(msg.req).str(msg.path).u32(msg.uid).u32(msg.gid);
+      break;
+    case "unixData":
+      w.u8(0x26).u32(msg.conn).bytes(msg.data);
+      break;
+    case "unixAck":
+      w.u8(0x27).u32(msg.conn).u32(msg.bytes);
+      break;
+    case "unixEnd":
+      w.u8(0x28).u32(msg.conn);
+      break;
+    case "unixClose":
+      w.u8(0x29).u32(msg.conn);
       break;
     case "hostExecInfo":
       w.u8(0x11).strs(msg.runners).strs(msg.mounts).strs(msg.excludes);
@@ -557,6 +604,20 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       const sockets = Array.from({ length: r.len() }, () => ({ open: r.bool(), addr: r.str(), port: r.u16(), uid: r.u32(), pid: r.u32(), command: r.str() }));
       return r.finish({ type: "listening", req, full, sockets });
     }
+    case 0x99:
+      return r.finish({ type: "unixListening", req: r.u32(), errno: r.i32() });
+    case 0x9a:
+      return r.finish({ type: "unixAccepted", req: r.u32(), conn: r.u32() });
+    case 0x9b:
+      return r.finish({ type: "unixConnected", req: r.u32(), errno: r.i32(), conn: r.u32() });
+    case 0x9c:
+      return r.finish({ type: "unixData", conn: r.u32(), data: r.bytes() });
+    case 0x9d:
+      return r.finish({ type: "unixAck", conn: r.u32(), bytes: r.u32() });
+    case 0x9e:
+      return r.finish({ type: "unixEnd", conn: r.u32() });
+    case 0x9f:
+      return r.finish({ type: "unixClose", conn: r.u32() });
     case 0x8b: {
       const req = r.u32();
       const warnings = Array.from({ length: r.len() }, () => r.str());

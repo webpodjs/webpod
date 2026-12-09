@@ -193,6 +193,8 @@ export interface PodBackend {
   readonly hostNet?: import("./host-exec/controller.js").HostNet | null;
   /** Host processes' ports held in the guest and forwarded to them (agents with `host-listen`). */
   readonly hostListen?: import("./host-exec/controller.js").HostGuestPorts | null;
+  /** Host processes' unix sockets bound in the guest, guest programs' sockets reached (agents with `host-unix`). */
+  readonly hostUnix?: import("./host-exec/controller.js").HostGuestUnix | null;
   /** The guest's node shim (agents with `host-exec`): HostSpawn and its stdio. */
   readonly hostMode?: import("./agent/backend.js").HostModeChannel | null;
   /**

@@ -2,12 +2,14 @@
 // on Pipe handles (src/impl-proc.js). A listener is registered with the controller by its path (the socket file's real
 // path; a name starting with "\0" is Linux's abstract namespace), and the socket file is made in the file system at
 // bind, as bind(2) makes it (stat says socket; close removes it, as libuv does). A connection is a MessagePort pair the
-// controller makes between the two processes' Workers: the bytes go straight from one to the other. Only host
-// processes take part: a guest's socket file is there, but no host listens behind it.
-//   <- unix-listen { key } (blocks on ctl for { req } | { error }), unix-unlisten { req }, unix-connect { id, key },
+// controller makes between the two processes' Workers: the bytes go straight from one to the other. With an agent that
+// has host-unix (docs/design/agent-protocol.md "Host unix sockets") the controller binds a listener's path in the guest
+// too, and a connect to a path no host process listens on reaches a guest program's socket: such a connection's other
+// end is the controller's, which carries it over the agent's channel. Without, only host processes take part.
+//   <- unix-listen { key, umask } (blocks on ctl for { req } | { error }), unix-unlisten { req }, unix-connect { id, key },
 //      unix-close { cid }, unix-pass { cid } (this process passes its end to another, a handle sent over IPC),
 //      unix-adopt { cid } (this process took an end another passed: its peer's gone goes here now)
-//   -> unix-accept { req, cid, port }, unix-connected { id, cid, port } | { id, error }, unix-gone { cid }
+//   -> unix-accept { req, cid, port }, unix-connected { id, cid, port } | { id, error, errno?, guest? }, unix-gone { cid }
 // On a connection's port: { type: "data", data }, { type: "ack", bytes } (the reader took them), { type: "end" } (FIN:
 // the other way stays open), { type: "reset" }, { type: "held", on } (the writer has bytes waiting for the window).
 const UV = { ENOENT: -2, EADDRINUSE: -98, ECONNREFUSED: -111, ECONNRESET: -104, EINVAL: -22, ECANCELED: -125 };
@@ -21,7 +23,7 @@ const NOT_HOST = " (no host process listens on it: host processes cannot connect
 // The realm's: node replaces globalThis.queueMicrotask with its own.
 const hostQueueMicrotask = globalThis.queueMicrotask;
 
-export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTimeout }) {
+export function unixClient({ post, call, vfs, abs, umask = () => 0o22, setTimeout = globalThis.setTimeout }) {
   let next = 1;
   /** req -> onconnection(attach) */
   const servers = new Map();
@@ -156,7 +158,8 @@ export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTi
       } else if (m.type === "unix-connected") {
         const cb = connecting.get(m.id);
         connecting.delete(m.id);
-        cb?.(m.error ? UV.ECONNREFUSED : 0, m.port ? (ev) => connection(m.cid, m.port, ev) : null);
+        // (guest: the guest was asked too, and said errno)
+        cb?.(m.error ? (m.errno ?? UV.ECONNREFUSED) : 0, m.port ? (ev) => connection(m.cid, m.port, ev) : null, m.guest === true);
       } else if (m.type === "unix-gone") conns.get(m.cid)?.gone();
     },
     /** bind(2): the socket file at name (relative to the cwd), or the abstract name. { key, path? } | { error } */
@@ -172,7 +175,7 @@ export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTi
     },
     /** Takes the connections to key: { close() } | { error }. */
     listen(key, onconnection) {
-      const r = call({ type: "unix-listen", key });
+      const r = call({ type: "unix-listen", key, umask: umask() });
       if (r.error) return { error: r.error };
       servers.set(r.req, onconnection);
       return { close: () => { if (servers.delete(r.req)) post({ type: "unix-unlisten", req: r.req }); } };
@@ -192,7 +195,7 @@ export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTi
         try { st = vfs.stat(path, true); } catch (e) { return setTimeout(() => cb(e.errno ?? UV.ENOENT, null), 0); }
         if ((st.mode & S_IFMT) !== S_IFSOCK) return setTimeout(() => cb(UV.ECONNREFUSED, null), 0);
         const done = cb;
-        cb = (status, attach) => done(status, attach, status === UV.ECONNREFUSED ? NOT_HOST : undefined);
+        cb = (status, attach, guest) => done(status, attach, status === UV.ECONNREFUSED && !guest ? NOT_HOST : undefined);
       }
       const id = next++;
       connecting.set(id, cb);

@@ -781,6 +781,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     get hostListen() {
       return agent?.hostListen ?? null;
     },
+    get hostUnix() {
+      return agent?.hostUnix ?? null;
+    },
     get hostMode() {
       return agent?.hostMode ?? null;
     },

@@ -251,7 +251,7 @@ async function run(m) {
     else if (op === "unix-listen") {
       const ctl = new Int32Array(boot.ctl, 0, 2);
       Atomics.store(ctl, 0, 0);
-      parentPort.postMessage({ type: "unix-listen", key: x[0] });
+      parentPort.postMessage({ type: "unix-listen", key: x[0], ...(x[1] !== undefined ? { umask: x[1] } : {}) });
       while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
@@ -298,7 +298,7 @@ async function run(m) {
       const id = Math.random();
       parentPort.postMessage({ type: "unix-connect", id, key: x[0] });
       const r = await unixMessage((u) => u.type === "unix-connected" && u.id === id);
-      if (r.error) out(1, JSON.stringify({ error: r.error }) + "\n");
+      if (r.error) out(1, JSON.stringify({ error: r.error, ...(r.errno !== undefined ? { errno: r.errno } : {}), ...(r.guest ? { guest: true } : {}) }) + "\n");
       else {
         let got = "";
         await new Promise((resolve) => r.port.on("message", (d) => { if (d.type === "data") got += td.decode(d.data); else if (d.type === "end") resolve(); }));
@@ -307,6 +307,8 @@ async function run(m) {
           await unixMessage((u) => u.type === "unix-gone" && u.cid === r.cid);
           out(1, "gone\n");
         }
+        // As close(2) of a connection whose bytes it read: its FIN, then the close.
+        r.port.postMessage({ type: "end" });
         r.port.close();
         parentPort.postMessage({ type: "unix-close", cid: r.cid });
       }

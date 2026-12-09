@@ -772,7 +772,7 @@ async function boot(m) {
   const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");
   const absDir = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
   // Unix sockets with the pod's other host processes (src/unix-socket.js), registered with the controller.
-  host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, setTimeout: hostSetTimeout });
+  host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, umask: () => host.umask, setTimeout: hostSetTimeout });
   unixMessage = (msg) => host.unix.onMessage(msg);
   // UDP with the pod's other host processes (src/udp-socket.js): a bound socket is a side effect (others reach it).
   host.udp = udpClient({ post: hostPost, call: ctlCall, warn: (why) => host.write(2, "webpod: " + why + "\n") });

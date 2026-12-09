@@ -33,6 +33,8 @@ mod session;
 mod shim;
 #[cfg(target_os = "linux")]
 mod sys;
+#[cfg(target_os = "linux")]
+mod unix;
 
 const USAGE: &str = "usage: webpod-agent [--stdio | --device PATH | --vsock-connect CID:PORT | --vsock-listen PORT]";
 
