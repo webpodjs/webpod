@@ -943,9 +943,10 @@ async function run() {
   check(wcWritable ? "WebKit: a new file of exactly 16 MiB costs 16 MiB of quota, not 32, in one write" : "a new file of exactly 16 MiB reads back",
     rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/pow2.bin"), pow2Data) && (!wcWritable || (pow2MiB < 24 && pow2Made.writes === 1 + pow2Made.again)), { pow2MiB, ...pow2Made });
 
-  // A new file that the FS Worker's sync (every second) meets still open gets its object then, with createWritable, and
-  // its bytes stay for a write whole at its close: it was given a sync access handle for its later bytes, which
-  // WebKit charged the next power of two.
+  // A new file that the FS Worker's sync (every second) meets still open, and open for 5 s (until then its creation
+  // waits for its close: docs/design/workspace-fs.md, "New files whole or absent"), gets its object then, with
+  // createWritable, and its bytes stay for a write whole at its close: it was given a sync access handle for its later
+  // bytes, which WebKit charged the next power of two.
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
   const settledStats = async () => {
     let s;
@@ -969,7 +970,7 @@ async function run() {
   };
   const openBefore = await wcStats(), openUsage0 = await wcSettled();
   const openRep = await p9x([p9(110, 6000, u32(0), u32(1504), u16(1), "wc"), p9(14, 6001, u32(1504), "open.bin", u32(0o102), u32(0o644), u32(1000)), ...openWrites(0, half, 6002)]);
-  await sleep(1500);
+  await sleep(6500);
   const openMid = await wcStats();
   openRep.push(...(await p9x([...openWrites(half, wcHuge, 6400), p9(120, 6999, u32(1504))])));
   const openAfter = await settledStats();
@@ -3017,15 +3018,21 @@ async function removals(opfs) {
     failed.length === 0,
     { failed, orphans: orphans.length, lowLeft: low.inos.filter((i) => left.has(i)).length, reused: again.inos.filter((i) => orphans.includes(i)).length,
       newMissing: again.inos.filter((i) => !blobs2.has(i)).length, orphansLeft: low.inos.filter((i) => blobs2.has(i)).length, bad, settleMs, settled2 });
-  // N files unlinked at once: the unlinks do not wait for their objects, which go in the background.
+  // N files unlinked at once: the unlinks do not wait for their objects, which go in the background once the records
+  // of their removal are flushed (the sync after the burst, 100 ms after the changes stop).
   const before = await blobs();
   const t0 = performance.now();
   const u3 = await unlinkAll(ws, names("r", N));
   const right = await workspaceStats(wk);
-  const drained = await until(wk, (s) => s.removing === 0);
+  let drained, after;
+  const deadline = performance.now() + 10000;
+  do {
+    await sleep(20);
+    drained = await until(wk, (s) => s.removing === 0);
+    after = await blobs();
+  } while (again.inos.some((i) => after.has(i)) && performance.now() < deadline);
   const drainMs = +(performance.now() - t0).toFixed(1);
-  const after = await blobs();
-  check("removals: files unlinked at once, their objects removed in the background, all gone",
+  check("removals: files unlinked at once, their objects removed in the background once their removal is flushed, all gone",
     u3.ok && again.inos.every((i) => before.has(i)) && drained?.removing === 0 && again.inos.every((i) => !after.has(i)) && drained.failures.remove === 0,
     { u3, drained });
   timings.removals = { files: N, unlinkMs: u3.ms, drainMs, removingAfterUnlinks: right?.removing, orphans: orphans.length };
