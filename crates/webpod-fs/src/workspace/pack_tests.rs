@@ -207,6 +207,96 @@ fn a_switch_to_version_2_cut_short_leaves_a_store_both_releases_open() {
 }
 
 #[test]
+fn a_store_whose_guard_reads_empty_opens_from_version_2_and_gets_its_guard_again() {
+    let mut ws = open(new_store(), PackMode::On);
+    let (small, medium, big) = three(&mut ws);
+    block_on(ws.sync()).unwrap();
+    let good = close(ws, false);
+    assert!(guarded(&good.v1));
+    // Version 1's files read empty, or torn at their first record (a short read, a crash
+    // between a truncate and its write): not a fresh store, whose open would wipe it.
+    let torn = |f: &MemoryLogFile| {
+        let mut data = f.data.clone();
+        data.truncate(40);
+        MemoryLogFile {
+            durable: data.clone(),
+            data,
+        }
+    };
+    for v1 in [Default::default(), good.v1.clone().map(|f| torn(&f))] {
+        let mut ws = open(Store { v1, ..good.clone() }, PackMode::On);
+        assert!(ws.recovered());
+        assert_eq!(read(&mut ws, "small"), small);
+        assert_eq!(read(&mut ws, "medium"), medium);
+        assert_eq!(read(&mut ws, "big"), big);
+        let s = close(ws, true);
+        assert!(guarded(&s.v1));
+        assert!(!open(s, PackMode::On).recovered());
+    }
+}
+
+#[test]
+fn a_store_with_files_but_no_log_that_reads_is_refused_and_left_as_it_is() {
+    let mut ws = open(new_store(), PackMode::On);
+    three(&mut ws);
+    block_on(ws.sync()).unwrap();
+    let good = close(ws, false);
+    let gone = Store {
+        v1: Default::default(),
+        v2: Default::default(),
+        ..good.clone()
+    };
+    let before = (gone.content.objects.len(), gone.content.packs.len());
+    let mut opened = block_on(Workspace::open_v2(
+        gone.content.clone(),
+        gone.v1.clone(),
+        gone.v2.clone(),
+        opts(PackMode::On),
+    ));
+    assert!(
+        matches!(opened, Err(Errno::EUCLEAN)),
+        "{:?}",
+        opened.as_ref().err()
+    );
+    // Version 2's log gone, the guard there: refused as well.
+    opened = block_on(Workspace::open_v2(
+        good.content.clone(),
+        good.v1.clone(),
+        Default::default(),
+        opts(PackMode::On),
+    ));
+    assert!(matches!(opened, Err(Errno::EUCLEAN)));
+    assert_eq!(
+        (gone.content.objects.len(), gone.content.packs.len()),
+        before
+    );
+    // A store at version 1 (no packs): the same.
+    let mut ws: Ws = block_on(Workspace::open(
+        MemoryContent::with_packs(),
+        Default::default(),
+        opts(PackMode::Off),
+    ))
+    .unwrap();
+    put(&mut ws, "big", &bytes(PACK_MAX as usize + 1, 9));
+    block_on(ws.sync()).unwrap();
+    let (content, _, _, _) = ws.into_parts_v2();
+    assert_eq!(content.objects.len(), 1);
+    let refused: Result<Ws, _> = block_on(Workspace::open(
+        content.clone(),
+        Default::default(),
+        opts(PackMode::Off),
+    ));
+    assert!(matches!(refused, Err(Errno::EUCLEAN)));
+    // A fresh store (nothing in it) still opens.
+    let fresh: Result<Ws, _> = block_on(Workspace::open(
+        MemoryContent::with_packs(),
+        Default::default(),
+        opts(PackMode::Off),
+    ));
+    assert!(fresh.is_ok());
+}
+
+#[test]
 fn a_packed_file_written_again_leaves_its_pack_and_goes_back_at_its_close() {
     let mut ws = open(new_store(), PackMode::On);
     let ino = put(&mut ws, "f", &bytes(3 * INLINE_MAX as usize, 7));
