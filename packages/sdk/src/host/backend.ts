@@ -54,9 +54,11 @@ export interface EngineOptions {
    * resumes from it instead of booting cold. Memory, vCPUs and the kernel command line left to their defaults come from its
    * boot.json on every boot of the pod, so the machine matches it; the data disk must be at least
    * as large as the snapshot's and the devices (workspace share, NIC) the same. Needs `fs` as a
-   * factory; anything that fails boots cold.
+   * factory; anything that fails boots cold. Several (an image's variants, e.g. `boot/` and `boot-384m/`, of other
+   * guest RAMs): with `memory` the one of that memory; without, the one of the least memory on a constrained
+   * device (a phone, a tablet, at most 4 GB), the first elsewhere.
    */
-  bootSnapshot?: string;
+  bootSnapshot?: string | string[];
   /**
    * When the pod resumes from `bootSnapshot`: `"first"` (default) on its first boot only, later boots are cold;
    * `"always"` on every boot: the data disk is the snapshot's again each time, which discards what the guest changed
@@ -406,6 +408,26 @@ async function loadPublishedBoot(url: string, onLog?: (level: string, text: stri
   }
 }
 
+/**
+ * The boot snapshot a pod takes of an image's variants (`bootSnapshot` as an array, docs/design/snapshot.md §5): with a
+ * memory of the app's, the one whose boot.json has it (else the first, whose binding then says why it does not
+ * resume); else on a constrained device (a phone, a tablet, at most 4 GB) the one of the least memory, elsewhere the
+ * first. One whose boot.json does not load is not taken.
+ */
+async function chooseBootSnapshot(urls: string[], config: PodConfig, onLog?: (level: string, text: string) => void): Promise<{ url: string; boot: PublishedBoot } | undefined> {
+  if (urls.length === 1) {
+    const boot = await loadPublishedBoot(urls[0], onLog);
+    return boot ? { url: urls[0], boot } : undefined;
+  }
+  const loaded = (await Promise.all(urls.map(async (url) => ({ url, boot: await loadPublishedBoot(url, onLog) })))).filter((v): v is { url: string; boot: PublishedBoot } => v.boot !== undefined);
+  if (!loaded.length) return undefined;
+  if (!config.defaults?.memory) return loaded.find((v) => v.boot.memoryBytes === config.memoryBytes) ?? loaded[0];
+  if (!constrainedDevice()) return loaded[0];
+  const pick = loaded.reduce((a, b) => ((b.boot.memoryBytes ?? Infinity) < (a.boot.memoryBytes ?? Infinity) ? b : a));
+  if (pick !== loaded[0]) onLog?.("info", `boot snapshot: ${pick.url}, the image's of the least memory (a constrained device)`);
+  return pick;
+}
+
 /** Where a staged backend's guest is (docs/design/staged-boot.md). */
 /** "none": a host-only pod's (EngineOptions.guest false). */
 export type GuestState = "booting" | "ready" | "failed" | "none";
@@ -464,14 +486,17 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   };
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
-  const bootUrl = !noGuest && options.bootSnapshot && !options.snapshot ? (options.bootSnapshot.endsWith("/") ? options.bootSnapshot : `${options.bootSnapshot}/`) : undefined;
+  // Several boot snapshots of the image (its variants: another guest RAM): one is chosen by its boot.json.
+  const bootUrls = noGuest || options.snapshot ? [] : (Array.isArray(options.bootSnapshot) ? options.bootSnapshot : options.bootSnapshot ? [options.bootSnapshot] : []).map((u) => (u.endsWith("/") ? u : `${u}/`));
   // The FS Worker opens its volumes while boot.json loads; the engine waits for it (its machine).
   const opening = typeof options.fs === "function" ? options.fs() : undefined;
   opening?.catch(() => {}); // reported below
   // The net Worker's stack starts meanwhile too (host sockets, the CA): the pod's from now on.
   const netStarted = options.net?.start?.(noGuest ? { guest: false } : undefined);
   netStarted?.catch(() => {}); // reported below
-  const published = bootUrl ? await loadPublishedBoot(bootUrl, options.onLog) : undefined;
+  const chosen = bootUrls.length ? await chooseBootSnapshot(bootUrls, config, options.onLog) : undefined;
+  const bootUrl = chosen?.url;
+  const published = chosen?.boot;
   if (published) {
     // Every boot of the pod: the machine stays the snapshot's, which its binding requires.
     if (config.defaults?.memory && published.memoryBytes) config = { ...config, memoryBytes: published.memoryBytes };

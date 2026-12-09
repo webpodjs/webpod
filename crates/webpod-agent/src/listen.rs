@@ -141,7 +141,13 @@ pub fn connect(port: u16) -> (i32, u16) {
         stop(&offer);
         STATE.lock().unwrap().listeners.remove(&id);
         match accepted {
-            Some(s) => splice(s, upstream),
+            // The accepted socket has the offer's SO_RCVTIMEO (Linux copies it): without clearing it, a connection
+            // idle for OFFER_TIMEOUT would end (its read times out, and an error ends both directions).
+            Some(s) if s.set_read_timeout(None).is_ok() => splice(s, upstream),
+            Some(s) => {
+                reset_stream(&s);
+                reset_stream(&upstream);
+            }
             None => reset_stream(&upstream),
         }
     });

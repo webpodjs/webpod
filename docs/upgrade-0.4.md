@@ -22,3 +22,8 @@ What an app built on 0.3.x changes, or should know, when it moves to 0.4.0. The 
 - **`PodBackend`** has more optional members (`guestState`, `guest`, `onGuest`, `podCa`, `listens`): a backend of your own needs none of them.
 - **A net Worker of your own** (`netWorker(url)` with another script) gets `{ type: "start" }` before the engine's `attach` and must answer it with `{ type: "started" }`, and `{ type: "detach" }` with `{ type: "detached" }` (`packages/net-worker/README.md`, "Messages"). **An FS Worker of your own** gets `{ type: "detach-engine" }` when an engine that is not the pod's last goes, answered with `{ type: "engine-detached" }`.
 - **TypeScript**: `EngineOptions.manifestUrl` is optional (a host-only pod has none; a pod with a guest still needs it, `ENGINE_UNAVAILABLE` without), and `pod.backend` of an engine pod is a `StagedEngineBackend` (`bootedFrom` may be `null`).
+
+## From 0.4.0 to 0.4.1
+
+- **A host process that handles a signal is no longer ended by `p.kill()` alone**: the signal goes to its handler (node's `process.on`, a WASIX program's signal callback: git's cleanup of a clone it did not finish), which may leave it running, as natively. Where it must end, send SIGKILL after a timeout (`p.kill()`, then `p.kill("SIGKILL")` if `p.exit` has not settled): [0.4.1's release notes](release-notes/0.4.1.md#upgrading-from-040).
+- **0.4.1's images** have the guest agent's fix of idle host connections into the guest and the 384 MiB boot snapshots for phones and tablets (`boot-384m/`, passed with `boot/`).
