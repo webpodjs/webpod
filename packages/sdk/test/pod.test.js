@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Pod, WebPodError, createFsRouter, detectFeatures, parseSize } from "../dist/index.js";
 import { constrainedDevice } from "../dist/features.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
+import { withRelease } from "../dist/pod.js";
 
 const boot = (options = {}) => Pod.boot({ backend: createMemoryBackend(), ...options });
 
@@ -218,4 +219,18 @@ test("fs router: longest prefix wins, EXDEV across mounts", async () => {
   const counting = (fs, name) => Object.create(fs, { sync: { value: async () => void synced.push(name) } });
   await createFsRouter(counting(root, "root"), { "/workspace": counting(ws, "ws"), "/workspace/deep": counting(deep, "deep"), "/workspace/nm": null }).sync();
   assert.deepEqual(synced.sort(), ["deep", "root", "ws"]);
+});
+
+test("a pod on a LAN: its backend's dispose gets the options (an execution origin's pod deletes its storage), then the LAN is released", async () => {
+  // (Pod.boot wraps the backend of a pod with network.lan so that its dispose releases the LAN: a remote pod's
+  // dispose({ deleteStorage: true }) went through it without the option, and nothing was deleted)
+  const events = [];
+  const backend = { dispose: async (options) => void events.push(["dispose", options]) };
+  const wrapped = withRelease(backend, () => events.push(["release"]));
+  assert.equal(wrapped, backend);
+  await wrapped.dispose({ deleteStorage: true });
+  assert.deepEqual(events, [["dispose", { deleteStorage: true }], ["release"]]);
+  // Without a LAN: the backend as it is.
+  const plain = { dispose: async () => {} };
+  assert.equal(withRelease(plain, null).dispose, plain.dispose);
 });

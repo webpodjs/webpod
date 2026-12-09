@@ -231,13 +231,16 @@ function ephemeralOf(options: BootOptions): { maxBytes?: number; cache?: boolean
 }
 
 
-/** `backend` with `release` run once it is disposed (same object, its dispose wrapped). */
-function withRelease<B extends PodBackend>(backend: B, release: (() => void) | null): B {
+/**
+ * `backend` with `release` run once it is disposed (same object, its dispose wrapped, its options passed on: an
+ * execution origin's pod deletes its storage there with `deleteStorage`). Exported for the SDK's tests.
+ */
+export function withRelease<B extends PodBackend>(backend: B, release: (() => void) | null): B {
   if (!release) return backend;
   const dispose = backend.dispose.bind(backend);
-  backend.dispose = async () => {
+  backend.dispose = async (options) => {
     try {
-      await dispose();
+      await dispose(options);
     } finally {
       release();
     }
