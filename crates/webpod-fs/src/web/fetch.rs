@@ -11,6 +11,10 @@ use crate::image::{Manifest, PackedFetcher, RangeFetcher};
 /// `Access-Control-Allow-Origin` works without preflight. Servers that ignore `Range` (200
 /// instead of 206) still work, but download the whole blob each time; this is reported in
 /// [`HttpRangeFetcher::full_responses`].
+///
+/// The ranges are the guest's (its image, a boot snapshot's volumes): they go at low priority, so
+/// that what the pod's host processes wait for (node's lib, npm's tree) comes first where both
+/// share the network (HTTP/2 and HTTP/3 send a higher priority's bytes first; the link stays busy).
 pub struct HttpRangeFetcher {
     url: String,
     full_responses: u64,
@@ -61,6 +65,8 @@ impl RangeFetcher for HttpRangeFetcher {
         .map_err(js_err)?;
         let init = Object::new();
         Reflect::set(&init, &"headers".into(), &headers).map_err(js_err)?;
+        // (a browser without fetch priorities ignores it)
+        Reflect::set(&init, &"priority".into(), &"low".into()).map_err(js_err)?;
         let resp = fetch(&self.url, &init).await?;
         let status = get(&resp, "status")?.as_f64().unwrap_or(0.0) as u16;
         let body = body_bytes(&resp).await?;

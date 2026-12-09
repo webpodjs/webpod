@@ -142,3 +142,33 @@ test("before the guest: the first spawn of a wpm tool is routed with the image's
     }
   }
 });
+
+test("before the guest: a node Worker's own files (host-exec's boot-files.json) are fetched ahead at high priority", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  const list = ["worker.js", "host-node.js", "abi/index.js", "../elsewhere.js", "https://other.test/x.js", 7];
+  globalThis.fetch = async (url, init) => {
+    asked.push([String(url), init?.priority]);
+    if (String(url).endsWith("/boot-files.json")) return new Response(JSON.stringify(list));
+    return new Response("");
+  };
+  t.after(() => (globalThis.fetch = real));
+  for (const staged of [true, false]) {
+    asked.length = 0;
+    const be = stagedBackend();
+    await be.memFs.mkdir("/workspace", { recursive: true });
+    if (!staged) await be.up();
+    const workers = hostWorkers();
+    const pod = await Pod.boot({ backend: be, waitFor: "host", hostExec: { node: true, workerUrl: "https://app.test/hx/worker.js", createWorker: workers.create, preflight: ok, pool: 0 } });
+    try {
+      const want = staged ? ["boot-files.json", "worker.js", "host-node.js", "abi/index.js"].map((f) => ["https://app.test/hx/" + f, "high"]) : [];
+      await until(() => asked.filter(([u]) => u.startsWith("https://app.test/hx/") && !u.endsWith("node-lib.json")).length >= want.length);
+      await new Promise((r) => setTimeout(r, 20));
+      // (node-lib.json: the processes' sources, at high priority too)
+      assert.deepEqual(asked.filter(([u]) => !u.endsWith("/node-lib.json")), want);
+      assert.ok(asked.filter(([u]) => u.endsWith("/node-lib.json")).every(([, p]) => p === "high"));
+    } finally {
+      await pod.dispose();
+    }
+  }
+});
