@@ -128,7 +128,7 @@ try {
   page.on("pageerror", (e) => console.error("[pageerror]", e.message));
   // ONLY=packs: that part alone (page.js)
   const [la, lb] = (process.env.LASTPACK ?? "").split(",");
-  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html${process.env.ONLY ? "?only=" + process.env.ONLY : ""}${lb ? "&a=" + la + "&b=" + lb : ""}${process.env.PACK ? "&pack=" + process.env.PACK : ""}${process.env.ROUNDS ? "&rounds=" + process.env.ROUNDS : ""}`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html${process.env.ONLY ? "?only=" + process.env.ONLY : ""}${lb ? "&a=" + la + "&b=" + lb : ""}${process.env.PACK ? "&pack=" + process.env.PACK : ""}${process.env.ROUNDS ? "&rounds=" + process.env.ROUNDS : ""}${process.env.AFTER ? "&after=" + process.env.AFTER : ""}`);
   const result = await page.evaluate(() => window.result);
   for (const c of result.checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}${c.ok || c.detail === undefined ? "" : " " + JSON.stringify(c.detail)}`);
   if (result.error) console.log("ERROR", result.error);
