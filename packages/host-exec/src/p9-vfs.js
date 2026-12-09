@@ -59,6 +59,14 @@ class Dec {
 export class P9Escape { constructor(path) { this.path = path; } }
 
 /**
+ * How long a host process's blocking wait for a 9P reply spins before it sleeps (µs; options.clientSpinUs, 0: it sleeps
+ * at once): the FS Worker answers most requests within it, and waking a thread from Atomics.wait took about as long as
+ * the request (Chromium: microsoft/TypeScript's 69,827 files read with readFileSync in 3.5 s instead of 5.7, searched by
+ * rg in 6.3 s instead of 10.3).
+ */
+export const CLIENT_SPIN_US = 50;
+
+/**
  * A 9P session's transport over its two rings (worker.js's mounts): call(Tmsg) -> Rmsg blocking, post(Tmsg, cb)
  * without waiting, drain() (every posted reply taken), whenDrained(cb) (once the replies up to now are in, without
  * blocking: the replies taken as they come, Atomics.waitAsync on the reply ring). The server answers in order, so the
