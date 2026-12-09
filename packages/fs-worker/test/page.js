@@ -1553,6 +1553,7 @@ async function run() {
   await storageStalls(image, wsPersistent);
   await packs(wsPersistent);
   await lastPack(wsPersistent);
+  await lostLog(wsPersistent);
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
   await quietCrash(wsPersistent);
@@ -2086,6 +2087,62 @@ async function packs(opfs) {
 // one pack; once A's are unlinked, B's move into a new one at the periodic syncs after (4 MiB at most at each), and
 // the old one goes once the log has them there. Until then a pack with a file left in it kept all its garbage: after a
 // guest's rm -rf of nuxt's node_modules, a 64 MiB pack whose last files were another project's.
+// The workspace's metadata log unreadable at an open (docs/design/workspace-fs.md, "A store whose log cannot be read"):
+// a packed store (version 2) whose guard files (meta.a, meta.b) read as nothing opens from its version 2 log, the guard
+// written again, with a warning; one with no log left at all is refused (EUCLEAN), its objects and packs as they were.
+async function lostLog(opfs) {
+  if (!opfs) return;
+  const pod = `e2e-lostlog-${Date.now()}`;
+  const start = async () => {
+    const wk = startWorker();
+    const vol = await wk.request({ type: "init", podId: pod, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs: true } }, (m) => m.type === "volumes" || m.type === "error");
+    return { wk, vol };
+  };
+  const stop = async (wk) => {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+  };
+  const pageFs = (wk) => {
+    const { port1, port2 } = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+    return createWorkspaceFs(port1, {});
+  };
+  const dir = async () => (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(pod);
+  const listing = async () => {
+    const out = {};
+    for await (const [k, h] of (await dir()).entries()) {
+      if (h.kind === "file") out[k] = (await h.getFile()).size;
+      else { let n = 0; for await (const _ of h.keys()) n++; out[k + "/"] = n; }
+    }
+    return out;
+  };
+  const big = "b".repeat(300000);
+  let { wk, vol } = await start();
+  let fs = pageFs(wk);
+  // (past 16 KiB, up to 256 KiB: packed at their close; past that an object)
+  for (let i = 0; i < 5; i++) await fs.writeFile(`/workspace/small${i}.txt`, `small ${i} `.repeat(4000));
+  await fs.writeFile("/workspace/big.txt", big);
+  await fs.sync();
+  await stop(wk);
+  const written = await listing();
+  // The guard files lost (made again empty at the next open).
+  for (const f of ["meta.a", "meta.b"]) await (await dir()).removeEntry(f);
+  ({ wk, vol } = await start());
+  fs = pageFs(wk);
+  const back = vol.type === "volumes" && (await fs.readFile("/workspace/small3.txt", "utf8").catch((e) => e.code)) === "small 3 ".repeat(4000) && (await fs.readFile("/workspace/big.txt", "utf8").catch(() => "")) === big;
+  const warned = wk.logs.some((l) => /could not be read: opened from its version 2 log/.test(l.text ?? ""));
+  await stop(wk);
+  check("a packed store whose guard files read as nothing opens from its version 2 log, with a warning", back && warned && written["meta2.a"] > 0, { vol: vol.type, back, warned, written, logs: wk.logs.slice(-3) });
+  // No log left at all: refused, nothing deleted.
+  const before = await listing();
+  for (const f of ["meta.a", "meta.b", "meta2.a", "meta2.b"]) await (await dir()).removeEntry(f).catch(() => {});
+  ({ wk, vol } = await start());
+  const after = await listing();
+  const kept = Object.entries(before).filter(([k]) => k.endsWith("/") || k.startsWith("pack")).every(([k, v]) => after[k] === v);
+  check("a store with files but no log that reads is refused (EUCLEAN), its objects and packs kept", vol.type === "error" && /EUCLEAN: .*its metadata log cannot be read, but files are in it/.test(vol.message) && kept, { vol, before, after });
+  wk.w.terminate();
+}
+
 async function lastPack(opfs) {
   if (!opfs) return;
   const pod = `e2e-lastpack-${Date.now()}`;

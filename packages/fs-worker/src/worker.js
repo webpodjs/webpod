@@ -94,9 +94,12 @@ const quotaAsked = isWebKit()
  * start), how new files are written.
  */
 let webkit = null;
+// (a request that gets no reply before init's first step names where the Worker was: none, its module did not load)
+self.postMessage({ type: "step", text: "loading its wasm" });
 const ready = init().then(async (v) => {
   wasmReady = performance.now();
   wasmMemory = v.memory;
+  self.postMessage({ type: "step", text: "wasm ready" });
   let writable = false;
   if (isWebKit()) {
     const { quota, ms } = await quotaAsked;
@@ -515,6 +518,7 @@ function shareFs(sh) {
     if (sh.store) limitBuffered(fs);
     warnUnpacked(sh.id, fs);
     if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
+    if (fs.recovered) log("warn", `${sh.id}: its version 1 files (the guard of its packed format) could not be read: opened from its version 2 log, the guard written again`);
     sh.fs = fs;
     return fs;
   });
@@ -784,6 +788,10 @@ async function onInit(m) {
       }
     }
     wsEphemeral = workspace.ephemeral;
+    // In memory: an empty /workspace here, not kept (what is in storage stays as it is). Stalled storage is said below.
+    if (wsEphemeral === "locked") log("warn", `workspace: another tab or worker holds it (Web Lock webpod:ws:${m.podId})${w.shareTabs === false ? " and shareTabs is false" : " and did not answer as its holder"}: it is in memory in this tab, empty and not kept; close the pod's other tabs (or wait for a page that is going) and reload`);
+    else if (wsEphemeral === "no-opfs") log("warn", "workspace: the origin's storage (OPFS sync access handles) does not work here: it is in memory in this tab, empty and not kept");
+    if (workspace.recovered) log("warn", "workspace: its version 1 files (the guard of its packed format) could not be read: opened from its version 2 log, the guard written again");
     // Kept on the guest's data disk (bind mounts the host makes): hidden from the page here.
     const localPaths = (w.localPaths ?? ["node_modules"]).map(relativePath).filter((p) => p !== null);
     hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));

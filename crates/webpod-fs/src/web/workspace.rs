@@ -1721,10 +1721,18 @@ impl LogFile for OpfsLogFile {
             let at = buf.len();
             let n = (size - at).min(LOG_CHUNK);
             buf.resize(at + n, 0);
-            let got = read_at(&self.h, at as u64, &mut buf[at..])?;
-            buf.truncate(at + got);
+            let mut got = read_at(&self.h, at as u64, &mut buf[at..])?;
+            // Ended before the size the handle gave (it has the file to itself): once more, then an
+            // error rather than a log cut short, whose open would take what follows for a torn tail
+            // (cut off), or a pair with none for a fresh store.
             if got < n {
-                break;
+                got += read_at(&self.h, (at + got) as u64, &mut buf[at + got..])?;
+            }
+            if got < n {
+                return Err(Error::Io(format!(
+                    "a metadata log file read {} of its {size} bytes",
+                    at + got
+                )));
             }
             if n == LOG_CHUNK && buf[at..].iter().all(|&b| b == 0) {
                 buf.truncate(at);
