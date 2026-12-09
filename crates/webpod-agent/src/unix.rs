@@ -32,6 +32,9 @@ struct Listener {
     sock: Arc<UnixListener>,
     /// Its socket file: removed at the end while it is still this one.
     file: Option<SocketFile>,
+    /// The accept thread, joined when the listener closes: its handle of the socket goes with it, so that the name
+    /// is free once UnixUnlisten is done (an abstract one has no file to replace).
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 /// What the writer thread does, in the order the host sent it.
@@ -84,13 +87,22 @@ pub fn listen(req: u32, path: &str, uid: u32, gid: u32, umask: u32, out: &Out) -
         Listener {
             sock: sock.clone(),
             file,
+            thread: None,
         },
     );
     if let Some(old) = old {
         close_listener(old);
     }
-    let out = out.clone();
-    thread::spawn(move || accept_loop(req, &sock, &out));
+    // (in the listeners first: a connection accepted at once is for this one)
+    let accepting = {
+        let (sock, out) = (sock.clone(), out.clone());
+        thread::spawn(move || accept_loop(req, &sock, &out))
+    };
+    if let Some(l) = STATE.lock().unwrap().listeners.get_mut(&req)
+        && Arc::ptr_eq(&l.sock, &sock)
+    {
+        l.thread = Some(accepting);
+    }
     0
 }
 
@@ -306,12 +318,15 @@ fn connect_to(path: &str) -> io::Result<UnixStream> {
     }
 }
 
-/// Ends the accept (Linux: accept on a shut down unix socket fails with EINVAL; the last Arc, the accept thread's,
-/// closes it) and removes the socket file if it is still the one bound.
-fn close_listener(l: Listener) {
+/// Ends the accept (Linux: accept on a shut down unix socket fails with EINVAL) and closes the socket (the accept
+/// thread's handle with its end, then this one), and removes the socket file if it is still the one bound.
+fn close_listener(mut l: Listener) {
     // SAFETY: shutdown(2) on a socket we own.
     unsafe { libc::shutdown(l.sock.as_raw_fd(), libc::SHUT_RDWR) };
-    if let Some((path, id)) = l.file
+    if let Some(t) = l.thread.take() {
+        t.join().ok();
+    }
+    if let Some((path, id)) = l.file.take()
         && std::fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == id)
     {
         std::fs::remove_file(&path).ok();

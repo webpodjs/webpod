@@ -195,9 +195,10 @@ fn s(p: &Path) -> &str {
 /// A socket file nobody listens on (as the host process's bind leaves it on the share).
 fn stale_socket(path: &Path) {
     drop(UnixListener::bind(path).unwrap());
-    assert_eq!(
-        UnixStream::connect(path).unwrap_err().kind(),
-        ErrorKind::ConnectionRefused
+    // (another test's agent that is starting may hold the socket for a moment: between its fork and its exec)
+    soon(
+        "the dropped listener still listens",
+        || matches!(UnixStream::connect(path), Err(e) if e.kind() == ErrorKind::ConnectionRefused),
     );
 }
 
@@ -443,11 +444,14 @@ fn abstract_names_are_bound_too() {
     a.write(conn, b"abs");
     assert_eq!(read_n(&mut c, 3), b"abs");
     a.send(HostMsg::UnixUnlisten { req: 1 });
+    // Free again: a guest program binds it (another test's agent that is starting may hold the socket for a moment).
+    let mut free = None;
     soon("the abstract name is still bound", || {
-        UnixStream::connect_addr(&addr).is_err()
+        free = UnixListener::bind_addr(&addr).ok();
+        free.is_some()
     });
     // And connected to.
-    let server = UnixListener::bind_addr(&addr).unwrap();
+    let server = free.unwrap();
     let (errno, _) = a.connect(2, &format!("\0{name}"), 0, 0);
     assert_eq!(errno, 0);
     server.accept().unwrap();
