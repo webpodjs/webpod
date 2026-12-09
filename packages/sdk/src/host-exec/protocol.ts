@@ -351,10 +351,11 @@ export type WorkerToPage =
   | { type: "unlisten"; req: number }
   /**
    * Unix sockets between host processes (host-exec's src/unix-socket.js): a listener by key (its socket file's
-   * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult; a connection asked for (answered
-   * `unix-connected`, a UnixToWorker); one of the process's connections it closed.
+   * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult (umask: the process's, for its socket
+   * file in the guest); a connection asked for (answered `unix-connected`, a UnixToWorker); one of the process's
+   * connections it closed.
    */
-  | { type: "unix-listen"; key: string }
+  | { type: "unix-listen"; key: string; umask?: number }
   | { type: "unix-unlisten"; req: number }
   | { type: "unix-connect"; id: number; key: string }
   | { type: "unix-close"; cid: number }
@@ -437,7 +438,8 @@ export type UnixListenResult = { req: number } | { error: number };
 export type UnixToWorker =
   | { type: "unix-accept"; req: number; cid: number; port: MessagePort }
   | { type: "unix-connected"; id: number; cid: number; port: MessagePort }
-  | { type: "unix-connected"; id: number; error: "ECONNREFUSED" }
+  /** errno: the guest's (a negative Linux errno), when the agent tried there too (`guest`, agents with host-unix). */
+  | { type: "unix-connected"; id: number; error: "ECONNREFUSED"; errno?: number; guest?: true }
   | { type: "unix-gone"; cid: number };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */

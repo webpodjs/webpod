@@ -497,6 +497,64 @@ test("notifyChanges of more paths than a frame holds, the session going on", { s
     assert.equal((await pod.exec("sh", ["-c", "echo still here"])).stdout, "still here\n");
   }));
 
+test("hostUnix: a guest program reaches a host listener's path, a host connect a guest program's socket (host-unix)", { skip }, async () => {
+  const net = await import("node:net");
+  const { mkdtempSync, statSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "webpod-hu-"));
+  const { pod, backend, child } = await bootAgentPod();
+  const events = (conn) => {
+    const got = [];
+    conn.onmessage = (m) => got.push(m.type === "data" ? ["data", new TextDecoder().decode(m.data)] : m.type === "ack" ? ["ack", m.bytes] : [m.type]);
+    return got;
+  };
+  const until = async (pred) => { for (let i = 0; i < 400 && !pred(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(pred(), "timed out"); };
+  try {
+    assert.ok(backend.hostUnix, backend.agent);
+    const path = join(dir, "ipc.sock");
+    const conns = [];
+    const l = await backend.hostUnix.listen(path, 0, 0, 0o077, (c) => conns.push(c));
+    assert.ok(l.req > 0, JSON.stringify(l));
+    assert.equal(statSync(path).mode & 0o777, 0o700);
+    // A guest program (a client here) connects: its bytes, its end; the host's back.
+    const client = net.connect(path);
+    await until(() => conns.length === 1);
+    const got = events(conns[0]);
+    client.write("ping");
+    await until(() => got.length >= 1);
+    assert.deepEqual(got[0], ["data", "ping"]);
+    conns[0].ack(4);
+    const back = new Promise((resolve) => { let s = ""; client.on("data", (d) => (s += d)).on("end", () => resolve(s)); });
+    conns[0].write(new TextEncoder().encode("pong"));
+    conns[0].end();
+    assert.equal(await back, "pong");
+    await until(() => got.some((e) => e[0] === "ack"));
+    client.end();
+    await until(() => got.some((e) => e[0] === "end"));
+    // The same path again: a guest program holds it now.
+    assert.deepEqual(await backend.hostUnix.listen(path, 0, 0, 0, () => {}), { errno: 98 });
+    backend.hostUnix.unlisten(l.req);
+    await until(() => { try { statSync(path); return false; } catch { return true; } });
+    // A host process connects to a guest program's socket.
+    const server = net.createServer((s) => s.on("data", (d) => s.end("echo " + d)));
+    const spath = join(dir, "app.sock");
+    await new Promise((r) => server.listen(spath, r));
+    const r = await backend.hostUnix.connect(spath, 0, 0);
+    assert.ok(r.conn, JSON.stringify(r));
+    const out = events(r.conn);
+    r.conn.write(new TextEncoder().encode("hi"));
+    await until(() => out.some((e) => e[0] === "end"));
+    assert.deepEqual(out.filter((e) => e[0] !== "ack"), [["data", "echo hi"], ["end"]]);
+    r.conn.close();
+    server.close();
+    assert.deepEqual(await backend.hostUnix.connect(join(dir, "none.sock"), 0, 0), { errno: 2 });
+  } finally {
+    await pod.dispose();
+    child.kill();
+  }
+});
+
 //: a fake agent with `rejoin`: its frames, and what the SDK sends it (by tag, with the body).
 function fakeAgent(features = "rejoin resync resume-hello host-exec host-listen fs-replay") {
   const te = new TextEncoder();
@@ -515,6 +573,43 @@ function fakeAgent(features = "rejoin resync resume-hello host-exec host-listen 
   const until = async (pred) => { for (let i = 0; i < 400 && !pred(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(pred(), "timed out"); };
   return { hello, spawned, caInstalled, listening, fsUnit, frame, sent, u32, until, transport: { readable, writable }, push: (f) => toSdk.enqueue(f) };
 }
+
+test("host-unix: a guest connection's bytes before its listener's onmessage wait for it; the agent's next session binds the listeners again and ends the connections", async () => {
+  const a = fakeAgent("rejoin host-unix");
+  a.push(a.hello("00000000000000a1"));
+  const backend = await createAgentBackend({ transport: a.transport, onLog: () => {} });
+  const msg = (tag, ...u32s) => { const b = new Uint8Array(1 + 4 * u32s.length); const v = new DataView(b.buffer); v.setUint8(0, tag); u32s.forEach((n, i) => v.setUint32(1 + 4 * i, n, true)); return a.frame(b); };
+  const data = (conn, text) => { const t = new TextEncoder().encode(text); const b = new Uint8Array(9 + t.length); const v = new DataView(b.buffer); v.setUint8(0, 0x9c); v.setUint32(1, conn, true); v.setUint32(5, t.length, true); b.set(t, 9); return a.frame(b); };
+  const conns = [];
+  const listen = backend.hostUnix.listen("/tmp/x.sock", 1000, 1000, 0o22, (c) => conns.push(c));
+  await a.until(() => a.sent.some((b) => b[0] === 0x23));
+  const req = a.u32(a.sent.find((b) => b[0] === 0x23), 1);
+  // Its answer, a connection and its first bytes in one read: none lost.
+  const both = [msg(0x99, req, 0), msg(0x9a, req, 7), data(7, "early")];
+  const chunk = new Uint8Array(both.reduce((n, f) => n + f.length, 0));
+  both.reduce((at, f) => (chunk.set(f, at), at + f.length), 0);
+  a.push(chunk);
+  assert.deepEqual(await listen, { req });
+  await a.until(() => conns.length === 1);
+  const got = [];
+  conns[0].onmessage = (m) => got.push(m.type === "data" ? new TextDecoder().decode(m.data) : m.type);
+  assert.deepEqual(got, ["early"]);
+  // A connection to a listener the host does not know: closed.
+  a.push(msg(0x9a, 999, 8));
+  await a.until(() => a.sent.some((b) => b[0] === 0x29 && a.u32(b, 1) === 8));
+  // The agent restarts: the connection ends, the listener is bound again under its request.
+  const before = a.sent.length;
+  a.push(a.hello("00000000000000b2"));
+  await a.until(() => got.includes("close"));
+  await a.until(() => a.sent.slice(before).some((b) => b[0] === 0x23));
+  const again = a.sent.slice(before).find((b) => b[0] === 0x23);
+  assert.equal(a.u32(again, 1), req);
+  // (its writes after the close go nowhere)
+  conns[0].write(new Uint8Array(3));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!a.sent.slice(before).some((b) => b[0] === 0x26));
+  await backend.dispose();
+});
 
 test("the agent's next session gets the pod CA, HostExecInfo, the held ports and the watches again", async () => {
   const a = fakeAgent();

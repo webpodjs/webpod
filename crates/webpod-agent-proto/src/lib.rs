@@ -53,6 +53,13 @@
 //! that port in the guest ([`HostMsg::HostListen`], answered by [`GuestMsg::HostListening`]) and
 //! forward the guest's connections to it to the gateway on the same port, where the host takes
 //! them; [`HostMsg::HostUnlisten`] (same request id) ends that.
+//!
+//! Host unix sockets (agents with `host-unix`): a host process listening on a unix socket has the
+//! agent bind the same path in the guest ([`HostMsg::UnixListen`], answered by
+//! [`GuestMsg::UnixListening`]); a guest process's connection to it comes as
+//! [`GuestMsg::UnixAccepted`], a host process's connection to a guest socket is
+//! [`HostMsg::UnixConnect`]. The bytes of a connection go over this channel both ways (UnixData,
+//! within [`DEFAULT_WINDOW`] returned by UnixAck), UnixEnd shuts one direction down, UnixClose both.
 
 use std::fmt;
 
@@ -437,6 +444,47 @@ pub enum HostMsg {
         req: u32,
         interval_ms: u32,
     },
+    /// A host process listens on the unix socket `path` (absolute; a leading NUL: abstract): bind it in
+    /// the guest as `uid`/`gid`, mode 0777 & !`umask` (agents with `host-unix`). Answered by
+    /// [`GuestMsg::UnixListening`]; guest connections to it come as [`GuestMsg::UnixAccepted`].
+    UnixListen {
+        req: u32,
+        path: String,
+        uid: u32,
+        gid: u32,
+        umask: u32,
+    },
+    /// Ends UnixListen `req`: the listener closes and its socket file goes; connections accepted
+    /// already go on. No answer.
+    UnixUnlisten {
+        req: u32,
+    },
+    /// A host process connects to the guest's unix socket `path` as `uid`/`gid`. Answered by
+    /// [`GuestMsg::UnixConnected`].
+    UnixConnect {
+        req: u32,
+        path: String,
+        uid: u32,
+        gid: u32,
+    },
+    /// Bytes the host side wrote to unix connection `conn`, within the credit UnixAck returns.
+    UnixData {
+        conn: u32,
+        data: Vec<u8>,
+    },
+    /// The host side took `bytes` of the guest's UnixData for `conn`.
+    UnixAck {
+        conn: u32,
+        bytes: u32,
+    },
+    /// The host side shut its writing down; the other direction stays open.
+    UnixEnd {
+        conn: u32,
+    },
+    /// The host side closed (or reset) `conn`. No answer.
+    UnixClose {
+        conn: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -556,6 +604,41 @@ pub enum GuestMsg {
         req: u32,
         full: bool,
         sockets: Vec<ListenEntry>,
+    },
+    /// Answers UnixListen `req`: 0, or bind(2)'s errno (EADDRINUSE: a guest program holds the path).
+    UnixListening {
+        req: u32,
+        errno: i32,
+    },
+    /// A guest process connected to UnixListen `req`'s socket: `conn` (unique within the session)
+    /// names the connection from then on.
+    UnixAccepted {
+        req: u32,
+        conn: u32,
+    },
+    /// Answers UnixConnect `req`: 0 and the connection, or connect(2)'s errno (ECONNREFUSED, ENOENT, ...).
+    UnixConnected {
+        req: u32,
+        errno: i32,
+        conn: u32,
+    },
+    /// Bytes a guest process wrote to unix connection `conn`, within the credit UnixAck returns.
+    UnixData {
+        conn: u32,
+        data: Vec<u8>,
+    },
+    /// Written to the guest's socket: `bytes` of the host's UnixData for `conn` credited back.
+    UnixAck {
+        conn: u32,
+        bytes: u32,
+    },
+    /// The guest process shut its writing down (EOF); the other direction stays open.
+    UnixEnd {
+        conn: u32,
+    },
+    /// The guest's side of `conn` closed (or reset). No answer.
+    UnixClose {
+        conn: u32,
     },
 }
 
@@ -785,6 +868,13 @@ mod tag {
     pub const H_KILL: u8 = 0x20;
     pub const H_REJOIN: u8 = 0x21;
     pub const H_WATCH_LISTEN: u8 = 0x22;
+    pub const H_UNIX_LISTEN: u8 = 0x23;
+    pub const H_UNIX_UNLISTEN: u8 = 0x24;
+    pub const H_UNIX_CONNECT: u8 = 0x25;
+    pub const H_UNIX_DATA: u8 = 0x26;
+    pub const H_UNIX_ACK: u8 = 0x27;
+    pub const H_UNIX_END: u8 = 0x28;
+    pub const H_UNIX_CLOSE: u8 = 0x29;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -810,6 +900,13 @@ mod tag {
     pub const G_HOST_CONNECTED: u8 = 0x96;
     pub const G_KILLED: u8 = 0x97;
     pub const G_LISTENING: u8 = 0x98;
+    pub const G_UNIX_LISTENING: u8 = 0x99;
+    pub const G_UNIX_ACCEPTED: u8 = 0x9a;
+    pub const G_UNIX_CONNECTED: u8 = 0x9b;
+    pub const G_UNIX_DATA: u8 = 0x9c;
+    pub const G_UNIX_ACK: u8 = 0x9d;
+    pub const G_UNIX_END: u8 = 0x9e;
+    pub const G_UNIX_CLOSE: u8 = 0x9f;
 }
 
 impl Message for HostMsg {
@@ -978,6 +1075,47 @@ impl Message for HostMsg {
             HostMsg::WatchListen { req, interval_ms } => {
                 w.u8(tag::H_WATCH_LISTEN).u32(*req).u32(*interval_ms);
             }
+            HostMsg::UnixListen {
+                req,
+                path,
+                uid,
+                gid,
+                umask,
+            } => {
+                w.u8(tag::H_UNIX_LISTEN)
+                    .u32(*req)
+                    .str(path)
+                    .u32(*uid)
+                    .u32(*gid)
+                    .u32(*umask);
+            }
+            HostMsg::UnixUnlisten { req } => {
+                w.u8(tag::H_UNIX_UNLISTEN).u32(*req);
+            }
+            HostMsg::UnixConnect {
+                req,
+                path,
+                uid,
+                gid,
+            } => {
+                w.u8(tag::H_UNIX_CONNECT)
+                    .u32(*req)
+                    .str(path)
+                    .u32(*uid)
+                    .u32(*gid);
+            }
+            HostMsg::UnixData { conn, data } => {
+                w.u8(tag::H_UNIX_DATA).u32(*conn).bytes(data);
+            }
+            HostMsg::UnixAck { conn, bytes } => {
+                w.u8(tag::H_UNIX_ACK).u32(*conn).u32(*bytes);
+            }
+            HostMsg::UnixEnd { conn } => {
+                w.u8(tag::H_UNIX_END).u32(*conn);
+            }
+            HostMsg::UnixClose { conn } => {
+                w.u8(tag::H_UNIX_CLOSE).u32(*conn);
+            }
         }
     }
 
@@ -1110,6 +1248,30 @@ impl Message for HostMsg {
                 req: r.u32()?,
                 interval_ms: r.u32()?,
             },
+            tag::H_UNIX_LISTEN => HostMsg::UnixListen {
+                req: r.u32()?,
+                path: r.str()?,
+                uid: r.u32()?,
+                gid: r.u32()?,
+                umask: r.u32()?,
+            },
+            tag::H_UNIX_UNLISTEN => HostMsg::UnixUnlisten { req: r.u32()? },
+            tag::H_UNIX_CONNECT => HostMsg::UnixConnect {
+                req: r.u32()?,
+                path: r.str()?,
+                uid: r.u32()?,
+                gid: r.u32()?,
+            },
+            tag::H_UNIX_DATA => HostMsg::UnixData {
+                conn: r.u32()?,
+                data: r.bytes()?.to_vec(),
+            },
+            tag::H_UNIX_ACK => HostMsg::UnixAck {
+                conn: r.u32()?,
+                bytes: r.u32()?,
+            },
+            tag::H_UNIX_END => HostMsg::UnixEnd { conn: r.u32()? },
+            tag::H_UNIX_CLOSE => HostMsg::UnixClose { conn: r.u32()? },
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
@@ -1430,6 +1592,27 @@ impl Message for GuestMsg {
                         .str(&s.command);
                 }
             }
+            GuestMsg::UnixListening { req, errno } => {
+                w.u8(tag::G_UNIX_LISTENING).u32(*req).i32(*errno);
+            }
+            GuestMsg::UnixAccepted { req, conn } => {
+                w.u8(tag::G_UNIX_ACCEPTED).u32(*req).u32(*conn);
+            }
+            GuestMsg::UnixConnected { req, errno, conn } => {
+                w.u8(tag::G_UNIX_CONNECTED).u32(*req).i32(*errno).u32(*conn);
+            }
+            GuestMsg::UnixData { conn, data } => {
+                w.u8(tag::G_UNIX_DATA).u32(*conn).bytes(data);
+            }
+            GuestMsg::UnixAck { conn, bytes } => {
+                w.u8(tag::G_UNIX_ACK).u32(*conn).u32(*bytes);
+            }
+            GuestMsg::UnixEnd { conn } => {
+                w.u8(tag::G_UNIX_END).u32(*conn);
+            }
+            GuestMsg::UnixClose { conn } => {
+                w.u8(tag::G_UNIX_CLOSE).u32(*conn);
+            }
         }
     }
 
@@ -1586,6 +1769,29 @@ impl Message for GuestMsg {
                 }
                 GuestMsg::Listening { req, full, sockets }
             }
+            tag::G_UNIX_LISTENING => GuestMsg::UnixListening {
+                req: r.u32()?,
+                errno: r.i32()?,
+            },
+            tag::G_UNIX_ACCEPTED => GuestMsg::UnixAccepted {
+                req: r.u32()?,
+                conn: r.u32()?,
+            },
+            tag::G_UNIX_CONNECTED => GuestMsg::UnixConnected {
+                req: r.u32()?,
+                errno: r.i32()?,
+                conn: r.u32()?,
+            },
+            tag::G_UNIX_DATA => GuestMsg::UnixData {
+                conn: r.u32()?,
+                data: r.bytes()?.to_vec(),
+            },
+            tag::G_UNIX_ACK => GuestMsg::UnixAck {
+                conn: r.u32()?,
+                bytes: r.u32()?,
+            },
+            tag::G_UNIX_END => GuestMsg::UnixEnd { conn: r.u32()? },
+            tag::G_UNIX_CLOSE => GuestMsg::UnixClose { conn: r.u32()? },
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
@@ -1974,6 +2180,41 @@ mod tests {
                 req: 14,
                 interval_ms: 0,
             },
+            HostMsg::UnixListen {
+                req: 15,
+                path: "/tmp/vscode-ipc-1.sock".into(),
+                uid: 1000,
+                gid: 1000,
+                umask: 0o022,
+            },
+            HostMsg::UnixListen {
+                req: 16,
+                path: "\0abstract".into(),
+                uid: 0,
+                gid: 0,
+                umask: 0,
+            },
+            HostMsg::UnixUnlisten { req: 15 },
+            HostMsg::UnixConnect {
+                req: 17,
+                path: "/workspace/app.sock".into(),
+                uid: 1000,
+                gid: 100,
+            },
+            HostMsg::UnixData {
+                conn: 3,
+                data: b"{\"jsonrpc\":\"2.0\"}".to_vec(),
+            },
+            HostMsg::UnixData {
+                conn: 3,
+                data: vec![],
+            },
+            HostMsg::UnixAck {
+                conn: 3,
+                bytes: 65536,
+            },
+            HostMsg::UnixEnd { conn: 3 },
+            HostMsg::UnixClose { conn: 3 },
         ]
     }
 
@@ -2181,6 +2422,26 @@ mod tests {
                 full: true,
                 sockets: vec![],
             },
+            GuestMsg::UnixListening { req: 15, errno: 0 },
+            GuestMsg::UnixListening { req: 16, errno: 98 },
+            GuestMsg::UnixAccepted { req: 15, conn: 1 },
+            GuestMsg::UnixConnected {
+                req: 17,
+                errno: 0,
+                conn: 2,
+            },
+            GuestMsg::UnixConnected {
+                req: 18,
+                errno: 111,
+                conn: 0,
+            },
+            GuestMsg::UnixData {
+                conn: 1,
+                data: vec![0, 1, 2, 255],
+            },
+            GuestMsg::UnixAck { conn: 2, bytes: 4 },
+            GuestMsg::UnixEnd { conn: 1 },
+            GuestMsg::UnixClose { conn: 2 },
         ]
     }
 

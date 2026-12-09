@@ -1448,6 +1448,78 @@ test("unix sockets: listeners by key, a MessagePort between the two processes, E
   await pod.dispose();
 });
 
+test("unix sockets with the guest (host-unix): a listen binds the path in the guest first, a guest program's connection reaches the process, a connect reaches a guest program's socket", async () => {
+  const be = backend();
+  const log = [];
+  const te = new TextEncoder(), td = new TextDecoder();
+  // The agent's end of a connection: what the controller sends it.
+  const conn = () => {
+    const c = { sent: [], onmessage: null };
+    c.write = (d) => c.sent.push(["data", td.decode(d)]);
+    c.ack = (n) => c.sent.push(["ack", n]);
+    c.end = () => c.sent.push(["end"]);
+    c.close = () => c.sent.push(["close"]);
+    return c;
+  };
+  let accept = null;
+  const out = [];
+  be.hostUnix = {
+    listen: async (path, uid, gid, umask, onConnection) => {
+      log.push(["listen", path, uid, gid, umask]);
+      if (path.endsWith("taken.sock")) return { errno: 98 };
+      accept = onConnection;
+      return { req: 70 + log.length };
+    },
+    unlisten: (req) => log.push(["unlisten", req]),
+    connect: async (path, uid, gid) => {
+      log.push(["connect", path, uid, gid]);
+      if (path.endsWith("none.sock")) return { errno: 111 };
+      const c = conn();
+      out.push(c);
+      // The guest program answers at once.
+      setTimeout(() => {
+        c.onmessage({ type: "data", data: te.encode("from the guest") });
+        c.onmessage({ type: "end" });
+      }, 5);
+      return { conn: c };
+    },
+  };
+  const workers = hostWorkers();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, uid: 1000, gid: 100 } });
+  const listener = pod.spawn("node", js(["unix-listen", "/workspace/s.sock", 0o27], ["unix-listen", "/workspace/taken.sock"], ["hang"]), { stdin: "" });
+  const reader = listener.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  let text = "";
+  while (text.split("\n").length < 3) text += (await reader.read()).value;
+  // Bound in the guest before the listen returned; a path the guest has taken still listens on the host.
+  assert.deepEqual(log.slice(0, 2), [["listen", "/workspace/s.sock", 1000, 100, 0o27], ["listen", "/workspace/taken.sock", 1000, 100, 0o22]]);
+  assert.match(text, /^\{"req":\d+\}\n\{"req":\d+\}\n$/);
+  const lpid = await listener.pid;
+  // A guest program connects: the process answers it (the mock: "hello from <pid>", then its end).
+  const g = conn();
+  accept(g);
+  await until(() => g.sent.some((e) => e[0] === "end"));
+  assert.deepEqual(g.sent, [["data", `hello from ${lpid}`], ["end"]]);
+  g.onmessage({ type: "ack", bytes: 5 });
+  // A host process's connect to a path no host process listens on: the guest program's socket, as the process.
+  const r = await pod.exec("node", js(["unix-connect", "/workspace/app.sock"]));
+  assert.equal(r.stdout, "got from the guest\n");
+  assert.deepEqual(log[2], ["connect", "/workspace/app.sock", 1000, 100]);
+  // The process's FIN and close went to the guest's end.
+  await until(() => out[0].sent.some((e) => e[0] === "close"));
+  assert.deepEqual(out[0].sent, [["end"], ["close"]]);
+  // Nobody listens in the guest either: its errno, without host-exec's note.
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/none.sock"]))).stdout, '{"error":"ECONNREFUSED","errno":-111,"guest":true}\n');
+  // A host process's listener still takes host connections.
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, `got hello from ${lpid}\n`);
+  // The listener's process is gone: its bind in the guest is released, its guest connection closes.
+  listener.kill("SIGKILL");
+  await listener.exit;
+  await until(() => log.some((e) => e[0] === "unlisten") && g.sent.some((e) => e[0] === "close"));
+  assert.deepEqual(log.filter((e) => e[0] === "unlisten"), [["unlisten", 71]]);
+  await pod.dispose();
+});
+
 test("UDP between host processes: ports, EADDRINUSE, a datagram to the socket bound there, none after its process", async () => {
   const { pod } = await boot();
   const lines = (p) => {

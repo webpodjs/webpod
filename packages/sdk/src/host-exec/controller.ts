@@ -76,6 +76,38 @@ export interface HostGuestPorts {
   connect?(port: number): Promise<{ port: number } | { errno: number }>;
 }
 
+/**
+ * The guest side of host processes' unix sockets (the agent's UnixListen and UnixConnect, docs/design/agent-protocol.md
+ * "Host unix sockets"): a listener's path bound in the guest, a connection to a guest program's socket.
+ */
+export interface HostGuestUnix {
+  /**
+   * Binds `path` (a leading "\0": abstract) in the guest for a process of uid/gid (its socket file 0777 & ~umask, as the
+   * process's bind made it): the guest's connections to it go to onConnection. Or a Linux errno.
+   */
+  listen(path: string, uid: number, gid: number, umask: number, onConnection: (conn: HostUnixConn) => void): Promise<{ req: number } | { errno: number }>;
+  unlisten(req: number): void;
+  /** A host process of uid/gid connects to the guest's socket at `path`: the connection, or a Linux errno. */
+  connect(path: string, uid: number, gid: number): Promise<{ conn: HostUnixConn } | { errno: number }>;
+}
+
+/** What comes from the guest on a HostUnixConn: its bytes, its acks of what was written, its end, its close. */
+export type HostUnixEvent = { type: "data"; data: Uint8Array } | { type: "ack"; bytes: number } | { type: "end" } | { type: "close" };
+
+/** One connection between a host process and a guest program (UnixData, UnixAck, UnixEnd, UnixClose). */
+export interface HostUnixConn {
+  /** Bytes for the guest program, each acknowledged (an "ack" event) once written there. */
+  write(data: Uint8Array): void;
+  /** The host side took `bytes` of the guest's: the agent reads that much more of its socket. */
+  ack(bytes: number): void;
+  /** The host side's shutdown: the other way stays open. */
+  end(): void;
+  /** Closed (or reset) on the host side: nothing more comes either way. */
+  close(): void;
+  /** Events that come before it is set wait for it. A "close" is the last. */
+  onmessage: ((m: HostUnixEvent) => void) | null;
+}
+
 /** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */
 export interface HostExecOptions {
   /** Host node for `pod.spawn("node" | "npm" | "npx", ...)`. Default false. */
@@ -273,6 +305,12 @@ const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
 // PATH: the node images' (webpod-images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
 const DEFAULT_ENV = { PATH: "/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low", HOME: "/root" };
+/** After a process's Worker is gone, what it sent before may still be on its way on a connection's port. */
+const UNIX_GONE_MS = 50;
+/** A process's closed connection with a guest program waits this long at most for the port's last message. */
+const UNIX_CLOSE_MS = 1000;
+/** A unix socket's key as a message says it: an abstract name with "@" (as ss and lsof show it). */
+const sockName = (key: string) => (key.startsWith("\0") ? "@" + key.slice(1) : key);
 const ENOBUFS = -105;
 const ETIMEDOUT = -110;
 const ENOENT = -2;
@@ -362,6 +400,35 @@ export interface HostWorker {
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
   mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
+}
+
+/** A host process's unix listener: its process's identity and umask, and its bind in the guest (`host-unix`). */
+interface UnixListener {
+  readonly rec: HostWorker;
+  readonly req: number;
+  readonly uid: number;
+  readonly gid: number;
+  readonly umask: number;
+  /** The agent's UnixListen request while the path is bound in the guest, else null. */
+  guest: number | null;
+  /** A UnixListen is on its way. */
+  holding: boolean;
+}
+
+/** A connection between a host process and a guest program (`host-unix`). */
+interface UnixBridge {
+  readonly conn: HostUnixConn;
+  /** The controller's end; the process has the other. */
+  readonly port: MessagePort;
+  /** The process's Worker: null while it passes its end to another (a handle sent over IPC), until that one adopts it. */
+  host: HostWorker | null;
+  /** An adoption that came before its pass. */
+  early?: HostWorker;
+  /** The process ended its side (its end came on the port). */
+  ended: boolean;
+  /** The process closed its end before its side ended: the fallback timer. */
+  closing?: ReturnType<typeof setTimeout>;
+  closed: boolean;
 }
 
 /**
@@ -495,7 +562,9 @@ export class HostExecController implements HostExecSide {
   #guestTable: string[] = [];
   #listenReqs = 0;
   /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
-  readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
+  readonly #unixListeners = new Map<string, UnixListener>();
+  /** Connections between a host process and a guest program (`host-unix`), by id. */
+  readonly #unixGuest = new Map<number, UnixBridge>();
   /** (An end is null while a process passes it to another, a handle sent over IPC, until that one adopts it.) */
   readonly #unixConns = new Map<number, [HostWorker | null, HostWorker | null]>();
   /** Ends adopted before their pass came (the two come from different Workers): cid -> the adopting process. */
@@ -654,6 +723,7 @@ export class HostExecController implements HostExecSide {
       if (this.#pids && Atomics.load(new Int32Array(this.#pids), 0) < base) Atomics.store(new Int32Array(this.#pids), 0, base);
     }
     this.#holdListens();
+    for (const [key, l] of this.#unixListeners) if (!l.rec.dead) void this.#unixHold(key, l);
     // (the guest's directories of PATH, before the launchers' there: known now)
     void this._indexTools();
     const hostMode = this.#backend.hostMode;
@@ -1739,16 +1809,23 @@ export class HostExecController implements HostExecSide {
       case "unlisten":
         return this.#unlisten(rec, m.req);
       case "unix-listen":
-        return void writeCtl(rec.ctl, this.#unixListen(rec, m.key));
+        return void this.#unixListen(rec, m.key, m.umask ?? 0o22).then((r) => writeCtl(rec.ctl, r));
       case "unix-unlisten":
-        for (const [key, l] of this.#unixListeners) if (l.rec === rec && l.req === m.req) this.#unixListeners.delete(key);
+        for (const [key, l] of this.#unixListeners) {
+          if (l.rec !== rec || l.req !== m.req) continue;
+          this.#unixListeners.delete(key);
+          this.#unixUnhold(l);
+        }
         return;
       case "unix-connect":
         return this.#unixConnect(rec, m.id, m.key);
-      case "unix-close":
+      case "unix-close": {
         this.#unixConns.delete(m.cid);
         this.#unixEarly.delete(m.cid);
+        const b = this.#unixGuest.get(m.cid);
+        if (b) this.#unixClosed(m.cid, b);
         return;
+      }
       case "unix-pass":
       case "unix-adopt":
         return this.#unixMove(rec, m.type, m.cid);
@@ -1923,19 +2000,72 @@ export class HostExecController implements HostExecSide {
 
   /**
    * A process listens on a unix socket: connections to key go to it from now on (as a socket file bound again after
-   * the last one's was removed, the newest listener has the path).
+   * the last one's was removed, the newest listener has the path). With an agent that has `host-unix` the path is
+   * bound in the guest too before the listen returns (a guest client right after it finds it); while the guest boots,
+   * once it is up.
    */
-  #unixListen(rec: HostWorker, key: string): UnixListenResult {
+  async #unixListen(rec: HostWorker, key: string, umask: number): Promise<UnixListenResult> {
     if (rec.dead) return { error: -ENOTSUP };
     const req = ++this.#unixIds;
-    this.#unixListeners.set(key, { rec, req });
+    const { uid, gid } = rec.identity ?? this._identity();
+    const old = this.#unixListeners.get(key);
+    if (old) this.#unixUnhold(old);
+    const l: UnixListener = { rec, req, uid, gid, umask, guest: null, holding: false };
+    this.#unixListeners.set(key, l);
+    await this.#unixHold(key, l);
     return { req };
   }
 
-  /** A connection between two host processes: a MessageChannel, one end to each of their Workers. */
+  /** A listener's path bound in the guest (agents with `host-unix`): the guest's programs connect to it. */
+  async #unixHold(key: string, l: UnixListener): Promise<void> {
+    const guest = this.#backend.hostUnix;
+    if (!guest || l.guest !== null || l.holding || this.#guestBooting()) return;
+    l.holding = true;
+    const r = await guest.listen(key, l.uid, l.gid, l.umask, (conn) => this.#unixAccept(key, l, conn)).catch(() => null);
+    l.holding = false;
+    if (!r) return;
+    if ("errno" in r) return this.#log("warn", `host-exec: unix socket ${sockName(key)} could not be bound in the guest too (errno ${r.errno}): the guest's programs do not reach the host process's listener`);
+    if (this.#unixListeners.get(key) !== l || l.rec.dead) return guest.unlisten(r.req);
+    l.guest = r.req;
+  }
+
+  #unixUnhold(l: UnixListener): void {
+    if (l.guest !== null) this.#backend.hostUnix?.unlisten(l.guest);
+    l.guest = null;
+  }
+
+  /** A guest program connected to a host process's listener (`host-unix`): to the process as a host client's would. */
+  #unixAccept(key: string, l: UnixListener, conn: HostUnixConn): void {
+    if (this.#unixListeners.get(key) !== l || l.rec.dead) return conn.close();
+    const cid = ++this.#unixIds;
+    const { port1, port2 } = new MessageChannel();
+    this.#unixBridge(cid, conn, port2, l.rec);
+    l.rec.w.postMessage({ type: "unix-accept", req: l.req, cid, port: port1 } satisfies UnixToWorker, [port1]);
+  }
+
+  /**
+   * A connection between two host processes: a MessageChannel, one end to each of their Workers. No host process
+   * listening on key, it is a guest program's socket (`host-unix`): the agent connects as the process.
+   */
   #unixConnect(rec: HostWorker, id: number, key: string): void {
     const l = this.#unixListeners.get(key);
     const post = (to: HostWorker, m: UnixToWorker) => to.w.postMessage(m, "port" in m ? [m.port] : []);
+    const guest = this.#backend.hostUnix;
+    if ((!l || l.rec.dead) && guest && !this.#guestBooting()) {
+      const { uid, gid } = rec.identity ?? this._identity();
+      void guest.connect(key, uid, gid).then(
+        (r) => {
+          if ("errno" in r) return post(rec, { type: "unix-connected", id, error: "ECONNREFUSED", errno: -r.errno, guest: true });
+          if (rec.dead) return r.conn.close();
+          const cid = ++this.#unixIds;
+          const { port1, port2 } = new MessageChannel();
+          this.#unixBridge(cid, r.conn, port1, rec);
+          post(rec, { type: "unix-connected", id, cid, port: port2 });
+        },
+        () => post(rec, { type: "unix-connected", id, error: "ECONNREFUSED", guest: true }),
+      );
+      return;
+    }
     if (!l || l.rec.dead) return post(rec, { type: "unix-connected", id, error: "ECONNREFUSED" });
     const cid = ++this.#unixIds;
     const { port1, port2 } = new MessageChannel();
@@ -1945,10 +2075,71 @@ export class HostExecController implements HostExecSide {
   }
 
   /**
+   * A connection between a host process (the other end of `port`) and a guest program (the agent's conn): unix-socket.js's
+   * protocol on the port (data and acks both ways, end, reset), the agent's messages on conn.
+   */
+  #unixBridge(cid: number, conn: HostUnixConn, port: MessagePort, host: HostWorker): void {
+    const b: UnixBridge = { conn, port, host, ended: false, closed: false };
+    this.#unixGuest.set(cid, b);
+    port.onmessage = ({ data: m }: MessageEvent) => {
+      if (m.type === "data") conn.write(m.data);
+      else if (m.type === "ack") conn.ack(m.bytes);
+      else if (m.type === "end") {
+        b.ended = true;
+        conn.end();
+        if (b.closing) this.#unixUnbridge(cid, b, false);
+      } else if (m.type === "reset") this.#unixUnbridge(cid, b, false);
+    };
+    conn.onmessage = (m) => {
+      if (m.type === "data") {
+        const data = m.data.byteLength === m.data.buffer.byteLength ? m.data : m.data.slice();
+        port.postMessage({ type: "data", data }, [data.buffer]);
+      } else if (m.type === "ack") port.postMessage({ type: "ack", bytes: m.bytes });
+      else if (m.type === "end") port.postMessage({ type: "end" });
+      else {
+        port.postMessage({ type: "reset" });
+        this.#unixUnbridge(cid, b, true);
+      }
+    };
+  }
+
+  /**
+   * The process closed its end (unix-close): the guest's goes once what it sent came (its end is the port's last
+   * message, or a reset), or after a while.
+   */
+  #unixClosed(cid: number, b: UnixBridge): void {
+    if (b.ended) return this.#unixUnbridge(cid, b, false);
+    b.closing = setTimeout(() => this.#unixUnbridge(cid, b, false), UNIX_CLOSE_MS);
+  }
+
+  /** The bridge is over: the agent's end closed (unless the guest's close ended it), the port with it. */
+  #unixUnbridge(cid: number, b: UnixBridge, byGuest: boolean): void {
+    if (b.closed) return;
+    b.closed = true;
+    if (b.closing) clearTimeout(b.closing);
+    this.#unixGuest.delete(cid);
+    b.conn.onmessage = null;
+    if (!byGuest) b.conn.close();
+    b.port.onmessage = null;
+    b.port.close();
+  }
+
+  /**
    * A process passes its end of a connection to another (unix-pass), which adopts it (unix-adopt): the other end is
    * told when the adopting process goes, not the one that passed it.
    */
   #unixMove(rec: HostWorker, type: "unix-pass" | "unix-adopt", cid: number): void {
+    const b = this.#unixGuest.get(cid);
+    if (b) {
+      if (type === "unix-adopt") {
+        if (b.host === null) b.host = rec;
+        else b.early = rec;
+      } else if (b.host === rec) {
+        b.host = b.early ?? null;
+        delete b.early;
+      }
+      return;
+    }
     const ends = this.#unixConns.get(cid);
     if (!ends) return;
     if (type === "unix-pass") {
@@ -1963,9 +2154,20 @@ export class HostExecController implements HostExecSide {
     else this.#unixEarly.set(cid, rec);
   }
 
-  /** A process's Worker is gone: its listeners with it, the other ends of its connections are told. */
+  /**
+   * A process's Worker is gone: its listeners with it, the other ends of its connections are told (a guest program's
+   * once what the process sent before has come).
+   */
   #unixGone(w: HostWorker): void {
-    for (const [key, l] of this.#unixListeners) if (l.rec === w) this.#unixListeners.delete(key);
+    for (const [key, l] of this.#unixListeners) {
+      if (l.rec !== w) continue;
+      this.#unixListeners.delete(key);
+      this.#unixUnhold(l);
+    }
+    for (const [cid, b] of this.#unixGuest) {
+      if (b.early === w) delete b.early;
+      if (b.host === w) setTimeout(() => b.host === w && this.#unixUnbridge(cid, b, false), UNIX_GONE_MS);
+    }
     for (const [cid, rec] of this.#unixEarly) if (rec === w) this.#unixEarly.delete(cid);
     for (const [cid, ends] of this.#unixConns) {
       if (!ends.includes(w)) continue;

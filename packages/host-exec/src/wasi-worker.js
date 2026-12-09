@@ -692,7 +692,7 @@ async function boot(m) {
       const sockets = wasixNet({
         net, answer: router, iface: m.ifaces?.[0]?.address, onEvent: soon,
         udp: udpClient({ post: hostPost, call: ctlCall, warn }),
-        unix: unixClient({ post: hostPost, call: ctlCall, vfs, abs: (p) => p, setTimeout: (fn, ms) => setTimeout(fn, ms) }),
+        unix: unixClient({ post: hostPost, call: ctlCall, vfs, abs: (p) => p, umask: () => proc.umask, setTimeout: (fn, ms) => setTimeout(fn, ms) }),
       });
       netMessage = (x) => { sockets.onController(x); kick(); };
       // ---- the end: the process's, every thread's ----
@@ -846,7 +846,7 @@ async function boot(m) {
       const sockets = wasixNet({
         net, answer, iface: m.ifaces?.[0]?.address,
         udp: udpClient({ post: hostPost, call: ctlCall, warn }),
-        unix: unixClient({ post: hostPost, call: ctlCall, vfs, abs: (p) => p, setTimeout: (f, ms) => setTimeout(f, ms) }),
+        unix: unixClient({ post: hostPost, call: ctlCall, vfs, abs: (p) => p, umask: () => proc.umask, setTimeout: (f, ms) => setTimeout(f, ms) }),
       });
       netMessage = (x) => sockets.onController(x);
       const ch = new MessageChannel();
