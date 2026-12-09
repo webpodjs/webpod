@@ -2,13 +2,13 @@
 //
 // - Cross-origin isolation (COOP same-origin, COEP require-corp) on the dev and preview servers.
 // - Hosts the engine build, the FS and net Workers, pod images and the preview service worker
-//   under <base>webpod/ (Range requests, MIME types, CORP) and <base>webpod-sw.js, and copies
-//   them into the build.
+//   under <base>webpod/v<version>/ (Range requests, MIME types, CORP; a release's packages cached
+//   for good under vite preview) and <base>webpod-sw.js, and copies them into the build.
 // - `hostExec`: @webpodjs/host-exec's node Worker and npm's read-only tree, for host processes.
 // - `virtual:webpod`: their URLs and bootPod(), built on @webpodjs/sdk's public API.
 // - `previewOrigin`: previews on an origin of their own (the SDK's preview relay), served next to
 //   the dev and preview servers and written apart from the build.
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
@@ -33,7 +33,10 @@ export interface WebpodPluginOptions {
    * `root.erofs.wpz`, `root.erofs.prefetch.json`, `boot/`), as written by `webpod-build`.
    */
   images?: Record<string, string>;
-  /** URL path of the assets under Vite's `base`. Default `"webpod"`. */
+  /**
+   * URL path of the assets under Vite's `base`. Default `"webpod"`. They are in its `v<version>/` (the installed
+   * @webpodjs/sdk's), as webpodexec.top's: `<base>webpod/v0.5.0/fs-worker/`, ...
+   */
   path?: string;
   /** FS Worker build (default: the `dist` of the installed `@webpodjs/fs-worker`). */
   fsWorker?: string;
@@ -74,9 +77,9 @@ export interface WebpodPluginOptions {
   executionOrigin?: boolean | ExecutionOriginOptions;
   /**
    * Host processes (experimental, `Pod.boot({ hostExec })`: node, npm and npx run in the browser
-   * next to the guest): @webpodjs/host-exec's node Worker under <base>webpod/host-exec/ and in the
-   * execution origin's host-exec/, where its CSP lets it send no request at all (its sockets go
-   * through the net Worker). `bootPod({ hostExec: { node: true } })` fills in its URLs.
+   * next to the guest): @webpodjs/host-exec's node Worker under <base>webpod/v<version>/host-exec/ and
+   * in the execution origin's webpod/v<version>/host-exec/, where its CSP lets it send no request at all
+   * (its sockets go through the net Worker). `bootPod({ hostExec: { node: true } })` fills in its URLs.
    */
   hostExec?: boolean | HostExecPluginOptions;
 }
@@ -86,7 +89,8 @@ export interface HostExecPluginOptions {
   dir?: string;
   /**
    * The read-only tree host processes see at "/" (npm and its dependencies, as host-exec's
-   * test/npm-tree.mjs packs it), a file, served as host-exec/tree.bin. Without it node runs, npm does not.
+   * test/npm-tree.mjs packs it), a file, served as host-exec/tree.bin (its URL with its content hash:
+   * `urls.hostExecTree`). Without it node runs, npm does not.
    */
   tree?: string;
 }
@@ -95,8 +99,10 @@ export interface ExecutionOriginOptions {
   /** Its port under `vite dev` and `vite preview`. Default: the app's port + 2. */
   port?: number;
   /**
-   * Builds: the URL of the deployed execution origin (the directory of its files: `sdk/`,
-   * `engine/`, ...), e.g. `"https://exec.example-sandbox.net/"`, on another site than the app's.
+   * Builds: the URL where the execution origin's files (`outDir`) are hosted, e.g.
+   * `"https://exec.example-sandbox.net/"`, on another site than the app's. They are under
+   * `webpod/v<version>/` as webpodexec.top's (the frame: `<url>webpod/v<version>/sdk/exec-frame.html`), so
+   * `"https://webpodexec.top/"` boots there instead, with its own copies of the files.
    */
   url?: string;
   /** Builds: origins of the deployed app, which may use it (`webpod-exec.json`, `frame-ancestors`); `["*"]` for any. */
@@ -176,6 +182,22 @@ function sdkFile(file: string, appRoot: string): string {
   throw new Error(`@webpodjs/vite-plugin: cannot find @webpodjs/sdk/${file}; install @webpodjs/sdk`);
 }
 
+/** The `@webpodjs/` package `dir` is the dist of (its package.json, or its parent's), or null. */
+function packageOf(dir: string): { name: string; version: string } | null {
+  for (const p of [join(dir, "package.json"), join(dir, "..", "package.json")]) {
+    try {
+      const { name, version } = JSON.parse(readFileSync(p, "utf8")) as { name?: unknown; version?: unknown };
+      if (typeof name === "string" && name.startsWith("@webpodjs/") && typeof version === "string") return { name, version };
+    } catch {
+      // none there
+    }
+  }
+  return null;
+}
+
+/** The files of a version (the SDK's) under a release's path: never changed, so cached for good. */
+const IMMUTABLE = "public, max-age=31536000, immutable";
+
 /** Files of a preview origin, by path: the SDK's relay page and its preview service worker. */
 const PREVIEW_FILES = ["preview-relay.html", "preview-relay.js", "preview-serviceworker.js"];
 
@@ -192,10 +214,19 @@ interface Layout {
   guestPath: Record<string, Record<string, string[]>>;
   /** Vite's base, ending in "/": the preview service worker's scope. */
   root: string;
-  /** URL prefix, ending in "/". */
+  /** URL prefix, ending in "/" (the dev relay's tokens are under it). */
   prefix: string;
-  /** [path under prefix ending in "/", directory]. */
+  /** The app's asset URLs: prefix + "v<version>/", the installed @webpodjs/sdk's version (webpodexec.top's layout). */
+  assets: string;
+  /** [path under assets (and under the execution origin's root) ending in "/", directory]. */
   mounts: [string, string][];
+  /**
+   * Mounts (and the execution origin's "sdk/") whose files are cached for good under `vite preview` and in the
+   * execution origin's _headers: the packages of a release (not the repository's 0.0.0) at the SDK's version.
+   */
+  immutable: Set<string>;
+  /** hostExec.tree's content hash: its URL's query, so that it changes with it. */
+  treeHash: string | null;
   serviceWorker: string;
   images: string[];
   net: boolean;
@@ -207,11 +238,11 @@ interface Layout {
   previewOrigin: { options: PreviewOriginOptions; files: Record<string, string> } | null;
   /** `previewOrigin: false`: previews on the app's origin, whatever the SDK's default. */
   previewOff: boolean;
-  /** `executionOrigin`: its options and the SDK's dist (served as `sdk/`). */
-  executionOrigin: { options: ExecutionOriginOptions; sdk: string } | null;
+  /** `executionOrigin`: its options, the SDK's dist (served as `sdk/`) and the directory of its files ("webpod/v<version>/", as webpodexec.top's). */
+  executionOrigin: { options: ExecutionOriginOptions; sdk: string; root: string } | null;
   /** `executionOrigin: false` given: host processes run in the app's page. */
   hostInPage: boolean;
-  /** Single files under prefix: [path, file] (host-exec/tree.bin). */
+  /** Single files under assets: [path, file] (host-exec/tree.bin). */
   files: [string, string][];
   /** `hostExec`: whether there is a tree. */
   hostExec: { tree: boolean } | null;
@@ -225,6 +256,8 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   if (!fsDir) throw new Error("@webpodjs/vite-plugin: set fsWorker or install @webpodjs/fs-worker");
   const netDir = o.netWorker === false ? null : (o.netWorker ?? packageDist("@webpodjs/net-worker", config.root));
   if (!o.engine && !o.hostExec) throw new Error("@webpodjs/vite-plugin: set engine, or hostExec for host-only pods (bootPod({ guest: false }))");
+  const sdkDist = dirname(sdkFile("preview-serviceworker.js", config.root));
+  const version = packageOf(sdkDist)?.version ?? "0.0.0";
   const mounts: [string, string][] = [...(o.engine ? [["engine/", resolve(config.root, o.engine)] as [string, string]] : []), ["fs-worker/", resolve(config.root, fsDir)]];
   if (netDir) mounts.push(["net-worker/", resolve(config.root, netDir)]);
   const hx = o.hostExec === true ? {} : o.hostExec || null;
@@ -244,6 +277,19 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   for (const [, dir] of [...mounts, ...files]) {
     if (!existsSync(dir)) config.logger.warn(`[webpod] ${dir} does not exist`);
   }
+  // A release's packages at its version: their files never change under v<version>/. The engine, the images and the
+  // tree are the app's own files, which may.
+  const immutable = new Set<string>();
+  if (version !== "0.0.0") {
+    for (const [m, dir] of mounts) {
+      const p = /^(fs-worker|net-worker|host-exec)\/$/.test(m) ? packageOf(dir) : null;
+      if (p && p.name === `@webpodjs/${m.slice(0, -1)}` && p.version === version) immutable.add(m);
+    }
+    immutable.add("sdk/");
+  }
+  let treeHash: string | null = null;
+  const tree = files.find(([p]) => p === "host-exec/tree.bin")?.[1];
+  if (tree && existsSync(tree)) treeHash = createHash("sha256").update(readFileSync(tree)).digest("hex").slice(0, 16);
   const bootSnapshots = Object.entries(o.images ?? {})
     .filter(([, dir]) => existsSync(join(resolve(config.root, dir), "boot", "boot.json")))
     .map(([name]) => name);
@@ -283,7 +329,10 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
     guestPath,
     root,
     prefix,
+    assets: `${prefix}v${version}/`,
     mounts,
+    immutable,
+    treeHash,
     serviceWorker: sdkFile("preview-serviceworker.js", config.root),
     images: Object.keys(o.images ?? {}),
     net: netDir !== null,
@@ -299,7 +348,7 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
           files: Object.fromEntries(PREVIEW_FILES.map((f) => [f, sdkFile(f, config.root)])),
         }
       : null,
-    executionOrigin: exec ? { options: exec === true ? {} : exec, sdk: dirname(sdkFile("exec-frame.html", config.root)) } : null,
+    executionOrigin: exec ? { options: exec === true ? {} : exec, sdk: dirname(sdkFile("exec-frame.html", config.root)), root: `webpod/v${version}/` } : null,
     hostInPage: o.executionOrigin === false,
     files,
     hostExec: hx ? { tree: files.length > 0 } : null,
@@ -341,77 +390,105 @@ export function executionHeaders(path: string, hosts: string[]): Record<string, 
   return h;
 }
 
-/** The execution origin's files: `sdk/` (the SDK's dist, with exec-frame.html) and the asset mounts. */
-function executionFile(l: Layout, rel: string): string | null {
-  if (rel.startsWith("sdk/")) return inside(l.executionOrigin!.sdk, rel.slice(4));
+/**
+ * The execution origin's file at `path` (from its root), under webpod/v<version>/: `sdk/` (the SDK's dist, with
+ * exec-frame.html) and the asset mounts; and the mount it is in ("sdk/", "host-exec/", ...).
+ */
+function executionFile(l: Layout, path: string): { file: string | null; mount: string | null } {
+  const root = l.executionOrigin!.root;
+  if (!path.startsWith(root)) return { file: null, mount: null };
+  const rel = path.slice(root.length);
+  if (rel.startsWith("sdk/")) return { file: inside(l.executionOrigin!.sdk, rel.slice(4)), mount: "sdk/" };
   const single = l.files.find(([p]) => p === rel);
-  if (single) return single[1];
+  if (single) return { file: single[1], mount: null };
   const mount = l.mounts.find(([m]) => rel.startsWith(m));
-  return mount ? inside(mount[1], rel.slice(mount[0].length)) : null;
+  return mount ? { file: inside(mount[1], rel.slice(mount[0].length)), mount: mount[0] } : { file: null, mount: null };
+}
+
+/**
+ * The Cache-Control of a file of `mount` (null: a single file, hostExec.tree), asked for with `search` (the URL's
+ * query): a release's packages are cached for good (`vite preview`, not `vite dev`), as the tree with its content
+ * hash next to them; else revalidated (sendFile's no-cache).
+ */
+function cacheControl(l: Layout, mount: string | null, search: string, dev: boolean): Record<string, string> {
+  if (dev) return {};
+  const tree = mount === null && l.treeHash !== null && search === `?${l.treeHash}` && l.immutable.has("host-exec/");
+  return tree || (mount !== null && l.immutable.has(mount)) ? { "Cache-Control": IMMUTABLE } : {};
 }
 
 /**
  * Serves the execution origin next to the dev or preview server `app` (once it listens): the
- * other loopback name (another site than the app's), on `port`. Its files are at the root.
+ * other loopback name (another site than the app's), on `port`. Its files are under its root's
+ * webpod/v<version>/; a release's packages cached for good unless `dev`.
  */
-function serveExecutionOrigin(l: Layout, app: Server, https: HttpsOptions | undefined, logger: Logger): void {
+function serveExecutionOrigin(l: Layout, app: Server, https: HttpsOptions | undefined, logger: Logger, dev: boolean): void {
   app.once("listening", () => {
     const addr = app.address() as AddressInfo;
     const port = l.executionOrigin!.options.port ?? addr.port + 2;
     const scheme = https ? "https" : "http";
     const hosts = [`${scheme}://localhost:${addr.port}`, `${scheme}://127.0.0.1:${addr.port}`];
     const handler = (req: IncomingMessage, res: ServerResponse) => {
-      let path: string;
+      let path: string, search: string;
       try {
-        path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
+        const u = new URL(req.url ?? "/", "http://x");
+        path = decodeURIComponent(u.pathname);
+        search = u.search;
       } catch {
         res.writeHead(400).end();
         return;
       }
       const headers = executionHeaders(path, hosts);
-      if (path === "/sdk/webpod-exec.json") {
+      if (path === `/${l.executionOrigin!.root}sdk/webpod-exec.json`) {
         res.writeHead(200, { ...headers, "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify({ hosts }));
         return;
       }
-      const file = executionFile(l, path.slice(1));
-      if (file && (req.method === "GET" || req.method === "HEAD") && sendFile(req, res, file, headers)) return;
+      const { file, mount } = executionFile(l, path.slice(1));
+      if (file && (req.method === "GET" || req.method === "HEAD") && sendFile(req, res, file, { ...headers, ...cacheControl(l, mount, search, dev) })) return;
       res.writeHead(404, headers).end();
     };
     const server = https ? createHttpsServer(https, handler) : createServer(handler);
     server.on("error", (e) => logger.error(`[webpod] execution origin on port ${port}: ${e.message}`));
-    server.listen(port, "127.0.0.1", () => logger.info(`  webpod execution origin: ${scheme}://127.0.0.1:${port}/ (localhost:${port} for an app on 127.0.0.1)`));
+    server.listen(port, "127.0.0.1", () => logger.info(`  webpod execution origin: ${scheme}://127.0.0.1:${port}/${l.executionOrigin!.root} (localhost:${port} for an app on 127.0.0.1)`));
     app.once("close", () => server.close());
   });
 }
 
-/** A build's execution origin, in `outDir` (default dist-exec), for a static host of its own. */
+/**
+ * A build's execution origin, in `outDir` (default dist-exec), for a static host of its own: its files under
+ * webpod/v<version>/, as webpodexec.top's.
+ */
 function writeExecutionOrigin(l: Layout, config: ResolvedConfig, images: boolean): void {
-  const { options, sdk } = l.executionOrigin!;
+  const { options, sdk, root } = l.executionOrigin!;
   const out = resolve(config.root, options.outDir ?? "dist-exec");
+  const files = join(out, root);
   const hosts = options.hosts ?? [];
   if (!options.url) config.logger.warn(`[webpod] executionOrigin.url is not set: this build expects its execution origin on port + 2 of the other loopback name (vite preview)`);
   if (!hosts.length) config.logger.warn(`[webpod] executionOrigin.hosts is not set: ${out} lets no app use it; list the app's origins`);
-  mkdirSync(out, { recursive: true });
-  cpSync(sdk, join(out, "sdk"), { recursive: true, dereference: true, filter: (src) => !src.endsWith(".map") && !src.endsWith(".d.ts") });
+  mkdirSync(files, { recursive: true });
+  cpSync(sdk, join(files, "sdk"), { recursive: true, dereference: true, filter: (src) => !src.endsWith(".map") && !src.endsWith(".d.ts") });
   for (const [m, dir] of l.mounts) {
     if (!images && m.startsWith("images/")) continue;
     const filter = (src: string) => !(/[\\/]boot(-[^\\/]+)?[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
-    if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
+    if (existsSync(dir)) cpSync(dir, join(files, m), { recursive: true, dereference: true, filter });
   }
-  for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(out, p), { dereference: true });
-  writeFileSync(join(out, "sdk", "webpod-exec.json"), JSON.stringify({ hosts }, null, 2) + "\n");
+  for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(files, p), { dereference: true });
+  writeFileSync(join(files, "sdk", "webpod-exec.json"), JSON.stringify({ hosts }, null, 2) + "\n");
   // Netlify and Cloudflare Pages; other hosts need the same headers configured. Paths that match
   // several blocks get every block's headers, and a second CSP would only narrow the first: so
-  // each CSP is on paths no other CSP block matches.
+  // each CSP is on paths no other CSP block matches. A release's packages are cached for good
+  // (webpod-exec.json too, which the frame reads with cache: "no-store").
+  const at = `/${root}`;
   const csp = (path: string) => ({ "Content-Security-Policy": executionHeaders(path, hosts)["Content-Security-Policy"] });
+  const cache = (m: string): Record<string, string> => (l.immutable.has(m) ? { "Cache-Control": IMMUTABLE } : {});
   const block = (path: string, h: Record<string, string>) => `${path}\n${Object.entries(h).map(([k, v]) => `  ${k}: ${v}\n`).join("")}`;
   writeFileSync(
     join(out, "_headers"),
     [
       block("/*", executionHeaders("/", hosts)),
-      block("/sdk/exec-frame.html", csp("/sdk/exec-frame.html")),
-      block("/engine/*", csp("/engine/x.js")),
-      ...l.mounts.filter(([m]) => m.endsWith("-worker/") || m === "host-exec/").map(([m]) => block(`/${m}*`, csp(`/${m}x.js`))),
+      block(`${at}sdk/exec-frame.html`, csp(`${at}sdk/exec-frame.html`)),
+      ...(l.immutable.has("sdk/") ? [block(`${at}sdk/*`, cache("sdk/"))] : []),
+      block(`${at}engine/*`, csp(`${at}engine/x.js`)),
+      ...l.mounts.filter(([m]) => m.endsWith("-worker/") || m === "host-exec/").map(([m]) => block(`${at}${m}*`, { ...csp(`${at}${m}x.js`), ...cache(m) })),
     ].join(""),
   );
 }
@@ -494,9 +571,11 @@ function relayTokenResponse(l: Layout, res: ServerResponse): void {
 /** The connect middleware serving the assets of `l` (and, on the dev server, dev relay tokens). */
 function middleware(l: Layout, dev = false) {
   return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
-    let path: string;
+    let path: string, search: string;
     try {
-      path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
+      const u = new URL(req.url ?? "/", "http://x");
+      path = decodeURIComponent(u.pathname);
+      search = u.search;
     } catch {
       return next();
     }
@@ -504,10 +583,15 @@ function middleware(l: Layout, dev = false) {
     if (path === `${l.root}${SW}` && sendFile(req, res, l.serviceWorker)) return;
     if (!path.startsWith(l.prefix)) return next();
     if (dev && l.devRelay && path === `${l.prefix}relay-token`) return relayTokenResponse(l, res);
-    const rel = path.slice(l.prefix.length);
-    const mount = l.mounts.find(([m]) => rel.startsWith(m));
-    const file = l.files.find(([p]) => p === rel)?.[1] ?? (mount && inside(mount[1], rel.slice(mount[0].length)));
-    if (file && sendFile(req, res, file)) return;
+    if (!path.startsWith(l.assets)) {
+      res.writeHead(404, ASSET_HEADERS).end();
+      return;
+    }
+    const rel = path.slice(l.assets.length);
+    const single = l.files.find(([p]) => p === rel)?.[1];
+    const mount = single ? undefined : l.mounts.find(([m]) => rel.startsWith(m));
+    const file = single ?? (mount && inside(mount[1], rel.slice(mount[0].length)));
+    if (file && sendFile(req, res, file, cacheControl(l, mount?.[0] ?? null, search, dev))) return;
     res.writeHead(404, ASSET_HEADERS).end();
   };
 }
@@ -523,10 +607,10 @@ function previewRelay(l: Layout): string {
 
 /** Expression for the URL of the execution origin's exec-frame.html: `url` in a build, else the other loopback name on `port`. */
 function executionFrame(l: Layout): string {
-  const { url, port } = l.executionOrigin!.options;
-  if (url && l.build) return JSON.stringify(new URL("sdk/exec-frame.html", url.endsWith("/") ? url : url + "/").href);
+  const { options: { url, port }, root } = l.executionOrigin!;
+  if (url && l.build) return JSON.stringify(new URL(`${root}sdk/exec-frame.html`, url.endsWith("/") ? url : url + "/").href);
   const p = port ?? '((Number(location.port) || (location.protocol === "https:" ? 443 : 80)) + 2)';
-  return `location.protocol + "//" + (location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1") + ":" + ${p} + "/sdk/exec-frame.html"`;
+  return `location.protocol + "//" + (location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1") + ":" + ${p} + ${JSON.stringify(`/${root}sdk/exec-frame.html`)}`;
 }
 
 /** Source of `virtual:webpod`. */
@@ -535,10 +619,10 @@ function client(l: Layout): string {
     l.images.map((n) => [
       n,
       {
-        imageUrl: `${l.prefix}images/${n}/root.erofs`,
-        manifestUrl: `${l.prefix}images/${n}/root.erofs.wpim`,
-        ...(l.bootSnapshots.includes(n) ? { boot: `${l.prefix}images/${n}/boot/` } : {}),
-        ...(l.bootVariants[n] ? { bootVariants: l.bootVariants[n].map((v) => `${l.prefix}images/${n}/${v}/`) } : {}),
+        imageUrl: `${l.assets}images/${n}/root.erofs`,
+        manifestUrl: `${l.assets}images/${n}/root.erofs.wpim`,
+        ...(l.bootSnapshots.includes(n) ? { boot: `${l.assets}images/${n}/boot/` } : {}),
+        ...(l.bootVariants[n] ? { bootVariants: l.bootVariants[n].map((v) => `${l.assets}images/${n}/${v}/`) } : {}),
         ...(l.shares[n] ? { shares: l.shares[n] } : {}),
         ...(l.tools[n] ? { tools: l.tools[n] } : {}),
         ...(l.guestPath[n] ? { guestPath: l.guestPath[n] } : {}),
@@ -547,7 +631,8 @@ function client(l: Layout): string {
   );
   return `import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";
 
-export const base = ${JSON.stringify(l.prefix)};
+/** The plugin's assets, as webpodexec.top's under the SDK's version: <base>webpod/v<version>/. */
+export const base = ${JSON.stringify(l.assets)};
 /** URL of the execution origin's page (plugin option executionOrigin), or null: pods boot in this page. */
 export const executionOrigin = ${l.executionOrigin ? executionFrame(l) : "null"};
 export const urls = {
@@ -556,14 +641,14 @@ export const urls = {
   netWorker: ${l.net ? 'base + "net-worker/worker.js"' : "null"},
   /** Host processes (plugin option hostExec): the node Worker and npm's read-only tree. */
   hostExec: ${l.hostExec ? 'base + "host-exec/worker.js"' : "null"},
-  hostExecTree: ${l.hostExec?.tree ? 'base + "host-exec/tree.bin"' : "null"},
+  hostExecTree: ${l.hostExec?.tree ? `base + ${JSON.stringify(`host-exec/tree.bin${l.treeHash ? `?${l.treeHash}` : ""}`)}` : "null"},
   serviceWorker: ${JSON.stringify(`${l.root}${SW}?coep=require-corp`)},
 };
 export const images = ${JSON.stringify(images)};
 /** Development relay (plugin option devRelay, vite dev only): bootPod({ network: { relay: devRelay } }). */
 export const devRelay = ${
     l.devRelay
-      ? `{ url: ${JSON.stringify(l.devRelay.url)}, getToken: () => fetch(base + "relay-token").then(async (r) => { if (!r.ok) throw new Error(await r.text()); return r.text(); }) }`
+      ? `{ url: ${JSON.stringify(l.devRelay.url)}, getToken: () => fetch(${JSON.stringify(`${l.prefix}relay-token`)}).then(async (r) => { if (!r.ok) throw new Error(await r.text()); return r.text(); }) }`
       : "null"
   };
 ${
@@ -751,13 +836,13 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
       if (options.isolation !== false) server.middlewares.use(isolate);
       server.middlewares.use(middleware(l, true));
       if (l.previewOrigin && server.httpServer) servePreviewOrigin(l, server.httpServer as Server, config.server.https, config.logger);
-      if (l.executionOrigin && server.httpServer) serveExecutionOrigin(l, server.httpServer as Server, config.server.https, config.logger);
+      if (l.executionOrigin && server.httpServer) serveExecutionOrigin(l, server.httpServer as Server, config.server.https, config.logger, true);
     },
     configurePreviewServer(server) {
       if (options.isolation !== false) server.middlewares.use(isolate);
       server.middlewares.use(middleware(l));
       if (l.previewOrigin) servePreviewOrigin(l, server.httpServer as Server, config.preview.https, config.logger);
-      if (l.executionOrigin) serveExecutionOrigin(l, server.httpServer as Server, config.preview.https, config.logger);
+      if (l.executionOrigin) serveExecutionOrigin(l, server.httpServer as Server, config.preview.https, config.logger, false);
     },
     resolveId(id) {
       return id === VIRTUAL ? RESOLVED : undefined;
@@ -771,7 +856,7 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
       const images = typeof options.copy === "object" ? options.copy.images !== false : true;
       if (l.executionOrigin) writeExecutionOrigin(l, config, images);
       if (options.copy === false) return;
-      const out = join(resolve(config.root, config.build.outDir), l.prefix.slice(config.base.length));
+      const out = join(resolve(config.root, config.build.outDir), l.assets.slice(config.base.length));
       for (const [m, dir] of l.mounts) {
         if (!images && m.startsWith("images/")) continue;
         // A boot snapshot's raw RAM and data disk are sparse (GiBs once copied) and only a fallback

@@ -1,12 +1,18 @@
 // The plugin against a real Vite dev server and build (node --test, after npm run build).
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build, createServer, preview } from "vite";
 import webpod, { HOST_EXEC_CSP, executionHeaders, parseRange } from "../dist/index.js";
+
+// The assets are under the SDK's version (webpodexec.top's layout): the app's under webpod/v<version>/, the execution
+// origin's at its root's webpod/v<version>/.
+const V = JSON.parse(readFileSync(new URL("../../sdk/package.json", import.meta.url), "utf8")).version;
+const A = `webpod/v${V}/`;
+const E = `/webpod/v${V}/`;
 
 // Inside the repo, so the app resolves @webpodjs/sdk from the workspace.
 const dir = fileURLToPath(new URL(`./.fixture-${process.pid}/`, import.meta.url));
@@ -67,22 +73,24 @@ describe("dev server", () => {
   });
 
   test("assets: types and isolation headers", async () => {
-    const m = await fetch(url + "webpod/engine/engine-manifest.json");
+    const m = await fetch(url + A + "engine/engine-manifest.json");
     assert.equal(m.status, 200);
     assert.equal(m.headers.get("content-type"), "application/json");
     assert.equal(m.headers.get("cross-origin-embedder-policy"), "require-corp");
     assert.equal(m.headers.get("cross-origin-resource-policy"), "same-origin");
     assert.deepEqual(await m.json(), { js: "q.js" });
-    assert.equal((await fetch(url + "webpod/engine/q.wasm")).headers.get("content-type"), "application/wasm");
-    assert.equal(await (await fetch(url + "webpod/fs-worker/worker.js")).text(), "// fs");
-    assert.equal(await (await fetch(url + "webpod/net-worker/worker.js")).text(), "// net");
+    assert.equal((await fetch(url + A + "engine/q.wasm")).headers.get("content-type"), "application/wasm");
+    assert.equal(await (await fetch(url + A + "fs-worker/worker.js")).text(), "// fs");
+    assert.equal(await (await fetch(url + A + "net-worker/worker.js")).text(), "// net");
+    // (not where they were before 0.5)
+    assert.equal((await fetch(url + "webpod/fs-worker/worker.js")).status, 404);
     const sw = await fetch(url + "webpod-sw.js");
     assert.equal(sw.headers.get("content-type"), "text/javascript");
     assert.match(await sw.text(), /webpod/);
   });
 
   test("assets: revalidated by their ETag or Last-Modified, a 304 with the isolation headers; a changed file whole", async () => {
-    const f = url + "webpod/fs-worker/worker.js";
+    const f = url + A + "fs-worker/worker.js";
     const first = await fetch(f);
     const etag = first.headers.get("etag"), modified = first.headers.get("last-modified");
     assert.equal(first.headers.get("cache-control"), "no-cache");
@@ -105,7 +113,7 @@ describe("dev server", () => {
   });
 
   test("images: Range requests", async () => {
-    const f = url + "webpod/images/base/root.erofs";
+    const f = url + A + "images/base/root.erofs";
     let r = await fetch(f, { headers: { range: "bytes=100-199" } });
     assert.equal(r.status, 206);
     assert.equal(r.headers.get("content-range"), "bytes 100-199/65536");
@@ -122,9 +130,10 @@ describe("dev server", () => {
   });
 
   test("nothing outside the mounts", async () => {
-    assert.equal((await fetch(url + "webpod/engine/%2e%2e%2f%2e%2e%2fapp%2fmain.js")).status, 404);
-    assert.equal((await fetch(url + "webpod/images/other/root.erofs")).status, 404);
-    assert.equal((await fetch(url + "webpod/engine/missing.js")).status, 404);
+    assert.equal((await fetch(url + A + "engine/%2e%2e%2f%2e%2e%2fapp%2fmain.js")).status, 404);
+    assert.equal((await fetch(url + A + "images/other/root.erofs")).status, 404);
+    assert.equal((await fetch(url + A + "engine/missing.js")).status, 404);
+    assert.equal((await fetch(url + "webpod/v0.0.1/engine/engine-manifest.json")).status, V === "0.0.1" ? 200 : 404);
   });
 
   test("virtual:webpod", async () => {
@@ -132,7 +141,7 @@ describe("dev server", () => {
     assert.equal(r.status, 200);
     const js = await r.text();
     assert.match(js, /export async function bootPod/);
-    assert.match(js, /"\/webpod\/"/);
+    assert.ok(js.includes(`export const base = "/${A}";`), "base: the version's");
     assert.match(js, /images\/base\/root\.erofs\.wpim/);
     assert.match(js, /net-worker\/worker\.js/);
     assert.match(js, /"\/webpod-sw\.js\?coep=require-corp"/);
@@ -142,10 +151,10 @@ describe("dev server", () => {
     assert.match(js, /\|\| \(preview\.relay \?\? Pod\.defaultPreviewRelay\)\) return null/);
     // Boot snapshots (webpod-build snapshot) are found next to the image.
     const images = JSON.parse(js.match(/export const images = (\{.*\});/)[1]);
-    assert.equal(images.node.boot, "/webpod/images/node/boot/");
+    assert.equal(images.node.boot, `/${A}images/node/boot/`);
     assert.equal(images.base.boot, undefined);
     // Its variants of other guest RAMs, which bootPod passes with it.
-    assert.deepEqual(images.node.bootVariants, ["/webpod/images/node/boot-384m/"]);
+    assert.deepEqual(images.node.bootVariants, [`/${A}images/node/boot-384m/`]);
     assert.equal(images.base.bootVariants, undefined);
     assert.match(js, /\[image\.boot, \.\.\.image\.bootVariants\]\.map\(at\)/);
     // So are the host shares the image declares (build.json, webpod-build build --share), for its FS Worker.
@@ -156,7 +165,7 @@ describe("dev server", () => {
     assert.deepEqual(images.node.guestPath, { "/usr/local/bin": ["node", "npm"], "/usr/bin": ["awk"] });
     assert.equal(images.base.guestPath, undefined);
     assert.match(js, /image\?\.guestPath \? \{ guestPath: image\.guestPath \}/);
-    assert.deepEqual(await (await fetch(url + "webpod/images/node/boot/boot.json")).json(), { kind: "boot" });
+    assert.deepEqual(await (await fetch(url + A + "images/node/boot/boot.json")).json(), { kind: "boot" });
   });
 });
 
@@ -264,7 +273,7 @@ describe("preview origin", () => {
     assert.match(await (await fetch(origin + "/preview-serviceworker.js")).text(), /webpod/);
     assert.deepEqual(await (await fetch(origin + "/webpod-preview.json")).json(), { hosts: [app.origin] });
     assert.equal((await fetch(origin + "/__webpod/x/8000/")).status, 404);
-    assert.equal((await fetch(origin + "/webpod/engine/engine-manifest.json")).status, 404);
+    assert.equal((await fetch(origin + E + "engine/engine-manifest.json")).status, 404);
   });
 
   test("virtual:webpod points previews at it", async () => {
@@ -301,7 +310,7 @@ describe("execution origin", () => {
     app = new URL(server.resolvedUrls.local[0]);
     origin = `http://127.0.0.1:${Number(app.port) + 2}`;
     for (let i = 0; i < 50; i++) {
-      if (await fetch(origin + "/sdk/webpod-exec.json").then(() => true, () => false)) break;
+      if (await fetch(origin + E + "sdk/webpod-exec.json").then(() => true, () => false)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
   });
@@ -311,22 +320,22 @@ describe("execution origin", () => {
   });
 
   test("serves the SDK's frame and the assets on port + 2, for the app only", async () => {
-    const frame = await fetch(origin + "/sdk/exec-frame.html");
+    const frame = await fetch(origin + E + "sdk/exec-frame.html");
     assert.equal(frame.status, 200);
     assert.equal(frame.headers.get("cross-origin-embedder-policy"), "require-corp");
     assert.equal(frame.headers.get("cross-origin-resource-policy"), "cross-origin");
     const hosts = [`http://localhost:${app.port}`, `http://127.0.0.1:${app.port}`];
     assert.equal(frame.headers.get("content-security-policy"), `frame-ancestors ${hosts.join(" ")}; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`);
     assert.match(await frame.text(), /exec\/frame\.js/);
-    assert.equal((await fetch(origin + "/sdk/exec/frame.js")).status, 200);
-    assert.deepEqual(await (await fetch(origin + "/sdk/webpod-exec.json")).json(), { hosts });
-    const engine = await fetch(origin + "/engine/engine-manifest.json");
+    assert.equal((await fetch(origin + E + "sdk/exec/frame.js")).status, 200);
+    assert.deepEqual(await (await fetch(origin + E + "sdk/webpod-exec.json")).json(), { hosts });
+    const engine = await fetch(origin + E + "engine/engine-manifest.json");
     assert.equal(engine.status, 200);
     assert.equal(engine.headers.get("cross-origin-resource-policy"), "cross-origin");
-    assert.equal((await fetch(origin + "/fs-worker/worker.js")).headers.get("content-security-policy"), "script-src 'self' 'wasm-unsafe-eval'");
-    const range = await fetch(origin + "/images/base/root.erofs", { headers: { Range: "bytes=0-15" } });
+    assert.equal((await fetch(origin + E + "fs-worker/worker.js")).headers.get("content-security-policy"), "script-src 'self' 'wasm-unsafe-eval'");
+    const range = await fetch(origin + E + "images/base/root.erofs", { headers: { Range: "bytes=0-15" } });
     assert.equal(range.status, 206);
-    assert.equal((await fetch(origin + "/webpod/engine/engine-manifest.json")).status, 404);
+    for (const p of ["/webpod/engine/engine-manifest.json", "/sdk/exec-frame.html", "/engine/engine-manifest.json"]) assert.equal((await fetch(origin + p)).status, 404, p);
   });
 
   test("virtual:webpod boots there", async () => {
@@ -345,8 +354,8 @@ describe("execution origin", () => {
       // (the app on 127.0.0.1: its execution origin on localhost)
       const own = await bootPod({ image: "base" });
       const mine = `http://localhost:${Number(app.port) + 2}`;
-      assert.equal(own.executionOrigin, mine + "/sdk/exec-frame.html");
-      assert.equal(own.engine.fs.url, mine + "/fs-worker/worker.js");
+      assert.equal(own.executionOrigin, mine + E + "sdk/exec-frame.html");
+      assert.equal(own.engine.fs.url, mine + E + "fs-worker/worker.js");
       const other = await bootPod({ image: "base", executionOrigin: "https://exec.example.test/webpod/v1/sdk/exec-frame.html" });
       assert.equal(other.executionOrigin, "https://exec.example.test/webpod/v1/sdk/exec-frame.html");
       assert.equal(other.engine.manifestUrl, "https://exec.example.test/webpod/v1/engine/engine-manifest.json");
@@ -365,18 +374,18 @@ describe("execution origin", () => {
     const execDir = join(dir, "exec-out");
     const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
     await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin, copy: false })], build: { outDir, emptyOutDir: true } });
-    for (const f of ["sdk/exec-frame.html", "sdk/exec/frame.js", "sdk/pod.js", "engine/engine-manifest.json", "fs-worker/worker.js", "images/base/root.erofs"]) assert.ok(existsSync(join(execDir, f)), f);
-    assert.ok(!existsSync(join(execDir, "images/node/boot/ram.img")), "sparse boot image left out");
-    assert.deepEqual(JSON.parse(readFileSync(join(execDir, "sdk/webpod-exec.json"), "utf8")), { hosts: ["https://app.example.test"] });
+    for (const f of ["sdk/exec-frame.html", "sdk/exec/frame.js", "sdk/pod.js", "engine/engine-manifest.json", "fs-worker/worker.js", "images/base/root.erofs"]) assert.ok(existsSync(join(execDir, E, f)), f);
+    assert.ok(!existsSync(join(execDir, E, "images/node/boot/ram.img")), "sparse boot image left out");
+    assert.deepEqual(JSON.parse(readFileSync(join(execDir, E, "sdk/webpod-exec.json"), "utf8")), { hosts: ["https://app.example.test"] });
     const headers = readFileSync(join(execDir, "_headers"), "utf8");
     assert.match(headers, /^\/\*\n  Cross-Origin-Embedder-Policy: require-corp\n  Cross-Origin-Resource-Policy: cross-origin\n  Document-Isolation-Policy: isolate-and-require-corp\n/);
-    assert.match(headers, /\n\/sdk\/exec-frame\.html\n  Content-Security-Policy: frame-ancestors https:\/\/app\.example\.test; default-src 'self'/);
-    assert.match(headers, /\n\/engine\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'\n/);
-    assert.match(headers, /\n\/fs-worker\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n/);
+    assert.ok(headers.includes(`\n${E}sdk/exec-frame.html\n  Content-Security-Policy: frame-ancestors https://app.example.test; default-src 'self'`), headers);
+    assert.ok(headers.includes(`\n${E}engine/*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'\n`), headers);
+    assert.ok(headers.includes(`\n${E}fs-worker/*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n`), headers);
     assert.equal(headers.match(/Content-Security-Policy/g).length, 4);
     const assets = join(outDir, "assets");
     const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
-    assert.ok(bundle.includes("https://exec.example-sandbox.test/sdk/exec-frame.html"), "frame URL in the build");
+    assert.ok(bundle.includes(`https://exec.example-sandbox.test${E}sdk/exec-frame.html`), "frame URL in the build");
   });
 });
 
@@ -393,7 +402,7 @@ describe("host processes", () => {
     app = new URL(server.resolvedUrls.local[0]);
     origin = `http://127.0.0.1:${Number(app.port) + 2}`;
     for (let i = 0; i < 50; i++) {
-      if (await fetch(origin + "/sdk/webpod-exec.json").then(() => true, () => false)) break;
+      if (await fetch(origin + E + "sdk/webpod-exec.json").then(() => true, () => false)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
   });
@@ -404,23 +413,25 @@ describe("host processes", () => {
 
   test("the node Worker and the tree, in the app and in the execution origin with its CSP", async () => {
     assert.equal(HOST_EXEC_CSP, "default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'");
-    assert.equal(await (await fetch(app.href + "webpod/host-exec/worker.js")).text(), "// host");
-    assert.equal(await (await fetch(app.href + "webpod/host-exec/tree.bin")).text(), "TREE");
+    assert.equal(await (await fetch(app.href + A + "host-exec/worker.js")).text(), "// host");
+    assert.equal(await (await fetch(app.href + A + "host-exec/tree.bin")).text(), "TREE");
     for (const p of ["worker.js", "node-lib.json", "abi/index.js", "tree.bin"]) {
-      const r = await fetch(origin + "/host-exec/" + p);
+      const r = await fetch(origin + E + "host-exec/" + p);
       assert.equal(r.status, 200, p);
       assert.equal(r.headers.get("content-security-policy"), HOST_EXEC_CSP, p);
       assert.equal(r.headers.get("cross-origin-resource-policy"), "cross-origin", p);
     }
     // The other Workers keep theirs: the net Worker's fetch() is the guest's way out.
-    assert.equal((await fetch(origin + "/net-worker/worker.js")).headers.get("content-security-policy"), "script-src 'self' 'wasm-unsafe-eval'");
+    assert.equal((await fetch(origin + E + "net-worker/worker.js")).headers.get("content-security-policy"), "script-src 'self' 'wasm-unsafe-eval'");
   });
 
   test("virtual:webpod boots host processes in the execution origin, with the plugin's Worker and tree", async () => {
     const js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
     assert.match(js, /export const executionOrigin = location\.protocol/);
     assert.match(js, /hostExec: base \+ "host-exec\/worker\.js"/);
-    assert.match(js, /hostExecTree: base \+ "host-exec\/tree\.bin"/);
+    // (the tree's URL changes with it: its content hash)
+    const hash = createHash("sha256").update("TREE").digest("hex").slice(0, 16);
+    assert.ok(js.includes(`hostExecTree: base + "host-exec/tree.bin?${hash}"`), "the tree's URL");
     assert.match(js, /workerUrl: at\(urls\.hostExec\)/);
     // bootPod's onLog is host-exec's too, unless hostExec has one
     assert.match(js, /\.\.\.log,\s*\.\.\.options\.hostExec,/);
@@ -433,12 +444,12 @@ describe("host processes", () => {
     const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
     await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin, hostExec: hostExec() })], build: { outDir, emptyOutDir: true } });
     for (const f of ["host-exec/worker.js", "host-exec/node-lib.json", "host-exec/abi/index.js", "host-exec/tree.bin"]) {
-      assert.ok(existsSync(join(execDir, f)), f);
-      assert.ok(existsSync(join(outDir, "webpod", f)), f);
+      assert.ok(existsSync(join(execDir, E, f)), f);
+      assert.ok(existsSync(join(outDir, A, f)), f);
     }
     const headers = readFileSync(join(execDir, "_headers"), "utf8");
-    assert.ok(headers.includes(`\n/host-exec/*\n  Content-Security-Policy: ${HOST_EXEC_CSP}\n`), headers);
-    assert.match(headers, /\n\/net-worker\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n/);
+    assert.ok(headers.includes(`\n${E}host-exec/*\n  Content-Security-Policy: ${HOST_EXEC_CSP}\n`), headers);
+    assert.ok(headers.includes(`\n${E}net-worker/*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n`), headers);
     assert.equal(headers.match(/Content-Security-Policy/g).length, 5);
   });
 
@@ -458,7 +469,7 @@ describe("host processes", () => {
   test("executionOrigin: false runs them in the app's page", async () => {
     const outDir = join(dir, "out-page");
     await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin: false, hostExec: hostExec() })], build: { outDir, emptyOutDir: true } });
-    assert.ok(existsSync(join(outDir, "webpod/host-exec/worker.js")));
+    assert.ok(existsSync(join(outDir, A, "host-exec/worker.js")));
     assert.ok(!existsSync(join(dir, "dist-exec")));
     const assets = join(outDir, "assets");
     const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
@@ -478,14 +489,98 @@ describe("host-only pods", () => {
       const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
       const plugins = [webpod({ fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), executionOrigin, hostExec: { dir: join(dir, "hostx"), tree: join(dir, "tree/npm.bin") } })];
       await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins, build: { outDir, emptyOutDir: true } });
-      assert.ok(!existsSync(join(outDir, "webpod/engine")) && !existsSync(join(execDir, "engine")));
-      assert.ok(existsSync(join(execDir, "host-exec/worker.js")) && existsSync(join(execDir, "fs-worker/worker.js")));
+      assert.ok(!existsSync(join(outDir, A, "engine")) && !existsSync(join(execDir, E, "engine")));
+      assert.ok(existsSync(join(execDir, E, "host-exec/worker.js")) && existsSync(join(execDir, E, "fs-worker/worker.js")));
       const bundle = readdirSync(join(outDir, "assets")).map((f) => readFileSync(join(outDir, "assets", f), "utf8")).join("");
       assert.match(bundle, /engineManifest:\s*null/);
       assert.match(bundle, /guest:\s*!1|guest:\s*false/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("a release's files: cached for good under vite preview and in the execution origin's _headers", () => {
+  // An app with a release's packages installed: the SDK, the FS Worker and host-exec at 9.9.9, the net Worker at another
+  // version (not cached for good: not that release's).
+  const rel = join(dir, "rel");
+  const R = "webpod/v9.9.9/";
+  const immutable = "public, max-age=31536000, immutable";
+  const plugins = () => [webpod({ engine: join(dir, "engine"), images: { base: join(dir, "img/base") }, hostExec: { tree: join(dir, "tree/npm.bin") } })];
+  const hash = createHash("sha256").update("TREE").digest("hex").slice(0, 16);
+  let preview_, dev, app, devApp;
+  const cache = async (url) => {
+    const r = await fetch(url);
+    assert.equal(r.status, 200, url);
+    return r.headers.get("cache-control");
+  };
+  const listening = async (origin) => {
+    for (let i = 0; i < 50; i++) {
+      if (await fetch(origin + "/" + R + "sdk/webpod-exec.json").then(() => true, () => false)) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  before(async () => {
+    fixture();
+    const pkg = (name, json, files) => {
+      for (const [f, c] of Object.entries({ "package.json": JSON.stringify(json), ...files })) {
+        mkdirSync(dirname(join(rel, "app/node_modules/@webpodjs", name, f)), { recursive: true });
+        writeFileSync(join(rel, "app/node_modules/@webpodjs", name, f), c);
+      }
+    };
+    mkdirSync(join(rel, "app"), { recursive: true });
+    writeFileSync(join(rel, "app/index.html"), "<!doctype html><title>release</title>");
+    const exports = { ".": "./dist/index.js", "./preview-serviceworker.js": "./dist/preview-serviceworker.js", "./exec-frame.html": "./dist/exec-frame.html" };
+    pkg("sdk", { name: "@webpodjs/sdk", version: "9.9.9", type: "module", exports }, { "dist/index.js": "export const Pod = {};", "dist/preview-serviceworker.js": "// sw", "dist/exec-frame.html": "<!doctype html>", "dist/exec/frame.js": "// frame" });
+    pkg("fs-worker", { name: "@webpodjs/fs-worker", version: "9.9.9" }, { "dist/worker.js": "// fs" });
+    pkg("net-worker", { name: "@webpodjs/net-worker", version: "9.9.8" }, { "dist/worker.js": "// net" });
+    pkg("host-exec", { name: "@webpodjs/host-exec", version: "9.9.9" }, { "dist/worker.js": "// host" });
+    const root = join(rel, "app");
+    await build({ configFile: false, root, logLevel: "silent", plugins: plugins(), build: { outDir: join(rel, "out"), emptyOutDir: true } });
+    preview_ = await preview({ configFile: false, root, logLevel: "silent", plugins: plugins(), build: { outDir: join(rel, "out") }, preview: { host: "127.0.0.1", port: 0 } });
+    app = new URL(preview_.resolvedUrls.local[0]);
+    dev = await createServer({ configFile: false, root, logLevel: "silent", plugins: plugins(), server: { host: "127.0.0.1", port: 0 } });
+    await dev.listen();
+    devApp = new URL(dev.resolvedUrls.local[0]);
+    await listening(`http://127.0.0.1:${Number(app.port) + 2}`);
+    await listening(`http://127.0.0.1:${Number(devApp.port) + 2}`);
+  });
+  after(async () => {
+    await new Promise((r) => preview_?.httpServer.close(r));
+    await dev?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("vite preview: the packages at the SDK's version and the tree by its hash; the app's engine and images revalidated", async () => {
+    assert.equal(await cache(app.href + R + "fs-worker/worker.js"), immutable);
+    assert.equal(await cache(app.href + R + "host-exec/worker.js"), immutable);
+    assert.equal(await cache(app.href + R + `host-exec/tree.bin?${hash}`), immutable);
+    for (const p of ["net-worker/worker.js", "engine/engine-manifest.json", "images/base/root.erofs.wpim", "host-exec/tree.bin", "host-exec/tree.bin?0000"]) {
+      assert.equal(await cache(app.href + R + p), "no-cache", p);
+    }
+    const exec = `http://127.0.0.1:${Number(app.port) + 2}/${R}`;
+    for (const p of ["sdk/exec-frame.html", "sdk/exec/frame.js", "fs-worker/worker.js", "host-exec/worker.js", `host-exec/tree.bin?${hash}`]) assert.equal(await cache(exec + p), immutable, p);
+    for (const p of ["net-worker/worker.js", "engine/engine-manifest.json", "images/base/root.erofs"]) assert.equal(await cache(exec + p), "no-cache", p);
+    assert.equal(await cache(exec + "sdk/webpod-exec.json"), "no-store");
+  });
+
+  test("vite dev: all revalidated", async () => {
+    assert.equal(await cache(devApp.href + R + "fs-worker/worker.js"), "no-cache");
+    assert.equal(await cache(devApp.href + R + `host-exec/tree.bin?${hash}`), "no-cache");
+    const exec = `http://127.0.0.1:${Number(devApp.port) + 2}/${R}`;
+    for (const p of ["sdk/exec-frame.html", "fs-worker/worker.js", "host-exec/worker.js"]) assert.equal(await cache(exec + p), "no-cache", p);
+  });
+
+  test("the build: under webpod/v9.9.9/, the execution origin's _headers with those of a release", () => {
+    for (const f of ["fs-worker/worker.js", "net-worker/worker.js", "host-exec/worker.js", "host-exec/tree.bin", "engine/engine-manifest.json"]) assert.ok(existsSync(join(rel, "out", R, f)), f);
+    const exec = join(rel, "app/dist-exec");
+    for (const f of ["sdk/exec-frame.html", "fs-worker/worker.js", "host-exec/tree.bin"]) assert.ok(existsSync(join(exec, R, f)), f);
+    const headers = readFileSync(join(exec, "_headers"), "utf8");
+    assert.ok(headers.includes(`\n/${R}sdk/*\n  Cache-Control: ${immutable}\n`), headers);
+    assert.ok(headers.includes(`\n/${R}fs-worker/*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n  Cache-Control: ${immutable}\n`), headers);
+    assert.ok(headers.includes(`\n/${R}host-exec/*\n  Content-Security-Policy: ${HOST_EXEC_CSP}\n  Cache-Control: ${immutable}\n`), headers);
+    assert.ok(headers.includes(`\n/${R}net-worker/*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n`) && !headers.includes(`net-worker/*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n  Cache-Control`), headers);
+    assert.equal(headers.match(/Cache-Control/g).length, 3);
   });
 });
 
@@ -508,14 +603,14 @@ describe("build", () => {
     const outDir = join(dir, "out");
     await build({ configFile: false, root: join(dir, "app"), base: "/app/", logLevel: "silent", plugins: [plugin({ devRelay: {} })], build: { outDir, emptyOutDir: true } });
     for (const f of ["engine/engine-manifest.json", "engine/q.wasm", "fs-worker/worker.js", "net-worker/worker.js", "images/base/root.erofs", "images/base/root.erofs.wpim"]) {
-      assert.ok(existsSync(join(outDir, "webpod", f)), f);
+      assert.ok(existsSync(join(outDir, A, f)), f);
     }
     assert.ok(existsSync(join(outDir, "webpod-sw.js")));
     // Boot snapshots without the raw (sparse) RAM when it is packed.
-    assert.ok(existsSync(join(outDir, "webpod/images/node/boot/ram.img.wpz")));
-    assert.ok(existsSync(join(outDir, "webpod/images/node/boot/devstate.bin")));
-    assert.ok(!existsSync(join(outDir, "webpod/images/node/boot/ram.img")));
-    assert.ok(existsSync(join(outDir, "webpod/images/node/boot-384m/ram.img.wpz")) && !existsSync(join(outDir, "webpod/images/node/boot-384m/ram.img")));
+    assert.ok(existsSync(join(outDir, A, "images/node/boot/ram.img.wpz")));
+    assert.ok(existsSync(join(outDir, A, "images/node/boot/devstate.bin")));
+    assert.ok(!existsSync(join(outDir, A, "images/node/boot/ram.img")));
+    assert.ok(existsSync(join(outDir, A, "images/node/boot-384m/ram.img.wpz")) && !existsSync(join(outDir, A, "images/node/boot-384m/ram.img")));
     const js = readFileSync(join(outDir, "index.html"), "utf8");
     assert.match(js, /\/app\/assets\//);
     // No dev relay in a build (main.js logs devRelay, so its URL would be in the bundle).
@@ -527,9 +622,9 @@ describe("build", () => {
   test("images can stay out of the build", async () => {
     const outDir = join(dir, "out2");
     await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ copy: { images: false }, netWorker: false })], build: { outDir, emptyOutDir: true } });
-    assert.ok(existsSync(join(outDir, "webpod/engine/engine-manifest.json")));
-    assert.ok(!existsSync(join(outDir, "webpod/images")));
-    assert.ok(!existsSync(join(outDir, "webpod/net-worker")));
+    assert.ok(existsSync(join(outDir, A, "engine/engine-manifest.json")));
+    assert.ok(!existsSync(join(outDir, A, "images")));
+    assert.ok(!existsSync(join(outDir, A, "net-worker")));
   });
 });
 

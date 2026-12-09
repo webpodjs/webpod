@@ -81,7 +81,7 @@ pod.hostExec.status; // { node: "on", runners: ["node"] }
 const r = await pod.exec("npm", ["install"], { cwd: "/workspace/app" });
 ```
 
-插件在引擎旁边提供 Worker 和只读树，并开启它的 `executionOrigin`：在 `vite dev` 和 `vite preview` 下，pod 运行在另一个回环名称的端口 + 2 上，`vite build` 则为独立的主机写出 `dist-exec/`（`docs/deploy.md` 的“Execution origin”）。`bootPod` 会填入 Worker 和只读树的 URL，把整个 `/workspace` 与宿主进程共享（`localPaths: []`），并把镜像的宿主共享交给 FS Worker。在插件选项或 `bootPod` 的选项中设置 `executionOrigin: false`，宿主进程就改为在应用页面中运行：仅用于你信任的代码（见下文）。`bootPod({ executionOrigin: "https://<host>/webpod/v<version>/sdk/exec-frame.html" })` 则让 pod 在运行时选定的另一份相同文件的部署中启动（例如应用提供第二个执行源）；构建时的执行源仍是默认值。
+插件在引擎旁边提供 Worker 和只读树，并开启它的 `executionOrigin`：在 `vite dev` 和 `vite preview` 下，pod 运行在另一个回环名称的端口 + 2 上，`vite build` 则为独立的主机写出 `dist-exec/`（`docs/deploy.md` 的“Execution origin”）。`bootPod` 会填入 Worker 和只读树的 URL，把整个 `/workspace` 与宿主进程共享（`localPaths: []`），并把镜像的宿主共享交给 FS Worker。在插件选项或 `bootPod` 的选项中设置 `executionOrigin: false`，宿主进程就改为在应用页面中运行：仅用于你信任的代码（见下文）。`bootPod({ executionOrigin: "https://<host>/webpod/v<version>/sdk/exec-frame.html" })` 则让 pod 在运行时选定的另一份相同文件的部署中启动（例如应用提供第二个执行源）：webpodexec.top，或构建产物 `dist-exec/` 的另一份副本，两者布局相同。构建时的执行源仍是默认值。
 
 ### 使用 SDK
 

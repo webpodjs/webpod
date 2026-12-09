@@ -59,8 +59,9 @@ function unchanged(req: IncomingMessage, etag: string, mtimeMs: number): boolean
 
 /**
  * Serves `file` (already resolved) with Range support. Returns false if it is not a file. Validators (ETag, Last-Modified)
- * with `no-cache`: each use of a file asks whether it changed, and what did not is a 304 (each host process's Worker
- * loads host-exec's scripts again: without them every one of its files was downloaded whole each time).
+ * with `no-cache` unless `extra` has a Cache-Control: each use of a file asks whether it changed, and what did not is a
+ * 304 (each host process's Worker loads host-exec's scripts again: without them every one of its files was downloaded
+ * whole each time).
  */
 export function sendFile(req: IncomingMessage, res: ServerResponse, file: string, extra: Record<string, string> = {}): boolean {
   let size: number, mtimeMs: number;
@@ -75,10 +76,10 @@ export function sendFile(req: IncomingMessage, res: ServerResponse, file: string
   const etag = `W/"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
   const headers: Record<string, string | number> = {
     ...ASSET_HEADERS,
+    "Cache-Control": "no-cache",
     ...extra,
     "Content-Type": TYPES[extname(file)] ?? "application/octet-stream",
     "Accept-Ranges": "bytes",
-    "Cache-Control": "no-cache",
     ETag: etag,
     "Last-Modified": new Date(mtimeMs).toUTCString(),
   };
