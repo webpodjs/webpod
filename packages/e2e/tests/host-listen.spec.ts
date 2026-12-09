@@ -232,6 +232,44 @@ for (const exec of [false, true]) {
   });
 }
 
+// A host process's connection to a guest server, idle for 30 s (js-debug's inspector connection while the program is
+// paused): it goes on both ways. The agent's HostConnect forwarder ended it after 10 s (its offer's receive timeout).
+test("a host process's connection to a guest server stays open while idle", async ({ page }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+  test.setTimeout(600_000);
+  await page.goto(`/pod-live/index.html?host=1&net=1&pod=e2e-idle-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const r = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    const echo = pod.spawn('sh', ['-c', `WEBPOD_NODE=guest exec node -e "require('net').createServer((c) => c.pipe(c)).listen(18050, '127.0.0.1', () => console.log('listening'))"`], { stdin: '' });
+    const reader = echo.stdout.getReader();
+    let up = '';
+    while (!up.includes('listening')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      up += new TextDecoder().decode(value);
+    }
+    const client = pod.spawn('node', ['-e', `
+      const c = require('net').connect(18050, 'localhost'), got = [], t0 = Date.now();
+      c.on('data', (d) => got.push(String(d)));
+      c.on('close', () => console.log('closed at ' + Math.round((Date.now() - t0) / 1000) + ' s'));
+      c.on('error', (e) => console.log('error ' + e.code));
+      c.write('one');
+      setTimeout(() => c.write('two'), 30000);
+      setTimeout(() => { console.log(got.join('|')); c.destroy(); }, 31500);`], { stdin: '' });
+    const [out, st] = await Promise.all([new Response(client.stdout).text(), client.exit]);
+    echo.kill();
+    await pod.dispose();
+    return { runner: client.runner, code: st.code, lines: out.trim().split('\n') };
+  });
+  expect(r.runner).toBe('host');
+  expect(r.code).toBe(0);
+  // (an early end prints its close first)
+  expect(r.lines[0]).toBe('one|two');
+});
+
 // The guest's own listeners (an agent with listen-watch): a guest server's listen and close.
 test("pod.net.on: a guest process's listen and close (listen-watch)", async ({ page }) => {
   test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
