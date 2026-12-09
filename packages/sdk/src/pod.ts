@@ -136,7 +136,7 @@ function randomId(): string {
 import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage } from "./exec/client.js";
+import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
 import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
 import { VERSION } from "./version.js";
 import { podTools, type PodTools } from "./tools.js";
@@ -390,6 +390,21 @@ export class Pod {
    * from the app. Set it to your own deployment, or to false to run them in the page by default.
    */
   static defaultExecutionOrigin: string | false = DEFAULT_EXECUTION_ORIGIN;
+
+  /**
+   * Whether an execution origin on the app's own site (a subdomain of its domain, another port of its host) is
+   * accepted. Default false: refused with EINVAL, since the pod's code there gets the app's SameSite cookies with its
+   * requests and can set cookies for the app's domain. An app that offers one knowingly (to have its pods use the
+   * app's storage where a browser limits a third-party frame's, such as Safari) sets it to true; the SDK then warns
+   * of it once per frame (docs/deploy.md, "Execution origin").
+   */
+  static get allowSameSiteExecutionOrigin(): boolean {
+    return sameSiteExecution.allowed;
+  }
+
+  static set allowSameSiteExecutionOrigin(allow: boolean) {
+    sameSiteExecution.allowed = allow === true;
+  }
 
   /**
    * Where `pod.net.expose` shows previews when its options name no `relay`: the SDK's own preview

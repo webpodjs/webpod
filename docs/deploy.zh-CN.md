@@ -234,7 +234,7 @@ const pod = await Pod.boot({
 
 ### 托管执行源
 
-一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称）。它的文件按版本各放在一个目录中，即 `webpod/v<version>/`（webpodexec.top 和 vite 插件的 `dist-exec/` 都如此），下文的路径都相对于这个目录。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
+一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称；有意提供同站执行源的应用（让 pod 使用应用自身的存储，以避开浏览器对第三方 iframe 存储的限制，如 Safari 的配额）可设置 `Pod.allowSameSiteExecutionOrigin = true`：此时 pod 在那里运行的代码发出的请求会带上应用的 SameSite cookie，并且可以为应用的域名设置 cookie，SDK 会给出警告）。它的文件按版本各放在一个目录中，即 `webpod/v<version>/`（webpodexec.top 和 vite 插件的 `dist-exec/` 都如此），下文的路径都相对于这个目录。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
 
 | 路径 | 响应头 |
 |---|---|

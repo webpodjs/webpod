@@ -208,6 +208,21 @@ export function checkSite(appOrigin: string, execOrigin: string): "other" | "sam
   return "same";
 }
 
+/** Pod.allowSameSiteExecutionOrigin: an execution origin on the app's own site is accepted, with a warning. */
+export const sameSiteExecution = { allowed: false };
+
+/**
+ * What openFrame does with an execution origin on `appOrigin`'s page: refuse it (`error`), warn (`warn`), or neither.
+ * One on the app's site is refused unless `allowSameSite` (Pod.allowSameSiteExecutionOrigin), then warned of.
+ */
+export function execSiteCheck(appOrigin: string, execOrigin: string, allowSameSite: boolean): { error?: string; warn?: string } {
+  const site = checkSite(appOrigin, execOrigin);
+  if (site === "same" && !allowSameSite) return { error: `executionOrigin ${execOrigin} is the same site as this app (${appOrigin}): it would get the app's cookies with its requests; use a site of its own (or set Pod.allowSameSiteExecutionOrigin to accept that)` };
+  if (site === "same") return { warn: `webpod: executionOrigin ${execOrigin} is the same site as this app (${appOrigin}): it gets the app's SameSite cookies with its requests, and can set cookies for the app's domain (Pod.allowSameSiteExecutionOrigin)` };
+  if (site === "unsure") return { warn: `webpod: executionOrigin ${execOrigin} may be the same site as ${appOrigin}; use a site of its own` };
+  return {};
+}
+
 function attachFrame(url: string): Promise<Frame> {
   const existing = frames.get(url);
   if (existing) return existing;
@@ -222,9 +237,9 @@ async function openFrame(url: string): Promise<Frame> {
   if (!doc) throw new WebPodError("UNSUPPORTED", "executionOrigin needs a page (an iframe of the execution origin)");
   const origin = new URL(url, location.href).origin;
   if (origin === "null") throw new WebPodError("EINVAL", `executionOrigin ${url}: not an http(s) URL`);
-  const site = checkSite(location.origin, origin);
-  if (site === "same") throw new WebPodError("EINVAL", `executionOrigin ${origin} is the same site as this app (${location.origin}): it would get the app's cookies with its requests; use a site of its own`);
-  if (site === "unsure") console.warn(`webpod: executionOrigin ${origin} may be the same site as ${location.origin}; use a site of its own`);
+  const site = execSiteCheck(location.origin, origin, sameSiteExecution.allowed);
+  if (site.error) throw new WebPodError("EINVAL", site.error);
+  if (site.warn) console.warn(site.warn);
   const iframe = doc.createElement("iframe");
   iframe.title = "webpod execution origin";
   iframe.allow = "cross-origin-isolated";
