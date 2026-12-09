@@ -1315,6 +1315,19 @@ export const cases = [
   { name: "fs-procs-rename-open", files: PROCS_FS_FILES, args: ["procs.js", "open"], stdout: "ok | ok | ok; tmp 0; 1 files, 0 bad\n" },
   { name: "fs-procs-append", files: PROCS_FS_FILES, args: ["procs.js", "append"], stdout: "ok | ok | ok; tmp 0; 120 lines, 0 bad\n" },
 
+  // ping-pong over a child's pipes, one byte each way at a time, after a pause (a reply that comes later than at once):
+  // each hop is a read that waits for the other's write (whenFd, whenStdin) and is woken by it. Woken only by a 20 ms
+  // poll, 100 round trips would take 4 s.
+  {
+    name: "pipe-pingpong",
+    files: {
+      "parent.js": "const c = require('child_process').spawn(process.execPath, ['child.js'], { stdio: ['pipe', 'pipe', 'inherit'] });\nlet n = 0, t0 = 0;\nc.stdout.on('data', (d) => {\n  n += d.length;\n  if (n < 100) return void c.stdin.write('p');\n  console.log('100 round trips', n === 100, 'under 2 s', Date.now() - t0 < 2000);\n  c.stdin.end();\n});\nsetTimeout(() => { t0 = Date.now(); c.stdin.write('p'); }, 300);\n",
+      "child.js": "process.stdin.on('data', (d) => process.stdout.write(d));\n",
+    },
+    args: ["parent.js"],
+    stdout: "100 round trips true under 2 s true\n",
+  },
+
   // ---- child_process.fork / stdio 'ipc' (the channel's bytes over the child's port, framed by node's lib) ----
   {
     name: "fork-json",
