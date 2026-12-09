@@ -202,6 +202,10 @@ async function run() {
     await lostLog(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "pagecached") {
+    await pageCached(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   const image = new Uint8Array(await (await fetch("/fixture/root.img")).arrayBuffer());
   if (only === "bigquota") {
     await bigQuota(image, await navigator.storage.getDirectory().then(() => true, () => false));
@@ -1566,6 +1570,7 @@ async function run() {
   await lostLog(wsPersistent);
   await refusedHandles(wsPersistent);
   await closedLogHandles(wsPersistent);
+  await pageCached(wsPersistent);
   await idbThenOpfs(wsPersistent);
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
@@ -2410,6 +2415,68 @@ async function closedLogHandles(opfs) {
   wk.w.terminate();
   check("... and its files gone too: the changes are refused (EIO), the files are not made again, and what failed is logged once a text",
     refused.join() === "EIO,EIO" && !names.includes("meta.a") && !names.includes("meta.b") && texts.length >= 1 && new Set(texts).size === texts.length, { refused, names, texts });
+}
+
+// A pod's page going into the back/forward cache: its FS Worker stops at once (a quick stop, whose done word the page
+// spins on, as the SDK's DeviceWorker.stopNow) and lets go of the pod's lock and stores, so another page's FS Worker
+// that asked for them meanwhile opens them (an open waits a while for a held lock: HELD_WAIT_MS). One that holds them
+// and answers is already open; one that holds them and does not answer (a frozen page's) is said to be so.
+async function pageCached(opfs) {
+  if (!opfs) return;
+  const podId = `e2e-bfcache-${Date.now()}`;
+  const init = { type: "init", podId, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, localPaths: [], packs: false } };
+  const start = () => {
+    const wk = startWorker();
+    const t0 = performance.now();
+    return { wk, vol: wk.request(init, (m) => m.type === "volumes" || m.type === "error").then((v) => ({ ...v, ms: Math.round(performance.now() - t0) })) };
+  };
+  const pageFs = (wk) => {
+    const { port1, port2 } = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+    return createWorkspaceFs(port1, {});
+  };
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const a = start();
+  const va = await a.vol;
+  await pageFs(a.wk).writeFile("/workspace/kept.txt", "kept");
+  // B asks for the pod while A holds it; A's page goes into the back/forward cache half a second later.
+  const b = start();
+  await sleep(500);
+  // As the SDK's DeviceWorker.stopNow: spinning (the page's event loop does not run again before it is frozen) until
+  // its ring waits are settled, then a little more for its stop (which WebKit does not get to: part of it is done on
+  // the page's thread there), then terminated.
+  const word = new Int32Array(new SharedArrayBuffer(8));
+  const spin = (i, ms) => {
+    for (const end = performance.now() + ms; Atomics.load(word, i) === 0 && performance.now() < end; );
+    return Atomics.load(word, i);
+  };
+  const t0 = performance.now();
+  a.wk.w.postMessage({ type: "stop", quick: true, done: word.buffer });
+  const settled = spin(0, 1000), stopped = spin(1, 150);
+  const stopMs = Math.round(performance.now() - t0);
+  a.wk.w.terminate();
+  const vb = await b.vol;
+  const kept = vb.type === "volumes" ? await pageFs(b.wk).readFile("/workspace/kept.txt", "utf8").catch((e) => e.code) : null;
+  check("a page going into the back/forward cache: its FS Worker's ring waits are settled at once, it is terminated, and another page's that waited for the pod's lock opens the pod with what was written",
+    va.type === "volumes" && settled === 1 && vb.type === "volumes" && vb.ephemeral?.data === "" && vb.ephemeral?.workspace === "" && kept === "kept", { va: va.type, settled, stopped, stopMs, vb, kept });
+  timings.pageCached = { settled, stopped, stopMs, openMs: vb.ms };
+  // C while B holds the pod and answers: after the wait, already open.
+  const c = start();
+  const vc = await c.vol;
+  c.wk.w.terminate();
+  check("... a third while that one holds it (and answers on the pod's channel): after the wait, already open",
+    vc.type === "error" && /is already open in another tab or worker/.test(vc.message) && !/does not answer/.test(vc.message) && vc.ms >= 2900, vc);
+  await b.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  b.wk.w.terminate();
+  // Held by one that does not answer (a frozen page's): here this page holds the pod's lock, and no FS Worker answers.
+  let release;
+  await new Promise((granted) => navigator.locks.request(`webpod:pod:${podId}`, () => (granted(), new Promise((r) => (release = r)))));
+  const d = start();
+  const vd = await d.vol;
+  d.wk.w.terminate();
+  release();
+  check("... held by one that does not answer: the error says a page in the back/forward cache or a frozen tab may hold it",
+    vd.type === "error" && /is already open in another tab or worker, which does not answer: a page in the back\/forward cache or a frozen tab may hold it/.test(vd.message), vd);
 }
 
 // A pack mostly garbage is compacted in the session, the one appended to too: A's files, then B's, go into

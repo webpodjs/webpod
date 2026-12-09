@@ -142,6 +142,8 @@ let attached = 0;
 /** Ends the pumps of the engine's devices (detach-engine: the pod goes on, a cold boot may attach another engine). */
 let engineAbort = new AbortController();
 let stopping = false;
+/** onStop's, once a stop came (the page's quick one, then dispose's). */
+let stopped = null;
 const pumps = [];
 /** The page ports of the workspace (serveWorkspace's event broadcast of each). */
 const broadcasts = [];
@@ -568,6 +570,25 @@ function flushForHosts() {
   if (hosts.size) flushEvents(false);
 }
 
+/** What holds a pod's storage and does not answer, as the errors say it. */
+const FROZEN_HOLDER = "a page in the back/forward cache or a frozen tab may hold it (iOS Safari keeps a page it left so, with its pod, unless the page's SDK let go of it there); close that tab, or end the browser, then reload";
+
+/** Whether the FS Worker of another tab that holds the pod's workspace answers on its channel (tabs.js), `ms` at most. */
+function holderAnswers(podId, ms = 1500) {
+  return new Promise((resolve) => {
+    const channel = new BroadcastChannel(`webpod:ws:${podId}`);
+    const done = (answered) => {
+      clearTimeout(timer);
+      channel.postMessage({ t: "bye", from: tabId });
+      channel.close();
+      resolve(answered);
+    };
+    const timer = setTimeout(() => done(false), ms);
+    channel.onmessage = ({ data }) => data?.t === "holder" && done(true);
+    channel.postMessage({ t: "hello", from: tabId });
+  });
+}
+
 /** Serves this tab's workspace to the pod's other tabs on `channel`. */
 function startHost(podId, channel) {
   host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: () => flushEvents(), log });
@@ -747,7 +768,11 @@ async function onInit(m) {
   // addressed: a later pod of the image downloads less), unless cache is false: then nothing to the origin's storage.
   ephemeral = m.ephemeral === true || (typeof m.ephemeral === "object" && m.ephemeral !== null) ? { maxBytes: Number(m.ephemeral?.maxBytes) || 0, cache: m.ephemeral?.cache !== false } : null;
   const dataBackend = ephemeral ? "memory" : (m.dataBackend ?? "auto");
-  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close());
+  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close()).catch(async (e) => {
+    // Held after the wait for a page that is going: one that answers is open, one that does not is frozen.
+    if (!/is already open in another tab or worker/.test(String(e?.message ?? e)) || (await holderAnswers(m.podId))) throw e;
+    throw new Error(`pod ${JSON.stringify(m.podId)} is already open in another tab or worker, which does not answer: ${FROZEN_HOLDER}`);
+  });
   const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
@@ -797,7 +822,7 @@ async function onInit(m) {
     }
     wsEphemeral = workspace.ephemeral;
     // In memory: an empty /workspace here, not kept (what is in storage stays as it is). Stalled storage is said below.
-    if (wsEphemeral === "locked") log("warn", `workspace: another tab or worker holds it (Web Lock webpod:ws:${m.podId})${w.shareTabs === false ? " and shareTabs is false" : " and did not answer as its holder"}: it is in memory in this tab, empty and not kept; close the pod's other tabs (or wait for a page that is going) and reload`);
+    if (wsEphemeral === "locked") log("warn", `workspace: another tab or worker holds it (Web Lock webpod:ws:${m.podId})${w.shareTabs === false ? " and shareTabs is false" : ` and did not answer as its holder (${FROZEN_HOLDER})`}: it is in memory in this tab, empty and not kept; close the pod's other tabs (or wait for a page that is going) and reload`);
     else if (wsEphemeral === "no-opfs") log("warn", "workspace: the origin's storage (OPFS sync access handles) does not work here: it is in memory in this tab, empty and not kept");
     if (workspace.recovered) log("warn", "workspace: its version 1 files (the guard of its packed format) could not be read: opened from its version 2 log, the guard written again");
     // Kept on the guest's data disk (bind mounts the host makes): hidden from the page here.
@@ -1344,16 +1369,40 @@ function onDetachEngine() {
   post({ type: "engine-detached" });
 }
 
-async function onStop() {
+/**
+ * The host stops this Worker. `quick`: the page is going into the back/forward cache, spinning on `done` before it is
+ * frozen (two Int32s: [0] set to 1 once the ring waits are settled, so that it may terminate this Worker, [1] to 1 once
+ * stopped, 2 if that failed). What can wait is left undone (the RAM of a boot snapshot it resumed from, downloaded again
+ * at the next boot). WebKit does part of a Worker's storage and Web Locks on the page's thread, which spins: there the
+ * stop gets as far as it can, and the page terminates this Worker once its waits are settled.
+ */
+async function onStop({ quick = false, done } = {}) {
+  const word = done instanceof SharedArrayBuffer ? new Int32Array(done) : null;
+  const settled = () => {
+    if (!word) return;
+    Atomics.store(word, 0, 1);
+    Atomics.notify(word, 0);
+  };
+  try {
+    await stop(quick === true, settled);
+    if (word) Atomics.store(word, 1, 1);
+  } finally {
+    if (word && Atomics.load(word, 1) === 0) Atomics.store(word, 1, 2);
+    if (word) Atomics.notify(word, 1);
+  }
+}
+
+async function stop(quick, settled = () => {}) {
   stopping = true;
   clearTimeout(sweepTimer);
   // The ring waits have no timeout: wake the pumps now, and settle every wait before the host
   // terminates this Worker.
   await settleWaits();
   await Promise.allSettled(pumps);
+  settled();
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
   // follows; the next import downloads what the store lacks).
-  if (ramResumed) await snapshots?.persistRam().then(bootKeyAfterPersist, () => {});
+  if (ramResumed && !quick) await snapshots?.persistRam().then(bootKeyAfterPersist, () => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
   for (const h of hosts.values()) h?.events?.close();
@@ -1485,8 +1534,14 @@ self.onmessage = async ({ data: m }) => {
         // The page is going away (pagehide, hidden): the workspace and the data disk to storage.
         await Promise.all([workspace?.sync(), volumes?.flush(), ...[...shares.values()].map((sh) => (sh.store ? sh.fs?.sync() : null))]);
         return post({ type: "flushed" });
-      case "stop":
-        return await onStop();
+      case "stop": {
+        // (a second stop, after the page's quick one: once that one is done)
+        const again = stopped !== null;
+        stopped ??= onStop(m);
+        await stopped;
+        if (again) post({ type: "stopped" });
+        return;
+      }
       default:
         log("warn", `unknown message ${m?.type}`);
     }

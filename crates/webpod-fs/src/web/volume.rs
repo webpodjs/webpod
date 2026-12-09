@@ -74,6 +74,10 @@ const IDB_CHUNK: u32 = 64 * 1024;
 /// OPFS directory shared by all images for cached chunks.
 pub const CHUNK_CACHE_DIR: &str = "webpod-chunks";
 
+/// How long an open waits for the pod's lock that another page holds before the conflict
+/// (`OnConflict`): that page may be letting go of it.
+const HELD_WAIT_MS: u32 = 3000;
+
 /// What to do when another tab or worker already has the pod's volumes open (FS-050).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnConflict {
@@ -338,6 +342,18 @@ impl PodVolumes {
         .await;
         // (Web Locks that did not answer: storage_stalled, below.)
         let lock = lock?.unwrap_or(None);
+        // Held: by a page of the pod that is going, which lets go of it (one going into the
+        // back/forward cache does at its pagehide, the SDK's bfcache.ts) as this one boots: waited
+        // for a while before it is a conflict.
+        let lock = match lock {
+            None if needs_lock
+                && spec.on_conflict == OnConflict::Fail
+                && storage_stalled().is_none() =>
+            {
+                VolumeLock::acquire_within(&spec.lock_name(), HELD_WAIT_MS).await?
+            }
+            lock => lock,
+        };
         let manifest = manifest?;
         // Sync access handles refused (the probe) while OPFS holds this pod's disk: tried again, and
         // an error if they stay refused, never a fresh disk in IndexedDB over it.
