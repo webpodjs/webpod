@@ -196,8 +196,15 @@ export function guestReason(fields, args) {
 }
 
 /** What running command (args, env, cwd) through the launcher at path launcher (its real path) is. */
+/** wpm's record of a package's files as installed, in its directory: each one's size and sha512 (tools/run.cjs). */
+export const RECORD = ".wpm-files.json";
+/** wpm's runner's mark of package `pkg` checked at this boot, in the temporary directory: its files' sizes then. */
+export function checkMark(pkg, env) {
+  return String(env?.TMPDIR || "/tmp").replace(/\/+$/, "") + "/.wpm-checked/" + encodeURIComponent(pkg.name + "@" + pkg.version);
+}
+
 export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" }, fs) {
-  const plan = { pkg: null, abi: null, file: null, argv: null, env: null, needs: {}, guest: null, guestRun: "wasm", memoryMB: 0, pinnedBy: null, missing: null, error: null };
+  const plan = { pkg: null, abi: null, file: null, argv: null, env: null, needs: {}, guest: null, guestRun: "wasm", memoryMB: 0, pinnedBy: null, missing: null, error: null, check: null };
   const fail = (code, message) => ((plan.error = { code, message }), plan);
   const marker = readMarker(fs.text(launcher) ?? "");
   if (!marker) return fail(126, launcher + " is not a tool launcher");
@@ -243,5 +250,16 @@ export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" 
   plan.memoryMB = Number.isInteger(memoryMB) && memoryMB > 0 ? memoryMB : 0;
   const why = guestReason([m.guest, c.guest], args);
   if (why) plan.guest = why + " runs in the guest (" + id.name + "'s manifest)";
+  // A package with wpm's record (installed by 0.4.4 and later): its program runs directly (the host's WASI runner, the
+  // SDK's) only once its runner checked the package at this boot (check.size: its file's size then, as the runner's
+  // mark has it, null without one) and the file is that size now; else the launcher runs as the node script it is,
+  // its runner checking the package first (tools/run.cjs).
+  if (fs.exists(dir + "/" + RECORD)) {
+    plan.check = { mark: checkMark(plan.pkg, env), size: null };
+    try {
+      const size = JSON.parse(fs.text(plan.check.mark) ?? "")[file.slice(dir.length + 1)];
+      if (Number.isInteger(size)) plan.check.size = size;
+    } catch {}
+  }
   return plan;
 }

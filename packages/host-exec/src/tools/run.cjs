@@ -7,13 +7,52 @@
 "use strict";
 const fs = require("fs");
 const path = require("path");
-const { resolveTool } = require("./resolve.cjs");
+const { RECORD, resolveTool } = require("./resolve.cjs");
 
 const fsView = {
   text: (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } },
   exists: (p) => fs.existsSync(p),
 };
 const die = (code, message) => { process.stderr.write(message + "\n"); process.exit(code); };
+const WPM = path.join(__dirname, "..", "bin", "wpm.cjs");
+
+// What runs is as wpm installed it: a package's record (RECORD, written at its install) has each file's size and sha512.
+// The program's file's size is checked at every run against this boot's check of the package (its mark: resolve.js
+// plan.check); every file's size and sha512 once per boot, and when the program's file changed size since. A package
+// whose files do not match (a page gone while its install was being written, before 0.4.4) is downloaded again (wpm
+// repair), with a line on stderr, before it runs. A package installed before the record has none: not checked.
+const sha512 = (p) => "sha512-" + require("crypto").createHash("sha512").update(fs.readFileSync(p)).digest("base64");
+const sizeOf = (p) => { try { return fs.statSync(p).size; } catch { return null; } };
+const record = (dir) => { try { return JSON.parse(fs.readFileSync(path.join(dir, RECORD), "utf8")); } catch { return null; } };
+// The first file of the package that does not match its record (the record itself when unreadable), or null.
+function damaged(dir, rec) {
+  if (!rec || typeof rec.files !== "object" || !rec.files) return RECORD;
+  for (const [f, v] of Object.entries(rec.files)) {
+    const p = path.join(dir, f);
+    try { if (!Array.isArray(v) || fs.statSync(p).size !== v[0] || sha512(p) !== v[1]) return f; } catch { return f; }
+  }
+  return null;
+}
+function checkFiles(plan, command, home) {
+  if (!plan.check || plan.check.size === sizeOf(plan.file)) return;
+  const dir = plan.pkg.dir, key = plan.pkg.name + "@" + plan.pkg.version, rel = path.relative(dir, plan.file);
+  let rec = record(dir);
+  const bad = damaged(dir, rec);
+  if (bad) {
+    process.stderr.write("wpm: " + key + ": " + bad + " is not as installed: downloading the package again\n");
+    const r = require("child_process").spawnSync(process.execPath, [WPM, "repair", "--quiet", key], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
+    if (r.status === 0) rec = record(dir);
+    const why = r.status !== 0 ? String(r.stderr ?? "").trim().replace(/^wpm: /, "") || "exit " + r.status : damaged(dir, rec) ? "its files are not as recorded either" : null;
+    if (why) die(69, command + ": " + key + "'s " + bad + " is not as installed, and downloading the package again failed: " + why);
+  }
+  const sizes = {};
+  if (rec) for (const f of Object.keys(rec.files)) sizes[f] = sizeOf(path.join(dir, f));
+  sizes[rel] = sizeOf(plan.file);
+  try {
+    fs.mkdirSync(path.dirname(plan.check.mark), { recursive: true });
+    fs.writeFileSync(plan.check.mark, JSON.stringify(sizes));
+  } catch {}
+}
 
 // The next executable named command on PATH that is not a tool launcher (a wasm build must not
 // stand in for the image's native program in the guest).
@@ -41,8 +80,7 @@ function installMissing(plan, command, home) {
     try { integrity = JSON.parse(fs.readFileSync(path.join(home, "state.json"), "utf8")).packages?.[plan.missing.name + "@" + plan.missing.version]?.lazy; } catch {}
   }
   if (!integrity) die(127, plan.error.message);
-  const wpm = path.join(__dirname, "..", "bin", "wpm.cjs");
-  const r = require("child_process").spawnSync(process.execPath, [wpm, "install", "--quiet", "--integrity", integrity, plan.missing.name + "@" + plan.missing.version], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
+  const r = require("child_process").spawnSync(process.execPath, [WPM, "install", "--quiet", "--integrity", integrity, plan.missing.name + "@" + plan.missing.version], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
   if (r.status !== 0) die(69, command + ": " + plan.missing.name + "@" + plan.missing.version + " is not downloaded yet, and downloading it failed (it needs the network): " + (String(r.stderr ?? "").trim().replace(/^wpm: /, "") || "exit " + r.status));
 }
 
@@ -83,6 +121,7 @@ module.exports = function run(launcher, command) {
       throw e;
     }
   }
+  checkFiles(plan, command, path.dirname(path.dirname(real)));
   // Its memory (the manifest's memoryMB): it starts once the host's budget has room.
   if (host?.reserve && plan.memoryMB) {
     const r = host.reserve(plan.memoryMB, command + " (" + plan.pkg.name + "@" + plan.pkg.version + ")");
