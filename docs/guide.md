@@ -226,6 +226,16 @@ await pod.dispose();
 await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspace", "webpod-ws/my-workspace", ...] }
 ```
 
+`pod.dispose({ deleteStorage: true })` does both in one call: it disposes the pod, then deletes its storage where it ran.
+
+### Ephemeral Pods
+
+A pod booted with `ephemeral: true` keeps nothing. Its data disk, workspace and home directory are in memory, so they are gone when the pod is disposed or the page closes. It takes no locks, so each tab gets a pod of its own even with the same id, and `Pod.listStorage` never shows it. Use it for embeds and throwaway sandboxes. The image and boot snapshot downloads still go to the origin's shared caches, so the next pod of that image starts faster; `ephemeral: { cache: false }` keeps those in memory too, so nothing is written to the browser's storage at all. `maxBytes` caps what the workspace and the home directory may each hold; past it, writes fail with `ENOSPC`:
+
+```ts
+const pod = await bootPod({ image: "node-fast", ephemeral: { maxBytes: 512 << 20 } });
+```
+
 See [docs/design/storage.md](design/storage.md) for quota management, workspace packs, and IndexedDB fallback behavior.
 
 ---

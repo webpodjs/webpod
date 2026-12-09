@@ -133,10 +133,10 @@ function randomId(): string {
   if (c?.randomUUID) return c.randomUUID().replace(/-/g, "").slice(0, 16);
   return Math.random().toString(16).slice(2, 18);
 }
-import { startEngineBackend } from "./host/backend.js";
+import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { bootRemote, deleteRemoteStorage, listRemoteStorage } from "./exec/client.js";
+import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage } from "./exec/client.js";
 import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
 import { VERSION } from "./version.js";
 import { podTools, type PodTools } from "./tools.js";
@@ -200,7 +200,8 @@ function resolveConfig(options: BootOptions): PodConfig {
   const cpus = options.cpus ?? 1;
   if (!Number.isInteger(cpus) || cpus < 1) throw new WebPodError("EINVAL", `invalid cpus: ${cpus}`);
   if (cpus > 1 && mode === "noiso") throw new WebPodError("UNSUPPORTED", "cpus > 1 requires cross-origin isolation");
-  if (options.guest === false) return { image: "", memoryBytes: 0, cpus: 0, persist: options.persist ?? null, mode, guest: false };
+  const ephemeral = ephemeralOf(options) ? { ephemeral: true as const } : {};
+  if (options.guest === false) return { image: "", memoryBytes: 0, cpus: 0, persist: options.persist ?? null, mode, guest: false, ...ephemeral };
   return {
     image: options.image ?? DEFAULT_IMAGE,
     memoryBytes: options.memory === undefined ? DEFAULT_MEMORY : parseSize(options.memory),
@@ -208,7 +209,24 @@ function resolveConfig(options: BootOptions): PodConfig {
     persist: options.persist ?? null,
     mode,
     defaults: { memory: options.memory === undefined, cpus: options.cpus === undefined },
+    ...ephemeral,
   };
+}
+
+/** BootOptions.ephemeral as the FS Worker's init takes it (null: not ephemeral). */
+function ephemeralOf(options: BootOptions): { maxBytes?: number; cache?: boolean } | null {
+  const e = options.ephemeral;
+  if (e === undefined || e === false) return null;
+  if (options.persist !== undefined) throw new WebPodError("EINVAL", "ephemeral: a pod that keeps nothing has no persist name");
+  if (e === true) return {};
+  if (typeof e !== "object" || e === null) throw new WebPodError("EINVAL", `ephemeral: true or { maxBytes?, cache? }, not ${String(e)}`);
+  const out: { maxBytes?: number; cache?: boolean } = {};
+  if (e.maxBytes !== undefined) {
+    if (!Number.isFinite(e.maxBytes) || e.maxBytes <= 0) throw new WebPodError("EINVAL", `ephemeral.maxBytes: a number of bytes, not ${String(e.maxBytes)}`);
+    out.maxBytes = Math.floor(e.maxBytes);
+  }
+  if (e.cache !== undefined) out.cache = e.cache !== false;
+  return out;
 }
 
 
@@ -398,7 +416,7 @@ export class Pod {
         return this.#listens.listening();
       },
       // (a persistent pod's preview ids are kept by its persist name: the same preview origins after a reload)
-      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }, this.config.persist ? `persist:${this.config.persist}` : this.id),
+      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }, this.config.persist ? `persist:${this.config.persist}` : this.id, !this.config.ephemeral),
       unexpose: (port) => unexposePort(this.id, port),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
@@ -472,6 +490,8 @@ export class Pod {
       }
     }
     const config = resolveConfig(options);
+    const ephemeral = ephemeralOf(options);
+    if (ephemeral && options.backend !== undefined) throw new WebPodError("EINVAL", "ephemeral: a pod on the engine's FS Worker (engine.fs), not a custom backend");
     if (options.hostExec?.node === true && !options.hostExec.workerUrl) {
       throw new WebPodError("EINVAL", "hostExec.node needs hostExec.workerUrl (@webpodjs/host-exec's dist/worker.js)");
     }
@@ -482,7 +502,12 @@ export class Pod {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
       else if (options.engine) {
         // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
-        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) });
+        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine, ephemeral ? { ephemeral } : undefined), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) });
+        // A factory or an attachment of the app's: its init has to say so.
+        if (ephemeral && (backend as StagedEngineBackend).storage?.pod !== true) {
+          await backend.dispose().catch(() => {});
+          throw new WebPodError("EINVAL", "ephemeral: the FS Worker keeps this pod's storage: give engine.fs as data ({ url, init }), or ephemeral: true in its init");
+        }
       }
       else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
     } catch (e) {
@@ -615,13 +640,37 @@ export class Pod {
     }
   }
 
-  async dispose(): Promise<void> {
-    if (this.#disposed) return;
+  /**
+   * Stops the pod. `deleteStorage`: then deletes what it keeps in the origin's storage (`Pod.deleteStorage` of its FS
+   * Worker's pod id, where it ran: in its execution origin's frame there), so that the next boot of the id is a first
+   * one; `EBUSY` if another tab has the pod (its storage stays). An ephemeral pod keeps nothing.
+   */
+  async dispose(options: { deleteStorage?: boolean } = {}): Promise<void> {
+    const del = options.deleteStorage === true && !this.config.ephemeral;
+    if (this.#disposed) {
+      if (del && !this.#storageDeleted) await this.#deleteStorage(false);
+      return;
+    }
     this.#disposed = true;
     unexposePod(this.id);
     this.#listens.dispose();
     await this.#hostExec.dispose();
-    await this.#backend.dispose();
+    const remote = typeof (this.#backend as Partial<RemoteBackend>).executionOrigin === "string";
+    await this.#backend.dispose(remote && del ? { deleteStorage: true } : undefined);
+    if (remote && del) this.#storageDeleted = true;
+    if (del && !remote) await this.#deleteStorage(true);
+  }
+
+  #storageDeleted = false;
+
+  /** dispose's deleteStorage in this origin (an execution origin's backend does it there). */
+  async #deleteStorage(disposed: boolean): Promise<void> {
+    const remote = typeof (this.#backend as Partial<RemoteBackend>).executionOrigin === "string";
+    if (remote && !disposed) throw new WebPodError("EINVAL", "deleteStorage: an execution origin's pod deletes its storage as it is disposed (pod.dispose({ deleteStorage: true }))");
+    const podId = (this.#backend as Partial<StagedEngineBackend>).podId;
+    if (!podId) throw new WebPodError("EINVAL", "deleteStorage: this pod has no FS Worker storage (a custom backend)");
+    await deleteLocalStorage(podId, { caKey: this.config.persist ?? null });
+    this.#storageDeleted = true;
   }
 
   #netSink(): NetPortSink {

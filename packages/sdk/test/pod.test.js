@@ -120,6 +120,17 @@ test("dispose releases the backend and blocks further use (RT-022)", async () =>
   await boot();
 });
 
+test("ephemeral: rejected with a persist name, a custom backend or a bad maxBytes; dispose({ deleteStorage }) needs FS Worker storage", async () => {
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: true, persist: "p" }), (e) => e.code === "EINVAL");
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: true }), (e) => e.code === "EINVAL");
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: { maxBytes: 0 } }), (e) => e.code === "EINVAL");
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: "yes" }), (e) => e.code === "EINVAL");
+  const pod = await Pod.boot({ backend: createMemoryBackend(), ephemeral: false });
+  assert.equal(pod.config.ephemeral, undefined);
+  await assert.rejects(pod.dispose({ deleteStorage: true }), (e) => e.code === "EINVAL");
+  assert.throws(() => pod.spawn("true"), (e) => e.code === "DISPOSED");
+});
+
 test("detectFeatures returns booleans outside a browser", async () => {
   const f = await detectFeatures();
   for (const [k, v] of Object.entries(f)) assert.equal(typeof v, "boolean", k);

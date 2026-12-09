@@ -1253,6 +1253,40 @@ async function run() {
     const head = new Uint8Array(await (await fetch("/fixture/boot/data.img", { headers: { range: "bytes=0-4095" } })).arrayBuffer());
     c = (await exchange(r.dev(1), [blk(50, 0, 0, 4096)])).map(completion);
     check("boot snapshot data disk restored", vol.type === "volumes" && c[0].status === 0 && head[1080] === 0x53 && head[1081] === 0xef && c[0].data.every((b, i) => b === head[i]), vol);
+    // An ephemeral pod (init.ephemeral): the boot snapshot imported into its in-memory store (the chunks into the
+    // origin's shared one, or with cache: false into memory too), its data disk and RAM restored from there, as the SDK
+    // resumes one; nothing of the pod in OPFS, no key of a complete import kept.
+    for (const eph of [true, { cache: false }]) {
+      const podId = `eph-${eph === true ? "cache" : "nocache"}`;
+      const ew = startWorker();
+      const ev = await ew.request({ type: "init", podId, imageUrl: "/fixture/root.img", dataSize: hdr.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 }, shares: ["webpod-home"], ephemeral: eph }, (m) => m.type === "volumes" || m.type === "error");
+      check(`ephemeral pod (${podId}): in memory`, ev.type === "volumes" && ev.ephemeral.pod === true && ev.ephemeral.data === "memory" && ev.ephemeral.workspace === "memory", ev);
+      const ei = await ew.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot", key: "ek" }, (m) => m.type === "boot-snapshot" || m.type === "error");
+      const erst = await ew.request({ type: "restore", name: "boot", force: true }, (m) => m.type === "restored" || m.type === "error");
+      const er = rings();
+      for (const [n, d] of [[0, { serial: "webpod-root" }], [1, { serial: "webpod-data" }], [2, { id: "webpod-ws" }]]) {
+        const { memory, ...at } = er.dev(n);
+        await ew.request({ type: "attach", ...d, ...at, ...(n === 0 ? { memory } : {}) }, (m) => m.type === "ready" || m.type === "error");
+      }
+      const ec = (await exchange(er.dev(1), [blk(51, 0, 0, 4096)])).map(completion);
+      const eMem = new SharedArrayBuffer(ramOffset + hdr.ram.size);
+      const em = await ew.request({ type: "restore-memory", name: "boot", memory: eMem, ramOffset, ramSize: hdr.ram.size, meta: bmeta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+      const eRam = new Uint8Array(eMem, ramOffset, hdr.ram.size);
+      let eEq = em.type === "memory-restored";
+      for (let i = 0; eEq && i < published.length; i++) if (eRam[i] !== published[i]) eEq = false;
+      const ready = await ew.request({ type: "boot-snapshot-ready", name: "boot", key: "ek" }, (m) => m.type === "boot-snapshot-ready");
+      const root = await navigator.storage.getDirectory().catch(() => null);
+      const kept = [];
+      for (const dir of ["webpod-pods", "webpod-snapshots", "webpod-ws", "webpod-home"]) {
+        const d = await root?.getDirectoryHandle(dir).catch(() => null);
+        if (d && (await d.getDirectoryHandle(podId).then(() => true, () => false))) kept.push(dir);
+      }
+      check(`ephemeral pod (${podId}): the boot snapshot imported and restored from memory, nothing of it in OPFS`, ei.type === "boot-snapshot" && erst.type === "restored" &&
+        ec[0].status === 0 && ec[0].data.every((v, i) => v === head[i]) && eEq && !ready.ready && kept.length === 0,
+      { imp: ei.type === "error" ? ei : ei.fetchedBytes, erst: erst.type, data: ec[0].status, ram: em.type === "error" ? em : eEq, ready, kept });
+      await ew.request({ type: "stop" }, (m) => m.type === "stopped");
+      ew.w.terminate();
+    }
     // A warm boot's RAM read chunk by chunk: once the pod is up, its pack is written (one file of its chunks), which
     // the next warm boot reads in one, to the same RAM.
     if (wsPersistent) {

@@ -607,9 +607,9 @@ function remoteBackend(
         resize: async (size) => void (await rpc.call("proc.resize", [await id, size])),
       };
     },
-    async dispose() {
+    async dispose(options) {
       try {
-        if (!rpc.closed) await call("dispose");
+        if (!rpc.closed) await call("dispose", [{ deleteStorage: options?.deleteStorage === true }]);
       } finally {
         release(frame, key);
       }

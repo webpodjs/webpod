@@ -77,6 +77,9 @@ pub struct VolumeSpec {
     pub on_conflict: OnConflict,
     /// In-memory LRU of base image chunks.
     pub memory_chunks: usize,
+    /// The image's chunks kept in the origin's chunk cache (OPFS); false: in memory only (an
+    /// ephemeral pod that writes nothing to the origin's storage).
+    pub chunk_cache: bool,
 }
 
 impl VolumeSpec {
@@ -91,6 +94,7 @@ impl VolumeSpec {
             data_backend: DataBackend::Auto,
             on_conflict: OnConflict::Fail,
             memory_chunks: 64,
+            chunk_cache: true,
         }
     }
 
@@ -303,7 +307,7 @@ impl PodVolumes {
             ("probe", t_probe),
             ("lock", t_lock),
         ]);
-        let cache = match sync {
+        let cache = match sync && spec.chunk_cache {
             true => match OpfsChunkCache::open(CHUNK_CACHE_DIR).await {
                 Ok(c) => AnyChunkCache::Opfs(c),
                 Err(_) => AnyChunkCache::None(NoCache),

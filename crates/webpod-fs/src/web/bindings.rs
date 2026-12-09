@@ -358,6 +358,43 @@ impl WorkspaceFs {
         })
     }
 
+    /// The workspace of an ephemeral pod: as [`WorkspaceFs::open`]'s, in memory (`ephemeral`
+    /// `"memory"`), without a Web Lock or other tabs, holding at most `maxBytes` of file contents
+    /// (0: no limit; ENOSPC past it).
+    #[wasm_bindgen(js_name = openMemory)]
+    pub async fn open_memory_workspace(
+        pod_id: String,
+        mount_point: String,
+        uid: u32,
+        gid: u32,
+        msize: u32,
+        max_bytes: f64,
+        packs: Option<String>,
+    ) -> Result<WorkspaceFs, JsValue> {
+        let limit = (max_bytes >= 1.0).then_some(max_bytes as usize);
+        let mut opts = WorkspaceOptions {
+            mount_point: mount_point.into_bytes(),
+            default_uid: uid,
+            default_gid: gid,
+            clock: Box::new(now),
+            packs: pack_mode(packs.as_deref())?,
+            ..Default::default()
+        };
+        if let Some(l) = limit {
+            opts.capacity_bytes = l as u64;
+        }
+        let ws = open_memory(opts, limit)
+            .await
+            .map_err(|e| js_error(e, &pod_id))?;
+        let inner = Inner::new(pod_id, ws, P9Server::new(msize), msize, None);
+        Ok(WorkspaceFs {
+            inner: Rc::new(inner),
+            ephemeral: Ephemeral::Memory,
+            client: None,
+            host: false,
+        })
+    }
+
     /// Another share of the pod ( §2.3: host processes'
     /// `$HOME` and `/tmp`), served like the workspace but to the guest and host processes only:
     /// kept in OPFS under `<store>/<podId>/` (a name `webpod-<a-z0-9->`, not the workspace's) with
@@ -1192,7 +1229,9 @@ pub struct BlockVolumes {
 impl BlockVolumes {
     /// `dataBackend`: `"auto" | "opfs" | "idb" | "memory"`; `onConflict`: `"fail" | "ephemeral"`.
     /// `manifestUrl` defaults to `imageUrl + ".wpim"` when empty. `packedUrl`: the image's
-    /// packed form, read instead of the blob when it is there (null: never).
+    /// packed form, read instead of the blob when it is there (null: never). `chunkCache` false: the
+    /// image's chunks in memory only (default true: in the origin's chunk cache).
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         pod_id: String,
         image_url: String,
@@ -1201,9 +1240,12 @@ impl BlockVolumes {
         data_backend: String,
         on_conflict: String,
         packed_url: Option<String>,
+        chunk_cache: Option<bool>,
     ) -> Result<BlockVolumes, JsValue> {
         let pod = pod_id.clone();
         let mut spec = VolumeSpec::new(pod_id, image_url, data_size as u64);
+        // (false: the image's chunks in memory only, not in the origin's cache)
+        spec.chunk_cache = chunk_cache.unwrap_or(true);
         if !manifest_url.is_empty() {
             spec.manifest_url = manifest_url;
         }
@@ -1666,13 +1708,30 @@ impl SnapshotStore {
         let store = AnyBlobStore::open_snapshots(&pod_id)
             .await
             .map_err(err_js)?;
-        Ok(SnapshotStore {
+        Ok(Self::with_store(store))
+    }
+
+    /// An ephemeral pod's store: in memory (the volumes' snapshots and restores of `pod_id` use it
+    /// too), its chunks in the origin's shared store when `shared`; nothing under
+    /// `webpod-snapshots/<pod>`.
+    #[wasm_bindgen(js_name = openEphemeral)]
+    pub async fn open_ephemeral(pod_id: String, shared: bool) -> Result<SnapshotStore, JsValue> {
+        let store = AnyBlobStore::open_ephemeral(&pod_id, shared)
+            .await
+            .map_err(err_js)?;
+        Ok(Self::with_store(store))
+    }
+}
+
+impl SnapshotStore {
+    fn with_store(store: AnyBlobStore) -> SnapshotStore {
+        SnapshotStore {
             snaps: Rc::new(RefCell::new(Some(Snapshots::new(store)))),
             fifo: Rc::new(Fifo::default()),
             prefetched: Rc::new(RefCell::new(None)),
             unpersisted: Rc::default(),
             pack_wanted: Rc::default(),
-        })
+        }
     }
 }
 
@@ -1834,8 +1893,8 @@ impl SnapshotStore {
                         .await
                         .map_err(err_js)
                 }
-                // Without OPFS the export is built in memory.
-                AnyBlobStore::Idb(_) => {
+                // Without OPFS (and an ephemeral pod's) the export is built in memory.
+                AnyBlobStore::Idb(_) | AnyBlobStore::Ephemeral(_) | AnyBlobStore::Memory(_) => {
                     let bytes = export_snapshot(&mut s, &name, Vec::new())
                         .await
                         .map_err(err_js)?;
