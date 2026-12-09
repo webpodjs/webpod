@@ -747,6 +747,13 @@ async function onInit(m) {
   // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
   // snapshot's data disk can replace it.
   const dataFresh = volumes !== null && volumes.dataFresh && !m.restore;
+  // fresh: every store of the pod opened from the origin's storage here was new (its data disk never written, its
+  // workspace without a log); false when one held data or another tab held it; unset when none was (in memory). The
+  // SDK tells the pod's first boot in the origin from its storage gone since (pod.backend.storage.lost).
+  const stores = [
+    volumes && (dataEphemeral === "" ? dataFresh : dataEphemeral === "locked" ? false : null),
+    workspace && (wsEphemeral === "" ? workspace.fresh : wsEphemeral === "shared" || wsEphemeral === "locked" ? false : null),
+  ].filter((s) => s === true || s === false);
   // Where an init's time goes (iOS took 200-400 ms more in 0.1.3 than in 0.1.2), with
   // the sync access handles Safari refused and the retries' waits.
   const ms = (a, b) => Math.round(b - a);
@@ -754,7 +761,7 @@ async function onInit(m) {
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
   log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes?.openTimings ?? "none"}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
   // sharePorts: fs-port serves the shares' page sides too (share: id).
-  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh, sharePorts: true });
+  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral, ...(stores.length ? { fresh: stores.every(Boolean) } : {}) }, dataFresh, sharePorts: true });
   if (volumes && m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
   // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.

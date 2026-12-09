@@ -645,6 +645,18 @@ impl WorkspaceFs {
             .unwrap_or(false)
     }
 
+    /// Whether its store had no log: a new one, made by this open (also an in-memory workspace's;
+    /// see `ephemeral`). Read right after the open: false while a request holds the workspace.
+    #[wasm_bindgen(getter)]
+    pub fn fresh(&self) -> bool {
+        self.inner
+            .ws
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.as_ref().map(|ws| ws.fresh()))
+            .unwrap_or(false)
+    }
+
     /// What the metadata log's writes failed with (`"<name>: <message>"`, not ENOSPC) for the
     /// changes refused with EIO since the last call, each text once (the FS Worker logs them);
     /// none while a request holds the workspace (they wait for the next call).

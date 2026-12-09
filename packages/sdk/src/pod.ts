@@ -132,10 +132,12 @@ function randomId(): string {
   if (c?.randomUUID) return c.randomUUID().replace(/-/g, "").slice(0, 16);
   return Math.random().toString(16).slice(2, 18);
 }
-import { startEngineBackend } from "./host/backend.js";
+import { type EngineBackend, startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { bootRemote, sameSiteExecution } from "./exec/client.js";
+import { noteStorage, originOf } from "./storage-registry.js";
+import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
 import { podTools, type PodTools } from "./tools.js";
 
@@ -209,6 +211,24 @@ function resolveConfig(options: BootOptions): PodConfig {
   };
 }
 
+/**
+ * After a boot, in the app's page: the pod noted where its storage is (`at`: an execution origin's page, or this page),
+ * `storage.lost` set when a boot there found it before and this one none (storage-registry.ts).
+ */
+function noteBoot(options: BootOptions, at: string | undefined, podId: unknown, storage: FsEphemeral | null | undefined): void {
+  const origin = originOf(at);
+  const name = options.persist ?? (typeof podId === "string" && podId !== "" ? podId : undefined);
+  if (!origin || !name || !storage) return;
+  const onLog = options.engine?.onLog;
+  noteStorage(origin, name, storage, (text) => {
+    try {
+      if (onLog) onLog("warn", text);
+      else console.warn(`webpod: ${text}`);
+    } catch {
+      // (the app's onLog threw: the boot goes on)
+    }
+  });
+}
 
 /** `backend` with `release` run once it is disposed (same object, its dispose wrapped). */
 function withRelease<B extends PodBackend>(backend: B, release: (() => void) | null): B {
@@ -453,6 +473,7 @@ export class Pod {
         if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", options.guest === false ? "guest: false: needs engine.fs" : "no engine configured: pass options.engine (manifestUrl)");
         // hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
         const backend = await bootRemote({ ...options, executionOrigin: execution });
+        noteBoot(options, execution, (options.engine as { fs?: { init?: { podId?: unknown } } }).fs?.init?.podId, backend.storage);
         return new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
       } catch (e) {
         release?.();
@@ -481,6 +502,7 @@ export class Pod {
       release?.();
       throw e;
     }
+    noteBoot(options, undefined, (backend as Partial<EngineBackend>).podId, (backend as Partial<EngineBackend>).storage);
     backend = withRelease(backend, release);
     let hostExec: HostExecController;
     try {

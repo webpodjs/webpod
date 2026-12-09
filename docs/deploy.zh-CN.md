@@ -229,7 +229,7 @@ const pod = await Pod.boot({
 
 ### 托管执行源
 
-一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称；有意提供同站执行源的应用（让 pod 使用应用自身的存储，以避开浏览器对第三方 iframe 存储的限制，如 Safari 的配额，以及 iOS 上只在浏览器会话内保留的存储，见下文）可设置 `Pod.allowSameSiteExecutionOrigin = true`：此时 pod 在那里运行的代码发出的请求会带上应用的 SameSite cookie，并且可以为应用的域名设置 cookie，SDK 会给出警告）。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
+一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称；有意提供同站执行源的应用（让 pod 使用应用自身的存储，以避开浏览器对第三方 iframe 存储的限制，如 Safari 的配额，以及它会删除跨站 iframe 存储的跟踪防护，见下文）可设置 `Pod.allowSameSiteExecutionOrigin = true`：此时 pod 在那里运行的代码发出的请求会带上应用的 SameSite cookie，并且可以为应用的域名设置 cookie，SDK 会给出警告）。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
 
 | 路径 | 响应头 |
 |---|---|
@@ -249,13 +249,15 @@ const pod = await Pod.boot({
 
 pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。
 
-**在 iOS 和 iPadOS 上，跨站执行源的存储只在浏览器会话内有效**：那里的所有浏览器都基于 WebKit，浏览器结束时，WebKit 会清空该 iframe 的整个存储分区及其中的所有 pod，而应用自己的存储仍然保留（在 iPad 模拟器上结束 Safari 后：执行源中的 pod 都已消失，应用的 localStorage 和 IndexedDB 仍在）。这些 pod 之后会以空的状态启动，如同新的 pod。macOS 上的 Safari 退出时会保留它。默认执行源 `webpodexec.top` 对任何应用而言都是另一个站点。需要在那里持久保存的 pod，请使用同站执行源（`Pod.allowSameSiteExecutionOrigin`，见上文“托管执行源”），或者在应用页面中运行 pod（`executionOrigin: false`：仅用于你信任的代码，见上文“宿主进程”）。
+**Safari 会删除跨站执行源的存储**：WebKit 的跟踪防护（ITP）会删除用户未以第一方身份交互过的站点（数周的浏览器使用期间没有交互，或从未交互）的所有脚本写入的存储（OPFS、IndexedDB、localStorage、Cache Storage），而且是在每个分区中删除。这发生在它的网站数据清除时：至多每小时一次，由导航以及浏览器启动触发。跨站执行源正是这样的站点，因为用户只会在 iframe 中看到它：其中的每个 pod，在每个应用之下，都会被删除，而应用自己的存储仍然保留；在标签页中打开着的 pod 只能凭它内存中的内容继续运行。在 iOS 26（模拟器）上，这发生在约一小时没有点击之后的第一次重新加载时，以及 Safari 结束并重新启动之后（ITP 的记录显示了每一次清除）。所有 Safari（macOS、iOS、iPadOS）以及 iOS 和 iPadOS 上的所有浏览器（都基于 WebKit）都是如此。这些 pod 之后会以空的状态启动，如同新的 pod。默认执行源 `webpodexec.top` 对任何应用而言都是另一个站点。需要在 Safari 中持久保存的 pod，请使用同站执行源（`Pod.allowSameSiteExecutionOrigin`，见上文“托管执行源”），其站点就是应用的站点，用户会与之交互；或者在应用页面中运行 pod（`executionOrigin: false`：仅用于你信任的代码，见上文“宿主进程”）。
 
 **WebKit 给跨源 iframe 的配额只有顶层源的十分之一**：在 Safari 和 iOS 上为若干 GB，在 Linux 上的 Playwright WebKit 中为 100 MB。在小容量 iPhone 上，存储量大的 pod（镜像、快照、大数据磁盘）可能比应用本身更早达到上限。源的存储满了会报 `ENOSPC`，无论在客户机中（`No space left on device`）还是对 `pod.fs`，而不是 `EIO`，在写入许多小文件时（npm）也是如此：找不到空间的那次写入或创建会立即得到它，工作区继续正常工作（删除文件后重新写入；在此之前刚被接受的少数文件会在下次同步时写入）。
 
 **WebKit 对通过同步访问句柄写入的每个文件按 1 MiB 的块计算配额**（包括其数据），FS Worker 对超过 16 KiB 的工作区文件、数据磁盘的块和镜像缓存使用同步访问句柄：Safari 27.2、iOS 18.6 和 26.0（模拟器）以及 Linux 上的 Playwright WebKit 都是如此，无论顶层页面还是跨站 iframe。关闭句柄或删除文件时这些配额不会归还，只有在页面关闭后才会归还：下一个页面从文件实际占用的大小开始计算。只用于读取的句柄不占用配额；`createWritable` 占用的是写入的字节数（iOS 18 没有 `createWritable`）。Chromium 在句柄打开期间预留同样的配额，关闭时归还。因此在 WebKit 支持 `createWritable` 且配额较小的地方（Linux 上的 Playwright WebKit：约 1 GB，在其他站点的 iframe 中为 100 MB），FS Worker 用它写入新文件：超过 16 KiB 的工作区文件在关闭时（或 fsync 时，或在下次同步时）整体写入；镜像缓存块和快照数据块立即写入。之后对这类文件的修改通过同步访问句柄进行，届时才计入其 MiB；数据磁盘的块（4 MiB，原地写入）和元数据日志仍使用同步访问句柄。在 Playwright WebKit（顶层页面）中，从快照启动 node-fast 计入 22.6 MB 而不是 47 MB，之后宿主模式下对 154 个包执行 `npm ci` 计入 190 MB 而不是 880 MB（文件实际占用 135 MB）。但每个 `createWritable` 流都会在浏览器的临时目录中留下整个文件的副本，WebKit 不会删除它们（macOS 会清理三天未使用的文件，iOS 在需要空间时清理）。Safari 和 iOS 的配额有数十 GB（在其他站点的 iframe 中为几 GB），并且会随使用量增长，它们会在拒绝请求之前测量源中的文件：在那里每个文件都通过同步访问句柄写入（0.3.2），不会留下副本，而 `navigator.storage.estimate()` 对自 WebKit 上次测量以来写入的每个文件计入 1 MiB 或更多（一次 npm 安装的数千个文件：页面存活期间可达数 GB），而不是文件实际占用的大小。iOS 18 没有 `createWritable`。`packages/fs-worker/test/quota-cap.html` 可在浏览器中测量这一点，无论顶层页面还是被其他站点嵌入。
 
 **Linux 上的 Playwright WebKit 给顶层页面的配额约为 1 GB**（Mac 上的 Safari 为数十 GB）：由于通过同步访问句柄写入的每个文件在页面关闭前至少按 1 MiB 计算，包含许多小文件的项目可能会把它填满。这时宿主模式下的 `npm install` 会在中途以 `ENOSPC` 失败，npm 把它记录为 tar 的一条警告：使用 `--loglevel=error` 时只剩下一个没有消息的 `exit 1`。新页面从文件实际占用的大小开始计算。
+
+**存储被浏览器清除的 pod** 会以空的状态启动，如同新的 pod，而 SDK 能把它与首次启动区分开。应用页面自己的存储仍然保留，它会记下它启动的每个 pod 的存储所在的位置。发现存储已丢失的那次启动会设置 `pod.backend.storage.lost` 并记录一条警告（[用户指南](guide.zh-CN.md) 的“浏览器清除的存储”）。
 
 ## 存储
 

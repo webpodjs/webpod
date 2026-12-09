@@ -13,6 +13,7 @@
 // (logs, console bytes, engine exit) and asks for relay tokens (the app's getToken).
 import { Pod } from "../pod.js";
 import { WebPodError } from "../errors.js";
+import { registryOff } from "../storage-registry.js";
 import type { BackendProcess, BootOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
@@ -23,6 +24,8 @@ import type { HostExecController, HostExecStatus } from "../host-exec/controller
 import type { RouteContext } from "../host-exec/route.js";
 
 const here = new URL(location.href);
+// Where its pods' storage is, the app's page notes (pod.backend.storage.lost): this origin's is what the browser clears.
+registryOff();
 const hosts: Promise<string[]> = fetch(new URL("./webpod-exec.json", here), { cache: "no-store" })
   .then((r) => (r.ok ? r.json() : {}))
   .then((j: { hosts?: unknown }) => (Array.isArray(j.hosts) ? j.hosts.filter((h): h is string => typeof h === "string") : []))
