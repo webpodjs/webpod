@@ -19,7 +19,7 @@ import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
 import { Rpc, WithTransfer, portToWritable, readableToPort, toWireError } from "./wire.js";
-import { EXEC_PROTOCOL } from "./protocol.js";
+import { EXEC_PROTOCOL, FEATURES } from "./protocol.js";
 import type { HostExecController, HostExecStatus } from "../host-exec/controller.js";
 import type { RouteContext } from "../host-exec/route.js";
 
@@ -50,7 +50,8 @@ window.addEventListener("message", (event) => {
     }
     attached = true;
     serve(port, event.origin);
-    port.postMessage({ type: "ready", crossOriginIsolated: globalThis.crossOriginIsolated === true, protocol: EXEC_PROTOCOL });
+    // features: what this frame does beyond the protocol's version (an app checks before it asks for it).
+    port.postMessage({ type: "ready", crossOriginIsolated: globalThis.crossOriginIsolated === true, protocol: EXEC_PROTOCOL, features: FEATURES });
   });
 });
 
@@ -115,6 +116,13 @@ function serve(port: MessagePort, appOrigin: string): void {
       if (net) nets.set(k, net);
       const b = p.backend as Partial<EngineBackend>;
       void b.exited?.then((exit) => rpc.emit("exited", { key: k, exit }));
+      // Booted with waitFor "workspace": the host stage's end comes with the host event (its controller's state first).
+      const hostStarting = (spec as BootOptions).waitFor === "workspace";
+      if (hostStarting)
+        p.ready.host.then(
+          () => rpc.emit("host", { key: k, state: "ready" }),
+          (e) => rpc.emit("host", { key: k, state: "failed", error: toWireError(e) }),
+        );
       // Booted with waitFor "host": what the guest brings comes with the guest event, once it is up (or why not).
       if (p.guestState === "booting")
         p.ready.guest.then(
@@ -126,6 +134,7 @@ function serve(port: MessagePort, appOrigin: string): void {
         storage: b.storage ?? null,
         has: { console: !!b.console, net: !!b.net, snapshots: !!b.snapshots, snapshotMemory: typeof b.snapshotMemory === "function" },
         hostExec: hostExecState(p),
+        hostState: hostStarting ? "starting" : "ready",
         guestState: p.guestState,
         ...guestInfo(p),
       };

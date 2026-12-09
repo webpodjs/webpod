@@ -20,3 +20,10 @@ This page covers what an app built on 0.4.x needs to change, or should know, whe
 ## Smaller first downloads
 
 - **Two gzip copies to serve** (about 29 MB less on a first open): the engine's guest package, `engine/webpod-guest.data.gz` (in 0.5's engine dist, listed in its `engine-manifest.json`), and npm's tree for host processes, `host-exec/tree.bin.gz` (`vite build` writes it next to `hostExec.tree`; otherwise `gzip -9 -k tree.bin`). Serve them as they are, without `Content-Encoding` ([Deploying](deploy.md), "Headers"). Without them the files themselves are fetched, as in 0.4.
+
+## Booting
+
+- **`waitFor: "workspace"`** is new (`docs/guide.md`, "Before the guest is up"), and nothing changes without it. Two things in the types widen for it:
+  - `HostExecStatus.node` may be `"starting"`, but only with it. A `switch` over `node` that TypeScript checks for exhaustiveness needs that case.
+  - `pod.ready` gains `workspace`.
+- **A net Worker of your own** (`netWorker(url)` with another script): the SDK may send `start` later than at the boot's start. 0.5's net Worker fetches its wasm at that first message rather than as it loads.
