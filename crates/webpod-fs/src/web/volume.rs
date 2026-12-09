@@ -11,6 +11,7 @@ use js_sys::{AsyncIterator, Promise, Reflect};
 use wasm_bindgen::JsCast;
 
 use super::chunk_cache::{file, subdir};
+use super::idb::idb_exists;
 use super::js::{await_promise, js_err, sleep_ms, storage, storage_stalled};
 use super::opfs::{OpfsProbe, REFUSED_RETRY_MS, REFUSED_TRIES, probe_opfs_again};
 use super::{
@@ -409,13 +410,31 @@ impl PodVolumes {
             DataBackend::Idb => false,
             _ => sync,
         };
+        let idb_name = format!("webpod-pod-{}", spec.pod_id);
         let idb = || async {
-            let name = format!("webpod-pod-{}", spec.pod_id);
-            IdbBlockDevice::open(&name, DATA_BLOCK, blocks, IDB_CHUNK, false)
+            IdbBlockDevice::open(&idb_name, DATA_BLOCK, blocks, IDB_CHUNK, false)
                 .await
                 .map(DataDevice::Idb)
         };
-        let data = if use_opfs {
+        // OPFS works, without this pod's disk, which IndexedDB holds (made at a boot where OPFS
+        // failed): that one, not a blank disk in OPFS that the boot snapshot is restored into.
+        let mut in_idb = None;
+        if use_opfs && auto {
+            let there = match in_opfs {
+                Some(t) => t,
+                None => opfs_data_disk(spec).await,
+            };
+            in_opfs = Some(there);
+            if !there && idb_exists(&idb_name).await.unwrap_or(false) {
+                let d = idb().await?;
+                if !d.is_blank().await? {
+                    in_idb = Some(d);
+                }
+            }
+        }
+        let data = if let Some(d) = in_idb {
+            d
+        } else if use_opfs {
             let legacy = legacy_data_file(spec).await;
             let open = || async {
                 if legacy {
