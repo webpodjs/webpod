@@ -208,6 +208,51 @@ const log = (level, text) => post({ type: "log", level, text });
 /** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */
 let constrainedHint;
 
+/**
+ * The small files a store has as objects of their own (written while packs were off: Chromium's stores before 0.5,
+ * Firefox's before 0.3.2) go into packs in the background where packs are on (WorkspaceFs.migrateStep): only while the
+ * devices are quiet (QUIET_MS without a request) and no object is being removed (in Firefox an object's open waits for
+ * the removals: 16 files took 600 ms instead of 60), in steps of about MIGRATE_STEP_MS (MIGRATE_FILES at most: each
+ * file's object is opened to be read) with a turn of the event loop between them (a request that comes waits for one
+ * step at most), MIGRATE_SLICE_MS of steps a second at most, until none is left. A moved file is logged at the next
+ * sync, its object removed after that. Not in WebKit, which gives the quota of what is removed back only once the page
+ * is gone (docs/design/workspace-packs.md §3).
+ */
+const MIGRATE_FILES = 16;
+const MIGRATE_BYTES = 1 << 20;
+const MIGRATE_STEP_MS = 15;
+const MIGRATE_SLICE_MS = 250;
+/** Files moved into packs so far, by store (the stats' `migrated`). */
+const migrated = {};
+function migrator(name, store) {
+  let busy = false, done = false, files = MIGRATE_FILES;
+  // (contentStats: undefined while a request holds the store)
+  const ready = (s) => performance.now() - lastActive >= QUIET_MS && s.contentStats()?.removing === 0;
+  return () => {
+    const s = store();
+    if (!s?.migrateStep || busy || done || packsMode !== "on" || isWebKit() || !ready(s)) return;
+    busy = true;
+    (async () => {
+      const until = performance.now() + MIGRATE_SLICE_MS;
+      while (performance.now() < until && ready(s)) {
+        const t = performance.now();
+        const n = await s.migrateStep(files, MIGRATE_BYTES);
+        if (!n) {
+          done = true;
+          if (migrated[name]) log("info", `${name}: ${migrated[name]} small files moved into packs`);
+          break;
+        }
+        migrated[name] = (migrated[name] ?? 0) + n;
+        files = Math.max(1, Math.min(MIGRATE_FILES, Math.floor((MIGRATE_STEP_MS * n) / Math.max(performance.now() - t, 0.1))));
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    })().catch((e) => {
+      done = true;
+      log("warn", `${name}: moving small files into packs: ${e?.message ?? e}`);
+    }).finally(() => (busy = false));
+  };
+}
+
 /** The longest wait before a store's periodic sync is tried again after it failed (ms). */
 const SYNC_RETRY_MAX_MS = 10000;
 
@@ -420,14 +465,16 @@ let packsMode = "off";
  * Where packs are on unless init's workspace.packs says otherwise: in WebKit where new files go through sync
  * access handles (a large quota: Safari, iOS 26; iOS 18, without createWritable), each of which it charges at least
  * 1 MiB of the quota until it measures the origin's files again, and in Firefox, which makes an OPFS file slowly
- * (nuxt's npm install from npm's cache took 39 s instead of 54). Not in WebKit with a small quota (Linux: Playwright,
- * GNOME Web, 1000 MiB), which charges createWritable's files their bytes (packs would only save time there, 23 s
- * instead of 27, while the bytes of files written again or deleted stay in their pack until it has no file left or
- * the next open), nor in Chromium (22 s against 23).
+ * (nuxt's npm install from npm's cache took 39 s instead of 54), and in Chromium, where reading a file that has an
+ * object of its own opens an OPFS handle for it, about 1 ms (30,000 files of a repository's sizes read in 2.4 s instead
+ * of 7.3, written in 7.3 s instead of 11.3; nuxt's npm install 47 s either way). Not in WebKit with a small quota
+ * (Linux: Playwright, GNOME Web, 1000 MiB), which charges createWritable's files their bytes (packs would only save
+ * time there, 23 s instead of 27, while the bytes of files written again or deleted stay in their pack until it has no
+ * file left or the next open).
  */
 function packsByDefault() {
   if (isWebKit()) return !webkit?.writable;
-  return /Firefox\//.test(self.navigator?.userAgent ?? "");
+  return true;
 }
 
 /** packs: false that could not take a store back (a full origin): releases before packs still refuse it. */
@@ -700,6 +747,7 @@ async function onInit(m) {
     // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
     setInterval(periodicSync("workspace", () => workspace), 1000);
+    setInterval(migrator("workspace", () => workspace), 1000);
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
@@ -708,6 +756,7 @@ async function onInit(m) {
   if (shares.size && !workspace) setInterval(flushEvents, 30);
   // webpod-home's (a share kept in OPFS), as the workspace's.
   for (const sh of shares.values()) if (sh.store) setInterval(periodicSync(sh.id, () => sh.fs), 1000);
+  for (const sh of shares.values()) if (sh.store) setInterval(migrator(sh.id, () => sh.fs), 1000);
   if (isWebKit()) setInterval(() => performance.now() - lastActive < IDLE_GC_MS && (gcLitter = new ArrayBuffer(4096)), 1000);
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
   snapshots = storageStalled() ? null : await initStep("snapshots", () => SnapshotStore.open(m.podId)).catch((e) => {
@@ -1272,7 +1321,7 @@ self.onmessage = async ({ data: m }) => {
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
         return;
       case "stats":
-        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null });
+        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null, migrated: { ...migrated } });
       case "snapshot":
         return post({ type: "snapshot", info: await addingChunks(() => takeSnapshot(m.name, m.meta)) });
       case "restore":

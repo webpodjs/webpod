@@ -86,7 +86,7 @@ const u16 = (v) => [2, v], u32 = (v) => [4, v], u64 = (v) => [8, v];
 
 async function boot(image, extra = {}, workerUrl) {
   const wk = startWorker(workerUrl);
-  // (a file an object: Safari, iOS and Firefox pack small files by default, which packs() checks)
+  // (a file an object: small files go into packs by default, but in WebKit with a small quota, which packs() checks)
   const init = { type: "init", podId: "e2e", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { uid: 1000, gid: 1000, msize: 65536, packs: false }, ...extra };
   const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
   const r = rings();
@@ -1858,8 +1858,8 @@ async function fullLog(opfs) {
   wk.w.terminate();
 }
 
-// Packs (workspace.packs, docs/design/workspace-packs.md): closed small files go into packs, by default in Firefox and
-// in WebKit through sync access handles, with packs: true in every browser. Without createWritable (iOS 18:
+// Packs (workspace.packs, docs/design/workspace-packs.md): closed small files go into packs, by default in Chromium,
+// Firefox and in WebKit through sync access handles, with packs: true in every browser. Without createWritable (iOS 18:
 // test/ios18-worker.js) WebKit charges each object at least 1 MiB of the quota, a pack its bytes at most twice; files
 // written again move out of the pack and back in; every file reads back, after a restart and after packs: false took
 // the store back to version 1.
@@ -1867,7 +1867,6 @@ async function packs(opfs) {
   let pod = `e2e-packs-${Date.now()}`;
   const ua = navigator.userAgent;
   const webkit = /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua);
-  const firefox = /Firefox\//.test(ua);
   const start = async (packs, url) => {
     const wk = startWorker(url);
     const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, packs } }, (m) => m.type === "volumes" || m.type === "error");
@@ -1978,12 +1977,28 @@ async function packs(opfs) {
   check("packs: packs: false takes the store back to version 1, every file there", bad === -1 && !dir2["packs/"] && !dir2["meta2.a"] && !dir2["meta2.b"],
     { bad, dir2 });
   await stop(wk);
+  // Unset, outside WebKit: those files, objects of their own again, move into packs in the background once the devices
+  // are quiet (a second without a request), each logged at a sync and its object removed at the next.
+  if (!webkit) {
+    ({ wk, ws } = await start(undefined));
+    let stats, dir3;
+    for (let i = 0; i < 40; i++) {
+      await sleep(500);
+      stats = await wk.request({ type: "stats" }, (m) => m.type === "stats");
+      dir3 = await podDir();
+      if (stats.migrated?.workspace === N && dir3["blobs/"] === 0) break;
+    }
+    bad = await allBack(ws, want);
+    check("packs: by default outside WebKit, small files with objects of their own move into packs while the devices are quiet",
+      bad === -1 && stats.migrated?.workspace === N && dir3["packs/"] === 1 && dir3["blobs/"] === 0, { bad, migrated: stats.migrated, dir3 });
+    await stop(wk);
+  }
   // workspace.packs unset: packs where WebKit writes new files through sync access handles (a large quota, as
-  // Safari's and iOS's: test/big-quota-worker.js; iOS 18) and in Firefox; none in WebKit with a small quota (Linux's)
-  // nor in Chromium. A pack no file is left in goes at the next sync, the one appended to too, and the next files
+  // Safari's and iOS's: test/big-quota-worker.js; iOS 18), in Chromium and in Firefox; none in WebKit with a small
+  // quota (Linux's). A pack no file is left in goes at the next sync, the one appended to too, and the next files
   // packed start a new one: its bytes stayed until the pod's next open (148 MiB after a guest's rm -rf of nuxt's
   // node_modules).
-  const defaults = webkit ? [["/dist/worker.js", false], ["/test/big-quota-worker.js", true], ["/test/ios18-worker.js", true]] : [["/dist/worker.js", firefox]];
+  const defaults = webkit ? [["/dist/worker.js", false], ["/test/big-quota-worker.js", true], ["/test/ios18-worker.js", true]] : [["/dist/worker.js", true]];
   for (const [url, on] of defaults) {
     pod += "-d";
     const dflt = opfs && on;
@@ -2056,7 +2071,9 @@ async function lastPack(opfs) {
   const packFiles = async () => {
     const d = await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(pod)).getDirectoryHandle("packs");
     const out = {};
-    for await (const [k, h] of d.entries()) out[k] = (await h.getFile()).size;
+    // (a pack removed while listed: gone)
+    for await (const [k, h] of d.entries()) out[k] = await h.getFile().then((f) => f.size, (e) => (e.name === "NotFoundError" ? undefined : Promise.reject(e)));
+    for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
     return out;
   };
   const mib = (n) => +(n / (1 << 20)).toFixed(2);
