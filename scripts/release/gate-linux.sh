@@ -19,7 +19,8 @@
 #                out) against its reviewed build in GATE_TOOLS (its sha256 in GATE_TOOLS/SHA256SUMS when it was built at
 #                this commit, else its tarball or its line in GATE_TOOLS/DIGESTS), one npm has against npm's;
 #                publish.sh --dry-run of the new ones
-#   harness      host-exec's browser harness (test/run.mjs) in the browsers, --native, --net, --native --net
+#   harness      host-exec's browser harness (test/run.mjs) in the browsers, --native, --net, --native --net; the
+#                checkout's host-exec and net Worker builds, else (a fresh worktree) the assets'
 #   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1); the
 #                checkout's FS Worker and SDK builds, else (a fresh worktree) the assets'
 #   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
@@ -237,9 +238,29 @@ item_tree() {
   [ -n "$ok" ] && record tree pass "$detail" "$l" || record tree fail "$detail" "$l"
 }
 
+# link_assets <item> <package>...: the assets' builds of those packages for the checkout's tests, where it has none of
+# its own (a worktree made for the gate), into $linked; unlink_assets removes them and says so in $detail
+link_assets() {
+  la_item=$1; shift
+  linked=
+  # (not in $d or $i: stage_assets and the items' loop set them)
+  for la_pkg in "$@"; do
+    [ -e "$here/packages/$la_pkg/dist" ] && continue
+    stage_assets || { record "$la_item" fail "staging failed" "$out/stage.log"; return 1; }
+    ln -s "$stage/$la_pkg" "$here/packages/$la_pkg/dist" && linked="$linked $here/packages/$la_pkg/dist"
+  done
+}
+unlink_assets() {
+  # shellcheck disable=SC2086
+  [ -n "$linked" ] && rm -f $linked && detail="$detail (the assets' $*)"
+  linked=
+}
+
 item_harness() {
   l=$out/harness; mkdir -p "$l"
   use_checkout_host_exec
+  # test/run.mjs runs packages/host-exec/dist, and packages/net-worker/dist for --net
+  link_assets harness host-exec net-worker || return
   ok=1; detail=
   for b in $browsers; do
     (cd "$here/packages/host-exec" && BROWSERS=$b node test/run.mjs) > "$l/$b.log" 2>&1 || ok=
@@ -251,20 +272,15 @@ item_harness() {
   detail="$detail--net: $(grep -E '^[a-z]+: [0-9]+/[0-9]+' "$l/net.log" | tr '\n' ' ')"
   (cd "$here/packages/host-exec" && node test/run.mjs --native --net) > "$l/native-net.log" 2>&1 || ok=
   detail="$detail; --native --net: $(grep -E '^native ' "$l/native-net.log" | tail -1)"
+  unlink_assets host-exec and net Worker
   [ -n "$ok" ] && record harness pass "$detail" "$l" || record harness fail "$detail" "$l"
 }
 
 item_fsw() {
   l=$out/fsw; mkdir -p "$l"
   use_checkout_host_exec
-  # test/browser.mjs serves the checkout's packages/fs-worker/dist and packages/sdk/dist: the assets' where it has none
-  linked=
-  for p in fs-worker sdk; do
-    d=$here/packages/$p/dist
-    [ -e "$d" ] && continue
-    stage_assets || { record fsw fail "staging failed" "$out/stage.log"; return; }
-    ln -s "$stage/$p" "$d" && linked="$linked $d"
-  done
+  # test/browser.mjs serves packages/fs-worker/dist and packages/sdk/dist
+  link_assets fsw fs-worker sdk || return
   ok=1; detail=
   for b in $browsers; do
     (cd "$here/packages/fs-worker" && node test/browser.mjs "$b") > "$l/$b.log" 2>&1 || ok=
@@ -274,8 +290,7 @@ item_fsw() {
     (cd "$here/packages/fs-worker" && PROFILE=1 node test/browser.mjs webkit) > "$l/webkit-profile.log" 2>&1 || ok=
     detail="$detail""webkit, persistent profile $(grep -c '^ok' "$l/webkit-profile.log") ok, $(grep -c '^FAIL' "$l/webkit-profile.log") failed" ;;
   esac
-  # shellcheck disable=SC2086
-  [ -n "$linked" ] && rm -f $linked && detail="$detail (the assets' FS Worker and SDK)"
+  unlink_assets FS Worker and SDK
   [ -n "$ok" ] && record fsw pass "$detail" "$l" || record fsw fail "$detail" "$l"
 }
 
