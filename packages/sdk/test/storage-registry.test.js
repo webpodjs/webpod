@@ -1,7 +1,7 @@
 // Where pods had storage (storage-registry.ts; docs/design/storage.md, "Storage the browser cleared"): the app's page
 // notes each pod's storage in an origin, and a boot whose FS Worker found every store new while a boot before found
 // them reports it lost. Over a fake localStorage; the pods host-only on the mock FS Worker (its init's `fresh` as the
-// test says). The browsers' own: e2e pod-storage.spec.ts.
+// test says). The browsers' own: e2e pod-storage-lost.spec.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
