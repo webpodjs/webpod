@@ -27,3 +27,7 @@ What an app built on 0.3.x changes, or should know, when it moves to 0.4.0. The 
 
 - **A host process that handles a signal is no longer ended by `p.kill()` alone**: the signal goes to its handler (node's `process.on`, a WASIX program's signal callback: git's cleanup of a clone it did not finish), which may leave it running, as natively. Where it must end, send SIGKILL after a timeout (`p.kill()`, then `p.kill("SIGKILL")` if `p.exit` has not settled): [0.4.1's release notes](release-notes/0.4.1.md#upgrading-from-040).
 - **0.4.1's images** have the guest agent's fix of idle host connections into the guest and the 384 MiB boot snapshots for phones and tablets (`boot-384m/`, passed with `boot/`).
+
+## From 0.4.1 to 0.4.2
+
+- **0.4.2's images** list their `PATH` directories (build.json and `images.json` `guestPath`): the Vite plugin passes it, so a wpm tool spawned before the guest is up runs on the host at once. An app that boots without the plugin passes `hostExec: { guestPath }` from `images.json` for that; without it, tools are routed as in 0.4.1 ([0.4.2's release notes](release-notes/0.4.2.md#upgrading-from-041)).
