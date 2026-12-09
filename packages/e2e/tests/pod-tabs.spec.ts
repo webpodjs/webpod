@@ -29,14 +29,16 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
   a.on('pageerror', (e) => errors.push('a: ' + e.message));
   const ta = await open(a, pod);
   expect(ta.error, ta.log).toBeUndefined();
-  expect(ta.storage).toEqual({ data: '', workspace: '' });
+  // (a new pod: its stores all new)
+  expect(ta.storage).toEqual({ data: '', workspace: '', fresh: true });
   await write(a, '/workspace/a.txt', 'from page a');
 
   const b = await context.newPage();
   b.on('pageerror', (e) => errors.push('b: ' + e.message));
   const tb = await open(b, pod);
   expect(tb.error, tb.log).toBeUndefined();
-  expect(tb.storage).toEqual({ data: 'locked', workspace: 'shared' });
+  // (A's stores: not new)
+  expect(tb.storage).toEqual({ data: 'locked', workspace: 'shared', fresh: false });
   // B's guest and page see A's page write.
   expect(await sh(b, 'cat /workspace/a.txt')).toBe('from page a');
   expect(await read(b, '/workspace/a.txt')).toBe('from page a');
@@ -279,7 +281,7 @@ test('a second tab of a pod with a 2 GiB data disk: in memory, sparse', async ({
   const b = await context.newPage();
   const tb = await open(b, pod, `&data=${GIB2}`);
   expect(tb.error, tb.log).toBeUndefined();
-  expect(tb.storage).toEqual({ data: 'locked', workspace: 'shared' });
+  expect(tb.storage).toEqual({ data: 'locked', workspace: 'shared', fresh: false });
   expect(await sh(b, 'cat /workspace/a.txt')).toBe('from page a');
   // B's own data disk (the overlay's upper layer): 32 MiB written, read back.
   const before = await fsMemory(b);
