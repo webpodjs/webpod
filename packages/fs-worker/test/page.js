@@ -1557,6 +1557,7 @@ async function run() {
   await lastPack(wsPersistent);
   await lostLog(wsPersistent);
   await refusedHandles(wsPersistent);
+  await closedLogHandles(wsPersistent);
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
   await quietCrash(wsPersistent);
@@ -2237,6 +2238,62 @@ async function refusedHandles(opfs) {
   const idb = typeof indexedDB.databases === "function" && (await indexedDB.databases()).some((d) => d.name === `webpod-pod-${podId}`);
   check("sync access handles refused for good: init fails, saying the data disk is in OPFS (no fresh disk in IndexedDB)",
     vol.type === "error" && /its data disk is in OPFS, which refused its sync access handles/.test(vol.message) && !idb, { vol, ms, idb });
+}
+
+// The metadata logs' sync access handles closed under the FS Worker (as WebKit closes a handle it invalidates): the
+// next change opens its log file again and goes through. A file gone meanwhile (the site's data deleted) is not made
+// again: the change is refused (EIO), and what failed is logged once.
+async function closedLogHandles(opfs) {
+  if (!opfs) return;
+  const id = `e2e-closedlog-${Date.now()}`;
+  const start = async (url) => {
+    const w = startWorker(url);
+    return { wk: w, vol: await w.request({ type: "init", podId: id, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs: false } }, (m) => m.type === "volumes" || m.type === "error") };
+  };
+  const pageFs = (wk) => {
+    const { port1, port2 } = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+    return createWorkspaceFs(port1, {});
+  };
+  const stop = async (wk) => {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+  };
+  const closeLogs = (wk) => wk.request({ type: "t79-close-logs" }, (m) => m.type === "t79-closed");
+  let { wk } = await start("/test/close-worker.js");
+  let fs = pageFs(wk);
+  await fs.writeFile("/workspace/a.txt", "a");
+  await fs.sync();
+  const closed = (await closeLogs(wk)).closed;
+  const made = await fs.mkdir("/workspace/d").then(() => "ok", (e) => e.code);
+  await fs.writeFile("/workspace/d/b.txt", "b");
+  await fs.sync();
+  await stop(wk);
+  ({ wk } = await start());
+  fs = pageFs(wk);
+  const back = [await fs.readFile("/workspace/a.txt", "utf8").catch((e) => e.code), await fs.readFile("/workspace/d/b.txt", "utf8").catch((e) => e.code)];
+  await stop(wk);
+  check("a metadata log's sync access handle closed under the FS Worker: the next change opens the file again and goes through",
+    closed > 0 && made === "ok" && back.join() === "a,b", { closed, made, back });
+  // Closed, and the log files gone too.
+  ({ wk } = await start("/test/close-worker.js"));
+  fs = pageFs(wk);
+  await fs.writeFile("/workspace/c.txt", "c");
+  await fs.sync();
+  await closeLogs(wk);
+  const dir = await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(id);
+  for (const f of ["meta.a", "meta.b"]) await dir.removeEntry(f).catch(() => {});
+  const refused = [];
+  for (const p of ["/workspace/e", "/workspace/f"]) refused.push(await fs.mkdir(p).then(() => "ok", (e) => e.code));
+  const names = [];
+  for await (const k of dir.keys()) names.push(k);
+  const failed = () => wk.logs.filter((l) => l.level === "warn" && /a metadata log write failed \(.*\): the change was refused \(EIO\)/.test(l.text ?? ""));
+  for (let i = 0; i < 30 && !failed().length; i++) await new Promise((res) => setTimeout(res, 100));
+  await new Promise((res) => setTimeout(res, 1200));
+  const texts = failed().map((l) => l.text);
+  wk.w.terminate();
+  check("... and its files gone too: the changes are refused (EIO), the files are not made again, and what failed is logged once a text",
+    refused.join() === "EIO,EIO" && !names.includes("meta.a") && !names.includes("meta.b") && texts.length >= 1 && new Set(texts).size === texts.length, { refused, names, texts });
 }
 
 async function lastPack(opfs) {
