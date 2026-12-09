@@ -78,6 +78,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if end != meta.len() {
             return Err(Errno::EIO);
         }
+        content.prepare().await?;
         for ino in content.list().await? {
             content.remove(ino).await?;
         }

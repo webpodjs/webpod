@@ -1500,6 +1500,7 @@ async function run() {
   await packs(wsPersistent);
   await lastPack(wsPersistent);
   await lostLog(wsPersistent);
+  await refusedHandles(wsPersistent);
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
   await quietCrash(wsPersistent);
@@ -2038,15 +2039,21 @@ async function lostLog(opfs) {
     wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
     return createWorkspaceFs(port1, {});
   };
-  const dir = async () => (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(pod);
-  const listing = async () => {
+  const storeDir = async (id) => (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(id);
+  const dir = () => storeDir(pod);
+  // Every entry in a store, a file with its size (a directory "<name>/").
+  const listing = async (d) => {
     const out = {};
-    for await (const [k, h] of (await dir()).entries()) {
-      if (h.kind === "file") out[k] = (await h.getFile()).size;
-      else { let n = 0; for await (const _ of h.keys()) n++; out[k + "/"] = n; }
-    }
+    const walk = async (h, at) => {
+      for await (const [k, e] of h.entries()) {
+        if (e.kind === "file") out[at + k] = (await e.getFile()).size;
+        else { out[at + k + "/"] = 0; await walk(e, at + k + "/"); }
+      }
+    };
+    await walk(d ?? (await dir()), "");
     return out;
   };
+  const same = (a, b) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
   const big = "b".repeat(300000);
   let { wk, vol } = await start();
   let fs = pageFs(wk);
@@ -2056,7 +2063,7 @@ async function lostLog(opfs) {
   await fs.sync();
   await stop(wk);
   const written = await listing();
-  // The guard files lost (made again empty at the next open).
+  // The guard files lost (written again by the next open, from version 2's log).
   for (const f of ["meta.a", "meta.b"]) await (await dir()).removeEntry(f);
   ({ wk, vol } = await start());
   fs = pageFs(wk);
@@ -2064,14 +2071,98 @@ async function lostLog(opfs) {
   const warned = wk.logs.some((l) => /could not be read: opened from its version 2 log/.test(l.text ?? ""));
   await stop(wk);
   check("a packed store whose guard files read as nothing opens from its version 2 log, with a warning", back && warned && written["meta2.a"] > 0, { vol: vol.type, back, warned, written, logs: wk.logs.slice(-3) });
-  // No log left at all: refused, nothing deleted.
-  const before = await listing();
+  // No log left at all: refused, nothing made, changed or deleted (every name and size as it was).
   for (const f of ["meta.a", "meta.b", "meta2.a", "meta2.b"]) await (await dir()).removeEntry(f).catch(() => {});
+  const before = await listing();
   ({ wk, vol } = await start());
   const after = await listing();
-  const kept = Object.entries(before).filter(([k]) => k.endsWith("/") || k.startsWith("pack")).every(([k, v]) => after[k] === v);
-  check("a store with files but no log that reads is refused (EUCLEAN), its objects and packs kept", vol.type === "error" && /EUCLEAN: .*its metadata log cannot be read, but files are in it/.test(vol.message) && kept, { vol, before, after });
+  const kept = same(before, after) && Object.keys(before).some((k) => k.startsWith("packs/")) && Object.keys(before).some((k) => /^blobs\/\d/.test(k));
+  check("a store with files but no log that reads is refused (EUCLEAN), its directory as it was (no log file made again)", vol.type === "error" && /EUCLEAN: .*its metadata log cannot be read, but there is data in it/.test(vol.message) && kept, { vol, before, after });
   wk.w.terminate();
+  // A store whose files are all in its log (small files: no object, no pack), its log's bytes gone but not its size.
+  if (typeof FileSystemFileHandle.prototype.createWritable !== "function") return;
+  const id = `${pod}-inline`;
+  const boot = async () => {
+    const w = startWorker();
+    return { wk: w, vol: await w.request({ type: "init", podId: id, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs: false } }, (m) => m.type === "volumes" || m.type === "error") };
+  };
+  ({ wk } = await boot());
+  fs = pageFs(wk);
+  for (let i = 0; i < 3; i++) await fs.writeFile(`/workspace/t${i}.txt`, `inline ${i}`);
+  await fs.sync();
+  await stop(wk);
+  const d2 = await storeDir(id);
+  const sizeOf = async (n) => (await (await d2.getFileHandle(n)).getFile()).size;
+  const active = (await sizeOf("meta.a")) > 0 ? "meta.a" : "meta.b";
+  const size = await sizeOf(active);
+  const zero = await (await d2.getFileHandle(active)).createWritable({ keepExistingData: true });
+  await zero.write({ type: "write", position: 0, data: new Uint8Array(Math.min(size, 65536)) });
+  await zero.close();
+  const zeroed = await listing(d2);
+  ({ wk, vol } = await boot());
+  const left = await listing(d2);
+  check("a store whose files are all in its log, its log's bytes gone but not its size, is refused (EUCLEAN), its directory as it was", vol.type === "error" && /EUCLEAN: .*its metadata log cannot be read, but there is data in it/.test(vol.message) && same(zeroed, left) && left[active] === size, { vol, active, size, zeroed, left });
+  wk.w.terminate();
+  // Its blobs/ gone too: refused the same, and not made again.
+  await d2.removeEntry("blobs", { recursive: true });
+  const bare = await listing(d2);
+  ({ wk, vol } = await boot());
+  const still = await listing(d2);
+  check("... and without its blobs/, refused the same, nothing made in it", vol.type === "error" && /EUCLEAN/.test(vol.message) && same(bare, still) && !("blobs/" in still), { vol, bare, still });
+  wk.w.terminate();
+}
+
+// Sync access handles refused for a while from the FS Worker's start (Safari under load, or while the page that held
+// the pod's files goes): a pod whose data disk and workspace are in OPFS is not taken for a new one. Its probe is tried
+// again; a refusal that lasts fails init, saying so, rather than a fresh disk in IndexedDB.
+async function refusedHandles(opfs) {
+  if (!opfs) return;
+  const podId = `e2e-refused-${Date.now()}`;
+  const init = { type: "init", podId, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, localPaths: [], packs: false } };
+  const start = async (url) => {
+    const wk = startWorker(url);
+    const t0 = performance.now();
+    const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
+    return { wk, vol, ms: Math.round(performance.now() - t0) };
+  };
+  const attachData = async (wk) => {
+    const r = rings();
+    await wk.request({ type: "attach", serial: "webpod-data", ...r.dev(1) }, (m) => m.type === "ready" || m.type === "error");
+    return r;
+  };
+  const pageFs = (wk) => {
+    const { port1, port2 } = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+    return createWorkspaceFs(port1, {});
+  };
+  const stop = async (wk) => {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+  };
+  const block = new Uint8Array(4096).fill(0x3c);
+  let { wk } = await start();
+  let r = await attachData(wk);
+  const wrote = (await exchange(r.dev(1), [blk(1, 1, 64, 4096, block)])).map(completion);
+  await pageFs(wk).writeFile("/workspace/kept.txt", "kept");
+  await stop(wk);
+  // Refused for a second: the probe is tried again, and the pod opens with its disk and its workspace.
+  let vol, ms, back = null, file = null;
+  ({ wk, vol, ms } = await start("/test/refuse-worker.js?refuseMs=1000"));
+  if (vol.type === "volumes") {
+    r = await attachData(wk);
+    back = (await exchange(r.dev(1), [blk(2, 0, 64, 4096)])).map(completion)[0];
+    file = await pageFs(wk).readFile("/workspace/kept.txt", "utf8").catch((e) => e.code);
+    await stop(wk);
+  } else wk.w.terminate();
+  check("sync access handles refused for a second: the pod's data disk and workspace in OPFS open, not new ones",
+    wrote[0]?.status === 0 && vol.type === "volumes" && vol.dataFresh === false && vol.ephemeral?.data === "" && vol.ephemeral?.workspace === "" &&
+    back?.status === 0 && back.data.every((b) => b === 0x3c) && file === "kept", { vol, ms, back: back?.status, file });
+  // Refused for longer: init fails, saying why, and no disk was made in IndexedDB.
+  ({ wk, vol, ms } = await start("/test/refuse-worker.js?refuseMs=60000"));
+  wk.w.terminate();
+  const idb = typeof indexedDB.databases === "function" && (await indexedDB.databases()).some((d) => d.name === `webpod-pod-${podId}`);
+  check("sync access handles refused for good: init fails, saying the data disk is in OPFS (no fresh disk in IndexedDB)",
+    vol.type === "error" && /its data disk is in OPFS, which refused its sync access handles/.test(vol.message) && !idb, { vol, ms, idb });
 }
 
 async function lastPack(opfs) {

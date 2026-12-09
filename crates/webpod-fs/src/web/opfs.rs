@@ -5,8 +5,8 @@ use web_sys::{
 };
 
 use super::js::{
-    await_promise, js_err, no_space, note_stalled, origin_full, seconds, storage, storage_stalled,
-    storage_timeout_ms, sync_access_handle, within,
+    await_promise, js_err, no_space, note_stalled, origin_full, seconds, sleep_ms, storage,
+    storage_stalled, storage_timeout_ms, sync_access_handle, within,
 };
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
@@ -137,6 +137,30 @@ pub async fn probe_opfs() -> OpfsProbe {
         }
     }
 }
+
+/// [`probe_opfs`] again while it says `No`, every [`REFUSED_RETRY_MS`] ms, [`REFUSED_TRIES`] times at
+/// most (until the storage stalls): for a pod whose files are in OPFS, before they are taken for
+/// unusable. Safari refuses sync access handles now and then under load, and while the page that
+/// held them goes, then grants them (what [`sync_access_handle`] retries for).
+pub async fn probe_opfs_again() -> OpfsProbe {
+    let mut p = OpfsProbe::No;
+    for _ in 0..REFUSED_TRIES {
+        if storage_stalled().is_some() {
+            break;
+        }
+        sleep_ms(REFUSED_RETRY_MS).await;
+        p = probe_opfs().await;
+        if p != OpfsProbe::No {
+            break;
+        }
+    }
+    p
+}
+
+/// [`probe_opfs_again`]'s tries and their wait (ms), as a tab taking a workspace over waits for the
+/// previous holder's handles: 5 s.
+pub const REFUSED_TRIES: u32 = 20;
+pub const REFUSED_RETRY_MS: u32 = 250;
 
 async fn probe_once() -> OpfsProbe {
     let attempt = async {

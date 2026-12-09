@@ -7,8 +7,12 @@ use crate::error::{Error, Result};
 use crate::image::{ChunkCache, Hash, LazyImage, Manifest, NoCache};
 use crate::memory::MemoryBlockDevice;
 
+use js_sys::{AsyncIterator, Promise, Reflect};
+use wasm_bindgen::JsCast;
+
 use super::chunk_cache::{file, subdir};
-use super::js::{await_promise, storage, storage_stalled};
+use super::js::{await_promise, js_err, sleep_ms, storage, storage_stalled};
+use super::opfs::{OpfsProbe, REFUSED_RETRY_MS, REFUSED_TRIES, probe_opfs_again};
 use super::{
     DATA_CHUNK, IdbBlockDevice, ImageFetcher, OpfsBlockDevice, OpfsChunkCache, OpfsChunkedDevice,
     VolumeLock, fetch_bytes, probe_opfs_sync,
@@ -28,6 +32,38 @@ async fn legacy_data_file(spec: &VolumeSpec) -> bool {
         Ok::<bool, Error>(file(&pod, "data.img", false).await?.is_some())
     };
     probe.await.unwrap_or(false)
+}
+
+/// Whether OPFS holds the pod's data disk: a chunk in its directory, or the single file of pods
+/// made before chunked disks. A listing, which needs no sync access handle; false when OPFS cannot
+/// be read at all.
+async fn opfs_data_disk(spec: &VolumeSpec) -> bool {
+    let found = async {
+        let root: web_sys::FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
+            .await?
+            .unchecked_into();
+        let Some(pods) = subdir(&root, "webpod-pods", false).await? else {
+            return Ok(false);
+        };
+        let Some(pod) = subdir(&pods, &spec.pod_id, false).await? else {
+            return Ok(false);
+        };
+        if file(&pod, "data.img", false).await?.is_some() {
+            return Ok(true);
+        }
+        let Some(data) = subdir(&pod, "data", false).await? else {
+            return Ok(false);
+        };
+        let keys: AsyncIterator = data.keys().unchecked_into();
+        let next: Promise = keys.next().map_err(js_err)?.unchecked_into();
+        let r = await_promise(next).await?;
+        Ok::<bool, Error>(
+            !Reflect::get(&r, &"done".into())
+                .map_err(js_err)?
+                .is_truthy(),
+        )
+    };
+    found.await.unwrap_or(false)
 }
 
 /// Block size of the writable data volume.
@@ -298,6 +334,25 @@ impl PodVolumes {
         // (Web Locks that did not answer: storage_stalled, below.)
         let lock = lock?.unwrap_or(None);
         let manifest = manifest?;
+        // Sync access handles refused (the probe) while OPFS holds this pod's disk: tried again, and
+        // an error if they stay refused, never a fresh disk in IndexedDB over it.
+        let auto = spec.data_backend == DataBackend::Auto;
+        let mut sync = sync;
+        let mut in_opfs = None;
+        if !sync && auto && lock.is_some() && storage_stalled().is_none() {
+            let there = opfs_data_disk(spec).await;
+            in_opfs = Some(there);
+            if there {
+                sync = probe_opfs_again().await != OpfsProbe::No;
+                if !sync && storage_stalled().is_none() {
+                    return Err(Error::Io(format!(
+                        "pod {:?}: its data disk is in OPFS, which refused its sync access handles for {} s: not opened, and nothing in it changed",
+                        spec.pod_id,
+                        REFUSED_TRIES * REFUSED_RETRY_MS / 1000
+                    )));
+                }
+            }
+        }
         steps.mark_parallel(&[
             ("manifest", t_manifest),
             ("probe", t_probe),
@@ -357,19 +412,46 @@ impl PodVolumes {
                 .map(DataDevice::Idb)
         };
         let data = if use_opfs {
-            let opened = if legacy_data_file(spec).await {
-                OpfsBlockDevice::open(&spec.data_path(), DATA_BLOCK, blocks, false)
-                    .await
-                    .map(DataDevice::Opfs)
-            } else {
-                OpfsChunkedDevice::open(&spec.data_dir(), DATA_BLOCK, blocks, DATA_CHUNK)
-                    .await
-                    .map(DataDevice::OpfsChunked)
+            let legacy = legacy_data_file(spec).await;
+            let open = || async {
+                if legacy {
+                    OpfsBlockDevice::open(&spec.data_path(), DATA_BLOCK, blocks, false)
+                        .await
+                        .map(DataDevice::Opfs)
+                } else {
+                    OpfsChunkedDevice::open(&spec.data_dir(), DATA_BLOCK, blocks, DATA_CHUNK)
+                        .await
+                        .map(DataDevice::OpfsChunked)
+                }
             };
+            let mut opened = open().await;
+            // A disk OPFS holds that fails to open: again, as above, then an error.
+            if opened.is_err() && auto {
+                let there = match in_opfs {
+                    Some(t) => t,
+                    None => opfs_data_disk(spec).await,
+                };
+                if there {
+                    for _ in 0..REFUSED_TRIES {
+                        if opened.is_ok() || storage_stalled().is_some() {
+                            break;
+                        }
+                        sleep_ms(REFUSED_RETRY_MS).await;
+                        opened = open().await;
+                    }
+                    if let Err(e) = opened {
+                        return Err(Error::Io(format!(
+                            "pod {:?}: its data disk is in OPFS but could not be opened ({e}): not opened, and nothing in it changed",
+                            spec.pod_id
+                        )));
+                    }
+                }
+            }
             match opened {
                 Ok(d) => d,
-                // Auto: OPFS passed the probe but still failed; fall back rather than fail.
-                Err(_) if spec.data_backend == DataBackend::Auto => idb().await?,
+                // Auto, OPFS without this pod's disk: it passed the probe but still failed; the
+                // disk in IndexedDB rather than failing.
+                Err(_) if auto => idb().await?,
                 Err(e) => return Err(e),
             }
         } else {
