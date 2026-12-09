@@ -4,9 +4,12 @@ on:
     branches: [main, develop]
   pull_request:
 
+# The jobs run on ubuntu-24.04, not ubuntu-latest: on the ubuntu-26.04 image that ubuntu-latest is moving to, apt
+# sees only packages.microsoft.com, so what they install is not found (erofs-utils here, Playwright's dependencies
+# in e2e.yml). Back to ubuntu-latest once Playwright supports 26.04.
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -23,7 +26,7 @@ jobs:
       - run: cargo build -p webpod-agent --release --target x86_64-unknown-linux-musl
 
   js:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -40,7 +43,7 @@ jobs:
 
   sdk-agent:
     # SDK <-> real webpod-agent round trips (packages/sdk/test/agent.test.js).
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # A failed round trip can leave an agent running and the test runner waiting for it.
     timeout-minutes: 30
     steps:

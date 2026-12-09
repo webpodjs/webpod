@@ -7,9 +7,12 @@ on:
     paths: ["engines/**", "crates/webpod-agent/**", "crates/webpod-agent-proto/**", ".github/workflows/engine.yml"]
   workflow_dispatch:
 
+# ubuntu-24.04, not ubuntu-latest: on the ubuntu-26.04 image that ubuntu-latest is moving to, apt sees only
+# packages.microsoft.com, and "playwright install --with-deps" finds none of its packages (gstreamer, libgtk-4-1,
+# fonts). Back to ubuntu-latest once Playwright supports 26.04.
 jobs:
   qemu-wasm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
