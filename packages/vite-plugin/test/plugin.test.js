@@ -335,6 +335,31 @@ describe("execution origin", () => {
     assert.match(js, /fs: \{ url: at\(urls\.fsWorker\), init, options: log \}/);
   });
 
+  test("bootPod({ executionOrigin }): the plugin's, another deploy's URL given at run time, or false", async () => {
+    // The module with a Pod.boot that answers its options, run where location is the app's.
+    let js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
+    js = js.replace(/^import \{ Pod, fsWorker, netWorker \} from .*$/m, "const Pod = { boot: async (o) => o, defaultPreviewRelay: 'relay' }; const fsWorker = () => 'fs'; const netWorker = () => 'net';");
+    globalThis.location = new URL(app.href);
+    try {
+      const { bootPod, urls } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+      // (the app on 127.0.0.1: its execution origin on localhost)
+      const own = await bootPod({ image: "base" });
+      const mine = `http://localhost:${Number(app.port) + 2}`;
+      assert.equal(own.executionOrigin, mine + "/sdk/exec-frame.html");
+      assert.equal(own.engine.fs.url, mine + "/fs-worker/worker.js");
+      const other = await bootPod({ image: "base", executionOrigin: "https://exec.example.test/webpod/v1/sdk/exec-frame.html" });
+      assert.equal(other.executionOrigin, "https://exec.example.test/webpod/v1/sdk/exec-frame.html");
+      assert.equal(other.engine.manifestUrl, "https://exec.example.test/webpod/v1/engine/engine-manifest.json");
+      assert.equal(other.engine.fs.url, "https://exec.example.test/webpod/v1/fs-worker/worker.js");
+      assert.equal(other.engine.fs.init.imageUrl, "https://exec.example.test/webpod/v1/images/base/root.erofs");
+      const page = await bootPod({ image: "base", executionOrigin: false });
+      assert.equal(page.executionOrigin, false);
+      assert.equal(page.engine.manifestUrl, urls.engineManifest);
+    } finally {
+      delete globalThis.location;
+    }
+  });
+
   test("a build writes it apart, for the configured app origins", async () => {
     const outDir = join(dir, "out-exec");
     const execDir = join(dir, "exec-out");
