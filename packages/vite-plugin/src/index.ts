@@ -544,8 +544,6 @@ function client(l: Layout): string {
 export const base = ${JSON.stringify(l.prefix)};
 /** URL of the execution origin's page (plugin option executionOrigin), or null: pods boot in this page. */
 export const executionOrigin = ${l.executionOrigin ? executionFrame(l) : "null"};
-/** Where the assets are for a pod in the execution origin (its root: sdk/, engine/, ...). */
-const execBase = executionOrigin && new URL("../", executionOrigin).href;
 export const urls = {
   engineManifest: ${l.mounts.some(([m]) => m === "engine/") ? 'base + "engine/engine-manifest.json"' : "null"},
   fsWorker: base + "fs-worker/worker.js",
@@ -611,8 +609,10 @@ export async function bootPod(options = {}) {
     onLog: options.onLog ?? ((level, text) => (level === "warn" || level === "error") && console.warn("[webpod]", text)),
   };
   // In the execution origin (unless options.executionOrigin is false) its own copies of the
-  // assets, the Workers passed as data.
-  const exec = options.executionOrigin === false ? null : execBase;
+  // assets, the Workers passed as data: the plugin's, or the one of the URL of an exec-frame.html given
+  // here (another deploy of the same files, chosen at run time).
+  const frame = typeof options.executionOrigin === "string" ? new URL(options.executionOrigin, location.href).href : executionOrigin;
+  const exec = options.executionOrigin === false ? null : frame && new URL("../", frame).href;
   const at = (url) => (exec ? exec + url.slice(base.length) : url);
   // Host processes: the plugin's Worker and tree, where the pod runs. In this page only when the
   // app says so (executionOrigin: false here or in the plugin's options): code npm installs would
@@ -652,7 +652,7 @@ export async function bootPod(options = {}) {
     const net = noNet ? undefined : exec ? { url: at(urls.netWorker), options: log } : netWorker(urls.netWorker, log);
     return Pod.boot({
       guest: false,
-      executionOrigin: exec ? executionOrigin : false,
+      executionOrigin: exec ? frame : false,
       persist: id,
       isolation: "require",
       network: options.network || undefined,
@@ -663,7 +663,7 @@ export async function bootPod(options = {}) {
   }
   if (exec) {
     return Pod.boot({
-      executionOrigin,
+      executionOrigin: frame,
       waitFor: options.waitFor,
       memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
       cpus: options.cpus,
