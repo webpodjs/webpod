@@ -1062,12 +1062,22 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 _ => {}
             }
         }
-        // Over a file (write-file-atomic: a temp file written, then renamed over the old one): the
-        // source's bytes made durable and its node logged first, as ext4's auto_da_alloc does, so
-        // that a state rebuilt from the log has its contents under the name, not the empty file it
-        // was until a sync. Best effort: the rename goes on.
-        if dst.is_some() && !src_dir && self.dirty.contains(&src) {
-            let _ = self.make_durable(src).await;
+        // The source's bytes made durable and its node logged first, a directory's files too: a
+        // state rebuilt from the log (a page gone at once, before the next sync) has the contents
+        // under the new name, not the empty or partial files their creation or an earlier sync
+        // logged. A file renamed over another (write-file-atomic), as ext4's auto_da_alloc does; a
+        // tree written in a temporary directory and renamed into place (wpm's packages), as
+        // data=ordered gives it. Best effort: the rename goes on.
+        let moved: Vec<Ino> = if src_dir {
+            let dirty = self.dirty.iter().copied();
+            dirty.filter(|&i| self.is_ancestor(src, i)).collect()
+        } else if self.dirty.contains(&src) {
+            vec![src]
+        } else {
+            Vec::new()
+        };
+        for ino in moved {
+            let _ = self.make_durable(ino).await;
         }
         let (opath, npath) = (self.entry_path(odir, oname), self.entry_path(ndir, nname));
         let now = self.now();
