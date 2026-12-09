@@ -198,6 +198,10 @@ async function run() {
     await removals(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "lostlog") {
+    await lostLog(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   const image = new Uint8Array(await (await fetch("/fixture/root.img")).arrayBuffer());
   if (only === "bigquota") {
     await bigQuota(image, await navigator.storage.getDirectory().then(() => true, () => false));
@@ -2095,23 +2099,24 @@ async function packs(opfs) {
   }
 }
 
-// A pack mostly garbage is compacted in the session, the one appended to too: A's files, then B's, go into
-// one pack; once A's are unlinked, B's move into a new one at the periodic syncs after (4 MiB at most at each), and
-// the old one goes once the log has them there. Until then a pack with a file left in it kept all its garbage: after a
-// guest's rm -rf of nuxt's node_modules, a 64 MiB pack whose last files were another project's.
 // The workspace's metadata log unreadable at an open (docs/design/workspace-fs.md, "A store whose log cannot be read"):
-// a packed store (version 2) whose guard files (meta.a, meta.b) read as nothing opens from its version 2 log, the guard
-// written again, with a warning; one with no log left at all is refused (EUCLEAN), its objects and packs as they were.
+// both files of a pair reading as nothing (removed, emptied, junk, or their first record failing its CRC). A packed
+// store (version 2) whose guard files (meta.a, meta.b) read so opens from its version 2 log, with a warning, every file
+// there, the guard written again. A store with files in it and no log that reads (version 1's pair so, or all four files
+// of a packed one) is refused (EUCLEAN), nothing in it made, changed or deleted, and opens with every file once its log
+// files are back; so is one whose files are all in its log, its log's bytes gone but not its size. 0.4.3-rc.2 and before
+// took each for a fresh store, deleting every object and pack in it. ?only=lostlog: this part.
 async function lostLog(opfs) {
   if (!opfs) return;
-  const pod = `e2e-lostlog-${Date.now()}`;
-  const start = async () => {
+  let pod;
+  const start = async (packs) => {
     const wk = startWorker();
-    const vol = await wk.request({ type: "init", podId: pod, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs: true } }, (m) => m.type === "volumes" || m.type === "error");
+    const vol = await wk.request({ type: "init", podId: pod, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs } }, (m) => m.type === "volumes" || m.type === "error");
     return { wk, vol };
   };
-  const stop = async (wk) => {
-    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  // (a refused init has nothing to stop)
+  const stop = async ({ wk, vol }) => {
+    if (vol.type === "volumes") await wk.request({ type: "stop" }, (m) => m.type === "stopped");
     wk.w.terminate();
   };
   const pageFs = (wk) => {
@@ -2119,77 +2124,136 @@ async function lostLog(opfs) {
     wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
     return createWorkspaceFs(port1, {});
   };
-  const storeDir = async (id) => (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(id);
-  const dir = () => storeDir(pod);
-  // Every entry in a store, a file with its size (a directory "<name>/").
-  const listing = async (d) => {
+  const dir = async () => (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(pod);
+  // Every entry in the store: a file with its size (meta.a, blobs/<n>, packs/<n>), a directory ("blobs/": 0).
+  const listing = async (d, at = "") => {
     const out = {};
-    const walk = async (h, at) => {
-      for await (const [k, e] of h.entries()) {
-        if (e.kind === "file") out[at + k] = (await e.getFile()).size;
-        else { out[at + k + "/"] = 0; await walk(e, at + k + "/"); }
-      }
-    };
-    await walk(d ?? (await dir()), "");
+    for await (const [k, h] of (d ?? (await dir())).entries()) {
+      if (h.kind === "file") out[at + k] = (await h.getFile()).size;
+      else Object.assign(out, { [`${at}${k}/`]: 0 }, await listing(h, `${at}${k}/`));
+    }
     return out;
   };
-  const same = (a, b) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
-  const big = "b".repeat(300000);
-  let { wk, vol } = await start();
-  let fs = pageFs(wk);
-  // (past 16 KiB, up to 256 KiB: packed at their close; past that an object)
-  for (let i = 0; i < 5; i++) await fs.writeFile(`/workspace/small${i}.txt`, `small ${i} `.repeat(4000));
-  await fs.writeFile("/workspace/big.txt", big);
-  await fs.sync();
-  await stop(wk);
-  const written = await listing();
-  // The guard files lost (written again by the next open, from version 2's log).
-  for (const f of ["meta.a", "meta.b"]) await (await dir()).removeEntry(f);
-  ({ wk, vol } = await start());
-  fs = pageFs(wk);
-  const back = vol.type === "volumes" && (await fs.readFile("/workspace/small3.txt", "utf8").catch((e) => e.code)) === "small 3 ".repeat(4000) && (await fs.readFile("/workspace/big.txt", "utf8").catch(() => "")) === big;
-  const warned = wk.logs.some((l) => /could not be read: opened from its version 2 log/.test(l.text ?? ""));
-  await stop(wk);
-  check("a packed store whose guard files read as nothing opens from its version 2 log, with a warning", back && warned && written["meta2.a"] > 0, { vol: vol.type, back, warned, written, logs: wk.logs.slice(-3) });
-  // No log left at all: refused, nothing made, changed or deleted (every name and size as it was).
-  for (const f of ["meta.a", "meta.b", "meta2.a", "meta2.b"]) await (await dir()).removeEntry(f).catch(() => {});
-  const before = await listing();
-  ({ wk, vol } = await start());
-  const after = await listing();
-  const kept = same(before, after) && Object.keys(before).some((k) => k.startsWith("packs/")) && Object.keys(before).some((k) => /^blobs\/\d/.test(k));
-  check("a store with files but no log that reads is refused (EUCLEAN), its directory as it was (no log file made again)", vol.type === "error" && /EUCLEAN: .*its metadata log cannot be read, but there is data in it/.test(vol.message) && kept, { vol, before, after });
-  wk.w.terminate();
-  // A store whose files are all in its log (small files: no object, no pack), its log's bytes gone but not its size.
-  if (typeof FileSystemFileHandle.prototype.createWritable !== "function") return;
-  const id = `${pod}-inline`;
-  const boot = async () => {
-    const w = startWorker();
-    return { wk: w, vol: await w.request({ type: "init", podId: id, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs: false } }, (m) => m.type === "volumes" || m.type === "error") };
+  const same = (x, y) => JSON.stringify(Object.entries(x).sort()) === JSON.stringify(Object.entries(y).sort());
+  const euclean = (vol) => vol.type === "error" && /EUCLEAN: .*its metadata log cannot be read, but there is data in it/.test(vol.message);
+  const bytes = async (name) => new Uint8Array(await (await (await (await dir()).getFileHandle(name)).getFile()).arrayBuffer());
+  const put = async (name, data) => {
+    const w = await (await (await dir()).getFileHandle(name, { create: true })).createWritable();
+    await w.write(data);
+    await w.close();
   };
-  ({ wk } = await boot());
-  fs = pageFs(wk);
-  for (let i = 0; i < 3; i++) await fs.writeFile(`/workspace/t${i}.txt`, `inline ${i}`);
-  await fs.sync();
-  await stop(wk);
-  const d2 = await storeDir(id);
-  const sizeOf = async (n) => (await (await d2.getFileHandle(n)).getFile()).size;
+  // How a log file comes to read as nothing.
+  const lose = {
+    removed: (n) => dir().then((d) => d.removeEntry(n)).catch(() => {}),
+    emptied: (n) => put(n, new Uint8Array(0)),
+    junk: (n) => put(n, Uint8Array.from({ length: 4096 }, (_, i) => (i * 2654435761) >>> 24)),
+    "a bad CRC": async (n) => {
+      const b = await bytes(n).catch(() => new Uint8Array(0));
+      // (the 32-byte header, then the first record's length and CRC)
+      if (b.length < 40) return;
+      b[36] ^= 0xff;
+      await put(n, b);
+    },
+  };
+  // Inline (in the log), past 16 KiB (in a pack, or with packs: false an object of its own) and past 256 KiB (an object).
+  const files = { "/workspace/d/inline.txt": "inline\n".repeat(100), "/workspace/big.txt": "b".repeat(300000) };
+  for (let i = 0; i < 5; i++) files[`/workspace/d/small${i}.txt`] = `small ${i} `.repeat(4000);
+  const write = async (wk) => {
+    const fs = pageFs(wk);
+    await fs.mkdir("/workspace/d");
+    for (const [p, s] of Object.entries(files)) await fs.writeFile(p, s);
+    await fs.sync();
+  };
+  // The files that do not read back as written.
+  const lost = async (wk) => {
+    const fs = pageFs(wk);
+    const out = [];
+    for (const [p, s] of Object.entries(files)) if ((await fs.readFile(p, "utf8").catch((e) => e.code)) !== s) out.push(p);
+    return out;
+  };
+  const warned = (wk) => wk.logs.some((l) => /could not be read: opened from its version 2 log/.test(l.text ?? ""));
+  // `names` lost one way (`how`): the open is refused and changes nothing in the store; with them put back it opens, every
+  // file there.
+  const refused = async (what, packs, names, how) => {
+    const saved = {};
+    for (const n of names) saved[n] = await bytes(n).catch(() => null);
+    for (const n of names) await lose[how](n);
+    const before = await listing();
+    const s = await start(packs);
+    const after = await listing();
+    await stop(s);
+    for (const [n, b] of Object.entries(saved)) if (b) await put(n, b);
+    const t = await start(packs);
+    const gone = t.vol.type === "volumes" ? await lost(t.wk) : null;
+    await stop(t);
+    const changed = Object.keys({ ...before, ...after }).filter((k) => before[k] !== after[k]);
+    check(`${what} read as nothing (${how}): refused (EUCLEAN), nothing in the store made, changed or deleted; every file there once they are back`,
+      Object.keys(before).some((k) => /^(blobs|packs)\/./.test(k)) && euclean(s.vol) && changed.length === 0 && gone?.length === 0,
+      { vol: s.vol, changed: Object.fromEntries(changed.map((k) => [k, [before[k], after[k]]])), gone, back: t.vol.type === "volumes" ? "" : t.vol, before });
+  };
+
+  // A new store with the files: packed (version 2: the small files in a pack, the big one an object), or version 1
+  // (packs: false: each file past 16 KiB an object of its own).
+  let made = 0;
+  const make = async (packs) => {
+    pod = `e2e-lostlog-${packs ? "v2" : "v1"}-${Date.now()}-${made++}`;
+    const s = await start(packs);
+    await write(s.wk);
+    await stop(s);
+    return listing();
+  };
+
+  for (const how of Object.keys(lose)) {
+    const written = await make(true);
+    const packed = written["meta2.a"] > 0 && Object.keys(written).some((k) => /^packs\/./.test(k));
+    for (const n of ["meta.a", "meta.b"]) await lose[how](n);
+    const s = await start(true);
+    const gone = s.vol.type === "volumes" ? await lost(s.wk) : null;
+    const said = warned(s.wk);
+    await stop(s);
+    // (the guard written again: the next open is a packed store's, as before)
+    const t = await start(true);
+    const again = t.vol.type === "volumes" ? await lost(t.wk) : null;
+    const saidAgain = warned(t.wk);
+    await stop(t);
+    check(`a packed store whose guard files (meta.a, meta.b) read as nothing (${how}) opens from its version 2 log, with a warning, every file there, the guard written again`,
+      packed && gone?.length === 0 && said && again?.length === 0 && !saidAgain,
+      { vol: s.vol.type === "volumes" ? "" : s.vol, gone, said, again, saidAgain, written, after: await listing() });
+  }
+  for (const how of Object.keys(lose)) {
+    await make(true);
+    await refused("a packed store whose four log files (meta.a, meta.b, meta2.a, meta2.b)", true, ["meta.a", "meta.b", "meta2.a", "meta2.b"], how);
+  }
+  for (const how of Object.keys(lose)) {
+    await make(false);
+    await refused("a version 1 store (packs: false) whose log files (meta.a, meta.b)", false, ["meta.a", "meta.b"], how);
+  }
+  // A store whose files are all in its log (small files: no object, no pack), its log's bytes gone but not its size:
+  // refused the same, and without its blobs/ too, nothing made in it.
+  if (typeof FileSystemFileHandle.prototype.createWritable !== "function") return;
+  pod = `e2e-lostlog-inline-${Date.now()}`;
+  let t = await start(false);
+  const tfs = pageFs(t.wk);
+  for (let i = 0; i < 3; i++) await tfs.writeFile(`/workspace/t${i}.txt`, `inline ${i}`);
+  await tfs.sync();
+  await stop(t);
+  const sizeOf = async (n) => (await (await (await dir()).getFileHandle(n)).getFile()).size;
   const active = (await sizeOf("meta.a")) > 0 ? "meta.a" : "meta.b";
   const size = await sizeOf(active);
-  const zero = await (await d2.getFileHandle(active)).createWritable({ keepExistingData: true });
+  const zero = await (await (await dir()).getFileHandle(active)).createWritable({ keepExistingData: true });
   await zero.write({ type: "write", position: 0, data: new Uint8Array(Math.min(size, 65536)) });
   await zero.close();
-  const zeroed = await listing(d2);
-  ({ wk, vol } = await boot());
-  const left = await listing(d2);
-  check("a store whose files are all in its log, its log's bytes gone but not its size, is refused (EUCLEAN), its directory as it was", vol.type === "error" && /EUCLEAN: .*its metadata log cannot be read, but there is data in it/.test(vol.message) && same(zeroed, left) && left[active] === size, { vol, active, size, zeroed, left });
-  wk.w.terminate();
-  // Its blobs/ gone too: refused the same, and not made again.
-  await d2.removeEntry("blobs", { recursive: true });
-  const bare = await listing(d2);
-  ({ wk, vol } = await boot());
-  const still = await listing(d2);
-  check("... and without its blobs/, refused the same, nothing made in it", vol.type === "error" && /EUCLEAN/.test(vol.message) && same(bare, still) && !("blobs/" in still), { vol, bare, still });
-  wk.w.terminate();
+  const zeroed = await listing();
+  t = await start(false);
+  const left = await listing();
+  await stop(t);
+  check("a store whose files are all in its log, its log's bytes gone but not its size, is refused (EUCLEAN), its directory as it was", euclean(t.vol) && same(zeroed, left) && left[active] === size, { vol: t.vol, active, size, zeroed, left });
+  await (await dir()).removeEntry("blobs", { recursive: true });
+  const bare = await listing();
+  t = await start(false);
+  const still = await listing();
+  await stop(t);
+  check("... and without its blobs/, refused the same, nothing made in it", euclean(t.vol) && same(bare, still) && !("blobs/" in still), { vol: t.vol, bare, still });
 }
 
 // Sync access handles refused for a while from the FS Worker's start (Safari under load, or while the page that held
@@ -2301,6 +2365,10 @@ async function closedLogHandles(opfs) {
     refused.join() === "EIO,EIO" && !names.includes("meta.a") && !names.includes("meta.b") && texts.length >= 1 && new Set(texts).size === texts.length, { refused, names, texts });
 }
 
+// A pack mostly garbage is compacted in the session, the one appended to too: A's files, then B's, go into
+// one pack; once A's are unlinked, B's move into a new one at the periodic syncs after (4 MiB at most at each), and
+// the old one goes once the log has them there. Until then a pack with a file left in it kept all its garbage: after a
+// guest's rm -rf of nuxt's node_modules, a 64 MiB pack whose last files were another project's.
 async function lastPack(opfs) {
   if (!opfs) return;
   const pod = `e2e-lastpack-${Date.now()}`;
