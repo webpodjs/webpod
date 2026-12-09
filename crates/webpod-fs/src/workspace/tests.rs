@@ -778,6 +778,21 @@ fn state(ws: &mut Flaky) -> Vec<String> {
 }
 
 #[test]
+fn a_change_refused_for_its_log_write_says_what_that_failed_with_once() {
+    let (mut ws, fail) = flaky();
+    fail.set(true);
+    for name in [&b"a"[..], b"b"] {
+        let r = block_on(ws.mkdir(ROOT_INO, name, 0o755, 0, 0));
+        assert!(matches!(r, Err(Errno::EIO)));
+    }
+    assert_eq!(ws.take_log_failures(), ["injected log failure"]);
+    assert!(ws.take_log_failures().is_empty());
+    fail.set(false);
+    block_on(ws.mkdir(ROOT_INO, b"a", 0o755, 0, 0)).unwrap();
+    assert!(ws.take_log_failures().is_empty());
+}
+
+#[test]
 fn an_operation_whose_log_record_fails_has_no_effect() {
     let (mut ws, fail) = flaky();
     let d = block_on(ws.mkdir(ROOT_INO, b"d", 0o755, 1000, 1000))
