@@ -64,6 +64,12 @@ declare module "virtual:webpod" {
     hostExec?: import("@webpodjs/sdk").HostExecOptions;
     /** Pod.boot's `tools`: launchers for these tool packages, downloaded on first use (default: the image's build.json `tools`). */
     tools?: import("@webpodjs/sdk").ToolLock[];
+    /**
+     * The execution origin: `false` boots the pod in this page (host processes too: only for code you trust); the
+     * URL of an `exec-frame.html` boots it in that deploy of the execution origin's files (the same version's, e.g.
+     * `"https://exec.example.net/webpod/v0.4.1/sdk/exec-frame.html"`), chosen at run time. Default: the plugin's.
+     */
+    executionOrigin?: false | string;
     /** Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on (`pod.ready.guest`). Default `"guest"`. */
     waitFor?: "host" | "guest";
   }
