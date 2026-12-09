@@ -864,3 +864,22 @@ fn small_files_with_objects_of_their_own_move_into_packs_a_step_at_a_time() {
         assert_eq!(read(&mut ws, "held"), open_data);
     }
 }
+
+#[test]
+fn only_an_open_that_finds_no_log_is_fresh() {
+    // A new store, then the same store opened again: empty (its root logged by the first open),
+    // with files, after a crash; at version 1 (packs off) and at version 2.
+    for mode in [PackMode::Off, PackMode::On] {
+        let mut ws = open(new_store(), mode);
+        assert!(ws.fresh());
+        ws = open(close(ws, true), mode);
+        assert!(!ws.fresh(), "an empty store opened again ({mode:?})");
+        three(&mut ws);
+        block_on(ws.sync()).unwrap();
+        for crash in [false, true] {
+            ws = open(close(ws, crash), mode);
+            assert!(!ws.fresh(), "{mode:?}, crash {crash}");
+        }
+        assert_eq!(ws.store_version(), if mode == PackMode::On { 2 } else { 1 });
+    }
+}

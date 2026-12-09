@@ -206,6 +206,7 @@ async function run() {
   check("volumes", vol.type === "volumes" && vol.devices.length === 3 && vol.devices[0].sizeBytes === image.length &&
     vol.devices[2].class === "9p" && vol.ephemeral.data === "" && ["", "no-opfs"].includes(vol.ephemeral.workspace), vol);
   check("a new pod's data disk is fresh", vol.dataFresh === true, vol);
+  check("a new pod: every store it opened from storage is new (fresh)", vol.ephemeral.fresh === true, vol.ephemeral);
 
   // The prefetch list (chunks 60, 61 of 64 KiB) is fetched in the background after init.
   const prefetched = 2 * 65536;
@@ -1005,6 +1006,7 @@ async function run() {
   c = (await exchange(r.dev(1), [blk(7, 0, 16, 4096)])).map(completion);
   check("data disk persists", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
   check("a written data disk is not fresh", vol.dataFresh === false, vol);
+  check("a pod opened again: its stores are not new", vol.ephemeral.fresh === false, vol.ephemeral);
   const ch = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]);
   const fs2 = createWorkspaceFs(ch.port1);
@@ -1052,7 +1054,7 @@ async function run() {
   wk.w.terminate();
 
   ({ wk, vol, r } = await boot(image, { restore: "s1" }));
-  check("boot with restore", vol.type === "volumes" && vol.dataFresh === false, vol);
+  check("boot with restore", vol.type === "volumes" && vol.dataFresh === false && vol.ephemeral.fresh === false, vol);
   c = (await exchange(r.dev(1), [blk(42, 0, 16, 4096), blk(45, 0, 8192, 4096)])).map(completion);
   check("data disk restored", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
   check("blocks written after the snapshot read as zeros", c[1].status === 0 && c[1].data.every((b) => b === 0));
@@ -1260,7 +1262,7 @@ async function run() {
       const podId = `eph-${eph === true ? "cache" : "nocache"}`;
       const ew = startWorker();
       const ev = await ew.request({ type: "init", podId, imageUrl: "/fixture/root.img", dataSize: hdr.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 }, shares: ["webpod-home"], ephemeral: eph }, (m) => m.type === "volumes" || m.type === "error");
-      check(`ephemeral pod (${podId}): in memory`, ev.type === "volumes" && ev.ephemeral.pod === true && ev.ephemeral.data === "memory" && ev.ephemeral.workspace === "memory", ev);
+      check(`ephemeral pod (${podId}): in memory`, ev.type === "volumes" && ev.ephemeral.pod === true && ev.ephemeral.data === "memory" && ev.ephemeral.workspace === "memory" && !("fresh" in ev.ephemeral), ev);
       const ei = await ew.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot", key: "ek" }, (m) => m.type === "boot-snapshot" || m.type === "error");
       const erst = await ew.request({ type: "restore", name: "boot", force: true }, (m) => m.type === "restored" || m.type === "error");
       const er = rings();
@@ -1724,6 +1726,8 @@ async function hostOnly(opfs) {
   const wk = startWorker();
   const vol = await wk.request({ type: "init", podId: "e2e-ho", imageUrl: null, workspace: { msize: 65536, localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] }, (m) => m.type === "volumes" || m.type === "error");
   check("host-only: init without an image lists the 9P devices only", vol.type === "volumes" && vol.devices.map((d) => d.id ?? d.serial).join() === "webpod-ws,webpod-home,webpod-tmp" && vol.ephemeral.data === "" && vol.dataFresh === false, vol);
+  // (its workspace alone tells: in memory without OPFS)
+  check("host-only: a new pod's workspace is new (fresh)", vol.ephemeral.fresh === (opfs ? true : undefined), vol.ephemeral);
   const r = rings();
   const disk = await wk.request({ type: "attach", serial: "webpod-data", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
   check("host-only: a disk cannot be attached", disk.type === "error" && /no disks/.test(disk.message), disk);
@@ -1767,6 +1771,7 @@ async function hostOnly(opfs) {
     again.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
     const back = await createWorkspaceFs(port1, {}).readFile("/workspace/a.txt", "utf8");
     check("host-only: its snapshot restores the workspace", v2.type === "volumes" && back === "ws", { v2, back });
+    check("host-only: a workspace opened again is not new", v2.ephemeral?.fresh === false, v2.ephemeral);
     await again.request({ type: "stop" }, (m) => m.type === "stopped");
     again.w.terminate();
     // A pod with disks refuses it unless forced.

@@ -682,6 +682,18 @@ impl WorkspaceFs {
             .unwrap_or(false)
     }
 
+    /// Whether its store had no log: a new one, made by this open (also an in-memory workspace's;
+    /// see `ephemeral`). Read right after the open: false while a request holds the workspace.
+    #[wasm_bindgen(getter)]
+    pub fn fresh(&self) -> bool {
+        self.inner
+            .ws
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.as_ref().map(|ws| ws.fresh()))
+            .unwrap_or(false)
+    }
+
     /// The store's format: 1, or 2 with packs (docs/design/workspace-packs.md); 0 while a request
     /// holds the workspace, or for another tab's.
     #[wasm_bindgen(getter, js_name = storeVersion)]
