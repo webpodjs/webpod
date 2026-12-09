@@ -190,6 +190,10 @@ async function run() {
     await quietCrash(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "renamedtree") {
+    await renamedTree(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "removals") {
     await removals(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -1506,6 +1510,7 @@ async function run() {
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
   await quietCrash(wsPersistent);
+  await renamedTree(wsPersistent);
   await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
 }
@@ -2316,6 +2321,65 @@ async function quietCrash(opfs) {
       if (!steps || !s2 || got.length) bad.push({ round, steps, s2, wrong: got.length, first: got.slice(0, 3) });
     }
     check(`a page gone at once ${after} ms after npm's files were written and closed: each one is there with its bytes (${packs ? "packs" : "objects"})`, bad.length === 0, { rounds, writeMs: timed, bad });
+  }
+}
+
+// A tree written in a temporary directory, then renamed into place (wpm installs a tool package so: pkgs/.tmp-<pid>,
+// then its name), by 9P as a host process writes (files created, written and closed, no fsync), the page gone at once
+// after the rename (its FS Worker terminated, before a sync): under the new name every file whole, inline, past 16 KiB
+// (an object, or packed) and past 256 KiB, with objects and with packs. The rename was logged at once and its files at
+// the next sync: they came back empty. ?only=renamedtree: this part.
+async function renamedTree(opfs) {
+  if (!opfs) return;
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const ok = (rep) => rep.every((m) => ecode(m) === 0);
+  let tag = 3000;
+  const T = () => (tag = ((tag + 1) & 0x3fff) + 3000);
+  const bytes = (name, n) => Uint8Array.from({ length: n }, (_, k) => (k * 7 + name.length * 3 + name.charCodeAt(0)) & 255);
+  const files = [["bin", "tool.wasm", 400000], ["lib", "a.js", 30000], ["lib", "b.js", 2000], ["share", "data.bin", 70000], ["", "package.json", 300]];
+  for (const packs of [false, true]) {
+    const pod = `e2e-renamed-${packs ? "packs" : "objects"}-${Date.now()}`;
+    const start = async () => {
+      const wk = startWorker();
+      const vol = await wk.request({ type: "init", podId: pod, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs } }, (m) => m.type === "volumes" || m.type === "error");
+      const r = rings();
+      const ready = await wk.request({ type: "attach", id: "webpod-ws", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+      const ws = r.dev(0);
+      const hello = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+      return { wk, ws, ok: vol.type === "volumes" && ready.type === "ready" && hello.map((m) => m[4]).join() === "101,105" };
+    };
+    let { wk, ws, ok: up } = await start();
+    let steps = up && ok(await exchange(ws, [p9(72, T(), u32(0), ".tmp-1", u32(0o755), u32(0))]));
+    for (const d of ["bin", "lib", "share"]) steps &&= ok(await exchange(ws, [p9(110, T(), u32(0), u32(60), u16(1), ".tmp-1"), p9(72, T(), u32(60), d, u32(0o755), u32(0)), p9(120, T(), u32(60))]));
+    for (const [d, name, size] of files) {
+      const data = bytes(name, size);
+      // walked to its directory, created there (O_RDWR | O_CREAT | O_TRUNC), written in 60000-byte requests, closed
+      const walk = d ? p9(110, T(), u32(0), u32(61), u16(2), ".tmp-1", d) : p9(110, T(), u32(0), u32(61), u16(1), ".tmp-1");
+      steps &&= ok(await exchange(ws, [walk, p9(14, T(), u32(61), name, u32(0o1102), u32(0o644), u32(0))]));
+      for (let off = 0; off < size; off += 60000) {
+        const chunk = data.subarray(off, Math.min(size, off + 60000));
+        steps &&= ok(await exchange(ws, [p9(118, T(), u32(61), u64(off), u32(chunk.length), chunk)]));
+      }
+      steps &&= ok(await exchange(ws, [p9(120, T(), u32(61))]));
+    }
+    steps &&= ok(await exchange(ws, [p9(74, T(), u32(0), ".tmp-1", u32(0), "pkg")]));
+    wk.w.terminate();
+    await sleep(50);
+    ({ wk } = await start());
+    const { port1, port2 } = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+    const fs = createWorkspaceFs(port1, {});
+    const bad = [];
+    for (const [d, name, size] of files) {
+      const p = `/workspace/pkg/${d ? d + "/" : ""}${name}`;
+      const got = await fs.readFile(p).catch((e) => e.code);
+      const want = bytes(name, size);
+      if (!(got instanceof Uint8Array) || got.length !== size || !got.every((x, i) => x === want[i])) bad.push({ p, size, got: got instanceof Uint8Array ? got.length : got });
+    }
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+    check(`a tree written in a temporary directory and renamed into place, the page gone at once: every file whole under its new name (${packs ? "packs" : "objects"})`, steps && bad.length === 0, { steps, bad });
   }
 }
 
