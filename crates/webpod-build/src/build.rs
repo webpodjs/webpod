@@ -310,6 +310,89 @@ fn extras(image_json: &[u8]) -> Vec<Extra> {
     ]
 }
 
+/// What the image's PATH holds (`build.json` `guestPath`): each absolute directory of `path` (once) -> the names in it,
+/// sorted (none when the image has no such directory), one reached through a symbolic link (a merged /usr's
+/// /bin -> usr/bin) listed as its target. The SDK routes a command with it while the guest is not up: a wpm launcher
+/// that no guest directory before it in PATH shadows runs on the host.
+pub fn path_listing<R: io::Read>(tar: R, path: &str) -> io::Result<Value> {
+    let mut children: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut links: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut ar = tar::Archive::new(tar);
+    for e in ar.entries()? {
+        let e = e?;
+        let raw = e.path_bytes();
+        let full = abs_path("/", &String::from_utf8_lossy(&raw));
+        if full == "/" {
+            continue;
+        }
+        // (its directories too: a tar need not have an entry of each)
+        let mut p = full.as_str();
+        while let Some(at) = p.rfind('/').filter(|_| p != "/") {
+            let (dir, name) = (if at == 0 { "/" } else { &p[..at] }, &p[at + 1..]);
+            let known = !children
+                .entry(dir.to_string())
+                .or_default()
+                .insert(name.to_string());
+            if known {
+                break;
+            }
+            p = dir;
+        }
+        if e.header().entry_type() == tar::EntryType::Symlink
+            && let Some(t) = e.link_name_bytes()
+        {
+            links.insert(full.clone(), String::from_utf8_lossy(&t).into_owned());
+        }
+    }
+    // A directory's real path: each component's links followed (at most 16).
+    let real = |d: &str| -> String {
+        let mut cur = "/".to_string();
+        let mut hops = 0;
+        for c in d.split('/').filter(|c| !c.is_empty()) {
+            let mut next = abs_path(&cur, c);
+            while let Some(t) = links.get(&next) {
+                hops += 1;
+                if hops > 16 {
+                    return next;
+                }
+                next = abs_path(&cur, t);
+            }
+            cur = next;
+        }
+        cur
+    };
+    let mut out = serde_json::Map::new();
+    for d in path.split(':').filter(|d| d.starts_with('/')) {
+        let d = abs_path("/", d);
+        if out.contains_key(&d) {
+            continue;
+        }
+        let names: Vec<&String> = children
+            .get(&real(&d))
+            .map(|s| s.iter().collect())
+            .unwrap_or_default();
+        out.insert(d, json!(names));
+    }
+    Ok(Value::Object(out))
+}
+
+/// `p` (absolute, or relative to the directory `dir`) without `.`, `..` and empty components.
+fn abs_path(dir: &str, p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let start = if p.starts_with('/') { "" } else { dir };
+    for c in start.split('/').chain(p.split('/')) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 /// "mkfs.erofs 1.7.1" from the tool's own output.
 fn mkfs_version(output: &[u8]) -> String {
     String::from_utf8_lossy(output)
@@ -427,6 +510,22 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
     drop(f);
     let manifest = write_manifest(&erofs, o.chunk_size)?;
     let packed = write_pack(&erofs, &manifest)?;
+    let path = cfg["env"].as_array().and_then(|env| {
+        env.iter()
+            .filter_map(|e| e.as_str()?.strip_prefix("PATH="))
+            .next_back()
+            .map(String::from)
+    });
+    let guest_path = match &path {
+        Some(p) => Some(
+            path_listing(
+                io::BufReader::new(File::open(&tar_path).map_err(err(&tar_path))?),
+                p,
+            )
+            .map_err(|e| format!("{}: {e}", tar_path.display()))?,
+        ),
+        None => None,
+    };
     if !o.keep_tar {
         fs::remove_file(&tar_path).map_err(err(&tar_path))?;
     }
@@ -453,6 +552,9 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
     let mut summary = summary;
     if !o.shares.is_empty() {
         summary["shares"] = json!(o.shares);
+    }
+    if let Some(g) = guest_path {
+        summary["guestPath"] = g;
     }
     if let Some(t) = o
         .tools
@@ -578,6 +680,52 @@ mod tests {
         assert!(got.iter().all(|g| g.1 == 0 && g.2 == 42));
         assert_eq!(dir_layer(&d, 42).unwrap(), layer, "deterministic");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn path_listing_names_each_directory_of_path() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, kind: tar::EntryType, link: Option<&str>| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(kind);
+            h.set_size(0);
+            h.set_mode(0o755);
+            if let Some(l) = link {
+                h.set_link_name(l).unwrap();
+            }
+            b.append_data(&mut h, path, io::empty()).unwrap();
+        };
+        add("./usr", tar::EntryType::Directory, None);
+        add("./usr/bin", tar::EntryType::Directory, None);
+        add("./usr/bin/git", tar::EntryType::Regular, None);
+        add(
+            "./usr/bin/awk",
+            tar::EntryType::Symlink,
+            Some("/bin/busybox"),
+        );
+        add("bin", tar::EntryType::Symlink, Some("usr/bin"));
+        add("usr/local/bin/node", tar::EntryType::Regular, None);
+        add("usr/local/bin/sub/x", tar::EntryType::Regular, None);
+        add("lib64", tar::EntryType::Symlink, Some("../../lib64"));
+        let tar = b.into_inner().unwrap();
+        let got = path_listing(
+            io::Cursor::new(tar),
+            "/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/bin:/bin/:relative:/usr/bin:/lib64",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            json!({
+                "/usr/local/sbin": [],
+                "/root/.webpod/bin": [],
+                "/usr/local/bin": ["node", "sub"],
+                "/usr/bin": ["awk", "git"],
+                "/bin": ["awk", "git"],
+                "/lib64": [],
+            })
+        );
+        assert_eq!(abs_path("/usr", "../x/./y"), "/x/y");
+        assert_eq!(abs_path("/a", "/b//c/"), "/b/c");
     }
 
     #[test]

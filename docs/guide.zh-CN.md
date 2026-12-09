@@ -120,7 +120,7 @@ const git = pod.exec("git", ["status"]); // 等 guest 就绪后在 guest 中运�
 await pod.ready.guest; // guest 已就绪：pod.guestState 为 "ready"
 ```
 
-guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以外的命令，以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
+guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以及 wpm 工具以外的命令，后者由镜像对其 `PATH` 的清单路由到宿主：见 [host-exec.zh-CN.md](host-exec.zh-CN.md) 的“客户机就绪之前”；以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
 
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
