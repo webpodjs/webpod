@@ -633,6 +633,8 @@ git 和 rg 剩下的 9P 流量主要是每打开一个文件一次往返，以�
 
 同时到来的对一个目录中各条目的 stat，如 rimraf 的 `fs.promises.rm(path, { recursive: true })` 所发出的（npm ci 就是这样删除已有的 node_modules 的，每个顶层条目的 stat 同时发出），每个 stat 只获取一次：对预取已经请求过、应答仍在途中的条目的 stat，不会再预取更多内容。之前它们每个都会重新获取后续条目：每个文件约 40 个 9P 请求，对一个 Angular 应用 node_modules 中的 16k 个文件就是一百万个请求，Chromium 中需要 128 秒（WebKit 和 Firefox 发出的请求一样多：见下面的用例）；现在是 10 万个请求、3.6 秒。用例 rm-concurrent-prefetch（960 个文件）原来发出 81,422 个请求，现在是 6,755 个。
 
+由缓存回答的 stat 不再等待途中的预取：它取走已经到达的回复就继续执行，其余回复由 FS Worker 同时处理。以前每个这样的 stat 都要等待目录预取所请求的全部回复，所以预取从不与程序自己的工作重叠。对预取已经请求过的条目的 stat，会等待那次预取，而不是自己再发一个请求。在 Chromium 中（落盘的 profile，5 次运行的中位数），对 TypeScript 的检出（69,831 个文件）执行 `git status` 用时 2.35 s，原为 2.7 s；从相差 500 个文件的分支 `git checkout` 回来用时 2.0 s，原为 2.3 s。
+
 ### 内存
 
 宿主进程在浏览器中占用的内存，供在手机和平板上设定 Pod 的上限时参考。在 iOS 和 iPadOS 上，应用页面、执行源的 frame 以及所有 Worker（引擎的、FS 与 net Worker、宿主进程）都在同一个 WebContent 进程中，共用标签页的内存上限；桌面版 Chromium 则把执行源（另一个站点）放在它自己的渲染进程中。
