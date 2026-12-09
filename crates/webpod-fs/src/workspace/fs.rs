@@ -667,7 +667,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// its node logged now rather than at the next sync, as ext4's auto_da_alloc does: the
     /// truncate was logged at once, so a state rebuilt from the log before that sync (a crash,
     /// another tab taking the workspace over) would have the file empty. Best effort: what fails
-    /// stays dirty for the next sync. New files keep the periodic sync (npm install's thousands).
+    /// stays dirty for the next sync. New files wait for a sync (npm install's thousands): the FS
+    /// Worker's of the closed files shortly after a burst of changes ([`Workspace::sync_closed`]).
     async fn replaced(&mut self, ino: Ino) {
         if self.truncated.remove(&ino) && self.dirty.contains(&ino) {
             let _ = self.make_durable(ino).await;
@@ -1320,11 +1321,32 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
 
     /// Makes everything durable, compacting the log when it has grown.
     pub async fn sync(&mut self) -> R<()> {
+        self.sync_files(false).await
+    }
+
+    /// [`Workspace::sync`] but for the files open now, which stay dirty for a later sync (at its
+    /// close a file goes into a pack, or a store holding a new file's bytes back makes its object:
+    /// flushing it now would make that object first): the FS Worker's sync shortly after a burst
+    /// of changes, so that a page gone at once (a crash, a killed browser) leaves the files
+    /// written and closed just before it as they were, not as their creation logged them, empty.
+    pub async fn sync_closed(&mut self) -> R<()> {
+        self.sync_files(true).await
+    }
+
+    async fn sync_files(&mut self, closed: bool) -> R<()> {
         // (truncated without an open: no close follows; the sync logs it)
         let nodes = &self.nodes;
         self.truncated
             .retain(|i| nodes.get(i).is_some_and(|n| n.pins > 0));
-        let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
+        let dirty: Vec<Ino> = if closed {
+            let (open, shut): (BTreeSet<Ino>, BTreeSet<Ino>) = std::mem::take(&mut self.dirty)
+                .into_iter()
+                .partition(|i| nodes.get(i).is_some_and(|n| n.pins > 0));
+            self.dirty = open;
+            shut.into_iter().collect()
+        } else {
+            std::mem::take(&mut self.dirty).into_iter().collect()
+        };
         // Packs first: the records point into them. A file whose contents cannot be made durable
         // (on a full origin, an object that could not be made) stays dirty, and so do those with
         // objects after it, not tried: the next sync logs them. The others' records are logged all
