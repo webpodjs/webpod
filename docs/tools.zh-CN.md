@@ -360,6 +360,7 @@ pandoc 3.14，由 GHC 的 WebAssembly 后端从其 tag 为 wasm32-wasi 构建，
   ```
 
 - **每个进程的开销**：轻量 WASI Worker 上的 wasm 程序约 4 MB，宿主 node 进程约 48 MB，另加程序自身的内存。每个工具的模块只编译一次（首次启动时 60 至 150 ms），并由页面中的进程共享。
+- **每次启动后包的第一次运行**：它的启动器先在宿主 node 上检查包的文件（见上文“wpm”）：git（解包后 4.6 MB）约多 0.5 s，pandoc（63 MB）约 1 s。之后的运行照旧在轻量 WASI Worker 上启动。
 
 ### Chromium 中的大量进程（0.2.5 及更早版本）
 

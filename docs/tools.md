@@ -360,6 +360,7 @@ In the guest (no host mode, or one of the cases above):
   ```
 
 - **What a process costs**: about 4 MB for a wasm program on the light WASI Worker, about 48 MB for a host node process, plus the program's own memory. Each tool's module is compiled once (60 to 150 ms on its first start) and shared by the page's processes.
+- **A package's first run at each boot**: its launcher checks the package's files first ("wpm", above), on host node: about 0.5 s more for git (4.6 MB unpacked), about 1 s for pandoc (63 MB). The runs after it start on the light WASI Worker as before.
 
 ### Many processes in Chromium (0.2.5 and earlier)
 
