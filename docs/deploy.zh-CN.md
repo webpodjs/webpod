@@ -231,13 +231,13 @@ const pod = await Pod.boot({
 
 | 路径 | 响应头 |
 |---|---|
-| 全部 | `Cross-Origin-Embedder-Policy: require-corp`、`Cross-Origin-Resource-Policy: cross-origin` |
+| 全部 | `Cross-Origin-Embedder-Policy: require-corp`、`Cross-Origin-Resource-Policy: cross-origin`、`Document-Isolation-Policy: isolate-and-require-corp` |
 | `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`（共享的执行源：`connect-src 'self' https:`，见下文） |
 | `fs-worker/*`、`net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
 | `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
 
-引擎的 Worker 需要 `'unsafe-eval'`：`engine-worker.js` 用 `new Function` 运行 emscripten 文件打包器的加载器（`webpod-guest-load.js`）。宿主进程的 Worker 也需要 `'unsafe-eval'`（node 的内置模块和 CommonJS 模块用 `new Function` 编译），并且不能连接任何地方：无论 npm 的代码如何使用，`connect-src 'none'` 都会阻止 `fetch`、`WebSocket`、`XMLHttpRequest` 和 `EventSource`（它们的套接字经过 net Worker，`node-lib.json` 来自 iframe 的页面；`blob:` 用于 ESM 加载器）。net Worker 必须保持 `connect-src` 开放：客户机的请求就是它的 `fetch()`。每个路径只设一个 CSP：第二个 CSP 只会进一步收紧第一个。应用的 iframe 由 SDK 设置 `allow="cross-origin-isolated"`；应用页面本身保持跨源隔离（只有在隔离的页面中，iframe 才能被隔离）。
+引擎的 Worker 需要 `'unsafe-eval'`：`engine-worker.js` 用 `new Function` 运行 emscripten 文件打包器的加载器（`webpod-guest-load.js`）。宿主进程的 Worker 也需要 `'unsafe-eval'`（node 的内置模块和 CommonJS 模块用 `new Function` 编译），并且不能连接任何地方：无论 npm 的代码如何使用，`connect-src 'none'` 都会阻止 `fetch`、`WebSocket`、`XMLHttpRequest` 和 `EventSource`（它们的套接字经过 net Worker，`node-lib.json` 来自 iframe 的页面；`blob:` 用于 ESM 加载器）。net Worker 必须保持 `connect-src` 开放：客户机的请求就是它的 `fetch()`。每个路径只设一个 CSP：第二个 CSP 只会进一步收紧第一个。应用的 iframe 由 SDK 设置 `allow="cross-origin-isolated"`。通过 COOP 和 COEP，iframe 只有在隔离的页面中才能被隔离，因此在 Firefox 和 Safari 中应用页面本身需保持跨源隔离。Chromium（Chrome 和 Edge 137 及以后）依据 iframe 自己的 `Document-Isolation-Policy` 隔离它，与所在页面无关：无论该页面是通过 `Document-Isolation-Policy` 而非 COOP 和 COEP 隔离的（嵌入在另一站点页面中的应用，无法发送 COOP），还是完全没有隔离；iframe 的 Worker 也随之隔离。不支持它的浏览器会忽略该响应头；在 COOP / COEP 页面下，COEP 和 CORP 仍使 iframe 保持隔离。
 
 使用 `@webpodjs/vite-plugin` 时，`executionOrigin: true` 在 `vite dev` 和 `vite preview` 下提供执行源（另一个回环名称上的端口 + 2：应用在 `localhost` 时为 `127.0.0.1`，属于另一个站点），`executionOrigin: { url, hosts }` 让 `vite build` 把它写到 `dist-exec/`，并附带一个 `_headers` 文件（Netlify、Cloudflare Pages）；之后 `bootPod()` 就在那里启动。它的 `hostExec` 选项在那里以上述 CSP 提供 @webpodjs/host-exec 的 Worker（以及 npm 只读树），并开启 `executionOrigin`（除非它为 `false`）；`bootPod({ hostExec: { node: true } })` 会填入它们的 URL。
 
