@@ -245,7 +245,7 @@ With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev`
 
 ### Storage in an execution origin
 
-The pods' storage (data disks, workspaces, snapshots, the pod CA) is the execution origin's, **partitioned by the embedding app's site**: the same pod embedded by another site starts empty; an app that moves to another domain loses its pods; clearing the app's site data clears them. Today's pods live in the app's own origin; for a single app nothing changes.
+The pods' storage (data disks, workspaces, snapshots, the pod CA) is the execution origin's, **partitioned by the embedding app's site**: the same pod embedded by another site starts empty; an app that moves to another domain loses its pods; clearing the app's site data clears them. Today's pods live in the app's own origin; for a single app nothing changes. `Pod.listStorage({ executionOrigin })` and `Pod.deleteStorage(id, { executionOrigin })` run in the frame, so they reach these pods; an execution origin deployed before 0.5 answers them `UNSUPPORTED`.
 
 **WebKit gives a cross-origin frame a tenth of the top-level origin's quota**: gigabytes on Safari and iOS, 100 MB in Playwright's WebKit on Linux. A storage-heavy pod (images, snapshots, a large data disk) on a small iPhone can hit it earlier than the app would. A full origin is `ENOSPC`, in the guest (`No space left on device`) and for `pod.fs`, not `EIO`, also while many small files are written (npm): the write or create that finds no room gets it at once, and the workspace goes on working (remove files and write again; the few files accepted just before are written at its next sync).
 

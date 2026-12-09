@@ -214,6 +214,18 @@ const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { r
 
 A snapshot is bound to the image it was taken on: a restore on another image is refused.
 
+### Listing and Deleting Pods
+
+A pod's storage stays in the browser until it is deleted. `Pod.listStorage` lists the pods that have storage (their ids, whether a tab has them now, and, with `sizes: true`, about how many bytes they hold). `Pod.deleteStorage` deletes one pod's storage: its data disk, workspace, home directory, snapshots and pod CA. The next boot with that id starts empty. It refuses (`EBUSY`) while the pod is in use, in this page or another tab, unless you pass `wait: true`. Dispose the pod first. For a pod that ran in an execution origin (`hostExec`), pass the same `executionOrigin` it was booted with:
+
+```ts
+import { Pod } from "@webpodjs/sdk";
+
+const pods = await Pod.listStorage({ sizes: true }); // [{ id: "my-workspace", inUse: false, bytes: 52428800 }, ...]
+await pod.dispose();
+await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspace", "webpod-ws/my-workspace", ...] }
+```
+
 See [docs/design/storage.md](design/storage.md) for quota management, workspace packs, and IndexedDB fallback behavior.
 
 ---

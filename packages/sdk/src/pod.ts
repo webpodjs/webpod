@@ -136,7 +136,8 @@ function randomId(): string {
 import { startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { bootRemote } from "./exec/client.js";
+import { bootRemote, deleteRemoteStorage, listRemoteStorage } from "./exec/client.js";
+import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
 import { VERSION } from "./version.js";
 import { podTools, type PodTools } from "./tools.js";
 
@@ -409,6 +410,27 @@ export class Pod {
   /** `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")` (`https://localhost`: a host TLS server's). */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     return fetchOverPort(this.#netSink(), input, init);
+  }
+
+  /**
+   * The pods that have storage in this origin (or, with `executionOrigin`, in that one's frame): their ids (the FS
+   * Worker's `init.podId`), whether a tab or worker has them now, and with `sizes` what their files hold.
+   */
+  static async listStorage(options: ListStorageOptions = {}): Promise<PodStorageInfo[]> {
+    const { executionOrigin, ...rest } = options;
+    return typeof executionOrigin === "string" ? listRemoteStorage(executionOrigin, rest) : listLocalStorage(rest);
+  }
+
+  /**
+   * Deletes what pod `podId` keeps in this origin (or in `executionOrigin`'s): its data disk, snapshot store (its
+   * imported boot snapshot too), workspace, home share and pod CA; the next boot of the id is a first boot. Fails
+   * with `EBUSY` while the pod is in use (booted in this page or another tab, or still closing) unless `wait`.
+   * Chunks shared by the origin's pods (snapshot chunks, RAM packs, the image cache) stay; the FS Worker's sweep
+   * removes those no pod refers to. Resolves to the stores it removed.
+   */
+  static async deleteStorage(podId: string, options: DeleteStorageOptions = {}): Promise<{ removed: string[] }> {
+    const { executionOrigin, ...rest } = options;
+    return typeof executionOrigin === "string" ? deleteRemoteStorage(executionOrigin, podId, rest) : deleteLocalStorage(podId, rest);
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
