@@ -286,13 +286,21 @@ const SYNC_RETRY_MAX_MS = 10000;
  * guest's requests. After a failure the next ones wait longer, 2 s, 4 s, 8 s, then 10 s, until one succeeds: on
  * a full origin each makes the object it could not make again, a whole file's createWritable in WebKit (webpod-home's,
  * a 64 MiB one, every second), ahead of the requests. A failure is logged when it changes, else once a minute,
- * and so is the first success after it.
+ * and so is the first success after it. So is, once a text, what a metadata log write a change was refused for
+ * (EIO) failed with: the request's errno alone does not say.
  */
 function periodicSync(name, store) {
   let busy = false, failure = { text: "", at: 0 }, wait = 0, next = 0;
+  const logFailures = new Set();
   return () => {
     const s = store();
-    if (!s || busy || performance.now() < next) return;
+    if (!s) return;
+    for (const t of s.takeLogFailures()) {
+      if (logFailures.has(t)) continue;
+      logFailures.add(t);
+      log("warn", `${name}: a metadata log write failed (${t}): the change was refused (EIO)`);
+    }
+    if (busy || performance.now() < next) return;
     busy = true;
     Promise.resolve().then(() => s.periodicSync()).then(
       () => {

@@ -682,6 +682,22 @@ impl WorkspaceFs {
             .unwrap_or(false)
     }
 
+    /// What the metadata log's writes failed with (`"<name>: <message>"`, not ENOSPC) for the
+    /// changes refused with EIO since the last call, each text once (the FS Worker logs them);
+    /// none while a request holds the workspace (they wait for the next call).
+    #[wasm_bindgen(js_name = takeLogFailures)]
+    pub fn take_log_failures(&self) -> Array {
+        self.inner
+            .ws
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut w| w.as_mut().map(|ws| ws.take_log_failures()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(JsValue::from)
+            .collect()
+    }
+
     /// The store's format: 1, or 2 with packs (docs/design/workspace-packs.md); 0 while a request
     /// holds the workspace, or for another tab's.
     #[wasm_bindgen(getter, js_name = storeVersion)]

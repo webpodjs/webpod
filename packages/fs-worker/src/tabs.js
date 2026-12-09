@@ -431,6 +431,8 @@ export class WorkspaceClient {
   sync = () => this.#call("sync", []);
   /** The FS Worker's sync of every second: nothing to do here, the holder's own timer syncs it. */
   periodicSync = () => Promise.resolve();
+  /** What the metadata log's writes failed with: the holder's FS Worker says. */
+  takeLogFailures = () => [];
   #held = () => Promise.reject(toError({ code: "EBUSY", errno: 16, message: "the workspace is held by another tab of this pod" }));
   snapshot = () => this.#held();
   snapshotWithSession = () => this.#held();
