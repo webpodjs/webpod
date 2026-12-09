@@ -247,3 +247,44 @@ test("a stat the cache answers takes only the replies already in; one of a name 
   assert.deepEqual([...walked].filter(([, k]) => k > 1), [], "a name walked twice");
   assert.equal(walked.size, names.length);
 });
+
+test("opens of a directory's files in readdir order: the next ones go ahead, each opened once; a change meanwhile is read as it is", { skip }, () => {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const serves = [0, 1].map((i) => session(() => Atomics.add(gens[1 - i], 0, 1), () => {}));
+  const lopens = new Map(), held = new Set(), walks = new Map();
+  // a's requests: its Tlopens by name (its walks' last names by fid), the fids it holds
+  const count = (msg) => {
+    const d = new DataView(msg.buffer, msg.byteOffset);
+    if (msg[4] === WALK) { const newfid = d.getUint32(11, true), k = d.getUint16(15, true); let at = 17, name = ""; for (let i = 0; i < k; i++) { const n = d.getUint16(at, true); name = td.decode(msg.subarray(at + 2, at + 2 + n)); at += 2 + n; } walks.set(newfid, name); }
+    if (msg[4] === 12) { const name = walks.get(d.getUint32(7, true)); lopens.set(name, (lopens.get(name) ?? 0) + 1); }
+    if (msg[4] === 120) held.delete(d.getUint32(7, true));
+    const r = serves[0](msg.slice()).slice();
+    if (msg[4] === WALK && r[4] === WALK + 1 && new DataView(r.buffer).getUint16(7, true) === d.getUint16(15, true)) held.add(d.getUint32(11, true));
+    return r;
+  };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  const opts = { prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), msize: 65536 };
+  const a = new P9Vfs({ ...opts, call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, gen: gens[0] });
+  const b = new P9Vfs({ ...opts, call: (msg) => serves[1](msg.slice()).slice(), gen: gens[1] });
+  const d = "/workspace/opens-ahead", names = Array.from({ length: 40 }, (_, i) => "f" + String(i).padStart(2, "0"));
+  b.mkdir(d);
+  b.mkdir(d + "/sub");
+  for (const n of names) write(b, d + "/" + n, "was " + n);
+  const listed = a.readdir(d).map((e) => e[0]);
+  const got = [];
+  for (const n of listed) {
+    if (n === "sub") continue;
+    // another client's change of the next file, this client's of the one after it, while their opens are on their way
+    if (n === "f10") write(a, d + "/f11", "now f11", O.WRONLY | 0o1000);
+    if (n === "f30") write(b, d + "/f31", "now f31");
+    a.stat(d + "/" + n, true);
+    got.push(read(a, d + "/" + n));
+  }
+  assert.deepEqual(got, names.map((n) => (n === "f11" ? "now f11" : n === "f31" ? "now f31" : "was " + n)));
+  assert.ok(a.cstats.opened >= 15, "opened ahead: " + a.cstats.opened);
+  // (those opened ahead before a change, this client's in the directory or another's, again after it)
+  assert.deepEqual([...lopens].filter(([n, k]) => k > 1 && n < "f10").map(([n]) => n), [], "opened twice");
+  a.drain();
+  // (but the directories' it caches)
+  assert.equal(held.size, a.dirs.size, "fids left held");
+});
