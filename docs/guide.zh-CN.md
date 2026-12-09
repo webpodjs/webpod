@@ -239,6 +239,24 @@ await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspac
 
 `pod.dispose({ deleteStorage: true })` 一次完成这两步：先 dispose 该 Pod，再在它运行的地方删除它的存储。
 
+### 浏览器清除的存储
+
+浏览器可能在应用没有要求的情况下清除 Pod 的存储。Safari 的跟踪防护会删除跨站执行源的存储，其中的每个 Pod，至多每小时一次（见 [docs/deploy.zh-CN.md](deploy.zh-CN.md) 的“执行源中的存储”），用户也可能清除某个站点的数据。此后 Pod 会以空的状态启动，如同新的 Pod。为了把这种情况与首次启动区分开，应用页面会在它自己的 localStorage 中记下它启动的每个 Pod 的存储所在的位置：执行源，或者页面自己的源。
+
+之后的某次启动如果发现 Pod 的所有存储都是新的，就会把 `pod.backend.storage.lost` 设为 `{ since, seen }`：这份存储最初被记下的时间，以及上一次启动找到它的时间（自 epoch 起的毫秒数）。它还会通过 `engine.onLog` 记录一条警告，没有 `engine.onLog` 时使用 `console.warn`。请告知用户，而不是只显示一个空项目：
+
+```ts
+import type { FsEphemeral } from "@webpodjs/sdk";
+
+const lost = (pod.backend as { storage?: FsEphemeral | null }).storage?.lost;
+if (lost) showNotice(`浏览器清除了这个项目的文件（上次打开于 ${new Date(lost.seen).toLocaleString()}）。`);
+```
+
+- 每次发现 Pod 的存储全部是新的启动，`pod.backend.storage.fresh` 都为 true，首次启动也是如此。只有发现存储已丢失的那一次启动会报告 `lost`，之后的启动都是正常启动。
+- 记录按 Pod 的 `persist` 名称保存，没有时按它的 id 保存。`Pod.deleteStorage` 和 `pod.dispose({ deleteStorage: true })` 会删除这条记录，因此下一次启动是首次启动。对于 `persist` 名称与 id 不同的 Pod，请把该名称作为 `caKey` 传给 `Pod.deleteStorage`。
+- 临时 Pod 从不被记录。
+- 清除应用自身站点的数据时，这些记录也会一起被清除，因此在页面中运行的 Pod 此时不会被报告。
+
 ### 临时 Pod
 
 用 `ephemeral: true` 启动的 Pod 不保留任何东西。它的数据盘、工作区和主目录都在内存中，Pod 被 dispose 或页面关闭后即消失。它不持有锁，所以即使 id 相同，每个标签页也会得到各自独立的 Pod，`Pod.listStorage` 也永远不会列出它。适合用于嵌入和一次性沙箱。镜像和启动快照的下载仍会进入源级共享缓存，因此同一镜像的下一个 Pod 启动更快；`ephemeral: { cache: false }` 会把这些也留在内存中，这样完全不会向浏览器存储写入任何内容。`maxBytes` 限制工作区和主目录各自最多能存放的数据量，超出后写入会以 `ENOSPC` 失败：

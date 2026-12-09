@@ -30,7 +30,9 @@ parentPort.on("message", async (msg) => {
     if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20, ...(msg.workspace.localPaths ? { localPaths: msg.workspace.localPaths } : {}) });
     const at = { "webpod-home": "/root", "webpod-tmp": "/tmp" };
     for (const id of msg.shares ?? []) devices.push({ class: "9p", id, msize: 1 << 20, mountPoint: at[id] });
-    post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs" }, dataFresh: workerData?.dataFresh === true && !msg.restore });
+    // (fresh: whether every store it opened from storage was new, as workerData says)
+    const fresh = workerData?.fresh === undefined ? {} : { fresh: workerData.fresh };
+    post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs", ...fresh }, dataFresh: workerData?.dataFresh === true && !msg.restore });
     post({ type: "log", level: "info", text: `fs init pod=${msg.podId}` });
     // A storage call that stopped answering after init.
     if (workerData?.stalled) post({ type: "storage-stalled", what: workerData.stalled, ms: 20000, advice: "clear the site's data" });

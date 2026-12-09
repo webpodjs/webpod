@@ -13,7 +13,7 @@
 // sh -c of a script of host-sh.js's subset, its runner (shell: the child has no fds but 0 to 2, which
 //         the runner's commands get)
 //   fs: { kind(path) -> "file" | "dir" | null (follows links, needs x for file), head(path, n) -> Uint8Array | null,
-//         text(path) -> string | null, realpath(path) -> string | null }
+//         text(path) -> string | null, realpath(path) -> string | null, size(path) -> number | null }
 //   wasm: has(name) for the wasm builds the page can run ("esbuild-wasip1@0.25.12")
 //   substitute: ({ pkg, version, bin }) -> { dir } | { reason }: an executable of substitutes.js's EXEC table, made
 //         available (fetched into the cache); its bin is then run as a host node script
@@ -186,6 +186,8 @@ export function wasiLauncher(text, real, { args, env, cwd }, fs) {
   const can = RUNNER_NEEDS[plan.abi];
   if (plan.error || plan.missing || plan.guest || !can) return null;
   if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
+  // (its package not checked at this boot, or its file changed size since: its runner checks it, first)
+  if (plan.check && plan.check.size !== fs.size?.(plan.file)) return null;
   const what = marker.command + " (" + plan.pkg.name + "@" + plan.pkg.version + ")";
   // (WEBPOD_WASIX_RUN: wpm's runner's, which asked for this route: not the program's)
   const { WEBPOD_WASIX_RUN: _, ...own } = env;
@@ -340,5 +342,6 @@ export function vfsRouteFs(vfs) {
     head: (p, n) => { try { return read(p, n); } catch { return null; } },
     text: (p) => { try { const st = vfs.stat(p, true); return dec.decode(read(p, st.size)); } catch { return null; } },
     realpath: (p) => { try { return vfs.realpath(p); } catch { return null; } },
+    size: (p) => { try { return vfs.stat(p, true).size; } catch { return null; } },
   };
 }

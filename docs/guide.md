@@ -239,6 +239,24 @@ await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspac
 
 `pod.dispose({ deleteStorage: true })` does both in one call: it disposes the pod, then deletes its storage where it ran.
 
+### Storage the Browser Cleared
+
+A browser may clear a pod's storage without the app asking. Safari's tracking prevention deletes a cross-site execution origin's storage, every pod in it, at most once an hour (see [docs/deploy.md](deploy.md), "Storage in an execution origin"), and a user may clear a site's data. The pod then boots empty, as a new one. To tell that apart from a first boot, the app's page notes in its own localStorage where each pod it boots has storage: the execution origin, or the page's own origin.
+
+A later boot that finds every store of the pod new sets `pod.backend.storage.lost` to `{ since, seen }`: when that storage was first seen, and when a boot last found it (ms since the epoch). It also logs a warning through `engine.onLog`, or `console.warn` without one. Tell the user, rather than showing an empty project:
+
+```ts
+import type { FsEphemeral } from "@webpodjs/sdk";
+
+const lost = (pod.backend as { storage?: FsEphemeral | null }).storage?.lost;
+if (lost) showNotice(`The browser cleared this project's files (last opened ${new Date(lost.seen).toLocaleString()}).`);
+```
+
+- `pod.backend.storage.fresh` is true at every boot that finds the pod's stores all new, its first boot included. Only the boot that finds the storage gone reports `lost`; the boots after it are normal ones.
+- The note is kept under the pod's `persist` name, or else its id. `Pod.deleteStorage` and `pod.dispose({ deleteStorage: true })` remove it, so the next boot is a first one. For a pod whose `persist` name is not its id, pass that name to `Pod.deleteStorage` as `caKey`.
+- An ephemeral pod is never noted.
+- Clearing the app's own site data clears the notes with it, so a pod that runs in the page is not reported then.
+
 ### Ephemeral Pods
 
 A pod booted with `ephemeral: true` keeps nothing. Its data disk, workspace and home directory are in memory, so they are gone when the pod is disposed or the page closes. It takes no locks, so each tab gets a pod of its own even with the same id, and `Pod.listStorage` never shows it. Use it for embeds and throwaway sandboxes. The image and boot snapshot downloads still go to the origin's shared caches, so the next pod of that image starts faster; `ephemeral: { cache: false }` keeps those in memory too, so nothing is written to the browser's storage at all. `maxBytes` caps what the workspace and the home directory may each hold; past it, writes fail with `ENOSPC`:
