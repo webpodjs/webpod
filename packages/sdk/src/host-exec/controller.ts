@@ -966,6 +966,8 @@ export class HostExecController implements HostExecSide {
     if (!route) return null;
     if (route.runner === "guest") {
       if (this._noGuest()) return refusedProcess(`${req.command}: ${route.reason} needs the guest; this pod has none (guest: false)`);
+      // (said in the log too, where an app that does not listen for fallback events sees it; WEBPOD_NODE=guest asked for it)
+      this.#log(route.reason === "WEBPOD_NODE=guest" ? "info" : "warn", `host-exec: ${req.command} runs in the guest: ${route.reason}`);
       this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }

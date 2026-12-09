@@ -873,7 +873,8 @@ test("stdin is a pipe: written data arrives, close is EOF", async () => {
 });
 
 test("routing: what the host cannot run goes to the guest with a fallback event", async () => {
-  const { pod } = await boot();
+  const logs = [];
+  const { pod } = await boot({ onLog: (level, text) => logs.push([level, text]) });
   const events = [];
   pod.hostExec.on("fallback", (e) => events.push(e));
   assert.equal(pod.spawn("node", ["--inspect", "x.js"]).runner, "guest");
@@ -884,6 +885,9 @@ test("routing: what the host cannot run goes to the guest with a fallback event"
   assert.equal(pod.spawn("echo", ["x"]).runner, "guest");
   assert.deepEqual(events.map((e) => e.reason), ["node option --inspect", "pty", "cwd outside /workspace", "WEBPOD_NODE=guest", "user"]);
   assert.ok(events.every((e) => e.pid === null && e.rerun === false));
+  // ... and in the log, with the reason (WEBPOD_NODE=guest, asked for, as info)
+  const said = logs.filter(([, t]) => / runs in the guest: /.test(t));
+  assert.deepEqual(said, [["warn", "host-exec: node runs in the guest: node option --inspect"], ["warn", "host-exec: node runs in the guest: pty"], ["warn", "host-exec: node runs in the guest: cwd outside /workspace"], ["info", "host-exec: node runs in the guest: WEBPOD_NODE=guest"], ["warn", "host-exec: node runs in the guest: user"]]);
   // runtime switch
   pod.hostExec.enabled = false;
   assert.equal(pod.spawn("node", js(["exit", 0])).runner, "guest");
