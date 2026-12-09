@@ -162,6 +162,9 @@ pub struct Workspace<C, L> {
     /// Files truncated to 0 while open (O_TRUNC, ftruncate), logged at their last close
     /// ([`Workspace::replaced`]).
     truncated: BTreeSet<Ino>,
+    /// The small files with objects of their own still to move into packs ([`Workspace::migrate_step`]),
+    /// the next last; `None` until the first step lists them.
+    migrating: Option<Vec<Ino>>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
     pub(crate) inline_bytes: u64,
@@ -486,6 +489,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             compact_off: false,
             dirty: BTreeSet::new(),
             truncated: BTreeSet::new(),
+            migrating: None,
             events: Vec::new(),
             opts,
             inline_bytes,
@@ -1521,6 +1525,75 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.compacting = None;
             self.pack_gone = true;
         }
+    }
+
+    /// A step of moving the small files that have objects of their own into packs, where packs are
+    /// on: a store written while they were off (Chromium's before 0.5) reads every such file through
+    /// an OPFS handle of its own, about 1 ms each in Chromium against a pack's few µs. Up to
+    /// `max_files` of them, and `max_bytes` of their contents (one file at least), siblings
+    /// together (a directory read in order reads its pack in order). Only closed files without
+    /// changes to log (an open one goes at its close, a dirty one at a later step). Each is a
+    /// [`Workspace::pack_file`]: logged at the next sync, its object removed after that. How many
+    /// went; 0 once none is left (or the origin has no room, or a move failed: not again in this
+    /// session).
+    pub async fn migrate_step(&mut self, max_files: usize, max_bytes: u64) -> R<usize> {
+        if !self.packing() {
+            return Ok(0);
+        }
+        let movable = |n: &Node| {
+            n.attr.kind == Kind::File
+                && n.inline.is_none()
+                && n.packed.is_none()
+                && n.pins == 0
+                && n.attr.nlink > 0
+                && (1..=PACK_MAX).contains(&n.attr.size)
+        };
+        if self.migrating.is_none() {
+            let mut todo: Vec<(Ino, &[u8], Ino)> = self
+                .nodes
+                .values()
+                .filter(|n| movable(n))
+                .map(|n| (n.parent, n.name.as_slice(), n.attr.ino))
+                .collect();
+            todo.sort_unstable();
+            self.migrating = Some(todo.into_iter().rev().map(|(_, _, ino)| ino).collect());
+        }
+        // Room for the step's extents, their objects going only after the next sync.
+        if !self
+            .content
+            .room_for(max_bytes.max(PACK_MAX).saturating_mul(2))
+            .await
+        {
+            return Ok(0);
+        }
+        let (mut moved, mut bytes) = (0, 0u64);
+        while moved < max_files {
+            let Some(&ino) = self.migrating.as_ref().and_then(|v| v.last()) else {
+                break;
+            };
+            let size = match self.nodes.get(&ino) {
+                Some(n)
+                    if movable(n) && !self.dirty.contains(&ino) && !self.stale.contains(&ino) =>
+                {
+                    n.attr.size
+                }
+                _ => {
+                    self.migrating.as_mut().expect("listed").pop();
+                    continue;
+                }
+            };
+            if moved > 0 && bytes + size > max_bytes {
+                break;
+            }
+            self.migrating.as_mut().expect("listed").pop();
+            if let Err(e) = self.pack_file(ino).await {
+                self.migrating = Some(Vec::new());
+                return Err(e);
+            }
+            moved += 1;
+            bytes += size;
+        }
+        Ok(moved)
     }
 
     /// `ino`'s extent `e` appended to the pack appended to (or a new one): where it is now.
