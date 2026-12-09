@@ -163,8 +163,10 @@ async function loadAssets(assets, mod, wasmModule) {
   };
   const changed = () => { timer ??= setTimeout(send, Math.max(0, PROGRESS_MS - (performance.now() - last))); };
   // Fails with what and where: a fetch that is refused, an HTTP error, a body cut short, a wasm that does not compile.
+  // At low priority: a pod's host processes (node-lib.json, npm's tree) and its workspace come first where they share
+  // the network (HTTP/2 and HTTP/3 send the higher priority's bytes first; the link stays busy either way).
   const download = (what, url, consume) => (async () => {
-    const res = await fetch(url, { credentials: "same-origin" });
+    const res = await fetch(url, { credentials: "same-origin", priority: "low" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     // Content-Length is the coded size when the response is coded (and the coding may be hidden from a cross-origin
     // page): a size only when the body has as many bytes, else unknown.

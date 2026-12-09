@@ -476,6 +476,7 @@ export class HostExecController implements HostExecSide {
   #burstTimer: ReturnType<typeof setTimeout> | null = null;
   #lastTake = -Infinity;
   #chunksAhead = false;
+  #bootFilesFetched = false;
   #chunksTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
@@ -724,8 +725,10 @@ export class HostExecController implements HostExecSide {
     if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
     // The fallback tables and the pod CA are the guest's: before it is up (a staged boot), host processes start with
     // none and the net Worker's CA, and get them once it is (#onGuest).
-    if (this.#guestBooting()) void this.#loadEarlyCa();
-    else {
+    if (this.#guestBooting()) {
+      this.#prefetchBootFiles();
+      void this.#loadEarlyCa();
+    } else {
       await this._reloadTables();
       this.#watchCa();
     }
@@ -1618,7 +1621,7 @@ export class HostExecController implements HostExecSide {
     this.#chunksTimer = setTimeout(() => {
       this.#chunksTimer = null;
       const fetchAll = () => {
-        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name).catch(() => {});
+        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name, "low").catch(() => {});
       };
       const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
       if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
@@ -1626,8 +1629,31 @@ export class HostExecController implements HostExecSide {
     }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
   }
 
+  /**
+   * A node Worker's own files (host-exec's dist/boot-files.json: worker.js and what it loads as it starts), fetched once
+   * at high priority while the guest boots, for the HTTP cache. The browser loads a Worker's scripts at low priority:
+   * behind the guest's downloads that began first (the engine, the boot snapshot, at low priority too), which the first
+   * Workers waited for (10 Mbit/s: the first host process 40 s after the boot, and a Worker's boot timed out). A
+   * host-exec without the list (older) is not fetched ahead.
+   */
+  #prefetchBootFiles(): void {
+    if (this.#bootFilesFetched || !this.#o.workerUrl) return;
+    this.#bootFilesFetched = true;
+    const get = (url: string) => fetch(url, { priority: "high" });
+    void (async () => {
+      const base = new URL(this.#o.workerUrl!, globalThis.location?.href);
+      const dir = new URL(".", base).href;
+      const r = await get(new URL("boot-files.json", base).href);
+      const files: unknown = r.ok ? await r.json() : [];
+      for (const f of Array.isArray(files) ? files : []) {
+        const url = typeof f === "string" ? new URL(f, base).href : "";
+        if (url.startsWith(dir)) get(url).then((x) => x.arrayBuffer(), () => {}).catch(() => {});
+      }
+    })().catch(() => {});
+  }
+
   /** An asset file next to the Worker: only HOST_ASSETS' names, never a URL of the process's. */
-  #asset(name: string): Promise<Uint8Array> {
+  #asset(name: string, priority: RequestPriority = "high"): Promise<Uint8Array> {
     if (!HOST_ASSETS.includes(name)) return Promise.reject(new Error("not an asset of host-exec's"));
     let p = this.#assets.get(name);
     if (!p) {
@@ -1636,7 +1662,7 @@ export class HostExecController implements HostExecSide {
         const url = new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
         let res: Response;
         try {
-          res = await fetch(url);
+          res = await fetch(url, { priority });
         } catch (e) {
           throw new Error(`${url}: ${(e as Error).message}`);
         }
@@ -2651,7 +2677,9 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
  * encoded one of) the body is read into one of that size as it comes: no second copy of a big tree meanwhile.
  */
 async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
-  const r = await fetch(url);
+  // Before the guest's downloads, which go at low priority (the engine, the image, the boot snapshot): host processes
+  // wait for these.
+  const r = await fetch(url, { priority: "high" });
   if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
   const length = Number(r.headers.get("content-length") ?? NaN);
   const encoded = (r.headers.get("content-encoding") ?? "identity") !== "identity";

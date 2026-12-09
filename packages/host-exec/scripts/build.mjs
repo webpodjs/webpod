@@ -272,6 +272,26 @@ for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, 
   writeFileSync(join(dist, "wpm-files.json"), JSON.stringify(files));
 }
 
+// 5c. dist/boot-files.json: the files a node Worker loads as it starts (worker.js, what it importScripts, the modules it
+// imports and theirs), which the SDK fetches ahead at high priority: the browser loads a Worker's scripts at low
+// priority, behind the guest's downloads where the pod has one.
+{
+  const worker = readFileSync(join(dist, "worker.js"), "utf8");
+  const scripts = [...(/importScripts\(([^)]*)\)/.exec(worker)?.[1].matchAll(/"\.\/([^"]+)"/g) ?? [])].map((m) => m[1]);
+  const modules = [...(/\[("\.\/abi\/index\.js"[^\]]*)\]\.map\(\(p\) => hostImport/.exec(worker)?.[1].matchAll(/"\.\/([^"]+)"/g) ?? [])].map((m) => m[1]);
+  if (!scripts.length || !modules.length) throw new Error("boot-files.json: worker.js's importScripts or its module list not found");
+  const files = new Set(["worker.js", ...scripts]);
+  const visit = (file) => {
+    if (files.has(file)) return;
+    files.add(file);
+    for (const m of readFileSync(join(dist, file), "utf8").matchAll(/^\s*(?:import|export)\b[^"';]*?["'](\.{1,2}\/[^"']+)["']/gm)) {
+      visit(join(file, "..", m[1]).replaceAll("\\", "/"));
+    }
+  };
+  for (const m of modules) visit(m);
+  writeFileSync(join(dist, "boot-files.json"), JSON.stringify([...files]) + "\n");
+}
+
 // 6. Licenses: Node's LICENSE as it is (lib/ and the deps above), and our notices.
 copyFileSync(join(src, "LICENSE"), join(dist, "LICENSE.node"));
 cpSync(join(here, "THIRD_PARTY_NOTICES.md"), join(dist, "THIRD_PARTY_NOTICES.md"));
