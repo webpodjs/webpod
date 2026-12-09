@@ -16,3 +16,7 @@
 - **为旧路径编写的响应头规则**（`/webpod/fs-worker/*`，以及执行源中的 `/sdk/*`、`/host-exec/*` 等）现在必须包含版本目录。`dist-exec/_headers` 已包含新规则。
   - 发布版本的 `fs-worker/`、`net-worker/` 和 `host-exec/` 可以永久缓存（`Cache-Control: public, max-age=31536000, immutable`），执行源的 `sdk/` 也可以。`vite preview` 会发送这个响应头，`dist-exec/_headers` 中也有它。
   - `engine/` 和 `images/` 请保持重新验证：它们是你自己的目录（[部署](deploy.zh-CN.md)，“`vite build` 的产物”）。
+
+## 更小的首次下载
+
+- **需要提供两个 gzip 副本**（首次打开约少下载 29 MB）：引擎的客户机包 `engine/webpod-guest.data.gz`（在 0.5 的引擎 dist 中，并列在其 `engine-manifest.json` 里），以及宿主进程使用的 npm 只读树 `host-exec/tree.bin.gz`（`vite build` 会把它写在 `hostExec.tree` 旁边；否则用 `gzip -9 -k tree.bin` 生成）。请按原样提供，不要带 `Content-Encoding`（[部署](deploy.zh-CN.md)，“响应头”）。没有它们时会直接获取文件本身，与 0.4 相同。
