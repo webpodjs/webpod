@@ -229,7 +229,7 @@ const pod = await Pod.boot({
 
 ### 托管执行源
 
-一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称；有意提供同站执行源的应用（让 pod 使用应用自身的存储，以避开浏览器对第三方 iframe 存储的限制，如 Safari 的配额）可设置 `Pod.allowSameSiteExecutionOrigin = true`：此时 pod 在那里运行的代码发出的请求会带上应用的 SameSite cookie，并且可以为应用的域名设置 cookie，SDK 会给出警告）。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
+一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称；有意提供同站执行源的应用（让 pod 使用应用自身的存储，以避开浏览器对第三方 iframe 存储的限制，如 Safari 的配额，以及 iOS 上只在浏览器会话内保留的存储，见下文）可设置 `Pod.allowSameSiteExecutionOrigin = true`：此时 pod 在那里运行的代码发出的请求会带上应用的 SameSite cookie，并且可以为应用的域名设置 cookie，SDK 会给出警告）。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
 
 | 路径 | 响应头 |
 |---|---|
@@ -248,6 +248,8 @@ const pod = await Pod.boot({
 ### 执行源中的存储
 
 pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。
+
+**在 iOS 和 iPadOS 上，跨站执行源的存储只在浏览器会话内有效**：那里的所有浏览器都基于 WebKit，浏览器结束时，WebKit 会清空该 iframe 的整个存储分区及其中的所有 pod，而应用自己的存储仍然保留（在 iPad 模拟器上结束 Safari 后：执行源中的 pod 都已消失，应用的 localStorage 和 IndexedDB 仍在）。这些 pod 之后会以空的状态启动，如同新的 pod。macOS 上的 Safari 退出时会保留它。默认执行源 `webpodexec.top` 对任何应用而言都是另一个站点。需要在那里持久保存的 pod，请使用同站执行源（`Pod.allowSameSiteExecutionOrigin`，见上文“托管执行源”），或者在应用页面中运行 pod（`executionOrigin: false`：仅用于你信任的代码，见上文“宿主进程”）。
 
 **WebKit 给跨源 iframe 的配额只有顶层源的十分之一**：在 Safari 和 iOS 上为若干 GB，在 Linux 上的 Playwright WebKit 中为 100 MB。在小容量 iPhone 上，存储量大的 pod（镜像、快照、大数据磁盘）可能比应用本身更早达到上限。源的存储满了会报 `ENOSPC`，无论在客户机中（`No space left on device`）还是对 `pod.fs`，而不是 `EIO`，在写入许多小文件时（npm）也是如此：找不到空间的那次写入或创建会立即得到它，工作区继续正常工作（删除文件后重新写入；在此之前刚被接受的少数文件会在下次同步时写入）。
 
