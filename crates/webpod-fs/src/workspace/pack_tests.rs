@@ -941,3 +941,46 @@ fn only_an_open_that_finds_no_log_is_fresh() {
         assert_eq!(ws.store_version(), if mode == PackMode::On { 2 } else { 1 });
     }
 }
+
+#[test]
+fn a_tree_written_in_a_temporary_directory_and_renamed_into_place_is_whole_after_a_page_gone_at_once()
+ {
+    // wpm's install: a package unpacked into pkgs/.tmp-<pid>, the directory renamed to its name;
+    // the page gone at once (what was logged stays, the files' sizes a sync would have logged do
+    // not) before a sync. A file renamed to a new name, the same.
+    for mode in [PackMode::Off, PackMode::On] {
+        let mut ws = open(new_store(), mode);
+        let tmp = block_on(ws.mkdir(ROOT_INO, b".tmp-1", 0o755, 0, 0))
+            .unwrap()
+            .ino;
+        let sub = block_on(ws.mkdir(tmp, b"bin", 0o755, 0, 0)).unwrap().ino;
+        let files = [
+            (tmp, "small", bytes(100, 1)),
+            (tmp, "medium", bytes(3 * INLINE_MAX as usize, 2)),
+            (sub, "big", bytes(PACK_MAX as usize + 1, 3)),
+        ];
+        for (dir, name, data) in &files {
+            let ino = block_on(ws.create(*dir, name.as_bytes(), Kind::File, 0o644, 0, 0, 0))
+                .unwrap()
+                .ino;
+            ws.pin(ino).unwrap();
+            block_on(ws.write(ino, 0, data)).unwrap();
+            block_on(ws.unpin(ino)).unwrap();
+        }
+        block_on(ws.rename(ROOT_INO, b".tmp-1", ROOT_INO, b"pkg")).unwrap();
+        let file = bytes(2 * INLINE_MAX as usize, 4);
+        put(&mut ws, "f.tmp", &file);
+        block_on(ws.rename(ROOT_INO, b"f.tmp", ROOT_INO, b"f")).unwrap();
+        let mut ws = open(close(ws, false), mode);
+        let pkg = ws.lookup(ROOT_INO, b"pkg").unwrap().ino;
+        let bin = ws.lookup(pkg, b"bin").unwrap().ino;
+        for (dir, name, data) in &files {
+            let at = if *dir == sub { bin } else { pkg };
+            let ino = ws.lookup(at, name.as_bytes()).unwrap().ino;
+            let mut buf = vec![0; ws.getattr(ino).unwrap().size as usize];
+            let n = block_on(ws.read(ino, 0, &mut buf)).unwrap();
+            assert_eq!(&buf[..n], &data[..], "{name} ({mode:?})");
+        }
+        assert_eq!(read(&mut ws, "f"), file, "{mode:?}");
+    }
+}
