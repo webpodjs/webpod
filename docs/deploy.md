@@ -32,12 +32,17 @@ Serve the assets over **HTTP/2 or HTTP/3** from a server that schedules response
 ```
 dist/index.html, dist/assets/... the app
 dist/webpod-sw.js preview service worker (pod.net.expose), scope: the app
-dist/webpod/engine/                   engine build (engine-manifest.json, .wasm, .data, ...)
-dist/webpod/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
-dist/webpod/images/<name>/ pod images, unless copy: { images: false }
+dist/webpod/v<version>/engine/        engine build (engine-manifest.json, .wasm, .data, ...)
+dist/webpod/v<version>/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
+dist/webpod/v<version>/host-exec/     host processes' Worker and npm's tree.bin (hostExec)
+dist/webpod/v<version>/images/<name>/ pod images, unless copy: { images: false }
 ```
 
 The service worker must stay at the app's root (its scope has to contain the page). `.wasm` must be served as `application/wasm` (streaming compilation).
+
+`<version>` is the version of the installed `@webpodjs/sdk`, as on webpodexec.top (`/webpod/v<version>/`), so each new version gets a new path.
+- **Cache for good**: `fs-worker/`, `net-worker/` and `host-exec/` of a release, which never change at that path (`Cache-Control: public, max-age=31536000, immutable`). `vite preview` sends this for installed packages at the SDK's version. npm's tree (`host-exec/tree.bin`) is fetched with its content hash in the URL (`?<hash>`), so the `host-exec/` rule is safe for it too.
+- **Revalidate**: the rest. `engine/` and `images/` are your own directories, which a new engine or image build changes under the same path; the HTML is revalidated as well.
 
 ## Images
 
@@ -229,7 +234,7 @@ With `node-fast`, add its host shares to `init` (`shares: ["webpod-home", "webpo
 
 ### Hosting it
 
-A static host on **another site** than the app (another registrable domain: not a subdomain, which shares the app's cookies and counts as same-site; the SDK refuses an execution origin on the app's site, and warns when it cannot tell, such as two names under `co.uk`). It serves the SDK's `dist/` (as `sdk/`, with `exec-frame.html`), the engine, the FS and net Workers and the images, host-exec's `dist/` as a whole (as `host-exec/`: besides `worker.js` and `host-node.js`, the files the frame fetches for its Workers, `node-lib.json`, the wasm builds and host-node.js's chunks `host-node-*.js`, which `host-node-chunks.json` lists; a missing chunk is a warning naming it and its URL, and the process that needed it falls back to the guest), and `sdk/webpod-exec.json` listing the app origins that may attach (`{ "hosts": ["https://app.example.com"] }`; the frame refuses others). Headers:
+A static host on **another site** than the app (another registrable domain: not a subdomain, which shares the app's cookies and counts as same-site; the SDK refuses an execution origin on the app's site, and warns when it cannot tell, such as two names under `co.uk`). Its files sit in one directory per version, `webpod/v<version>/` (webpodexec.top and the vite plugin's `dist-exec/`), and the paths below are relative to that directory. It serves the SDK's `dist/` (as `sdk/`, with `exec-frame.html`), the engine, the FS and net Workers and the images, host-exec's `dist/` as a whole (as `host-exec/`: besides `worker.js` and `host-node.js`, the files the frame fetches for its Workers, `node-lib.json`, the wasm builds and host-node.js's chunks `host-node-*.js`, which `host-node-chunks.json` lists; a missing chunk is a warning naming it and its URL, and the process that needed it falls back to the guest), and `sdk/webpod-exec.json` listing the app origins that may attach (`{ "hosts": ["https://app.example.com"] }`; the frame refuses others). Headers:
 
 | Path | Headers |
 |---|---|
@@ -239,9 +244,11 @@ A static host on **another site** than the app (another registrable domain: not 
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
 | `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
 
+A release's `sdk/`, `fs-worker/`, `net-worker/` and `host-exec/` never change under their version's directory, so they can be cached for good (`Cache-Control: public, max-age=31536000, immutable`), as webpodexec.top and the vite plugin's `_headers` do. The frame reads `sdk/webpod-exec.json` with `cache: "no-store"`.
+
 The engine's Worker needs `'unsafe-eval'`: `engine-worker.js` runs emscripten's file packager loader (`webpod-guest-load.js`) with `new Function`. Host process Workers need `'unsafe-eval'` too (node's builtins and CommonJS modules are compiled with `new Function`), and may not connect anywhere: `connect-src 'none'` blocks `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource` whatever npm's code does with them (their sockets go through the net Worker, `node-lib.json` comes from the frame's page; `blob:` for the ESM loader). The net Worker must keep `connect-src` open: the guest's requests are its `fetch()`. Give each path one CSP: a second one only narrows the first. The app's iframe gets `allow="cross-origin-isolated"` from the SDK. Through COOP and COEP a frame is isolated only in an isolated page, so in Firefox and Safari the app's page stays cross-origin isolated. Chromium (Chrome and Edge 137 and later) isolates the frame by its own `Document-Isolation-Policy`, whatever the page: one isolated by `Document-Isolation-Policy` rather than COOP and COEP (an app embedded in another site's page, which cannot send COOP), or one not isolated at all; the frame's Workers are isolated with it. Browsers without it ignore the header; COEP and CORP keep the frame isolated under a COOP / COEP page.
 
-With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev` and `vite preview` (port + 2 of the other loopback name: `127.0.0.1` for an app on `localhost`, another site), and `executionOrigin: { url, hosts }` makes `vite build` write it to `dist-exec/` with a `_headers` file (Netlify, Cloudflare Pages); `bootPod()` then boots there. Its `hostExec` option serves @webpodjs/host-exec's Worker (and npm's tree) there with the CSP above and turns `executionOrigin` on unless it is `false`; `bootPod({ hostExec: { node: true } })` fills in their URLs.
+With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev` and `vite preview` (port + 2 of the other loopback name: `127.0.0.1` for an app on `localhost`, another site), and `executionOrigin: { url, hosts }` makes `vite build` write it to `dist-exec/`, its files under `webpod/v<version>/`, with a `_headers` file (Netlify, Cloudflare Pages). `url` is where `dist-exec/` is hosted: `bootPod()` then boots in `<url>webpod/v<version>/sdk/exec-frame.html`. Its `hostExec` option serves @webpodjs/host-exec's Worker (and npm's tree) there with the CSP above and turns `executionOrigin` on unless it is `false`; `bootPod({ hostExec: { node: true } })` fills in their URLs.
 
 **A shared execution origin** (one domain for many apps, like a preview domain) may admit any app (`{ "hosts": ["*"] }`, `frame-ancestors *`): browsers partition an embedded frame's storage by the top-level site, so each app gets an empty, separate execution origin of its own. Its frame's page also gets `connect-src 'self' https:` (`executionHeaders(path, ["*"])` of the vite plugin), since the apps' own images and boot snapshots are elsewhere (with CORS and `Cross-Origin-Resource-Policy: cross-origin`); the frame's page runs only the SDK's own scripts (`script-src 'self'`).
 

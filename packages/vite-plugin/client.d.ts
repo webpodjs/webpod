@@ -3,7 +3,7 @@
 declare module "virtual:webpod" {
   import type { NetworkOptions, Pod } from "@webpodjs/sdk";
 
-  /** URL prefix of the assets, e.g. "/webpod/". */
+  /** URL prefix of the assets, in the installed SDK's version's directory (webpodexec.top's layout), e.g. "/webpod/v0.5.0/". */
   export const base: string;
   export const urls: {
     engineManifest: string;

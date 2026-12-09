@@ -1,0 +1,18 @@
+# Upgrading to 0.5
+
+[English](upgrade-0.5.md) | [简体中文](upgrade-0.5.zh-CN.md)
+
+This page covers what an app built on 0.4.x needs to change, or should know, when it moves to 0.5.0. The release notes list everything; this page is only the part that asks something of the app.
+
+## The Vite plugin's paths
+
+- **The assets are under the SDK's version**, as on webpodexec.top. They were at `<base>webpod/<name>/` and are now at `<base>webpod/v0.5.0/engine/`, `fs-worker/`, `net-worker/`, `host-exec/` and `images/<name>/`; a build has them under `dist/webpod/v0.5.0/`.
+  - `virtual:webpod`'s `base`, `urls` and `images` carry the new paths. If your code wrote paths itself (such as `"/webpod/fs-worker/worker.js"`), take them from `base` or `urls` instead.
+  - If you set the plugin's `path` to `"webpod/v<version>"` to get this layout, set it back to `"webpod"` or drop it.
+- **The execution origin's files are under `webpod/v0.5.0/` too**, in `dist-exec/` and under `vite dev` and `vite preview`. The frame is `webpod/v0.5.0/sdk/exec-frame.html`; it was `sdk/exec-frame.html` at the root.
+  - `executionOrigin.url` is still the place where `dist-exec/` is hosted.
+  - If you pointed `url` at webpodexec.top's version directory (`https://webpodexec.top/webpod/v0.4.2/`), give `https://webpodexec.top/` instead.
+  - `bootPod({ executionOrigin: "<URL of an exec-frame.html>" })` takes a copy of `dist-exec/` and webpodexec.top alike: both have the same layout.
+- **Header rules** written for the old paths (`/webpod/fs-worker/*`, and in the execution origin `/sdk/*`, `/host-exec/*` and so on) must include the version's directory now. `dist-exec/_headers` already has the new rules.
+  - A release's `fs-worker/`, `net-worker/` and `host-exec/` can be cached for good (`Cache-Control: public, max-age=31536000, immutable`), and so can the execution origin's `sdk/`. `vite preview` sends this header, and `dist-exec/_headers` has it.
+  - Keep `engine/` and `images/` revalidated: they are your own directories ([Deploying](deploy.md), "What `vite build` produces").
