@@ -1,7 +1,8 @@
 // Execution origin (BootOptions.executionOrigin): the static fixture server's files (engine, FS and
 // net Workers, images, the SDK with exec-frame.html) on another site than the static pages, as a
 // deployment would serve them (docs/deploy.md, "Execution origin"):
-//   - everything: COEP require-corp, CORP cross-origin (embedded by the app's isolated page);
+//   - everything: COEP require-corp, CORP cross-origin (embedded by the app's isolated page), and
+//     Document-Isolation-Policy isolate-and-require-corp (Chromium: isolated in any page, a DIP one too);
 //   - /sdk/exec-frame.html: CSP frame-ancestors <the static pages>, scripts and connections to
 //     this origin only, no eval;
 //   - Worker scripts: CSP with 'wasm-unsafe-eval' (wasm-bindgen, the engine's TB modules), no
@@ -32,7 +33,7 @@ export function createExecOriginHandler({ staticHandler, hosts }) {
     }
     const writeHead = res.writeHead.bind(res);
     res.writeHead = (status, headers = {}) => {
-      const h = { ...headers, 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cross-Origin-Resource-Policy': 'cross-origin' };
+      const h = { ...headers, 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cross-Origin-Resource-Policy': 'cross-origin', 'Document-Isolation-Policy': 'isolate-and-require-corp' };
       delete h['Cross-Origin-Opener-Policy'];
       if (path === '/sdk/exec-frame.html' || path === '/exec-security/probe.html') h['Content-Security-Policy'] = frameCsp;
       else if (path === '/exec-security/host-worker.js' || path.startsWith('/host-exec/')) h['Content-Security-Policy'] = hostCsp;

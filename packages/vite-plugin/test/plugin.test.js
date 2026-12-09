@@ -369,7 +369,7 @@ describe("execution origin", () => {
     assert.ok(!existsSync(join(execDir, "images/node/boot/ram.img")), "sparse boot image left out");
     assert.deepEqual(JSON.parse(readFileSync(join(execDir, "sdk/webpod-exec.json"), "utf8")), { hosts: ["https://app.example.test"] });
     const headers = readFileSync(join(execDir, "_headers"), "utf8");
-    assert.match(headers, /^\/\*\n  Cross-Origin-Embedder-Policy: require-corp\n  Cross-Origin-Resource-Policy: cross-origin\n/);
+    assert.match(headers, /^\/\*\n  Cross-Origin-Embedder-Policy: require-corp\n  Cross-Origin-Resource-Policy: cross-origin\n  Document-Isolation-Policy: isolate-and-require-corp\n/);
     assert.match(headers, /\n\/sdk\/exec-frame\.html\n  Content-Security-Policy: frame-ancestors https:\/\/app\.example\.test; default-src 'self'/);
     assert.match(headers, /\n\/engine\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'\n/);
     assert.match(headers, /\n\/fs-worker\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n/);
@@ -447,6 +447,12 @@ describe("host processes", () => {
     assert.match(executionHeaders("/sdk/exec-frame.html", ["https://app.example.test"])["Content-Security-Policy"], /connect-src 'self'$/);
     assert.equal(executionHeaders("/webpod/v1.2.3/host-exec/worker.js", ["*"])["Content-Security-Policy"], HOST_EXEC_CSP);
     assert.equal(executionHeaders("/webpod/v1.2.3/net-worker/worker.js", ["*"])["Content-Security-Policy"], "script-src 'self' 'wasm-unsafe-eval'");
+  });
+
+  test("every file of an execution origin isolates itself with Document-Isolation-Policy too (under a page isolated by DIP)", () => {
+    for (const p of ["/sdk/exec-frame.html", "/host-exec/worker.js", "/fs-worker/worker.js", "/images/base/root.erofs"]) {
+      assert.deepEqual(Object.entries(executionHeaders(p, ["*"])).filter(([k]) => k !== "Content-Security-Policy"), [["Cross-Origin-Embedder-Policy", "require-corp"], ["Cross-Origin-Resource-Policy", "cross-origin"], ["Document-Isolation-Policy", "isolate-and-require-corp"]], p);
+    }
   });
 
   test("executionOrigin: false runs them in the app's page", async () => {

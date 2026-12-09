@@ -274,7 +274,26 @@ test("execution origin: host-exec's files have the headers webpodexec.top gives 
   const { executionHeaders } = (await import(pluginDist.href)) as { executionHeaders: (path: string, hosts: string[]) => Record<string, string> };
   const want = executionHeaders('/webpod/v0.0.0/host-exec/worker.js', ['*']);
   const got = (await request.get(`${EXEC}/host-exec/package.json`)).headers();
-  for (const k of ['Content-Security-Policy', 'Cross-Origin-Embedder-Policy', 'Cross-Origin-Resource-Policy']) expect(got[k.toLowerCase()], k).toBe(want[k]);
+  for (const k of ['Content-Security-Policy', 'Cross-Origin-Embedder-Policy', 'Cross-Origin-Resource-Policy', 'Document-Isolation-Policy']) expect(got[k.toLowerCase()], k).toBe(want[k]);
+});
+
+// Document-Isolation-Policy (Chromium): the execution origin's frame is isolated by its own DIP header, under a page
+// isolated by DIP rather than COOP / COEP (an editor embedded in another site's page), and under a page not isolated at
+// all: a host-only pod there, a host node process with a SharedArrayBuffer, the workspace the page writes.
+const workersBuilt = ['../../fs-worker/dist/worker.js', '../../net-worker/dist/worker.js'].every((p) => existsSync(new URL(p, import.meta.url)));
+test('execution origin: isolated by Document-Isolation-Policy under a page that is not isolated by COOP / COEP (Chromium)', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', "Document-Isolation-Policy is Chromium's");
+  test.skip(!hostBuilt || !workersBuilt, 'packages/fs-worker, net-worker and host-exec are not built');
+  test.setTimeout(120_000);
+  for (const [mode, isolated] of [['dip', true], ['noiso', false]] as const) {
+    await page.goto(`/${mode}/exec-dip/index.html?exec=${encodeURIComponent(EXEC)}`);
+    const r = await page.evaluate(() => (window as unknown as { __execDip: Promise<Record<string, any>> }).__execDip);
+    expect(r.error, mode).toBeUndefined();
+    expect(r.page, mode).toEqual({ crossOriginIsolated: isolated, sab: isolated ? 'function' : 'undefined' });
+    expect(r.status, mode).toEqual({ node: 'on', runners: ['node'] });
+    expect(r.node, mode).toMatchObject({ code: 0, stdout: 'host linux 7\n' });
+    expect(r.cat, mode).toMatchObject({ code: 0, stdout: 'from the page' });
+  }
 });
 
 // WebKit gives a cross-origin frame a tenth of the top origin's quota (Playwright's WPE: 100 MB,
