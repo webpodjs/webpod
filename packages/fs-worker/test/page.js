@@ -186,6 +186,10 @@ async function run() {
     await crashNpm(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "quietcrash") {
+    await quietCrash(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "removals") {
     await removals(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -1497,6 +1501,7 @@ async function run() {
   await lastPack(wsPersistent);
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
+  await quietCrash(wsPersistent);
   await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
 }
@@ -2096,6 +2101,69 @@ async function lastPack(opfs) {
   check("packs: a pack mostly garbage, the one appended to, is compacted in the session: its files move into a new one, which new files go into, and it goes",
     ok && codes.every((c) => c === 0) && bad === -1 && Object.keys(before).length === 1 && one && total(last) < total(before) / 2,
     { before, after, last, bad, codes: codes.filter(Boolean), ...timings.lastPack });
+}
+
+// A page gone at once 250 ms after npm's last files were written and closed, before the FS Worker's first sync of
+// every second (1 s after its start): the sync of the closed files shortly after the changes stop logged them, and each
+// is there with its bytes after the reload. Before it such a file read back as its creation logged it, empty (a
+// pkill -9 of the browser: files written up to 0.8 s before). With objects (packs: false) and with packs.
+// ?only=quietcrash&rounds=<n>: more rounds; &after=<ms>: the page gone that long after the writes instead.
+async function quietCrash(opfs) {
+  if (!opfs) return;
+  const q = new URLSearchParams(location.search);
+  const rounds = Number(q.get("rounds") ?? 3), after = Number(q.get("after") ?? 250);
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  let tag = 1000;
+  const T = () => (tag = ((tag + 1) & 0x3fff) + 1000);
+  const bytes = (name, n) => Uint8Array.from({ length: n }, (_, k) => (k * 11 + name.length * 5 + name.charCodeAt(name.length - 1)) & 255);
+  // inline, past the inline limit (an object, or a pack), and larger
+  const size = (k) => [1500 + k * 100, 20000 + k * 300, 60000][k % 3];
+  for (const packs of [false, true]) {
+    const pod = `e2e-quietcrash-${packs ? "packs" : "objects"}-${Date.now()}`;
+    const start = async () => {
+      const wk = startWorker();
+      const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, packs } }, (m) => m.type === "volumes" || m.type === "error");
+      const r = rings();
+      const ready = await wk.request({ type: "attach", id: "webpod-ws", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+      const ws = r.dev(0);
+      const hello = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+      return { wk, ws, ok: vol.type === "volumes" && ready.type === "ready" && hello.map((m) => m[4]).join() === "101,105" };
+    };
+    const ok = (rep) => rep.every((m) => ecode(m) === 0);
+    const bad = [];
+    const timed = [];
+    for (let round = 0; round < rounds; round++) {
+      const dir = `r${round}`, names = Array.from({ length: 30 }, (_, k) => `f${k}.js`);
+      let { wk, ws, ok: s1 } = await start();
+      const t0 = performance.now();
+      let steps = s1 && ok(await exchange(ws, [p9(72, T(), u32(0), dir, u32(0o755), u32(0))]));
+      // each file walked to, created, written whole and closed, as npm extracts a package
+      for (const [k, name] of names.entries()) {
+        const data = bytes(name, size(k));
+        steps &&= ok(await exchange(ws, [p9(110, T(), u32(0), u32(41), u16(1), dir), p9(14, T(), u32(41), name, u32(0o1102), u32(0o644), u32(0)), p9(118, T(), u32(41), u64(0), u32(data.length), data), p9(120, T(), u32(41))]));
+      }
+      timed.push(Math.round(performance.now() - t0));
+      await sleep(after);
+      wk.w.terminate();
+      await sleep(50);
+      let s2;
+      ({ wk, ws, ok: s2 } = await start());
+      const got = [];
+      for (const [k, name] of names.entries()) {
+        const rep = await exchange(ws, [p9(110, T(), u32(0), u32(45), u16(2), dir, name), p9(24, T(), u32(45), u64(0x7ff)), p9(12, T(), u32(45), u32(0)), p9(116, T(), u32(45), u64(0), u32(65000)), p9(120, T(), u32(45))]);
+        const [ga, rd] = [rep[1], rep[3]];
+        const n = ga?.[4] === 25 ? Number(new DataView(ga.buffer, ga.byteOffset).getBigUint64(56, true)) : -1;
+        const data = rd?.[4] === 117 ? rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true)) : null;
+        const want = bytes(name, size(k));
+        if (n !== want.length || !data || data.length !== want.length || !data.every((x, j) => x === want[j])) got.push({ name, size: n, want: want.length });
+      }
+      await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+      wk.w.terminate();
+      if (!steps || !s2 || got.length) bad.push({ round, steps, s2, wrong: got.length, first: got.slice(0, 3) });
+    }
+    check(`a page gone at once ${after} ms after npm's files were written and closed: each one is there with its bytes (${packs ? "packs" : "objects"})`, bad.length === 0, { rounds, writeMs: timed, bad });
+  }
 }
 
 // A page that went at once in the middle of npm's work (an FS Worker terminated: its unlinked files' objects left as
