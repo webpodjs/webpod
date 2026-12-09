@@ -445,21 +445,30 @@ async function boot(m) {
   host.fdIn = (fd) => fdPipes.get(fd)?.sab ?? null;
   host.fdBlocked = (fd) => { const p = fdPipes.get(fd); return !!p && p.available() === 0 && !p.closed(); };
   host.readFd = (fd, buf) => fdPipes.get(fd)?.read(buf, true) ?? 0;
-  // cb once ready(): Atomics.waitAsync on a pipe's write word i, raced by a short poll (WebKit sometimes never settles a
+  // cb once ready(): Atomics.waitAsync on a pipe's write word i, raced by a poll (WebKit sometimes never settles a
   // waitAsync, notified or timed out). One wait and one poll at a time: a wake-up that finds it not ready starts again
   // only the one that is not pending. (Each wake-up starting both made them multiply while nothing came: a terminal's
-  // stdin that nobody typed into took the page's memory within a minute.)
+  // stdin that nobody typed into took the page's memory within a minute.) The poll backs off while the word stays as it
+  // was, from 2 ms to 20 (2 ms without waitAsync): a wait that ends soon ends at once, a long one costs a timer every
+  // 20 ms. With a poll of 20 ms from the start, Firefox in a page that had run many processes took 16 s instead of 11
+  // for 81 forks and their IPC: there a hop often waited for the poll.
   const whenWord = (i, ready, cb) => {
-    let done = false, waiting = false, polling = false;
+    let done = false, waiting = false, polling = false, delay = 2, seen = Atomics.load(i, 0);
     const check = () => {
       if (done) return;
       const w = Atomics.load(i, 0);
       if (ready()) { done = true; return cb(); }
+      if (w !== seen) { seen = w; delay = 2; }
       if (!waiting && Atomics.waitAsync) {
         const x = Atomics.waitAsync(i, 0, w, 1000);
         if (x.async) { waiting = true; x.value.then(() => { waiting = false; check(); }); }
       }
-      if (!polling) { polling = true; hostSetTimeout(() => { polling = false; check(); }, waiting ? 20 : 2); }
+      if (!polling) {
+        polling = true;
+        const ms = delay;
+        if (Atomics.waitAsync) delay = Math.min(2 * delay, 20);
+        hostSetTimeout(() => { polling = false; check(); }, ms);
+      }
     };
     check();
   };
