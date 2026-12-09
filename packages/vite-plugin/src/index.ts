@@ -255,7 +255,8 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
       .sort();
     if (variants.length) bootVariants[name] = variants;
   }
-  // build.json's shares: the 9P devices of the image's boot snapshot besides the workspace (webpod-home, webpod-tmp).
+  // build.json's shares: the 9P devices of the image's boot snapshot besides the workspace (webpod-home, webpod-tmp,
+  // webpod-trees).
   // build.json's tools: wpm's launchers for its pods (bootPod's tools).
   const shares: Record<string, string[]> = {}, tools: Record<string, unknown[]> = {};
   for (const [name, dir] of Object.entries(o.images ?? {})) {
