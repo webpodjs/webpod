@@ -61,6 +61,10 @@ __attribute__((export_name("on_signal_dfl"))) int on_signal_dfl(int sig) {
 
 static int wait_ret, wait_fd = -1;
 static int wr(int fd, const char *s);
+// After its "ready": a signal its parent sent then that came before the wait began (handled at that write's return,
+// on a loaded machine) leaves the wait nothing to end it, natively too. Said ("early", exit 3), for the parent to try
+// again; otherwise false.
+static int early(void) { return ngot ? (wr(1, "early\n"), 1) : 0; }
 // wait's and nap's: says so on stderr, puts a byte into the pipe a restarted read waits on, returns wait_ret.
 __attribute__((export_name("on_wait"))) int on_wait(int sig) {
   char m[16];
@@ -380,6 +384,7 @@ int main(int argc, char **argv) {
     wx_callback_signal("on_wait", 7);
     if (argc > 4) wx_proc_raise_interval(atoi(argv[4]), 100000000LL, 0);
     wr(1, "ready\n");
+    if (early()) return 3;
     int n = rd(r, buf, sizeof buf);
     printf("read %d got %d %d\n", n, ngot, ngot ? got[0] : 0);
     return 0;
@@ -389,6 +394,7 @@ int main(int argc, char **argv) {
     wx_callback_signal("on_wait", 7);
     if (argc > 3) wx_proc_raise_interval(atoi(argv[3]), 100000000LL, 0);
     wr(1, "ready\n");
+    if (early()) return 3;
     int e;
     if (!strcmp(argv[2], "thread")) e = wx_thread_sleep(20000000000LL);
     else {
