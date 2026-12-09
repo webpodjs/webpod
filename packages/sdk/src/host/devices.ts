@@ -497,6 +497,20 @@ export type FsVolume =
 export interface FsEphemeral {
   data: "" | "locked" | "memory" | "stalled";
   workspace: "" | "locked" | "no-opfs" | "shared" | "stalled";
+  /**
+   * Every store of the pod this tab opened from the origin's storage was new (its data disk never written, its workspace
+   * without a log): the pod's first boot in this origin, or its storage gone since (`lost`). false when one held data or
+   * another tab held it. Unset when none was opened from storage (in memory), and from FS Workers before 0.4.4.
+   */
+  fresh?: boolean;
+  /**
+   * The pod had storage in this origin, and this boot found none (`fresh`): the browser cleared it (Safari clears a
+   * cross-site execution origin's storage when it ends), or something deleted it without the SDK. The pod starts
+   * empty. When that storage was first seen and when a boot last found it (ms since the epoch), as the app's page
+   * remembers them (its localStorage; docs/design/storage.md, "Storage the browser cleared"). Set on the app's side
+   * of the pod only.
+   */
+  lost?: { since: number; seen: number };
 }
 
 export interface SnapshotInfo {
@@ -521,6 +535,8 @@ export interface FsSnapshots {
 
 export interface FsWorkerAttachment {
   readonly worker: DeviceWorker;
+  /** The pod id its init named (its storage's: `pod.backend.storage.lost`), null without one. */
+  readonly podId?: string | null;
   readonly snapshots: FsSnapshots;
   readonly blocks: BlockAttachment[];
   readonly shares: ShareAttachment[];
@@ -658,6 +674,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   }
   return {
     worker,
+    podId: typeof init.podId === "string" ? init.podId : null,
     blocks,
     shares,
     ephemeral,
