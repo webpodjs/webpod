@@ -150,7 +150,7 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 当页面不是跨源隔离的（或缺少 `SharedArrayBuffer` 或 Worker）、pod 没有工作区，或工作区保留了 `localPaths` 时，`status.node` 为 `"unavailable"` 并附带原因；此时一切都在客户机中运行。如果某个 pod 的工作区由另一个标签页持有（`shareTabs`：由那个标签页提供工作区，宿主会话也由它提供，不提供给其他标签页），在这个标签页中也是如此，直到那个标签页关闭、这个标签页接管工作区：这时 `status.node` 变为 `"on"`（`enabled` 恢复为之前设置的值），此后启动的进程在宿主上运行。`fallback` 事件表示一个本应在宿主上运行的进程改在客户机中运行：
 
-- **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--inspect*`、`--prof`、`--cpu-prof`、`--jitless` 等）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。
+- **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--inspect*`、`--prof`、`--cpu-prof`、`--jitless` 等）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。每一种也会记录到日志（`hostExec.onLog`，警告：`host-exec: node runs in the guest: <原因>`；主动要求的 `WEBPOD_NODE=guest` 记为 info）。其中 cwd 最容易被忽略：`pod.spawn("node", args, { cwd: "/" })` 运行的是客户机中的 node，其文件系统调用要慢几十倍（一个解压扩展 2383 个文件的脚本：在宿主上 1.2 秒，在客户机中 82 秒）。请把 cwd 设在 `/workspace` 或共享目录（`$HOME`、`/tmp`）中，并检查进程的 `runner`。
 - **在运行时**，当它做了宿主模式无法完成的事（没有 wasm 构建的原生插件、尚未实现的 API）：如果尚未产生任何可见效果（没有输出、文件修改、子进程或套接字），它就在客户机中从头重新运行，并重放 stdin（`rerun: true`）；否则它以退出码 70 结束，并在 stderr 上输出 `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)`（`rerun: false`）。
 
 **更多只读树**（应用自己给宿主进程用的文件，例如不在工作区中的服务端包）：`pod.hostExec.addTree(tree, { roots? })`，树的格式与 `tree.bin` 相同（`packages/host-exec/src/ro-tree.js`；可以用 `packages/host-exec/test/npm-tree.mjs` 生成）。树可以是 `ArrayBuffer`、`SharedArrayBuffer`，或者一个 URL，在 pod 运行的地方获取（使用执行源时在执行源中获取）。
