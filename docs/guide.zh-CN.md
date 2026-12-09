@@ -192,6 +192,15 @@ const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
 await importTar(other.fs, tar, "/workspace");
 ```
 
+要跟踪变更（例如编辑器的文件树、构建），可以用 `pod.fs.watch`，它按批调用监听函数。`/workspace` 和宿主共享目录（`/root`、`/tmp`）大约每 30 ms 最多送出一批，无论变更来自页面、客户机进程、宿主进程还是其他标签页。`exclude` 可以排除不需要的路径，例如依赖目录。其中的 glob 相对于被监视的路径，与 VS Code 的 `files.watcherExclude` 一致：
+
+```ts
+const watcher = await pod.fs.watch("/workspace", (events) => {
+  for (const { type, path } of events) console.log(type, path); // "create" | "modify" | "delete" | "overflow"
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
+await watcher.close();
+```
+
 ### 快照保存与恢复
 
 ```ts

@@ -1,5 +1,6 @@
 import { withAsyncIterator } from "./streams.js";
 import { WebPodError } from "./errors.js";
+import { excluder } from "./fs/glob.js";
 import { ProcessOutput } from "./output.js";
 import type {
   AgentRestart,
@@ -657,7 +658,23 @@ export class Pod {
       chmod: guard(fs.chmod),
       symlink: guard(fs.symlink),
       readlink: guard(fs.readlink),
-      watch: guard(fs.watch),
+      watch: async (path, listener, options) => {
+        check();
+        const exclude = options?.exclude;
+        if (exclude !== undefined && !(Array.isArray(exclude) && exclude.every((g) => typeof g === "string"))) {
+          throw new WebPodError("EINVAL", "watch: exclude must be an array of glob strings");
+        }
+        const excluded = excluder(path, exclude);
+        if (!excluded) return fs.watch(path, listener, options);
+        return fs.watch(
+          path,
+          (events) => {
+            const kept = events.filter((e) => !excluded(e.path));
+            if (kept.length) listener(kept);
+          },
+          options,
+        );
+      },
       ...(fs.sync ? { sync: guard(fs.sync) } : {}),
     };
   }

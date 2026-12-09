@@ -164,6 +164,21 @@ test("memory fs: links, rename, chmod, watch", async () => {
   assert.equal(n, 1);
 });
 
+test("pod.fs.watch: exclude leaves those changes out, and calls with nothing left", async () => {
+  const pod = await boot();
+  await pod.fs.mkdir("/w/node_modules/x", { recursive: true });
+  const calls = [];
+  const watcher = await pod.fs.watch("/w", (e) => calls.push(e.map((x) => `${x.type} ${x.path}`)), { recursive: true, exclude: ["**/node_modules/*/**"] });
+  await pod.fs.writeFile("/w/node_modules/x/index.js", "1");
+  await pod.fs.mkdir("/w/node_modules/y");
+  await pod.fs.writeFile("/w/a.js", "1");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(calls, [["create /w/a.js"]]);
+  await watcher.close();
+  await assert.rejects(pod.fs.watch("/w", () => {}, { exclude: "**/node_modules" }), { code: "EINVAL" });
+  await assert.rejects(pod.fs.watch("/w", () => {}, { exclude: [1] }), { code: "EINVAL" });
+});
+
 test("fs router: longest prefix wins, EXDEV across mounts", async () => {
   const [root, ws, deep] = [createMemoryBackend().fs, createMemoryBackend().fs, createMemoryBackend().fs];
   for (const fs of [root, ws, deep]) await fs.mkdir("/workspace/deep", { recursive: true });

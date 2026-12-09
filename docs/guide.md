@@ -192,6 +192,15 @@ const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
 await importTar(other.fs, tar, "/workspace");
 ```
 
+To follow changes (an editor's file tree, a build), `pod.fs.watch` calls a listener with batches of changes. `/workspace` and the host shares (`/root`, `/tmp`) deliver one batch every 30 ms or so at most, whoever made the changes (the page, guest or host processes, other tabs). `exclude` leaves out paths you don't need, such as dependency trees. Its globs are relative to the watched path, as in VS Code's `files.watcherExclude`:
+
+```ts
+const watcher = await pod.fs.watch("/workspace", (events) => {
+  for (const { type, path } of events) console.log(type, path); // "create" | "modify" | "delete" | "overflow"
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
+await watcher.close();
+```
+
 ### Snapshots
 
 ```ts

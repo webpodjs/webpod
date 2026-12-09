@@ -30,6 +30,13 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.home).toBe('h');
   expect(r.homeFromPage).toBe('h');
   expect(r.ready).toBe('UNSUPPORTED');
+  // A watcher gets a host process's changes in batches (a call per change before: 2000 and 800 of them), without the
+  // excluded ones.
+  expect(r.watch.created).toBe(1000);
+  expect(r.watch.excluded).toBe(0);
+  expect(r.watch.calls * 5, JSON.stringify(r.watch)).toBeLessThan(r.watch.events);
+  expect(r.watchHome.created).toBe(400);
+  expect(r.watchHome.calls * 5, JSON.stringify(r.watchHome)).toBeLessThan(r.watchHome.events);
   // Nothing of an engine or an image was fetched.
   const fetched = (r.resources as { name: string; bytes: number }[]).map((x) => x.name);
   // (host-exec's own chunks, fetched ahead once the page is idle, are no engine's: host-node-prisma-engine.js)

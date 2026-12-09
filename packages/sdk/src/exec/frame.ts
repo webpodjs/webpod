@@ -14,7 +14,7 @@
 import { Pod } from "../pod.js";
 import { WebPodError } from "../errors.js";
 import { deleteLocalStorage, listLocalStorage } from "../storage.js";
-import type { BackendProcess, BootOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
+import type { BackendProcess, BootOptions, FsWatchOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
@@ -212,7 +212,7 @@ function serve(port: MessagePort, appOrigin: string): void {
     "fs.sync": ([key]) => pod(key).fs.sync?.(),
     async "fs.watch"([key, path, options], ports) {
       const events = ports[0];
-      const w = await pod(key).fs.watch(String(path), (e) => events.postMessage(e), options as { recursive?: boolean } | undefined);
+      const w = await pod(key).fs.watch(String(path), (e) => events.postMessage(e), options as FsWatchOptions | undefined);
       const id = nextId++;
       watchers.set(id, {
         close: async () => {
