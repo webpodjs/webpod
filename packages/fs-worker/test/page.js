@@ -1512,6 +1512,7 @@ async function run() {
   await lostLog(wsPersistent);
   await refusedHandles(wsPersistent);
   await closedLogHandles(wsPersistent);
+  await idbThenOpfs(wsPersistent);
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
   await quietCrash(wsPersistent);
@@ -2238,6 +2239,52 @@ async function refusedHandles(opfs) {
   const idb = typeof indexedDB.databases === "function" && (await indexedDB.databases()).some((d) => d.name === `webpod-pod-${podId}`);
   check("sync access handles refused for good: init fails, saying the data disk is in OPFS (no fresh disk in IndexedDB)",
     vol.type === "error" && /its data disk is in OPFS, which refused its sync access handles/.test(vol.message) && !idb, { vol, ms, idb });
+}
+
+// A pod whose data disk and snapshots went to IndexedDB at a boot where OPFS refused its sync access handles finds
+// them at a later boot where OPFS works: not a blank disk in OPFS (which a boot snapshot would be restored into), nor
+// no snapshots. (Where the browser lists IndexedDB's databases.)
+async function idbThenOpfs(opfs) {
+  if (!opfs || typeof indexedDB.databases !== "function") return;
+  const podId = `e2e-idbfirst-${Date.now()}`;
+  const init = { type: "init", podId, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, localPaths: [], packs: false } };
+  const start = async (url) => {
+    const wk = startWorker(url);
+    return { wk, vol: await wk.request(init, (m) => m.type === "volumes" || m.type === "error") };
+  };
+  const attachData = async (wk) => {
+    const r = rings();
+    await wk.request({ type: "attach", serial: "webpod-data", ...r.dev(1) }, (m) => m.type === "ready" || m.type === "error");
+    return r;
+  };
+  const stop = async (wk) => {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+  };
+  const block = new Uint8Array(4096).fill(0x5d);
+  // OPFS refused the whole boot: the disk and the snapshots in IndexedDB.
+  let { wk, vol } = await start("/test/refuse-worker.js?refuseMs=600000");
+  const first = vol;
+  let r = await attachData(wk);
+  const wrote = (await exchange(r.dev(1), [blk(1, 1, 64, 4096, block)])).map(completion)[0];
+  const snap = await wk.request({ type: "snapshot", name: "in-idb" }, (m) => m.type === "snapshot" || m.type === "error");
+  await stop(wk);
+  const dbs = (await indexedDB.databases()).map((d) => d.name);
+  // OPFS works now.
+  ({ wk, vol } = await start());
+  r = await attachData(wk);
+  const back = (await exchange(r.dev(1), [blk(2, 0, 64, 4096)])).map(completion)[0];
+  const list = await wk.request({ type: "snapshots" }, (m) => m.type === "snapshots" || m.type === "error");
+  await stop(wk);
+  let opfsDisk = false;
+  try {
+    const d = await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-pods")).getDirectoryHandle(podId)).getDirectoryHandle("data");
+    for await (const _ of d.keys()) opfsDisk = true;
+  } catch {}
+  check("a pod whose data disk and snapshots went to IndexedDB (OPFS refused) finds them once OPFS works, not a blank disk in OPFS",
+    first.type === "volumes" && wrote?.status === 0 && snap.type === "snapshot" && dbs.includes(`webpod-pod-${podId}`) && dbs.includes(`webpod-snapshots-${podId}`) &&
+    vol.type === "volumes" && vol.dataFresh === false && back?.status === 0 && back.data.every((b) => b === 0x5d) &&
+    list.list?.some((s) => s.name === "in-idb") && !opfsDisk, { first, snap: snap.type === "error" ? snap.message : snap.type, dbs: dbs.filter((n) => n.includes(podId)), vol, back: back?.status, list: list.list, opfsDisk });
 }
 
 // The metadata logs' sync access handles closed under the FS Worker (as WebKit closes a handle it invalidates): the
