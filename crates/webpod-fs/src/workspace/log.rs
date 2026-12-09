@@ -56,6 +56,10 @@ pub trait LogFile {
     async fn cut(&mut self, len: u64, _upto: u64) -> Result<()> {
         self.truncate(len).await
     }
+    /// Its size: its records and what follows them (room kept, zeros included).
+    async fn size(&mut self) -> Result<u64> {
+        Ok(self.read_all().await?.len() as u64)
+    }
 }
 
 /// In-memory log file. `durable` is what survives a simulated crash: data is copied there on
@@ -122,6 +126,8 @@ pub(crate) struct LogPair<L> {
     guarded: bool,
     /// After a compaction failed, the length the log is to reach before one is tried again.
     compact_after: u64,
+    /// No log was read, but a file of the pair has bytes (any, zeros too): not a fresh pair.
+    unreadable: bool,
 }
 
 impl<L: LogFile> LogPair<L> {
@@ -133,8 +139,10 @@ impl<L: LogFile> LogPair<L> {
     /// error.
     pub async fn open(mut files: [L; 2]) -> Result<(Self, Vec<Vec<Op>>)> {
         let mut best: Option<(usize, Parsed)> = None;
+        let mut sized = false;
         for (i, f) in files.iter_mut().enumerate() {
             let data = f.read_all().await?;
+            sized |= !data.is_empty() || f.size().await? > 0;
             match parse(&data) {
                 Parse::Missing => {}
                 Parse::Unsupported(why) => return Err(Error::Io(why)),
@@ -166,6 +174,7 @@ impl<L: LogFile> LogPair<L> {
                     features: p.features,
                     guarded,
                     compact_after: 0,
+                    unreadable: false,
                 };
                 Ok((log, p.txns))
             }
@@ -181,6 +190,7 @@ impl<L: LogFile> LogPair<L> {
                     features: 0,
                     guarded: false,
                     compact_after: 0,
+                    unreadable: sized,
                 },
                 Vec::new(),
             )),
@@ -219,6 +229,7 @@ impl<L: LogFile> LogPair<L> {
             features,
             guarded: false,
             compact_after: 0,
+            unreadable: false,
         }
     }
 
@@ -230,6 +241,11 @@ impl<L: LogFile> LogPair<L> {
     /// Whether the pair holds the guard ([`guard`]).
     pub fn guarded(&self) -> bool {
         self.guarded
+    }
+
+    /// Whether no log was read but a file of the pair has bytes: something was there, not a fresh pair.
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
     }
 
     pub fn version(&self) -> u32 {

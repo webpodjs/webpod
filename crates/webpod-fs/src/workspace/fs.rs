@@ -380,7 +380,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             // record): a fresh store only if nothing else is in it. Version 2's pair holding a log
             // means version 1's guard was lost (a short read, a crash between a truncate and its
             // write): the store opens from version 2, the guard written again. Contents with no
-            // log at all are not taken for garbage: the store is refused as it is.
+            // log at all are not taken for garbage, nor is a log file with bytes but no log that
+            // reads (all of a store's files may be inline in its log): the store is refused as it
+            // is.
+            let mut unreadable = log.unreadable();
             if let Some(v2) = alt.take() {
                 let (log2, txns2) = LogPair::open(v2).await?;
                 if !txns2.is_empty() && log2.version() == V2 {
@@ -398,11 +401,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                     (log, txns) = (log2, txns2);
                     recovered = true;
                 } else {
+                    unreadable |= log2.unreadable();
                     alt = Some(log2.into_files());
                 }
             }
             if txns.is_empty()
-                && (!content.list().await?.is_empty() || !content.pack_list().await?.is_empty())
+                && (unreadable
+                    || !content.list().await?.is_empty()
+                    || !content.pack_list().await?.is_empty())
             {
                 return Err(Errno::EUCLEAN);
             }
@@ -478,6 +484,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 None => {}
             }
         }
+        // The store opens (a refusal above left it as it was): what its contents need is made.
+        content.prepare().await?;
         // Orphans: inodes unlinked while open when the crash happened (or the dump was taken).
         let orphans: Vec<Ino> = nodes
             .values()
