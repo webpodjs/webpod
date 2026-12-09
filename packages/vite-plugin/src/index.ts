@@ -314,13 +314,19 @@ export const HOST_EXEC_CSP = "default-src 'self'; script-src 'self' blob: 'unsaf
 
 /**
  * Headers of an execution origin's files (docs/deploy.md, "Execution origin"): embedded by the
- * app's isolated page; the frame's page loads and connects to this origin only and evaluates
- * nothing (a shared one, hosts ["*"], also connects to https: for the apps' own images); Workers
- * compile wasm; the engine's Worker also evaluates its file packager's loader; host process
- * Workers send no requests (HOST_EXEC_CSP).
+ * app's isolated page (COEP and CORP), or isolated by its own Document-Isolation-Policy where the
+ * browser has it (Chromium: under a page isolated by DIP rather than COOP / COEP too); the frame's
+ * page loads and connects to this origin only and evaluates nothing (a shared one, hosts ["*"],
+ * also connects to https: for the apps' own images); Workers compile wasm; the engine's Worker
+ * also evaluates its file packager's loader; host process Workers send no requests
+ * (HOST_EXEC_CSP).
  */
 export function executionHeaders(path: string, hosts: string[]): Record<string, string> {
-  const h: Record<string, string> = { "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "cross-origin" };
+  const h: Record<string, string> = {
+    "Cross-Origin-Embedder-Policy": "require-corp",
+    "Cross-Origin-Resource-Policy": "cross-origin",
+    "Document-Isolation-Policy": "isolate-and-require-corp",
+  };
   if (path.endsWith("/exec-frame.html")) {
     // A shared execution origin (any app) loads the apps' own images and boot snapshots (with
     // CORS and CORP cross-origin) from their hosts.
