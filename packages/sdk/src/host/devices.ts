@@ -183,6 +183,32 @@ export class DeviceWorker {
     return this.#stopping;
   }
 
+  /**
+   * `stop`, at once: the page is going into the back/forward cache, where this Worker would be frozen with what it
+   * has open (iOS Safari keeps it so). It stops leaving undone what can wait (`quick`), saying how far it got on words
+   * this thread spins on (the page's event loop does not run again before it is frozen): its ring waits settled, `ms`
+   * at most, then stopped, `graceMs` more at most. It is terminated then, which lets go of its locks and handles where
+   * it could not get there itself (WebKit does part of a Worker's storage and Web Locks on the page's thread, which
+   * spins), but not before its ring waits are settled: one pending hung iOS 26's `terminate()`. True once terminated.
+   */
+  stopNow(ms = 1000, graceMs = 150): boolean {
+    if (this.#stopping || this.#error) return true;
+    const word = new Int32Array(new SharedArrayBuffer(8));
+    this.post({ type: "stop", quick: true, done: word.buffer });
+    const spin = (i: number, until: number) => {
+      while (Atomics.load(word, i) === 0 && performance.now() < until);
+      return Atomics.load(word, i) !== 0;
+    };
+    if (!spin(0, performance.now() + ms)) return false;
+    spin(1, performance.now() + graceMs);
+    this.#worker.terminate();
+    this.#error = new WebPodError("DISPOSED", `device worker ${this.url} stopped: the page went into the back/forward cache`);
+    this.#stopping = Promise.resolve();
+    for (const w of this.#waiters) w.reject(this.#error);
+    this.#waiters.clear();
+    return true;
+  }
+
   async #stop(graceMs: number): Promise<void> {
     if (!this.#error) {
       let timer: ReturnType<typeof setTimeout> | undefined;

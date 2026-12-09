@@ -22,6 +22,7 @@ import { parseSize } from "./units.js";
 import { connectOverPort, fetchOverPort } from "./net/client.js";
 import type { PodSocket } from "./net/client.js";
 import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod, unexposePort } from "./net/preview.js";
+import { holdUntilPageCached, type PodReleased } from "./bfcache.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
 
@@ -383,6 +384,10 @@ export class Pod {
   readonly #listens: ListenTable;
   readonly #outputBuffer: number;
   #disposed = false;
+  /** The page went into the back/forward cache (bfcache.ts): its pod let go there, disposed once it is back. */
+  #released = false;
+  readonly #onReleased = new Set<(event: PodReleased) => void>();
+  readonly #unhold: () => void;
 
   /**
    * Where pods with host processes run unless they say otherwise (`hostExec.node` without
@@ -424,6 +429,24 @@ export class Pod {
     guest.catch(() => {});
     this.ready = { host: Promise.resolve(), guest };
     this.#listens = new ListenTable(() => [this.#hostExec.listens, this.#backend.listens].filter((s): s is PodListens => !!s));
+    // (its host processes and its FS Worker let go themselves: their controller's and backend's holds)
+    this.#unhold = holdUntilPageCached({
+      release: () => {
+        this.#released = true;
+        unexposePod(this.id);
+        this.#listens.dispose();
+      },
+      restored: (event) => {
+        for (const l of [...this.#onReleased]) {
+          try {
+            l(event);
+          } catch {
+            // (the others still run)
+          }
+        }
+        void this.dispose().catch(() => {});
+      },
+    });
     this.net = {
       on: (event, listener) => (this.#disposed ? () => {} : this.#listens.on(event, listener)),
       listening: async () => {
@@ -535,9 +558,22 @@ export class Pod {
    * ran have ended (their `exit` rejected with `AGENT_RESTARTED`, as what else waited for it); the pod goes on with
    * the new session unless `event.final`. Returns a function that unsubscribes.
    */
-  on(event: "agent-restart", listener: (event: AgentRestart) => void): () => void {
+  on(event: "agent-restart", listener: (event: AgentRestart) => void): () => void;
+  /**
+   * `released`: the page went into the back/forward cache (pagehide with `persisted`), where the pod let go of its
+   * storage, its host processes and its Workers' locks, so that another page of the pod can boot (iOS Safari keeps such
+   * a page frozen with them); the page is back now (pageshow), the pod disposed. The page reloads once the listeners
+   * ran, unless one calls `event.preventDefault()` (then boot the pod again).
+   */
+  on(event: "released", listener: (event: PodReleased) => void): () => void;
+  on(event: "agent-restart" | "released", listener: ((event: AgentRestart) => void) | ((event: PodReleased) => void)): () => void {
+    if (event === "released") {
+      const l = listener as (event: PodReleased) => void;
+      this.#onReleased.add(l);
+      return () => void this.#onReleased.delete(l);
+    }
     if (event !== "agent-restart") throw new WebPodError("EINVAL", `unknown pod event: ${String(event)}`);
-    return this.#backend.onAgentRestart?.(listener) ?? (() => {});
+    return this.#backend.onAgentRestart?.(listener as (event: AgentRestart) => void) ?? (() => {});
   }
 
   /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */
@@ -585,7 +621,7 @@ export class Pod {
   }
 
   get disposed(): boolean {
-    return this.#disposed;
+    return this.#disposed || this.#released;
   }
 
   spawn(command: string, args: string[] = [], options: SpawnOptions = {}): PodProcess {
@@ -632,6 +668,7 @@ export class Pod {
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#unhold();
     unexposePod(this.id);
     this.#listens.dispose();
     await this.#hostExec.dispose();
@@ -646,6 +683,7 @@ export class Pod {
   }
 
   #check(): void {
+    if (this.#released) throw new WebPodError("DISPOSED", "pod has been released: the page went into the back/forward cache (pod.on(\"released\"))");
     if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
   }
 
