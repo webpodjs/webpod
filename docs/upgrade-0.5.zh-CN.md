@@ -28,3 +28,22 @@
   - `HostExecStatus.node` 可能为 `"starting"`，但仅在使用它时出现。由 TypeScript 检查穷尽性的、针对 `node` 的 `switch` 需要加上这一分支。
   - `pod.ready` 新增了 `workspace`。
 - **自定义的 net Worker**（使用其他脚本的 `netWorker(url)`）：SDK 发送 `start` 的时间可能晚于启动开始时。0.5 的 net Worker 在收到第一条这类消息时才获取其 wasm，而不是在加载时获取。
+
+## 执行源
+
+- **自己部署的执行源**（`dist-exec/` 的副本、自己的主机）必须换成 0.5 的，与每个版本相同。0.5 之前的执行源会拒绝 `waitFor: "workspace"`（`UNSUPPORTED`，消息以 `UNSUPPORTED: waitFor "workspace":` 开头），并以 `UNSUPPORTED` 回答 `Pod.listStorage({ executionOrigin })` 和 `Pod.deleteStorage(id, { executionOrigin })`。
+- **为每个文件发送 `Document-Isolation-Policy: isolate-and-require-corp`**，与 COEP 和 CORP 放在一起（`dist-exec/_headers` 以及 `vite dev`/`vite preview` 已经如此）。没有它时，如果上层页面是用 DIP 而非 COOP/COEP 隔离的，或者没有隔离，Chromium 不会隔离该 iframe，宿主进程也无法在其中运行（[部署](deploy.zh-CN.md)，“执行源”）。
+
+## 存储
+
+- **Chromium 中的工作区会变成 pack 格式**（版本 2），因为其中的小文件会在后台移入 pack。0.4.x 可以照常打开它们。如果要让存储保持非 pack 格式（版本 1），请使用 `workspace.packs: false` 启动，它也会把已是 pack 格式的存储退回去。
+- **崩溃前刚创建的文件在崩溃后不存在**，而不是以空文件存在：新文件的创建与其字节一起记录，时机是一批改动停止 0.1 s 后、仍打开的文件在 5 s 后，以及对它执行 `fsync`、同步（`pod.fs.sync()`、`durable` 的 `writeFile`，这是默认行为）和页面隐藏时立即记录。如果应用必须在崩溃后找到某个文件（无论是否为空），请用 `durable` 写入它，或调用 `pod.fs.sync()`，与需要保住其内容时的做法相同。
+
+## 监视文件
+
+- **`pod.fs.watch` 的监听器按批次接收变更**，大约每 30 ms 一批，而不是宿主进程的每个请求调用一次。原先期望变更立即到达的代码（写入后马上检查的测试）需要等待下一批。宿主进程自己的 `fs.watch` 仍会立即收到每个变更，与以前相同。
+
+## 镜像与宿主进程
+
+- **自己的镜像**需要 0.5 的 agent，宿主进程的 unix 套接字才能到达客户机：使用旧 agent 时，unix 套接字只在宿主进程之间连接，与 0.4 相同。只有用 `webpod-trees` 共享构建的镜像（`webpod-build build --share webpod-trees`，其启动快照中包含该共享），只读树才会进入客户机。
+- **宿主进程的同步文件调用在休眠前最多自旋 50 µs** 等待回复，这段时间会占用一个 CPU 核心。`hostExec: { workerOptions: { clientSpinUs: 0 } }` 会立即休眠，与 0.4 相同。

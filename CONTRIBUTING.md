@@ -6,7 +6,8 @@ Thank you for your interest in contributing to **webpod**!
 
 1. Fork the repository and create a branch from `develop` (pull requests go into `develop`; `main` moves at releases) using a descriptive prefix such as `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `perf/<topic>`, or `chore/<topic>`.
 2. Keep pull requests focused and include tests for new behavior or bug fixes.
-3. Follow the licensing boundary: `webpod` host crates and packages are Apache-2.0, while `engines/qemu-wasm` is GPL-2.0 and kept strictly decoupled via `webpod-abi`.
+3. A pull request into `develop` with a change users see (a feature, a fix, a change of behavior, something new a deployment must serve) adds its entry to the next release's notes, `docs/release-notes/X.Y.Z.md` and `docs/release-notes/X.Y.Z.zh-CN.md` (0.5.0's while `develop` is headed for it), under Added, Changed or Fixed, and to the upgrade guide (`docs/upgrade-X.Y.md` and its `.zh-CN.md`) when an app must change something. A fix also cherry-picked onto `release/X.Y` adds its entry to that patch release's notes there too.
+4. Follow the licensing boundary: `webpod` host crates and packages are Apache-2.0, while `engines/qemu-wasm` is GPL-2.0 and kept strictly decoupled via `webpod-abi`.
 
 ## Local Checks
 
