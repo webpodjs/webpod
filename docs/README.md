@@ -16,7 +16,7 @@ For app authors embedding webpod.
 | [Upgrading to 0.4](upgrade-0.4.md) | [简体中文](upgrade-0.4.zh-CN.md) |
 | [Upgrading to 0.3](upgrade-0.3.md) | [简体中文](upgrade-0.3.zh-CN.md) |
 
-Release notes: [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
+Release notes: [0.4.2](release-notes/0.4.2.md), [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
 
 ## Contributing
 
