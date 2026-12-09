@@ -24,7 +24,7 @@
 
 ## 步骤
 
-1. **发布说明。** 提交一个 Pull Request，新增 `docs/release-notes/X.Y.Z.md` 和 `docs/release-notes/X.Y.Z.zh-CN.md`：相对上一版本的亮点、应用需要做的改动（有升级指南时附链接）以及已知问题。合入 `develop`，再把 `develop` 合并到 `main`。
+1. **发布说明。** `docs/release-notes/X.Y.Z.md` 和 `docs/release-notes/X.Y.Z.zh-CN.md` 随开发工作逐步补充：每个包含用户可见改动的、合入 `develop` 的 Pull Request 都会添加自己的条目（[CONTRIBUTING.md](../../CONTRIBUTING.md)）。发布之前，提交一个 Pull Request 将其补全：相对上一版本的亮点、应用需要做的改动（有升级指南时附链接）以及已知问题。合入 `develop`，再把 `develop` 合并到 `main`。在 `release/X.Y` 上编写的补丁版本发布说明也会复制到 `develop`，供下一个次版本的发布说明链接。
 2. **候选版本（可选）。** 涉及引擎或存储改动的版本，先在 `main` 上打 `vX.Y.Z-rc.N` 标签（即下面第 3 步加上 `-rc.N` 后缀：GitHub 预发布、npm dist-tag `next`），并为 webpod-images 打同名标签。用两个仓库发布的资产运行发布门禁：`scripts/release/gate-linux.sh <资产目录> <输出目录>`（校验和、站点版本列表、仓库自身的测试、三种浏览器下的浏览器测试与端到端测试；具体项目见脚本开头的说明）。修复照常合入 `develop`（及 `main`）后再出新的 rc；任何引擎改动（包括 `engine-worker.js`）也需要新的 rc，因为启动快照与引擎绑定。
 3. **打标签。** `git tag -a vX.Y.Z -m vX.Y.Z <commit> && git push origin vX.Y.Z`。
 4. **本仓库的发布。** 标签触发 `.github/workflows/release.yml`（Actions 无法运行时，可在本地运行同样的脚本，见下文）：`scripts/release/build-assets.sh <version> dist/release`（用 Docker 构建引擎、构建 FS 与 net Worker 的 wasm、用 `scripts/release/version.mjs` 写入版本号及包之间的引用、对每个包 `npm pack`、生成 `release.json` 与 `SHA256SUMS`），`scripts/release/changelog.mjs <tag>`（发布说明：取该标签下的 `docs/release-notes/X.Y.Z.md`，并把其中的相对链接改为绝对链接；没有该文件时，列出上一个标签以来 `feat`、`fix`、`perf` 提交的标题；最后附上资产列表），`npm publish --dry-run`，最后创建带资产与上述说明的 GitHub release。
