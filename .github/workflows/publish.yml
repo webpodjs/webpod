@@ -17,9 +17,11 @@ permissions:
   contents: read
   id-token: write # npm trusted publishing
 
+# ubuntu-24.04, as the other workflows (ci.yml): not the ubuntu-26.04 image that ubuntu-latest is moving to, whose apt
+# sees only packages.microsoft.com. Back to ubuntu-latest once Playwright supports 26.04.
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - id: v
         name: Version
