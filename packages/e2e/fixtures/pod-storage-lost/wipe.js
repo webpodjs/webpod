@@ -1,5 +1,5 @@
-//: What the browser does to a pod's storage when it clears an origin's (Safari: a cross-site execution origin's, as it
-// ends): the pod's directories go. In this page's origin (index.js), or in the execution origin's (wipe.html in a frame
+//: What the browser does to a pod's storage when it deletes an origin's (Safari's tracking prevention: a cross-site
+// execution origin's): the pod's directories go. In this page's origin (index.js), or in the execution origin's (wipe.html in a frame
 // there: the same origin under the same top-level site, so the exec frame's storage partition).
 export async function wipe(id) {
   const root = await navigator.storage.getDirectory();

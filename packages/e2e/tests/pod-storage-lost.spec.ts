@@ -3,9 +3,9 @@ import type { Page } from '@playwright/test';
 import { test, expect } from './fixtures';
 
 // pod.backend.storage.lost (docs/design/storage.md, "Storage the browser cleared"): the app's page notes where a pod
-// has storage, and a boot that finds it gone says so, as when Safari clears a cross-site execution origin's partition
-// as it ends. Host-only pods on the real FS Worker, in this page and in the fixture's execution origin, their storage
-// wiped where they run. Needs packages/fs-worker/dist and packages/host-exec/dist (skipped without them).
+// has storage, and a boot that finds it gone says so, as when Safari's tracking prevention deletes a cross-site
+// execution origin's storage. Host-only pods on the real FS Worker, in this page and in the fixture's execution origin,
+// their storage wiped where they run. Needs packages/fs-worker/dist and packages/host-exec/dist (skipped without them).
 const built = ['../../fs-worker/dist/worker.js', '../../host-exec/dist/worker.js'].every((p) => existsSync(new URL(p, import.meta.url)));
 
 type Storage = { fresh?: boolean; lost?: { since: number; seen: number } };
