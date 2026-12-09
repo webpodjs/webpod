@@ -1062,22 +1062,22 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 _ => {}
             }
         }
-        // The source's bytes made durable and its node logged first, a directory's files too: a
-        // state rebuilt from the log (a page gone at once, before the next sync) has the contents
-        // under the new name, not the empty or partial files their creation or an earlier sync
-        // logged. A file renamed over another (write-file-atomic), as ext4's auto_da_alloc does; a
-        // tree written in a temporary directory and renamed into place (wpm's packages), as
-        // data=ordered gives it. Best effort: the rename goes on.
-        let moved: Vec<Ino> = if src_dir {
+        // The source's bytes made durable first, a directory's files' too (their nodes logged in one
+        // record before the rename's, a file's in it): a state rebuilt from the log (a page gone at
+        // once, before the next sync) has the contents under the new name, not the empty or partial
+        // files their creation or an earlier sync logged. A file renamed over another
+        // (write-file-atomic), as ext4's auto_da_alloc does; a tree written in a temporary directory
+        // and renamed into place (wpm's packages), as data=ordered gives it. Best effort: the rename
+        // goes on.
+        let mut src_durable = false;
+        if src_dir {
             let dirty = self.dirty.iter().copied();
-            dirty.filter(|&i| self.is_ancestor(src, i)).collect()
+            let moved: Vec<Ino> = dirty
+                .filter(|&i| i != src && self.is_ancestor(src, i))
+                .collect();
+            let _ = self.make_durable_all(&moved).await;
         } else if self.dirty.contains(&src) {
-            vec![src]
-        } else {
-            Vec::new()
-        };
-        for ino in moved {
-            let _ = self.make_durable(ino).await;
+            src_durable = self.flush_bytes(src).await.is_ok();
         }
         let (opath, npath) = (self.entry_path(odir, oname), self.entry_path(ndir, nname));
         let now = self.now();
@@ -1140,6 +1140,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         ops.push(self.put(src));
         self.commit(&ops, u).await?;
+        if src_durable {
+            self.dirty.remove(&src);
+        }
         if let Some(ino) = remove_content {
             self.content.remove(ino).await?;
         }
@@ -1376,6 +1379,34 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// A dirty `ino`'s bytes made durable (its object, or its pack), then its node logged (the log
     /// not flushed); still dirty if this fails, for a later fsync or sync.
     async fn make_durable(&mut self, ino: Ino) -> R<()> {
+        self.flush_bytes(ino).await?;
+        self.log.append(&[self.put(ino)]).await?;
+        self.dirty.remove(&ino);
+        Ok(())
+    }
+
+    /// [`Workspace::make_durable`] of `inos`, their nodes logged in one record; those whose bytes
+    /// could not be made durable stay dirty.
+    async fn make_durable_all(&mut self, inos: &[Ino]) -> R<()> {
+        let mut done = Vec::new();
+        for &ino in inos {
+            if self.flush_bytes(ino).await.is_ok() {
+                done.push(ino);
+            }
+        }
+        if done.is_empty() {
+            return Ok(());
+        }
+        let puts: Vec<Op> = done.iter().map(|&i| self.put(i)).collect();
+        self.log.append(&puts).await?;
+        for ino in done {
+            self.dirty.remove(&ino);
+        }
+        Ok(())
+    }
+
+    /// A file's bytes made durable: its object, or its pack (an inline file's are in its node).
+    async fn flush_bytes(&mut self, ino: Ino) -> R<()> {
         let n = &self.nodes[&ino];
         let flushed = match (&n.inline, n.packed) {
             (None, None) if n.attr.kind == Kind::File => self.content.flush(ino).await,
@@ -1386,10 +1417,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
             _ => Ok(()),
         };
-        flushed?;
-        self.log.append(&[self.put(ino)]).await?;
-        self.dirty.remove(&ino);
-        Ok(())
+        Ok(flushed?)
     }
 
     /// Makes everything durable, compacting the log when it has grown.
