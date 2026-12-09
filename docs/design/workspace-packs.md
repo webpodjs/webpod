@@ -34,7 +34,7 @@ A workspace store is `<store>/<pod>/` in OPFS (`webpod-ws`, and `webpod-home` fo
 
 ### 2.3 The guard
 
-`meta.a` and `meta.b` become version 1 files of generation `u64::MAX` with one record: a snapshot whose root (ino 1) is a regular file of size 0, with the xattr `user.webpod.format` = `workspace v2 (packs): open it with a WebPod release that knows it, or its workspace option packs: false`. At a version 2 open, a `meta.*` that is not the guard (a version 1 file left by a switch cut short) is written as the guard again. Releases that read version 1 stop at EIO (§1) and change nothing. A release that knows version 2 reads `meta2.*` first; the guard tells it they must be there (missing or corrupt: EIO, "the workspace's version 2 metadata is missing").
+`meta.a` and `meta.b` become version 1 files of generation `u64::MAX` with one record: a snapshot whose root (ino 1) is a regular file of size 0, with the xattr `user.webpod.format` = `workspace v2 (packs): open it with a WebPod release that knows it, or its workspace option packs: false`. At a version 2 open, a `meta.*` that is not the guard (a version 1 file left by a switch cut short) is written as the guard again. Releases that read version 1 stop at EIO (§1) and change nothing. A release that knows version 2 reads `meta2.*` first; the guard tells it they must be there (missing or corrupt: `EUCLEAN`, nothing changed, [workspace-fs.md](workspace-fs.md) "A store whose log cannot be read"). A `meta.*` pair with no log while `meta2.*` has one is the guard lost (a short read, a crash between a truncate and its write), not a switch that did not start: the store opens from `meta2.*` and gets its guard again.
 
 ## 3. Migration (an upgrade)
 

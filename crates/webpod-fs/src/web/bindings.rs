@@ -115,7 +115,14 @@ fn pack_mode(s: Option<&str>) -> Result<PackMode, JsValue> {
 }
 
 fn js_error(e: Errno, path: &str) -> JsValue {
-    let err = js_sys::Error::new(&format!("{}: {path}", e.name()));
+    let err = js_sys::Error::new(&if e == Errno::EUCLEAN {
+        // (a store's open: path is the pod's id)
+        format!(
+            "EUCLEAN: {path}: its metadata log cannot be read, but files are in it: not opened, and nothing in it changed or deleted (docs/design/workspace-fs.md)"
+        )
+    } else {
+        format!("{}: {path}", e.name())
+    });
     let _ = Reflect::set(&err, &"code".into(), &e.name().into());
     let _ = Reflect::set(&err, &"errno".into(), &JsValue::from(e.code()));
     err.into()
@@ -624,6 +631,18 @@ impl WorkspaceFs {
         if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
             ws.content_mut().set_creating_max(n as usize);
         }
+    }
+
+    /// Whether it opened from version 2's log, version 1's files (the guard) unreadable: written
+    /// again (the FS Worker warns).
+    #[wasm_bindgen(getter)]
+    pub fn recovered(&self) -> bool {
+        self.inner
+            .ws
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.as_ref().map(|ws| ws.recovered()))
+            .unwrap_or(false)
     }
 
     /// The store's format: 1, or 2 with packs (docs/design/workspace-packs.md); 0 while a request
