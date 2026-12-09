@@ -100,7 +100,7 @@ const previewUrl = await pod.net.expose(3000, preview);
 | **部署与安全隔离** | [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md) | [docs/deploy.md](docs/deploy.md) |
 | **宿主进程（快速 Node.js）** | [docs/host-exec.zh-CN.md](docs/host-exec.zh-CN.md) | [docs/host-exec.md](docs/host-exec.md) |
 | **WebAssembly 命令行工具（`wpm`）** | [docs/tools.zh-CN.md](docs/tools.zh-CN.md) | [docs/tools.md](docs/tools.md) |
-| **发布说明（0.4.2）** | [docs/release-notes/0.4.2.zh-CN.md](docs/release-notes/0.4.2.zh-CN.md) | [docs/release-notes/0.4.2.md](docs/release-notes/0.4.2.md) |
+| **发布说明（0.4.3）** | [docs/release-notes/0.4.3.zh-CN.md](docs/release-notes/0.4.3.zh-CN.md) | [docs/release-notes/0.4.3.md](docs/release-notes/0.4.3.md) |
 | **升级到 0.4** | [docs/upgrade-0.4.zh-CN.md](docs/upgrade-0.4.zh-CN.md) | [docs/upgrade-0.4.md](docs/upgrade-0.4.md) |
 | **升级到 0.3** | [docs/upgrade-0.3.zh-CN.md](docs/upgrade-0.3.zh-CN.md) | [docs/upgrade-0.3.md](docs/upgrade-0.3.md) |
 | **开发文档（架构与构建）** | [docs/contributing/development.zh-CN.md](docs/contributing/development.zh-CN.md) | [docs/contributing/development.md](docs/contributing/development.md) |

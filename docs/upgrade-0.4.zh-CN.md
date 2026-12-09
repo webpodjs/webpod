@@ -31,3 +31,7 @@
 ## 从 0.4.1 到 0.4.2
 
 - **0.4.2 的镜像** 列出了其 `PATH` 的目录（build.json 和 `images.json` 中的 `guestPath`）：Vite 插件会传入它，因此客户机就绪之前启动的 wpm 工具会立即在宿主上运行。不使用插件启动的应用，可从 `images.json` 取得并传入 `hostExec: { guestPath }`；不传时，工具的路由与 0.4.1 相同（[0.4.2 的发布说明](release-notes/0.4.2.zh-CN.md#从-041-升级)）。
+
+## 从 0.4.2 到 0.4.3
+
+- **0.4.3 的引擎重新构建**（客户机的下载使用低优先级）：把它和 0.4.3 的 SDK 一起部署。执行源或自行托管的 host-exec 应完整提供 host-exec 的 `dist/`，包括 SDK 在客户机启动期间预先获取的 `boot-files.json`（[0.4.3 的发布说明](release-notes/0.4.3.zh-CN.md#从-042-升级)）。

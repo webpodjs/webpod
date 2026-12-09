@@ -31,3 +31,7 @@ What an app built on 0.3.x changes, or should know, when it moves to 0.4.0. The 
 ## From 0.4.1 to 0.4.2
 
 - **0.4.2's images** list their `PATH` directories (build.json and `images.json` `guestPath`): the Vite plugin passes it, so a wpm tool spawned before the guest is up runs on the host at once. An app that boots without the plugin passes `hostExec: { guestPath }` from `images.json` for that; without it, tools are routed as in 0.4.1 ([0.4.2's release notes](release-notes/0.4.2.md#upgrading-from-041)).
+
+## From 0.4.2 to 0.4.3
+
+- **0.4.3's engine is rebuilt** (the guest's downloads go at low priority): deploy it with 0.4.3's SDK. An execution origin, or a self-hosted host-exec, serves host-exec's `dist/` as a whole, `boot-files.json` with it, which the SDK fetches ahead while the guest boots ([0.4.3's release notes](release-notes/0.4.3.md#upgrading-from-042)).
