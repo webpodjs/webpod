@@ -62,6 +62,7 @@ wpm install --lazy '<json>'
 wpm list
 wpm remove <name | command | name@version>...
 wpm which <command>
+wpm repair <name@version>
 ```
 
 任一命令加上 `--json` 都会输出一行 JSON：`{ "<command>": ... }`，或者 `{ "error": { "message": ... } }` 并以退出码 1 结束。
@@ -90,6 +91,7 @@ wpm which <command>
 - `wpm list` 显示每个包及其命令（coreutils 的命令标记为 `(after the image's)`）、为首次使用而注册的包标记 `(not downloaded yet)`、`(not the default)`，以及其许可证与来源。`wpm which git` 说明在当前目录下 `git` 会运行什么：其启动器（`/root/.webpod/bin/git`，即要运行的东西）、包、版本、abi、启动器运行的文件（一个 `.wasm` 或 node 程序：不能直接运行它；容器的 shell 会把 `.wasm` 当作脚本），以及锁定它的 `.webpod/tools.json`。
 - `node`、`npm`、`npx`、`corepack`、`pnpm`、`pnpx`、`yarn`、`wpm`、`sh`、`bash`、`dash`、`ash` 与 `env` 永远不会成为工具的命令。
 - wpm 通过 Pod 的网络从 `npm_config_registry`（默认是 npm 的 registry）下载，与 `npm install` 一样；它会校验每个 tarball 的 sha512，且不运行任何包脚本。
+- 运行的内容与 wpm 安装时一致。wpm 在安装一个包时记录它的每个文件的大小和 sha512（包中的 `.wpm-files.json`）。启动器每次运行时都会按记录检查它的程序文件（大小），每次启动后检查一次所有文件（大小和 sha512），程序文件大小变化时也会再次检查。文件与记录不符的包（例如安装过程中页面关闭、安装被中断的包）会在运行前重新下载，并在 stderr 上输出一行：`wpm: @webpodjs/tool-git@2.56.1-wp.2: bin/git.wasm is not as installed: downloading the package again`。没有网络时它以 69 退出并说明原因。`wpm repair <name@version>` 可手动执行同样的操作。0.4.4 之前安装的包没有记录，不会被检查；`wpm install --force` 会重新安装它并写入记录。
 
 ## 首次使用时下载
 
@@ -138,6 +140,7 @@ const pod = await bootPod({
 | 路径 | |
 |---|---|
 | `$HOME/.webpod/pkgs/<name>@<version>/` | 已安装的包 |
+| `$HOME/.webpod/pkgs/<name>@<version>/.wpm-files.json` | 它安装时的文件，每个文件的大小和 sha512（见上文“wpm”） |
 | `$HOME/.webpod/bin/<command>` | 其命令的启动器 |
 | `$HOME/.webpod/bin-low/<command>` | 排在镜像程序之后的命令（coreutils 的）的启动器 |
 | `$HOME/.webpod/state.json` | 已安装与已注册的内容，以及每个命令的默认版本 |

@@ -62,6 +62,7 @@ wpm install --lazy '<json>'
 wpm list
 wpm remove <name | command | name@version>...
 wpm which <command>
+wpm repair <name@version>
 ```
 
 `--json`, with any of them, prints one line of JSON: `{ "<command>": ... }`, or `{ "error": { "message": ... } }` and exit code 1.
@@ -90,6 +91,7 @@ wpm which <command>
 - `wpm list` shows each package with its commands (`(after the image's)` for coreutils'), `(not downloaded yet)` for one registered for its first use, `(not the default)`, its license and its source. `wpm which git` says what `git` runs in this directory: its launcher (`/root/.webpod/bin/git`, what to run), the package, the version, the abi and the file the launcher runs (a `.wasm` or a node program: not one to run itself; the guest's shell takes a `.wasm` for a script), and the `.webpod/tools.json` that pins it.
 - `node`, `npm`, `npx`, `corepack`, `pnpm`, `pnpx`, `yarn`, `wpm`, `sh`, `bash`, `dash`, `ash` and `env` are never a tool's command.
 - wpm downloads from `npm_config_registry` (npm's registry by default) through the pod's network, as `npm install` does, checks each tarball's sha512 and runs no package script.
+- What runs is as wpm installed it. wpm records each file of a package, its size and sha512, as it installs it (`.wpm-files.json` in the package). A launcher checks its program's file against the record at every run (its size) and every file once per boot (size and sha512), and again when the program's file changed size. A package whose files do not match, as one whose install was cut off when the page went, is downloaded again before it runs, with one line on stderr: `wpm: @webpodjs/tool-git@2.56.1-wp.2: bin/git.wasm is not as installed: downloading the package again`. Without the network it exits 69 and says why. `wpm repair <name@version>` does the same by hand. A package installed before 0.4.4 has no record and is not checked; `wpm install --force` installs it again with one.
 
 ## On first use
 
@@ -138,6 +140,7 @@ const pod = await bootPod({
 | Path | |
 |---|---|
 | `$HOME/.webpod/pkgs/<name>@<version>/` | an installed package |
+| `$HOME/.webpod/pkgs/<name>@<version>/.wpm-files.json` | its files as installed, each one's size and sha512 ("wpm", above) |
 | `$HOME/.webpod/bin/<command>` | its commands' launchers |
 | `$HOME/.webpod/bin-low/<command>` | the launchers of commands that come after the image's programs (coreutils') |
 | `$HOME/.webpod/state.json` | what is installed and registered, and each command's default version |
