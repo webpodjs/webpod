@@ -25,6 +25,8 @@ Use `require-corp`, not `credentialless`: Safari has no `credentialless`. Every 
 
 Check in the console: `crossOriginIsolated === true`.
 
+Serve the assets over **HTTP/2 or HTTP/3** from a server that schedules responses by priority (Cloudflare does; most CDNs do): a pod's guest downloads (the engine, the image, the boot snapshot) go at low priority and its host processes' files (node's lib, npm's tree, a node Worker's scripts) at high priority, so on a slow network host processes start first and the guest comes as soon as before (Chromium, 10 Mbit/s: the first host process 11 s after the boot instead of 37–41 s). Over HTTP/1.1 the priorities change little.
+
 ## What `vite build` produces
 
 ```

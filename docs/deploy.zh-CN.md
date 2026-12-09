@@ -25,6 +25,8 @@ Cross-Origin-Embedder-Policy: require-corp
 
 在控制台中检查：`crossOriginIsolated === true`。
 
+请通过 **HTTP/2 或 HTTP/3** 提供这些资源，并使用会按优先级调度响应的服务器（Cloudflare 以及大多数 CDN 都会）：pod 的客户机下载（引擎、镜像、启动快照）以低优先级进行，宿主进程的文件（node 的库、npm 的树、node Worker 的脚本）以高优先级进行。这样在慢速网络上宿主进程会先启动，而客户机就绪的时间与之前相同（Chromium，10 Mbit/s：第一个宿主进程在启动后 11 秒运行，此前为 37–41 秒）。在 HTTP/1.1 上，优先级的作用很小。
+
 ## `vite build` 的产物
 
 ```
