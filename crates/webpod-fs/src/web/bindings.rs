@@ -118,7 +118,7 @@ fn js_error(e: Errno, path: &str) -> JsValue {
     let err = js_sys::Error::new(&if e == Errno::EUCLEAN {
         // (a store's open: path is the pod's id)
         format!(
-            "EUCLEAN: {path}: its metadata log cannot be read, but files are in it: not opened, and nothing in it changed or deleted (docs/design/workspace-fs.md)"
+            "EUCLEAN: {path}: its metadata log cannot be read, but there is data in it: not opened, and nothing in it changed or deleted (docs/design/workspace-fs.md)"
         )
     } else {
         format!("{}: {path}", e.name())
