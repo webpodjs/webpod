@@ -205,6 +205,18 @@ const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { r
 
 快照与拍摄时的镜像绑定：在其他镜像上恢复会被拒绝。
 
+### 列出与删除 Pod
+
+Pod 的存储会一直留在浏览器中，直到被删除。`Pod.listStorage` 列出有存储的 Pod：它们的 id、此刻是否有标签页在使用，以及（传入 `sizes: true` 时）大约占用多少字节。`Pod.deleteStorage` 删除一个 Pod 的存储：数据盘、工作区、主目录、快照和 pod CA。之后用这个 id 启动会从空开始。Pod 正在使用中时（在本页或其他标签页中）它会拒绝（`EBUSY`），除非传入 `wait: true`。请先 dispose 该 Pod。对于在执行源中运行过的 Pod（`hostExec`），请传入它启动时使用的同一个 `executionOrigin`：
+
+```ts
+import { Pod } from "@webpodjs/sdk";
+
+const pods = await Pod.listStorage({ sizes: true }); // [{ id: "my-workspace", inUse: false, bytes: 52428800 }, ...]
+await pod.dispose();
+await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspace", "webpod-ws/my-workspace", ...] }
+```
+
 更多关于配额管理、工作区小文件打包与 IndexedDB 回退的细节，请参阅 [docs/design/storage.md](design/storage.md)。
 
 ---

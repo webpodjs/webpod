@@ -13,6 +13,7 @@
 // (logs, console bytes, engine exit) and asks for relay tokens (the app's getToken).
 import { Pod } from "../pod.js";
 import { WebPodError } from "../errors.js";
+import { deleteLocalStorage, listLocalStorage } from "../storage.js";
 import type { BackendProcess, BootOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
@@ -84,6 +85,20 @@ function serve(port: MessagePort, appOrigin: string): void {
 
   const rpc: Rpc = new Rpc(port, {
     ping: () => "pong",
+    // Pod.listStorage and Pod.deleteStorage with this execution origin: the pods' storage is this frame's (its
+    // partition). A wait for the pod's locks ends when the app aborts it (a message on the port).
+    "storage.list": ([options]) => listLocalStorage({ sizes: (options as { sizes?: unknown } | undefined)?.sizes === true }),
+    async "storage.delete"([podId, options], ports) {
+      const o = (options ?? {}) as { wait?: unknown; caKey?: unknown };
+      const abort = new AbortController();
+      const cancel = ports[0];
+      if (cancel) cancel.onmessage = () => abort.abort();
+      try {
+        return await deleteLocalStorage(String(podId), { wait: o.wait === true, ...(cancel ? { signal: abort.signal } : {}), ...(o.caKey === undefined ? {} : { caKey: o.caKey as string | null }) });
+      } finally {
+        cancel?.close();
+      }
+    },
     async boot([key, spec, callbacks]) {
       const k = String(key);
       if (pods.has(k)) throw new WebPodError("EINVAL", `pod ${k} exists`);
