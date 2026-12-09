@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: execution origin under a Document-Isolation-Policy page</title>
+<pre id="out"></pre>
+<script type="module">
+  // Served from /dip/ (a page isolated by Document-Isolation-Policy) or /noiso/: a host-only pod in the execution origin
+  // (?exec=<its origin>), a host node process there.
+  import { Pod } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  window.__execDip = (async () => {
+    const r = { page: { crossOriginIsolated: globalThis.crossOriginIsolated === true, sab: typeof SharedArrayBuffer } };
+    let pod;
+    try {
+      pod = await Pod.boot({
+        guest: false,
+        executionOrigin: `${q.get("exec")}/sdk/exec-frame.html`,
+        engine: {
+          fs: { url: "/pkg/fs-worker/dist/worker.js", init: { podId: `exec-dip-${Date.now()}`, workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] } },
+          net: { url: "/pkg/net-worker/dist/worker.js" },
+        },
+        hostExec: { node: true, workerUrl: "/host-exec/dist/worker.js" },
+      });
+      r.status = pod.hostExec.status;
+      r.node = await pod.exec("node", ["-e", "const s = new SharedArrayBuffer(8); Atomics.store(new Int32Array(s), 0, 7); console.log('host', process.platform, Atomics.load(new Int32Array(s), 0))"]);
+      await pod.fs.writeFile("/workspace/a.txt", "from the page");
+      r.cat = await pod.exec("node", ["-e", "process.stdout.write(require('fs').readFileSync('/workspace/a.txt', 'utf8'))"]);
+    } catch (e) {
+      r.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
+    } finally {
+      await pod?.dispose();
+    }
+    document.getElementById("out").textContent = JSON.stringify(r, null, 1);
+    return r;
+  })();
+</script>
