@@ -31,7 +31,7 @@
 
 | 发布资产 | |
 |---|---|
-| `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`：宿主进程的 Worker（`dist/worker.js`，Node 的 lib 位于 `node-lib.json` 中），以及 wasm 程序的 Worker（`dist/wasi-worker.js`，在它旁边）。只打包，不发布到 npm：用 `npm install` 安装该文件 |
+| `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`：宿主进程的 Worker（`dist/worker.js`，Node 的 lib 位于 `node-lib.json` 及其分块 `node-lib-*.json` 中），以及 wasm 程序的 Worker（`dist/wasi-worker.js`，在它旁边）。只打包，不发布到 npm：用 `npm install` 安装该文件 |
 | `webpod-npm-tree-<version>.bin` | npm 只读树：宿主进程在 `/` 中看到的除共享之外的内容，包括 `node` 镜像自带的 npm 和 corepack 及其在 `/usr/local/bin` 中的链接，corepack 的 `pnpm` 和 `pnpx` shim（自 0.3.1 起），以及它的 yarn 1（`/opt/yarn-v1.22.22`，来自 node:22-alpine，带有镜像中指向其 `bin/yarn.js` 的 `yarn` 和 `yarnpkg` 链接；自 0.3.2 起：多 13 个条目、5.3 MB，以及镜像的 `/usr/local/etc/yarnrc`，即 yarn 1 的设置）（webpod-images 的 `images.json` 中的 `npmTree`，0.3.2 及以前为 `release.json` 中的；自 0.3.0 起包括 corepack：2,021 个文件、11.7 MB，0.2 为 1,964 个文件、11.1 MB）。没有它时 `node` 可以运行而 `npm` 不能；其中没有 corepack 时，corepack 及其 pnpm 在客户机中运行；没有 yarn 1 时（0.3.2 之前的只读树），镜像的 yarn 在客户机中运行。请将发布版的只读树与同一发布版的 host-exec 一起使用：0.3.0 之前的版本无法读取 0.3.0 只读树中的链接（`npm` 以 EINVAL 失败，readlink）。它的 npm 把 packument 压缩后保存在缓存中（`$HOME/.npm`，计入源的存储配额；npm 10 获取完整的 packument，nuxt 的达 576 MB）：自 0.3.2 起在所有浏览器中以 zstd 压缩（115 MB；页面无法获取 `zstd.wasm` 时使用 gzip），在 0.3.1 中只在 WebKit 上以 gzip 压缩（`docs/design/opfs-quota.md`），使用独立的缓存键，客户机中的 npm 不会读取；`WEBPOD_NPM_PACKUMENT_GZIP=0` 让它像 npm 一样原样保存（`scripts/npm-patches.mjs`，由 webpod-images 的 `release.sh` 追加到只读树中） |
 | `webpod-image-node-fast-<version>.tar.zst` | `node-fast` 镜像（见下文）：用于在客户机中启动的 node，并提供可写的 `$HOME` 和 `/tmp`。使用 `node` 镜像时，对 node、npm 和 npx 的 `pod.spawn` 同样在宿主上运行 |
 
@@ -124,7 +124,7 @@ const pod = await Pod.boot({
 | `node` | `true`：`node`、`npm` 和 `npx` 在宿主上运行（默认 false） |
 | `workerUrl` | `@webpodjs/host-exec` 的 `dist/worker.js`：在应用页面中使用 `node` 时必填；在执行源中默认为其 `host-exec/worker.js` |
 | `tree` | `/` 处的 npm 只读树：URL 或 `ArrayBuffer`，也可以是多棵，后面的条目覆盖前面的（默认：Worker 旁边的 `tree.bin`，如果有的话）；之后还可以用 `pod.hostExec.addTree` 添加（见下文） |
-| `sources` | Node 的 lib，获取一次并由各 Worker 共享（默认：Worker 旁边的 `node-lib.json`） |
+| `sources` | Node 的 lib，获取一次并由各 Worker 共享（默认：Worker 旁边的 `node-lib.json`；它的分块 `node-lib-*.json` 在它旁边） |
 | `pool` | 为后续进程预先启动的 Worker 数（默认 1） |
 | `wasiPool` | 为后续 wasm 程序（wasm 版 git、ripgrep）预先启动的 wasi Worker 数，在第一个 wasm 程序运行之后才开始（从不运行 wasm 程序的 Pod 不会启动任何一个）：程序的进程与 WASIX 程序的 wasm 线程各有一种，使 wasix-lite 程序两者都能取到；每个都为其程序省去一次 Worker 启动（客户机运行时每次 80 至 100 毫秒；宿主进程中的 `git --version`：Chromium 上不预启动时中位数 145 毫秒，1 个时 112 毫秒，2 个时 85 至 98 毫秒）。只有 1 个时，接连运行的命令会在已启动的 Worker 与仍在启动的 Worker 之间交替（`pod.exec("rg")` 十次：56 至 118 毫秒，每隔一次较慢）；有 2 个时，下一个到来时已启动完毕（52 至 124 毫秒，多数为 55 至 95）。每个空闲的按 8 MB 计入 `memoryBudgetMB` 的剩余量（默认 2，手机和小型设备上为 1；`pool: 0` 时为 0） |
 | `poolBurst` | 进程接连启动时预先启动的 Worker 数：当一个在上一个进程启动后 5 秒内启动的进程找不到已启动的 Worker（它要等待约 200 毫秒），池会保持这么多个 Worker，直到 5 秒内不再出现这种未命中，然后结束超出 `pool` 的那些；每个空闲 Worker 按 32 MB 计入 `memoryBudgetMB` 的剩余量（默认 3，手机和小型设备上为 2；`pool: 0` 时为 0；0：只使用 `pool`） |
@@ -212,7 +212,8 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 | 引擎（`qemu-system-x86_64.wasm`、`webpod-guest.data`：内核与 initramfs） | 2.3 MB + 5.9 MB（其 gzip 副本；0.5 之前为 22.2 MB） | 无 |
 | 镜像的启动快照（`ram.img.wpz`）及其读取的镜像分块 | 26.8 MB + 这些分块 | 无 |
 | FS Worker 与 net Worker（wasm） | 0.5 MB + 0.5 MB | 0.5 MB + 0.5 MB |
-| host-exec（`node-lib.json`、`host-node.js`、`worker.js`） | 2.8 MB | 2.8 MB |
+| host-exec（`node-lib.json`、`host-node.js`、`worker.js`） | 1.4 MB（0.5 之前为 2.8 MB） | 1.4 MB |
+| 很少有进程编译的那部分 Node lib（`node-lib-*.json`：TypeScript 的类型剥离、REPL、测试运行器；在页面空闲时获取，或在某个进程首次需要时获取） | 1.4 MB | 1.4 MB |
 | npm 的树（`tree.bin`，只有 npm 等包管理器需要） | 4.0 MB（`tree.bin.gz`；0.5 之前为 17.1 MB） | 4.0 MB |
 
 在 Playwright（Linux，冷缓存，未使用 npm 的树）中，纯宿主 pod 的 `Pod.boot` 在 Chromium、WebKit、Firefox 中分别耗时 0.13 s、0.43 s 和 1.3 s，第一个 `node` 进程的输出分别在页面请求 pod 之后 0.8、1.5 和 1.9 s 到达。
@@ -650,7 +651,7 @@ Firefox 释放其 Worker 内存的时机比另外两者晚，因此范围较大�
 
 除它们的 JavaScript 之外，页面还为它们持有：
 
-- **每个页面一份**：node 的 lib（`node-lib.json`，8.6 MB），放在一个 SharedArrayBuffer 上，页面中所有 node Worker 都读取它（页面中使用同一 URL 的 Pod 共用它），而不是每个 Worker 一份。wasi Worker 不加载它。
+- **每个页面一份**：node 的 lib（`node-lib.json`，4.5 MB，以及页面已获取的分块 `node-lib-*.json`：共 4.1 MB，其中 3.4 MB 是 TypeScript 的类型剥离），每份放在一个 SharedArrayBuffer 上，页面中所有 node Worker 都读取它（页面中使用同一 URL 的 Pod 共用它），而不是每个 Worker 一份。wasi Worker 不加载它。
 - **每个 Pod 一份**：它的只读树，每棵树一个 SharedArrayBuffer，供其所有 Worker 共用：npm 的（`tree.bin`，17 MB），以及 `hostExec.tree` 和 `addTree` 的（例如 IDE 的服务端包：其大小）。每个 Pod 各有一份，即使页面中的两个 Pod 使用同一 URL 也是如此。URL 会边下载边读入其 SharedArrayBuffer；`ArrayBuffer` 会被复制一次（使用执行源时先转移到执行源）。
 - **每个 Worker**（一个进程、一个 `worker_threads` 线程、池中的一个空闲 Worker）由页面为它创建的 SharedArrayBuffer：它的 9P 会话，工作区与每个宿主共享目录各有一对每个方向 1 MiB 的环形缓冲区（`node-fast` 中的 `$HOME` 与 `/tmp`：共 6 MiB），其流量在环中走过多少就常驻多少；`ctl`，用于同步应答（`spawnSync` 的输出、WebCrypto、资源文件）：1 MiB，在支持可增长 SharedArrayBuffer 的浏览器中按应答所需增长到 `syncBufferBytes`（16 MiB），否则一开始就是全部大小，应答写到多少就常驻多少（wasi Worker 的：4 KiB）；其进程的 stdin 管道 `stdinBytes`（64 KiB）。node Worker 会编译 host-node.js（1.1 MB）并运行 node 的引导过程；wasi Worker 只加载 wasi-worker.js 及其模块，其程序的 Module 在页面中只编译一次，其 wasm 内存属于程序本身。
 

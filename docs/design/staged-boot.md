@@ -26,6 +26,18 @@ Measured with `packages/e2e/tests/staged-boot.spec.ts` (headless Chromium 159 on
 
 **Fewer bytes** (0.5). The two largest files CDNs leave as they are (`application/octet-stream`) have gzip copies that the engine Worker and the controller fetch first where the browser has `DecompressionStream`, decoding them as they come: the guest package (`webpod-guest.data.gz`, 5.9 MB of 22.2; engine-manifest.json's `dataGzip`, `engines/qemu-wasm/gzip-data.sh`) and npm's tree (`tree.bin.gz`, 4.0 MB of 17.1; the vite plugin's `gzipCopy`, straight into the tree's SharedArrayBuffer: the gzip header carries its size, subfield `WP`). A copy that is missing, not gzip or broken leaves the file itself to be fetched. Measured through one 10 Mbit/s budget over HTTP/1.1 (a TCP proxy), the `node-fast` image's boot snapshot with `hostExec` and `waitFor: "host"`, a cold profile each run: Chromium fetched 64.2 MB instead of 93.5, `Pod.boot` resolved at 5.2–5.4 s as before (5.5–5.6), the first host process ran at 49 s instead of 71 s and the guest was up at 53 s instead of 76 s.
 
+**Node's lib in parts** (0.5). host-exec's `node-lib.json` was all of Node's lib, 8.6 MB (2.4 MB gzipped), and every node Worker waits for it before it boots. Now it holds what processes commonly compile. Everything a first `node -e 0`, `npm --version` and `npm install`, and a Vite dev server (a React app and its first transforms) compiled in host mode is in it: 223 modules, 3.8 MB of sources. With the rest of node's lib that is not in a chunk, that makes 4.5 MB (1.0 MB gzipped). TypeScript's type stripping (amaro, 3.4 MB), acorn, the REPL, the test runner and QUIC are chunks of their own (`node-lib-<name>.json`, 1.4 MB gzipped together). The controller fetches a chunk when a process first compiles one of its modules, and fetches all of them once the page is idle (packages/host-exec/README.md, "Node's lib in chunks"). Measured through a proxy that gzips JSON, JavaScript and wasm as a CDN does, on one link: a host-only pod with npm's tree (its gzip copy), Chromium, a cold profile each run, two or three runs per variant.
+
+| | before | after |
+|---|---|---|
+| node's lib fetched before the first `node -e 0` ended | 2.38 MB | 0.99 MB |
+| first `node -e 0` ended, unthrottled | 1.07–1.33 s | 0.83–1.03 s |
+| first `node -e 0` ended, 10 Mbit/s | 6.27–6.30 s | 5.19–5.20 s |
+| the same without npm's tree, 10 Mbit/s | 4.26–4.28 s | 3.10–3.12 s |
+| `npm install` of a Vite React app, then `vite` ready | 20.0–24.9 s, 2.96–3.24 s | 22.2–22.6 s, 2.93–3.14 s |
+
+npm's times vary with the registry. The first process that needs a chunk before the page has fetched it waits for it: unthrottled, the TypeScript chunk added 0.1–0.15 s to the first `node a.ts`, and the REPL's chunk 30 ms to a `require('repl')`. Once the chunks are fetched, a process that needs one takes as long as before.
+
 **The workspace first** (0.5, `waitFor: "workspace"`). The FS Worker's files (its script and its 1.7 MB wasm) and the net Worker's (1.6 MB) used to download together, and `Pod.boot` resolved once both were in. With the workspace first, the net Worker's `start` is sent once the FS Worker is open. The net Worker fetches its wasm at its first message that needs it (`start`, `attach`, `ca`); its script still loads when it is made. The FS Worker then has the link to itself. Measured with nghttpx as above (TCP_NOTSENT_LOWAT 16 KiB, as a CDN that schedules by priority), Chromium, the pod in the page with a net Worker and `hostExec`, the base image's boot snapshot:
 
 | | 10 Mbit/s | 2 Mbit/s |

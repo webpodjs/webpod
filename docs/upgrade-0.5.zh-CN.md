@@ -20,6 +20,7 @@
 ## 更小的首次下载
 
 - **需要提供两个 gzip 副本**（首次打开约少下载 29 MB）：引擎的客户机包 `engine/webpod-guest.data.gz`（在 0.5 的引擎 dist 中，并列在其 `engine-manifest.json` 里），以及宿主进程使用的 npm 只读树 `host-exec/tree.bin.gz`（`vite build` 会把它写在 `hostExec.tree` 旁边；否则用 `gzip -9 -k tree.bin` 生成）。请按原样提供，不要带 `Content-Encoding`（[部署](deploy.zh-CN.md)，“响应头”）。没有它们时会直接获取文件本身，与 0.4 相同。
+- **Node 的 lib 分为多个文件**：host-exec 的 `node-lib.json` 包含进程常用的部分（4.5 MB，gzip 后 1.0 MB；0.4 中为 8.6 MB 和 2.4 MB），Node 的 lib 的其余部分放在它旁边的 `node-lib-*.json` 文件中（TypeScript 的类型剥离、acorn、REPL、测试运行器、QUIC），页面在某个进程首次需要其中一个时获取它，并在空闲时获取全部。像 Vite 插件和 webpodexec.top 那样完整复制 host-exec 的 `dist/` 的部署已经包含它们。逐个列出文件的部署必须加上它们：缺少某个文件时，需要它的进程会回退到客户机中运行（[宿主进程](host-exec.zh-CN.md)）。
 
 ## 启动
 

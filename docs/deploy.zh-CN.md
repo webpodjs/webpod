@@ -228,7 +228,7 @@ const pod = await Pod.boot({
 
 使用 `node-fast` 时，把它的宿主共享加入 `init`（`shares: ["webpod-home", "webpod-tmp"]`，即其 build.json 中的值）：这样宿主进程就有可写的 `$HOME` 和 `/tmp`，客户机也会挂载它们（packages/fs-worker/README.md 的“Host shares”），并且它的启动快照可以恢复。
 
-- 控制器运行在 iframe 中，与 FS 和 net Worker 相邻：宿主 Worker 及其池、node 的 lib（`node-lib.json`，由 iframe 的页面获取一次并共享，因为 Worker 不能自行获取）、编译好的 wasm Module，以及工作区中的 npm wasm 缓存。应用中的 `pod.hostExec` 是它的代理：`status` 随启动一起到达，`enabled` 和 `fallback` 事件通过控制通道传递，`PodProcess.runner` 在 spawn 时即可知。
+- 控制器运行在 iframe 中，与 FS 和 net Worker 相邻：宿主 Worker 及其池、node 的 lib（`node-lib.json` 及其分块，由 iframe 的页面获取一次并共享，因为 Worker 不能自行获取）、编译好的 wasm Module，以及工作区中的 npm wasm 缓存。应用中的 `pod.hostExec` 是它的代理：`status` 随启动一起到达，`enabled` 和 `fallback` 事件通过控制通道传递，`PodProcess.runner` 在 spawn 时即可知。
 - `hostExec` 以数据形式传递：`workerUrl`、`tree`（URL 或 `ArrayBuffer`，不能是 `SharedArrayBuffer`）和 `sources` 由 iframe 的页面解析；`onLog` 留在应用中；`createWorker`、`preflight` 和 `sources: false` 会被拒绝（`UNSUPPORTED`）。Worker 默认为执行源的 `host-exec/worker.js`，npm 只读树默认为其 `host-exec/tree.bin`（即发布版的 `webpod-npm-tree-<version>.bin`；没有它时，node 可以在那里运行，npm 则不能）。
 - 它们的套接字经过 iframe 中的 net Worker，受其路由以及针对应用的 `deny` 路由约束：npm 能访问注册表，但不能访问应用。
 - 它们自己不做 TLS：它们的 HTTPS 通过浏览器的 `fetch()` 发出（由浏览器检查证书），而需要以 TLS 字节形式穿越网络的 TLS（中继路由）会被拒绝。它们的 TLS 服务器（`https`、vite 的 `--https`）接收的是明文：连接它们的一方来自浏览器内部（预览、`pod.fetch`、客户机、其他宿主进程），从不来自网络，因此保护它的是应用和预览源的 HTTPS。宿主进程到 pod 的 localhost 的 TLS 只有在对端是这样的服务器时才是明文；对那里的其他任何服务器（代理、隧道），它都会被拒绝（`docs/host-exec.md` 的“Security”）。
