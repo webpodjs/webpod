@@ -26,7 +26,7 @@ function fixture() {
     hostx: { "worker.js": "// host", "node-lib.json": "{}", "abi/index.js": "// abi" },
     tree: { "npm.bin": "TREE" },
     "img/base": { "root.erofs": image, "root.erofs.wpim": "WPIM" },
-    "img/node": { "root.erofs": image, "root.erofs.wpim": "WPIM", "build.json": '{"shares":["webpod-home","webpod-tmp"]}', "boot/boot.json": '{"kind":"boot"}', "boot/ram.img": "R", "boot/ram.img.wpz": "Z", "boot/devstate.bin": "D", "boot-384m/boot.json": '{"kind":"boot","ram":"384"}', "boot-384m/ram.img": "R", "boot-384m/ram.img.wpz": "Z" },
+    "img/node": { "root.erofs": image, "root.erofs.wpim": "WPIM", "build.json": '{"shares":["webpod-home","webpod-tmp"],"guestPath":{"/usr/local/bin":["node","npm"],"/usr/bin":["awk"],"relative":["x"]}}', "boot/boot.json": '{"kind":"boot"}', "boot/ram.img": "R", "boot/ram.img.wpz": "Z", "boot/devstate.bin": "D", "boot-384m/boot.json": '{"kind":"boot","ram":"384"}', "boot-384m/ram.img": "R", "boot-384m/ram.img.wpz": "Z" },
   })) {
     for (const [f, c] of Object.entries(files)) {
       mkdirSync(dirname(join(dir, d, f)), { recursive: true });
@@ -152,6 +152,10 @@ describe("dev server", () => {
     assert.deepEqual(images.node.shares, ["webpod-home", "webpod-tmp"]);
     assert.equal(images.base.shares, undefined);
     assert.match(js, /image\.shares \? \{ shares: image\.shares \}/);
+    // And what its PATH holds (build.json guestPath), for hostExec's routes before the guest is up.
+    assert.deepEqual(images.node.guestPath, { "/usr/local/bin": ["node", "npm"], "/usr/bin": ["awk"] });
+    assert.equal(images.base.guestPath, undefined);
+    assert.match(js, /image\?\.guestPath \? \{ guestPath: image\.guestPath \}/);
     assert.deepEqual(await (await fetch(url + "webpod/images/node/boot/boot.json")).json(), { kind: "boot" });
   });
 });

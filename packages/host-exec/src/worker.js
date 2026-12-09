@@ -445,19 +445,28 @@ async function boot(m) {
   host.fdIn = (fd) => fdPipes.get(fd)?.sab ?? null;
   host.fdBlocked = (fd) => { const p = fdPipes.get(fd); return !!p && p.available() === 0 && !p.closed(); };
   host.readFd = (fd, buf) => fdPipes.get(fd)?.read(buf, true) ?? 0;
+  // cb once ready(): Atomics.waitAsync on a pipe's write word i, raced by a short poll (WebKit sometimes never settles a
+  // waitAsync, notified or timed out). One wait and one poll at a time: a wake-up that finds it not ready starts again
+  // only the one that is not pending. (Each wake-up starting both made them multiply while nothing came: a terminal's
+  // stdin that nobody typed into took the page's memory within a minute.)
+  const whenWord = (i, ready, cb) => {
+    let done = false, waiting = false, polling = false;
+    const check = () => {
+      if (done) return;
+      const w = Atomics.load(i, 0);
+      if (ready()) { done = true; return cb(); }
+      if (!waiting && Atomics.waitAsync) {
+        const x = Atomics.waitAsync(i, 0, w, 1000);
+        if (x.async) { waiting = true; x.value.then(() => { waiting = false; check(); }); }
+      }
+      if (!polling) { polling = true; hostSetTimeout(() => { polling = false; check(); }, waiting ? 20 : 2); }
+    };
+    check();
+  };
   host.whenFd = (fd, cb) => {
     const p = fdPipes.get(fd);
     if (!p) return cb();
-    const i = new Int32Array(p.sab, 0, 4);
-    let done = false;
-    const check = () => {
-      if (done) return;
-      if (!host.fdBlocked(fd)) { done = true; return cb(); }
-      const x = Atomics.waitAsync ? Atomics.waitAsync(i, 0, Atomics.load(i, 0), 1000) : null;
-      if (x?.async) x.value.then(check);
-      hostSetTimeout(check, x?.async ? 20 : 2);
-    };
-    check();
+    whenWord(new Int32Array(p.sab, 0, 4), () => !host.fdBlocked(fd), cb);
   };
   host.endFd = (fd) => { if (fdPipes.has(fd) && !fdEnded.has(fd)) { fdEnded.add(fd); sink({ type: "fd-end", fd }); } };
   // A close is that and more: what the owner writes there goes nowhere now (its writes fail with EPIPE: fd-closed).
@@ -479,19 +488,8 @@ async function boot(m) {
   host.stdinPipe = () => stdinPipe;
   host.wantStdin = wantStdin;
   host.whenStdin = (cb, bytes = 65536) => {
-    const i = new Int32Array(host.stdin, 0, 4);
     if (host.stdinBlocked()) wantStdin(bytes);
-    // Atomics.waitAsync, raced by a short poll: WebKit sometimes never settles a waitAsync, notified or timed out.
-    let done = false;
-    const check = () => {
-      if (done) return;
-      const w = Atomics.load(i, 0);
-      if (!host.stdinBlocked()) { done = true; return cb(); }
-      const x = Atomics.waitAsync ? Atomics.waitAsync(i, 0, w, 1000) : null;
-      if (x?.async) x.value.then(check);
-      hostSetTimeout(check, x?.async ? 20 : 2);
-    };
-    check();
+    whenWord(new Int32Array(host.stdin, 0, 4), () => !host.stdinBlocked(), cb);
   };
   const now = Date.now();
   const stdio = {
