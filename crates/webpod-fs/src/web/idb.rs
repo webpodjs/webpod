@@ -10,10 +10,6 @@ use crate::error::{Error, Result};
 
 const STORE: &str = "chunks";
 
-/// A sparse block device stored in IndexedDB as fixed-size chunks keyed by chunk index.
-/// Fallback for contexts without OPFS synchronous access handles. Missing chunks read as zeros;
-/// all-zero chunks are deleted rather than stored. Every write commits its own transaction, so
-/// `flush` has nothing left to do.
 /// Whether the IndexedDB database `name` exists, by `indexedDB.databases()`, which makes none (an
 /// open would). False where the browser has no such call (Firefox before 126): nothing to tell.
 pub(crate) async fn idb_exists(name: &str) -> Result<bool> {
@@ -35,6 +31,10 @@ pub(crate) async fn idb_exists(name: &str) -> Result<bool> {
     }))
 }
 
+/// A sparse block device stored in IndexedDB as fixed-size chunks keyed by chunk index.
+/// Fallback for contexts without OPFS synchronous access handles. Missing chunks read as zeros;
+/// all-zero chunks are deleted rather than stored. Every write commits its own transaction, so
+/// `flush` has nothing left to do.
 pub struct IdbBlockDevice {
     db: IdbDatabase,
     geometry: Geometry,
