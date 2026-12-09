@@ -205,6 +205,23 @@ const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { r
 
 A snapshot is bound to the image it was taken on: a restore on another image is refused.
 
+### Storage the Browser Cleared
+
+A browser may clear a pod's storage without the app asking. Safari's tracking prevention deletes the storage of a cross-site execution origin, the default `webpodexec.top` included, on every Safari (macOS, iOS, iPadOS): see [docs/deploy.md](deploy.md), "Storage in an execution origin". A user may also clear a site's data. The pod then boots empty, as a new one. To tell that apart from a first boot, the app's page notes in its own localStorage where each pod it boots has storage: the execution origin, or the page's own origin.
+
+A later boot that finds every store of the pod new sets `pod.backend.storage.lost` to `{ since, seen }`: when that storage was first seen, and when a boot last found it (ms since the epoch). It also logs a warning through `engine.onLog`, or `console.warn` without one. Tell the user, rather than showing an empty project:
+
+```ts
+import type { FsEphemeral } from "@webpodjs/sdk";
+
+const lost = (pod.backend as { storage?: FsEphemeral | null }).storage?.lost;
+if (lost) showNotice(`The browser cleared this project's files (last opened ${new Date(lost.seen).toLocaleString()}).`);
+```
+
+- `pod.backend.storage.fresh` is true at every boot that finds the pod's stores all new, its first boot included. Only the boot that finds the storage gone reports `lost`; the boots after it are normal ones.
+- The note is kept under the pod's `persist` name, or else its id.
+- Clearing the app's own site data clears the notes with it, so a pod that runs in the page is not reported then.
+
 See [docs/design/storage.md](design/storage.md) for quota management, workspace packs, and IndexedDB fallback behavior.
 
 ---

@@ -257,6 +257,8 @@ pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，*
 
 **Linux 上的 Playwright WebKit 给顶层页面的配额约为 1 GB**（Mac 上的 Safari 为数十 GB）：由于通过同步访问句柄写入的每个文件在页面关闭前至少按 1 MiB 计算，包含许多小文件的项目可能会把它填满。这时宿主模式下的 `npm install` 会在中途以 `ENOSPC` 失败，npm 把它记录为 tar 的一条警告：使用 `--loglevel=error` 时只剩下一个没有消息的 `exit 1`。新页面从文件实际占用的大小开始计算。
 
+**存储被浏览器清除的 pod** 会以空的状态启动，如同新的 pod，而 SDK 能把它与首次启动区分开。应用页面自己的存储仍然保留，它会记下它启动的每个 pod 的存储所在的位置。发现存储已丢失的那次启动会设置 `pod.backend.storage.lost` 并记录一条警告（[用户指南](guide.zh-CN.md) 的“浏览器清除的存储”）。
+
 ## 存储
 
 pod 把数据磁盘和缓存保存在源的 OPFS 中（OPFS 不可用时使用 IndexedDB）。数据磁盘按块存储，因此占用的配额取决于客户机写入的内容，而不是 `dataSize`（`bootPod` 中默认为 2 GiB；新格式化的磁盘约占 20 MiB，`docs/design/storage.md`）。请申请持久化存储（`navigator.storage.persist()`），以免浏览器将其清除。

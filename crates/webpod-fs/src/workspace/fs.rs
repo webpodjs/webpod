@@ -168,6 +168,8 @@ pub struct Workspace<C, L> {
     inline_budget: u64,
     /// Opened from version 2's log with version 1's guard lost (unreadable): written again.
     recovered: bool,
+    /// Opened without a log: a new store, its root made by this open.
+    fresh: bool,
     /// What the log's writes failed with (not ENOSPC) for changes refused since
     /// [`Workspace::take_log_failures`], each text once.
     log_failures: Vec<String>,
@@ -456,7 +458,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
         }
         let mut nodes = HashMap::new();
-        if txns.is_empty() {
+        let fresh = txns.is_empty();
+        if fresh {
             let now = (opts.clock)();
             let mut root = new_node(
                 ROOT_INO,
@@ -544,6 +547,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             inline_bytes,
             inline_budget: INLINE_BUDGET,
             recovered,
+            fresh,
             log_failures: Vec::new(),
         };
         // Best effort: what fails (a full origin) leaves the store as it is, at version 2, its
@@ -1896,6 +1900,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Whether it opened from version 2's log with version 1's guard unreadable (written again).
     pub fn recovered(&self) -> bool {
         self.recovered
+    }
+
+    /// Whether it opened without a log: a new store (an empty root), nothing written to it before.
+    pub fn fresh(&self) -> bool {
+        self.fresh
     }
 
     /// What the log's writes failed with (an OPFS error's `"<name>: <message>"`, not ENOSPC) for

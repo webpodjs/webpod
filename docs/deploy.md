@@ -257,6 +257,8 @@ The pods' storage (data disks, workspaces, snapshots, the pod CA) is the executi
 
 **Playwright's WebKit on Linux gives a top-level page about 1 GB** (Safari on a Mac, tens of GB): with each file written through a sync access handle counted as at least 1 MiB until the page is gone, a project of many small files can fill it. A host-mode `npm install` there then fails with `ENOSPC` part way, which npm logs as a warning of tar's: with `--loglevel=error` all that is left is an `exit 1` without a message. A new page starts from what the files hold.
 
+**A pod whose storage the browser cleared** boots empty, as a new one, and the SDK tells it apart from a first boot. The app's page, whose own storage stays, notes where each pod it boots has storage. The boot that finds it gone sets `pod.backend.storage.lost` and logs a warning ([User Guide](guide.md), "Storage the Browser Cleared").
+
 ## Storage
 
 Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work). The data disk is stored in chunks, so the quota used follows what the guest wrote, not `dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB, `docs/design/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser does not evict it.
