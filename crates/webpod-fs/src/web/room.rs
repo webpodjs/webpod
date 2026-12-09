@@ -11,6 +11,8 @@
 //! - Where `estimate()` tells what the disk holds ([`set_reserve`]: not where WebKit counts a sync
 //!   access handle's grants, which it measures again only when a request does not fit), no chunk is
 //!   cached while less than [`reserve`] is free.
+//! - Meanwhile, and after an ENOSPC ([`known_full`]), the workspace logs a new file's creation at
+//!   once, not with its bytes: the create that finds no room gets the ENOSPC.
 //! - The cache is the origin's: one tab removes at a time (Web Lock [`EVICT_LOCK`]), another's write
 //!   waits for it ([`OTHER_TAB_MS`] at most) and is tried again; a chunk another tab reads meanwhile
 //!   is a miss there (fetched again), one it writes is left.
@@ -69,10 +71,12 @@ struct Room {
     boot: HashSet<Hash>,
     /// `Date.now()` until which no chunk is cached.
     paused_until: f64,
-    /// Whether the reserve is kept, and the last reading: when, and whether it was free.
+    /// Whether the reserve is kept, and the last reading: when, and whether it was free; one going on
+    /// for [`known_full`].
     reserve: bool,
     estimate_at: f64,
     room_left: bool,
+    reading: bool,
     /// A removal running, those waiting for it, and what the last one freed.
     evicting: bool,
     waiters: Vec<Function>,
@@ -142,18 +146,7 @@ pub(crate) async fn caching() -> bool {
         )
     });
     if !paused && check {
-        // Storage that does not answer is not a full one.
-        let left = match within(1000, storage_estimate()).await {
-            Some(Ok((usage, quota))) if quota > 0 => {
-                quota as f64 - usage as f64 >= reserve(quota as f64)
-            }
-            _ => true,
-        };
-        ROOM.with(|r| {
-            let mut r = r.borrow_mut();
-            r.estimate_at = now;
-            r.room_left = left;
-        });
+        read_estimate(now).await;
     }
     ROOM.with(|r| {
         let mut r = r.borrow_mut();
@@ -165,6 +158,42 @@ pub(crate) async fn caching() -> bool {
         }
         ok
     })
+}
+
+/// Reads `estimate()` for the reserve, at `now`: whether it is free (storage that does not answer
+/// is not a full one).
+async fn read_estimate(now: f64) {
+    let left = match within(1000, storage_estimate()).await {
+        Some(Ok((usage, quota))) if quota > 0 => {
+            quota as f64 - usage as f64 >= reserve(quota as f64)
+        }
+        _ => true,
+    };
+    ROOM.with(|r| {
+        let mut r = r.borrow_mut();
+        r.estimate_at = now;
+        r.room_left = left;
+    });
+}
+
+/// Whether the origin is known to be full, or nearly: an ENOSPC came lately ([`full`]), or, where
+/// the reserve is kept, less than it was free at the last reading of `estimate()` (read again in
+/// the background once older than [`ESTIMATE_MS`]).
+pub(crate) fn known_full() -> bool {
+    let now = js_sys::Date::now();
+    let (full, read) = ROOM.with(|r| {
+        let mut r = r.borrow_mut();
+        let read = r.reserve && !r.reading && now - r.estimate_at > ESTIMATE_MS;
+        r.reading |= read;
+        (now < r.paused_until || r.reserve && !r.room_left, read)
+    });
+    if read {
+        spawn_local(async move {
+            read_estimate(now).await;
+            ROOM.with(|r| r.borrow_mut().reading = false);
+        });
+    }
+    full
 }
 
 /// An ENOSPC: no new chunks for a while, and some of those cached removed in the background
