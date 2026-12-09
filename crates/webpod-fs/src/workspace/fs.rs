@@ -171,6 +171,9 @@ pub struct Workspace<C, L> {
     inline_budget: u64,
     /// Opened from version 2's log with version 1's guard lost (unreadable): written again.
     recovered: bool,
+    /// What the log's writes failed with (not ENOSPC) for changes refused since
+    /// [`Workspace::take_log_failures`], each text once.
+    log_failures: Vec<String>,
 }
 
 fn valid_name(name: &[u8]) -> R<()> {
@@ -299,6 +302,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.undo(u);
+                if let crate::Error::Io(m) = &e {
+                    if !self.log_failures.contains(m) {
+                        self.log_failures.push(m.clone());
+                    }
+                }
                 Err(e.into())
             }
         }
@@ -380,7 +388,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             // record): a fresh store only if nothing else is in it. Version 2's pair holding a log
             // means version 1's guard was lost (a short read, a crash between a truncate and its
             // write): the store opens from version 2, the guard written again. Contents with no
-            // log at all are not taken for garbage: the store is refused as it is.
+            // log at all are not taken for garbage, nor is a log file with bytes but no log that
+            // reads (all of a store's files may be inline in its log): the store is refused as it
+            // is.
+            let mut unreadable = log.unreadable();
             if let Some(v2) = alt.take() {
                 let (log2, txns2) = LogPair::open(v2).await?;
                 if !txns2.is_empty() && log2.version() == V2 {
@@ -398,11 +409,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                     (log, txns) = (log2, txns2);
                     recovered = true;
                 } else {
+                    unreadable |= log2.unreadable();
                     alt = Some(log2.into_files());
                 }
             }
             if txns.is_empty()
-                && (!content.list().await?.is_empty() || !content.pack_list().await?.is_empty())
+                && (unreadable
+                    || !content.list().await?.is_empty()
+                    || !content.pack_list().await?.is_empty())
             {
                 return Err(Errno::EUCLEAN);
             }
@@ -478,6 +492,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 None => {}
             }
         }
+        // The store opens (a refusal above left it as it was): what its contents need is made.
+        content.prepare().await?;
         // Orphans: inodes unlinked while open when the crash happened (or the dump was taken).
         let orphans: Vec<Ino> = nodes
             .values()
@@ -532,6 +548,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             inline_bytes,
             inline_budget: INLINE_BUDGET,
             recovered,
+            log_failures: Vec::new(),
         };
         // Best effort: what fails (a full origin) leaves the store as it is, at version 2, its
         // packs read; changed nodes stay dirty for the next sync.
@@ -1952,6 +1969,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Whether it opened from version 2's log with version 1's guard unreadable (written again).
     pub fn recovered(&self) -> bool {
         self.recovered
+    }
+
+    /// What the log's writes failed with (an OPFS error's `"<name>: <message>"`, not ENOSPC) for
+    /// the changes refused with EIO since the last call, each text once.
+    pub fn take_log_failures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log_failures)
     }
 
     /// The content store, version 1's log files, version 2's (when opened with
