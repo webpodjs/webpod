@@ -32,7 +32,8 @@ jobs:
         working-directory: .
       - run: npm run build -w @webpodjs/vite-plugin
         working-directory: .
-      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      # Once more when apt fails (a package "not available" now and then).
+      - run: npx playwright install --with-deps ${{ matrix.browser }} || { sleep 10; npx playwright install --with-deps ${{ matrix.browser }}; }
       - run: npx playwright test --project=${{ matrix.browser }}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -121,8 +122,11 @@ jobs:
         with:
           path: ~/.cache/webpod/node-src
           key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
+      # Fails without the wasm codecs, instead of their cases failing on what they print.
       - run: npm run build -w @webpodjs/abi -w @webpodjs/host-exec
-      - run: npx playwright install --with-deps ${{ matrix.browser }}
+        env:
+          WEBPOD_HOST_EXEC_STRICT: "1"
+      - run: npx playwright install --with-deps ${{ matrix.browser }} || { sleep 10; npx playwright install --with-deps ${{ matrix.browser }}; }
       - run: npm run test:browser -w @webpodjs/host-exec
         env:
           BROWSERS: ${{ matrix.browser }}
@@ -158,8 +162,10 @@ jobs:
           path: ~/.cache/webpod/node-src
           key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
       - run: npm run build -w @webpodjs/abi -w @webpodjs/host-exec
+        env:
+          WEBPOD_HOST_EXEC_STRICT: "1"
       - run: sh packages/net-worker/build.sh
-      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npx playwright install --with-deps ${{ matrix.browser }} || { sleep 10; npx playwright install --with-deps ${{ matrix.browser }}; }
       - run: node packages/host-exec/test/run.mjs --net --no-internet
         env:
           BROWSERS: ${{ matrix.browser }}
