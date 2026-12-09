@@ -169,6 +169,8 @@ pub struct Workspace<C, L> {
     opts: WorkspaceOptions,
     pub(crate) inline_bytes: u64,
     inline_budget: u64,
+    /// Opened from version 2's log with version 1's guard lost (unreadable): written again.
+    recovered: bool,
 }
 
 fn valid_name(name: &[u8]) -> R<()> {
@@ -372,13 +374,48 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         strict: bool,
     ) -> R<Self> {
         let (mut log, mut txns) = LogPair::open(logs).await?;
-        if log.guarded() {
+        let mut recovered = false;
+        if !log.guarded() && txns.is_empty() {
+            // Version 1's pair has no log (both files missing, empty, or torn at their first
+            // record): a fresh store only if nothing else is in it. Version 2's pair holding a log
+            // means version 1's guard was lost (a short read, a crash between a truncate and its
+            // write): the store opens from version 2, the guard written again. Contents with no
+            // log at all are not taken for garbage: the store is refused as it is.
+            if let Some(v2) = alt.take() {
+                let (log2, txns2) = LogPair::open(v2).await?;
+                if !txns2.is_empty() && log2.version() == V2 {
+                    let mut v1 = log.into_files();
+                    let g = guard();
+                    for f in v1.iter_mut() {
+                        let _ = async {
+                            f.truncate(0).await?;
+                            f.write_at(0, &g).await?;
+                            f.flush().await
+                        }
+                        .await;
+                    }
+                    alt = Some(v1);
+                    (log, txns) = (log2, txns2);
+                    recovered = true;
+                } else {
+                    alt = Some(log2.into_files());
+                }
+            }
+            if txns.is_empty()
+                && (!content.list().await?.is_empty() || !content.pack_list().await?.is_empty())
+            {
+                return Err(Errno::EUCLEAN);
+            }
+        }
+        if recovered {
+            // (opened from version 2's log above)
+        } else if log.guarded() {
             // Version 2: its log is the other pair (a version 1 caller gets the EIO a release
             // without packs gets).
             let v2 = alt.take().ok_or(Errno::EIO)?;
             let (log2, txns2) = LogPair::open(v2).await?;
             if txns2.is_empty() || log2.version() != V2 {
-                return Err(Errno::EIO); // the guard without its log: nothing to open
+                return Err(Errno::EUCLEAN); // the guard without its log: nothing to open
             }
             // Both of version 1's files the guard (a switch whose second guard failed left one
             // the old log): best effort.
@@ -396,9 +433,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
             alt = Some(v1);
             (log, txns) = (log2, txns2);
-        } else if let Some(v2) = alt.as_mut() {
+        } else if let Some(v2) = alt.as_mut().filter(|_| !txns.is_empty()) {
             // A switch to version 2 that did not finish (the guard is written before anything
-            // else goes to version 2): what it left goes.
+            // else goes to version 2): what it left goes, version 1's log being there.
             for f in v2.iter_mut() {
                 f.truncate(0).await?;
                 f.flush().await?;
@@ -494,6 +531,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             opts,
             inline_bytes,
             inline_budget: INLINE_BUDGET,
+            recovered,
         };
         // Best effort: what fails (a full origin) leaves the store as it is, at version 2, its
         // packs read; changed nodes stay dirty for the next sync.
@@ -1909,6 +1947,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// The store's format: 1, or 2 with packs (docs/design/workspace-packs.md).
     pub fn store_version(&self) -> u32 {
         self.log.version()
+    }
+
+    /// Whether it opened from version 2's log with version 1's guard unreadable (written again).
+    pub fn recovered(&self) -> bool {
+        self.recovered
     }
 
     /// The content store, version 1's log files, version 2's (when opened with
