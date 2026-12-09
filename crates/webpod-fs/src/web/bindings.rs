@@ -49,6 +49,12 @@ const TAKEOVER_RETRY_MS: u32 = 250;
 /// Chunk size of snapshot manifests (data disk and workspace dumps).
 const SNAPSHOT_CHUNK: u32 = 256 * 1024;
 
+/// A store's sync of its closed files (`Workspace::sync_closed`) this long after its last change
+/// (ms), once for a burst of changes, besides the FS Worker's sync of every second: a page gone
+/// at once (a crash, a killed browser) left the files written in the second before it as their
+/// creation had logged them, empty (a pkill -9 of the browser: files written up to 0.8 s before).
+const QUIET_SYNC_MS: f64 = 100.0;
+
 fn err_js(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
@@ -73,6 +79,10 @@ struct Inner {
     events: RefCell<Vec<(String, crate::workspace::Event)>>,
     /// The last synchronous reply of `p9FastView`, which its view shows (until the next call).
     reply: RefCell<Vec<u8>>,
+    /// When the store last changed (`Date.now()`), and whether a sync of its closed files waits
+    /// for the changes to stop ([`QUIET_SYNC_MS`]).
+    changed_at: Cell<f64>,
+    quiet_sync: Cell<bool>,
 }
 
 /// Releases the ticket when dropped, also on error paths.
@@ -141,6 +151,8 @@ impl Inner {
             events: RefCell::new(Vec::new()),
             creds: RefCell::new(HashMap::new()),
             reply: RefCell::new(Vec::new()),
+            changed_at: Cell::new(0.0),
+            quiet_sync: Cell::new(false),
         }
     }
 
@@ -153,7 +165,12 @@ impl Inner {
 
     /// Runs `f` with exclusive access to the workspace and the 9P session of `client`,
     /// recording its events as `origin`.
-    async fn run<T, F, Fut>(&self, origin: String, client: &str, f: F) -> Result<T, JsValue>
+    async fn run<T, F, Fut>(
+        self: &Rc<Self>,
+        origin: String,
+        client: &str,
+        f: F,
+    ) -> Result<T, JsValue>
     where
         F: FnOnce(Ws, P9Server) -> Fut,
         Fut: Future<Output = (Ws, P9Server, Result<T, JsValue>)>,
@@ -170,11 +187,44 @@ impl Inner {
             .remove(client)
             .unwrap_or_else(|| self.new_session(client));
         let (mut ws, p9, res) = f(ws, p9).await;
-        let mut ev = self.events.borrow_mut();
-        ev.extend(ws.take_events().into_iter().map(|e| (origin.clone(), e)));
+        let events = ws.take_events();
+        let changed = !events.is_empty();
+        self.events
+            .borrow_mut()
+            .extend(events.into_iter().map(|e| (origin.clone(), e)));
         self.p9.borrow_mut().insert(client.to_string(), p9);
         *self.ws.borrow_mut() = Some(ws);
+        if changed {
+            self.changed();
+        }
         res
+    }
+
+    /// The store changed: its closed files are synced once [`QUIET_SYNC_MS`] went by without a
+    /// change (`Workspace::sync_closed`, in turn with the requests; a failure is the periodic
+    /// sync's to tell).
+    fn changed(self: &Rc<Self>) {
+        self.changed_at.set(js_sys::Date::now());
+        if self.quiet_sync.replace(true) {
+            return;
+        }
+        let inner = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            loop {
+                let left = inner.changed_at.get() + QUIET_SYNC_MS - js_sys::Date::now();
+                if left <= 0.0 {
+                    break;
+                }
+                sleep_ms(left.ceil() as u32).await;
+            }
+            inner.quiet_sync.set(false);
+            let _t = inner.fifo.ticket().await;
+            let Some(mut ws) = inner.ws.borrow_mut().take() else {
+                return;
+            };
+            let _ = ws.sync_closed().await;
+            *inner.ws.borrow_mut() = Some(ws);
+        });
     }
 }
 
