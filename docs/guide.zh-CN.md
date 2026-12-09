@@ -21,7 +21,7 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ### 浏览器兼容性
 
-- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步访问句柄、JSPI、宿主执行模式）。
+- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步访问句柄、JSPI、宿主执行模式；自 0.5 起默认开启工作区小文件打包）。
 - **Firefox**：完整支持（OPFS；Firefox 153 起支持 JSPI；默认开启工作区小文件打包）。
 - **Safari / WebKit（macOS & iOS）**：支持，Safari 与 iOS 上默认开启工作区小文件打包。WebKit 下容器的 CPU 仿真明显较慢，Node.js 场景建议使用宿主执行模式（`node-fast` 镜像并启用 `hostExec`）。WebKit 的存储配额行为有所不同，详见 [docs/deploy.md](deploy.md) 的“Storage”一节。
 
