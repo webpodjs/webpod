@@ -120,7 +120,7 @@ const git = pod.exec("git", ["status"]); // waits for the guest, then runs there
 await pod.ready.guest; // the guest is up: pod.guestState is "ready"
 ```
 
-Until the guest is up, what needs it waits for it: `pod.fs` outside the workspace, processes that run in the guest (any command but node, npm and npx, a `pty`), snapshots. A connection to a port only the guest could serve is refused (`ECONNREFUSED`). If the guest does not come up, `pod.ready.guest` rejects with the error `Pod.boot` would have rejected with, `pod.guestState` is `"failed"`, every call that needs the guest rejects with the same error, and the workspace and host processes go on until `pod.dispose()`. A waiting call has no timeout of its own: race `pod.ready.guest` against one if you need it. Details: [design/staged-boot.md](design/staged-boot.md).
+Until the guest is up, what needs it waits for it: `pod.fs` outside the workspace, processes that run in the guest (any command but node, npm and npx, and a wpm tool's, which the image's listing of its `PATH` routes to the host: [host-exec.md](host-exec.md), "Before the guest is up"; a `pty`), snapshots. A connection to a port only the guest could serve is refused (`ECONNREFUSED`). If the guest does not come up, `pod.ready.guest` rejects with the error `Pod.boot` would have rejected with, `pod.guestState` is `"failed"`, every call that needs the guest rejects with the same error, and the workspace and host processes go on until `pod.dispose()`. A waiting call has no timeout of its own: race `pod.ready.guest` against one if you need it. Details: [design/staged-boot.md](design/staged-boot.md).
 
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
