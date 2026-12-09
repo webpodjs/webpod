@@ -9,10 +9,13 @@ concurrency:
   group: e2e-${{ github.ref }}
   cancel-in-progress: true
 
+# The Linux jobs run on ubuntu-24.04, not ubuntu-latest: on the ubuntu-26.04 image that ubuntu-latest is moving to,
+# apt sees only packages.microsoft.com, and "playwright install --with-deps" finds none of its packages (gstreamer,
+# libgtk-4-1, fonts). Back to ubuntu-latest once Playwright supports 26.04.
 jobs:
   playwright:
     name: playwright (${{ matrix.browser }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -105,7 +108,7 @@ jobs:
   # Host mode's node Worker (@webpodjs/host-exec): packages/host-exec/test/cases.js as host processes.
   host-exec:
     name: host-exec (${{ matrix.browser }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -139,7 +142,7 @@ jobs:
   # registry.npmjs.org cases (--no-internet); then a host-only pod (packages/e2e/tests/host-only.spec.ts).
   host-exec-net:
     name: host-exec net (${{ matrix.browser }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -178,7 +181,7 @@ jobs:
   matrix:
     needs: [playwright, macos]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
