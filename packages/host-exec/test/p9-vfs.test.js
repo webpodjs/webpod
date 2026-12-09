@@ -218,3 +218,32 @@ test("p9Link: a mkdir's cached walk, the tree changed meanwhile, then a call: th
   assert.equal(read(a, d + "/f"), "from b");
   assert.deepEqual(a.readdir(d).map((e) => e[0]).sort(), ["f", "g", "made", "made2"]);
 });
+
+test("a stat the cache answers takes only the replies already in; one of a name a prefetch asked for waits for it, not asking again", { skip }, () => {
+  const gen = new Int32Array(new SharedArrayBuffer(4)), serve = session(() => {}, () => {});
+  const walked = new Map();
+  const count = (msg) => {
+    if (msg[4] === WALK && msg[15] > 0) { const d = new DataView(msg.buffer, msg.byteOffset); let at = 17, name; for (let i = 0; i < msg[15]; i++) { const n = d.getUint16(at, true); name = td.decode(msg.subarray(at + 2, at + 2 + n)); at += 2 + n; } walked.set(name, (walked.get(name) ?? 0) + 1); }
+    return serve(msg.slice()).slice();
+  };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  // (poll: no reply is in yet)
+  const v = new P9Vfs({ call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), gen, msize: 65536 });
+  const d = "/workspace/prefetch-wait", names = Array.from({ length: 48 }, (_, i) => "f" + String(i).padStart(2, "0"));
+  v.mkdir(d);
+  for (const n of names) write(v, d + "/" + n, n);
+  // (another client's change: what this one knows of the directory goes, the stats come from the server again)
+  Atomics.add(gen, 0, 1);
+  v.readdir(d);
+  walked.clear();
+  let posted = false;
+  for (const n of names) {
+    const before = queue.length;
+    assert.equal(v.stat(d + "/" + n, false).size, 3, n);
+    // a hit that sent the next prefetch left its replies on their way
+    if (queue.length > before) posted = true;
+  }
+  assert.ok(posted, "a hit sent a prefetch and did not wait for it");
+  assert.deepEqual([...walked].filter(([, k]) => k > 1), [], "a name walked twice");
+  assert.equal(walked.size, names.length);
+});

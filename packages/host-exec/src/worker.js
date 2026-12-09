@@ -357,7 +357,7 @@ async function boot(m) {
     const st = host.stats.p9;
     // call, post, drain, whenDrained: the session's
     // transport, each reply to its request in the order they were sent.
-    const { call, post, drain, whenDrained } = p9Link(tx, rx, {
+    const { call, post, drain, poll, whenDrained } = p9Link(tx, rx, {
       st, spinMs: clientSpin, label: prefix, defer: (f) => host.defer(f), diag: (t) => diag(t), where: () => ", fsOp " + host.fsOp, letGCRun, waitGC,
       wait: (ta, i, v, ms) => Atomics.wait(ta, i, v, ms), waitAsync: (ta, i, v) => Atomics.waitAsync(ta, i, v), setTimer: (f, ms) => hostSetTimeout(f, ms), clearTimer: (t) => hostClearTimeout(t),
     });
@@ -366,7 +366,7 @@ async function boot(m) {
     const vfs = new P9Vfs({
       call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
       msize: Math.min(opt.msize ?? 512 << 10, tx.maxMessageLen & ~63), gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
-      ...(pipeline ? { post, drain, ...(asyncBatches ? { whenDrained } : {}) } : {}),
+      ...(pipeline ? { post, drain, poll, ...(asyncBatches ? { whenDrained } : {}) } : {}),
     });
     // eventSeq: an Int32 the server increments before it posts an events message, whose seq is the new value. A watch
     // started at seq n skips messages up to n: changes made before it (this process's own included, once drained).
