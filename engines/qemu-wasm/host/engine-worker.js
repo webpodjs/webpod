@@ -137,6 +137,38 @@ async function loadGuestPackage(assets, mod) {
 const PROGRESS_MS = 250;
 
 /**
+ * A gzip copy's body decoded (DecompressionStream) into an ArrayBuffer. A body that is not gzip (a host that sent the
+ * copy with Content-Encoding, which the browser decoded; an app's fallback page) fails: the file itself is fetched.
+ */
+async function gunzipped(body) {
+  const reader = body.getReader();
+  let head = new Uint8Array(0);
+  for (;;) {
+    if (head.length >= 2) break;
+    const { done, value } = await reader.read();
+    if (done) break;
+    const c = new Uint8Array(head.length + value.length);
+    c.set(head);
+    c.set(value, head.length);
+    head = c;
+  }
+  const rest = new ReadableStream({
+    start(c) { if (head.length) c.enqueue(head); },
+    async pull(c) {
+      const { done, value } = await reader.read();
+      if (done) c.close();
+      else c.enqueue(value);
+    },
+    cancel(why) { return reader.cancel(why); },
+  });
+  if (head[0] !== 0x1f || head[1] !== 0x8b) {
+    await reader.cancel().catch(() => {});
+    throw new Error("not gzip");
+  }
+  return new Response(rest.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+}
+
+/**
  * The engine's two large assets, fetched here so that their download is seen (on a slow network the first boot
  * took longer than the host's deadline, which counted the download, and failed as ENGINE_UNAVAILABLE): the guest
  * package handed to the file packager (getPreloadedPackage), the wasm compiled as it streams in (instantiateWasm),
@@ -171,7 +203,7 @@ async function loadAssets(assets, mod, wasmModule) {
     // Content-Length is the coded size when the response is coded (and the coding may be hidden from a cross-origin
     // page): a size only when the body has as many bytes, else unknown.
     const length = Number(res.headers.get("content-length"));
-    const p = { loaded: 0, total: !res.headers.get("content-encoding") && length > 0 ? length : 0, done: false };
+    const p = { url, loaded: 0, total: !res.headers.get("content-encoding") && length > 0 ? length : 0, done: false };
     parts.push(p);
     send();
     return consume(res.body.pipeThrough(new TransformStream({
@@ -188,7 +220,18 @@ async function loadAssets(assets, mod, wasmModule) {
       },
     })));
   })().catch((err) => { throw new Error(`${what} ${url}: ${err?.message ?? err}`); });
-  const data = download("guest package", assets.data, (body) => new Response(body).arrayBuffer());
+  // The guest package's gzip copy where the engine has one (engine-manifest.json's dataGzip: 22 MB, 5.9 gzipped, which
+  // CDNs do not compress as application/octet-stream) and the browser decodes gzip; the package itself otherwise, and
+  // when the copy fails (its progress then dropped).
+  const raw = () => download("guest package", assets.data, (body) => new Response(body).arrayBuffer());
+  const data = assets.dataGzip && typeof DecompressionStream === "function"
+    ? download("guest package", assets.dataGzip, gunzipped).catch((err) => {
+      const i = parts.findIndex((p) => p.url === assets.dataGzip);
+      if (i >= 0) parts.splice(i, 1);
+      post({ type: "log", level: "warn", text: `${err?.message ?? err}: the guest package itself instead` });
+      return raw();
+    })
+    : raw();
   const wasm = wasmModule ? Promise.resolve(wasmModule)
     : download("engine wasm", assets.wasm, (body) => WebAssembly.compileStreaming(new Response(body, { headers: { "content-type": "application/wasm" } })));
   const [buffer, compiled] = await Promise.all([data, wasm]);

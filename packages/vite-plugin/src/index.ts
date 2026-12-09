@@ -17,10 +17,35 @@ import { createRequire } from "node:module";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join, resolve } from "node:path";
+import { crc32, deflateRawSync } from "node:zlib";
 import type { Logger, Plugin, ResolvedConfig } from "vite";
 import { ASSET_HEADERS, inside, sendFile } from "./serve.js";
 
 export { parseRange } from "./serve.js";
+
+/**
+ * `data` as the gzip copy the SDK fetches first (`<file>.gz`: npm's tree for host processes, 17 MB, a quarter of
+ * that gzipped, which CDNs do not compress as application/octet-stream): gzip (RFC 1952) with `data`'s size in the
+ * header's extra field, subfield "WP" (8 bytes, little-endian), so the page decodes it straight into a buffer of that
+ * size. Serve it as it is (application/octet-stream), not with Content-Encoding.
+ */
+export function gzipCopy(data: Uint8Array): Buffer {
+  const head = Buffer.from([0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 2, 0xff, 12, 0, 0x57, 0x50, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  head.writeBigUInt64LE(BigInt(data.length), 16);
+  const tail = Buffer.alloc(8);
+  tail.writeUInt32LE(crc32(data), 0);
+  tail.writeUInt32LE(data.length >>> 0, 4);
+  return Buffer.concat([head, deflateRawSync(data, { level: 9 }), tail]);
+}
+
+/** The layout's single files into `out`, npm's tree with its gzip copy (gzipCopy). */
+function copyFiles(files: [string, string][], out: string): void {
+  for (const [p, file] of files) {
+    if (!existsSync(file)) continue;
+    cpSync(file, join(out, p), { dereference: true });
+    if (p === "host-exec/tree.bin") writeFileSync(join(out, p + ".gz"), gzipCopy(readFileSync(file)));
+  }
+}
 
 export interface WebpodPluginOptions {
   /**
@@ -471,7 +496,7 @@ function writeExecutionOrigin(l: Layout, config: ResolvedConfig, images: boolean
     const filter = (src: string) => !(/[\\/]boot(-[^\\/]+)?[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
     if (existsSync(dir)) cpSync(dir, join(files, m), { recursive: true, dereference: true, filter });
   }
-  for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(files, p), { dereference: true });
+  copyFiles(l.files, files);
   writeFileSync(join(files, "sdk", "webpod-exec.json"), JSON.stringify({ hosts }, null, 2) + "\n");
   // Netlify and Cloudflare Pages; other hosts need the same headers configured. Paths that match
   // several blocks get every block's headers, and a second CSP would only narrow the first: so
@@ -864,7 +889,7 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
         const filter = (src: string) => !(/[\\/]boot(-[^\\/]+)?[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
         if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
       }
-      for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(out, p), { dereference: true });
+      copyFiles(l.files, out);
       cpSync(l.serviceWorker, join(resolve(config.root, config.build.outDir), SW));
     },
   };

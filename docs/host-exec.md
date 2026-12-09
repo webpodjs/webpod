@@ -209,11 +209,11 @@ What a host-only pod downloads, against a full `node-fast` pod's first boot (thi
 
 | | Full pod | Host-only pod |
 |---|---|---|
-| Engine (`qemu-system-x86_64.wasm`, `webpod-guest.data`: kernel and initramfs) | 2.3 MB + 22.2 MB | none |
+| Engine (`qemu-system-x86_64.wasm`, `webpod-guest.data`: kernel and initramfs) | 2.3 MB + 5.9 MB (its gzip copy; 22.2 MB before 0.5) | none |
 | Image boot snapshot (`ram.img.wpz`) and the image's chunks it reads | 26.8 MB + those chunks | none |
 | FS Worker and net Worker (wasm) | 0.5 MB + 0.5 MB | 0.5 MB + 0.5 MB |
 | host-exec (`node-lib.json`, `host-node.js`, `worker.js`) | 2.8 MB | 2.8 MB |
-| npm's tree (`tree.bin`, only for npm and the other package managers) | 17.1 MB | 17.1 MB |
+| npm's tree (`tree.bin`, only for npm and the other package managers) | 4.0 MB (`tree.bin.gz`; 17.1 MB before 0.5) | 4.0 MB |
 
 In Playwright (Linux, a cold cache, the tree not used) a host-only pod's `Pod.boot` took 0.13 s in Chromium, 0.43 s in WebKit and 1.3 s in Firefox, and its first `node` process's output came 0.8, 1.5 and 1.9 s after the page asked for the pod.
 

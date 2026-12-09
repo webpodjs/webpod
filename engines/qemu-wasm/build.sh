@@ -39,6 +39,8 @@ docker buildx build $(cache webpod-engine) $ca_ctx ${EXTRA_LDFLAGS:+--build-arg 
   ${TB_REGIONS:+--build-arg TB_REGIONS=$TB_REGIONS} --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
 # The file packager output as an ES module: the engine Worker imports it instead of eval'ing it.
 sh "$here/guest-load-module.sh" "$out"
+# The guest package's gzip copy, which the engine Worker fetches instead where the browser decodes gzip.
+sh "$here/gzip-data.sh" "$out"
 # Bind the manifest to this build: snapshots record these and refuse to restore elsewhere.
 commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
 dirty=$(git -C "$repo" status --porcelain -- engines crates/webpod-agent crates/webpod-agent-proto 2>/dev/null | head -c1)

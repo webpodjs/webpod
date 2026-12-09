@@ -4,6 +4,7 @@ import { constrainedDevice } from "../features.js";
 import { ProcessOutput } from "../output.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodListen, PodListenChange, PodListens, Signal } from "../types.js";
 import { SIGNAL_NUMBERS } from "../types.js";
+import { fetchGzipShared } from "./gzip.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
@@ -898,7 +899,7 @@ export class HostExecController implements HostExecSide {
     const parts = Array.isArray(tree) ? tree : [tree];
     if (!parts.length) throw new WebPodError("EINVAL", "addTree: no tree");
     // (in parallel: a tree in parts fetched at once, each one where the pod runs)
-    const bufs = await Promise.all(parts.map(sharedTree));
+    const bufs = await Promise.all(parts.map((x) => sharedTree(x)));
     // (after hostExec.tree's: the Workers booted from now on get them in order)
     await this.#loadTrees().catch(() => {});
     const kept = roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {};
@@ -1806,7 +1807,7 @@ export class HostExecController implements HostExecSide {
       } catch {
         return Promise.resolve([]);
       }
-      return fetchShared(url, "tree").then(
+      return fetchShared(url, "tree", { gzip: true }).then(
         (b) => [b],
         (e) => {
           this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
@@ -1814,7 +1815,7 @@ export class HostExecController implements HostExecSide {
         },
       );
     }
-    return Promise.all((Array.isArray(t) ? t : [t]).map(sharedTree));
+    return Promise.all((Array.isArray(t) ? t : [t]).map((x) => sharedTree(x, true)));
   }
 
   /**
@@ -2921,10 +2922,20 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
  * A URL's bytes on a SharedArrayBuffer. With a Content-Length (and no Content-Encoding, which the length would be the
  * encoded one of) the body is read into one of that size as it comes: no second copy of a big tree meanwhile.
  */
-async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
+async function fetchShared(url: string, what: string, { gzip = false } = {}): Promise<SharedArrayBuffer> {
   // Before the guest's downloads, which go at low priority (the engine, the image, the boot snapshot): host processes
   // wait for these.
-  const r = await fetch(url, { priority: "high" });
+  const init: RequestInit = { priority: "high" } as RequestInit;
+  // Its gzip copy first, if it has one (gzip.ts): a tree is a quarter of its size so.
+  if (gzip) {
+    try {
+      const sab = await fetchGzipShared(url, init);
+      if (sab) return sab;
+    } catch {
+      // (cut short, corrupt: the file itself)
+    }
+  }
+  const r = await fetch(url, init);
   if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
   const length = Number(r.headers.get("content-length") ?? NaN);
   const encoded = (r.headers.get("content-encoding") ?? "identity") !== "identity";
@@ -2954,9 +2965,12 @@ function toShared(bytes: Uint8Array): SharedArrayBuffer {
   return sab;
 }
 
-/** A tree on a SharedArrayBuffer: a URL fetched, an ArrayBuffer copied once (each Worker would get a copy of its own). */
-function sharedTree(t: HostTree): Promise<SharedArrayBuffer> {
-  if (typeof t === "string") return fetchShared(t, "tree");
+/**
+ * A tree on a SharedArrayBuffer: a URL fetched (`gzip`: from its gzip copy if it has one, hostExec.tree's), an
+ * ArrayBuffer copied once (each Worker would get a copy of its own).
+ */
+function sharedTree(t: HostTree, gzip = false): Promise<SharedArrayBuffer> {
+  if (typeof t === "string") return fetchShared(t, "tree", { gzip });
   if (typeof SharedArrayBuffer === "function" && t instanceof SharedArrayBuffer) return Promise.resolve(t);
   if (t instanceof ArrayBuffer) return Promise.resolve(toShared(new Uint8Array(t)));
   return Promise.reject(new WebPodError("EINVAL", "a tree is a SharedArrayBuffer, an ArrayBuffer or a URL"));

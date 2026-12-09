@@ -1565,17 +1565,29 @@ test("UDP between host processes: ports, EADDRINUSE, a datagram to the socket bo
   await pod.dispose();
 });
 
-test("npm's tree: tree.bin next to the Worker by default, if there is one; a given one", async (t) => {
+test("npm's tree: tree.bin next to the Worker by default, if there is one, from its gzip copy if it has one; a given one", async (t) => {
   const real = globalThis.fetch;
   const asked = [];
   const bin = new Uint8Array([1, 2, 3]);
-  globalThis.fetch = async (url) => (asked.push(String(url)), String(url).includes("/ok/") ? new Response(bin) : new Response("", { status: 404 }));
+  const { gzipSync } = await import("node:zlib");
+  // /ok/: the tree, no gzip copy; /gz/: the tree's gzip copy too
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    asked.push(u);
+    if (u.endsWith(".gz")) return u.includes("/gz/") ? new Response(gzipSync(bin)) : new Response("", { status: 404 });
+    return u.includes("/ok/") || u.includes("/gz/") ? new Response(bin) : new Response("", { status: 404 });
+  };
   t.after(() => (globalThis.fetch = real));
   const info = async (pod) => JSON.parse((await pod.exec("node", js(["info"]))).stdout);
   const a = await boot({ workerUrl: "https://x.example/ok/worker.js", sources: false, pool: 0 });
   assert.equal((await info(a.pod)).tree, true);
-  assert.deepEqual(asked, ["https://x.example/ok/tree.bin"]);
+  assert.deepEqual(asked, ["https://x.example/ok/tree.bin.gz", "https://x.example/ok/tree.bin"]);
   await a.pod.dispose();
+  asked.length = 0;
+  const g = await boot({ workerUrl: "https://x.example/gz/worker.js", sources: false, pool: 0 });
+  assert.equal((await info(g.pod)).tree, true);
+  assert.deepEqual(asked, ["https://x.example/gz/tree.bin.gz"]);
+  await g.pod.dispose();
   // None there: node still runs on the host, without a tree, and the log says so.
   const logs = [];
   const b = await boot({ workerUrl: "https://x.example/missing/worker.js", sources: false, pool: 0, onLog: (level, text) => logs.push([level, text]) });
@@ -1587,7 +1599,7 @@ test("npm's tree: tree.bin next to the Worker by default, if there is one; a giv
   asked.length = 0;
   const c = await boot({ workerUrl: "https://x.example/missing/worker.js", tree: "https://cdn.example/ok/npm-tree.bin", sources: false, pool: 0 });
   assert.equal((await info(c.pod)).tree, true);
-  assert.deepEqual(asked, ["https://cdn.example/ok/npm-tree.bin"]);
+  assert.deepEqual(asked, ["https://cdn.example/ok/npm-tree.bin.gz", "https://cdn.example/ok/npm-tree.bin"]);
   await c.pod.dispose();
 });
 

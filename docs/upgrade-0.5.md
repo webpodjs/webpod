@@ -16,3 +16,7 @@ This page covers what an app built on 0.4.x needs to change, or should know, whe
 - **Header rules** written for the old paths (`/webpod/fs-worker/*`, and in the execution origin `/sdk/*`, `/host-exec/*` and so on) must include the version's directory now. `dist-exec/_headers` already has the new rules.
   - A release's `fs-worker/`, `net-worker/` and `host-exec/` can be cached for good (`Cache-Control: public, max-age=31536000, immutable`), and so can the execution origin's `sdk/`. `vite preview` sends this header, and `dist-exec/_headers` has it.
   - Keep `engine/` and `images/` revalidated: they are your own directories ([Deploying](deploy.md), "What `vite build` produces").
+
+## Smaller first downloads
+
+- **Two gzip copies to serve** (about 29 MB less on a first open): the engine's guest package, `engine/webpod-guest.data.gz` (in 0.5's engine dist, listed in its `engine-manifest.json`), and npm's tree for host processes, `host-exec/tree.bin.gz` (`vite build` writes it next to `hostExec.tree`; otherwise `gzip -9 -k tree.bin`). Serve them as they are, without `Content-Encoding` ([Deploying](deploy.md), "Headers"). Without them the files themselves are fetched, as in 0.4.

@@ -114,7 +114,7 @@ Its files are under `webpod/v<version>/`, as on `webpodexec.top`, so a build of 
 
 ## Host processes
 
-`hostExec` (experimental) serves @webpodjs/host-exec's node Worker under `<base>webpod/v<version>/host-exec/` and, in the execution origin, under its `webpod/v<version>/host-exec/` with its CSP (`connect-src 'none'`: no request leaves it; `docs/deploy.md`, "Execution origin"). `tree` is npm's read-only tree, a file (host-exec's `test/npm-tree.mjs` packs one), served as `host-exec/tree.bin` (its URL with its content hash). With it the plugin turns `executionOrigin` on unless it is `false`: the code npm installs then runs apart from the app.
+`hostExec` (experimental) serves @webpodjs/host-exec's node Worker under `<base>webpod/v<version>/host-exec/` and, in the execution origin, under its `webpod/v<version>/host-exec/` with its CSP (`connect-src 'none'`: no request leaves it; `docs/deploy.md`, "Execution origin"). `tree` is npm's read-only tree, a file (host-exec's `test/npm-tree.mjs` packs one), served as `host-exec/tree.bin` (its URL with its content hash); a build writes its gzip copy next to it, `host-exec/tree.bin.gz` (`gzipCopy(data)`, exported: gzip with the tree's size in its header), which the SDK fetches first (`docs/deploy.md`, "Headers"). With it the plugin turns `executionOrigin` on unless it is `false`: the code npm installs then runs apart from the app.
 
 ```js
 webpod({ engine, images, hostExec: { tree: "./npm-tree.bin" } })  // + executionOrigin: { url, hosts } for a build

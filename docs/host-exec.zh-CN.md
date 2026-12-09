@@ -209,11 +209,11 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 
 | | 完整 pod | 纯宿主 pod |
 |---|---|---|
-| 引擎（`qemu-system-x86_64.wasm`、`webpod-guest.data`：内核与 initramfs） | 2.3 MB + 22.2 MB | 无 |
+| 引擎（`qemu-system-x86_64.wasm`、`webpod-guest.data`：内核与 initramfs） | 2.3 MB + 5.9 MB（其 gzip 副本；0.5 之前为 22.2 MB） | 无 |
 | 镜像的启动快照（`ram.img.wpz`）及其读取的镜像分块 | 26.8 MB + 这些分块 | 无 |
 | FS Worker 与 net Worker（wasm） | 0.5 MB + 0.5 MB | 0.5 MB + 0.5 MB |
 | host-exec（`node-lib.json`、`host-node.js`、`worker.js`） | 2.8 MB | 2.8 MB |
-| npm 的树（`tree.bin`，只有 npm 等包管理器需要） | 17.1 MB | 17.1 MB |
+| npm 的树（`tree.bin`，只有 npm 等包管理器需要） | 4.0 MB（`tree.bin.gz`；0.5 之前为 17.1 MB） | 4.0 MB |
 
 在 Playwright（Linux，冷缓存，未使用 npm 的树）中，纯宿主 pod 的 `Pod.boot` 在 Chromium、WebKit、Firefox 中分别耗时 0.13 s、0.43 s 和 1.3 s，第一个 `node` 进程的输出分别在页面请求 pod 之后 0.8、1.5 和 1.9 s 到达。
 

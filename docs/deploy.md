@@ -27,6 +27,8 @@ Check in the console: `crossOriginIsolated === true`.
 
 Serve the assets over **HTTP/2 or HTTP/3** from a server that schedules responses by priority (Cloudflare does; most CDNs do): a pod's guest downloads (the engine, the image, the boot snapshot) go at low priority and its host processes' files (node's lib, npm's tree, a node Worker's scripts) at high priority, so on a slow network host processes start first and the guest comes as soon as before (Chromium, 10 Mbit/s: the first host process 11 s after the boot instead of 37–41 s). Over HTTP/1.1 the priorities change little.
 
+**Two large files have gzip copies** (from 0.5), which a first open fetches instead: the engine's guest package (`engine/webpod-guest.data.gz`: 5.9 MB of 22.2, in the engine's dist and in its `engine-manifest.json` as `dataGzip`) and npm's tree for host processes (`host-exec/tree.bin.gz`: 4.0 MB of 17.1). CDNs compress text, not `application/octet-stream`, so the engine and the SDK fetch these copies where the browser has `DecompressionStream` and decode them as they come (the tree straight into its `SharedArrayBuffer`). Serve each as it is, as `application/octet-stream` (or `application/gzip`), **without `Content-Encoding`**: a copy the browser hands over decoded is not taken, and the file itself is fetched again. Without a copy the file itself is fetched (the tree after a 404 for its copy). `vite build` writes the tree's copy with `hostExec.tree`; for a host-exec served otherwise, make it with `gzip -9 -k tree.bin`, or with the vite plugin's `gzipCopy`, which also writes the tree's size into the gzip header so that the page decodes it without one more copy. A first open of a `node-fast` pod with host processes fetched 64.2 MB instead of 93.5 at 10 Mbit/s (HTTP/1.1, Chromium), its first host process ran at 49 s instead of 71 s and the guest was up at 53 s instead of 76 s.
+
 ## What `vite build` produces
 
 ```
@@ -70,12 +72,12 @@ Each release carries everything prebuilt, made for each other, in two GitHub rel
 
 | Asset | Release | What |
 |---|---|---|
-| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | the engine dist (`engine-manifest.json` and the files it names). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
+| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | the engine dist (`engine-manifest.json` and the files it names; from 0.5 with the guest package's gzip copy, `webpod-guest.data.gz`). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
 | `webpodjs-<package>-X.Y.Z.tgz` | webpod | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
 | `webpodjs-host-exec-X.Y.Z.tgz` | webpod | `@webpodjs/host-exec` (from 0.2.0): the host processes' node Worker, packed only, not on npm |
 | `release.json`, `SHA256SUMS` | webpod | the index (engine build id, packages) and checksums |
 | `webpod-image-<name>-X.Y.Z.tar.zst` | webpod-images | built-in images (`base`, `node`, `node-fast`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine). `node-fast` (from 0.2.0) is `node` for host processes (`docs/host-exec.md`) |
-| `webpod-npm-tree-X.Y.Z.bin` | webpod-images | npm's read-only tree for host processes (`hostExec.tree`, from 0.2.0): the node image's own npm, its corepack from 0.3.0, and its yarn 1 from 0.3.2 |
+| `webpod-npm-tree-X.Y.Z.bin` | webpod-images | npm's read-only tree for host processes (`hostExec.tree`, from 0.2.0): the node image's own npm, its corepack from 0.3.0, and its yarn 1 from 0.3.2. Serve its gzip copy next to it as `tree.bin.gz` (above) |
 | `images.json`, `SHA256SUMS` | webpod-images | the index (the engine build, the images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
 
 ```sh

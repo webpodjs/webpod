@@ -5,6 +5,7 @@ import { createHash, createHmac } from "node:crypto";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { build, createServer, preview } from "vite";
 import webpod, { HOST_EXEC_CSP, executionHeaders, parseRange } from "../dist/index.js";
 
@@ -443,9 +444,17 @@ describe("host processes", () => {
     const execDir = join(dir, "exec-host");
     const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
     await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin, hostExec: hostExec() })], build: { outDir, emptyOutDir: true } });
-    for (const f of ["host-exec/worker.js", "host-exec/node-lib.json", "host-exec/abi/index.js", "host-exec/tree.bin"]) {
+    for (const f of ["host-exec/worker.js", "host-exec/node-lib.json", "host-exec/abi/index.js", "host-exec/tree.bin", "host-exec/tree.bin.gz"]) {
       assert.ok(existsSync(join(execDir, E, f)), f);
       assert.ok(existsSync(join(outDir, A, f)), f);
+    }
+    // The tree's gzip copy: gzip, with the tree's size in the header's "WP" subfield.
+    for (const d of [join(execDir, E), join(outDir, A)]) {
+      const gz = readFileSync(join(d, "host-exec/tree.bin.gz"));
+      assert.equal(gunzipSync(gz).toString(), "TREE");
+      assert.deepEqual([...gz.subarray(0, 4)], [0x1f, 0x8b, 8, 4]);
+      assert.equal(gz.subarray(12, 14).toString(), "WP");
+      assert.equal(gz.readBigUInt64LE(16), 4n);
     }
     const headers = readFileSync(join(execDir, "_headers"), "utf8");
     assert.ok(headers.includes(`\n${E}host-exec/*\n  Content-Security-Policy: ${HOST_EXEC_CSP}\n`), headers);
