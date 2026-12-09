@@ -160,6 +160,13 @@ With a shared workspace (`fsWorker(url, { workspace: { mountPoint } })`), the gu
 
 `Pod.boot({ waitFor: "host" })` resolves before the engine has booted the guest, once the FS Worker, the net Worker, the workspace and host processes are ready (`timeline` mark `host ready`); the guest boots on (`guest ready`). `pod.ready.guest` resolves then, or rejects with why the guest did not come up, and `pod.guestState` says where it is (`"booting"`, `"ready"`, `"failed"`). Until then what needs the guest waits for it (`pod.fs` outside the workspace, guest processes, snapshots) and `pod.backend.host` throws `UNSUPPORTED`. The device Workers are the pod's: an engine that ends (a resume that fails, before the cold boot) takes only its rings, `pod.dispose()` stops them. `docs/guide.md`, "Before the guest is up"; `docs/design/staged-boot.md`.
 
+`Pod.boot({ waitFor: "workspace" })` resolves sooner still, once the FS Worker serves the workspace (`timeline` mark `workspace ready`). The net Worker's `start` is sent only then, so its download does not share a slow network with the FS Worker's. `pod.ready.host` resolves once the net Worker and host processes are ready, or rejects with why not (`pod.ready.guest` then too). Until then:
+- processes, `pod.net` and `pod.tools` wait;
+- `pod.hostExec.status.node` is `"starting"`;
+- a process's `runner` is `undefined` until it is routed.
+
+In an execution origin, a frame from before 0.5 cannot do it: `UNSUPPORTED`, its message starting `UNSUPPORTED: waitFor "workspace":`.
+
 The engine Worker starts while the FS Worker opens its volumes (`engine.prepare`, default true): engines that support `prepare` compile and instantiate the engine and start its threads meanwhile, so the boot itself only runs QEMU's main (about 0.1–0.3 s off a warm resume). To start it earlier, e.g. on page load, pass `engine.prepared: PodHost.prepare({ manifestUrl, memoryBytes })`; a prepared engine serves one boot.
 
 ## Hidden pages

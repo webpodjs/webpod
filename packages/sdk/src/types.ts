@@ -213,6 +213,11 @@ export interface PodBackend {
   readonly guestState?: "booting" | "ready" | "failed" | "none";
   onGuest?(listener: () => unknown): () => void;
   readonly guest?: Promise<void>;
+  /**
+   * A backend handed out before its host stage is done (`waitFor: "workspace"`): resolves once the net Worker has
+   * started (host processes and `pod.net` wait for it), rejects with why it did not. Absent: done.
+   */
+  readonly hostStage?: Promise<void>;
   /** The pod CA certificate, before the guest has it installed ("" without one). */
   readonly podCa?: Promise<string>;
   /**
@@ -335,9 +340,11 @@ export interface BootOptions {
   /**
    * When `Pod.boot` resolves (docs/design/staged-boot.md): `"guest"` (default) once the guest is up; `"host"` once the
    * pod's devices are (the workspace in `pod.fs`, host processes, their ports), the guest booting on: what needs it
-   * waits for it (`pod.ready.guest`, `pod.guestState`). The same for a backend without stages.
+   * waits for it (`pod.ready.guest`, `pod.guestState`); `"workspace"` once the FS Worker serves the workspace and the
+   * host shares in `pod.fs`, the net Worker and host processes starting on (`pod.ready.host`): processes and
+   * `pod.net` wait for them, `pod.hostExec.status.node` is `"starting"` meanwhile. The same for a backend without stages.
    */
-  waitFor?: "host" | "guest";
+  waitFor?: "workspace" | "host" | "guest";
   /**
    * `false`: a host-only pod (docs/design/host-only.md): no engine and no guest, host processes only (node, npm, npx,
    * `sh -c` of the host shell's subset, wasm programs) on the FS Worker's workspace and host shares and the net Worker.

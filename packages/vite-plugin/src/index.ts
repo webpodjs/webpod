@@ -772,6 +772,7 @@ export async function bootPod(options = {}) {
     return Pod.boot({
       guest: false,
       executionOrigin: exec ? frame : false,
+      waitFor: options.waitFor,
       ...persist,
       ephemeral: options.ephemeral,
       isolation: "require",

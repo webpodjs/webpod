@@ -20,3 +20,10 @@
 ## 更小的首次下载
 
 - **需要提供两个 gzip 副本**（首次打开约少下载 29 MB）：引擎的客户机包 `engine/webpod-guest.data.gz`（在 0.5 的引擎 dist 中，并列在其 `engine-manifest.json` 里），以及宿主进程使用的 npm 只读树 `host-exec/tree.bin.gz`（`vite build` 会把它写在 `hostExec.tree` 旁边；否则用 `gzip -9 -k tree.bin` 生成）。请按原样提供，不要带 `Content-Encoding`（[部署](deploy.zh-CN.md)，“响应头”）。没有它们时会直接获取文件本身，与 0.4 相同。
+
+## 启动
+
+- **`waitFor: "workspace"`** 是新增的（`docs/guide.zh-CN.md` 的“guest 就绪之前”），不使用它时没有任何变化。类型为此有两处放宽：
+  - `HostExecStatus.node` 可能为 `"starting"`，但仅在使用它时出现。由 TypeScript 检查穷尽性的、针对 `node` 的 `switch` 需要加上这一分支。
+  - `pod.ready` 新增了 `workspace`。
+- **自定义的 net Worker**（使用其他脚本的 `netWorker(url)`）：SDK 发送 `start` 的时间可能晚于启动开始时。0.5 的 net Worker 在收到第一条这类消息时才获取其 wasm，而不是在加载时获取。

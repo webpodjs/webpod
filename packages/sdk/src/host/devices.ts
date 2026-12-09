@@ -193,6 +193,10 @@ export class DeviceWorker {
       clearTimeout(timer);
     }
     this.#worker.terminate();
+    // What it had not answered fails now, not at its timeout.
+    this.#error ??= new WebPodError("DISPOSED", `device worker ${this.url} stopped`);
+    for (const w of this.#waiters) w.reject(this.#error);
+    this.#waiters.clear();
   }
 }
 

@@ -122,6 +122,17 @@ await pod.ready.guest; // guest 已就绪：pod.guestState 为 "ready"
 
 guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以及 wpm 工具以外的命令，后者由镜像对其 `PATH` 的清单路由到宿主：见 [host-exec.zh-CN.md](host-exec.zh-CN.md) 的“客户机就绪之前”；以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
 
+**工作区优先**（`waitFor: "workspace"`）：FS Worker 一旦提供工作区（以及由它提供时的 `$HOME` 和 `/tmp`），`Pod.boot` 就返回，早于 net Worker 和宿主进程。在慢速网络上，net Worker 的下载不再与 FS Worker 的下载争抢带宽，因此编辑器的文件树会更早出现：10 Mbit/s 下约早 1.4 s，2 Mbit/s 下约早 6 s，而宿主进程就绪的时间与 `"host"` 大致相同。工作区上的 `pod.fs` 立即可用，包括 `watch`。进程、`pod.net` 和 `pod.tools` 会等待 `pod.ready.host`，在此之前 `pod.hostExec.status.node` 为 `"starting"`。在此期间启动的进程会在宿主阶段完成后才开始运行；在那之前它的 `runner` 为 `undefined`。
+
+```js
+const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "workspace" });
+await pod.fs.readdir("/workspace"); // 立即可用
+pod.hostExec.status.node; // "starting"
+await pod.ready.host; // 宿主进程、pod.net：与 waitFor "host" 之后相同
+```
+
+如果宿主阶段失败（net Worker 没能启动），`pod.ready.host` 以该错误 reject；等待它的进程和连接，以及 `pod.ready.guest`，也以同一错误 reject。工作区继续可用，因此应用可以提示“终端不可用”，同时保留编辑器。0.5 之前的执行源无法以这种方式启动：`Pod.boot` 会立即以 `UNSUPPORTED` reject（消息以 `UNSUPPORTED: waitFor "workspace":` 开头），此时可以改用 `waitFor: "host"` 启动。
+
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
 ---

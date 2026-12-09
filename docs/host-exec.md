@@ -171,7 +171,7 @@ const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
 
 ### Before the guest is up
 
-With `Pod.boot({ waitFor: "host" })` (`docs/guide.md`, "Before the guest is up") host processes start before the guest has booted: `status.node` is `"on"` once `Pod.boot` resolves, and `pod.spawn` of `node`, `npm` and `npx` runs on the host at once, with the workspace, the host shares, the net Worker and the ports. Until the guest is up:
+With `Pod.boot({ waitFor: "host" })` (`docs/guide.md`, "Before the guest is up") host processes start before the guest has booted: `status.node` is `"on"` once `Pod.boot` resolves, and `pod.spawn` of `node`, `npm` and `npx` runs on the host at once, with the workspace, the host shares, the net Worker and the ports. With `waitFor: "workspace"` they come a stage later: `status.node` is `"starting"` until `pod.ready.host`, and a `pod.spawn` meanwhile starts once the host stage is done. Until the guest is up:
 
 - their children that run in the guest (a shell script, `git`, a native program), and a process that falls back to the guest, wait for it, then run there;
 - they route their node children by the built-in rules only: the fallback tables (the image's `/etc/webpod/host-exec.json`, the learned one in `$HOME`) are read from the guest once it is up, and apply to the processes started after that. A child the image's table would send to the guest starts on the host, and falls back by itself if it does what host mode cannot;
