@@ -7,6 +7,7 @@ import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExi
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
+import { holdUntilPageCached } from "../bfcache.js";
 import { ramBytes, snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
@@ -765,9 +766,19 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   };
   globalThis.addEventListener?.("pagehide", flush);
   globalThis.document?.addEventListener?.("visibilitychange", onVisibility);
+  // Into the back/forward cache (bfcache.ts): the FS Worker closes the pod's stores now, their locks and handles,
+  // after the host processes ended (late). The engine and the net Worker hold nothing of the pod's another page needs:
+  // they go at the dispose once the page is back.
+  const unhold = holdUntilPageCached({
+    late: true,
+    release: () => {
+      if (fs && !fs.worker.stopNow()) options.onLog?.("warn", "the page went into the back/forward cache: the FS Worker did not close the pod's storage in time, another page of the pod may not boot until this one is gone");
+    },
+  });
   const unlisten = () => {
     globalThis.removeEventListener?.("pagehide", flush);
     globalThis.document?.removeEventListener?.("visibilitychange", onVisibility);
+    unhold();
   };
   const freezePaths = options.freezePaths ?? ["/data"];
   const snapshotFs = fs;

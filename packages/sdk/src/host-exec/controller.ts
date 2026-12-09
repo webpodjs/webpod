@@ -1,5 +1,6 @@
 import { STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
+import { holdUntilPageCached } from "../bfcache.js";
 import { constrainedDevice } from "../features.js";
 import { ProcessOutput } from "../output.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodListen, PodListenChange, PodListens, Signal } from "../types.js";
@@ -665,7 +666,17 @@ export class HostExecController implements HostExecSide {
       Atomics.store(new Int32Array(this.#pids), 0, this.#pidBase);
       Atomics.store(new Int32Array(this.#pids), 1, (crypto.getRandomValues(new Uint32Array(1))[0] | 1) >> 0);
     }
+    // Into the back/forward cache (bfcache.ts): its processes end and its Workers go now, their locks with them (a
+    // SQLite file's, host-lock.js), before the FS Worker closes the pod's storage.
+    this.#unhold = holdUntilPageCached({
+      release: () => {
+        for (const p of this.#stopAll()) void p.then((w) => this.#retire(w), () => {});
+        this.#shim?.close();
+      },
+    });
   }
+
+  readonly #unhold: () => void;
 
   /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */
   static async create(backend: PodBackend, options: HostExecOptions = {}): Promise<HostExecController> {
@@ -1133,13 +1144,20 @@ export class HostExecController implements HostExecSide {
 
   async dispose(): Promise<void> {
     if (this.#disposed) return;
+    const warm = this.#stopAll();
+    await this.#announce();
+    this.#shim?.close();
+    await Promise.allSettled(warm.map((p) => p.then((w) => this.#retire(w))));
+  }
+
+  /** What dispose does at once: its processes killed, its Workers terminated; the pool's booting ones, to retire. */
+  #stopAll(): Promise<HostWorker>[] {
     this.#disposed = true;
     this.#enabled = false;
+    this.#unhold();
     this.#offHeld?.();
     this.#offGuest?.();
     this.#statusListeners.clear();
-    await this.#announce();
-    this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
     this.#burstTimer = null;
@@ -1147,7 +1165,7 @@ export class HostExecController implements HostExecSide {
     const warm = [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)];
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
-    await Promise.allSettled(warm.map((p) => p.then((w) => this.#retire(w))));
+    return warm;
   }
 
   get #execPath(): string {

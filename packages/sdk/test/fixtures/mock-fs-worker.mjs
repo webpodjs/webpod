@@ -151,8 +151,14 @@ parentPort.on("message", async (msg) => {
     post({ type: "log", level: "info", text: "fs detach-engine" });
     post({ type: "engine-detached" });
   } else if (msg.type === "stop") {
-    post({ type: "log", level: "info", text: "fs stop" });
+    post({ type: "log", level: "info", text: "fs stop" + (msg.quick ? " quick" : "") });
     stopped = true;
+    // (a quick one's words, as the FS Worker's: its waits settled, then stopped; workerData.stuck: neither, ever)
+    if (msg.done && !workerData?.stuck) {
+      const word = new Int32Array(msg.done);
+      Atomics.store(word, 0, 1);
+      Atomics.store(word, 1, 1);
+    }
     post({ type: "stopped" });
   }
 });
