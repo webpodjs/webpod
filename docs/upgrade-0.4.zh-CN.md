@@ -22,3 +22,8 @@
 - **`PodBackend`** 新增了若干可选成员（`guestState`、`guest`、`onGuest`、`podCa`、`listens`）：自定义后端无需实现。
 - **自定义的 net Worker**（`netWorker(url)` 使用其他脚本）会在引擎的 `attach` 之前收到 `{ type: "start" }`，需要以 `{ type: "started" }` 应答；收到 `{ type: "detach" }` 时以 `{ type: "detached" }` 应答（`packages/net-worker/README.md` 的“Messages”）。**自定义的 FS Worker** 在一个不是 Pod 最后一个的引擎结束时会收到 `{ type: "detach-engine" }`，需要以 `{ type: "engine-detached" }` 应答。
 - **TypeScript**：`EngineOptions.manifestUrl` 改为可选（纯宿主 Pod 没有它；带容器的 Pod 仍然需要，缺少时报 `ENGINE_UNAVAILABLE`），引擎 Pod 的 `pod.backend` 为 `StagedEngineBackend`（`bootedFrom` 可能为 `null`）。
+
+## 从 0.4.0 到 0.4.1
+
+- **处理信号的宿主进程不再仅凭 `p.kill()` 就会结束**：信号会交给它的处理函数（node 的 `process.on`、WASIX 程序的信号回调：git 清理它未完成的克隆），处理函数可能让它继续运行，与原生相同。必须让它结束时，应在超时后发送 SIGKILL（先 `p.kill()`，若 `p.exit` 仍未完成再 `p.kill("SIGKILL")`）：见 [0.4.1 的发布说明](release-notes/0.4.1.zh-CN.md#从-040-升级)。
+- **0.4.1 的镜像** 带有客户机 agent 对进入客户机的空闲宿主连接的修复，以及面向手机和平板的 384 MiB 启动快照（`boot-384m/`，与 `boot/` 一起传入）。
