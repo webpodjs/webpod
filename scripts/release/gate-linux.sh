@@ -20,7 +20,8 @@
 #                this commit, else its tarball or its line in GATE_TOOLS/DIGESTS), one npm has against npm's;
 #                publish.sh --dry-run of the new ones
 #   harness      host-exec's browser harness (test/run.mjs) in the browsers, --native, --net, --native --net
-#   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1)
+#   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1); the
+#                checkout's FS Worker and SDK builds, else (a fresh worktree) the assets'
 #   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
 #                and net Workers, SDK and host-exec; Pyodide staged for pyodide-pod (scripts/stage-pyodide.sh); every
 #                spec but nodefast's and those of their own items (tools-pod, yarn-pod, preview-sandbox), and but
@@ -256,6 +257,14 @@ item_harness() {
 item_fsw() {
   l=$out/fsw; mkdir -p "$l"
   use_checkout_host_exec
+  # test/browser.mjs serves the checkout's packages/fs-worker/dist and packages/sdk/dist: the assets' where it has none
+  linked=
+  for p in fs-worker sdk; do
+    d=$here/packages/$p/dist
+    [ -e "$d" ] && continue
+    stage_assets || { record fsw fail "staging failed" "$out/stage.log"; return; }
+    ln -s "$stage/$p" "$d" && linked="$linked $d"
+  done
   ok=1; detail=
   for b in $browsers; do
     (cd "$here/packages/fs-worker" && node test/browser.mjs "$b") > "$l/$b.log" 2>&1 || ok=
@@ -265,6 +274,8 @@ item_fsw() {
     (cd "$here/packages/fs-worker" && PROFILE=1 node test/browser.mjs webkit) > "$l/webkit-profile.log" 2>&1 || ok=
     detail="$detail""webkit, persistent profile $(grep -c '^ok' "$l/webkit-profile.log") ok, $(grep -c '^FAIL' "$l/webkit-profile.log") failed" ;;
   esac
+  # shellcheck disable=SC2086
+  [ -n "$linked" ] && rm -f $linked && detail="$detail (the assets' FS Worker and SDK)"
   [ -n "$ok" ] && record fsw pass "$detail" "$l" || record fsw fail "$detail" "$l"
 }
 
