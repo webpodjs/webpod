@@ -1,5 +1,6 @@
-//! New files whole or absent after a crash (docs/design/workspace-fs.md): a new regular file's
-//! creation is logged with its bytes, once they are durable.
+//! Crash points (docs/design/workspace-fs.md): a new file whole or absent, its creation logged
+//! with its bytes once they are durable; a removed file's object removed only once the record of
+//! its removal is flushed.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,14 +37,13 @@ fn opts(packs: PackMode) -> WorkspaceOptions {
 }
 
 /// A content store whose writes reach storage at a flush (an OPFS object made in the background,
-/// a pack's writes): `stored` is what a state rebuilt from storage has. What a removal took from
-/// it is in `removed`. The flush of `refused`'s object fails as on a full origin; `full` is what
+/// a pack's writes), and its removals at once: `stored` is what a state rebuilt from storage has.
+/// The flush of `refused`'s object fails as on a full origin; `full` is what
 /// [`ContentStore::known_full`] says.
 #[derive(Clone)]
 struct Staged {
     inner: MemoryContent,
     stored: MemoryContent,
-    removed: MemoryContent,
     refused: Rc<Cell<Ino>>,
     full: Rc<Cell<bool>>,
 }
@@ -53,7 +53,6 @@ impl Default for Staged {
         Self {
             inner: MemoryContent::with_packs(),
             stored: MemoryContent::with_packs(),
-            removed: MemoryContent::with_packs(),
             refused: Rc::default(),
             full: Rc::default(),
         }
@@ -72,9 +71,7 @@ impl ContentStore for Staged {
         self.inner.truncate(ino, size).await
     }
     async fn remove(&mut self, ino: Ino) -> crate::Result<()> {
-        if let Some(o) = self.stored.objects.remove(&ino) {
-            self.removed.objects.insert(ino, o);
-        }
+        self.stored.remove(ino).await?;
         self.inner.remove(ino).await
     }
     async fn flush(&mut self, ino: Ino) -> crate::Result<()> {
@@ -112,9 +109,7 @@ impl ContentStore for Staged {
         Ok(())
     }
     async fn pack_remove(&mut self, n: u32) -> crate::Result<()> {
-        if let Some(p) = self.stored.packs.remove(&n) {
-            self.removed.packs.insert(n, p);
-        }
+        self.stored.pack_remove(n).await?;
         self.inner.pack_remove(n).await
     }
     async fn pack_list(&mut self) -> crate::Result<Vec<u32>> {
@@ -168,8 +163,7 @@ fn open(mode: PackMode) -> Ws {
 
 /// What another FS Worker opens once the page is gone at once: the log's records, every one
 /// written (a tab's crash: the OS keeps what was written) or only those flushed (a power loss),
-/// and the contents that reached storage. A removal is taken as durable with the records before
-/// it (as ext4's journal orders them): with the records flushed, what was removed is still there.
+/// and the contents that reached storage.
 fn reopen(
     content: Staged,
     v1: [MemoryLogFile; 2],
@@ -184,17 +178,14 @@ fn reopen(
             durable: data,
         }
     };
-    let mut stored = content.stored;
-    if flushed {
-        for (ino, o) in content.removed.objects {
-            stored.objects.entry(ino).or_insert(o);
-        }
-        for (n, p) in content.removed.packs {
-            stored.packs.entry(n).or_insert(p);
-        }
-    }
     let v2 = v2.unwrap_or_default().map(keep);
-    block_on(Workspace::open_v2(stored, v1.map(keep), v2, opts(mode))).unwrap()
+    block_on(Workspace::open_v2(
+        content.stored,
+        v1.map(keep),
+        v2,
+        opts(mode),
+    ))
+    .unwrap()
 }
 
 fn crashed(ws: &Ws, flushed: bool, mode: PackMode) -> Crashed {
@@ -700,4 +691,140 @@ fn while_the_origin_is_known_full_a_new_file_is_logged_at_once() {
     open_file(&mut ws, ROOT_INO, "g", b"bytes");
     let got = files(&mut crashed(&ws, false, PackMode::Off));
     assert!(!got.contains_key("/g"));
+}
+
+/// \`ino\`'s object: in the store, and in what reached storage.
+fn has_object(ws: &Ws, ino: Ino) -> [bool; 2] {
+    let c = ws.content();
+    [
+        c.inner.objects.contains_key(&ino),
+        c.stored.objects.contains_key(&ino),
+    ]
+}
+
+#[test]
+fn a_file_removed_keeps_its_bytes_until_the_record_of_its_removal_is_flushed() {
+    // A power loss drops what the log had not flushed: a removal undone so keeps the file's bytes,
+    // rather than leaving its name on an object that is gone (zeros).
+    for quiet in [false, true] {
+        let mut ws = open(PackMode::Off);
+        let data = bytes(3 * INLINE_MAX as usize, 1);
+        let f = put(&mut ws, ROOT_INO, "f", &data);
+        block_on(ws.sync()).unwrap();
+        block_on(ws.unlink(ROOT_INO, b"f", false)).unwrap();
+        assert_eq!(has_object(&ws, f), [true, true]);
+        let got = files(&mut crashed(&ws, true, PackMode::Off));
+        assert!(got["/f"] == data);
+        // (the record written: the file is gone, its object an orphan the open collects)
+        assert!(files(&mut crashed(&ws, false, PackMode::Off)).is_empty());
+        // Flushed, by the sync after the burst or another: the object goes.
+        if quiet {
+            block_on(ws.sync_closed()).unwrap();
+        } else {
+            block_on(ws.sync()).unwrap();
+        }
+        assert_eq!(has_object(&ws, f), [false, false]);
+        assert!(files(&mut crashed(&ws, true, PackMode::Off)).is_empty());
+    }
+}
+
+#[test]
+fn a_file_renamed_over_keeps_its_bytes_until_the_rename_is_flushed() {
+    let mut ws = open(PackMode::Off);
+    let old = bytes(3 * INLINE_MAX as usize, 1);
+    let f = put(&mut ws, ROOT_INO, "f", &old);
+    block_on(ws.sync()).unwrap();
+    let new = bytes(3 * INLINE_MAX as usize, 2);
+    put(&mut ws, ROOT_INO, "f.tmp", &new);
+    block_on(ws.rename(ROOT_INO, b"f.tmp", ROOT_INO, b"f")).unwrap();
+    assert_eq!(has_object(&ws, f), [true, true]);
+    let got = files(&mut crashed(&ws, true, PackMode::Off));
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["/f"]);
+    assert!(got["/f"] == old);
+    block_on(ws.fsync(ROOT_INO)).unwrap();
+    assert_eq!(has_object(&ws, f), [false, false]);
+    let got = files(&mut crashed(&ws, true, PackMode::Off));
+    assert!(got["/f"] == new);
+}
+
+#[test]
+fn a_file_removed_while_open_keeps_its_bytes_until_its_last_close_is_flushed() {
+    let mut ws = open(PackMode::Off);
+    let data = bytes(3 * INLINE_MAX as usize, 1);
+    let f = put(&mut ws, ROOT_INO, "f", &data);
+    block_on(ws.sync()).unwrap();
+    ws.pin(f).unwrap();
+    block_on(ws.unlink(ROOT_INO, b"f", false)).unwrap();
+    block_on(ws.sync()).unwrap();
+    // Open: its object stays (a reader goes on); at its last close it is removed, once the
+    // record of that is flushed.
+    block_on(ws.unpin(f)).unwrap();
+    assert_eq!(has_object(&ws, f), [true, true]);
+    block_on(ws.sync()).unwrap();
+    assert_eq!(has_object(&ws, f), [false, false]);
+    assert!(files(&mut crashed(&ws, true, PackMode::Off)).is_empty());
+}
+
+#[test]
+fn a_new_file_removed_before_its_creation_is_logged_gives_its_room_back_at_once() {
+    let mut ws = open(PackMode::Off);
+    let f = put(&mut ws, ROOT_INO, "f", &bytes(3 * INLINE_MAX as usize, 1));
+    block_on(ws.sync_closed()).unwrap();
+    let g = put(&mut ws, ROOT_INO, "g", &bytes(3 * INLINE_MAX as usize, 2));
+    block_on(ws.unlink(ROOT_INO, b"g", false)).unwrap();
+    assert_eq!(has_object(&ws, g), [false, false]);
+    // (a logged one waits for the flush)
+    block_on(ws.unlink(ROOT_INO, b"f", false)).unwrap();
+    assert_eq!(has_object(&ws, f), [true, true]);
+}
+
+#[test]
+fn a_write_that_finds_no_room_gets_the_room_of_the_files_removed_before_it() {
+    let limit = 3 * INLINE_MAX as usize;
+    let mut ws: Workspace<MemoryContent, MemoryLogFile> = block_on(Workspace::open(
+        MemoryContent::with_limit(limit),
+        Default::default(),
+        opts(PackMode::Off),
+    ))
+    .unwrap();
+    put(&mut ws, ROOT_INO, "a", &vec![1; limit]);
+    block_on(ws.sync()).unwrap();
+    block_on(ws.unlink(ROOT_INO, b"a", false)).unwrap();
+    assert_eq!(
+        ws.content().used(),
+        limit,
+        "removed once its removal is flushed"
+    );
+    // The write that finds no room flushes the log, the removal goes, and it is tried again.
+    let b = open_file(&mut ws, ROOT_INO, "b", &vec![2; limit]);
+    assert_eq!(ws.getattr(b).unwrap().size, limit as u64);
+    assert_eq!(ws.content().used(), limit);
+    // As does a create that needs an object.
+    block_on(ws.unpin(b)).unwrap();
+    block_on(ws.sync()).unwrap();
+    block_on(ws.unlink(ROOT_INO, b"b", false)).unwrap();
+    ws.set_inline_budget(0);
+    let c = open_file(&mut ws, ROOT_INO, "c", &[3; 100]);
+    assert_eq!(ws.getattr(c).unwrap().size, 100);
+    assert_eq!(ws.content().used(), 100);
+}
+
+#[test]
+fn an_inode_number_given_again_after_a_crash_does_not_get_the_removed_files_bytes() {
+    let mut ws = open(PackMode::Off);
+    put(&mut ws, ROOT_INO, "keep", b"keep");
+    let old = bytes(3 * INLINE_MAX as usize, 1);
+    let f = put(&mut ws, ROOT_INO, "f", &old);
+    block_on(ws.sync()).unwrap();
+    block_on(ws.unlink(ROOT_INO, b"f", false)).unwrap();
+    // The page gone before the flush, the record written: the object an orphan, collected at the
+    // open, and the number given again.
+    let mut c = crashed(&ws, false, PackMode::Off);
+    assert!(!c.content().objects.contains_key(&f));
+    let g = block_on(c.create(ROOT_INO, b"g", Kind::File, 0o644, 0, 0, 0)).unwrap();
+    assert_eq!(g.ino, f);
+    let mut buf = vec![0; 16];
+    assert_eq!(block_on(c.read(g.ino, 0, &mut buf)), Ok(0));
+    block_on(c.write(g.ino, 0, b"new")).unwrap();
+    assert_eq!(files(&mut c)["/g"], b"new");
 }

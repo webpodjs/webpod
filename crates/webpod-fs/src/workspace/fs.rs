@@ -188,6 +188,10 @@ pub struct Workspace<C, L> {
     /// A log write failed for want of space since the last one that did not: new files are logged
     /// at once meanwhile, so that the create that finds no room gets ENOSPC.
     log_full: bool,
+    /// Objects of files whose removal is logged but maybe not durable yet: removed once the log is
+    /// flushed ([`Workspace::flush_log`]), so that a power loss that drops the removal's record
+    /// leaves the file as it was, with its bytes, not reading zeros.
+    doomed: Vec<Ino>,
 }
 
 fn valid_name(name: &[u8]) -> R<()> {
@@ -349,7 +353,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 return Err(e);
             }
         }
-        match self.log.append(ops).await {
+        let mut appended = self.log.append(ops).await;
+        if matches!(appended, Err(crate::Error::NoSpace(_))) && self.made_room().await {
+            appended = self.log.append(ops).await;
+        }
+        match appended {
             Ok(()) => {
                 self.log_full = false;
                 Ok(())
@@ -697,6 +705,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             pending: BTreeMap::new(),
             pending_at: HashMap::new(),
             log_full: false,
+            doomed: Vec::new(),
         };
         // Best effort: what fails (a full origin) leaves the store as it is, at version 2, its
         // packs read; changed nodes stay dirty for the next sync.
@@ -849,11 +858,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             let mut u = Undo::default();
             u.dirty.push((ino, self.dirty.remove(&ino)));
             u.removed.push(self.nodes.remove(&ino).expect("exists"));
+            let logged = !self.pending.contains_key(&ino);
             self.commit(&[Op::Del(ino)], u).await?;
             self.pending.remove(&ino);
             match inline {
                 Some(len) => self.inline_bytes -= len,
-                None if object => self.content.remove(ino).await?,
+                None if object => self.remove_object(ino, logged).await?,
                 None => self.pack_gone = true,
             }
         }
@@ -916,9 +926,16 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if matches!(kind, Kind::Dir | Kind::Symlink) {
             return Err(Errno::EINVAL);
         }
-        let ino = self
+        let ino = match self
             .add_entry_with(dir, name, kind, perm, uid, gid, &[], rdev)
-            .await?;
+            .await
+        {
+            Err(Errno::ENOSPC) if self.made_room().await => {
+                self.add_entry_with(dir, name, kind, perm, uid, gid, &[], rdev)
+                    .await?
+            }
+            r => r?,
+        };
         self.getattr(ino)
     }
 
@@ -1167,10 +1184,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         ];
         let (more, remove) = self.drop_link(ino, dir, name, now, &mut u);
         ops.extend(more);
+        let logged = !self.pending.contains_key(&ino);
         self.commit(&ops, u).await?;
         self.pending_unlinked(ino, dir, name);
         if remove {
-            self.content.remove(ino).await?;
+            self.remove_object(ino, logged).await?;
         }
         self.event(EventKind::Delete, path, rmdir);
         Ok(())
@@ -1317,6 +1335,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             ops.push(self.put(ndir));
         }
         ops.push(self.put(src));
+        let dst_logged = dst.is_some_and(|d| !self.pending.contains_key(&d));
         self.commit(&ops, u).await?;
         if let Some(d) = dst {
             self.pending_unlinked(d, ndir, nname);
@@ -1327,7 +1346,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.dirty.remove(&src);
         }
         if let Some(ino) = remove_content {
-            self.content.remove(ino).await?;
+            self.remove_object(ino, dst_logged).await?;
         }
         self.event(EventKind::Delete, opath, src_dir);
         self.event(EventKind::Create, npath, src_dir);
@@ -1335,6 +1354,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     }
 
     pub async fn setattr(&mut self, ino: Ino, set: SetAttr) -> R<Attr> {
+        match self.set_attr(ino, set).await {
+            Err(Errno::ENOSPC) if self.made_room().await => self.set_attr(ino, set).await,
+            r => r,
+        }
+    }
+
+    async fn set_attr(&mut self, ino: Ino, set: SetAttr) -> R<Attr> {
         let n = self.node(ino)?;
         let (kind, old_size) = (n.attr.kind, n.attr.size);
         if let Some(size) = set.size {
@@ -1476,6 +1502,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
 
     /// Writes `data` at `offset`, extending the file as needed.
     pub async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> R<usize> {
+        match self.write_bytes(ino, offset, data).await {
+            Err(Errno::ENOSPC) if self.made_room().await => {
+                self.write_bytes(ino, offset, data).await
+            }
+            r => r,
+        }
+    }
+
+    async fn write_bytes(&mut self, ino: Ino, offset: u64, data: &[u8]) -> R<usize> {
         let a = self.node(ino)?.attr;
         match a.kind {
             Kind::File => {}
@@ -1570,7 +1605,32 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if self.dirty.contains(&ino) {
             self.make_durable(ino).await?;
         }
+        self.flush_log().await
+    }
+
+    /// The object of `ino`, a file whose removal was just logged (`logged`; else a new file whose
+    /// creation never was): removed once that record is flushed ([`Workspace::doomed`]), or now.
+    async fn remove_object(&mut self, ino: Ino, logged: bool) -> R<()> {
+        if logged {
+            self.doomed.push(ino);
+            return Ok(());
+        }
+        Ok(self.content.remove(ino).await?)
+    }
+
+    /// After an ENOSPC: whether room was made, by removing the objects of the files whose removal
+    /// waits for the log's flush (the log flushed first), for what found none to be tried again.
+    async fn made_room(&mut self) -> bool {
+        !self.doomed.is_empty() && self.flush_log().await.is_ok()
+    }
+
+    /// Flushes the log, then removes the objects of the files whose removal it now holds durably
+    /// ([`Workspace::doomed`]). One that cannot be removed is an orphan, which the next open collects.
+    async fn flush_log(&mut self) -> R<()> {
         self.log.flush().await?;
+        for ino in std::mem::take(&mut self.doomed) {
+            let _ = self.content.remove(ino).await;
+        }
         Ok(())
     }
 
@@ -1720,7 +1780,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.log_full |= matches!(e, crate::Error::NoSpace(_));
             self.dirty
                 .extend(dirty.into_iter().filter(|i| self.nodes.contains_key(i)));
-            let _ = self.log.flush().await;
+            let _ = self.flush_log().await;
             return Err(e.into());
         }
         if !ops.is_empty() {
@@ -1728,16 +1788,16 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         self.dirty.extend(kept);
         if let Some(e) = failed {
-            let _ = self.log.flush().await;
+            let _ = self.flush_log().await;
             return Err(e.into());
         }
         if let Some(e) = new_failed {
-            let _ = self.log.flush().await;
+            let _ = self.flush_log().await;
             return Err(e);
         }
         // Durable first: a compaction (into the other file) that fails, as on a full origin where
         // that file has no room (WebKit), leaves them logged, and is tried again later.
-        self.log.flush().await?;
+        self.flush_log().await?;
         if self.log.wants_compaction() || self.log.shrunk(self.nodes.len()) {
             let snap = self.log_snapshot();
             if self.log.compact(&snap).await.is_err() {
