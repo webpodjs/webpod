@@ -208,10 +208,10 @@ struct Meta {
     name: Vec<u8>,
 }
 
-/// A new regular file whose creation is not logged yet ([`Workspace::materialize`]): its one link
-/// (`None` once unlinked while open) and when it was made.
+/// A new regular file whose creation is not logged yet ([`Workspace::materialize`]): its links
+/// (none once all were removed while it is open) and when it was made.
 struct Pending {
-    link: Option<(Ino, Vec<u8>)>,
+    links: Vec<(Ino, Vec<u8>)>,
     since: Timespec,
 }
 
@@ -376,27 +376,22 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
     }
 
-    /// If `ino` is a new file whose creation is not logged: now linked as `dir/name`.
-    fn pending_link(&mut self, ino: Ino, dir: Ino, name: &[u8]) {
+    /// If `ino` is a new file whose creation is not logged: linked as `dir/name` too.
+    fn pending_linked(&mut self, ino: Ino, dir: Ino, name: &[u8]) {
+        if let Some(p) = self.pending.get_mut(&ino) {
+            p.links.push((dir, name.to_vec()));
+            self.pending_at.insert((dir, name.to_vec()), ino);
+        }
+    }
+
+    /// If `ino` is a new file whose creation is not logged: no longer linked as `dir/name`, and gone
+    /// with its node.
+    fn pending_unlinked(&mut self, ino: Ino, dir: Ino, name: &[u8]) {
         let Some(p) = self.pending.get_mut(&ino) else {
             return;
         };
-        if let Some(old) = p.link.replace((dir, name.to_vec())) {
-            self.pending_at.remove(&old);
-        }
-        self.pending_at.insert((dir, name.to_vec()), ino);
-    }
-
-    /// After the removal of a link of `ino`: if it is a new file whose creation is not logged, it
-    /// goes with its node, or has no link while open.
-    fn pending_unlinked(&mut self, ino: Ino) {
-        let link = match self.pending.get_mut(&ino) {
-            Some(p) => p.link.take(),
-            None => return,
-        };
-        if let Some(link) = link {
-            self.pending_at.remove(&link);
-        }
+        p.links.retain(|(d, n)| !(*d == dir && n == name));
+        self.pending_at.remove(&(dir, name.to_vec()));
         if !self.nodes.contains_key(&ino) {
             self.pending.remove(&ino);
         }
@@ -412,8 +407,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let mut failed = None;
         let (mut ops, mut dirs, mut done) = (Vec::new(), BTreeSet::new(), Vec::new());
         for &ino in inos {
-            let Some((dir, name)) = self.pending.get(&ino).and_then(|p| p.link.clone()) else {
-                continue;
+            let links = match self.pending.get(&ino) {
+                Some(p) if !p.links.is_empty() => p.links.clone(),
+                _ => continue,
             };
             let n = &self.nodes[&ino];
             let flush =
@@ -426,8 +422,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 continue;
             }
             ops.push(self.put(ino));
-            ops.push(Op::Link { dir, name, ino });
-            dirs.insert(dir);
+            for (dir, name) in links {
+                dirs.insert(dir);
+                ops.push(Op::Link { dir, name, ino });
+            }
             done.push(ino);
         }
         if !done.is_empty() {
@@ -438,10 +436,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
             self.log_full = false;
             for ino in done {
-                if let Some(Pending {
-                    link: Some(link), ..
-                }) = self.pending.remove(&ino)
-                {
+                for link in self.pending.remove(&ino).map_or(Vec::new(), |p| p.links) {
                     self.pending_at.remove(&link);
                 }
                 self.dirty.remove(&ino);
@@ -855,7 +850,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             u.dirty.push((ino, self.dirty.remove(&ino)));
             u.removed.push(self.nodes.remove(&ino).expect("exists"));
             self.commit(&[Op::Del(ino)], u).await?;
-            self.pending_unlinked(ino);
+            self.pending.remove(&ino);
             match inline {
                 Some(len) => self.inline_bytes -= len,
                 None if object => self.content.remove(ino).await?,
@@ -1030,14 +1025,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         // origin is known to be full: then at once, as before, for the create that finds no room to
         // get ENOSPC.
         if kind == Kind::File && !self.log_full && !self.content.known_full() {
-            self.pending.insert(
-                ino,
-                Pending {
-                    link: None,
-                    since: now,
-                },
-            );
-            self.pending_link(ino, dir, name);
+            let links = Vec::new();
+            self.pending.insert(ino, Pending { links, since: now });
+            self.pending_linked(ino, dir, name);
         } else if let Err(e) = self.commit(&ops, u).await {
             if object {
                 let _ = self.content.remove(ino).await;
@@ -1061,10 +1051,6 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         if self.node(ino)?.attr.nlink == u32::MAX {
             return Err(Errno::EMLINK);
-        }
-        // A new file not logged yet: logged first, so that it has one link while pending.
-        if self.pending.get(&ino).is_some_and(|p| p.link.is_some()) {
-            self.materialize(&[ino]).await?;
         }
         let now = self.now();
         let mut u = Undo::default();
@@ -1093,8 +1079,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.put(ino),
         ];
         self.commit(&ops, u).await?;
-        // (an open new file unlinked before its creation was logged, linked again)
-        self.pending_link(ino, dir, name);
+        // (a new file whose creation is not logged: logged with its links)
+        self.pending_linked(ino, dir, name);
         let path = self.entry_path(dir, name);
         self.event(EventKind::Create, path, false);
         self.getattr(ino)
@@ -1182,7 +1168,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let (more, remove) = self.drop_link(ino, dir, name, now, &mut u);
         ops.extend(more);
         self.commit(&ops, u).await?;
-        self.pending_unlinked(ino);
+        self.pending_unlinked(ino, dir, name);
         if remove {
             self.content.remove(ino).await?;
         }
@@ -1241,7 +1227,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.pending
                 .iter()
                 .filter(|&(&i, p)| {
-                    p.link.is_some() && self.nodes[&i].pins == 0 && self.is_ancestor(src, i)
+                    self.nodes[&i].pins == 0
+                        && p.links.iter().any(|&(d, _)| self.is_ancestor(src, d))
                 })
                 .map(|(&i, _)| i)
                 .collect()
@@ -1332,9 +1319,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         ops.push(self.put(src));
         self.commit(&ops, u).await?;
         if let Some(d) = dst {
-            self.pending_unlinked(d);
+            self.pending_unlinked(d, ndir, nname);
         }
-        self.pending_link(src, ndir, nname);
+        self.pending_unlinked(src, odir, oname);
+        self.pending_linked(src, ndir, nname);
         if src_durable {
             self.dirty.remove(&src);
         }
@@ -1568,7 +1556,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let new: Vec<Ino> = if self.node(ino)?.attr.kind == Kind::Dir {
             self.pending
                 .iter()
-                .filter(|(_, p)| p.link.as_ref().is_some_and(|(d, _)| *d == ino))
+                .filter(|(_, p)| p.links.iter().any(|&(d, _)| d == ino))
                 .map(|(&i, _)| i)
                 .collect()
         } else {
@@ -1657,7 +1645,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             .pending
             .iter()
             .filter(|&(i, p)| {
-                p.link.is_some()
+                !p.links.is_empty()
                     && (scope == Scope::All
                         || self.nodes.get(i).is_some_and(|n| n.pins == 0)
                         || now.is_some_and(|t| t.sec - p.since.sec >= PENDING_OPEN_SECS))

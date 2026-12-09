@@ -385,8 +385,6 @@ fn a_new_file_is_whole_or_absent_after_a_crash_at_any_step() {
         block_on(ws.rename(pkg, b"n", pkg, b"n2")).unwrap();
         m.check(ws, mode, "a new file renamed to a free name");
         block_on(ws.link(n_ino, pkg, b"hard")).unwrap();
-        m.written.insert("/pkg/n2".into(), n.clone());
-        m.written.insert("/pkg/hard".into(), n);
         m.check(ws, mode, "a new file linked");
         block_on(ws.unlink(pkg, b"hard", false)).unwrap();
         m.written.remove("/pkg/hard");
@@ -425,6 +423,8 @@ fn a_new_file_is_whole_or_absent_after_a_crash_at_any_step() {
         let p = data(&mut m, big);
         let p_ino = open_file(ws, pkg, "p", &p);
         block_on(ws.periodic_sync()).unwrap();
+        m.written.insert("/pkg/n2".into(), n);
+        m.flushed = m.written.clone();
         m.check(ws, mode, "a periodic sync, a new file open");
         later(PENDING_OPEN_SECS);
         block_on(ws.periodic_sync()).unwrap();
@@ -473,20 +473,22 @@ fn a_directory_renamed_has_its_closed_new_files_whole_or_the_rename_fails() {
         bytes(3 * INLINE_MAX as usize, 3),
     );
     let x_ino = put(&mut ws, tmp, "x", &x);
-    put(&mut ws, tmp, "y", &y);
+    let y_ino = put(&mut ws, tmp, "y", &y);
+    // (another link of it outside the directory)
+    block_on(ws.link(y_ino, ROOT_INO, b"y2")).unwrap();
     let z_ino = open_file(&mut ws, tmp, "z", &z);
     ws.content().refused.set(x_ino);
     let renamed = block_on(ws.rename(ROOT_INO, b".tmp", ROOT_INO, b"pkg"));
     assert_eq!(renamed, Err(Errno::ENOSPC));
-    assert_eq!(names(&ws, ROOT_INO), [".tmp"]);
+    assert_eq!(names(&ws, ROOT_INO), [".tmp", "y2"]);
     let got = files(&mut crashed(&ws, false, PackMode::Off));
-    assert!(got.keys().all(|p| p.starts_with("/.tmp/")), "{got:?}");
+    assert!(!got.keys().any(|p| p.starts_with("/pkg")), "{got:?}");
     ws.content().refused.set(0);
     block_on(ws.rename(ROOT_INO, b".tmp", ROOT_INO, b"pkg")).unwrap();
     // The open one stays as it is: absent after a crash.
     let got = files(&mut crashed(&ws, false, PackMode::Off));
-    assert_eq!(got.keys().collect::<Vec<_>>(), ["/pkg/x", "/pkg/y"]);
-    assert!(got["/pkg/x"] == x && got["/pkg/y"] == y);
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["/pkg/x", "/pkg/y", "/y2"]);
+    assert!(got["/pkg/x"] == x && got["/pkg/y"] == y && got["/y2"] == y);
     block_on(ws.unpin(z_ino)).unwrap();
     block_on(ws.sync_closed()).unwrap();
     let got = files(&mut crashed(&ws, false, PackMode::Off));
@@ -502,14 +504,43 @@ fn names<C: ContentStore, L: LogFile>(ws: &Workspace<C, L>, dir: Ino) -> Vec<Str
 }
 
 #[test]
-fn a_link_to_a_new_file_logs_it_first() {
+fn a_new_file_linked_is_logged_with_its_links() {
     let mut ws = open(PackMode::Off);
+    block_on(ws.sync()).unwrap();
+    let before = log_lens(&mut ws);
     let data = bytes(3 * INLINE_MAX as usize, 1);
     let f = put(&mut ws, ROOT_INO, "f", &data);
     block_on(ws.link(f, ROOT_INO, b"g")).unwrap();
-    let got = files(&mut crashed(&ws, false, PackMode::Off));
+    assert_eq!(log_lens(&mut ws), before);
+    assert!(files(&mut crashed(&ws, false, PackMode::Off)).is_empty());
+    block_on(ws.sync_closed()).unwrap();
+    let got = files(&mut crashed(&ws, true, PackMode::Off));
     assert_eq!(got.keys().collect::<Vec<_>>(), ["/f", "/g"]);
     assert!(got["/f"] == data && got["/g"] == data);
+}
+
+#[test]
+fn a_new_file_linked_under_its_name_and_its_temporary_one_removed_is_logged_once() {
+    // How git writes an object: a temporary file written and closed, linked to the object's name,
+    // the temporary name removed. Nothing is logged until the sync after the burst, which logs the
+    // file under its name.
+    let mut ws = open(PackMode::Off);
+    let objects = mkdir(&mut ws, ROOT_INO, "objects");
+    block_on(ws.sync()).unwrap();
+    let before = log_lens(&mut ws);
+    let mut want = BTreeMap::new();
+    for i in 0..3u8 {
+        let data = bytes(if i == 0 { 100 } else { 3 * INLINE_MAX as usize }, i);
+        let tmp = put(&mut ws, objects, "tmp_obj", &data);
+        let name = format!("{i:02x}");
+        block_on(ws.link(tmp, objects, name.as_bytes())).unwrap();
+        block_on(ws.unlink(objects, b"tmp_obj", false)).unwrap();
+        want.insert(format!("/objects/{name}"), data);
+    }
+    assert_eq!(log_lens(&mut ws), before);
+    assert!(files(&mut crashed(&ws, false, PackMode::Off)).is_empty());
+    block_on(ws.sync_closed()).unwrap();
+    assert_eq!(files(&mut crashed(&ws, true, PackMode::Off)), want);
 }
 
 #[test]
