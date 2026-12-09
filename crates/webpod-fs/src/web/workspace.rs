@@ -17,6 +17,7 @@ use super::opfs::{OpfsProbe, probe_opfs, probe_opfs_again};
 use super::room;
 use crate::error::{Error, Result};
 use crate::workspace::log::{reserve_room, reserve_to};
+use crate::workspace::read_cache::{Cached, ReadCache};
 use crate::workspace::{
     ContentStore, Errno, Ino, LogFile, MemoryContent, MemoryLogFile, Timespec, Workspace,
     WorkspaceOptions,
@@ -72,6 +73,28 @@ fn write_at(h: &FileSystemSyncAccessHandle, offset: u64, data: &[u8]) -> Result<
     Ok(())
 }
 
+/// `buf` at `offset` of `file` (`h`'s): `fill` bytes from there read and kept for the next reads
+/// (`None`: `buf`'s alone, a read too large for the cache).
+fn cached_read(
+    cache: &mut ReadCache,
+    file: Cached,
+    h: &FileSystemSyncAccessHandle,
+    offset: u64,
+    buf: &mut [u8],
+    fill: Option<usize>,
+) -> Result<usize> {
+    let Some(fill) = fill else {
+        return read_at(h, offset, buf);
+    };
+    let mut bytes = vec![0; fill];
+    let got = read_at(h, offset, &mut bytes)?;
+    bytes.truncate(got);
+    let n = got.min(buf.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    cache.keep(file, offset, bytes);
+    Ok(n)
+}
+
 /// Workspace file contents in OPFS: `<dir>/<inode>`, with an LRU of open sync handles.
 ///
 /// Creating an OPFS file and its sync access handle takes about 1 ms (two round trips to the
@@ -100,7 +123,15 @@ pub struct OpfsContent {
     bg: Rc<RefCell<Background>>,
     /// Packs ([`OpfsContent::with_packs`]).
     packs: Option<Packs>,
+    /// Ranges of objects and packs small reads read ([`READ_BLOCK`] from each miss's offset).
+    cache: ReadCache,
 }
+
+/// What a small read of an object or a pack that misses [`OpfsContent`]'s cache reads, and how
+/// many such ranges it keeps (4 MiB). rg over the TypeScript repository (70,000 files, most in
+/// packs) in an incognito context, where each OPFS read is an IPC: 70,600 reads, 9.3 s, before.
+const READ_BLOCK: usize = 128 << 10;
+const READ_RANGES: usize = 32;
 
 /// A store's packs (docs/design/workspace-packs.md): `<store>/<pod>/packs/<n>`, made when the
 /// first one is, each held open with a sync access handle (a pack is written at its end and
@@ -940,6 +971,7 @@ impl OpfsContent {
             written: HashSet::new(),
             bg: Rc::default(),
             packs: None,
+            cache: ReadCache::new(READ_BLOCK, READ_RANGES),
         }
     }
 
@@ -1244,6 +1276,7 @@ impl ContentStore for OpfsContent {
         if self.bg.borrow().creating.contains_key(&ino) {
             return Ok(());
         }
+        self.cache.forget(Cached::Object(ino));
         self.unremoved(ino).await;
         // A full origin: made at once instead of in the background, so that the create gets
         // the ENOSPC and no bytes are held for an object that cannot be made.
@@ -1317,10 +1350,15 @@ impl ContentStore for OpfsContent {
             buf[..n].copy_from_slice(&c.data[start..start + n]);
             return Ok(n);
         }
-        match self.handle(ino, false).await? {
-            Some(h) => read_at(h, offset, buf),
-            None => Ok(0),
+        let file = Cached::Object(ino);
+        if self.cache.read(file, offset, buf) {
+            return Ok(buf.len());
         }
+        let fill = self.cache.fill_len(buf.len());
+        let Some(h) = self.handle(ino, false).await?.cloned() else {
+            return Ok(0);
+        };
+        cached_read(&mut self.cache, file, &h, offset, buf, fill)
     }
 
     async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<()> {
@@ -1372,6 +1410,11 @@ impl ContentStore for OpfsContent {
             );
         }
         self.written.insert(ino);
+        // (a write that failed may have written some of its bytes)
+        match &written {
+            Ok(()) => self.cache.wrote(Cached::Object(ino), offset, data),
+            Err(_) => self.cache.forget(Cached::Object(ino)),
+        }
         match written {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -1400,6 +1443,7 @@ impl ContentStore for OpfsContent {
         if let Some(h) = self.handle(ino, false).await? {
             if h.get_size().map_err(js_err)? as u64 > size {
                 h.truncate_with_f64(size as f64).map_err(js_err)?;
+                self.cache.truncated(Cached::Object(ino), size);
             }
         }
         Ok(())
@@ -1407,6 +1451,7 @@ impl ContentStore for OpfsContent {
 
     async fn remove(&mut self, ino: Ino) -> Result<()> {
         self.written.remove(&ino);
+        self.cache.forget(Cached::Object(ino));
         {
             let mut b = self.bg.borrow_mut();
             if let Some(c) = b.creating.get_mut(&ino) {
@@ -1576,6 +1621,7 @@ impl ContentStore for OpfsContent {
     /// last byte, so a pack costs at most twice what it holds, and its size when full (appends
     /// stop before `size`: its last byte is below it).
     async fn pack_create(&mut self, n: u32, _size: u64) -> Result<()> {
+        self.cache.forget(Cached::Pack(n));
         let p = self.packs()?;
         let dir = p.dir(true).await?.expect("made");
         let name = n.to_string();
@@ -1605,15 +1651,27 @@ impl ContentStore for OpfsContent {
         if matches!(r, Err(Error::NoSpace(_))) && made_room(&self.bg, data.len()).await {
             r = write_at(&h, offset, data);
         }
+        // (a write that failed may have written some of its bytes)
         match r {
-            Ok(()) => Ok(()),
-            Err(e) => Err(no_space_if_full(e).await),
+            Ok(()) => {
+                self.cache.wrote(Cached::Pack(n), offset, data);
+                Ok(())
+            }
+            Err(e) => {
+                self.cache.forget(Cached::Pack(n));
+                Err(no_space_if_full(e).await)
+            }
         }
     }
 
     async fn pack_read(&mut self, n: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let file = Cached::Pack(n);
+        if self.cache.read(file, offset, buf) {
+            return Ok(buf.len());
+        }
+        let fill = self.cache.fill_len(buf.len());
         let h = self.packs()?.handle(n).await?;
-        read_at(&h, offset, buf)
+        cached_read(&mut self.cache, file, &h, offset, buf, fill)
     }
 
     async fn pack_flush(&mut self, n: u32) -> Result<()> {
@@ -1627,6 +1685,7 @@ impl ContentStore for OpfsContent {
     }
 
     async fn pack_remove(&mut self, n: u32) -> Result<()> {
+        self.cache.forget(Cached::Pack(n));
         let p = self.packs()?;
         if let Some(h) = p.handles.remove(&n) {
             h.close();
