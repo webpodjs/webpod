@@ -2099,9 +2099,11 @@ async function lastPack(opfs) {
 }
 
 // A page that went at once in the middle of npm's work (an FS Worker terminated: its unlinked files' objects left as
-// orphans), then npm again after the reload: write-file-atomic's temp files (the orphans' numbers given again) renamed
-// over package.json and the lockfiles, and their bytes after a clean open. With objects (packs: false) and with packs;
-// the second page going at once too, or stopped. ?only=crashnpm&rounds=<n>: more of them.
+// orphans), then npm again after the reload: its last writes, package.json and the lockfiles rewritten (truncated and
+// written) or replaced by a temp file renamed over them (write-file-atomic; the orphans' numbers given again), and their
+// bytes after a clean open. The second page stopped, or gone at once right after those writes: the truncate was logged
+// at once, the writes are at their close (Workspace::replaced) and the rename's source before it, else the files would
+// be empty. With objects (packs: false) and with packs. ?only=crashnpm&rounds=<n>: more of them.
 async function crashNpm(opfs) {
   if (!opfs) return;
   const rounds = Number(new URLSearchParams(location.search).get("rounds") ?? 2);
@@ -2133,6 +2135,11 @@ async function crashNpm(opfs) {
     };
     const write = (ws, path, data) => inDir(ws, path, (f) => [p9(14, T(), u32(f), nameOf(path), u32(0o1102), u32(0o644), u32(0)), p9(118, T(), u32(f), u64(0), u32(data.length), data)]);
     const unlink = (ws, path) => inDir(ws, path, (f) => [p9(76, T(), u32(f), nameOf(path), u32(0))]);
+    // npm's writeFile of a file that is there: open with O_TRUNC, write, close
+    const rewrite = async (ws, path, data) => {
+      const parts = path.split("/");
+      return ok(await exchange(ws, [p9(110, T(), u32(0), u32(46), u16(parts.length), ...parts), p9(12, T(), u32(46), u32(0o1001)), p9(118, T(), u32(46), u64(0), u32(data.length), data), p9(120, T(), u32(46))]));
+    };
     // write-file-atomic: a temp file next to the file, written and closed, renamed over it
     const atomic = async (ws, path, data, n) => {
       const tmp = `${path}.${n.toString(16)}`;
@@ -2167,12 +2174,13 @@ async function crashNpm(opfs) {
       for (let k = 0; k < 60; k++) steps &&= await unlink(ws, `proj/node_modules/p${round}-${k}.js`);
       wk.w.terminate();
       await sleep(50);
-      // npm after the reload: the files written again; that page goes at once too every other round.
+      // npm after the reload: its packages, then its last writes, package.json and the lockfiles (truncated and
+      // written, or written to a temp file renamed over them); that page goes at once after them every other round.
       let s2;
       ({ wk, ws, ok: s2 } = await start());
       const gen = 3 + round * 10, size = (i) => sizes[i] + 2000 + round;
-      for (const [i, f] of files.entries()) steps &&= await atomic(ws, f, bytes(f, gen, size(i)), 200 + round);
       for (let k = 0; k < 40; k++) steps &&= await write(ws, `proj/node_modules/q${round}-${k}.js`, bytes("q" + k, round, 3000));
+      for (const [i, f] of files.entries()) steps &&= i === 1 ? await atomic(ws, f, bytes(f, gen, size(i)), 200 + round) : await rewrite(ws, f, bytes(f, gen, size(i)));
       if (round % 2) wk.w.terminate();
       else {
         for (let i = 0; i < 1500; i++) {

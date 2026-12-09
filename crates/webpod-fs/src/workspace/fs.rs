@@ -159,6 +159,9 @@ pub struct Workspace<C, L> {
     /// A compaction failed (a full origin): none more until the next open.
     compact_off: bool,
     dirty: BTreeSet<Ino>,
+    /// Files truncated to 0 while open (O_TRUNC, ftruncate), logged at their last close
+    /// ([`Workspace::replaced`]).
+    truncated: BTreeSet<Ino>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
     pub(crate) inline_bytes: u64,
@@ -482,6 +485,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             pack_churn: false,
             compact_off: false,
             dirty: BTreeSet::new(),
+            truncated: BTreeSet::new(),
             events: Vec::new(),
             opts,
             inline_bytes,
@@ -627,11 +631,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let n = self.node_mut(ino)?;
         n.pins = n.pins.saturating_sub(1);
         if n.pins == 0 && n.attr.nlink > 0 {
-            return self.closed(ino).await;
+            self.closed(ino).await?;
+            self.replaced(ino).await;
+            return Ok(());
         }
         if n.pins == 0 && n.attr.nlink == 0 {
             let inline = n.inline.as_ref().map(|d| d.len() as u64);
             let object = n.packed.is_none();
+            self.truncated.remove(&ino);
             let mut u = Undo::default();
             u.dirty.push((ino, self.dirty.remove(&ino)));
             u.removed.push(self.nodes.remove(&ino).expect("exists"));
@@ -650,8 +657,21 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     pub async fn written(&mut self, ino: Ino) -> R<()> {
         if self.node(ino)?.pins == 0 {
             self.closed(ino).await?;
+            self.replaced(ino).await;
         }
         Ok(())
+    }
+
+    /// A file truncated to 0 and written since, at its close: how npm, editors and most programs
+    /// replace a file's contents (open with O_TRUNC, write, close). Its bytes are made durable and
+    /// its node logged now rather than at the next sync, as ext4's auto_da_alloc does: the
+    /// truncate was logged at once, so a state rebuilt from the log before that sync (a crash,
+    /// another tab taking the workspace over) would have the file empty. Best effort: what fails
+    /// stays dirty for the next sync. New files keep the periodic sync (npm install's thousands).
+    async fn replaced(&mut self, ino: Ino) {
+        if self.truncated.remove(&ino) && self.dirty.contains(&ino) {
+            let _ = self.make_durable(ino).await;
+        }
     }
 
     /// `ino`, linked and not open: a file small enough goes into a pack (its object goes), else a
@@ -978,6 +998,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 _ => {}
             }
         }
+        // Over a file (write-file-atomic: a temp file written, then renamed over the old one): the
+        // source's bytes made durable and its node logged first, as ext4's auto_da_alloc does, so
+        // that a state rebuilt from the log has its contents under the name, not the empty file it
+        // was until a sync. Best effort: the rename goes on.
+        if dst.is_some() && !src_dir && self.dirty.contains(&src) {
+            let _ = self.make_durable(src).await;
+        }
         let (opath, npath) = (self.entry_path(odir, oname), self.entry_path(ndir, nname));
         let now = self.now();
         let mut ops = Vec::new();
@@ -1122,6 +1149,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         self.dirty.remove(&ino);
         let op = self.put(ino);
         self.commit(&[op], u).await?;
+        if set.size == Some(0) && attr.kind == Kind::File {
+            self.truncated.insert(ino);
+        }
         if shrink_object {
             self.content.truncate(ino, attr.size).await?;
         }
@@ -1262,33 +1292,38 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Makes `ino`'s data and attributes durable.
     pub async fn fsync(&mut self, ino: Ino) -> R<()> {
         self.node(ino)?;
-        if self.dirty.remove(&ino) {
-            // Still dirty if this fails: a later fsync or sync logs it.
-            let n = &self.nodes[&ino];
-            let flushed = match (&n.inline, n.packed) {
-                (None, None) => self.content.flush(ino).await,
-                (None, Some(e)) if self.pack_dirty.contains(&e.pack) => {
-                    self.content.pack_flush(e.pack).await.inspect(|_| {
-                        self.pack_dirty.remove(&e.pack);
-                    })
-                }
-                _ => Ok(()),
-            };
-            let logged = match flushed {
-                Ok(()) => self.log.append(&[self.put(ino)]).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = logged {
-                self.dirty.insert(ino);
-                return Err(e.into());
-            }
+        if self.dirty.contains(&ino) {
+            self.make_durable(ino).await?;
         }
         self.log.flush().await?;
         Ok(())
     }
 
+    /// A dirty `ino`'s bytes made durable (its object, or its pack), then its node logged (the log
+    /// not flushed); still dirty if this fails, for a later fsync or sync.
+    async fn make_durable(&mut self, ino: Ino) -> R<()> {
+        let n = &self.nodes[&ino];
+        let flushed = match (&n.inline, n.packed) {
+            (None, None) if n.attr.kind == Kind::File => self.content.flush(ino).await,
+            (None, Some(e)) if self.pack_dirty.contains(&e.pack) => {
+                self.content.pack_flush(e.pack).await.inspect(|_| {
+                    self.pack_dirty.remove(&e.pack);
+                })
+            }
+            _ => Ok(()),
+        };
+        flushed?;
+        self.log.append(&[self.put(ino)]).await?;
+        self.dirty.remove(&ino);
+        Ok(())
+    }
+
     /// Makes everything durable, compacting the log when it has grown.
     pub async fn sync(&mut self) -> R<()> {
+        // (truncated without an open: no close follows; the sync logs it)
+        let nodes = &self.nodes;
+        self.truncated
+            .retain(|i| nodes.get(i).is_some_and(|n| n.pins > 0));
         let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
         // Packs first: the records point into them. A file whose contents cannot be made durable
         // (on a full origin, an object that could not be made) stays dirty, and so do those with
@@ -1791,6 +1826,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             (true, Some(v1)) => (self.content, v1, Some(active), self.opts),
             (_, alt) => (self.content, active, alt, self.opts),
         }
+    }
+
+    /// Whether `ino` has changes the next sync logs.
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self, ino: Ino) -> bool {
+        self.dirty.contains(&ino)
     }
 
     /// What [`Workspace::into_parts_v2`] would give for a store at version 2, the workspace going
