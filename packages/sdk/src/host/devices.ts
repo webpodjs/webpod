@@ -486,7 +486,7 @@ const WORKSPACE_SHARE = "webpod-ws";
 
 export type FsVolume =
   | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number; indirect?: boolean; indirectMin?: number }
-  | { class: "9p"; id: string; msize: number; localPaths?: string[]; mountPoint?: string };
+  | { class: "9p"; id: string; msize: number; localPaths?: string[]; mountPoint?: string; trees?: boolean };
 
 /**
  * Why storage is not persistent (from the FS Worker): "" = persistent. Workspace "shared": persistent,
@@ -536,6 +536,12 @@ export interface FsWorkerAttachment {
   onStorageStalled?(listener: (what: string, ms: number, advice: string) => void): () => void;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
+  /**
+   * The read-only trees' share (`webpod-trees`, an image that declares it; docs/design/agent-protocol.md "Read-only
+   * trees in the guest"): `add` hands the FS Worker a tree for the guest (the SharedArrayBuffer itself), over the
+   * ones before. Null without it.
+   */
+  readonly treesShare: { id: string; msize: number; add(tree: SharedArrayBuffer): Promise<void> } | null;
   /**
    * The host shares (`init.shares`: webpod-home at /root, webpod-tmp at /tmp; e4-integration.md §2.3): their
    * devices are attached whenever the FS Worker serves them, the guest mounts them for `hostExec` only.
@@ -624,8 +630,31 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   const shares: ShareAttachment[] = [];
   const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
   const hostShares: { id: string; mountPoint: string }[] = [];
+  let treesShare: FsWorkerAttachment["treesShare"] = null;
+  let treeReqs = 0;
   for (const v of volumes) {
-    if (v.class === "9p") {
+    if (v.class === "9p" && v.trees === true) {
+      // Its device is the snapshot's; the host-exec controller mounts it in the guest once it has a tree there.
+      shares.push({
+        id: v.id,
+        msize: v.msize,
+        trees: true,
+        async attach({ memory, toEngine, fromEngine }: DeviceRings) {
+          live.add(`9p:${v.id}`);
+          await worker.request({ type: "attach", id: v.id, ...worker.engineMemory(memory), toEngine, fromEngine }, (m) => m.type === "ready" && m.id === v.id);
+        },
+        detach: detachVolume(`9p:${v.id}`),
+      });
+      treesShare = {
+        id: v.id,
+        msize: v.msize,
+        async add(tree) {
+          const req = ++treeReqs;
+          const m = await worker.request({ type: "tree-add", req, share: v.id, tree }, (r) => r.type === "tree-added" && r.req === req);
+          if (typeof m.error === "string") throw new WebPodError("EINVAL", `${v.id}: ${m.error}`);
+        },
+      };
+    } else if (v.class === "9p") {
       const host = v.id !== WORKSPACE_SHARE && v.mountPoint !== undefined;
       if (host) hostShares.push({ id: v.id, mountPoint: v.mountPoint! });
       shares.push({
@@ -672,6 +701,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     },
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,
+    treesShare,
     hostShares,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
     ...(reply.sharePorts === true ? { openSharePort: (id: string, port: MessagePort) => worker.post({ type: "fs-port", port, share: id }, [port]) } : {}),

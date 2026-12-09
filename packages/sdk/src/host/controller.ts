@@ -125,6 +125,8 @@ export interface ShareAttachment {
   localPaths?: string[];
   /** A host share (`$HOME`, `/tmp` of host processes): mounted only for `hostExec` (`EngineOptions.hostShares`). */
   host?: boolean;
+  /** The read-only trees' share (`webpod-trees`): no mountPoint, the host-exec controller mounts it once it has a tree. */
+  trees?: boolean;
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }

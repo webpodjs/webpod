@@ -1648,6 +1648,52 @@ test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each
   await assert.rejects(pod.hostExec.addTree(ab(9)), (e) => e instanceof WebPodError && e.code === "DISPOSED");
 });
 
+test("trees in the guest (hostTrees): every tree but npm's, at its roots, once the guest is up; addTree's before it resolves", async () => {
+  const te = new TextEncoder();
+  // host-exec's tree format: [u32 path length][path][u32 mode][u32 data length][data].
+  const tree = (paths) => {
+    const parts = paths.map((p) => te.encode(p));
+    const buf = new ArrayBuffer(parts.reduce((n, p) => n + 13 + p.length, 0)), dv = new DataView(buf), u8 = new Uint8Array(buf);
+    let o = 0;
+    for (const p of parts) {
+      dv.setUint32(o, p.length, true);
+      u8.set(p, o + 4);
+      dv.setUint32(o + 4 + p.length, 0o100644, true);
+      dv.setUint32(o + 8 + p.length, 1, true);
+      u8[o + 12 + p.length] = 120;
+      o += 13 + p.length;
+    }
+    return buf;
+  };
+  const added = [];
+  const logs = [];
+  const be = backend();
+  be.hostTrees = {
+    add: async (buf, roots) => {
+      added.push([buf, roots]);
+      if (roots.includes("/broken")) throw new Error("mount failed");
+      return { kept: roots.filter((r) => r === "/srv") };
+    },
+  };
+  const workers = hostWorkers();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const npm = tree(["/usr/local/lib/node_modules/npm/package.json"]);
+  const app = tree(["/opt/srv/out/a.js", "/opt/srv/package.json", "/opt/srv/node_modules/x/index.js"]);
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, tree: [npm, app], onLog: (l, t) => logs.push(l + " " + t) } });
+  await until(() => added.length === 1);
+  // (the app's tree, as host processes have it: a SharedArrayBuffer; its roots its files' directories, outermost)
+  assert.ok(added[0][0] instanceof SharedArrayBuffer);
+  assert.deepEqual(added[0][1], ["/opt/srv"]);
+  await pod.hostExec.addTree(tree(["/srv/x"]), { roots: ["/srv/"] });
+  assert.deepEqual(added.map(([, r]) => r), [["/opt/srv"], ["/srv"]]);
+  assert.ok(logs.some((l) => l === "info host-exec: the guest has files of its own at /srv: a tree's files there are the host processes' only"), logs.join("\n"));
+  // One that fails: logged, addTree still resolves (host processes have it).
+  await pod.hostExec.addTree(tree(["/broken/y"]), { roots: ["/broken"] });
+  assert.ok(logs.some((l) => /^warn host-exec: a tree is not in the guest \(mount failed\)/.test(l)), logs.join("\n"));
+  assert.equal(added.length, 3);
+  await pod.dispose();
+});
+
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {
   const { pod, be, workers } = await boot({ pool: 1 });
   await until(() => be.list.length === 1 && typeof be.list[0].onerror === "function");
