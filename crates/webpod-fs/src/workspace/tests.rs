@@ -1661,3 +1661,37 @@ fn a_rename_over_a_file_logs_its_source_first() {
     assert_eq!(read_all(&mut other, f), new);
     assert_eq!(names(&other, ROOT_INO), ["package-lock.json"]);
 }
+
+#[test]
+fn a_create_in_a_big_directory_costs_what_it_costs_in_a_small_one() {
+    // A change in a directory logs its node: a copy of its every entry made it O(entries), and
+    // git's checkout of a repository with 25,000 files in one directory O(n²).
+    let n = 6_000;
+    let timed = |dirs: usize| {
+        let mut ws = fresh();
+        let inos: Vec<Ino> = (0..dirs)
+            .map(|d| {
+                block_on(ws.mkdir(ROOT_INO, format!("d{d}").as_bytes(), 0o755, 0, 0))
+                    .unwrap()
+                    .ino
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let name = format!("file-{i}");
+            block_on(ws.create(inos[i % dirs], name.as_bytes(), Kind::File, 0o644, 0, 0, 0))
+                .unwrap();
+        }
+        let took = t.elapsed();
+        let ws = reopen(ws, false);
+        assert_eq!(names(&ws, inos[0]).len(), n / dirs);
+        let f = ws.resolve(b"/workspace/d0/file-0", true).unwrap();
+        assert_eq!(ws.getattr(f).unwrap().kind, Kind::File);
+        took
+    };
+    let (one, many) = (timed(1), timed(100));
+    assert!(
+        one < many * 4,
+        "{n} creates: {one:?} in one directory, {many:?} over 100"
+    );
+}

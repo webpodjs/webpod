@@ -596,7 +596,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     }
 
     fn put(&self, ino: Ino) -> Op {
-        Op::Put(Box::new(self.nodes[&ino].clone()))
+        Op::Put(Box::new(logged(&self.nodes[&ino])))
     }
 
     /// Guest path of a directory (of any inode: its primary link's).
@@ -2299,11 +2299,28 @@ fn new_node(ino: Ino, kind: Kind, perm: u32, uid: u32, gid: u32, now: Timespec) 
     }
 }
 
+/// A node as its `Op::Put` has it: without its directory entries, which are logged as `Link`s
+/// (`write_op` never wrote them). A clone of them copied a directory's every entry at each change
+/// in it: a create in a directory of 25,000 files took 1.4 ms.
+fn logged(n: &Node) -> Node {
+    Node {
+        attr: n.attr,
+        xattrs: n.xattrs.clone(),
+        target: n.target.clone(),
+        entries: BTreeMap::new(),
+        parent: n.parent,
+        name: n.name.clone(),
+        inline: n.inline.clone(),
+        packed: n.packed,
+        pins: n.pins,
+    }
+}
+
 /// Ops recreating every node and entry.
 fn snapshot(nodes: &HashMap<Ino, Node>) -> Vec<Op> {
     let mut ops: Vec<Op> = nodes
         .values()
-        .map(|n| Op::Put(Box::new(n.clone())))
+        .map(|n| Op::Put(Box::new(logged(n))))
         .collect();
     for n in nodes.values() {
         for (name, &ino) in &n.entries {
