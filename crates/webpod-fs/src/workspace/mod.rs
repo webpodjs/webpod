@@ -12,6 +12,8 @@ mod dump;
 mod errno;
 mod fs;
 pub mod log;
+#[cfg(test)]
+mod new_file_tests;
 mod node;
 mod pack;
 #[cfg(test)]

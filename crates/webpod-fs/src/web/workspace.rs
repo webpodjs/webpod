@@ -1678,6 +1678,10 @@ impl ContentStore for OpfsContent {
     async fn room_for(&mut self, bytes: u64) -> bool {
         room_for(bytes).await
     }
+
+    fn known_full(&self) -> bool {
+        self.bg.borrow().full || room::known_full()
+    }
 }
 
 /// One half of the metadata log, an OPFS file held open with a sync access handle. In WebKit
@@ -2015,6 +2019,9 @@ impl ContentStore for AnyContent {
     }
     async fn room_for(&mut self, bytes: u64) -> bool {
         either!(self, c => c.room_for(bytes).await, Opfs, Memory, AnyContent)
+    }
+    fn known_full(&self) -> bool {
+        either!(self, c => c.known_full(), Opfs, Memory, AnyContent)
     }
 }
 

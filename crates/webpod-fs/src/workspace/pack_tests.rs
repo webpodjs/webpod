@@ -1007,7 +1007,8 @@ fn a_tree_written_in_a_temporary_directory_and_renamed_into_place_is_whole_after
  {
     // wpm's install: a package unpacked into pkgs/.tmp-<pid>, the directory renamed to its name;
     // the page gone at once (what was logged stays, the files' sizes a sync would have logged do
-    // not) before a sync. A file renamed to a new name, the same.
+    // not) before a sync. A new file renamed to a free name is absent (its creation is logged with
+    // its bytes, at the next sync), not empty.
     for mode in [PackMode::Off, PackMode::On] {
         let mut ws = open(new_store(), mode);
         let tmp = block_on(ws.mkdir(ROOT_INO, b".tmp-1", 0o755, 0, 0))
@@ -1041,6 +1042,10 @@ fn a_tree_written_in_a_temporary_directory_and_renamed_into_place_is_whole_after
             let n = block_on(ws.read(ino, 0, &mut buf)).unwrap();
             assert_eq!(&buf[..n], &data[..], "{name} ({mode:?})");
         }
-        assert_eq!(read(&mut ws, "f"), file, "{mode:?}");
+        assert_eq!(
+            ws.lookup(ROOT_INO, b"f").err(),
+            Some(Errno::ENOENT),
+            "{mode:?}"
+        );
     }
 }

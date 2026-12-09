@@ -74,6 +74,12 @@ pub trait ContentStore {
     async fn pack_len(&mut self, _n: u32) -> Result<u64> {
         Err(no_packs())
     }
+    /// Whether the origin is known to be full, or nearly (a write or a creation failed for want of
+    /// space lately): the workspace then logs a new file at once rather than with its bytes, so
+    /// that the create that finds no room gets ENOSPC.
+    fn known_full(&self) -> bool {
+        false
+    }
     /// Whether the origin has room for `bytes` more (a compaction's new pack, before its old one
     /// goes); true when the store cannot tell.
     async fn room_for(&mut self, _bytes: u64) -> bool {

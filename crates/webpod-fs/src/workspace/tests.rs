@@ -36,9 +36,13 @@ fn fresh() -> Ws {
     .unwrap()
 }
 
-/// Reopens from what was flushed (a crash) or from everything written (a clean restart).
+/// Reopens from what was flushed (a crash) or from everything written (a clean restart: a sync
+/// first, as an FS Worker's stop makes it).
 fn reopen(ws: Ws, crash: bool) -> Ws {
     let mut ws = ws;
+    if !crash {
+        block_on(ws.sync()).unwrap();
+    }
     let logs = std::mem::take(ws.log_files_mut()).map(|f| {
         let data = if crash {
             f.durable.clone()
@@ -817,11 +821,10 @@ fn an_operation_whose_log_record_fails_has_no_effect() {
     block_on(ws.sync()).unwrap();
     let before = state(&mut ws);
 
+    // (a regular file's create logs nothing: its creation goes with its bytes, at a sync,
+    // dirty_files_stay_dirty_when_their_sync_fails)
     type Step = fn(&mut Flaky, Ino, Ino, Ino, Ino) -> Result<(), Errno>;
     let steps: Vec<(&str, Step)> = vec![
-        ("create", |ws, d, _, _, _| {
-            block_on(ws.create(d, b"new", Kind::File, 0o644, 0, 0, 0)).map(|_| ())
-        }),
         ("mknod", |ws, d, _, _, _| {
             block_on(ws.create(d, b"dev", Kind::CharDev, 0o644, 0, 0, 0x0501)).map(|_| ())
         }),
@@ -1048,8 +1051,11 @@ fn a_sync_with_a_file_that_cannot_be_made_logs_the_others_and_flushes_the_log() 
     let small = block_on(ws.create(d.ino, b"small", Kind::File, 0o644, 0, 0, 0)).unwrap();
     block_on(ws.write(small.ino, 0, b"kept")).unwrap();
     assert_eq!(block_on(ws.sync()), Err(Errno::ENOSPC));
-    // A crash now: the directory and the small file's contents are there, the big file as its
-    // create logged it (its contents are not durable).
+    // Not logged yet: its fsync, and its directory's, tell.
+    assert_eq!(block_on(ws.fsync(big.ino)), Err(Errno::ENOSPC));
+    assert_eq!(block_on(ws.fsync(ROOT_INO)), Err(Errno::ENOSPC));
+    // A crash now: the directory and the small file's contents are there, not the big file (its
+    // creation is logged with its contents, which are not durable).
     let durable = ws.log_files_mut().each_ref().map(|f| MemoryLogFile {
         data: f.durable.clone(),
         durable: f.durable.clone(),
@@ -1062,8 +1068,7 @@ fn a_sync_with_a_file_that_cannot_be_made_logs_the_others_and_flushes_the_log() 
     .unwrap();
     let s = crashed.resolve(b"/workspace/d/small", true).unwrap();
     assert_eq!(read_all(&mut crashed, s), b"kept");
-    let b = crashed.resolve(b"/workspace/big", true).unwrap();
-    assert_eq!(crashed.getattr(b).unwrap().size, 0);
+    assert_eq!(crashed.resolve(b"/workspace/big", true), Err(Errno::ENOENT));
     // With room again, the next sync logs it.
     refused.set(0);
     block_on(ws.sync()).unwrap();
@@ -1567,8 +1572,9 @@ fn a_file_truncated_and_written_is_logged_at_its_last_close() {
 }
 
 #[test]
-fn a_new_file_written_is_logged_at_the_next_sync() {
-    // npm install's thousands of new files: no commit at each close.
+fn a_new_file_is_absent_until_a_sync_logs_it_whole() {
+    // npm install's thousands of new files: no commit at their creation nor at each close; before
+    // the sync, a state rebuilt from the log has no such file rather than an empty one.
     let mut ws = unflushed();
     let a = block_on(ws.create(ROOT_INO, b"new.js", Kind::File, 0o644, 0, 0, 0)).unwrap();
     ws.pin(a.ino).unwrap();
@@ -1576,8 +1582,10 @@ fn a_new_file_written_is_logged_at_the_next_sync() {
     block_on(ws.unpin(a.ino)).unwrap();
     assert!(ws.is_dirty(a.ino));
     let other = rebuilt(&mut ws);
-    let f = other.resolve(b"/workspace/new.js", true).unwrap();
-    assert_eq!(other.getattr(f).unwrap().size, 0);
+    assert_eq!(
+        other.resolve(b"/workspace/new.js", true),
+        Err(Errno::ENOENT)
+    );
     block_on(ws.sync()).unwrap();
     let mut other = rebuilt(&mut ws);
     let f = other.resolve(b"/workspace/new.js", true).unwrap();
@@ -1613,8 +1621,11 @@ fn a_sync_of_the_closed_files_logs_them_and_leaves_the_open_ones_dirty() {
             .unwrap();
         assert_eq!(read_all(&mut other, f), *data, "{name}");
     }
-    let f = other.resolve(b"/workspace/open.log", true).unwrap();
-    assert_eq!(other.getattr(f).unwrap().size, 0);
+    // (still open: absent, its creation logged with its bytes later)
+    assert_eq!(
+        other.resolve(b"/workspace/open.log", true),
+        Err(Errno::ENOENT)
+    );
     // Closed, it goes at the next one.
     block_on(ws.unpin(open)).unwrap();
     block_on(ws.sync_closed()).unwrap();
