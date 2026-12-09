@@ -1814,7 +1814,6 @@ pub enum AnyContent {
 
 /// Log file of an opened workspace.
 pub enum AnyLogFile {
-    Opfs(OpfsLogFile),
     Memory(MemoryLogFile),
     /// A store's files (`meta.a`, `meta.b`, `meta2.a`, `meta2.b`): made when first written, read
     /// as empty while there are none.
@@ -1824,11 +1823,22 @@ pub enum AnyLogFile {
 /// An [`OpfsLogFile`] opened when it is read, and made only when something is written to it: a
 /// workspace at version 1 gets no version 2 files (docs/design/workspace-packs.md), and a store
 /// whose open is refused no file at all (docs/design/workspace-fs.md).
+///
+/// A write, truncate or flush that fails other than for want of space closes its handle and opens
+/// the file again [`REOPEN_MS`] later, then tries once more: WebKit fails a handle it closed
+/// (invalidated) or whose write(2) failed with `InvalidStateError`, and a write a log record
+/// retries is the same bytes at the same offset. A file it had is not made again: one gone (the
+/// site's data deleted) stays gone, and the error stands.
 pub struct LazyOpfsLogFile {
     dir: FileSystemDirectoryHandle,
     name: &'static str,
     file: Option<OpfsLogFile>,
+    /// It has had a file.
+    had: bool,
 }
+
+/// How long a log file whose handle failed waits before it opens the file again (ms).
+const REOPEN_MS: u32 = 20;
 
 impl LazyOpfsLogFile {
     pub fn new(dir: FileSystemDirectoryHandle, name: &'static str) -> Self {
@@ -1836,22 +1846,43 @@ impl LazyOpfsLogFile {
             dir,
             name,
             file: None,
+            had: false,
         }
     }
 
-    /// The file, opened (`create`: made) if it is not yet; `None` when there is none.
+    /// The file, opened (`create`: made, unless it had one) if it is not yet; `None` when there is
+    /// none.
     async fn file(&mut self, create: bool) -> Result<Option<&mut OpfsLogFile>> {
         if self.file.is_none() {
-            if let Some(h) = open_sync(&self.dir, self.name, create).await? {
+            if let Some(h) = open_sync(&self.dir, self.name, create && !self.had).await? {
                 let size = h.get_size().map_err(js_err)? as u64;
                 self.file = Some(OpfsLogFile {
                     h,
                     size,
                     retry_at: 0,
                 });
+                self.had = true;
             }
         }
         Ok(self.file.as_mut())
+    }
+
+    /// The file to write to: made if it never was, an error if it is gone.
+    async fn made(&mut self) -> Result<&mut OpfsLogFile> {
+        let name = self.name;
+        self.file(true)
+            .await?
+            .ok_or_else(|| Error::Io(format!("{name}: gone (the site's data deleted?)")))
+    }
+
+    /// After `e`: whether the file was opened again, its handle closed first (see
+    /// [`LazyOpfsLogFile`]); not for want of space, nor without a handle.
+    async fn reopened(&mut self, e: &Error) -> bool {
+        if matches!(e, Error::NoSpace(_)) || self.file.take().is_none() {
+            return false;
+        }
+        sleep_ms(REOPEN_MS).await;
+        matches!(self.file(false).await, Ok(Some(_)))
     }
 }
 
@@ -1863,29 +1894,49 @@ impl LogFile for LazyOpfsLogFile {
         }
     }
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        self.file(true)
-            .await?
-            .expect("made")
-            .write_at(offset, data)
-            .await
+        let r = self.made().await?.write_at(offset, data).await;
+        if let Err(e) = &r {
+            if self.reopened(e).await {
+                return self.made().await?.write_at(offset, data).await;
+            }
+        }
+        r
     }
     async fn truncate(&mut self, len: u64) -> Result<()> {
-        match self.file(len > 0).await? {
+        let r = match self.file(len > 0).await? {
             Some(f) => f.truncate(len).await,
-            None => Ok(()),
+            None => return Ok(()),
+        };
+        if let Err(e) = &r {
+            if self.reopened(e).await {
+                return self.made().await?.truncate(len).await;
+            }
         }
+        r
     }
     async fn cut(&mut self, len: u64, upto: u64) -> Result<()> {
-        match self.file(false).await? {
+        let r = match self.file(false).await? {
             Some(f) => f.cut(len, upto).await,
-            None => Ok(()),
+            None => return Ok(()),
+        };
+        if let Err(e) = &r {
+            if self.reopened(e).await {
+                return self.made().await?.cut(len, upto).await;
+            }
         }
+        r
     }
     async fn flush(&mut self) -> Result<()> {
-        match self.file.as_mut() {
+        let r = match self.file.as_mut() {
             Some(f) => f.flush().await,
-            None => Ok(()),
+            None => return Ok(()),
+        };
+        if let Err(e) = &r {
+            if self.reopened(e).await {
+                return self.made().await?.flush().await;
+            }
         }
+        r
     }
     async fn size(&mut self) -> Result<u64> {
         match self.file(false).await? {
@@ -1970,7 +2021,6 @@ impl ContentStore for AnyContent {
 macro_rules! log_file {
     ($s:expr, $x:ident => $e:expr) => {
         match $s {
-            AnyLogFile::Opfs($x) => $e,
             AnyLogFile::Memory($x) => $e,
             AnyLogFile::Lazy($x) => $e,
         }
