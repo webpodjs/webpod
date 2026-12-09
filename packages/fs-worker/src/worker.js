@@ -133,7 +133,19 @@ let attached = 0;
 let engineAbort = new AbortController();
 let stopping = false;
 const pumps = [];
+/** The page ports of the workspace (serveWorkspace's event broadcast of each). */
 const broadcasts = [];
+/**
+ * Events for the pages: posted at once after PAGE_MS without any, else PAGE_MS after the last post (by the next
+ * flush, the interval's at the latest) or PAGE_BATCH at a time. A host process that writes files one by one made one
+ * message per change, and one call of each page watcher (20,000 files: 40,000 of each). Taken (replays.record), not
+ * posted yet: pageEvents, and a share's `later`. Host sessions get every batch's at once (their fs.watch, their
+ * generation words), and what waits for the page's replays posts them first (settle, clearOf).
+ */
+const PAGE_MS = 30;
+const PAGE_BATCH = 4096;
+let pageEvents = [];
+let pagePostedAt = -Infinity;
 /** Host sessions by client: { origin, view, gen, events, seq, abort }. */
 const hosts = new Map();
 /** 9P requests that reach paths by name (P9Server::paths): walk, lcreate, symlink, mknod, rename, link, mkdir, renameat, unlinkat, remove. */
@@ -446,11 +458,17 @@ function relativePath(p) {
   return parts.length && !parts.includes("..") ? parts.join("/") : null;
 }
 
-/** A share's changes to its host sessions (else dropped: nobody else sees them). */
-function flushShare(sh) {
+/** A share's changes to its host sessions and its page ports (else dropped: nobody else sees them); `pages`: false, to these as pageEvents go. */
+function flushShare(sh, pages = true) {
   const events = sh.fs?.takeEvents() ?? [];
   if (events.length && sh.hosts.size) toHosts(events, sh.hosts);
-  if (events.length) for (const b of sh.pages) b(events);
+  if (!sh.pages.length) return;
+  for (const e of events) sh.later.push(e);
+  if (!sh.later.length || (!pages && sh.later.length < PAGE_BATCH && performance.now() - sh.postedAt < PAGE_MS)) return;
+  sh.postedAt = performance.now();
+  const out = sh.later;
+  sh.later = [];
+  for (const b of sh.pages) b(out);
 }
 
 /**
@@ -494,8 +512,9 @@ function shareFs(sh) {
   return sh.opening;
 }
 
-function flushEvents() {
-  for (const sh of shares.values()) flushShare(sh);
+/** The changes made so far to the host sessions, the other tabs and the pages; `pages`: false, to the pages at most every PAGE_MS (pageEvents). */
+function flushEvents(pages = true) {
+  for (const sh of shares.values()) flushShare(sh, pages);
   if (!workspace) return;
   const all = workspace.takeEvents();
   if (all.length && hosts.size) toHosts(all);
@@ -505,7 +524,13 @@ function flushEvents() {
   // processes' (host:<client>), whose replays only become pending once the guest starts them (replays.js).
   const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page", ...(e.origin.startsWith("host:") ? { host: true } : {}) }));
   const events = replays.record(local, guestMounted);
-  if (events.length) for (const b of broadcasts) b(events, replays.seq);
+  if (!broadcasts.length) return;
+  for (const e of events) pageEvents.push(e);
+  if (!pageEvents.length || (!pages && pageEvents.length < PAGE_BATCH && performance.now() - pagePostedAt < PAGE_MS)) return;
+  pagePostedAt = performance.now();
+  const out = pageEvents;
+  pageEvents = [];
+  for (const b of broadcasts) b(out, replays.seq);
 }
 
 /** Workspace (or a share's) events to its host sessions: their generation words, then their event ports (unless quiet). */
@@ -519,12 +544,12 @@ function toHosts(events, sessions = hosts) {
 
 /** With host sessions, every change reaches them before its request is answered. */
 function flushForHosts() {
-  if (hosts.size) flushEvents();
+  if (hosts.size) flushEvents(false);
 }
 
 /** Serves this tab's workspace to the pod's other tabs on `channel`. */
 function startHost(podId, channel) {
-  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: flushEvents, log });
+  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: () => flushEvents(), log });
 }
 
 /**
@@ -718,7 +743,7 @@ async function onInit(m) {
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
     const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map(), pages: [] });
+    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -745,7 +770,7 @@ async function onInit(m) {
     hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
     // Also gives up replays without progress, waking what waits for them.
-    setInterval(flushEvents, 30);
+    setInterval(() => flushEvents(), 30);
     setInterval(periodicSync("workspace", () => workspace), 1000);
     setInterval(migrator("workspace", () => workspace), 1000);
     tWorkspace = performance.now();
@@ -753,7 +778,7 @@ async function onInit(m) {
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
   for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, mountPoint: sh.mountPoint });
   // Their events reach their host sessions after each request; what no session takes is dropped here.
-  if (shares.size && !workspace) setInterval(flushEvents, 30);
+  if (shares.size && !workspace) setInterval(() => flushEvents(), 30);
   // webpod-home's (a share kept in OPFS), as the workspace's.
   for (const sh of shares.values()) if (sh.store) setInterval(periodicSync(sh.id, () => sh.fs), 1000);
   for (const sh of shares.values()) if (sh.store) setInterval(migrator(sh.id, () => sh.fs), 1000);
@@ -1075,7 +1100,8 @@ const REPLAY_RETRIES = 16;
 async function retryReplayed(view, batch, replies) {
   const first = replies.findIndex((r, i) => replayFailed(batch[i], r));
   if (first < 0) return;
-  flushEvents();
+  // (the guest's changes taken: a replay it has begun is pending now; the pages get theirs as usual, or from the wait)
+  flushEvents(false);
   if (!replays.busy) return;
   let retried = false;
   for (let i = first; i < batch.length; i++) {
@@ -1125,7 +1151,7 @@ async function attachHost(m, sh) {
   if (sh) {
     pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       const replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
-      flushShare(sh);
+      flushShare(sh, false);
       return replies;
     }, { signal: abort.signal, spinUs }));
     post({ type: "ready", id: sh.id, client });
@@ -1135,7 +1161,7 @@ async function attachHost(m, sh) {
     // The guest's changes first (guestIdle): a replay it has just begun (a deleted path made again, which a host
     // process must not open and write: the agent removes it after) makes this batch take the replays' way.
     await guestIdle();
-    flushEvents();
+    flushEvents(false);
     let replies;
     if (!replays.busy) replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
     else {
@@ -1158,7 +1184,7 @@ async function attachHost(m, sh) {
       }
     }
     await retryReplayed(view, batch, replies);
-    flushEvents();
+    flushEvents(false);
     return replies;
   }, { signal: abort.signal, spinUs }));
   post({ type: "ready", id: "webpod-ws", client });
@@ -1203,7 +1229,7 @@ function onAttach(m) {
     pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       const fs = sh.fs ?? (await shareFs(sh));
       const replies = await Promise.all(batch.map((msg) => p9Of(fs, msg, mem)));
-      if (sh.hosts.size) flushShare(sh);
+      if (sh.hosts.size) flushShare(sh, false);
       return replies;
     }, { signal: engineAbort.signal, engine: true }));
     attached++;
@@ -1231,7 +1257,7 @@ function onAttach(m) {
           return reply instanceof Promise ? reply.catch((e) => failed(msg, e)) : reply;
         }));
         // A replay may just have finished; host sessions see the guest's changes at once.
-        if (replays.busy || hosts.size) flushEvents();
+        if (replays.busy || hosts.size) flushEvents(false);
         return replies;
       } finally {
         if (making && --guestInFlight === 0) {
@@ -1314,7 +1340,7 @@ self.onmessage = async ({ data: m }) => {
           const sh = shares.get(String(m.share));
           if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
           const fs = await shareFs(sh);
-          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh) }));
+          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh, false) }));
           return;
         }
         if (!workspace) throw new Error("fs-port: workspace disabled in init");

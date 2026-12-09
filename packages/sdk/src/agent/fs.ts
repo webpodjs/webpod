@@ -1,6 +1,6 @@
 import { WebPodError, type WebPodErrorCode } from "../errors.js";
 import { iterate } from "../streams.js";
-import type { DirEntry, FileType, FsEvent, FsEventType, FsWatcher, PodFs, Stat } from "../types.js";
+import type { DirEntry, FileType, FsEvent, FsEventType, FsWatchOptions, FsWatcher, PodFs, Stat } from "../types.js";
 import { type FileTypeId, type FsEventMsg, type FsOp, type FsReply, MAX_FS_CHUNK } from "./protocol.js";
 
 const ERRNO: Record<number, WebPodErrorCode> = {
@@ -161,7 +161,7 @@ export class AgentFs implements PodFs {
     return expect(await this.channel.request({ op: "readlink", path }), "path").path;
   }
 
-  async watch(path: string, listener: (events: FsEvent[]) => void, options: { recursive?: boolean } = {}): Promise<FsWatcher> {
+  async watch(path: string, listener: (events: FsEvent[]) => void, options: FsWatchOptions = {}): Promise<FsWatcher> {
     const recursive = options.recursive ?? true;
     const watch = this.channel.addWatch(
       (events) => listener(events.map((e) => ({ type: EVENT_TYPES[e.kind], path: e.path }))),

@@ -285,6 +285,8 @@ async function run() {
   // One at a time, in order, as the agent does; none starts while replayHold has not settled.
   let replayQ = Promise.resolve();
   let replayHold = Promise.resolve();
+  // Called with an rw* path once its replay has renamed it away.
+  let onAway = null;
   const replay = (path) => (replayQ = replayQ.then(() => replayHold).then(async () => {
     const parts = path.replace(/^\/workspace\/?/, "").split("/");
     const name = parts.pop();
@@ -303,7 +305,10 @@ async function run() {
       slowAway(performance.now());
       await new Promise((res) => setTimeout(res, 300));
     }
-    if (name.startsWith("rw")) await new Promise((res) => setTimeout(res, 20));
+    if (name.startsWith("rw")) {
+      onAway?.(path);
+      await new Promise((res) => setTimeout(res, 20));
+    }
     const r = { path, backAt: performance.now() };
     replayed.push(r);
     out = out.concat(await p9x(back));
@@ -523,8 +528,12 @@ async function run() {
   const rwErrors = [];
   for (let i = 0; i < RW; i++) {
     const n = `rw${i}`;
+    // The next requests go once the guest's replay of the create has the file away (the page gets the create within
+    // 30 ms).
+    const away = new Promise((res) => (onAway = (p) => p === `/workspace/${n}` && res()));
     let rr = await hx(h1, [p9(110, 300, u32(0), u32(50), u16(0)), p9(14, 301, u32(50), n, u32(0o102), u32(0o644), u32(0xffffffff)),
       p9(118, 302, u32(50), u64(0), u32(2), enc.encode("rw")), p9(120, 303, u32(50))]);
+    await Promise.race([away, new Promise((res) => setTimeout(res, 1000))]);
     rr = rr.concat(await hx(h1, [p9(110, 304, u32(0), u32(51), u16(1), n), p9(24, 305, u32(51), u64(0x7ff)), p9(120, 306, u32(51)),
       p9(74, 307, u32(0), n, u32(0), `${n}.r`), p9(110, 308, u32(0), u32(52), u16(1), `${n}.r`), p9(120, 309, u32(52))]));
     rwErrors.push(...rr.filter((m) => m[4] === 7).map((m) => [n, m[6] << 8 | m[5], ecode(m)]));
@@ -652,6 +661,12 @@ async function run() {
   watching = false;
   const NW = 1000;
   const nwErrors = [];
+  // The page's watchers get the host's changes a batch at a time (every 30 ms), not one call per request.
+  let nwCalls = 0, nwEvents = 0;
+  const nwWatch = await fs.watch("/workspace", (e) => {
+    const mine = e.filter((x) => /^\/workspace\/nw\d+/.test(x.path)).length;
+    if (mine) (nwCalls++, nwEvents += mine);
+  }, { recursive: true });
   const nw0 = performance.now();
   for (let i = 0; i < NW; i++) {
     const n = `nw${i}`;
@@ -664,6 +679,11 @@ async function run() {
   timings.hostNoWatcherMsPerFile = Math.round(nwMs * 100) / 100;
   check("without a guest watcher, host creates do not wait for the replay's answer (< 5 ms a file)", nwErrors.length === 0 && nwMs < 5, { nwErrors: nwErrors.slice(0, 5), msPerFile: nwMs });
   await new Promise((res) => setTimeout(res, 100));
+  await nwWatch.close();
+  // One or two calls per 30 ms of the loop; a call per request was more than 1000 (create, modify, delete and create of each).
+  check("a page watcher gets a host process's changes in batches", nwEvents >= 3 * NW && nwCalls <= Math.max(10, (nwMs * NW) / 15),
+    { calls: nwCalls, events: nwEvents, loopMs: Math.round(nwMs * NW) });
+  timings.hostEventsPerCall = Math.round(nwEvents / Math.max(1, nwCalls));
   watching = true;
   await hx(h1, [...Array(NW).keys()].map((i) => p9(76, 410 + (i % 1000), u32(0), `nw${i}.f`, u32(0))));
   // The event stream: every origin, the session's own changes included.
