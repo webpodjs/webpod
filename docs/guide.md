@@ -21,7 +21,7 @@ If you use `@webpodjs/vite-plugin`, these headers are added automatically during
 
 ### Supported Browsers
 
-- **Chromium** (Chrome / Edge): Full support (OPFS sync access handles, JSPI, host execution).
+- **Chromium** (Chrome / Edge): Full support (OPFS sync access handles, JSPI, host execution; workspace packs enabled by default from 0.5).
 - **Firefox**: Full support (OPFS; JSPI from Firefox 153; workspace packs enabled by default).
 - **Safari / WebKit (macOS & iOS)**: Supported, with workspace packs enabled by default on Safari and iOS. The guest's emulation runs noticeably slower on WebKit; use host execution (`node-fast` with `hostExec`) for Node.js workloads. WebKit's storage quotas behave differently: see [docs/deploy.md](deploy.md), "Storage".
 
