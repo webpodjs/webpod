@@ -15,6 +15,7 @@ import { Pod } from "../pod.js";
 import { WebPodError } from "../errors.js";
 import { deleteLocalStorage, listLocalStorage } from "../storage.js";
 import { registryOff } from "../storage-registry.js";
+import { keepPageOnRestore } from "../bfcache.js";
 import type { BackendProcess, BootOptions, FsWatchOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
@@ -27,6 +28,9 @@ import type { RouteContext } from "../host-exec/route.js";
 const here = new URL(location.href);
 // Where its pods' storage is, the app's page notes (pod.backend.storage.lost): this origin's is what the browser clears.
 registryOff();
+// Its pods let go of their storage as the page goes into the back/forward cache (bfcache.ts), here too; whether the
+// page reloads once it is back is the app's page's (its pods' "released").
+keepPageOnRestore();
 const hosts: Promise<string[]> = fetch(new URL("./webpod-exec.json", here), { cache: "no-store" })
   .then((r) => (r.ok ? r.json() : {}))
   .then((j: { hosts?: unknown }) => (Array.isArray(j.hosts) ? j.hosts.filter((h): h is string => typeof h === "string") : []))

@@ -257,6 +257,25 @@ if (lost) showNotice(`The browser cleared this project's files (last opened ${ne
 - An ephemeral pod is never noted.
 - Clearing the app's own site data clears the notes with it, so a pod that runs in the page is not reported then.
 
+### Pages in the Back/Forward Cache
+
+A browser may keep a page the user left in its back/forward cache, frozen, to show it again at once on Back. iOS Safari freezes the page's Workers with it, together with the pod storage they hold open (its Web Locks and OPFS handles), and another page of the same pod could not boot (`pod "..." is already open in another tab or worker`) until Safari was ended. So when the page goes into that cache (`pagehide` with `persisted`), the pod lets go:
+
+- its host processes end;
+- its FS Worker closes the pod's storage and is terminated;
+- the pod refuses further calls (`DISPOSED`).
+
+This also happens in an execution origin's frame, which gets its own `pagehide`. When the page comes back (`pageshow` with `persisted`), the pod is disposed and emits `released`. Then the page reloads, which boots the pod again, unless a listener calls `preventDefault()`:
+
+```ts
+pod.on("released", (event) => {
+  event.preventDefault(); // keep the page as it is: boot the pod again yourself
+  void bootAgain();
+});
+```
+
+A page that boots while another page holds the pod's storage first waits up to 3 s for it, in case that page is still letting go. If the storage is still held after that, the boot fails with `EIO`. When the holder does not answer either, the message says why: a page in the back/forward cache from an older SDK, or a frozen tab. Close that tab, or end the browser, then reload. A host-only pod gets its workspace in memory instead, with a warning that says the same.
+
 ### Ephemeral Pods
 
 A pod booted with `ephemeral: true` keeps nothing. Its data disk, workspace and home directory are in memory, so they are gone when the pod is disposed or the page closes. It takes no locks, so each tab gets a pod of its own even with the same id, and `Pod.listStorage` never shows it. Use it for embeds and throwaway sandboxes. The image and boot snapshot downloads still go to the origin's shared caches, so the next pod of that image starts faster; `ephemeral: { cache: false }` keeps those in memory too, so nothing is written to the browser's storage at all. `maxBytes` caps what the workspace and the home directory may each hold; past it, writes fail with `ENOSPC`:

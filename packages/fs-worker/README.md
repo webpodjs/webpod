@@ -32,7 +32,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
   ephemeral?: true | { maxBytes?, cache? }, // an ephemeral pod: data disk, workspace, shares and snapshots'
                                     // index in memory, no lock, no tabs; chunks in the shared caches unless cache:
                                     // false (docs/design/storage.md "Ephemeral pods"); ephemeral.pod in the reply
-  onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
+  onConflict?: "fail"|"ephemeral", // fail: the pod's lock held by another page is waited for 3 s first (one going
+                                    // into the back/forward cache lets go of it at its pagehide); after that, EIO, saying
+                                    // whether its holder answered (a frozen page's does not)
+  workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
   shareTabs?: true, // another tab holds the workspace: served by it (src/tabs.js), else
                                     // in memory here (false; ephemeral.workspace "locked")
@@ -113,7 +116,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 //          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage
                                          // (the SDK sends it on pagehide / hidden)
-{ type: "stop" }
+{ type: "stop", quick?, done? } // -> { type: "stopped" }; quick: the page is going into the back/forward
+                                         // cache and spins on done (two Int32s: [0] 1 once the ring waits are settled,
+                                         // when the SDK may terminate this Worker; [1] 1 once stopped, 2 if that failed):
+                                         // the RAM of a boot snapshot it resumed from is not stored (DeviceWorker.stopNow)
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths },
 ...{ class: "9p", id: <share>, msize, mountPoint }, { class: "9p", id: "webpod-trees", msize, trees: true }],

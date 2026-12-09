@@ -64,6 +64,15 @@ pod.on("agent-restart", ({ session, ended, final, reason }) => {
 
 `final` is true when the pod does not go on: the agent restarted more than `engine.agentRestarts` times within a minute (default 3; 0 ends the pod at the first restart), came back as another agent, or is from before 0.3 (without `rejoin`). A host process's guest child ends as killed by SIGKILL; host processes started by the guest's `node` shim end as by SIGHUP. A disk snapshot (`pod.snapshot`) the restart came in the middle of fails with `AGENT_RESTARTED` and is not kept. A restart while `Pod.boot` runs fails the boot.
 
+**The page in the back/forward cache.** When the page goes into the browser's back/forward cache (`pagehide` with `persisted`), the pod lets go of what another page of it needs: its host processes end, and its FS Worker closes the pod's storage (its Web Locks, its OPFS handles) and is terminated. iOS Safari keeps such a page frozen with its Workers, and the next page of the pod could not boot until Safari was ended. The pod then refuses calls (`DISPOSED`). In an execution origin, its frame does the same at its own `pagehide`. When the page is back (`pageshow` with `persisted`), the pod is disposed and emits `released`, and the page reloads unless a listener calls `preventDefault()`:
+
+```js
+pod.on("released", (event) => {
+  // event.reason: "back-forward-cache"
+  event.preventDefault(); // keep the page, and boot the pod again
+});
+```
+
 Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` and `noiso` otherwise (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
 
 ## Output

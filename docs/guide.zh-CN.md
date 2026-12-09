@@ -257,6 +257,25 @@ if (lost) showNotice(`浏览器清除了这个项目的文件（上次打开于 
 - 临时 Pod 从不被记录。
 - 清除应用自身站点的数据时，这些记录也会一起被清除，因此在页面中运行的 Pod 此时不会被报告。
 
+### 往返缓存中的页面
+
+浏览器可能把用户离开的页面冻结后保留在往返缓存（back/forward cache）中，以便用户点“后退”时立即显示。iOS Safari 会把页面的 Worker 连同它们打开的 Pod 存储（Web Lock 和 OPFS 句柄）一起冻结，于是同一 Pod 的另一个页面无法启动（`pod "..." is already open in another tab or worker`），直到结束 Safari。因此，当页面进入往返缓存时（`persisted` 为真的 `pagehide`），Pod 会主动释放：
+
+- 它的宿主进程结束；
+- 它的 FS Worker 关闭 Pod 的存储并被终止；
+- Pod 拒绝之后的调用（`DISPOSED`）。
+
+执行源的 iframe 会收到自己的 `pagehide`，同样如此。页面恢复时（`persisted` 为真的 `pageshow`），Pod 已被 dispose，并发出 `released` 事件；随后页面重新加载，从而重新启动 Pod，除非某个监听器调用了 `preventDefault()`：
+
+```ts
+pod.on("released", (event) => {
+  event.preventDefault(); // 保留页面原样：自行重新启动 Pod
+  void bootAgain();
+});
+```
+
+当另一个页面持有 Pod 的存储时，正在启动的页面会先等待最多 3 s，以防那个页面仍在释放。若之后存储仍被持有，启动会以 `EIO` 失败；若持有者也没有应答，错误信息会说明原因：旧版 SDK 的页面留在往返缓存中，或是被冻结的标签页。请关闭那个标签页或结束浏览器，然后重新加载。纯宿主 Pod 则会改为在内存中使用工作区，并给出说明同样原因的警告。
+
 ### 临时 Pod
 
 用 `ephemeral: true` 启动的 Pod 不保留任何东西。它的数据盘、工作区和主目录都在内存中，Pod 被 dispose 或页面关闭后即消失。它不持有锁，所以即使 id 相同，每个标签页也会得到各自独立的 Pod，`Pod.listStorage` 也永远不会列出它。适合用于嵌入和一次性沙箱。镜像和启动快照的下载仍会进入源级共享缓存，因此同一镜像的下一个 Pod 启动更快；`ephemeral: { cache: false }` 会把这些也留在内存中，这样完全不会向浏览器存储写入任何内容。`maxBytes` 限制工作区和主目录各自最多能存放的数据量，超出后写入会以 `ENOSPC` 失败：
