@@ -207,7 +207,7 @@ const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { r
 
 ### 浏览器清除的存储
 
-浏览器可能在应用没有要求的情况下清除 Pod 的存储。Safari 结束时会清除跨站执行源的存储（见 [docs/deploy.zh-CN.md](deploy.zh-CN.md) 的“执行源中的存储”），用户也可能清除某个站点的数据。此后 Pod 会以空的状态启动，如同新的 Pod。为了把这种情况与首次启动区分开，应用页面会在它自己的 localStorage 中记下它启动的每个 Pod 的存储所在的位置：执行源，或者页面自己的源。
+浏览器可能在应用没有要求的情况下清除 Pod 的存储。Safari 的跟踪防护会删除跨站执行源的存储，默认的 `webpodexec.top` 也不例外，所有 Safari（macOS、iOS、iPadOS）都是如此：见 [docs/deploy.zh-CN.md](deploy.zh-CN.md) 的“执行源中的存储”。用户也可能清除某个站点的数据。此后 Pod 会以空的状态启动，如同新的 Pod。为了把这种情况与首次启动区分开，应用页面会在它自己的 localStorage 中记下它启动的每个 Pod 的存储所在的位置：执行源，或者页面自己的源。
 
 之后的某次启动如果发现 Pod 的所有存储都是新的，就会把 `pod.backend.storage.lost` 设为 `{ since, seen }`：这份存储最初被记下的时间，以及上一次启动找到它的时间（自 epoch 起的毫秒数）。它还会通过 `engine.onLog` 记录一条警告，没有 `engine.onLog` 时使用 `console.warn`。请告知用户，而不是只显示一个空项目：
 

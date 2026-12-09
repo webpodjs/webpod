@@ -1,8 +1,8 @@
 // Which pods had storage where (docs/design/storage.md, "Storage the browser cleared"). The app's page keeps, in its
 // own localStorage, an entry for each pod it booted with storage in an origin (an execution origin's, or its own): a
 // later boot whose FS Worker found every store of the pod new (`storage.fresh`) tells the pod's first boot there from
-// its storage cleared since, as Safari clears a cross-site execution origin's when it ends. The execution origin's
-// frame keeps none (registryOff): its storage is what goes.
+// its storage deleted since, as Safari's tracking prevention deletes a cross-site execution origin's. The execution
+// origin's frame keeps none (registryOff): its storage is what goes.
 import type { FsEphemeral } from "./host/devices.js";
 
 /** When a pod's storage in an origin was first seen, and when a boot last found it: ms since the epoch. */
@@ -58,7 +58,7 @@ export function noteStorage(origin: string, name: string, storage: FsEphemeral |
     storage.lost = was;
     warn(
       `storage: pod ${name} had storage in ${origin} (first seen ${date(was.since)}, last at a boot ${date(was.seen)}) and this boot found none: it starts empty. ` +
-        "The browser cleared it (Safari clears a cross-site execution origin's storage when it ends: docs/deploy.md, \"Storage in an execution origin\"), or something deleted it without the SDK",
+        "The browser deleted it (Safari's tracking prevention deletes a cross-site execution origin's storage: docs/deploy.md, \"Storage in an execution origin\"), or something deleted it without the SDK",
     );
   }
   try {

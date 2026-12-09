@@ -172,7 +172,7 @@ A boot that fails says how far it got: `engine did not report its channels (its 
 
 A site's storage left inconsistent (Safari's website data of the site deleted in part) may stop answering. The FS Worker gives a first call 10 s, then opens the pod in memory in this tab (the data disk and the workspace: `pod.backend.storage` is `{ data: "stalled", workspace: "stalled" }`, nothing is kept, no snapshots) with a warning that names the call and says to clear the site's data. A call that stops answering later (20 s) fails a boot in progress: `EIO: the site's storage did not answer: OPFS getFileHandle("…") pending for 20 s; …`, and is a warning after it.
 
-A pod whose storage the browser cleared (Safari clears a cross-site execution origin's when it ends) boots empty. The app's page notes in its localStorage where each pod it boots has storage: a boot that finds every store of the pod new while an earlier boot found them sets `pod.backend.storage.lost` (`{ since, seen }`, ms since the epoch) and warns (`engine.onLog`). `pod.backend.storage.fresh` says every store was new, at a first boot too. `docs/guide.md`, "Storage the Browser Cleared".
+A pod whose storage the browser cleared (Safari's tracking prevention deletes a cross-site execution origin's, on every Safari) boots empty. The app's page notes in its localStorage where each pod it boots has storage: a boot that finds every store of the pod new while an earlier boot found them sets `pod.backend.storage.lost` (`{ since, seen }`, ms since the epoch) and warns (`engine.onLog`). `pod.backend.storage.fresh` says every store was new, at a first boot too. `docs/guide.md`, "Storage the Browser Cleared".
 
 ## Guest networking (egress)
 

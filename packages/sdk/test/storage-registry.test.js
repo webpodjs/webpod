@@ -46,7 +46,7 @@ test("noteStorage: a first boot noted, the next ones seen; every store new after
   const warned = note("p", gone, 3000);
   assert.deepEqual(gone.lost, { since: 1000, seen: 2000 });
   assert.equal(warned.length, 1);
-  assert.match(warned[0], /^storage: pod p had storage in https:\/\/exec\.example \(first seen 1970-01-01T00:00:01Z, last at a boot 1970-01-01T00:00:02Z\) and this boot found none: it starts empty\. The browser cleared it \(Safari clears a cross-site execution origin's storage when it ends/);
+  assert.match(warned[0], /^storage: pod p had storage in https:\/\/exec\.example \(first seen 1970-01-01T00:00:01Z, last at a boot 1970-01-01T00:00:02Z\) and this boot found none: it starts empty\. The browser deleted it \(Safari's tracking prevention deletes a cross-site execution origin's storage/);
   // Its new storage from now on: the next boot is a normal one.
   assert.deepEqual(entry(ORIGIN, "p"), { since: 3000, seen: 3000 });
   const after = { data: "", workspace: "", fresh: false };

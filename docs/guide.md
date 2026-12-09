@@ -207,7 +207,7 @@ A snapshot is bound to the image it was taken on: a restore on another image is 
 
 ### Storage the Browser Cleared
 
-A browser may clear a pod's storage without the app asking. Safari clears a cross-site execution origin's storage when it ends (see [docs/deploy.md](deploy.md), "Storage in an execution origin"), and a user may clear a site's data. The pod then boots empty, as a new one. To tell that apart from a first boot, the app's page notes in its own localStorage where each pod it boots has storage: the execution origin, or the page's own origin.
+A browser may clear a pod's storage without the app asking. Safari's tracking prevention deletes the storage of a cross-site execution origin, the default `webpodexec.top` included, on every Safari (macOS, iOS, iPadOS): see [docs/deploy.md](deploy.md), "Storage in an execution origin". A user may also clear a site's data. The pod then boots empty, as a new one. To tell that apart from a first boot, the app's page notes in its own localStorage where each pod it boots has storage: the execution origin, or the page's own origin.
 
 A later boot that finds every store of the pod new sets `pod.backend.storage.lost` to `{ since, seen }`: when that storage was first seen, and when a boot last found it (ms since the epoch). It also logs a warning through `engine.onLog`, or `console.warn` without one. Tell the user, rather than showing an empty project:
 

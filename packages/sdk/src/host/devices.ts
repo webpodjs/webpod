@@ -504,11 +504,11 @@ export interface FsEphemeral {
    */
   fresh?: boolean;
   /**
-   * The pod had storage in this origin, and this boot found none (`fresh`): the browser cleared it (Safari clears a
-   * cross-site execution origin's storage when it ends), or something deleted it without the SDK. The pod starts
-   * empty. When that storage was first seen and when a boot last found it (ms since the epoch), as the app's page
-   * remembers them (its localStorage; docs/design/storage.md, "Storage the browser cleared"). Set on the app's side
-   * of the pod only.
+   * The pod had storage in this origin, and this boot found none (`fresh`): the browser deleted it (Safari's tracking
+   * prevention deletes a cross-site execution origin's storage), or something deleted it without the SDK. The pod
+   * starts empty. When that storage was first seen and when a boot last found it (ms since the epoch), as the app's
+   * page remembers them (its localStorage; docs/design/storage.md, "Storage the browser cleared"). Set on the app's
+   * side of the pod only.
    */
   lost?: { since: number; seen: number };
 }
