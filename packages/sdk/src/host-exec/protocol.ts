@@ -93,8 +93,13 @@ export interface BootMessage {
   tree?: SharedArrayBuffer | ArrayBuffer;
   /** More trees over it, in order (more of hostExec.tree's, addTree's): a later one's entries over an earlier one's. */
   trees?: SharedArrayBuffer[];
-  /** node-lib.json's UTF-8 bytes, one copy for every Worker (else the Worker fetches it). */
+  /** node-lib.json, indexed (the controller's indexSources), one copy for every Worker (else the Worker fetches it). */
   sources?: SharedArrayBuffer;
+  /**
+   * node-lib.json's chunks the controller has (node-lib-<name>.json: by file, each indexed): a process that compiles a
+   * module of another asks for it (lib-chunk).
+   */
+  libChunks?: Record<string, SharedArrayBuffer>;
   /** The process's sockets: a port the net Worker serves (`host-socket`). */
   net?: MessagePort;
   options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; asyncBatches?: boolean; debug?: boolean };
@@ -180,6 +185,8 @@ export interface StartMessage {
   trees?: SharedArrayBuffer[];
   /** wasm Modules compiled since its boot (BootMessage.wasmModules'), by the same keys: a Worker of the pool booted ahead. */
   wasmModules?: Record<string, WebAssembly.Module>;
+  /** node-lib.json's chunks the controller fetched since its boot (BootMessage.libChunks'). */
+  libChunks?: Record<string, SharedArrayBuffer>;
 }
 
 /** A file of the guest's root (StartMessage.rootFiles): its absolute path, mode (S_IFREG and the bits) and bytes; or a link (S_IFLNK), its target's. */
@@ -396,7 +403,12 @@ export type WorkerToPage =
    * cannot fetch itself (its CSP is connect-src 'none'): the page fetches it while the process blocks on ctl for an
    * AssetResult, the bytes after it.
    */
-  | { type: "asset"; name: string };
+  | { type: "asset"; name: string }
+  /**
+   * A chunk of node-lib.json (node-lib-<name>.json, next to it) the process compiles a module of, as an asset: the page
+   * fetches it (once for the page) while the process blocks on ctl for an AssetResult, its indexed bytes after it.
+   */
+  | { type: "lib-chunk"; name: string };
 
 /**
  * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it

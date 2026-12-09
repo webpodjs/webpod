@@ -141,7 +141,9 @@ export interface HostExecOptions {
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
    * fetching and holding its own copy. Default: node-lib.json next to `workerUrl` (if the page cannot
    * fetch it, each Worker tries itself); a URL: that one, and failing to fetch it fails the Workers'
-   * boot; false: each Worker fetches it.
+   * boot; false: each Worker fetches it. Its chunks (node-lib-<name>.json, what few processes compile:
+   * TypeScript's type stripping, the REPL, the test runner) are next to it, fetched by the page when a
+   * process first needs one, or once the page is idle.
    */
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
@@ -403,6 +405,8 @@ export interface HostWorker {
   stop?: Int32Array;
   /** The keys of the wasm Modules it has (its boot's, its starts', its own): _startFields. */
   modules?: Set<string>;
+  /** The files of node-lib.json's chunks it was given (its boot's, its starts'): _startFields. */
+  libChunks?: Set<string>;
   /**
    * Who hands its process's stdin over on demand: a child that
    * inherits that stdin asks there too, a spawnSync one through this.
@@ -619,6 +623,9 @@ export class HostExecController implements HostExecSide {
   readonly #importedKeys = new Map<string, CryptoKey>();
   /** The asset files the processes asked for (HOST_ASSETS), fetched once for the page. */
   readonly #assets = new Map<string, Promise<Uint8Array>>();
+  /** node-lib.json's chunk files (#loadSources'), and those it has (#libChunk), indexed: handed to every Worker booted or started later. */
+  #libChunkFiles: string[] = [];
+  readonly #libChunks: Record<string, SharedArrayBuffer> = {};
   #disposed = false;
   /** What `enabled` was set to (applied when host processes can start: this tab took the workspace over). */
   #wanted = true;
@@ -1236,14 +1243,17 @@ export class HostExecController implements HostExecSide {
    * @internal What a start to `w` carries besides its process: rootFiles (the pod's CA), when there are some; the wasm
    * Modules compiled since it booted (wasmModules), which a Worker of the pool booted ahead has not got.
    */
-  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: SharedArrayBuffer[] } {
+  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: SharedArrayBuffer[]; libChunks?: Record<string, SharedArrayBuffer> } {
     const fresh = Object.keys(this.#wasmModules).filter((k) => !w.modules?.has(k));
     for (const k of fresh) (w.modules ??= new Set()).add(k);
+    // (and node-lib.json's chunks fetched since: a node Worker's)
+    const chunks = w.libChunks ? Object.keys(this.#libChunks).filter((k) => !w.libChunks!.has(k)) : [];
+    for (const k of chunks) w.libChunks!.add(k);
     // The trees added since it booted (a pool's Worker).
     const trees = [...(this.#baseLoaded ?? []), ...this.#added.map((a) => a.buf)];
     const more = trees.slice(w.trees ?? trees.length);
     w.trees = trees.length;
-    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more } : {}) };
+    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more } : {}), ...(chunks.length ? { libChunks: Object.fromEntries(chunks.map((k) => [k, this.#libChunks[k]])) } : {}) };
   }
 
   /** @internal The pod's CA variables, for a host process's environment (its own win). */
@@ -1643,8 +1653,10 @@ export class HostExecController implements HostExecSide {
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
     const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false, trees: trees.length };
     if (wasi) rec.stop = new Int32Array(new SharedArrayBuffer(4));
-    // (the Modules its boot hands over: a start gives it the ones compiled after, _startFields)
+    // (the Modules its boot hands over: a start gives it the ones compiled after, _startFields; node-lib.json's chunks too)
     rec.modules = new Set(Object.keys(this.#wasmModules));
+    const libChunks = wasi ? {} : { ...this.#libChunks };
+    if (!wasi) rec.libChunks = new Set(Object.keys(libChunks));
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -1710,6 +1722,7 @@ export class HostExecController implements HostExecSide {
         ...(trees.length ? { tree: trees[0] } : {}),
         ...(trees.length > 1 ? { trees: trees.slice(1) } : {}),
         ...(sources ? { sources } : {}),
+        ...(Object.keys(libChunks).length ? { libChunks } : {}),
         ...(netPort ? { net: netPort } : {}),
         // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
         options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
@@ -1742,7 +1755,9 @@ export class HostExecController implements HostExecSide {
     this.#chunksTimer = setTimeout(() => {
       this.#chunksTimer = null;
       const fetchAll = () => {
-        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name, "low").catch(() => {});
+        if (this.#disposed) return;
+        for (const name of HOST_CHUNKS) this.#asset(name, "low").catch(() => {});
+        for (const name of this.#libChunkFiles) this.#libChunk(name, "low").catch(() => {});
       };
       const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
       if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
@@ -1825,6 +1840,12 @@ export class HostExecController implements HostExecSide {
     return Promise.all((Array.isArray(t) ? t : [t]).map((x) => sharedTree(x, true)));
   }
 
+  /** node-lib.json's URL: hostExec.sources, else next to the Worker (whose chunks are next to it). */
+  #sourcesUrl(): string {
+    const s = this.#o.sources;
+    return typeof s === "string" ? new URL(s, globalThis.location?.href).href : new URL("node-lib.json", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+  }
+
   /**
    * node-lib.json once for every Worker of the page (indexed: indexSources); when the default one fails, each Worker
    * fetches its own.
@@ -1834,22 +1855,50 @@ export class HostExecController implements HostExecSide {
     if (s === false) return Promise.resolve(undefined);
     let url: string;
     try {
-      url = s ?? new URL("node-lib.json", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+      url = this.#sourcesUrl();
     } catch {
       return Promise.resolve(undefined);
     }
     // Every pod of the page shares one copy.
     let p = SOURCES.get(url);
     if (!p) {
-      p = fetchShared(url, "sources").then(indexSources);
+      p = fetchShared(url, "sources").then((json) => {
+        const chunks = new Set<string>();
+        return { sab: indexSources(json, chunks), chunks: [...chunks] };
+      });
       SOURCES.set(url, p);
       p.catch(() => SOURCES.delete(url));
     }
-    if (s !== undefined) return p;
-    return p.catch((e) => {
+    const lib = p.then(({ sab, chunks }) => {
+      this.#libChunkFiles = chunks;
+      return sab;
+    });
+    if (s !== undefined) return lib;
+    return lib.catch((e) => {
       this.#log("warn", `host-exec: ${(e as Error).message}; each Worker loads its own`);
       return undefined;
     });
+  }
+
+  /**
+   * A chunk of node-lib.json (node-lib-<name>.json next to it), once for the page, indexed: a process compiles a module
+   * of it (lib-chunk), or the page is idle (#fetchChunksAhead). Only such a name, never a URL of the process's.
+   */
+  #libChunk(name: string, priority: RequestPriority = "high"): Promise<SharedArrayBuffer> {
+    if (!/^node-lib-[a-z0-9-]+\.json$/.test(name)) return Promise.reject(new Error(`${name}: not a chunk of node-lib.json`));
+    let url: string;
+    try {
+      url = new URL(name, this.#sourcesUrl()).href;
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    let p = LIB_CHUNKS.get(url);
+    if (!p) {
+      p = fetchShared(url, "sources", { priority }).then((json) => indexSources(json));
+      LIB_CHUNKS.set(url, p);
+      p.catch(() => LIB_CHUNKS.delete(url));
+    }
+    return p.then((sab) => (this.#libChunks[name] = sab));
   }
 
   #onWorker(rec: HostWorker, m: WorkerToPage): void {
@@ -1962,6 +2011,15 @@ export class HostExecController implements HostExecSide {
         return void this.#webcrypto(m.calls)
           .catch((e): CryptoResult => ({ error: { name: "OperationError", message: String((e as Error)?.message ?? e) } }))
           .then((r) => writeCtl(rec.ctl, r) || writeCtl(rec.ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than hostExec.syncBufferBytes" } }));
+      case "lib-chunk":
+        // Without it (a build without it, a failed request) the process falls back.
+        return void this.#libChunk(m.name).then(
+          (sab) => writeAsset(rec.ctl, { size: sab.byteLength }, new Uint8Array(sab)) || writeAsset(rec.ctl, { error: `${m.name} is larger than hostExec.syncBufferBytes` }),
+          (e) => {
+            this.#log("warn", `host-exec: ${m.name}: ${(e as Error).message}`);
+            writeAsset(rec.ctl, { error: (e as Error).message });
+          },
+        );
       case "asset":
         // Without the file (a build without it, a failed request) the binding that asked falls back.
         return void this.#asset(m.name).then(
@@ -2901,15 +2959,28 @@ function wasiWorkerUrl(workerUrl: string): string {
   }
 }
 
-const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
+/** node-lib.json by URL (indexed, and its chunks' files), and its chunks by URL (indexed): one copy for the page. */
+const SOURCES = new Map<string, Promise<{ sab: SharedArrayBuffer; chunks: string[] }>>();
+const LIB_CHUNKS = new Map<string, Promise<SharedArrayBuffer>>();
 
 /**
- * node-lib.json in the form the Workers read without parsing it whole (each keeps only the modules it compiles):
- * "WPNL", a u32 count, a u32 offset and length for each module's id and then its source (UTF-8), then the bytes.
+ * node-lib.json (or one of its chunks) in the form the Workers read without parsing it whole (each keeps only the
+ * modules it compiles): "WPNL", a u32 count, a u32 offset and length for each module's id and then its source (UTF-8),
+ * then the bytes. A module of a chunk (`{ chunk: "node-lib-<name>.json" }` in node-lib.json) has the chunk's file for
+ * its source, its length's top bit set; `chunks` gets those files.
  */
-export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
-  const lib = JSON.parse(new TextDecoder().decode(new Uint8Array(json).slice())) as Record<string, string>;
-  const parts = Object.entries(lib).flatMap(([id, src]) => [te.encode(id), te.encode(src)]);
+export function indexSources(json: SharedArrayBuffer, chunks?: Set<string>): SharedArrayBuffer {
+  const lib = JSON.parse(new TextDecoder().decode(new Uint8Array(json).slice())) as Record<string, string | { chunk: string }>;
+  const parts: Uint8Array[] = [];
+  const inChunk = new Set<number>();
+  for (const [id, src] of Object.entries(lib)) {
+    parts.push(te.encode(id));
+    if (typeof src !== "string") {
+      chunks?.add(src.chunk);
+      inChunk.add(parts.length);
+    }
+    parts.push(te.encode(typeof src === "string" ? src : src.chunk));
+  }
   const head = 8 + parts.length * 8;
   const sab = new SharedArrayBuffer(head + parts.reduce((t, p) => t + p.length, 0));
   const u8 = new Uint8Array(sab);
@@ -2919,7 +2990,7 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
   let at = head;
   parts.forEach((p, i) => {
     dv.setUint32(8 + i * 8, at, true);
-    dv.setUint32(12 + i * 8, p.length, true);
+    dv.setUint32(12 + i * 8, (inChunk.has(i) ? 0x80000000 : 0) + p.length, true);
     u8.set(p, at);
     at += p.length;
   });
@@ -2931,10 +3002,10 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
  * A URL's bytes on a SharedArrayBuffer. With a Content-Length (and no Content-Encoding, which the length would be the
  * encoded one of) the body is read into one of that size as it comes: no second copy of a big tree meanwhile.
  */
-async function fetchShared(url: string, what: string, { gzip = false } = {}): Promise<SharedArrayBuffer> {
+async function fetchShared(url: string, what: string, { gzip = false, priority = "high" as RequestPriority } = {}): Promise<SharedArrayBuffer> {
   // Before the guest's downloads, which go at low priority (the engine, the image, the boot snapshot): host processes
-  // wait for these.
-  const init: RequestInit = { priority: "high" } as RequestInit;
+  // wait for these (what is fetched ahead goes at low priority too).
+  const init: RequestInit = { priority } as RequestInit;
   // Its gzip copy first, if it has one (gzip.ts): a tree is a quarter of its size so.
   if (gzip) {
     try {
