@@ -13,7 +13,7 @@ use super::js::{
     await_promise, js_err, log_reserve, no_space, no_space_if_full, room_for, sleep_ms, storage,
     storage_stalled, within, writable_create, write_whole_from,
 };
-use super::opfs::{OpfsProbe, probe_opfs};
+use super::opfs::{OpfsProbe, probe_opfs, probe_opfs_again};
 use super::room;
 use crate::error::{Error, Result};
 use crate::workspace::log::{reserve_room, reserve_to};
@@ -2069,7 +2069,11 @@ pub async fn open_store(
     pod_id: &str,
     opts: WorkspaceOptions,
 ) -> std::result::Result<(WebWorkspace, Option<VolumeLock>, Ephemeral), Errno> {
-    let probe = probe_opfs().await;
+    let mut probe = probe_opfs().await;
+    // Refused while the store is there: tried again before it goes to memory (empty there).
+    if probe == OpfsProbe::No && storage_stalled().is_none() && store_made(store, pod_id).await {
+        probe = probe_opfs_again().await;
+    }
     if probe == OpfsProbe::No {
         let why = match storage_stalled() {
             Some(_) => Ephemeral::Stalled,

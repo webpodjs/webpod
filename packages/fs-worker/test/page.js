@@ -1554,6 +1554,7 @@ async function run() {
   await packs(wsPersistent);
   await lastPack(wsPersistent);
   await lostLog(wsPersistent);
+  await refusedHandles(wsPersistent);
   await removals(wsPersistent);
   await crashNpm(wsPersistent);
   await quietCrash(wsPersistent);
@@ -2178,6 +2179,59 @@ async function lostLog(opfs) {
   const still = await listing(d2);
   check("... and without its blobs/, refused the same, nothing made in it", vol.type === "error" && /EUCLEAN/.test(vol.message) && same(bare, still) && !("blobs/" in still), { vol, bare, still });
   wk.w.terminate();
+}
+
+// Sync access handles refused for a while from the FS Worker's start (Safari under load, or while the page that held
+// the pod's files goes): a pod whose data disk and workspace are in OPFS is not taken for a new one. Its probe is tried
+// again; a refusal that lasts fails init, saying so, rather than a fresh disk in IndexedDB.
+async function refusedHandles(opfs) {
+  if (!opfs) return;
+  const podId = `e2e-refused-${Date.now()}`;
+  const init = { type: "init", podId, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, localPaths: [], packs: false } };
+  const start = async (url) => {
+    const wk = startWorker(url);
+    const t0 = performance.now();
+    const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
+    return { wk, vol, ms: Math.round(performance.now() - t0) };
+  };
+  const attachData = async (wk) => {
+    const r = rings();
+    await wk.request({ type: "attach", serial: "webpod-data", ...r.dev(1) }, (m) => m.type === "ready" || m.type === "error");
+    return r;
+  };
+  const pageFs = (wk) => {
+    const { port1, port2 } = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+    return createWorkspaceFs(port1, {});
+  };
+  const stop = async (wk) => {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+  };
+  const block = new Uint8Array(4096).fill(0x3c);
+  let { wk } = await start();
+  let r = await attachData(wk);
+  const wrote = (await exchange(r.dev(1), [blk(1, 1, 64, 4096, block)])).map(completion);
+  await pageFs(wk).writeFile("/workspace/kept.txt", "kept");
+  await stop(wk);
+  // Refused for a second: the probe is tried again, and the pod opens with its disk and its workspace.
+  let vol, ms, back = null, file = null;
+  ({ wk, vol, ms } = await start("/test/refuse-worker.js?refuseMs=1000"));
+  if (vol.type === "volumes") {
+    r = await attachData(wk);
+    back = (await exchange(r.dev(1), [blk(2, 0, 64, 4096)])).map(completion)[0];
+    file = await pageFs(wk).readFile("/workspace/kept.txt", "utf8").catch((e) => e.code);
+    await stop(wk);
+  } else wk.w.terminate();
+  check("sync access handles refused for a second: the pod's data disk and workspace in OPFS open, not new ones",
+    wrote[0]?.status === 0 && vol.type === "volumes" && vol.dataFresh === false && vol.ephemeral?.data === "" && vol.ephemeral?.workspace === "" &&
+    back?.status === 0 && back.data.every((b) => b === 0x3c) && file === "kept", { vol, ms, back: back?.status, file });
+  // Refused for longer: init fails, saying why, and no disk was made in IndexedDB.
+  ({ wk, vol, ms } = await start("/test/refuse-worker.js?refuseMs=60000"));
+  wk.w.terminate();
+  const idb = typeof indexedDB.databases === "function" && (await indexedDB.databases()).some((d) => d.name === `webpod-pod-${podId}`);
+  check("sync access handles refused for good: init fails, saying the data disk is in OPFS (no fresh disk in IndexedDB)",
+    vol.type === "error" && /its data disk is in OPFS, which refused its sync access handles/.test(vol.message) && !idb, { vol, ms, idb });
 }
 
 async function lastPack(opfs) {
