@@ -640,6 +640,9 @@ export async function bootPod(options = {}) {
     // The image's host shares (hostExec's $HOME and /tmp): their devices are in its boot snapshot's layout.
     ...(image.shares ? { shares: image.shares } : {}), ...options.fs,
   };
+  // An ephemeral pod (nothing of it kept: its storage in memory): no persist name, its FS Worker's init says so.
+  if (options.ephemeral) init.ephemeral = options.ephemeral;
+  const persist = options.ephemeral ? {} : { persist: id };
   // A new pod of an image with a boot snapshot resumes it instead of booting Linux (the SDK boots
   // cold if anything does not match: engine, memory, cmdline, devices, image).
   // The image's boot snapshot and its variants (the SDK chooses: the app's memory, a constrained device's).
@@ -653,7 +656,8 @@ export async function bootPod(options = {}) {
     return Pod.boot({
       guest: false,
       executionOrigin: exec ? frame : false,
-      persist: id,
+      ...persist,
+      ephemeral: options.ephemeral,
       isolation: "require",
       network: options.network || undefined,
       engine: { fs, net, ...log },
@@ -667,7 +671,8 @@ export async function bootPod(options = {}) {
       waitFor: options.waitFor,
       memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
       cpus: options.cpus,
-      persist: id,
+      ...persist,
+      ephemeral: options.ephemeral,
       isolation: "require",
       network: options.network || undefined,
       engine: {
@@ -690,7 +695,8 @@ export async function bootPod(options = {}) {
     // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
     memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
     cpus: options.cpus,
-    persist: id,
+    ...persist,
+    ephemeral: options.ephemeral,
     isolation: "require",
     network: options.network || undefined,
     engine: {

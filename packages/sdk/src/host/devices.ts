@@ -496,7 +496,9 @@ export type FsVolume =
  */
 export interface FsEphemeral {
   data: "" | "locked" | "memory" | "stalled";
-  workspace: "" | "locked" | "no-opfs" | "shared" | "stalled";
+  workspace: "" | "locked" | "no-opfs" | "shared" | "stalled" | "memory";
+  /** An ephemeral pod (init.ephemeral): nothing of it is kept in the origin's storage. */
+  pod?: true;
 }
 
 export interface SnapshotInfo {
@@ -521,6 +523,8 @@ export interface FsSnapshots {
 
 export interface FsWorkerAttachment {
   readonly worker: DeviceWorker;
+  /** The pod id its init named (its storage's: `Pod.deleteStorage`), null without one. */
+  readonly podId: string | null;
   readonly snapshots: FsSnapshots;
   readonly blocks: BlockAttachment[];
   readonly shares: ShareAttachment[];
@@ -687,6 +691,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   }
   return {
     worker,
+    podId: typeof init.podId === "string" ? init.podId : null,
     blocks,
     shares,
     ephemeral,

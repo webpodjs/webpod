@@ -72,6 +72,8 @@ declare module "virtual:webpod" {
     executionOrigin?: false | string;
     /** Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on (`pod.ready.guest`). Default `"guest"`. */
     waitFor?: "host" | "guest";
+    /** Pod.boot's `ephemeral`: nothing of the pod is kept (its data disk, workspace and $HOME in memory); `id` names no storage then. */
+    ephemeral?: boolean | { maxBytes?: number; cache?: boolean };
   }
 
   export function bootPod(options?: BootPodOptions): Promise<Pod>;

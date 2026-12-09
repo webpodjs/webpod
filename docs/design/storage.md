@@ -63,6 +63,21 @@ Without OPFS sync handles (`web::opfs_sync_supported()` false) the data disk goe
 - The origin's shared stores stay: `webpod-snapshot-chunks` (snapshot chunks and RAM packs) and `webpod-chunks` (the image cache). The sweep (`gcShared`, below) removes the chunks no pod's snapshot refers to any more; a sweep that reads the pod's index while it is being removed fails to read it and deletes nothing that time.
 - In an execution origin the pods' storage is the frame's partition ([deploy.md](../deploy.md), "Storage in an execution origin"): the app's `Pod` asks the frame (`storage.list`, `storage.delete` on its control port; a frame opened for the call is removed after it, and an abort of the wait goes over a port). A frame from before these ops answers `UNSUPPORTED`.
 
+### Ephemeral pods
+
+An FS Worker whose init has `ephemeral` (`true`, or `{ maxBytes?, cache? }`; `BootOptions.ephemeral`) keeps nothing of its pod:
+
+- The data disk is the sparse memory device (`dataBackend: "memory"`, no `webpod:pod:<id>` lock).
+- The workspace is `WorkspaceFs.openMemory`: the same server in memory, with no `webpod:ws:<id>` lock and no other tabs (no `BroadcastChannel` holder or client).
+- The host shares (`webpod-home` too) are in memory. `maxBytes` caps the workspace's and `$HOME`'s file contents (`ENOSPC` past it).
+- The snapshot store is `SnapshotStore.openEphemeral`, an `AnyBlobStore` registered for the pod id, which the volumes' and the workspace's own snapshot and restore calls get too. Its index and manifests are in memory. Its chunks go to the origin's shared store (`webpod-snapshot-chunks`), or with `cache: false` into memory as well.
+- The boot snapshot's import goes there, its RAM is copied from the import's memory at `restore-memory` and then dropped (no `persistRam`, no RAM pack), and no `boot-snapshot.key` is written.
+- Holding chunks the sweep cannot see (it reads the pods' indexes in OPFS), the FS Worker holds `webpod:snapshot-chunks` shared while it lives and does not sweep itself. Sweeps run once it is gone.
+- With `cache: false` the image's chunks skip the chunk cache as well (`BlockVolumes.open`'s `chunkCache`): the pod writes nothing to the origin's storage, and downloads the image's chunks and the boot snapshot again at each boot.
+- The init's reply says so (`ephemeral.pod: true`, `data` and `workspace` `"memory"`), which the SDK checks.
+
+The SDK adds no persist name (the pod CA is the boot's) and keeps the pod's preview ids for the page's life only.
+
 ### Storage that does not answer
 
 WebKit's storage of a site left inconsistent (its website data deleted in part, as Safari's settings can do for one site) may never settle some calls: OPFS, IndexedDB, Web Locks. The FS Worker tracks its calls (`packages/fs-worker/src/storage-watch.js`). In its init, the OPFS probe and the pod's lock give up after `storageTimeoutMs` (10 s; `web::storage_stalled()` then says what did not answer), any other call of an init step after 15 s; what the step opens then is in memory, and so is what opens after it: the data disk (`SparseMemoryDevice`: only what is written, a 2 GiB disk too), the workspace and the host shares (`ephemeral` `"stalled"`), without snapshots. A warning names the call and says to clear the site's data. A call that stops answering after init is reported at 20 s (a warning, `storage-stalled`: the SDK fails a boot in progress with it). The net Worker gives the pod CA's load from OPFS 10 s too, then makes one for this boot.

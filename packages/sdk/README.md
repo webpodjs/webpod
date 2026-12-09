@@ -220,6 +220,16 @@ await pod.dispose();
 await Pod.deleteStorage("my-project", { executionOrigin }); // { removed: [...] }
 ```
 
+`pod.dispose({ deleteStorage: true })` disposes the pod, then deletes its storage where it ran: in its execution origin's frame when it has one. It fails with `EBUSY` if another tab still has the pod, and leaves the storage in place.
+
+`Pod.boot({ ephemeral: true })` boots a pod that keeps nothing. The FS Worker gets `ephemeral` in its init: `Pod.boot` adds it when `engine.fs` is given as data (`{ url, init }`, as in an execution origin); a factory or an attachment has to put it in its own init, which `Pod.boot` checks (`EINVAL` otherwise). An ephemeral pod has:
+- its data disk, workspace and host shares in memory, each capped by `maxBytes` if given (`ENOSPC` past it);
+- its snapshots' index in memory, including the boot snapshot's import;
+- none of the pod's Web Locks and no sharing between tabs;
+- a pod CA made for this boot, and preview ids that last only as long as the page.
+
+Its image and snapshot chunks go to the origin's shared, content-addressed caches, and it holds `webpod:snapshot-chunks` shared while it lives so the sweep leaves them. With `cache: false` they stay in memory and the pod writes nothing to the origin's storage. `ephemeral` and `persist` together are `EINVAL`. `bootPod({ ephemeral })` passes it through.
+
 ## Tests
 
 `npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine Worker (node worker_threads) whose agent port is bridged to the real agent. `test/agent.test.js` drives the real agent binary over `--stdio` and is skipped unless `cargo build -p webpod-agent` has run (or `WEBPOD_AGENT_BIN` points at a binary).

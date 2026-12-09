@@ -226,6 +226,16 @@ await pod.dispose();
 await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspace", "webpod-ws/my-workspace", ...] }
 ```
 
+`pod.dispose({ deleteStorage: true })` 一次完成这两步：先 dispose 该 Pod，再在它运行的地方删除它的存储。
+
+### 临时 Pod
+
+用 `ephemeral: true` 启动的 Pod 不保留任何东西。它的数据盘、工作区和主目录都在内存中，Pod 被 dispose 或页面关闭后即消失。它不持有锁，所以即使 id 相同，每个标签页也会得到各自独立的 Pod，`Pod.listStorage` 也永远不会列出它。适合用于嵌入和一次性沙箱。镜像和启动快照的下载仍会进入源级共享缓存，因此同一镜像的下一个 Pod 启动更快；`ephemeral: { cache: false }` 会把这些也留在内存中，这样完全不会向浏览器存储写入任何内容。`maxBytes` 限制工作区和主目录各自最多能存放的数据量，超出后写入会以 `ENOSPC` 失败：
+
+```ts
+const pod = await bootPod({ image: "node-fast", ephemeral: { maxBytes: 512 << 20 } });
+```
+
 更多关于配额管理、工作区小文件打包与 IndexedDB 回退的细节，请参阅 [docs/design/storage.md](design/storage.md)。
 
 ---

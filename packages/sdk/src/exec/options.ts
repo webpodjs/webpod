@@ -107,12 +107,13 @@ export function splitBootOptions(options: BootOptions, origin: string): { spec: 
  * `engine.fs` / `engine.net` given as specs (FsWorkerSpec, NetWorkerSpec) become what
  * createEngineBackend takes: an fsWorker factory and a netWorker attachment. Others pass through.
  */
-export function engineFromSpecs(engine: EngineOptions | ExecutionEngineOptions): EngineOptions {
+export function engineFromSpecs(engine: EngineOptions | ExecutionEngineOptions, fsInit?: Record<string, unknown>): EngineOptions {
   const { fs, net } = engine as { fs?: unknown; net?: unknown };
   const out = { ...engine } as EngineOptions;
   if (isSpec(fs)) {
     const s = fs as FsWorkerSpec;
-    out.fs = () => fsWorker(s.url, s.init ?? {}, s.options ?? {});
+    // (fsInit: what the boot adds to its init: an ephemeral pod's ephemeral)
+    out.fs = () => fsWorker(s.url, { ...s.init, ...fsInit }, s.options ?? {});
   }
   if (isSpec(net)) {
     const s = net as NetWorkerSpec;

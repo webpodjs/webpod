@@ -155,6 +155,8 @@ export interface EngineBackend extends AgentBackend {
   readonly net: NetPortSink | null;
   /** Why storage is not persistent, as reported by the FS Worker (null without one). */
   readonly storage: FsEphemeral | null;
+  /** The FS Worker's pod id (its storage's), null without one. */
+  readonly podId: string | null;
   /** Disk snapshots (null without an FS Worker). */
   readonly snapshots: PodSnapshots | null;
   /**
@@ -914,6 +916,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       }
     },
     storage: fs?.ephemeral ?? null,
+    podId: fs?.podId ?? null,
     get host() {
       return engineNow();
     },

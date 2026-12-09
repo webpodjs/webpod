@@ -43,6 +43,15 @@ test("a persistent pod's preview id is the same after a reload; another tab of i
   unexposePod("pod-d");
 });
 
+test("an ephemeral pod's preview ids are this page's alone: none kept in localStorage", async () => {
+  const before = store.get("webpod-preview-ids");
+  const a = await claimPreviewId("pod-eph", "pod-eph", 5173, false);
+  assert.match(a, /^[0-9a-f]{32}$/);
+  assert.equal(store.get("webpod-preview-ids"), before);
+  assert.equal(await claimPreviewId("pod-eph", "pod-eph", 5173, false), a, "the same exposure again");
+  unexposePod("pod-eph");
+});
+
 test("without Web Locks the kept id", async () => {
   const saved = globalThis.navigator;
   Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true, writable: true });

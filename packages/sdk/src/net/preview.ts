@@ -187,13 +187,13 @@ let memoryIds: Record<string, string> = {};
 
 /**
  * The id of the preview of `key`:`port` (`key`: the pod's persist name, else its id): random, kept in localStorage
- * (else for this page's life).
+ * (else, and without `keep`: an ephemeral pod's, for this page's life).
  */
-function previewId(key0: string, port: number): string {
+function previewId(key0: string, port: number, keep = true): string {
   const key = `${key0}:${port}`;
   let ids = memoryIds;
   try {
-    ids = { ...JSON.parse(globalThis.localStorage?.getItem(IDS_KEY) ?? "{}"), ...memoryIds };
+    if (keep) ids = { ...JSON.parse(globalThis.localStorage?.getItem(IDS_KEY) ?? "{}"), ...memoryIds };
   } catch {
     // no storage: ids for this page's life
   }
@@ -203,7 +203,7 @@ function previewId(key0: string, port: number): string {
     ids[key] = id;
     memoryIds = { ...memoryIds, [key]: id };
     try {
-      globalThis.localStorage?.setItem(IDS_KEY, JSON.stringify(ids));
+      if (keep) globalThis.localStorage?.setItem(IDS_KEY, JSON.stringify(ids));
     } catch {
       // as above
     }
@@ -220,10 +220,10 @@ const claims = new Map<string, { id: string; release: () => void }>();
  * reload), unless another page holds it (another tab of that pod, which keeps it), then a new one for this exposure.
  * Without Web Locks, the kept one.
  */
-export async function claimPreviewId(key: string, podId: string, port: number): Promise<string> {
+export async function claimPreviewId(key: string, podId: string, port: number, keep = true): Promise<string> {
   const mine = claims.get(`${podId}:${port}`);
   if (mine) return mine.id;
-  const kept = previewId(key, port);
+  const kept = previewId(key, port, keep);
   const locks = (globalThis.navigator as Navigator | undefined)?.locks;
   if (!locks) return kept;
   for (const id of [kept, crypto.randomUUID().replaceAll("-", "")]) {
@@ -338,10 +338,10 @@ const checkPort = (port: number) => {
  * Registers `podId` with the preview worker and returns the preview base URL for `port`; `idKey`: what its preview id
  * is kept by (a persistent pod's persist name, for the same preview origin after a reload; default its id).
  */
-export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}, idKey = podId): Promise<string> {
+export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}, idKey = podId, keepIds = true): Promise<string> {
   checkPort(port);
   const key = `${podId}:${port}`, generation = generations.get(podId) ?? 0, portGeneration = portGenerations.get(key) ?? 0;
-  const { url, via } = await register(podId, sink, port, options, idKey);
+  const { url, via } = await register(podId, sink, port, options, idKey, keepIds);
   if ((generations.get(podId) ?? 0) !== generation) return url;
   let ports = exposures.get(podId);
   if (!ports) exposures.set(podId, (ports = new Map()));
@@ -356,10 +356,10 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
 }
 
 /** exposePort's registration: the preview's URL, and the relay it goes through (its URL; null: this origin). */
-async function register(podId: string, sink: NetPortSink, port: number, options: ExposeOptions, idKey: string): Promise<{ url: string; via: string | null }> {
+async function register(podId: string, sink: NetPortSink, port: number, options: ExposeOptions, idKey: string, keepIds: boolean): Promise<{ url: string; via: string | null }> {
   if (options.relay) {
     const rooted = perPreviewOrigin(options.relay);
-    let url = options.relay.includes("{id}") ? options.relay.replaceAll("{id}", await claimPreviewId(idKey, podId, port)) : options.relay;
+    let url = options.relay.includes("{id}") ? options.relay.replaceAll("{id}", await claimPreviewId(idKey, podId, port, keepIds)) : options.relay;
     if (rooted) {
       // The origin is this preview's alone: its relay serves it at the root (preview-relay.ts).
       const u = new URL(url, globalThis.location?.href);

@@ -220,7 +220,8 @@ export interface PodBackend {
    * execution origin's backend, all of the pod's. The host processes' of this page come from its hostExec.
    */
   readonly listens?: PodListens | null;
-  dispose(): Promise<void>;
+  /** `deleteStorage`: an execution origin's backend deletes the pod's storage there once it is disposed. */
+  dispose(options?: { deleteStorage?: boolean }): Promise<void>;
 }
 
 /** A TCP port a process of the pod listens on (`pod.net.on("listen")`, `pod.net.listening()`). */
@@ -279,6 +280,16 @@ export interface BootOptions {
   cpus?: number;
   /** Persistent volume name (OPFS). */
   persist?: string;
+  /**
+   * Nothing of the pod is kept in the origin's storage: its data disk, workspace and host shares are in memory, as its
+   * snapshots' index (the boot snapshot's import too), and it holds none of the pod's locks: another tab's pod of the id
+   * is another pod. Its pod CA is this boot's, its preview ids this page's. `maxBytes`: what the workspace and $HOME may
+   * hold each (ENOSPC past it; default: no limit but the browser's memory). Its image's and boot snapshot's chunks go to
+   * the origin's shared caches, which a later pod of the image reads instead of downloading them; `cache: false`: in
+   * memory too, so the pod writes nothing to the origin's storage. Needs `engine.fs`, given as data (`{ url, init }`)
+   * or with `ephemeral` in its init (`fsWorker(url, { ...init, ephemeral: true })`); not with `persist`.
+   */
+  ephemeral?: boolean | { maxBytes?: number; cache?: boolean };
   /**
    * `"auto"` (default) uses iso mode when the page is cross-origin isolated and noiso otherwise;
    * `"require"` fails without isolation.
@@ -346,4 +357,6 @@ export interface PodConfig {
   defaults?: { memory?: boolean; cpus?: boolean };
   /** false: a host-only pod (BootOptions.guest). */
   guest?: false;
+  /** An ephemeral pod (BootOptions.ephemeral): nothing of it kept. */
+  ephemeral?: true;
 }

@@ -115,6 +115,8 @@ const ready = init().then(async (v) => {
   return v;
 });
 let volumes = null;
+/** An ephemeral pod (init.ephemeral): { maxBytes, cache }, else null. */
+let ephemeral = null;
 /** WorkspaceFs, or a WorkspaceClient while another tab of the pod holds the workspace. */
 let workspace = null;
 /** Serves this tab's workspace to the pod's other tabs (tabs.js), while it holds it. */
@@ -728,7 +730,12 @@ async function onInit(m) {
   // imageUrl null (or none): no disks (a host-only pod, docs/design/host-only.md): the workspace and the shares only.
   if (m.imageUrl == null && m.workspace === false && !m.shares?.length) throw new Error("init: no image, no workspace and no shares: nothing to serve");
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
-  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
+  // An ephemeral pod (init.ephemeral): its data disk, workspace and shares in memory, its snapshots' index too; no lock
+  // of the pod's, no other tabs. Its image's and boot snapshot's chunks go to the origin's shared caches (content
+  // addressed: a later pod of the image downloads less), unless cache is false: then nothing to the origin's storage.
+  ephemeral = m.ephemeral === true || (typeof m.ephemeral === "object" && m.ephemeral !== null) ? { maxBytes: Number(m.ephemeral?.maxBytes) || 0, cache: m.ephemeral?.cache !== false } : null;
+  const dataBackend = ephemeral ? "memory" : (m.dataBackend ?? "auto");
+  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close());
   const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
@@ -749,8 +756,11 @@ async function onInit(m) {
     if (!def) throw new Error(`init: unknown share ${id} (known: ${Object.keys(SHARES).join(", ")})`);
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
-    const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
+    // (an ephemeral pod's $HOME in memory too, with the pod's limit)
+    const store = ephemeral ? "" : def.store;
+    const max = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : ephemeral && def.store ? ephemeral.maxBytes : 0;
+    const limit = store === "" && max > 0 ? { maxBytes: Math.floor(max) } : {};
+    shares.set(id, { id, ...def, store, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -758,7 +768,9 @@ async function onInit(m) {
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
     const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
     wsOwner = { uid: w.uid ?? 0, gid: w.gid ?? 0 };
-    workspace = await openStep("workspace", () => WorkspaceFs.open(...args, packsMode), (ws) => ws.close());
+    workspace = ephemeral
+      ? await WorkspaceFs.openMemory(...args, ephemeral.maxBytes, packsMode)
+      : await openStep("workspace", () => WorkspaceFs.open(...args, packsMode), (ws) => ws.close());
     limitBuffered(workspace);
     warnUnpacked("workspace", workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
@@ -791,7 +803,11 @@ async function onInit(m) {
   for (const sh of shares.values()) if (sh.store) setInterval(migrator(sh.id, () => sh.fs), 1000);
   if (isWebKit()) setInterval(() => performance.now() - lastActive < IDLE_GC_MS && (gcLitter = new ArrayBuffer(4096)), 1000);
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
-  snapshots = storageStalled() ? null : await initStep("snapshots", () => SnapshotStore.open(m.podId)).catch((e) => {
+  // An ephemeral pod's chunks in the origin's shared store are held from the sweep (which does not see its index) while
+  // it lives: it holds the store's lock shared, as what stores chunks does.
+  if (ephemeral?.cache) navigator.locks?.request(CHUNK_LOCK, { mode: "shared" }, () => new Promise(() => {})).catch(() => {});
+  const openSnapshots = () => (ephemeral ? SnapshotStore.openEphemeral(m.podId, ephemeral.cache) : SnapshotStore.open(m.podId));
+  snapshots = storageStalled() && !ephemeral ? null : await initStep("snapshots", openSnapshots).catch((e) => {
     if (e instanceof StorageStall) markStorageStalled(e.message);
     log("warn", `snapshots unavailable: ${e?.message ?? e}`);
     return null;
@@ -802,7 +818,7 @@ async function onInit(m) {
     });
   }
   const stalled = storageStalled();
-  const dataEphemeral = !volumes?.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
+  const dataEphemeral = !volumes?.ephemeral ? "" : dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
   if (stalled) {
     // In memory, then: what this tab writes is gone with it.
     const what = [dataEphemeral === "stalled" && "the data disk", wsEphemeral === "stalled" && "the workspace"].filter(Boolean);
@@ -819,11 +835,11 @@ async function onInit(m) {
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
   log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes?.openTimings ?? "none"}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
   // sharePorts: fs-port serves the shares' page sides too (share: id).
-  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh, sharePorts: true });
+  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral, ...(ephemeral ? { pod: true } : {}) }, dataFresh, sharePorts: true });
   if (volumes && m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
   // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.
-  sweepChunks(typeof m.sweepChunksMs === "number" ? m.sweepChunksMs : 60000);
+  if (!ephemeral) sweepChunks(typeof m.sweepChunksMs === "number" ? m.sweepChunksMs : 60000);
 }
 
 /**
@@ -971,6 +987,8 @@ async function bootKeyDir() {
   return (await root.getDirectoryHandle("webpod-pods", { create: true })).getDirectoryHandle(podId, { create: true });
 }
 async function readBootKey() {
+  // (an ephemeral pod's snapshots are in memory: none complete from before)
+  if (ephemeral) return null;
   try {
     return await (await (await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE)).getFile()).text();
   } catch {
@@ -978,7 +996,7 @@ async function readBootKey() {
   }
 }
 async function writeBootKey(key) {
-  if (typeof key !== "string" || !podId) return;
+  if (typeof key !== "string" || !podId || ephemeral) return;
   try {
     const h = await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE, { create: true });
     if (typeof h.createWritable === "function") {
@@ -1001,6 +1019,7 @@ async function writeBootKey(key) {
   }
 }
 async function clearBootKey() {
+  if (ephemeral) return;
   try {
     await (await bootKeyDir()).removeEntry(BOOT_KEY_FILE);
   } catch {
@@ -1392,7 +1411,12 @@ self.onmessage = async ({ data: m }) => {
         // A boot snapshot's RAM is stored once the pod is up (import kept it in memory), a few chunks at a time when
         // the devices are quiet (an npm install right after the boot first); then its pack, one file of its chunks
         // that the next warm boot reads in one (a RAM read chunk by chunk gets one too).
-        ramResumed = true;
+        // (an ephemeral pod's: kept for this boot only)
+        ramResumed = !ephemeral;
+        if (ephemeral) {
+          snapshots?.discardUnpersisted();
+          return;
+        }
         setTimeout(() => snapshots?.persistRam(quiet).then(bootKeyAfterPersist, (e) => log("warn", `persist RAM: ${e?.message ?? e}`))
           .then(() => snapshots?.packRam(quiet)).catch((e) => log("warn", `RAM pack: ${e?.message ?? e}`)), 3000);
         return;

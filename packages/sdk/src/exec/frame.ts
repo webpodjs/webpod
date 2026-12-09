@@ -157,13 +157,14 @@ function serve(port: MessagePort, appOrigin: string): void {
     "hostExec.memReport"([key, options]) {
       return (pod(key).hostExec as HostExecController)._memReport((options ?? {}) as { timeoutMs?: number });
     },
-    async dispose([key]) {
+    async dispose([key, options]) {
       const p = pods.get(String(key));
       if (!p) return;
       pods.delete(String(key));
       nets.delete(String(key));
       netWatches.get(String(key))?.();
-      await p.dispose();
+      // (deleteStorage: the pod's storage is this frame's)
+      await p.dispose({ deleteStorage: (options as { deleteStorage?: unknown } | undefined)?.deleteStorage === true });
     },
     timeline: ([key]) => engine(key).timeline ?? [],
     "console.open"([key], ports) {
@@ -264,7 +265,9 @@ function serve(port: MessagePort, appOrigin: string): void {
     const deny: NetworkRoute = { host: app.hostname.replace(/^\[|\]$/g, ""), ports: Number(app.port || (app.protocol === "https:" ? 443 : 80)), via: "deny" };
     const network: NetworkOptions = { ...spec.network, routes: [...(spec.network?.routes ?? []), deny] };
     if (spec.network?.relay && has.has("network.relay.getToken")) network.relay = { ...spec.network.relay, getToken: () => rpc.call<string>("getToken", [key]) };
-    return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object) };
+    // (an ephemeral pod: its FS Worker's init says so)
+    const fsInit = spec.ephemeral ? { ephemeral: spec.ephemeral } : undefined;
+    return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object, fsInit) };
   }
 }
 

@@ -29,6 +29,9 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                     // memory (and onConflict's ephemeral): sparse, memory for what is written
                                     // imageUrl null: no disks (a host-only pod): the workspace and the shares only;
                                     // manifestUrl, dataSize, dataBackend, packedUrl and prefetch are not used
+  ephemeral?: true | { maxBytes?, cache? }, // an ephemeral pod: data disk, workspace, shares and snapshots'
+                                    // index in memory, no lock, no tabs; chunks in the shared caches unless cache:
+                                    // false (docs/design/storage.md "Ephemeral pods"); ephemeral.pod in the reply
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
   shareTabs?: true, // another tab holds the workspace: served by it (src/tabs.js), else
