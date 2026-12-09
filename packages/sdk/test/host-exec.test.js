@@ -2039,6 +2039,25 @@ test("pod.spawn of a tool: what the plan cannot run on the WASI runner runs its 
   await pod.dispose();
 });
 
+test("pod.spawn of a tool with wpm's record: its launcher on host node until its runner checked the package at this boot, then the WASI runner", async () => {
+  const node = [["start"]];
+  const { pod, be } = await toolPod();
+  // (on the WASI runner the manifest's MOCK_ACTIONS: its start's line last)
+  const argvOf = async () => JSON.parse((await pod.exec("rg", ["x"], { cwd: "/workspace", env: { MOCK_ACTIONS: JSON.stringify(node) } })).stdout.trim().split("\n").at(-1)).argv;
+  const viaNode = ["/usr/local/bin/node", "/root/.webpod/bin/rg", "x"];
+  await be.fs.writeFile(RG_DIR + "/rg.wasm", "wasm bytes");
+  await be.fs.writeFile(RG_DIR + "/.wpm-files.json", JSON.stringify({ version: 1, files: {} }));
+  assert.deepEqual(await argvOf(), viaNode);
+  // The runner's mark of this boot's check (in the temporary directory): the program's file at its size now.
+  await be.fs.mkdir("/tmp/.wpm-checked", { recursive: true });
+  await be.fs.writeFile("/tmp/.wpm-checked/" + encodeURIComponent("@webpodjs/tool-ripgrep@15.1.0-wp.1"), JSON.stringify({ "rg.wasm": 10 }));
+  assert.deepEqual(await argvOf(), ["rg", "x"]);
+  // Its file of another size since: the launcher again, which checks the package.
+  await be.fs.writeFile(RG_DIR + "/rg.wasm", "other wasm bytes");
+  assert.deepEqual(await argvOf(), viaNode);
+  await pod.dispose();
+});
+
 test("pod.spawn of a tool: PATH as the guest's lookup (a program before the launcher, a directory not known), pins, the index", async () => {
   const { pod, be } = await toolPod({ guestFiles: ["/usr/bin/rg"] });
   // The default PATH has /root/.webpod/bin before /usr/bin; another PATH may not.

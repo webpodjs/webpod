@@ -1054,6 +1054,9 @@ export class HostExecController implements HostExecSide {
     if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
     const file = plan.file;
     if (!seen(file)) return null;
+    // (its package not checked at this boot, or its file changed size since: the launcher runs as the node script it is,
+    // its runner checking the package first)
+    if (plan.check && plan.check.size !== (await fs.stat(file).then((s) => s.size, () => null))) return null;
     const marker = readMarker(texts.get(real) ?? "");
     const what = `${marker?.command ?? launcher} (${plan.pkg.name}@${plan.pkg.version})`;
     // (WEBPOD_WASIX_RUN: wpm's runner's, not the program's)
@@ -2880,6 +2883,8 @@ interface ToolPlan {
   memoryMB: number;
   missing: unknown;
   error: unknown;
+  /** A package with wpm's record: its file's size at this boot's check of it (null: not checked yet). */
+  check: { mark: string; size: number | null } | null;
 }
 type ResolveTool = (req: { launcher: string; args: string[]; env: Record<string, string>; cwd: string }, fs: { text(path: string): string | null; exists(path: string): boolean }) => ToolPlan;
 
