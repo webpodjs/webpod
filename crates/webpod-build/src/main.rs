@@ -26,7 +26,9 @@ const USAGE: &str = "usage:
       $HOME and /tmp with hostExec). --env sets a variable of the image's environment
       (image.json, over its OCI config's). --tools FILE (a JSON list of { name, version,
       integrity, commands }) is build.json \"tools\": tool packages its pods get wpm's launchers
-      for, downloaded on first use. Needs mkfs.erofs (erofs-utils >= 1.7). Registry
+      for, downloaded on first use. build.json \"guestPath\" names what each directory of the
+      image's PATH holds (the SDK routes a command with it before the guest is up).
+      Needs mkfs.erofs (erofs-utils >= 1.7). Registry
       blobs are cached in $WEBPOD_BUILD_CACHE (default ~/.cache/webpod-build).
   webpod-build prefetch <image.erofs> <trace.json>... [-o OUT]
       Merge boot traces (FS Worker \"trace\" replies: {manifest, chunks}) recorded against

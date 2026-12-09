@@ -46,7 +46,7 @@ function stagedBackend() {
   const be = {
     log,
     reads,
-    fs: { ...b.fs, readFile: (path, enc) => (reads.push([state, path]), b.fs.readFile(path, enc)), mkdir: (p, o) => b.fs.mkdir(p, o), writeFile: (p, d, o) => b.fs.writeFile(p, d, o) },
+    fs: { ...b.fs, readFile: (path, enc) => (reads.push([state, path]), b.fs.readFile(path, enc)), readdir: (p) => b.fs.readdir(p), mkdir: (p, o) => b.fs.mkdir(p, o), writeFile: (p, d, o) => b.fs.writeFile(p, d, o) },
     memFs: b.fs,
     spawn: (req) => b.spawn(req),
     dispose: () => b.dispose(),
@@ -120,5 +120,36 @@ test("before the guest: host processes run, with no fallback table and the net W
     await until(() => be.log.some((e) => e[0] === "guest-unlisten") && be.log.some((e) => e[0] === "guest-unix-unlisten"));
   } finally {
     await pod.dispose();
+  }
+});
+
+test("before the guest: the first spawn of a wpm tool is routed with the image's PATH listing (hostExec.guestPath), on the host; without one, to the guest as before", async () => {
+  const launcher = (rel, command) => "#!/usr/bin/env node\n// webpod:tool " + rel + " " + command + "\nrequire(\"/usr/local/lib/node_modules/@webpodjs/wpm/lib/run.cjs\")(__filename, " + JSON.stringify(command) + ");\n";
+  // node-fast's PATH: /usr/local/sbin (the guest's) before /root/.webpod/bin (the home share's launchers).
+  const guestPath = { "/usr/local/sbin": ["node"], "/usr/local/bin": ["node", "npm"], "/usr/sbin": [], "/usr/bin": ["awk", "jq"], "/sbin": [], "/bin": ["sh"], "/root/.webpod/bin-low": [] };
+  for (const listing of [guestPath, { ...guestPath, "/usr/local/sbin": ["node", "rg"] }, null]) {
+    const be = stagedBackend();
+    be.hostSessions.shares = [{ prefix: "/root", open: async (client) => ({ client: client + "@webpod-home", memory: new SharedArrayBuffer(64), req: 0, rep: 0, gen: 16, close: () => {} }) }];
+    await be.memFs.mkdir("/workspace", { recursive: true });
+    await be.memFs.mkdir("/root/.webpod/bin", { recursive: true });
+    await be.memFs.writeFile("/root/.webpod/bin/rg", launcher("../pkgs/@webpodjs/tool-ripgrep@15.1.0-wp.1", "rg"), { mode: 0o755 });
+    await be.memFs.writeFile("/root/.webpod/bin/jq", launcher("../pkgs/@webpodjs/tool-jq@1.8.1-wp.1", "jq"), { mode: 0o755 });
+    const workers = hostWorkers();
+    const pod = await Pod.boot({ backend: be, waitFor: "host", hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, ...(listing ? { guestPath: listing } : {}) } });
+    try {
+      assert.equal(pod.guestState, "booting");
+      const runner = (command, env) => pod.spawn(command, [], { cwd: "/workspace", ...(env ? { env } : {}) }).runner;
+      // At once after the boot: the index is there, and the listing says what the guest's directories hold.
+      const shadowed = listing?.["/usr/local/sbin"].includes("rg");
+      assert.equal(runner("rg"), listing && !shadowed ? "host" : "guest", JSON.stringify(listing));
+      // jq: a launcher, but the image's /usr/bin has jq before /root/.webpod/bin in this PATH.
+      if (listing) assert.equal(runner("jq", { PATH: "/usr/bin:/root/.webpod/bin" }), "guest");
+      // A directory the listing does not have: not known, the guest's as before.
+      if (listing) assert.equal(runner("rg", { PATH: "/opt/x:/root/.webpod/bin" }), "guest");
+      // The launcher's path itself: the host's either way.
+      assert.equal(runner("/root/.webpod/bin/rg"), "host");
+    } finally {
+      await pod.dispose();
+    }
   }
 });

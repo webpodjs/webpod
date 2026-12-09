@@ -120,7 +120,7 @@ const git = pod.exec("git", ["status"]); // 等 guest 就绪后在 guest 中运�
 await pod.ready.guest; // guest 已就绪：pod.guestState 为 "ready"
 ```
 
-guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以外的命令，以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
+guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以及 wpm 工具以外的命令，后者由镜像对其 `PATH` 的清单路由到宿主：见 [host-exec.zh-CN.md](host-exec.zh-CN.md) 的“客户机就绪之前”；以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
 
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
@@ -190,6 +190,15 @@ import { exportTar, importTar } from "@webpodjs/sdk";
 
 const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
 await importTar(other.fs, tar, "/workspace");
+```
+
+要跟踪变更（例如编辑器的文件树、构建），可以用 `pod.fs.watch`，它按批调用监听函数。`/workspace` 和宿主共享目录（`/root`、`/tmp`）大约每 30 ms 最多送出一批，无论变更来自页面、客户机进程、宿主进程还是其他标签页。`exclude` 可以排除不需要的路径，例如依赖目录。其中的 glob 相对于被监视的路径，与 VS Code 的 `files.watcherExclude` 一致：
+
+```ts
+const watcher = await pod.fs.watch("/workspace", (events) => {
+  for (const { type, path } of events) console.log(type, path); // "create" | "modify" | "delete" | "overflow"
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
+await watcher.close();
 ```
 
 ### 快照保存与恢复

@@ -182,6 +182,10 @@ async function run() {
     await fullLog(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "crashnpm") {
+    await crashNpm(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "removals") {
     await removals(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -281,6 +285,8 @@ async function run() {
   // One at a time, in order, as the agent does; none starts while replayHold has not settled.
   let replayQ = Promise.resolve();
   let replayHold = Promise.resolve();
+  // Called with an rw* path once its replay has renamed it away.
+  let onAway = null;
   const replay = (path) => (replayQ = replayQ.then(() => replayHold).then(async () => {
     const parts = path.replace(/^\/workspace\/?/, "").split("/");
     const name = parts.pop();
@@ -299,7 +305,10 @@ async function run() {
       slowAway(performance.now());
       await new Promise((res) => setTimeout(res, 300));
     }
-    if (name.startsWith("rw")) await new Promise((res) => setTimeout(res, 20));
+    if (name.startsWith("rw")) {
+      onAway?.(path);
+      await new Promise((res) => setTimeout(res, 20));
+    }
     const r = { path, backAt: performance.now() };
     replayed.push(r);
     out = out.concat(await p9x(back));
@@ -519,8 +528,12 @@ async function run() {
   const rwErrors = [];
   for (let i = 0; i < RW; i++) {
     const n = `rw${i}`;
+    // The next requests go once the guest's replay of the create has the file away (the page gets the create within
+    // 30 ms).
+    const away = new Promise((res) => (onAway = (p) => p === `/workspace/${n}` && res()));
     let rr = await hx(h1, [p9(110, 300, u32(0), u32(50), u16(0)), p9(14, 301, u32(50), n, u32(0o102), u32(0o644), u32(0xffffffff)),
       p9(118, 302, u32(50), u64(0), u32(2), enc.encode("rw")), p9(120, 303, u32(50))]);
+    await Promise.race([away, new Promise((res) => setTimeout(res, 1000))]);
     rr = rr.concat(await hx(h1, [p9(110, 304, u32(0), u32(51), u16(1), n), p9(24, 305, u32(51), u64(0x7ff)), p9(120, 306, u32(51)),
       p9(74, 307, u32(0), n, u32(0), `${n}.r`), p9(110, 308, u32(0), u32(52), u16(1), `${n}.r`), p9(120, 309, u32(52))]));
     rwErrors.push(...rr.filter((m) => m[4] === 7).map((m) => [n, m[6] << 8 | m[5], ecode(m)]));
@@ -648,6 +661,12 @@ async function run() {
   watching = false;
   const NW = 1000;
   const nwErrors = [];
+  // The page's watchers get the host's changes a batch at a time (every 30 ms), not one call per request.
+  let nwCalls = 0, nwEvents = 0;
+  const nwWatch = await fs.watch("/workspace", (e) => {
+    const mine = e.filter((x) => /^\/workspace\/nw\d+/.test(x.path)).length;
+    if (mine) (nwCalls++, nwEvents += mine);
+  }, { recursive: true });
   const nw0 = performance.now();
   for (let i = 0; i < NW; i++) {
     const n = `nw${i}`;
@@ -660,6 +679,11 @@ async function run() {
   timings.hostNoWatcherMsPerFile = Math.round(nwMs * 100) / 100;
   check("without a guest watcher, host creates do not wait for the replay's answer (< 5 ms a file)", nwErrors.length === 0 && nwMs < 5, { nwErrors: nwErrors.slice(0, 5), msPerFile: nwMs });
   await new Promise((res) => setTimeout(res, 100));
+  await nwWatch.close();
+  // One or two calls per 30 ms of the loop; a call per request was more than 1000 (create, modify, delete and create of each).
+  check("a page watcher gets a host process's changes in batches", nwEvents >= 3 * NW && nwCalls <= Math.max(10, (nwMs * NW) / 15),
+    { calls: nwCalls, events: nwEvents, loopMs: Math.round(nwMs * NW) });
+  timings.hostEventsPerCall = Math.round(nwEvents / Math.max(1, nwCalls));
   watching = true;
   await hx(h1, [...Array(NW).keys()].map((i) => p9(76, 410 + (i % 1000), u32(0), `nw${i}.f`, u32(0))));
   // The event stream: every origin, the session's own changes included.
@@ -1492,6 +1516,7 @@ async function run() {
   await packs(wsPersistent);
   await lastPack(wsPersistent);
   await removals(wsPersistent);
+  await crashNpm(wsPersistent);
   await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
 }
@@ -2093,6 +2118,115 @@ async function lastPack(opfs) {
     { before, after, last, bad, codes: codes.filter(Boolean), ...timings.lastPack });
 }
 
+// A page that went at once in the middle of npm's work (an FS Worker terminated: its unlinked files' objects left as
+// orphans), then npm again after the reload: its last writes, package.json and the lockfiles rewritten (truncated and
+// written) or replaced by a temp file renamed over them (write-file-atomic; the orphans' numbers given again), and their
+// bytes after a clean open. The second page stopped, or gone at once right after those writes: the truncate was logged
+// at once, the writes are at their close (Workspace::replaced) and the rename's source before it, else the files would
+// be empty. With objects (packs: false) and with packs. ?only=crashnpm&rounds=<n>: more of them.
+async function crashNpm(opfs) {
+  if (!opfs) return;
+  const rounds = Number(new URLSearchParams(location.search).get("rounds") ?? 2);
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  let tag = 1000;
+  const T = () => (tag = ((tag + 1) & 0x3fff) + 1000);
+  const bytes = (path, gen, n) => Uint8Array.from({ length: n }, (_, k) => (k * 13 + path.length * 7 + gen * 31) & 255);
+  const parentOf = (path) => path.split("/").slice(0, -1);
+  const nameOf = (path) => path.split("/").at(-1);
+  const files = ["proj/package.json", "proj/package-lock.json", "proj/node_modules/.package-lock.json"];
+  const sizes = [1800, 30000, 28000];
+  for (const packs of [false, true]) {
+    const pod = `e2e-crashnpm-${packs ? "packs" : "objects"}-${Date.now()}`;
+    const start = async () => {
+      const wk = startWorker();
+      const vol = await wk.request({ type: "init", podId: pod, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536, packs } }, (m) => m.type === "volumes" || m.type === "error");
+      const r = rings();
+      const ready = await wk.request({ type: "attach", id: "webpod-ws", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+      const ws = r.dev(0);
+      const hello = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+      return { wk, ws, ok: vol.type === "volumes" && ready.type === "ready" && hello.map((m) => m[4]).join() === "101,105" };
+    };
+    const ok = (rep) => rep.every((m) => ecode(m) === 0);
+    // (walk to the parent, the call, clunk)
+    const inDir = async (ws, path, calls) => {
+      const d = parentOf(path);
+      return ok(await exchange(ws, [p9(110, T(), u32(0), u32(41), u16(d.length), ...d), ...calls(41), p9(120, T(), u32(41))]));
+    };
+    const write = (ws, path, data) => inDir(ws, path, (f) => [p9(14, T(), u32(f), nameOf(path), u32(0o1102), u32(0o644), u32(0)), p9(118, T(), u32(f), u64(0), u32(data.length), data)]);
+    const unlink = (ws, path) => inDir(ws, path, (f) => [p9(76, T(), u32(f), nameOf(path), u32(0))]);
+    // npm's writeFile of a file that is there: open with O_TRUNC, write, close
+    const rewrite = async (ws, path, data) => {
+      const parts = path.split("/");
+      return ok(await exchange(ws, [p9(110, T(), u32(0), u32(46), u16(parts.length), ...parts), p9(12, T(), u32(46), u32(0o1001)), p9(118, T(), u32(46), u64(0), u32(data.length), data), p9(120, T(), u32(46))]));
+    };
+    // write-file-atomic: a temp file next to the file, written and closed, renamed over it
+    const atomic = async (ws, path, data, n) => {
+      const tmp = `${path}.${n.toString(16)}`;
+      return (await write(ws, tmp, data)) && (await inDir(ws, path, (f) => [p9(74, T(), u32(f), nameOf(tmp), u32(f), nameOf(path))]));
+    };
+    const readBack = async (ws, path) => {
+      const parts = path.split("/");
+      const rep = await exchange(ws, [p9(110, T(), u32(0), u32(45), u16(parts.length), ...parts), p9(24, T(), u32(45), u64(0x7ff)), p9(12, T(), u32(45), u32(0)), p9(116, T(), u32(45), u64(0), u32(60000)), p9(120, T(), u32(45))]);
+      const [ga, rd] = [rep[1], rep[3]];
+      return {
+        size: ga?.[4] === 25 ? Number(new DataView(ga.buffer, ga.byteOffset).getBigUint64(56, true)) : -1,
+        data: rd?.[4] === 117 ? rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true)) : null,
+      };
+    };
+    const bad = [];
+    for (let round = 0; round < rounds; round++) {
+      // The page goes in the middle of npm's work: files written, temp files written and unlinked, the lockfiles
+      // written again, files unlinked.
+      let { wk, ws, ok: s1 } = await start();
+      let steps = s1;
+      if (round === 0) {
+        steps &&= ok(await exchange(ws, [p9(72, T(), u32(0), "proj", u32(0o755), u32(0))]));
+        steps &&= await inDir(ws, "proj/node_modules", (f) => [p9(72, T(), u32(f), "node_modules", u32(0o755), u32(0))]);
+        for (const [i, f] of files.entries()) steps &&= await atomic(ws, f, bytes(f, 1, sizes[i]), 1);
+      }
+      for (let k = 0; k < 60; k++) steps &&= await write(ws, `proj/node_modules/p${round}-${k}.js`, bytes("p" + k, round, 1000 + ((k * 977) % 15000)));
+      for (let k = 0; k < 120; k++) {
+        const t = `proj/node_modules/.tmp-${round}-${k}`;
+        steps &&= (await write(ws, t, bytes(t, round, 5000))) && (await unlink(ws, t));
+      }
+      for (const [i, f] of files.entries()) steps &&= await atomic(ws, f, bytes(f, 2 + round * 10, sizes[i] + 500), 100 + round);
+      for (let k = 0; k < 60; k++) steps &&= await unlink(ws, `proj/node_modules/p${round}-${k}.js`);
+      wk.w.terminate();
+      await sleep(50);
+      // npm after the reload: its packages, then its last writes, package.json and the lockfiles (truncated and
+      // written, or written to a temp file renamed over them); that page goes at once after them every other round.
+      let s2;
+      ({ wk, ws, ok: s2 } = await start());
+      const gen = 3 + round * 10, size = (i) => sizes[i] + 2000 + round;
+      for (let k = 0; k < 40; k++) steps &&= await write(ws, `proj/node_modules/q${round}-${k}.js`, bytes("q" + k, round, 3000));
+      for (const [i, f] of files.entries()) steps &&= i === 1 ? await atomic(ws, f, bytes(f, gen, size(i)), 200 + round) : await rewrite(ws, f, bytes(f, gen, size(i)));
+      if (round % 2) wk.w.terminate();
+      else {
+        for (let i = 0; i < 1500; i++) {
+          const s = await workspaceStats(wk);
+          if (s && s.creating === 0 && s.removing === 0) break;
+          await sleep(20);
+        }
+        await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+        wk.w.terminate();
+      }
+      await sleep(50);
+      let s3;
+      ({ wk, ws, ok: s3 } = await start());
+      const got = [];
+      for (const [i, f] of files.entries()) {
+        const r = await readBack(ws, f), want = bytes(f, gen, size(i));
+        got.push({ f, size: r.size, read: r.data?.length ?? -1, same: !!r.data && r.data.length === want.length && r.data.every((x, j) => x === want[j]) });
+      }
+      await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+      wk.w.terminate();
+      if (!steps || !s2 || !s3 || got.some((g) => !g.same || g.size !== size(files.indexOf(g.f)))) bad.push({ round, steps, s2, s3, got });
+    }
+    check(`a page gone in npm's work, npm again after the reload: the files keep the bytes it wrote (${packs ? "packs" : "objects"})`, bad.length === 0, { rounds, bad });
+  }
+}
+
 // Unlinked files' objects go in the background (removeEntry took 0.7 ms in Chromium and WebKit, 6.9 ms in
 // Firefox, for each file a guest's rm -rf removes): the unlinks do not wait for them, and they go. Those an FS Worker
 // stopped at once left are orphans, removed in the background by the next open, whose new files get the numbers above
@@ -2123,6 +2257,20 @@ async function removals(opfs) {
       await sleep(20);
     }
     return s;
+  };
+  // Nothing created or removed in the background any more, waited for as long as that goes on: the next open's
+  // removal of its 1600 or so orphans took 5-6 s in Firefox here (2 at a time, 7 ms each), 20 s with Firefox on one CPU
+  // with two busy loops; the 30 s it had may be too little on a slower machine. 15 s without progress: given up.
+  const settle = async (wk) => {
+    let s, left = Infinity, at = performance.now();
+    for (;;) {
+      s = await workspaceStats(wk);
+      if (s && s.creating === 0 && s.removing === 0) return s;
+      const n = s ? s.creating + s.removing : Infinity;
+      if (n < left) [left, at] = [n, performance.now()];
+      else if (performance.now() - at > 15000) return s;
+      await sleep(20);
+    }
   };
   const blobs = async () => {
     const d = await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-ws")).getDirectoryHandle(pod)).getDirectoryHandle("blobs");
@@ -2173,17 +2321,29 @@ async function removals(opfs) {
   // A new FS Worker: the orphans go, the low ones first; new files get the high ones' numbers meanwhile.
   let s2;
   ({ wk, ws, ok: s2 } = await start());
+  const t2 = performance.now();
   const again = await writeAll(ws, names("r", N), 2);
-  const settled2 = await until(wk, (s) => s.creating === 0 && s.removing === 0);
+  const settled2 = await settle(wk);
+  const settleMs = Math.round(performance.now() - t2);
   const blobs2 = await blobs();
   await stop(wk);
   let s3;
   ({ wk, ws, ok: s3 } = await start());
   const bad = await badRead(ws, names("r", N), 2);
+  // (which of them failed, for a failure that comes now and then)
+  const conditions = {
+    started: ok && s2 && s3,
+    written: low.ok && kept[0]?.[4] === 73 && high.ok && u1.ok && again.ok,
+    settled: settled2?.removing === 0,
+    newKept: again.inos.every((i) => blobs2.has(i)),
+    orphansGone: low.inos.every((i) => !blobs2.has(i)),
+    readBack: bad === -1,
+  };
+  const failed = Object.keys(conditions).filter((k) => !conditions[k]);
   check("removals: the orphans an FS Worker stopped at once left go at the next open; new files given their numbers keep their objects",
-    ok && s2 && s3 && low.ok && kept[0]?.[4] === 73 && high.ok && u1.ok && again.ok && settled2?.removing === 0 &&
-      again.inos.every((i) => blobs2.has(i)) && low.inos.every((i) => !blobs2.has(i)) && bad === -1,
-    { orphans: orphans.length, lowLeft: low.inos.filter((i) => left.has(i)).length, reused: again.inos.filter((i) => orphans.includes(i)).length, bad, settled2 });
+    failed.length === 0,
+    { failed, orphans: orphans.length, lowLeft: low.inos.filter((i) => left.has(i)).length, reused: again.inos.filter((i) => orphans.includes(i)).length,
+      newMissing: again.inos.filter((i) => !blobs2.has(i)).length, orphansLeft: low.inos.filter((i) => blobs2.has(i)).length, bad, settleMs, settled2 });
   // N files unlinked at once: the unlinks do not wait for their objects, which go in the background.
   const before = await blobs();
   const t0 = performance.now();

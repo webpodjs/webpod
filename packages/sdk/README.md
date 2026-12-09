@@ -135,9 +135,11 @@ for await (const chunk of pod.fs.createReadStream("/var/log/x")) { /*... */ }
 await pod.fs.lstat("/l"); await pod.fs.symlink("t", "/l"); await pod.fs.readlink("/l");
 await pod.fs.rename("/a", "/b"); await pod.fs.chmod("/b", 0o755);
 const w = await pod.fs.watch("/workspace", (events) => { // [{ type: "create" | "modify" | "delete" | "overflow", path }]
-});
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
 await w.close();
 ```
+
+`pod.fs.watch` calls its listener with batches of changes. The shared workspace and the host shares deliver one every 30 ms or so at most, whoever made the changes. `exclude` takes globs. A change is left out when its path relative to the watched one matches a glob, or one of the path's directories does; a glob that starts with `/` is matched against the absolute path. `*` and `?` match within a segment, names starting with `.` included. A `**` segment matches any number of segments, `[abc]` and `[!abc]` match one character, and `{a,b}` matches either alternative (not nested). VS Code's `files.watcherExclude` globs work as they are. A batch with nothing left calls nobody. The SDK filters before the listener, in the execution origin when there is one, so excluded changes never cross to the embedding page.
 
 Tar archives of any `PodFs` tree (POSIX ustar with pax headers: modes, mtimes, symlinks, long and UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or a copy into another pod:
 

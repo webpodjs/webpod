@@ -20,7 +20,7 @@
 
 宿主进程有两种启动方式：
 
-- **从应用启动**：对 `node`、`npm` 或 `npx` 调用 `pod.spawn` 和 `pod.exec`，cwd 位于 `/workspace` 之下（默认）或某个宿主共享中。进程的 `runner` 为 `"host"` 或 `"guest"`。工具的命令（`docs/tools.md`）也是如此：若 `PATH`（该次 spawn 的 `env` 中的，否则 `hostExec.env` 中的，否则镜像的）在找到客户机中同名程序之前先找到位于工作区或某个共享中的 wpm 启动器，则该启动器的程序运行在轻量 WASI Worker 上，与宿主进程的子进程相同（项目的 `.webpod/tools.json`、清单的 `argv0`、`args`、`env`、`cwd` 与内存）；启动器的运行器原本会做的其他事情（先下载用 `pod.tools.register` 登记的包、node 程序、清单要求交给客户机的参数）则以宿主 node 进程运行该启动器；SDK 不了解的 `PATH` 目录（客户机就绪前客户机的目录、相对路径）会让该命令交给客户机。SDK 预先读取 `PATH` 上的启动器（启动时，以及每当有宿主进程结束时再次读取：已退出的 `wpm install`，包括 `pod.tools.install` 的，会被下一次 spawn 看到）。
+- **从应用启动**：对 `node`、`npm` 或 `npx` 调用 `pod.spawn` 和 `pod.exec`，cwd 位于 `/workspace` 之下（默认）或某个宿主共享中。进程的 `runner` 为 `"host"` 或 `"guest"`。工具的命令（`docs/tools.md`）也是如此：若 `PATH`（该次 spawn 的 `env` 中的，否则 `hostExec.env` 中的，否则镜像的）在找到客户机中同名程序之前先找到位于工作区或某个共享中的 wpm 启动器，则该启动器的程序运行在轻量 WASI Worker 上，与宿主进程的子进程相同（项目的 `.webpod/tools.json`、清单的 `argv0`、`args`、`env`、`cwd` 与内存）；启动器的运行器原本会做的其他事情（先下载用 `pod.tools.register` 登记的包、node 程序、清单要求交给客户机的参数）则以宿主 node 进程运行该启动器；SDK 不了解的 `PATH` 目录（相对路径；客户机就绪前，镜像的清单 `hostExec.guestPath` 中没有的客户机目录）会让该命令交给客户机。SDK 预先读取 `PATH` 上的启动器（启动时，在 `Pod.boot` resolve 之前：第一次 spawn 就能用上；以及每当有宿主进程结束时再次读取：已退出的 `wpm install`，包括 `pod.tools.install` 的，会被下一次 spawn 看到）。
 - **从客户机启动**，使用带宿主模式的镜像（`node-fast`，见下文）：在那里启动的 `node`（终端、npm 脚本、`#!/usr/bin/env node` 的可执行文件）通过镜像的 node shim 在宿主上运行，其终端、stdin、信号和退出码都会被转发。如果 node 要运行的是 SDK 工具索引中的工具启动器（见上文“从应用启动”：终端或脚本中的工具命令，且 `node` 没有自己的选项），则启动器的程序会立即在 WASI Worker 上启动，与应用对它的 spawn 相同，不再为启动器起一个宿主 node 进程（客户机 shell 中的 `git --version`：Chromium 上由约 315 毫秒降到 215 毫秒）；启动器的运行器原本会做的其他事情仍像以前一样由宿主 node 运行启动器。
 
 只读树中还有少量镜像自己的文件，即那些告诉程序它运行在什么平台上的文件，使程序做出与在客户机中相同的选择：`/etc/alpine-release`、`/etc/os-release`（指向 `/usr/lib/os-release` 的链接，与镜像中相同）以及 `/usr/lib` 中镜像 OpenSSL 库的名称（`libssl.so.3`、`libcrypto.so.3`）。node-gyp-build 4.x 通过 `/etc/alpine-release` 判断预构建针对哪个 libc（没有它时宿主进程会选 glibc 的），prisma 通过 `/etc/os-release` 和这些名称确定其二进制目标（它曾选择 Debian 的 `debian-openssl-1.1.x`，并警告找不到 OpenSSL）。这些库属于客户机：它们的名称是指向 `/.webpod/guest-only/...` 的链接，而该路径并不存在，因此打开其中任何一个都会以 ENOENT 失败（宿主进程用不到它们）。在客户机中它们是普通文件：列出 `/usr/lib` 后对每个名称执行 stat 或 open、且不接受 ENOENT 的程序（自己实现的扫描、`fs.cpSync("/usr/lib",...)`）在宿主上会抛出异常，而在客户机中不会。这些文件由镜像生成（由 `scripts/guest-files.mjs` 生成 `packages/host-exec/src/guest-files.js`），当 `node-version.json` 指定了另一个镜像时构建会失败（当 webpod-images 的 `node-fast/source` 或 `node/source` 不是 `node-version.json` 中的镜像时，其发布也会失败，见 `check-sources.mjs`）：新镜像需要重新生成它们。
@@ -134,6 +134,7 @@ const pod = await Pod.boot({
 | `memoryWaitMs` | 这样的进程等待多久；超时后它以 75 退出，并输出 `webpod: <command> needs <n> MB of host memory, and host processes' <budget> MB (hostExec.memoryBudgetMB) were taken for <s> s:...`（默认 120000） |
 | `memoryReserveMB` | 在预算之外为声明最多 64 MB 的进程保留的内存：预算没有空间时，这样的进程从保留内存中启动（数据库服务器旁边的客户端，例如 `postgres` 的 800 MB 旁边 `psql` 的 48 MB，而前者会独占手机的预算），只有保留内存也被占满时才等待（默认 128；0：不保留） |
 | `env` | 它们的环境变量，位于每次 spawn 自己的 `env` 之下（默认包含 `PATH` 和 `HOME=/root`） |
+| `guestPath` | 镜像 `PATH` 各目录中有什么（其 build.json 的 `guestPath`：目录 -> 名称；Vite 插件的 `bootPod` 会传入）：客户机就绪之前 spawn 的工具命令按它决定去向（见“客户机就绪之前”） |
 | `uid`、`gid` | 应用启动的宿主进程的身份（默认 0:0） |
 | `execPath`、`commands` | node 在镜像中的路径（`/usr/local/bin/node`），以及作为宿主 node 运行的命令（`node`、`npm`、`npx`） |
 | `onLog` | `(level, text)`：控制器报告的信息（回退、失败的 Worker） |
@@ -175,7 +176,8 @@ const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
 - 它们只按内置规则决定 node 子进程的去向：回退表（镜像的 `/etc/webpod/host-exec.json`，以及 `$HOME` 中学到的那张）要等客户机就绪后才从客户机读取，并作用于此后启动的进程。镜像回退表本应送往客户机的子进程会先在宿主上启动，如果它做了宿主模式无法完成的事，会自行回退；
 - 它们的 TLS 只信任 pod CA（`/etc/webpod/pod-ca.pem`，`SSL_CERT_FILE`），即 net Worker 的 CA；客户机安装好 CA 之后启动的进程会拿到客户机中的那些文件；
 - listen 会立即在 net Worker 上占用端口（页面和其他宿主进程可以连接），客户机就绪后再在客户机中占用（供客户机自己的连接使用）；连接客户机服务器的 `localhost:<port>` 会被拒绝，因为那里还没有程序在监听；
-- kill 客户机的 pid 返回 `ESRCH`。
+- kill 客户机的 pid 返回 `ESRCH`；
+- 工具的命令（`pod.spawn("git")`）按镜像对其 `PATH` 目录的清单决定去向（build.json 的 `guestPath`，由 `webpod-build build` 写入；即 `hostExec.guestPath`，Vite 插件的 `bootPod` 会传入）：若 `PATH` 中位于它之前的客户机目录都没有同名程序，wpm 启动器会立即在宿主上运行，与客户机就绪后相同。没有这份清单时（在它之前构建的镜像、未传入它的 `Pod.boot`），这样的命令会等待客户机并在其中运行。客户机就绪后照旧读取它的目录（镜像构建之后在其中安装的程序也算在内）。
 
 ### 纯宿主 pod
 

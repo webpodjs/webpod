@@ -120,7 +120,7 @@ const git = pod.exec("git", ["status"]); // waits for the guest, then runs there
 await pod.ready.guest; // the guest is up: pod.guestState is "ready"
 ```
 
-Until the guest is up, what needs it waits for it: `pod.fs` outside the workspace, processes that run in the guest (any command but node, npm and npx, a `pty`), snapshots. A connection to a port only the guest could serve is refused (`ECONNREFUSED`). If the guest does not come up, `pod.ready.guest` rejects with the error `Pod.boot` would have rejected with, `pod.guestState` is `"failed"`, every call that needs the guest rejects with the same error, and the workspace and host processes go on until `pod.dispose()`. A waiting call has no timeout of its own: race `pod.ready.guest` against one if you need it. Details: [design/staged-boot.md](design/staged-boot.md).
+Until the guest is up, what needs it waits for it: `pod.fs` outside the workspace, processes that run in the guest (any command but node, npm and npx, and a wpm tool's, which the image's listing of its `PATH` routes to the host: [host-exec.md](host-exec.md), "Before the guest is up"; a `pty`), snapshots. A connection to a port only the guest could serve is refused (`ECONNREFUSED`). If the guest does not come up, `pod.ready.guest` rejects with the error `Pod.boot` would have rejected with, `pod.guestState` is `"failed"`, every call that needs the guest rejects with the same error, and the workspace and host processes go on until `pod.dispose()`. A waiting call has no timeout of its own: race `pod.ready.guest` against one if you need it. Details: [design/staged-boot.md](design/staged-boot.md).
 
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
@@ -190,6 +190,15 @@ import { exportTar, importTar } from "@webpodjs/sdk";
 
 const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
 await importTar(other.fs, tar, "/workspace");
+```
+
+To follow changes (an editor's file tree, a build), `pod.fs.watch` calls a listener with batches of changes. `/workspace` and the host shares (`/root`, `/tmp`) deliver one batch every 30 ms or so at most, whoever made the changes (the page, guest or host processes, other tabs). `exclude` leaves out paths you don't need, such as dependency trees. Its globs are relative to the watched path, as in VS Code's `files.watcherExclude`:
+
+```ts
+const watcher = await pod.fs.watch("/workspace", (events) => {
+  for (const { type, path } of events) console.log(type, path); // "create" | "modify" | "delete" | "overflow"
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
+await watcher.close();
 ```
 
 ### Snapshots

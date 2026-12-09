@@ -186,6 +186,13 @@ export interface HostExecOptions {
   commands?: Record<string, string[]>;
   /** Environment of host processes, under the spawn's own `env`. */
   env?: Record<string, string>;
+  /**
+   * What the image's PATH directories hold (its build.json `guestPath`, `webpod-build build`: directory -> names; the
+   * Vite plugin's bootPod passes its image's): while the guest is not up, a command is routed with it (a wpm launcher
+   * that no guest directory before it in PATH has a program of the name for runs on the host, as once the guest is up)
+   * instead of waiting for the guest. Once it is up its directories are read as before.
+   */
+  guestPath?: Record<string, string[]>;
   /** Identity of host processes (the image's user). Default 0:0. */
   uid?: number;
   gid?: number;
@@ -305,6 +312,8 @@ const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
 // PATH: the node images' (webpod-images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
 const DEFAULT_ENV = { PATH: "/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low", HOME: "/root" };
+/** How long the controller's start waits for its first tool index at most (the pod is handed out with it). */
+const FIRST_INDEX_MS = 2000;
 /** After a process's Worker is gone, what it sent before may still be on its way on a connection's port. */
 const UNIX_GONE_MS = 50;
 /** A process's closed connection with a guest program waits this long at most for the port's last message. */
@@ -791,7 +800,11 @@ export class HostExecController implements HostExecSide {
       this.#watchCa();
     }
     this.#fill();
-    void this._indexTools();
+    // The pod is handed out with its tool index (its first spawn of a wpm tool is routed with it), unless reading it
+    // takes long (a share served from the guest: pod.fs waits for it).
+    let wait: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this._indexTools(), new Promise<void>((resolve) => (wait = setTimeout(resolve, FIRST_INDEX_MS)))]);
+    clearTimeout(wait);
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
       this.#shim ??= new ShimBridge(this, hostMode);
@@ -910,9 +923,16 @@ export class HostExecController implements HostExecSide {
     );
     const commands = new Set(Object.values(launchers).flat());
     const guest: Record<string, string[]> = {};
-    // A host-only pod's have nothing; a guest that is not up yet, not known. Read once (the image's: they seldom change).
+    // A host-only pod's have nothing; a guest that is not up yet, what the image's listing says (none: not known). Read
+    // once the guest is up (the image's: they seldom change).
+    const listing = this.#o.guestPath;
     if (this._noGuest()) for (const d of dirs.filter((x) => !mine(x))) guest[d] = [];
-    else if (!this.#guestBooting())
+    else if (this.#guestBooting()) {
+      for (const d of dirs.filter((x) => !mine(x))) {
+        const names = listing?.[d];
+        if (Array.isArray(names)) guest[d] = [...commands].filter((c) => names.includes(c));
+      }
+    } else
       await Promise.all(
         dirs
           .filter((d) => !mine(d))
