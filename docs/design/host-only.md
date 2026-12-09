@@ -21,14 +21,14 @@ page or execution origin  Pod.boot({ guest: false, engine: { fs, net }, hostExec
 
 Not started: the engine Worker, the pump Worker, the guest agent, QMP. Not downloaded: the engine (`qemu-system-x86_64.wasm`, its data package), the kernel and initrd, the image (`root.erofs` and its chunks, `.wpz`, `.prefetch.json`) and its boot snapshot.
 
-The backend is the staged engine backend's devices stage alone (`startEngineBackend` with `guest: false`, `packages/sdk/src/host/backend.ts`): `fs` is the workspace's and the host shares' `PodFs` behind a router (section 4), `net` the net Worker's `openPort`, `hostSessions` and `hostNet` as for a full pod; `guestState` is `"none"` and `guest` rejects with `UNSUPPORTED`; `hostListen`, `hostMode`, `killPid` and `console` are absent, and `spawn` rejects (section 6).
+The backend is the staged engine backend's devices stage alone (`startEngineBackend` with `guest: false`, `packages/sdk/src/host/backend.ts`): `fs` is the workspace's and the host shares' `PodFs` behind a router (section 4), `net` the net Worker's `openPort`, `hostSessions` and `hostNet` as for a full pod; `guestState` is `"none"` and `guest` rejects with `UNSUPPORTED`; `hostListen`, `hostUnix`, `hostMode`, `killPid` and `console` are absent, and `spawn` rejects (section 6).
 
 ## 3. Boot path: devices first, engine second
 
 `createEngineBackend` today opens the FS Worker, starts the engine, attaches the devices, waits for the agent's hello, and only then builds `hostSessions` and `hostNet` and returns. Both host-only pods and early host readiness need the device half on its own, so the boot is split in two steps:
 
-1. **Devices** (`openDevices(config, options)`): FS Worker `init` and its `volumes` reply, the page's `fs-port` and `createWorkspaceFs`, the net Worker (configured, `start`ed: section 5), and from them `hostSessions`, `hostNet` and the workspace `PodFs`. Its result is a backend whose guest parts (the agent's `fs` outside the workspace, `spawn`, `hostListen`, `hostMode`, `killPid`, the CA) arrive later, and everything `HostExecController.create` needs; the controller takes the guest parts when they arrive.
-2. **Engine** (`bootEngine(devices, ...)`): `PodHost.start` with the devices' blocks and shares, the agent, the shares' mounts, `hostListen`, `hostMode`, `killPid`, snapshots, as today.
+1. **Devices** (`openDevices(config, options)`): FS Worker `init` and its `volumes` reply, the page's `fs-port` and `createWorkspaceFs`, the net Worker (configured, `start`ed: section 5), and from them `hostSessions`, `hostNet` and the workspace `PodFs`. Its result is a backend whose guest parts (the agent's `fs` outside the workspace, `spawn`, `hostListen`, `hostUnix`, `hostMode`, `killPid`, the CA) arrive later, and everything `HostExecController.create` needs; the controller takes the guest parts when they arrive.
+2. **Engine** (`bootEngine(devices, ...)`): `PodHost.start` with the devices' blocks and shares, the agent, the shares' mounts, `hostListen`, `hostUnix`, `hostMode`, `killPid`, snapshots, as today.
 
 A full pod runs both (the second may finish after `Pod.boot` resolves, which is the early-readiness work's design); a host-only pod runs the first only, and its guest parts never arrive: what would wait for them fails at once (section 6). What differs between the two in step 1 is small: the FS Worker's `init` has no image (section 4), and the net Worker attaches without a guest (section 5).
 
