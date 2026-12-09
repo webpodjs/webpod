@@ -1570,6 +1570,46 @@ fn a_new_file_written_is_logged_at_the_next_sync() {
 }
 
 #[test]
+fn a_sync_of_the_closed_files_logs_them_and_leaves_the_open_ones_dirty() {
+    // The FS Worker's sync shortly after a burst of writes: npm's files written and closed.
+    let mut ws = unflushed();
+    let mut files = Vec::new();
+    for (name, data) in [
+        ("a.js", b"module.exports = 1\n".to_vec()),
+        ("b.js", vec![3; 2 * INLINE_MAX as usize]),
+        ("open.log", vec![5; 2 * INLINE_MAX as usize]),
+    ] {
+        let f = block_on(ws.create(ROOT_INO, name.as_bytes(), Kind::File, 0o644, 0, 0, 0)).unwrap();
+        ws.pin(f.ino).unwrap();
+        block_on(ws.write(f.ino, 0, &data)).unwrap();
+        if name != "open.log" {
+            block_on(ws.unpin(f.ino)).unwrap();
+        }
+        files.push((f.ino, name, data));
+    }
+    block_on(ws.sync_closed()).unwrap();
+    let open = files[2].0;
+    assert!(files[..2].iter().all(|(ino, _, _)| !ws.is_dirty(*ino)));
+    assert!(ws.is_dirty(open));
+    let mut other = rebuilt(&mut ws);
+    for (_, name, data) in &files[..2] {
+        let f = other
+            .resolve(format!("/workspace/{name}").as_bytes(), true)
+            .unwrap();
+        assert_eq!(read_all(&mut other, f), *data, "{name}");
+    }
+    let f = other.resolve(b"/workspace/open.log", true).unwrap();
+    assert_eq!(other.getattr(f).unwrap().size, 0);
+    // Closed, it goes at the next one.
+    block_on(ws.unpin(open)).unwrap();
+    block_on(ws.sync_closed()).unwrap();
+    assert!(!ws.is_dirty(open));
+    let mut other = rebuilt(&mut ws);
+    let f = other.resolve(b"/workspace/open.log", true).unwrap();
+    assert_eq!(read_all(&mut other, f), files[2].2);
+}
+
+#[test]
 fn a_rename_over_a_file_logs_its_source_first() {
     // write-file-atomic (package-lock.json): a temp file written and closed, renamed over the file.
     let mut ws = unflushed();
