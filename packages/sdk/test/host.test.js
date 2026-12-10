@@ -980,6 +980,26 @@ test("a pre-root boot snapshot (taken at the initramfs' hold): later boots resum
     assert.ok(logs.includes(`fs fetch-boot-snapshot ${bootSnapshot}/ as boot background`) && logs.includes(`boot snapshot ${bootSnapshot}/: fetched for the next boot (1.2 MB)`), JSON.stringify(logs));
     assert.ok(!logs.includes("fs restore boot"), JSON.stringify(logs));
     await pod.dispose();
+    // A later boot whose store has the snapshot's hot set, not all of its RAM (a first boot's page gone as the RAM came
+    // in): resumed all the same, imported (the rest of its RAM comes in as the guest runs), its own data disk kept.
+    // (its key, which the background fetch kept, gone meanwhile: back for the boot after these)
+    const { readFileSync: readKey, writeFileSync: writeKey, rmSync: rmKey } = await import("node:fs");
+    const keptKey = readKey(`${snapDir}/boot.key`, "utf8");
+    rmKey(`${snapDir}/boot.key`);
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false, bootFrom: "published", bootHot: true }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(pod.backend.timeline.some((e) => e.event === "boot snapshot's hot set in the store"), JSON.stringify(pod.backend.timeline));
+    assert.ok(logs.includes(`fs fetch-boot-snapshot ${bootSnapshot}/ as boot`) && !logs.includes("fs restore boot"), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["hot"])).stdout, "hot\n");
+    await pod.dispose();
+    // Its import failing (boot.json's manifests or the device state not fetched): cold, as without the hot set.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false, bootFrom: "gone", bootHot: true }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /^boot snapshot not resumed \(.*HTTP 404.*\); cold boot$/.test(l)), JSON.stringify(logs));
+    await pod.dispose();
+    writeKey(`${snapDir}/boot.key`, keptKey);
     // The next one resumes it from the store, with its own data disk: no import, no restore.
     logs.length = 0;
     pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false }), bootSnapshot }) });

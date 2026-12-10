@@ -104,7 +104,9 @@ parentPort.on("message", async (msg) => {
     post({ type: "log", level: "info", text: `fs boot-snapshot-ready ${msg.name} key=${msg.key?.split("\n")[0]}` });
     // (or the key a background import left, a cold boot's for the next one)
     const kept = existsSync(`${SNAP_DIR}/${msg.name}.key`) && readFileSync(`${SNAP_DIR}/${msg.name}.key`, "utf8") === String(msg.key);
-    post({ type: "boot-snapshot-ready", ready: (workerData?.bootReady === true || kept) && existsSync(`${SNAP_DIR}/${msg.name}.json`) });
+    // (workerData.bootHot: its hot set stored, not all of its RAM: a first boot's page gone as its RAM came in)
+    const has = existsSync(`${SNAP_DIR}/${msg.name}.json`);
+    post({ type: "boot-snapshot-ready", ready: (workerData?.bootReady === true || kept) && has, hot: workerData?.bootHot === true && has });
   } else if (msg.type === "fetch-boot-snapshot") {
     // A published boot snapshot: the memory snapshot workerData.bootFrom stands in for it.
     post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}${msg.background ? " background" : ""}` });

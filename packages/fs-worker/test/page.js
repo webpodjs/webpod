@@ -1811,6 +1811,47 @@ async function lazyRam() {
     { imp: err(pl.imp) ?? pl.imp.lazy, rm: err(pl.rm) ?? pl.rm?.lazy, same: el.same() });
   await end(pl);
 
+  // A page gone as its RAM comes in (its Worker ended, no stop): a load past init.lazyRamStoreMs stores what comes in as
+  // it comes, and once its hot set is stored, the next boot of the same key may resume it (boot-snapshot-ready's hot),
+  // the rest of its RAM coming in as it runs; another key's (an image updated meanwhile) may not. (Without OPFS for the
+  // pod's keys, Playwright's WebKit: no hot set marked, and the next boot imports what its store lacks, as before.)
+  const hdr2 = await (await fetch("/fixture/lazy2/boot.json")).json();
+  const published2 = new Uint8Array(await (await fetch("/fixture/lazy2/ram.img")).arrayBuffer());
+  const same2 = (e) => e.ram.every((b, i) => b === published2[i]);
+  const eh = engine();
+  const ph = await resume("e2e-lazy-hot", "/fixture/lazy2-slow/", eh, { lazyRamStoreMs: 300 });
+  const keysKept = ph.vol.ephemeral?.workspace === "";
+  let hotSeen = null;
+  for (let i = 0; i < (keysKept ? 100 : 15) && !hotSeen?.hot; i++) {
+    hotSeen = await ph.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot" }, (m) => m.type === "boot-snapshot-ready");
+    if (!hotSeen.hot) await new Promise((r) => setTimeout(r, 100));
+  }
+  const notAllIn = Atomics.load(eh.lz, 3) === 1;
+  ph.wk.w.terminate();
+  const pg = { wk: startWorker() };
+  await pg.wk.request({ type: "init", podId: "e2e-lazy-hot", imageUrl: "/fixture/root.img", dataSize: hdr2.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 }, sweepChunksMs: 1e9 }, (m) => m.type === "volumes" || m.type === "error");
+  const later = await pg.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot" }, (m) => m.type === "boot-snapshot-ready");
+  const updated = await pg.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot-2" }, (m) => m.type === "boot-snapshot-ready");
+  check(keysKept ? "lazy RAM: a page gone as its RAM came in leaves its hot set stored, for a next boot of its key (hot), not another's" : "lazy RAM: without OPFS for the pod's keys, a page gone as its RAM came in leaves no hot set marked",
+    keysKept
+      ? hotSeen?.hot === true && hotSeen.ready === false && notAllIn && later.hot === true && later.ready === false && updated.hot === false && updated.ready === false
+      : hotSeen?.hot === false && later.hot === false && updated.hot === false,
+    { keysKept, hotSeen, notAllIn, later, updated });
+  await end(pg);
+  // That next boot: resumed with the chunks its store has in place, the rest as it runs; complete once all of it is in.
+  const er = engine();
+  const pr = await resume("e2e-lazy-hot", "/fixture/lazy2-slow/", er, { lazyRamStoreMs: 300 });
+  const reloaded = pr.rm?.lazy?.missing > 0 ? await pr.wk.wait((m) => m.type === "ram-loaded", 20000) : null;
+  let complete = null;
+  for (let i = 0; i < (keysKept ? 100 : 1) && !complete?.ready; i++) {
+    complete = await pr.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot" }, (m) => m.type === "boot-snapshot-ready");
+    if (!complete.ready) await new Promise((r) => setTimeout(r, 100));
+  }
+  check("lazy RAM: that next boot resumes with the stored chunks in place, the rest as it runs, and completes the store",
+    ph.rm?.lazy?.missing > 0 && pr.rm?.lazy?.missing < ph.rm.lazy.missing && (pr.rm.lazy.missing === 0 || reloaded !== null) && same2(er) && (!keysKept || (pr.rm.lazy.missing > 0 && complete?.ready === true)),
+    { keysKept, first: err(ph.rm) ?? ph.rm?.lazy, next: err(pr.rm) ?? pr.rm?.lazy, reloaded: reloaded !== null, same: same2(er), complete });
+  await end(pr);
+
   // An engine whose lazy state does not fit (no magic): the full restore.
   const eo = engine(false);
   const po = await resume("e2e-lazy-full", "/fixture/lazy/", eo);
