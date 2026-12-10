@@ -2,7 +2,7 @@
 
 One pod booted from its image's boot snapshot again and again, in each browser's persistent profile: a pre-root boot snapshot (0.5 on) resumes on every boot, the first on the snapshot's data disk and the others on the pod's own. Each boot's time, how it booted, and whether its engine had to be started again.
 
-Why it exists: in Firefox 161 and later about one engine start in two stops before the engine reports its channels, while the FS Worker restores the snapshot. The SDK starts a fresh engine after 8 s (it logs `the engine reported no channels 8 s after it was ready ...: starting a fresh one`); before that, the boot waited 60 s and booted cold. Playwright's own Firefox (159 with Playwright 1.65) does not show it, so the e2e suite does not either: run this against the stock Firefox, through Playwright's `moz-firefox` channel (WebDriver BiDi).
+Why it exists: with Firefox's Remote Agent attached (WebDriver BiDi automation: Puppeteer, Playwright's `moz-firefox` channel), up to one engine start in two stops before the engine reports its channels. A Worker's `new Worker()` sometimes blocks, and the engine makes its threads that way. Firefox 153 to 162 do it alike; without automation they do not, nor does Playwright's own Firefox, which Playwright drives through Juggler. The SDK starts a fresh engine after 8 s (it logs `the engine reported no channels 8 s after it was ready ...: starting a fresh one`); before that, the boot waited 60 s and booted cold. This loop checks that such boots still resume, in the stock Firefox over BiDi, where the stall happens. `--strict` fails on every engine started again, which there measures the automation, not the SDK.
 
 ## Stage a release
 
