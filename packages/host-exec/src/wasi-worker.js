@@ -136,13 +136,14 @@ async function boot(m) {
       }
     };
     const drain = () => { while (posted.length) posted.shift()(nextReply(true)); };
+    const poll = () => { while (posted.length) { const r = nextReply(false); if (!r) return; posted.shift()(r); } };
     const call = (msg) => { send(msg); drain(); return nextReply(true); };
     const post = (msg, onReply) => { send(msg); posted.push(onReply ?? (() => {})); };
     drains.push(drain);
     // No fs.watch here: the server need not post this session's events.
     if (typeof s.quiet === "number") Atomics.store(new Int32Array(s.memory, s.quiet, 1), 0, 1);
     const vfs = new P9Vfs({
-      call, post, drain, prefix, errname: (e) => ERRNO[e], creds: () => ({ uid: proc.uid, gid: proc.gid, umask: proc.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
+      call, post, drain, poll, prefix, errname: (e) => ERRNO[e], creds: () => ({ uid: proc.uid, gid: proc.gid, umask: proc.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
       msize: Math.min(opt.msize ?? 512 << 10, tx.maxMessageLen & ~63), gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
     });
     return { prefix, vfs };

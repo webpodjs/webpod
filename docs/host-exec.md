@@ -633,6 +633,8 @@ What is left of git's and rg's 9P traffic is mostly a round trip per file opened
 
 Stats of a directory's entries that come all at once, as rimraf's `fs.promises.rm(path, { recursive: true })` makes them (npm ci removes an existing node_modules so, each top-level entry's at once), fetch each stat once: a stat of an entry a prefetch asked for already, its answer still on its way, prefetches nothing more. Each of them fetched the next entries again: about 40 9P requests a file, a million for the 16k files of an Angular app's node_modules, 128 s in Chromium (WebKit and Firefox make as many: the case below); 100k and 3.6 s now. The case rm-concurrent-prefetch (960 files) made 81,422 requests, 6,755 now.
 
+A stat the cache answers does not wait for the prefetches on their way: it takes the replies that are in and goes on, and the FS Worker answers the others meanwhile. Before, each such stat waited for every reply the directory's prefetch had asked for, so the prefetch never overlapped with the program's own work. A stat of an entry a prefetch has asked for waits for that prefetch rather than send its own request. On a checkout of TypeScript (69,831 files) in Chromium (an on-disk profile, medians of 5 runs), `git status` took 2.35 s instead of 2.7 s, and `git checkout` back from a branch 500 files away 2.0 s instead of 2.3 s.
+
 ### Memory
 
 What host processes hold in the browser, for setting a pod's limits on phones and tablets. On iOS and iPadOS the app's page, the execution origin's frame and every Worker (the engine's, the FS and net Workers, host processes) share one WebContent process, and with it the tab's memory limit; desktop Chromium runs the execution origin, another site, in a renderer process of its own.

@@ -112,6 +112,7 @@ export function p9Link(tx, rx, o) {
   };
   const count = (msg) => { st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; };
   const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
+  const poll = () => { while (posted.length) { const r = rx.tryPop(); if (!r) break; take(r); } settle(); };
   const call = (msg) => {
     st.calls++; count(msg); callTypes[msg[4]] = (callTypes[msg[4]] ?? 0) + 1;
     send(msg);
@@ -147,7 +148,7 @@ export function p9Link(tx, rx, o) {
     waiters.push([postedN, cb]);
     takeReplies();
   };
-  return { call, post, drain, whenDrained, pending: () => posted.length };
+  return { call, post, drain, poll, whenDrained, pending: () => posted.length };
 }
 
 // p's components but empty ones and "." (as p.split("/").filter(...), one array and no closure per path)
@@ -161,6 +162,8 @@ const split = (p) => {
   return out;
 };
 const timeOf = (sec, nsec) => sec * 1000 + nsec / 1e6;
+/** A finish() that needs no reply (a cache's answer): stat() takes only the replies already in, without waiting. */
+const cached = (f) => { f.cached = true; return f; };
 
 export class P9Vfs {
   /**
@@ -183,8 +186,8 @@ export class P9Vfs {
    * @param dev       the mount's st_dev: each mount has its own, as each of the guest's 9P mounts has (servers number
    *                  their inodes alike, from 1: fs.cp's (dev, ino) checks would take one for another's)
    */
-  constructor({ call, post = null, drain = null, whenDrained = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096, serverAppend = false, dev = 0x9f9 }) {
-    Object.assign(this, { call, post, drain, drainedFn: whenDrained, serverAppend, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds, dev });
+  constructor({ call, post = null, drain = null, poll = null, whenDrained = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096, serverAppend = false, dev = 0x9f9 }) {
+    Object.assign(this, { call, post, drain, poll, drainedFn: whenDrained, serverAppend, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds, dev });
     this.nextFid = 1; this.freeFids = []; this.fds = new Map(); this.nextFd = 3;
     // Metadata caches (design §5, risk "9P round trips"): directory fids by path (walks start at
     // the deepest cached directory; mkdir/create/unlink/rename use the parent's fid without a walk
@@ -215,6 +218,8 @@ export class P9Vfs {
     // A prefetch's answers are kept unless something changed meanwhile: anyone else (gen), a tree here (mutTree), or
     // something in that directory (dirMut).
     this.listings = new Map(); this.dirMut = new Map(); this.mutTree = 0; this.streak = { dir: null, n: 0 };
+    // The keys a prefetch asked for, until their replies are taken: a stat of one waits for them rather than asks again.
+    this.inflight = new Set();
     // The keys of the stats, listings and dirs entries by their directory's key, the directories' up to the root:
     // what a tree's change drops (touched(path, true): a rename, a directory removed, each of rm -rf's), without a look
     // at every entry. Names whose entries went otherwise stay until then, or flush().
@@ -497,7 +502,11 @@ export class P9Vfs {
 
   // ---- the VFS interface (impl-fs.js) ----
   /** list: a stat of a program that walks directories (WASI's): see prefetchAt. */
-  stat(path, follow, list) { const finish = list ? this.statBegin(path, follow, true) : this.begin("stat", path, follow); this.drain?.(); return finish(); }
+  stat(path, follow, list) {
+    const finish = list ? this.statBegin(path, follow, true) : this.begin("stat", path, follow);
+    if (finish.cached && this.poll) this.poll(); else this.drain?.();
+    return finish();
+  }
   /**
    * Two-phase operations for a batch of asynchronous fs calls (impl-fs.js): begin(op,...args) sends what it
    * can and returns finish(), to be called after drain(); a batch of n calls then waits once instead of n times.
@@ -522,10 +531,11 @@ export class P9Vfs {
     this.fresh();
     const key = this.keyOf(path);
     const ck = key + "\0" + (follow ? 1 : 0);
-    const hit = key !== null && this.stats.get(ck);
-    if (hit) { this.cstats.statHits++; if (this.listings.size) this.prefetchAhead(key); return () => { if (hit.err) throw hit.err; return hit.st; }; }
+    let hit = key !== null && this.stats.get(ck);
+    if (!hit && key !== null && this.inflight.has(key)) { this.drain?.(); hit = this.stats.get(ck); }
+    if (hit) { this.cstats.statHits++; if (this.listings.size) this.prefetchAhead(key); return cached(() => { if (hit.err) throw hit.err; return hit.st; }); }
     if (key !== null && (this.listings.size || list)) this.prefetchAt(key, list);
-    if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); this.noteKey(key); return () => { throw err; }; }
+    if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); this.noteKey(key); return cached(() => { throw err; }); }
     this.cstats.statMisses++;
     const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
     // A change between begin and finish (another call of the batch) leaves the result uncached.
@@ -736,6 +746,7 @@ export class P9Vfs {
       n++;
       const fid = this.fid();
       let walk;
+      this.inflight.add(key);
       this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(name).done(), (r) => { walk = r; });
       this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => this.prefetched(key, walk, r, g, t, dir, m));
       this.clunk(fid);
@@ -745,6 +756,7 @@ export class P9Vfs {
   }
   /** A prefetched stat, kept as statBegin keeps one (not a hard-linked file's; a symlink's as lstat's only). */
   prefetched(key, walk, attr, g, t, dir, m) {
+    this.inflight.delete(key);
     if (this.seenGen !== g || Atomics.load(this.gen, 0) !== g || this.mutTree !== t || (this.dirMut.get(dir) ?? 0) !== m) return;
     if (!walk || this.lerror(walk) || this.lerror(attr)) return;
     const w = new Dec(walk);
