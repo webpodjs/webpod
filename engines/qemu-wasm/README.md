@@ -13,7 +13,7 @@ The engine is [ktock/qemu-wasm](https://github.com/ktock/qemu-wasm) (QEMU 8.2 wi
 | `src/chardev/char-webpod.c`, `src/chardev/webpod-ring.h` | `webpod` chardev backend on a pair of webpod rings (docs/design/abi.md) |
 | `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
 | `src/net/webpod.c` | `webpod` netdev: Ethernet frames over a ring pair |
-| `src/system/webpod-ram.c` | announces shared guest RAM (host reads/fills it in place for snapshots) |
+| `src/system/webpod-ram.c`, `src/include/qemu/webpod-lazy-ram.h` | announces shared guest RAM (host reads/fills it in place for snapshots), with its lazy restore state: a resumed guest's accesses wait for the chunks of RAM the host has not written yet (docs/design/snapshot.md, "Lazy RAM restore"; the manifest's `features: ["lazy-ram"]`) |
 | `src/hw/9pfs/webpod-9p.c` | `virtio-9p-webpod-pci`: virtio-9p transport, 9P2000.L messages forwarded over a ring pair |
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/design/host-engine.md |
@@ -25,6 +25,7 @@ The engine is [ktock/qemu-wasm](https://github.com/ktock/qemu-wasm) (QEMU 8.2 wi
 | `patches/0008-jsc-gc-pressure.patch` | each TB module instantiation calls `Module.webpodJitAllocated` (`webpod-pre.js`: on JavaScriptCore, GC pressure so that evicted modules are collected; see "Browser notes") |
 | `patches/0009-mul2-i32.patch` | `mulu2_i32` / `muls2_i32` (x86's one-operand MUL / IMUL r32, EDX:EAX = EAX * r/m32) in TB modules: the backend multiplied whole registers, whose high halves are not the i32's (see "Guest boot") |
 | `patches/0010-tci-direct-i128.patch` | TCI calls the Int128 helpers (`helper_ld_i128` / `helper_st_i128`: every 128-bit guest access; cmpxchg16b's) directly too: libffi's JavaScript made garbage that JavaScriptCore does not collect in a vCPU thread (see "Browser notes") |
+| `patches/0011-lazy-ram.patch` | the lazy RAM restore's waits where a host pointer to guest RAM is taken: a TLB fill (`tlb_set_page_full`) and the accesses that bypass the TLB (`qemu_map_ram_ptr`, `qemu_ram_ptr_length`) |
 | `guest/` | kernel config and patches (`guest/patches/`), initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 

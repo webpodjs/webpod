@@ -364,8 +364,69 @@ window.__snapshot = async () => {
   };
 };
 
-/** Replaces the current engine by one restored from `snap`. Resolves with timings. */
-window.__restore = async (snap, { worker = null } = {}) => {
+/**
+ * A lazy restore of `pages` into the engine's RAM (an engine with lazy-ram, docs/design/snapshot.md "Lazy RAM
+ * restore"), as the FS Worker restores a boot snapshot's: the guest runs while its RAM's chunks come in, one every
+ * `everyMs` ms in their order, a chunk the engine waits for first. The chunks not in yet hold a poison pattern, each
+ * checked as it comes in: one that does not hold it any more was written by an access the engine let through.
+ * `window.__lazy`: { chunks, loaded, asked, violations, waits, waitMs, done, promise }.
+ */
+const LAZY_POISON = 0x9b5a3c71;
+function restoreLazily(m, ramBlocks, pages, everyMs) {
+  const b = ramBlocks.find((x) => x.lazy);
+  if (!b) throw new Error("this engine restores no RAM lazily (its manifest's features: lazy-ram)");
+  const lz = new Int32Array(m.memory, b.lazy, 8);
+  const cs = 2 ** lz[1], chunks = lz[2], words = Math.ceil(chunks / 32);
+  const bits = new Int32Array(m.memory, b.lazy + 32, 2 * words);
+  const ram = new Uint8Array(m.memory, b.offset, b.size);
+  const len = (c) => Math.min(cs, b.size - c * cs);
+  const byChunk = new Map();
+  for (const p of pages.filter((x) => x.block === b.id)) {
+    const c = Math.floor((p.index * PAGE) / cs);
+    if (!byChunk.has(c)) byChunk.set(c, []);
+    byChunk.get(c).push(p);
+  }
+  const isIn = (c) => (Atomics.load(bits, c >> 5) & (1 << (c & 31))) !== 0;
+  // The chunks without data are in already (a new engine's RAM is zero); the others are poisoned until they come in.
+  for (let c = 0; c < chunks; c++) if (!byChunk.has(c)) Atomics.or(bits, c >> 5, 1 << (c & 31));
+  for (const c of byChunk.keys()) new Uint32Array(m.memory, b.offset + c * cs, len(c) / 4).fill(LAZY_POISON);
+  const st = (window.__lazy = { chunks: byChunk.size, loaded: 0, asked: 0, violations: 0, done: false });
+  const put = (c) => {
+    if (isIn(c)) return;
+    if (new Uint32Array(m.memory, b.offset + c * cs, len(c) / 4).some((x) => x !== LAZY_POISON)) st.violations++;
+    ram.fill(0, c * cs, c * cs + len(c));
+    for (const p of byChunk.get(c)) ram.set(p.bytes, p.index * PAGE);
+    Atomics.or(bits, c >> 5, 1 << (c & 31));
+    Atomics.notify(bits, c >> 5);
+    st.loaded++;
+  };
+  const order = [...byChunk.keys()].sort((x, y) => x - y);
+  Atomics.store(lz, 3, 1); // armed
+  const t = performance.now();
+  st.promise = (async () => {
+    for (let next = 0; st.loaded < st.chunks; ) {
+      for (let w = 0; w < words; w++) {
+        let v = Atomics.load(bits, words + w) & ~Atomics.load(bits, w);
+        for (; v; v &= v - 1) {
+          const c = w * 32 + 31 - Math.clz32(v & -v);
+          if (byChunk.has(c)) st.asked++, put(c);
+        }
+      }
+      while (next < order.length && isIn(order[next])) next++;
+      if (next < order.length) put(order[next++]);
+      await new Promise((r) => setTimeout(r, everyMs));
+    }
+    Atomics.store(lz, 3, 0);
+    Object.assign(st, { done: true, ms: Math.round(performance.now() - t), waits: Atomics.load(lz, 6), waitMs: Atomics.load(lz, 7) });
+    return st;
+  })();
+}
+
+/**
+ * Replaces the current engine by one restored from `snap`. Resolves with timings. `lazy: { everyMs }`: its RAM
+ * comes in as the guest runs (restoreLazily).
+ */
+window.__restore = async (snap, { worker = null, lazy = null } = {}) => {
   const t = performance.now();
   window.__engine.worker.terminate();
   const engine = startEngine({ incoming: true, worker });
@@ -373,7 +434,9 @@ window.__restore = async (snap, { worker = null } = {}) => {
   const ramBlocks = await engine.ram;
   const tBoot = performance.now() - t;
   const blocks = new Map(ramBlocks.map((b) => [b.id, new Uint8Array(m.memory, b.offset, b.size)]));
-  for (const p of snap.pages) blocks.get(p.block).set(p.bytes, p.index * PAGE);
+  const lazyBlock = lazy ? ramBlocks.find((b) => b.lazy)?.id : undefined;
+  for (const p of snap.pages) if (p.block !== lazyBlock) blocks.get(p.block).set(p.bytes, p.index * PAGE);
+  if (lazy) restoreLazily(m, ramBlocks, snap.pages, lazy.everyMs ?? 20);
   const tFill = performance.now() - t - tBoot;
   await engine.fs("write", STATE_FILE, snap.deviceState);
   attach(engine, m);

@@ -164,7 +164,7 @@ RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
 FROM qemu AS pack
 COPY --from=guest vmlinux initramfs.cpio /pack/
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
-    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "qemuArgs": "qemu-args.js"\n}\n' > /out/engine-manifest.json && \
+    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "qemuArgs": "qemu-args.js",\n  "features": ["lazy-ram"]\n}\n' > /out/engine-manifest.json && \
     ls -l /out
 
 FROM scratch
