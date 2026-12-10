@@ -61,11 +61,24 @@ At 10 Mbit/s a resume and a cold boot are now even (up at 17.5 and 16.7 s, the f
 
 The hot set is 8.4 MB instead of 15.8: 477 chunks of 1,470, in a pack of 27.3 MB instead of 26.8. Unthrottled, the guest resumed once all of its RAM was in, and with four times the chunks that took 2.0–2.2 s instead of 1.6–1.7 s. That was the load's start: the FS Worker asked the store, one chunk at a time, which of the RAM's chunks it had before its first request (0.45 s for 1,470 chunks, 0.12 s for 386). The store now looks up 256 at a time, OPFS all of them at once. The first request then goes out 0.1 s into the load at either size, the RAM is in 1.41 s into it at 64 KiB (1.46 s at 256 KiB), and the guest is up at 6.1 s (6.2 s); the table's unthrottled row is from before this. Node's first run gains nothing. With it the resume touches 23.8 MB of the pack in 64 KiB chunks (25.6 of 26.8 MB in 256 KiB ones, 12.9 MB in 4 KiB pages), so it ends once nearly all of the RAM is in, either way. In the store, the imported RAM's chunks take longer to write (25.7–26.3 s instead of 19.7–20.7 s, while the devices are quiet), and so does their pack (1.65–1.94 s instead of 0.48–0.60 s). A later boot reads the RAM from its pack as fast: 0.86–0.96 s, the guest up at 3.8–4.1 s either way.
 
-A first boot that goes cold on a slow link was not done, although the table shows where it would win:
-- it is up sooner only at 5 Mbit/s and below: 2.4 s at 5, 13 s at 2;
-- node's first run is later at every rate, by 5–9 s: its binary's 20–23 MB of image chunks come after 8.3 MB of engine with the guest package;
-- the snapshot it then fetches in the background for the next boot makes it download about twice as much, on the slowest links;
-- there is no rate to decide by when the SDK would: the engine's `progress` counts decoded bytes, the FS Worker has read only manifests by then, and Network Information is Chromium's alone.
+**A first boot that goes cold on a slow link** (measured for 0.5.1, not done). This was measured on 0.5.1's boot snapshot: these chunks, the pack in the warmup's order (below), and the hot set's marker (snapshot.md, "A page gone before the RAM is all in"). A new pod's first boot resumed is compared with one that the SDK decides to boot cold from the start, its engine prepared whole, while it fetches the snapshot in the background for the next boot, as a later boot does. With `hostExec` and `waitFor: "workspace"`, each cell gives guest up / first exec / node's first run in the guest (s), then when a next boot can resume: the hot set's marker, then the store complete.
+
+| | Chromium resumed | Chromium cold | WebKit resumed | WebKit cold |
+|---|---|---|---|---|
+| unthrottled | 6.6 / 7.2 / 16.7; 9.1, 29.2 | 8.6 / 9.5 / 22.2; 29.4 | 6.5 / 7.3 / 17.3; 8.6, 13.3 | 9.3 / 10.1 / 24.0; 26.2 |
+| 10 Mbit/s | 15.9 / 17.3 / 34.1; 20.4, 35.5 | 18.1 / 19.5 / 68.2; 54.8 | 15.5 / 17.1 / 31.8; 20.2, 31.6 | 19.0 / 20.5 / 71.6; 59.3 |
+| 2 Mbit/s | 74.4 / 75.8 / 144.4; 81.7, 153.8 | 59.6 / 63.6 / 278.4; 194.4 | 74.9 / 81.0 / 146.3; 83.8, 153.8 | 65.4 / 69.1 / 298.4; 213.3 |
+
+Host processes come up as soon either way: 0.6–0.9 s unthrottled, 2.1–3.8 s at 10 Mbit/s, 7.7–14.5 s at 2 Mbit/s. They do not wait for the guest.
+
+A cold first boot wins only at 2 Mbit/s, and only for the guest's first minute: the guest is up 9.5–15 s sooner. At 10 Mbit/s and above it loses 2–4 s. Node's first run in the guest takes about twice as long, because its 21 MB of image chunks share the link with the snapshot's background fetch. The next boot can resume only once that fetch is in (55–60 s at 10 Mbit/s, 194–213 s at 2), where after a resumed first boot it can a few seconds after the guest is up.
+
+Nor is there a rate to decide by early enough:
+- Network Information is Chromium's alone, and its `downlink` is capped at 10 Mbit/s and comes from earlier traffic.
+- The import's first 1.5 MB share the link with the engine and the page's scripts, so they read about a fifth of it.
+- A decision that late leaves a cold boot to fetch its guest package only then.
+
+So every first boot resumes.
 
 **The RAM pack in the order of node's first run** (0.5.1). After the resume's chunks the pack had the rest of the RAM in chunk order, and node's first run asked for most of it chunk by chunk, against that stream. `webpod-build snapshot`'s self-check now runs the image's warmup once more after the resume (`node -e 0` for `node-fast`), and what that run touches comes next in the pack, in its order: 675 chunks and 14.8 MB after the resume's 517 and 8.9 MB (64 KiB chunks), the image build 2–3 s longer. The guest is up as soon as before (the pack's start is the same). Node's first run, measured as above (s; before in brackets):
 
