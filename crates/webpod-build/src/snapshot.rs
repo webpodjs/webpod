@@ -45,6 +45,7 @@ pub struct SnapshotOptions {
     /// root disk), whose page cache it keeps: what it read is in the snapshot's RAM instead of fetched on first use
     /// after a resume.
     pub warmup: Option<String>,
+    /// The data disk's chunks; the RAM's are the engine's lazy RAM chunks (`ram_chunk_size`).
     pub chunk_size: u32,
     pub timeout: Duration,
 }
@@ -842,6 +843,21 @@ fn qemu_version(qemu: &str) -> String {
     format!("qemu-{v}")
 }
 
+/// The RAM manifest's chunk size: the engine's lazy RAM chunk (engine-manifest.json's `lazyRamChunk`; QEMU-Wasm's from
+/// 0.5.1: 64 KiB), as the FS Worker restores a RAM lazily only where the engine's lazy state has a bit per chunk of its
+/// manifest; `default` for an engine that does not say (0.5.0's: 256 KiB, the data disk's).
+fn ram_chunk_size(manifest: &Value, default: u32) -> Result<u32> {
+    match &manifest["lazyRamChunk"] {
+        Value::Null => Ok(default),
+        v => match v.as_u64() {
+            Some(c) if c.is_power_of_two() && (4096..=1 << 24).contains(&c) => Ok(c as u32),
+            _ => Err(format!(
+                "engine manifest: lazyRamChunk {v} is not a power of two from 4096 to 16 MiB"
+            )),
+        },
+    }
+}
+
 /// Boots to the initramfs' hold, warms up, saves, self-checks; writes `<image>/boot/`.
 pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let boot = o.image.join("boot");
@@ -859,6 +875,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             o.engine.display()
         ));
     }
+    let ram_chunk = ram_chunk_size(&engine.manifest, o.chunk_size)?;
     let root = o.image.join("root.erofs");
     let root_size = fs::metadata(&root)
         .map_err(|e| format!("{}: {e}", root.display()))?
@@ -1019,7 +1036,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let resume_ms = match &touch {
         Some(t) => match check(Some(t)) {
             Ok(ms) => {
-                match t.chunks(o.chunk_size) {
+                match t.chunks(ram_chunk) {
                     Ok(order) => hot = order,
                     Err(why) => eprintln!(
                         "webpod-build: no RAM touch order ({why}): the RAM pack is in chunk order"
@@ -1037,7 +1054,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         None => check(None)?,
     };
 
-    let ram_m = crate::build::write_manifest(&ram, o.chunk_size)?;
+    let ram_m = crate::build::write_manifest(&ram, ram_chunk)?;
     let data_m = crate::build::write_manifest(&data, o.chunk_size)?;
     let (ram_z, hot_bytes) = crate::build::write_pack(&ram, &ram_m, &hot)?;
     let (data_z, _) = crate::build::write_pack(&data, &data_m, &[])?;
@@ -1077,6 +1094,23 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ram_chunks_are_the_engines_lazy_ram_chunks() {
+        let m = json!({ "features": ["lazy-ram", "hold"], "lazyRamChunk": 65536 });
+        assert_eq!(ram_chunk_size(&m, 262144).unwrap(), 65536);
+        // 0.5.0's engine says none: the data disk's
+        assert_eq!(
+            ram_chunk_size(&json!({ "features": ["lazy-ram", "hold"] }), 262144).unwrap(),
+            262144
+        );
+        for bad in [json!(65535), json!(2048), json!("64k"), json!(-1)] {
+            assert!(
+                ram_chunk_size(&json!({ "lazyRamChunk": bad }), 262144).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     fn wasm_args() -> Vec<String> {
         // engine buildArgs (41bb831 layout, slots as in device_table) for device_table(8138752, 64 MiB).

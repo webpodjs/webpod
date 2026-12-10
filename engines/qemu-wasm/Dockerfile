@@ -166,8 +166,10 @@ FROM qemu AS pack
 # resumeOnly); then the whole guest package (data) with the kernel and initramfs.
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest-roms.data --preload /pack --js-output=/out/webpod-guest-roms-load.js
 COPY --from=guest vmlinux initramfs.cpio /pack/
+# lazyRamChunk: the lazy RAM state's chunk (src/system/webpod-ram.c's LAZY_CHUNK_SHIFT), which webpod-build snapshot
+# gives a boot snapshot's RAM manifest.
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
-    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "romsData": "webpod-guest-roms.data",\n  "romsDataLoader": "webpod-guest-roms-load.js",\n  "qemuArgs": "qemu-args.js",\n  "features": ["lazy-ram"]\n}\n' > /out/engine-manifest.json && \
+    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "romsData": "webpod-guest-roms.data",\n  "romsDataLoader": "webpod-guest-roms-load.js",\n  "qemuArgs": "qemu-args.js",\n  "features": ["lazy-ram"],\n  "lazyRamChunk": 65536\n}\n' > /out/engine-manifest.json && \
     ls -l /out
 
 FROM scratch

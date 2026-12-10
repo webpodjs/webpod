@@ -13,7 +13,7 @@ The engine is [ktock/qemu-wasm](https://github.com/ktock/qemu-wasm) (QEMU 8.2 wi
 | `src/chardev/char-webpod.c`, `src/chardev/webpod-ring.h` | `webpod` chardev backend on a pair of webpod rings (docs/design/abi.md) |
 | `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
 | `src/net/webpod.c` | `webpod` netdev: Ethernet frames over a ring pair |
-| `src/system/webpod-ram.c`, `src/include/qemu/webpod-lazy-ram.h` | announces shared guest RAM (host reads/fills it in place for snapshots), with its lazy restore state: a resumed guest's accesses wait for the chunks of RAM the host has not written yet (docs/design/snapshot.md, "Lazy RAM restore"; the manifest's `features: ["lazy-ram"]`) |
+| `src/system/webpod-ram.c`, `src/include/qemu/webpod-lazy-ram.h` | announces shared guest RAM (host reads/fills it in place for snapshots), with its lazy restore state: a resumed guest's accesses wait for the chunks of RAM the host has not written yet (docs/design/snapshot.md, "Lazy RAM restore"; the manifest's `features: ["lazy-ram"]`, its 64 KiB chunks `lazyRamChunk`) |
 | `src/hw/9pfs/webpod-9p.c` | `virtio-9p-webpod-pci`: virtio-9p transport, 9P2000.L messages forwarded over a ring pair |
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/design/host-engine.md |
