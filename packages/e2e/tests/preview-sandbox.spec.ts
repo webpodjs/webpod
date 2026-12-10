@@ -11,7 +11,8 @@ type Load = { path: string; search: string; worker: string | null };
 type Result = { error?: string; url: string; loads: Load[]; own: { contentType: string }; ws: Record<string, unknown>; seen: string[] };
 
 const sandbox = process.env.WEBPOD_E2E_SANDBOX;
-const versions = (process.env.WEBPOD_E2E_SDKS ?? '').split(',').filter(Boolean);
+// (once each: the gate adds the candidate's version, which the site's list may already have)
+const versions = [...new Set((process.env.WEBPOD_E2E_SDKS ?? '').split(',').filter(Boolean))];
 const atRoot = (v: string) => {
   const [major, minor] = v.split('.').map((n) => parseInt(n, 10));
   return major > 0 || minor >= 3;
