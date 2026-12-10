@@ -146,6 +146,8 @@ The host creates them and hands over the rings; each Worker pumps its own rings.
 { type: "storage-stalled", what, ms, advice } // fs: a storage call pending long (storage.md)
 { type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)
 { type: "relay-token-request", id } // net: the relay needs a token (network.relay.getToken)
+{ type: "storing", what } // fs, at stop: it stores what the pod's next boot needs (a boot snapshot's RAM): the host
+                          // waits for stopped up to 20 s from then, not its grace (2 s); stopNow cuts it
 { type: "stopped" } // after stop (flushed); the host then terminates it
 { type: "download", bytes } // fs: all its fetches downloaded so far, at most every 250 ms while it grows
 { type: "log", level, text } | { type: "error", message }

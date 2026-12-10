@@ -120,10 +120,11 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 //          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage
                                          // (the SDK sends it on pagehide / hidden)
-{ type: "stop", quick?, done? } // -> { type: "stopped" }; quick: the page is going into the back/forward
-                                         // cache and spins on done (two Int32s: [0] 1 once the ring waits are settled,
-                                         // when the SDK may terminate this Worker; [1] 1 once stopped, 2 if that failed):
-                                         // the RAM of a boot snapshot it resumed from is not stored (DeviceWorker.stopNow)
+{ type: "stop", quick?, done? } // -> { type: "stopped" }; quick: the RAM of a boot snapshot it resumed from is not
+                                         // stored: a pod whose storage is deleted next, or the page going into the
+                                         // back/forward cache, which spins on done (two Int32s: [0] 1 once the ring waits
+                                         // are settled, when the SDK may terminate this Worker; [1] 1 once stopped, 2 if
+                                         // that failed; DeviceWorker.stopNow)
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths },
 ...{ class: "9p", id: <share>, msize, mountPoint }, { class: "9p", id: "webpod-trees", msize, trees: true }],
@@ -132,6 +133,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 { type: "workspace-held" } // a "shared" workspace taken over: this tab holds it, serves host sessions
 { type: "step", text } // init's step ("init: volumes",...): what a "no reply to init" names
+{ type: "storing", what } // at stop, as it stores a boot snapshot's RAM that is all in (the snapshot complete for
+                                         // the next boot): the SDK waits for stopped up to 20 s from then, not 2 s.
+                                         // Once another FS Worker waits for the pod's lock (a boot of the pod), 1 s
+                                         // more at most: then it stops storing and lets go of the pod
 { type: "storage-stalled", what, ms, advice } // a storage call pending long after init, below
 { type: "download", bytes } // all this Worker's fetches downloaded so far (image chunks, a boot
                                          // snapshot's import, manifests), at most every 250 ms while it
@@ -147,7 +152,7 @@ With OPFS, snapshot chunks are the origin's, shared by its pods (`webpod-snapsho
 
 ### Host shares
 
-`init.shares` adds 9P devices after `webpod-ws`, in its order, for host processes (`hostExec`): `webpod-home` (`/root`, kept in OPFS under `webpod-home/<podId>` with the Web Lock `webpod:home:<podId>`, root directory 0700; in memory when another tab holds it) and `webpod-tmp` (`/tmp`, in memory, gone with the Worker, root directory 1777, at most 512 MiB of file contents: `{ id: "webpod-tmp", maxBytes }` in `init.shares` sets it, ENOSPC past it; small files kept inline add at most 64 MiB). An image declares the ones its boot snapshot was taken with (`webpod-build build --share`, build.json `shares`; the Vite plugin passes them): their devices are attached whether `hostExec` is on or not, so the snapshot's device layout matches, and the SDK mounts them in the guest only with `hostExec`. A share is opened at its first 9P request or host session: a pod that never mounts it creates nothing in OPFS. Shares serve the guest and host sessions only: no page port, no inotify replay of host changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again). With `hostExec` the guest's own `/tmp` is the share too: 9P is slower than tmpfs, which programs that make many temporary files (compilers and the like) notice.
+`init.shares` adds 9P devices after `webpod-ws`, in its order, for host processes (`hostExec`): `webpod-home` (`/root`, kept in OPFS under `webpod-home/<podId>` with the Web Lock `webpod:home:<podId>`, root directory 0700; in memory when another tab holds it) and `webpod-tmp` (`/tmp`, in memory, gone with the Worker, root directory 1777, at most 512 MiB of file contents: `{ id: "webpod-tmp", maxBytes }` in `init.shares` sets it, ENOSPC past it; small files kept inline add at most 64 MiB). An image declares the ones its boot snapshot was taken with (`webpod-build build --share`, build.json `shares`; the Vite plugin passes them): their devices are attached whether `hostExec` is on or not, so the snapshot's device layout matches, and the SDK mounts them in the guest only with `hostExec`. The Worker adds them itself: at init it reads the build.json next to `imageUrl` (waiting for it at most 1.5 s longer than for the volumes) and serves the shares it declares first, in its order, then the others `init.shares` names; a build.json that is missing or late leaves `init.shares` as it is, with an info line. A share is opened at its first 9P request or host session: a pod that never mounts it creates nothing in OPFS. Shares serve the guest and host sessions only: no page port, no inotify replay of host changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again). With `hostExec` the guest's own `/tmp` is the share too: 9P is slower than tmpfs, which programs that make many temporary files (compilers and the like) notice.
 
 `webpod-trees` (an image that declares it: its boot snapshot has the device) is the read-only trees of host processes (`hostExec.tree`, `pod.hostExec.addTree`) for the guest, docs/design/agent-protocol.md "Read-only trees in the guest": `tree-add` hands the Worker a tree's SharedArrayBuffer (not copied), each tree over the ones before (a later one's entry at a path over an earlier one's, directories merged), served by a 9P2000.L server of its own (`src/trees.js`): owner root, the trees' modes, the time of the tree's addition, every change EROFS. Its volume has no mount point (`trees: true`): the SDK mounts it in the guest with the first tree for it. No host sessions, no page port, nothing in storage or snapshots.
 

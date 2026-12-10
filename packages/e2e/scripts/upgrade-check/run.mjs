@@ -66,6 +66,19 @@ const dispose = (page) => page.evaluate(() => window.__pod?.dispose()).then(() =
 const logOf = (page) => page.evaluate(() => window.__log()).catch(() => "");
 const booted = (from) => (x) => (x.error ? x.error : x.bootedFrom === from || `booted from ${x.bootedFrom}, not ${from}`);
 const is = (want) => (v) => v === want || `got ${JSON.stringify(v)}`;
+/**
+ * A pod of the old release on the new one, a later boot: its store has not the new release's boot snapshot, so it
+ * boots cold, and one taken before the data disk (pre-root) is fetched in the background for its next boot; resolves
+ * once the log says so (bounded).
+ */
+const fetchedForNext = async (page) => {
+  for (let i = 0; i < 240; i++) {
+    const m = /boot snapshot \S+: (fetched for the next boot \([\d.]+ MB\)|not fetched for the next boot[^\n]*)/.exec(await logOf(page));
+    if (m) return m[1];
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return "no \"fetched for the next boot\" in the log after 120 s";
+};
 const has = (want) => (v) => (typeof v === "string" ? v : JSON.stringify(v)).includes(want) || `no ${JSON.stringify(want)} in ${JSON.stringify(v).slice(0, 300)}`;
 
 const VERIFY_U1 = "cat /workspace/a/page.txt; echo; cat /workspace/a/b/c/deep.txt; echo; sha256sum /workspace/big.bin | cut -c1-64; cat /workspace/g/guest.txt; readlink /workspace/g/link; cat /workspace/g/link; echo; cat /var/lib/upg/d.txt; cat /var/lib/upg/d2.txt 2>/dev/null || echo no-d2; cat /root/h.txt";
@@ -101,11 +114,18 @@ async function phase(label, ctx, b, rec, ephemeral) {
     await check("e: dispose", () => dispose(page), is("ok"));
     return;
   }
-  // b: the base image's boot snapshot (a pod's first boot; its later ones with a pre-root snapshot)
-  await check("b: boot", () => boot(page, { rel, pod: "b", boot: true, net: true }), booted(label === "A" ? "snapshot" : LATER[rel].base));
+  // b: the base image's boot snapshot (a pod's first boot; its later ones with a pre-root snapshot). In B the pod's
+  // store has the old release's only: cold, and the new one's fetched for the next boot, which resumes from it.
+  await check("b: boot", () => boot(page, { rel, pod: "b", boot: true, net: true }), booted(label === "A" ? "snapshot" : label === "B" ? "cold" : LATER[rel].base));
   if (label === "A") await check("b: write", () => sh(page, "echo b-A > /root/b.txt && echo bws-A > /workspace/b.txt && sync && echo ok"), is("ok\n"));
   await check("b: read", () => sh(page, "cat /root/b.txt /workspace/b.txt"), is("b-A\nbws-A\n"));
+  if (label === "B" && LATER.new.base === "snapshot") await check("b: the new release's boot snapshot fetched for the next boot", () => fetchedForNext(page), (x) => x.startsWith("fetched for the next boot") || x);
   await check("b: dispose", () => dispose(page), is("ok"));
+  if (label === "B" && LATER.new.base === "snapshot") {
+    await check("b: boot again (from the store)", () => boot(page, { rel, pod: "b", boot: true, net: true }), booted("snapshot"));
+    await check("b: read again", () => sh(page, "cat /root/b.txt /workspace/b.txt"), is("b-A\nbws-A\n"));
+    await check("b: dispose again", () => dispose(page), is("ok"));
+  }
   // u1: host mode, the workspace and the data disk with everything on them
   await check("u1: boot", () => boot(page, { rel, pod: "u1", net: true, host: true }), booted("cold"));
   if (label === "A") {
@@ -153,14 +173,21 @@ async function phase(label, ctx, b, rec, ephemeral) {
   }
   if (NODE_FAST) {
     // nf: node-fast, host mode (its host shares), as webpodexec.top's fast mode
-    await check("nf: boot", () => boot(page, { rel, pod: "nf", image: "node-fast", boot: true, host: true, net: true }), booted(label === "A" ? "snapshot" : LATER[rel]["node-fast"]));
+    // (in B: cold, the new release's boot snapshot fetched for the next boot, as b's)
+    await check("nf: boot", () => boot(page, { rel, pod: "nf", image: "node-fast", boot: true, host: true, net: true }), booted(label === "A" ? "snapshot" : label === "B" ? "cold" : LATER[rel]["node-fast"]));
     if (label === "A") await check("nf: writes", () => sh(page, "mkdir -p /var/lib/upg /root/.cache/webpod && echo nf-A > /workspace/nf.txt && echo nfd-A > /var/lib/upg/nf.txt && echo nfh-A > /root/nf.txt && printf '{\"guest\":[\"upgrade-check/bin/x.js\"]}\\n' > /root/.cache/webpod/host-exec-fallback.json && sync && echo ok"), is("ok\n"));
     // (B's nfd-B is gone in C when B's restore of nfs1 restored: the same node-fast image in both)
     await check("nf: files", () => sh(page, "cat /workspace/nf.txt /var/lib/upg/nf.txt /root/nf.txt /root/.cache/webpod/host-exec-fallback.json; cat /var/lib/upg/nf2.txt 2>/dev/null || echo no-nf2"), is(`nf-A\nnfd-A\nnfh-A\n{"guest":["upgrade-check/bin/x.js"]}\n${label === "C" && !SAME_IMAGE["node-fast"] ? "nfd-B" : "no-nf2"}\n`));
     await check("nf: node from the guest shell (recorded)", () => sh(page, "node -p 'process.versions.node' 2>&1; echo PATH=$PATH; command -v wpm || echo no-wpm"));
     if (label === "A") await check("nf: snapshots.take nfs1", () => page.evaluate(() => window.__pod.snapshots.take("nfs1").then((i) => i.name)), is("nfs1"));
     if (label === "B") await check("nf: B writes", () => sh(page, "echo nfd-B > /var/lib/upg/nf2.txt && sync && echo ok"), is("ok\n"));
+    if (label === "B" && LATER.new["node-fast"] === "snapshot") await check("nf: the new release's boot snapshot fetched for the next boot", () => fetchedForNext(page), (x) => x.startsWith("fetched for the next boot") || x);
     await check("nf: dispose", () => dispose(page), is("ok"));
+    if (label === "B" && LATER.new["node-fast"] === "snapshot") {
+      await check("nf: boot again (from the store)", () => boot(page, { rel, pod: "nf", image: "node-fast", boot: true, host: true, net: true }), booted("snapshot"));
+      await check("nf: files again", () => sh(page, "cat /workspace/nf.txt /var/lib/upg/nf.txt /var/lib/upg/nf2.txt"), is("nf-A\nnfd-A\nnfd-B\n"));
+      await check("nf: dispose again", () => dispose(page), is("ok"));
+    }
     if (label === "B") {
       await check(`nf: restore nfs1 (old's; ${SAME_IMAGE["node-fast"] ? "restores" : "refused"})`, async () => { const x = await boot(page, { rel, pod: "nf", image: "node-fast", host: true, net: true, restore: "nfs1" }); return { error: x.error, read: x.error ? null : await sh(page, "cat /workspace/nf.txt") }; }, restored("nf-A\n", SAME_IMAGE["node-fast"]));
       await check("nf: dispose 2", () => dispose(page), is("ok"));

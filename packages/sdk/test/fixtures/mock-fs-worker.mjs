@@ -170,6 +170,11 @@ parentPort.on("message", async (msg) => {
       Atomics.store(word, 0, 1);
       Atomics.store(word, 1, 1);
     }
+    // workerData.storeMs: a stop that stores a boot snapshot's RAM (not a quick one) for that long, saying so first.
+    if (workerData?.storeMs && !msg.quick) {
+      post({ type: "storing", what: "the boot snapshot's RAM" });
+      await new Promise((r) => setTimeout(r, workerData.storeMs));
+    }
     post({ type: "stopped" });
   }
 });

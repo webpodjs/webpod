@@ -2,7 +2,8 @@
 //   node test/browser.mjs [chromium|firefox|webkit]      (ONLY=packs: the packs part alone; ONLY=lastpack
 // LASTPACK=<a>,<b>: with a and b files of 40000 bytes; ONLY=prefetchram: the warm read back of a boot snapshot's
 // RAM, timed, with BOOT_DIR a published one and PROFILE=1; PACK=0: without its RAM pack, chunk by chunk; ONLY=crashnpm
-// ROUNDS=<n>: a page gone in npm's work n times, with objects and with packs)
+// ROUNDS=<n>: a page gone in npm's work n times, with objects and with packs; STOP_BOOT_DIR=<a published boot
+// snapshot>: the check of a RAM stored at stop with it, which takes longer to store)
 // Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -69,6 +70,10 @@ function makeBoot(boot, seed) {
 if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
 else makeBoot(join(fixture, "boot"), 0);
 makeBoot(join(fixture, "boot-bg"), 1);
+// One for the store of a RAM at stop (boot-stop: nothing of it in the store before it either; STOP_BOOT_DIR: a published
+// one, whose RAM takes longer to store).
+if (process.env.STOP_BOOT_DIR) execFileSync("cp", ["-r", process.env.STOP_BOOT_DIR, join(fixture, "boot-stop")]);
+else makeBoot(join(fixture, "boot-stop"), 2);
 // A boot snapshot for a lazy RAM restore (boot.json's ram.hot): 4 MiB of RAM in 64 chunks of 64 KiB, some zero, one
 // repeated. lazy-slow/ serves its RAM pack's ranges after LAZY_DELAY_MS, lazy-fail/ fails them (all but its index).
 {
@@ -103,6 +108,16 @@ makeBoot(join(fixture, "boot-bg"), 1);
   symlinkSync(lazy, join(fixture, "lazy-fail"));
 }
 const lazyDelay = Number(process.env.LAZY_DELAY_MS ?? 1000);
+// An image that declares host shares (build.json's "shares", as webpod-images' node-fast): shares/ is the fixture's
+// image with one; shares-slow/ serves it after SHARES_DELAY_MS, longer than the FS Worker waits for it.
+{
+  const dir = join(fixture, "shares");
+  mkdirSync(dir);
+  for (const f of ["root.img", "root.img.wpim", "root.img.wpz"]) symlinkSync(join(fixture, f), join(dir, f));
+  writeFileSync(join(dir, "build.json"), JSON.stringify({ shares: ["webpod-home", "webpod-tmp", "webpod-trees"] }));
+  symlinkSync(dir, join(fixture, "shares-slow"));
+}
+const sharesDelay = Number(process.env.SHARES_DELAY_MS ?? 5000);
 
 // WebKit's temporary directory (TMPDIR), where each createWritable stream leaves a copy of its file:
 // page.js's bigQuota checks count them (/tmp-copies), and they go with it at the end.
@@ -128,6 +143,7 @@ const server = createServer(async (req, res) => {
     if (url.startsWith("/fixture/lazy-fail/")) return res.writeHead(500, headers).end();
     late = true;
   }
+  if (url === "/fixture/shares-slow/build.json") await new Promise((r) => setTimeout(r, sharesDelay));
   if (url === "/tmp-copies") return res.writeHead(200, { ...headers, "content-type": "application/json" }).end(JSON.stringify({ n: copiesLeft() }));
   if (!base) return res.writeHead(404, headers).end();
   const file = join(roots[base], url.slice(base.length));

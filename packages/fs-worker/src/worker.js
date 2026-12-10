@@ -58,6 +58,9 @@
 //                 docs/design/agent-protocol.md "Read-only trees in the guest"): served from the SharedArrayBuffers
 //                 tree-add hands over, each over the ones before; no host sessions, no page port, nothing in storage.
 //                 Its volume has no mountPoint (trees: true): the SDK mounts it once there is a tree for the guest.
+// The image's declared shares (its build.json's "shares", next to init.imageUrl) come first, in their order, the app's
+// others after them: an app that passes 0.4's two for node-fast, or none, gets 0.5's three, its boot snapshot's devices.
+// A build.json that is missing or not there within IMAGE_SHARES_MS leaves init.shares as they are.
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setChunkCacheReserve, setLargeQuota, setLogReserve, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
@@ -205,6 +208,8 @@ const SHARES = {
 };
 /** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, hosts }. */
 const shares = new Map();
+/** How much longer than the image's volumes init waits for the image's build.json (its declared shares). */
+const IMAGE_SHARES_MS = 1500;
 let podId = "";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 
@@ -575,6 +580,15 @@ function flushForHosts() {
   if (hosts.size) flushEvents(false);
 }
 
+/** How long a store at stop goes on once another FS Worker waits for the pod (it waits 3 s for the pod's lock). */
+const WANTED_STORE_MS = 1000;
+/** Whether another FS Worker waits for this pod's lock (volume.rs `lock_name`): a boot of the pod, here or in another tab. */
+async function podWanted() {
+  if (!podId || ephemeral) return false;
+  const q = await self.navigator?.locks?.query().catch(() => null);
+  return !!q?.pending?.some((l) => l.name === `webpod:pod:${podId}`);
+}
+
 /** What holds a pod's storage and does not answer, as the errors say it. */
 const FROZEN_HOLDER = "a page in the back/forward cache or a frozen tab may hold it (iOS Safari keeps a page it left so, with its pod, unless the page's SDK let go of it there); close that tab, or end the browser, then reload";
 
@@ -757,6 +771,32 @@ function watchStalls() {
   }, Math.min(5000, storageTimeoutMs / 2));
 }
 
+/** The shares the image declares (build.json next to its imageUrl), [] for none, null when it cannot be read. */
+async function imageShares(imageUrl) {
+  let url = "build.json";
+  try {
+    url = new URL("build.json", new URL(imageUrl, self.location.href)).href;
+    const res = await self.fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const shares = (await res.json()).shares;
+    return Array.isArray(shares) ? shares.filter((id) => typeof id === "string") : [];
+  } catch (e) {
+    log("info", `init: the image's build.json (${url}) could not be read (${e?.message ?? e}): init.shares as given`);
+    return null;
+  }
+}
+
+/** init.shares with the image's declared ones, which this Worker serves, first, in their order; then the app's others. */
+function withImageShares(given, declared) {
+  if (!declared?.length) return given;
+  const idOf = (s) => (typeof s === "string" ? s : s?.id);
+  const ids = declared.filter((id) => SHARES[id]);
+  const byId = new Map(given.map((s) => [idOf(s), s]));
+  const added = ids.filter((id) => !byId.has(id));
+  if (added.length) log("info", `init.shares: ${added.join(", ")} added, as the image's build.json declares (its boot snapshot's devices)`);
+  return [...ids.map((id) => byId.get(id) ?? id), ...given.filter((s) => !ids.includes(idOf(s)))];
+}
+
 async function onInit(m) {
   if (typeof m.constrained === "boolean") constrainedHint = m.constrained;
   if (Number.isFinite(m.storageTimeoutMs) && m.storageTimeoutMs > 0) {
@@ -767,6 +807,8 @@ async function onInit(m) {
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
   // imageUrl null (or none): no disks (a host-only pod, docs/design/host-only.md): the workspace and the shares only.
   if (m.imageUrl == null && m.workspace === false && !m.shares?.length) throw new Error("init: no image, no workspace and no shares: nothing to serve");
+  // (asked for at once, while the volumes open)
+  const declared = m.imageUrl == null ? null : imageShares(m.imageUrl);
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
   // An ephemeral pod (init.ephemeral): its data disk, workspace and shares in memory, its snapshots' index too; no lock
   // of the pod's, no other tabs. Its image's and boot snapshot's chunks go to the origin's shared caches (content
@@ -793,7 +835,11 @@ async function onInit(m) {
   podId = m.podId;
   const packs = (m.workspace || {}).packs;
   packsMode = packs === true ? "on" : packs === false ? "unpack" : packsByDefault() ? "on" : "off";
-  for (const s of m.shares ?? []) {
+  let late;
+  const image = declared ? await Promise.race([declared, new Promise((r) => (late = setTimeout(r, IMAGE_SHARES_MS, "late")))]) : null;
+  clearTimeout(late);
+  if (image === "late") log("info", `init: the image's build.json did not answer within ${IMAGE_SHARES_MS / 1000} s more than its volumes: init.shares as given`);
+  for (const s of withImageShares(m.shares ?? [], image === "late" ? null : image)) {
     const { id, maxBytes } = typeof s === "string" ? { id: s } : (s ?? {});
     const def = SHARES[id];
     if (!def) throw new Error(`init: unknown share ${id} (known: ${Object.keys(SHARES).join(", ")})`);
@@ -1721,9 +1767,32 @@ async function stop(quick, settled = () => {}) {
   await Promise.allSettled(pumps);
   settled();
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
-  // follows; the next import downloads what the store lacks).
-  if (ramResumed && !quick) await snapshots?.persistRam().then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
-  else snapshots?.discardUnpersisted();
+  // follows; the next import downloads what the store lacks). The host waits longer for a store that completes the
+  // snapshot for the next boot (storing): not for a RAM not all in, whose next boot is cold anyway. Once another FS
+  // Worker waits for the pod (a boot of it, which waits 3 s for its lock), WANTED_STORE_MS more at most: then the store
+  // stops at its next few chunks and this one lets go, that boot cold as it would be without the store.
+  if (ramResumed && !quick && snapshots) {
+    if (!ramIncomplete) post({ type: "storing", what: "the boot snapshot's RAM" });
+    let cut;
+    const wanted = new Promise((r) => (cut = r));
+    let checked = -Infinity;
+    let since = null;
+    // (before each few chunks; once cut, the store waits for ever and this Worker ends)
+    const gate = async () => {
+      if (since === null && performance.now() - checked >= 200) {
+        checked = performance.now();
+        if (await podWanted()) since = performance.now();
+      }
+      if (since === null || performance.now() - since < WANTED_STORE_MS) return;
+      cut();
+      return new Promise(() => {});
+    };
+    const persisted = snapshots.persistRam(gate).then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
+    if (!(await Promise.race([persisted.then(() => true), wanted.then(() => false)]))) {
+      snapshots.discardUnpersisted();
+      log("info", "boot snapshot: its RAM not all stored at stop (another boot of the pod waits for its storage): that boot is cold");
+    }
+  } else snapshots?.discardUnpersisted();
   flushEvents();
   for (const h of hosts.values()) h?.events?.close();
   hosts.clear();

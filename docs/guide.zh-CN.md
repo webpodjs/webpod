@@ -135,6 +135,8 @@ await pod.ready.host; // 宿主进程、pod.net：与 waitFor "host" 之后相�
 
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
+Pod 首次从镜像的启动快照启动后不久，dispose 可能需要约 20 秒：它会存储快照的 RAM，使 Pod 下次启动时能够恢复而不必冷启动。Pod 空闲后（启动后 10–20 秒）也会自行存储，此后的 dispose 很快。如果不想等待，可以让 dispose 在后台完成（`void pod.dispose()`）。在此期间若在本页面或其他标签页中再次启动同一 Pod，这次启动不会等待存储：dispose 会在一秒内停止存储并释放该 Pod，那次启动可能为冷启动。`pod.dispose({ deleteStorage: true })` 不会存储它。
+
 ---
 
 ## 4. 运行进程与交互终端

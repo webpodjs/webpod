@@ -1318,6 +1318,64 @@ async function run() {
       await ew.request({ type: "stop" }, (m) => m.type === "stopped");
       ew.w.terminate();
     }
+    // A stop of a pod resumed from a boot snapshot before its RAM was stored (a dispose soon after the boot; boot-stop/:
+    // nothing of its RAM in the store before): it stores the RAM, saying so first (storing), and the snapshot is complete
+    // for the next boot. With another FS Worker waiting for the pod's lock (a boot of the pod, here or in another tab,
+    // which waits 3 s for it), 1 s more at most: then it stops storing and lets go of the pod, the snapshot not complete
+    // (STOP_BOOT_DIR: a published one, whose RAM takes longer to store).
+    const stopHdr = await fetch("/fixture/boot-stop/boot.json");
+    if (wsPersistent && stopHdr.ok) {
+      const sh = await stopHdr.json();
+      const smeta = { ...sh.binding };
+      delete smeta.image;
+      const said = (w) => {
+        const seen = [];
+        w.wait((m) => (m.type === "storing" && seen.push(m.what), false), 60000);
+        return seen;
+      };
+      const open = async (podId) => {
+        const w = startWorker();
+        const v = await w.request({ type: "init", podId, imageUrl: "/fixture/root.img", dataSize: sh.data.size }, (m) => m.type === "volumes" || m.type === "error");
+        return { w, v };
+      };
+      const resumed = async (podId) => {
+        const { w, v } = await open(podId);
+        const i = await w.request({ type: "fetch-boot-snapshot", url: "/fixture/boot-stop/", name: "boot", key: "sk" }, (m) => m.type === "boot-snapshot" || m.type === "error");
+        const mem = new SharedArrayBuffer(ramOffset + sh.ram.size);
+        const rm = await w.request({ type: "restore-memory", name: "boot", memory: mem, ramOffset, ramSize: sh.ram.size, meta: smeta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+        const bad = [v, i, rm].filter((x) => x.type === "error");
+        return { w, up: bad.length ? bad : i.fetchedBytes > 0 };
+      };
+      const ready = async (w) => (await w.request({ type: "boot-snapshot-ready", name: "boot", key: "sk" }, (m) => m.type === "boot-snapshot-ready")).ready;
+      const stopped = async (w) => {
+        await w.request({ type: "stop" }, (m) => m.type === "stopped");
+        w.w.terminate();
+      };
+      const a = await resumed("wanted-at-stop");
+      const aSaid = said(a.w);
+      t = performance.now();
+      const next = startWorker();
+      const nextVol = next.request({ type: "init", podId: "wanted-at-stop", imageUrl: "/fixture/root.img", dataSize: sh.data.size }, (m) => m.type === "volumes" || m.type === "error");
+      for (let i = 0; i < 100 && !(await navigator.locks.query()).pending?.some((l) => l.name === "webpod:pod:wanted-at-stop"); i++) await new Promise((res) => setTimeout(res, 20));
+      await stopped(a.w);
+      const nv = await nextVol;
+      const openMs = Math.round(performance.now() - t);
+      const nextReady = nv.type === "volumes" && (await ready(next));
+      await stopped(next);
+      const cut = a.w.logs.some((l) => /its RAM not all stored at stop/.test(l.text ?? ""));
+      check("a stop right after the resume from a boot snapshot, another FS Worker waiting for the pod's lock (a boot of it): the pod let go of within that wait, its RAM stored (the snapshot complete for that boot) or the store cut (not)",
+        a.up === true && aSaid.join() === "the boot snapshot's RAM" && nv.type === "volumes" && openMs < 3000 && nextReady === !cut,
+        { up: a.up, said: aSaid, next: nv.type === "error" ? nv : nv.type, openMs, nextReady, cut, logs: a.w.logs.map((l) => l.text ?? l.message).filter((x) => /boot snapshot/.test(x)) });
+      const b = await resumed("store-at-stop");
+      const bSaid = said(b.w);
+      await stopped(b.w);
+      const after = await open("store-at-stop");
+      const afterReady = after.v.type === "volumes" && (await ready(after.w));
+      await stopped(after.w);
+      check("... none waiting: it stores the RAM, saying so first (storing), and the snapshot is complete for the next boot",
+        b.up === true && bSaid.join() === "the boot snapshot's RAM" && afterReady, { up: b.up, said: bSaid, afterReady });
+      timings.storeAtStop = { openMs, cut };
+    }
     // A warm boot's RAM read chunk by chunk: once the pod is up, its pack is written (one file of its chunks), which
     // the next warm boot reads in one, to the same RAM.
     if (wsPersistent) {
@@ -1627,6 +1685,7 @@ async function run() {
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
   await hostShares(image, wsPersistent);
+  await imageShares();
   await hostOnly(wsPersistent);
   await fullShare(wsPersistent);
   await fullLog(wsPersistent);
@@ -1823,6 +1882,33 @@ async function bigQuota(image, opfs) {
   check("WebKit with a large quota (Safari, iOS): the workspace's new files, the chunk cache's and a snapshot's through sync access handles, no copy left",
     big.ok && big.bad === -1 && big.writable === 0 && big.syncCreated >= N && big.chunks >= 4 && big.copies === 0 && /^WebKit's quota 8192 MiB \(\d+ ms after start\): new files through sync access handles$/.test(big.said), big);
   timings.bigQuota = { small, big };
+}
+
+// The image's declared shares (its build.json's, next to init.imageUrl): first, in their order, the app's others after
+// them; an app's 0.4 list for node-fast (webpod-home, webpod-tmp) gets webpod-trees, none all three. A build.json that
+// does not come within the FS Worker's wait (1.5 s past the volumes) leaves the app's list as it is.
+async function imageShares() {
+  const nines = (vol) => (vol.devices ?? []).filter((d) => d.class === "9p").map((d) => `${d.id}:${d.mountPoint ?? (d.trees ? "trees" : "")}`).join();
+  const all = "webpod-ws:,webpod-home:/root,webpod-tmp:/tmp,webpod-trees:trees";
+  const one = async (pod, at, shares) => {
+    const wk = startWorker();
+    const t = performance.now();
+    const vol = await wk.request({ type: "init", podId: pod, imageUrl: `/fixture/${at}/root.img`, dataSize: 64 << 20, workspace: { msize: 65536 }, ...(shares ? { shares } : {}) }, (m) => m.type === "volumes" || m.type === "error");
+    const ms = performance.now() - t;
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+    return { vol, ms, logs: wk.logs.map((l) => l.text ?? l.message).filter((x) => /shares|build\.json/.test(x ?? "")) };
+  };
+  let r = await one("e2e-is1", "shares", ["webpod-home", "webpod-tmp"]);
+  check("image shares: an app's webpod-home and webpod-tmp get the image's webpod-trees after them, saying so", r.vol.type === "volumes" && nines(r.vol) === all && r.logs.some((l) => /webpod-trees added, as the image's build\.json declares/.test(l)), { ids: nines(r.vol), logs: r.logs });
+  r = await one("e2e-is2", "shares", undefined);
+  check("image shares: an app that passes none gets the image's (/root, /tmp and the trees)", r.vol.type === "volumes" && nines(r.vol) === all && r.logs.some((l) => /webpod-home, webpod-tmp, webpod-trees added/.test(l)), { ids: nines(r.vol), logs: r.logs });
+  r = await one("e2e-is3", "shares", ["webpod-tmp", "webpod-home"]);
+  check("image shares: in the image's order, which its boot snapshot's devices have", r.vol.type === "volumes" && nines(r.vol) === all, { ids: nines(r.vol) });
+  r = await one("e2e-is4", "shares-slow", ["webpod-home", "webpod-tmp"]);
+  check("image shares: a build.json that does not come in time leaves the app's list, saying so, without holding init up long", r.vol.type === "volumes" && nines(r.vol) === "webpod-ws:,webpod-home:/root,webpod-tmp:/tmp" && r.ms < 4000 && r.logs.some((l) => /did not answer within 1\.5 s/.test(l)), { ids: nines(r.vol), ms: Math.round(r.ms), logs: r.logs });
+  r = await one("e2e-is5", ".", ["webpod-home"]);
+  check("image shares: an image without a build.json: the app's list", r.vol.type === "volumes" && nines(r.vol) === "webpod-ws:,webpod-home:/root", { ids: nines(r.vol), logs: r.logs });
 }
 
 // Host shares (init.shares, e4-integration.md §2.3): webpod-home (OPFS, opened at first use) and webpod-tmp
