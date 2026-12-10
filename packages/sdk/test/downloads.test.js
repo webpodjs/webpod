@@ -43,6 +43,36 @@ function fakeWorker() {
   return { dw, fake, download: (bytes) => fake.onmessage({ data: { type: "download", bytes } }) };
 }
 
+test("DeviceWorker: stop waits longer for a Worker that says it is storing (a boot snapshot's RAM), else its grace", async () => {
+  // Its answer to stop: "stopped" after 300 ms, saying "storing" first or not.
+  const stopper = (storing) => {
+    let fake;
+    const dw = new DeviceWorker("fake", {
+      createWorker: () => (fake = {
+        onmessage: null, onerror: null, terminated: false,
+        terminate() { this.terminated = true; },
+        postMessage(m) {
+          if (m.type !== "stop") return;
+          if (storing) this.onmessage({ data: { type: "storing", what: "the boot snapshot's RAM" } });
+          setTimeout(() => !this.terminated && this.onmessage({ data: { type: "stopped" } }), 300);
+        },
+      }),
+      onLog: () => {},
+    });
+    return { dw, fake: () => fake };
+  };
+  let w = stopper(true);
+  let t0 = performance.now();
+  await w.dw.stop(100);
+  assert.ok(performance.now() - t0 >= 290, "waited for its stopped");
+  w = stopper(false);
+  t0 = performance.now();
+  await w.dw.stop(100);
+  const took = performance.now() - t0;
+  assert.ok(took >= 95 && took < 250, `its grace only (${Math.round(took)} ms)`);
+  assert.equal(w.fake().terminated, true);
+});
+
 test("DeviceWorker: a download request waits while the Worker's downloads make progress, fails once they make none", async () => {
   const { dw, fake, download } = fakeWorker();
   download(1e6); // before the request: not counted in its error

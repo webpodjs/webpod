@@ -40,6 +40,12 @@ export interface DeviceWorkerOptions {
 
 type Reply = { type: string; [k: string]: unknown };
 
+/**
+ * How long `stop` waits for a Worker that says it is storing what the pod's next boot needs (`storing`: the FS
+ * Worker, a boot snapshot's RAM, without which that boot is cold), counted from when it says so.
+ */
+const STORE_GRACE_MS = 20000;
+
 const mb = (n: number) => (n / 1e6).toFixed(1);
 
 /** A host-side device Worker speaking docs/design/host-engine.md §4 (attach / ready / stop). */
@@ -54,6 +60,8 @@ export class DeviceWorker {
   readonly #downloads = new Set<() => void>();
   /** The engine's memory this Worker got last (engineMemory). */
   #memory: SharedArrayBuffer | undefined;
+  /** While `stop` waits: what extends its grace when the Worker says it is storing. */
+  #storing: (() => void) | undefined;
 
   constructor(
     readonly url: string,
@@ -70,6 +78,10 @@ export class DeviceWorker {
       const msg = data as Reply;
       if (msg.type === "log") options.onLog?.(String(msg.level ?? "info"), String(msg.text ?? ""));
       else if (msg.type === "step") this.#step = String(msg.text ?? "");
+      else if (msg.type === "storing") {
+        this.#step = `storing ${String(msg.what ?? "")}`;
+        this.#storing?.();
+      }
       else if (msg.type === "download") {
         this.#downloaded = Number(msg.bytes ?? 0);
         for (const l of this.#downloads) l();
@@ -227,11 +239,17 @@ export class DeviceWorker {
   async #stop(graceMs: number): Promise<void> {
     if (!this.#error) {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        this.request({ type: "stop" }, (m) => m.type === "stopped").catch(() => {}),
-        new Promise((r) => (timer = setTimeout(r, graceMs))),
-      ]);
+      const grace = new Promise<void>((r) => {
+        timer = setTimeout(r, graceMs);
+        // (storing what the next boot needs: until STORE_GRACE_MS from then)
+        this.#storing = () => {
+          clearTimeout(timer);
+          timer = setTimeout(r, Math.max(graceMs, STORE_GRACE_MS));
+        };
+      });
+      await Promise.race([this.request({ type: "stop" }, (m) => m.type === "stopped").catch(() => {}), grace]);
       clearTimeout(timer);
+      this.#storing = undefined;
     }
     this.#terminate();
     // What it had not answered fails now, not at its timeout.

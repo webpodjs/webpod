@@ -1721,9 +1721,11 @@ async function stop(quick, settled = () => {}) {
   await Promise.allSettled(pumps);
   settled();
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
-  // follows; the next import downloads what the store lacks).
-  if (ramResumed && !quick) await snapshots?.persistRam().then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
-  else snapshots?.discardUnpersisted();
+  // follows; the next import downloads what the store lacks). The host waits for it longer (storing).
+  if (ramResumed && !quick) {
+    post({ type: "storing", what: "the boot snapshot's RAM" });
+    await snapshots?.persistRam().then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
+  } else snapshots?.discardUnpersisted();
   flushEvents();
   for (const h of hosts.values()) h?.events?.close();
   hosts.clear();
