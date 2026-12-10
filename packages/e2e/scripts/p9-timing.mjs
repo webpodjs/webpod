@@ -3,9 +3,13 @@
 // of each of two staged releases (upgrade-check's stage.sh layout), base with its boot snapshot, runs the same
 // commands on /workspace in a fresh browser profile; their times side by side, a line per browser.
 // node scripts/p9-timing.mjs --old <staged dir> --new <staged dir> [--browsers chromium,firefox,webkit]
-//        [--rounds 1] [--max-ratio 0.85] [--out <json>]
+//        [--rounds 1] [--max-ratio 1.05] [--out <json>]
 // Exits 1 when, in a browser, the new release's metadata steps (touch, find, ls -l and rm -rf of 1000 files) take
 // more than --max-ratio of the old one's (both releases' medians over the rounds). PORT (4179) serves both.
+// The bound is a regression check: the steps may not get slower than 1.05 of the old release's. It was 0.85 for the
+// release that sped them up, which every later one then failed by staying as fast (0.5.0-rc.1 against 0.4.4, one
+// round: 0.91, 1.03 and 1.09 in Chromium, Firefox and WebKit). A single round varies by several percent, WebKit's
+// most: 5 rounds by turns of rc.2 against 0.4.4 gave 1.01 (Firefox) and 0.99 (WebKit), so give it 3 or more.
 import { chromium, firefox, webkit } from "@playwright/test";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -21,7 +25,7 @@ if (!REL.old || !REL.new) { console.error("usage: node p9-timing.mjs --old <stag
 for (const k of Object.keys(REL)) REL[k] = resolve(REL[k]);
 const BROWSERS = opt("browsers", "chromium,firefox,webkit").split(",");
 const ROUNDS = Number(opt("rounds", "1"));
-const MAX_RATIO = Number(opt("max-ratio", "0.85"));
+const MAX_RATIO = Number(opt("max-ratio", "1.05"));
 const PORT = Number(process.env.PORT ?? 4179);
 
 // (setup first: what the pod does right after its boot is not timed)

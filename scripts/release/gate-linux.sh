@@ -42,7 +42,8 @@
 #                in two (a Worker's new Worker() blocks; the SDK starts a fresh engine), which such boots must survive
 #   upgrade      packages/e2e/scripts/upgrade-check: GATE_OLD's release (its assets), then this one, then GATE_OLD's
 # p9 packages/e2e/scripts/p9-timing.mjs: a base pod of GATE_OLD's release and one of this one, the guest's
-# metadata steps on /workspace, in the browsers: this one's at most 0.85 of GATE_OLD's in each
+# metadata steps on /workspace, in the browsers, 3 rounds by turns: this one's median at most 1.05 of GATE_OLD's
+# in each (no regression; p9-timing.mjs says why)
 #   sandbox      preview-sandbox.spec: webpodjs/webpod-sandbox (WEBPOD_SANDBOX) built with its versions and this one, served by wrangler
 #                dev; each version's relay with its SDK, and a vite dev server's HMR through this one
 #   smoke        scripts/release/smoke.sh, the quick start (SMOKE_PREVIEW=app: the preview on the app's origin)
@@ -510,7 +511,7 @@ item_p9() {
   l=$out/p9; mkdir -p "$l"
   b=$(busy 4179)
   [ -z "$b" ] || { record p9 fail "port 4179 in use" ""; return; }
-  (cd "$e2e" && node scripts/p9-timing.mjs --old "$out/upgrade-old" --new "$stage" --browsers "$(echo $browsers | tr ' ' ,)" --out "$l/results.json") > "$l/run.log" 2>&1 \
+  (cd "$e2e" && node scripts/p9-timing.mjs --old "$out/upgrade-old" --new "$stage" --browsers "$(echo $browsers | tr ' ' ,)" --rounds 3 --out "$l/results.json") > "$l/run.log" 2>&1 \
     && record p9 pass "$(grep -E '^[a-z]+: ' "$l/run.log" | tr '\n' ';' | sed 's/;$//; s/;/; /g')" "$l" \
     || record p9 fail "$(grep -E '^[a-z]+: ' "$l/run.log" | tr '\n' ';' | sed 's/;$//; s/;/; /g')" "$l"
 }
