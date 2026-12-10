@@ -60,15 +60,16 @@ let chain = Promise.resolve(), nextClient = 0;
   const session = (server = fsw) => {
     const client = "s" + ++nextClient;
     const p = chain.then(async () => {
-      const memory = new SharedArrayBuffer(GEN + 64);
+      // (prof: WEBPOD_HOST_STATS' account of its requests, as the SDK's sessions have it)
+      const memory = new SharedArrayBuffer(GEN + 64 + 8 + 256 * 16);
       initRing(memory, REQ, CAP);
       initRing(memory, REP, CAP);
       // The session's event stream (fs.watch): one end to the server, the other to the process's mount.
       const events = new MessageChannel();
       const done = reply("attached", server);
-      server.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, client, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
+      server.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, client, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8, prof: GEN + 64 }, [events.port1]);
       await done;
-      return { client, session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, append: true }, events: events.port2 };
+      return { client, session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, prof: GEN + 64, append: true }, events: events.port2 };
     });
     chain = p.then(() => {}, () => {});
     return p;

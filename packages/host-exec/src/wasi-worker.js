@@ -85,7 +85,7 @@ self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Sto
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
@@ -111,6 +111,46 @@ async function boot(m) {
     return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
   };
 
+  // ---- WEBPOD_HOST_STATS: the program's calls by name ([count, ms], its 9P waits in them), its 9P requests as worker.js
+  // counts a node process's (p9Link's st) and the FS Worker's time on them (serverProfile); from profileOn(), at a
+  // start with it in the env. Without it nothing is counted or timed. ----
+  let st = null, calls = null;
+  const profs = [];
+  const profileOn = () => {
+    st = { calls: 0, posts: 0, waits: 0, waitMs: 0, bytesOut: 0, types: {}, callTypes: {} };
+    calls = {};
+    for (const [, p] of profs) p.start();
+  };
+  /** An import namespace with each function timed into calls (as it is before profileOn). */
+  const profiled = (ns) => {
+    if (!calls) return ns;
+    const out = {};
+    for (const [k, fn] of Object.entries(ns)) {
+      out[k] = typeof fn !== "function" ? fn : (...a) => {
+        const t = performance.now();
+        try { return fn(...a); } finally { const e = (calls[k] ??= [0, 0]); e[0]++; e[1] += performance.now() - t; }
+      };
+    }
+    return out;
+  };
+  const profile = () => {
+    if (!st) return null;
+    // (the requests posted answered: the server counted them)
+    try { drainAll(); } catch {}
+    const ms = (x) => Math.round(x * 10) / 10;
+    const server = Object.fromEntries(profs.map(([prefix, p]) => [prefix, p.take()]).filter(([, t]) => Object.keys(t).length));
+    return {
+      calls: Object.fromEntries(Object.entries(calls).sort((a, b) => b[1][1] - a[1][1]).map(([k, [n, t]]) => [k, [n, ms(t)]])),
+      p9: { ...st, waitMs: Math.round(st.waitMs), types: byTypeName(st.types), callTypes: byTypeName(st.callTypes) },
+      server,
+    };
+  };
+  const count = (msg, call) => {
+    st.bytesOut += msg.length;
+    st.types[msg[4]] = (st.types[msg[4]] ?? 0) + 1;
+    if (call) { st.calls++; st.callTypes[msg[4]] = (st.callTypes[msg[4]] ?? 0) + 1; } else st.posts++;
+  };
+
   // ---- 9P mounts: one session each, a request ring and a reply ring (worker.js's, without the asynchronous batches:
   // a WASI program's calls are all synchronous) ----
   const drains = [];
@@ -118,15 +158,23 @@ async function boot(m) {
   const p9mount = ({ prefix, session: s, dev }, index) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
     const posted = [];
-    const nextReply = (block) => {
-      let r = rx.tryPop();
-      if (r || !block) return r;
+    const waitReply = () => {
+      let r;
       if (clientSpin) { const until = performance.now() + clientSpin; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
       for (;;) {
         r = rx.tryPop();
         if (r) return r;
         if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); waitGC(w, i, v, slice(1000)); checkStop(); }
       }
+    };
+    const nextReply = (block) => {
+      const r = rx.tryPop();
+      if (r || !block) return r;
+      if (!st) return waitReply();
+      const t0 = performance.now(), w = waitReply();
+      st.waits++;
+      st.waitMs += performance.now() - t0;
+      return w;
     };
     const send = (msg) => {
       for (let spins = 1; !tx.tryPush(msg); spins++) {
@@ -137,9 +185,11 @@ async function boot(m) {
     };
     const drain = () => { while (posted.length) posted.shift()(nextReply(true)); };
     const poll = () => { while (posted.length) { const r = nextReply(false); if (!r) return; posted.shift()(r); } };
-    const call = (msg) => { send(msg); drain(); return nextReply(true); };
-    const post = (msg, onReply) => { send(msg); posted.push(onReply ?? (() => {})); };
+    const call = (msg) => { if (st) count(msg, true); send(msg); drain(); return nextReply(true); };
+    const post = (msg, onReply) => { if (st) count(msg, false); send(msg); posted.push(onReply ?? (() => {})); };
     drains.push(drain);
+    const prof = serverProfile(s);
+    if (prof) profs.push([prefix, prof]);
     // No fs.watch here: the server need not post this session's events.
     if (typeof s.quiet === "number") Atomics.store(new Int32Array(s.memory, s.quiet, 1), 0, 1);
     const vfs = new P9Vfs({
@@ -316,9 +366,12 @@ async function boot(m) {
     // (a signal to itself: its own, at once)
     const signalThere = fwd("proc_signal");
     x.proc_signal = (pid, sig) => (pid === proc.pid ? wx.imports.proc_signal(pid, sig) : signalThere(pid, sig));
+    // (WEBPOD_HOST_STATS: the main thread's calls, for the process side's stats trace, which has its 9P: the fd calls')
+    if (main && r.env?.WEBPOD_HOST_STATS) { profileOn(); proc.stats = () => ({ profile: { calls: profile().calls } }); }
+    const tp1 = profiled(p1);
     let instance, code;
     // (on WebKit its waits in slices, the module rewritten by the process side: sched_yield lets a collection end, wasm-gc.js)
-    try { instance = new WebAssembly.Instance(r.module, gcYield(r.module, { env: { memory }, wasi: { "thread-spawn": wx.threadSpawn }, wasi_snapshot_preview1: p1, wasi_unstable: p1, wasix_32v1: x, webpod }, letGCRun)); }
+    try { instance = new WebAssembly.Instance(r.module, gcYield(r.module, { env: { memory }, wasi: { "thread-spawn": wx.threadSpawn }, wasi_snapshot_preview1: tp1, wasi_unstable: tp1, wasix_32v1: profiled(x), webpod }, letGCRun)); }
     catch (e) {
       if (main) return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e));
       return sink({ type: "error", message: "instantiating a thread: " + (e?.message ?? e) });
@@ -425,11 +478,12 @@ async function boot(m) {
     });
     Object.assign(hooks, wx.hooks, sockets.hooks);
     setWaitHook(wx.hooks.interrupt);
-    const imp = w.imports.wasi_snapshot_preview1;
+    // (WEBPOD_HOST_STATS: its memory at its end and its profile, for the process side's stats trace)
+    if (r.env?.WEBPOD_HOST_STATS) profileOn();
+    const imp = profiled(w.imports.wasi_snapshot_preview1);
     let instance, code;
-    // (WEBPOD_HOST_STATS: its memory at its end, for the process side's stats trace)
-    if (r.env?.WEBPOD_HOST_STATS) proc.stats = () => ({ memoryBytes: instance?.exports.memory?.buffer.byteLength ?? 0 });
-    try { instance = new WebAssembly.Instance(r.module, { wasi_snapshot_preview1: imp, wasi_unstable: imp, wasix_32v1: wx.imports, webpod }); }
+    if (r.env?.WEBPOD_HOST_STATS) proc.stats = () => ({ memoryBytes: instance?.exports.memory?.buffer.byteLength ?? 0, profile: profile() });
+    try { instance = new WebAssembly.Instance(r.module, { wasi_snapshot_preview1: imp, wasi_unstable: imp, wasix_32v1: profiled(wx.imports), webpod }); }
     catch (e) { return fallback("instantiating " + (r.argv[0] ?? "the module") + ": " + (e?.message ?? e)); }
     try { code = w.start(instance); }
     catch (e) {
@@ -504,6 +558,7 @@ async function boot(m) {
     const argv = s.argv ?? [], env = {};
     for (const [k, v] of Object.entries(s.env ?? {})) env[k] = String(v);
     marks = env.WEBPOD_HOST_STATS ? { ...(s.marks ?? {}), boot: bootedAt } : null;
+    if (env.WEBPOD_HOST_STATS) profileOn();
     // The owner host-lock.js names this process's locks by (<pid>.<thread id>.<session>), for a WASI program that takes
     // the same dot-file locks ( sqlite3; impl-wasi.js gives node:wasi's the same): this process's,
     // not an inherited one.
@@ -520,12 +575,13 @@ async function boot(m) {
     const wait = stopWord ?? new Int32Array(new SharedArrayBuffer(4));
     const w = createWasi({ args: argv, env, cwd: s.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep: (ns) => { waitGC(wait, 0, 0, Number(ns) / 1e6); checkStop(); } });
     // WEBPOD_HOST_STATS (as worker.js's): the program's end as a stats trace: its wasm memory, a WASIX program's threads,
-    // the phases of its start (marks).
+    // the phases of its start (marks), its calls, 9P requests and the FS Worker's time on them (a WASIX program's: what
+    // its thread counted, over the process side's).
     const t0 = performance.now();
     const statsTrace = (x, more) => {
       if (!env.WEBPOD_HOST_STATS) return;
       const mb = (b) => Math.round((b ?? 0) / 2 ** 20 * 10) / 10;
-      hostPost({ type: "trace", pid: proc.pid, text: "stats " + JSON.stringify({ pid: proc.pid, argv: argv.slice(0, 3).join(" ").slice(0, 80), code: x.code ?? null, signal: x.signal ?? null, wallMs: Math.round(performance.now() - t0), wasm: { memoryMB: mb(x.memoryBytes), ...more }, ...(marks ? { marks } : {}) }) });
+      hostPost({ type: "trace", pid: proc.pid, text: "stats " + JSON.stringify({ pid: proc.pid, argv: argv.slice(0, 3).join(" ").slice(0, 80), code: x.code ?? null, signal: x.signal ?? null, wallMs: Math.round(performance.now() - t0), wasm: { memoryMB: mb(x.memoryBytes), ...more }, ...(marks ? { marks } : {}), ...profile(), ...x.profile }) });
     };
     // The signals its program has a handler for (its thread's callback): to its owner, and a child's to the controller
     // too, so that another process's kill of it reaches the handler (kill-pid) rather than ending it.
@@ -885,6 +941,7 @@ async function boot(m) {
         imports.wasi_snapshot_preview1 = imports.wasi_unstable = p1;
         setWaitHook(checkStop);
       }
+      imports.wasi_snapshot_preview1 = imports.wasi_unstable = profiled(imports.wasi_snapshot_preview1);
       instance = timed("instantiate", () => new WebAssembly.Instance(mod, imports));
       if (typeof instance.exports._start !== "function") return fallback(s.wasm + " is no WASI command (no _start)");
     } catch (e) {

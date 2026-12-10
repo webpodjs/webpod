@@ -16,7 +16,7 @@
 // Host sessions: a host process (@webpodjs/sdk's
 // hostExec) speaks 9P to the workspace in its own session, on its own rings.
 //   attach { id: "webpod-ws", client, memory, fromEngine, toEngine, gen?, spinUs?, uid?, gid?,
-//            groups?, events?, eventSeq?, quiet? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
+//            groups?, events?, eventSeq?, quiet?, prof? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
 //   detach { client }  ->  detached { client }  |  error { client, message }
 // - client: the session's name, unique in this tab; its changes have origin "host:<client>". To
 //   the guest they are the page's (flushEvents replays them); the page's watchers see them too.
@@ -34,6 +34,9 @@
 //   messages up to it (changes made before the watch, as inotify does).
 // - quiet: byte offset in `memory` of an Int32 the client sets while it watches nothing: no events
 // messages are posted (nor counted in eventSeq) then.
+// - prof: byte offset in `memory` of an Int32 the client sets while it profiles (WEBPOD_HOST_STATS), and 8 bytes on
+//   of 256 [count, ms] Float64 pairs, one for each 9P message type: each request of the session adds to its type's
+//   then (serveOf).
 // - spinUs: after answering, the session's pump polls its ring this long before it sleeps
 //   (default HOST_SPIN_US; 0: no polling). A blocked client's next request usually follows at once.
 // Only the tab that holds the workspace serves host sessions. Without any, nothing changes.
@@ -1222,12 +1225,14 @@ async function attachHost(m, sh) {
   const seq = m.events ? word(m.eventSeq) : null;
   const quietWord = m.events ? word(m.quiet) : null;
   const abort = new AbortController();
-  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, quiet: quietWord, abort };
+  // WEBPOD_HOST_STATS' account of the session's requests (serveOf): an Int32 its process sets, then [count, ms] by type.
+  const prof = Number.isInteger(m.prof) ? { on: new Int32Array(m.memory, m.prof, 1), tab: new Float64Array(m.memory, m.prof + 8, 512), last: 0 } : null;
+  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, quiet: quietWord, abort, prof };
   sessions.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   if (sh) {
     pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
-      const replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
+      const replies = await Promise.all(batch.map(serveOf(h, mem)));
       flushShare(sh, false);
       return replies;
     }, { signal: abort.signal, spinUs }));
@@ -1240,7 +1245,8 @@ async function attachHost(m, sh) {
     await guestIdle();
     flushEvents(false);
     let replies;
-    if (!replays.busy) replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
+    const serve = serveOf(h, mem);
+    if (!replays.busy) replies = await Promise.all(batch.map(serve));
     else {
       // The guest replays page and host changes for its watchers (replays.js): a created file is
       // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
@@ -1257,7 +1263,7 @@ async function attachHost(m, sh) {
           gate = wait && clearOf(reach.paths, true);
           if (gate) await gate;
         }
-        replies.push(await p9Of(view, msg, mem));
+        replies.push(await serve(msg));
       }
     }
     await retryReplayed(view, batch, replies);
@@ -1265,6 +1271,33 @@ async function attachHost(m, sh) {
     return replies;
   }, { signal: abort.signal, spinUs }));
   post({ type: "ready", id: "webpod-ws", client });
+}
+
+/**
+ * How a host session `h` serves a batch's requests: p9Of each, and while its process profiles (WEBPOD_HOST_STATS:
+ * attach's prof, the byte offset of an Int32 the process sets then, and 8 bytes on of [count, ms] by 9P message type,
+ * 256 Float64 pairs) each one's count and ms added to its type's, before its reply goes. A reply ready at once takes the
+ * time of its call; one that waited (an OPFS call, or the requests before it, which the workspace serves in order) from
+ * its call, or from the end of the one before when that came later, to its own.
+ */
+function serveOf(h, mem) {
+  const view = h.view, p = h.prof;
+  if (!p || !Atomics.load(p.on, 0)) return (msg) => p9Of(view, msg, mem);
+  return (msg) => {
+    const t = performance.now(), i = msg[4] * 2, r = p9Of(view, msg, mem);
+    if (!(r instanceof Promise)) {
+      p.tab[i]++;
+      p.tab[i + 1] += performance.now() - t;
+      return r;
+    }
+    return r.then((x) => {
+      const now = performance.now();
+      p.tab[i]++;
+      p.tab[i + 1] += now - Math.max(t, p.last);
+      p.last = now;
+      return x;
+    });
+  };
 }
 
 /** Ends a host session (of the workspace, or of share `id`): its pump, its fids, its event port. */

@@ -65,7 +65,9 @@ try {
     const t0 = host.traces.length;
     const r = await running;
     // live: the Workers its processes left running (a child ends with its parent, a detached one does not).
-    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}), ...(c.maxRequests !== undefined ? { requests: (await host.requests()) - req0 } : {}) });
+    // stats (a case with WEBPOD_HOST_STATS): its processes' stats traces.
+    const stats = c.stats ? host.traces.slice(t0).filter((t) => / stats \{/.test(t)).map((t) => JSON.parse(t.slice(t.indexOf(" stats {") + 7))) : null;
+    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(stats ? { stats } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}), ...(c.maxRequests !== undefined ? { requests: (await host.requests()) - req0 } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   for (const h of hosts.values()) h.close();

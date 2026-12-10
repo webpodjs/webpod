@@ -1711,8 +1711,8 @@ export class HostExecController implements HostExecSide {
     w.onmessage = ({ data }) => this.#onWorker(rec, data as WorkerToPage);
     w.onerror = (e) => rec.report?.({ type: "error", message: e.message ?? "worker error" });
     const mount = (prefix: string, s: HostSession) => {
-      const { memory, req, rep, gen, eventSeq, quiet, append } = s;
-      return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
+      const { memory, req, rep, gen, eventSeq, quiet, prof, append } = s;
+      return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(prof !== undefined ? { prof } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
     };
     let netPort: MessagePort | undefined;
     if (this.#backend.hostNet && net) {

@@ -3,7 +3,7 @@
 // src/p9-vfs.js sends; permissions are not checked (the tests run as root).
 //   -> { type: "seed", files: { "/abs/path": "text" | Uint8Array }, dirs?: ["/abs/dir"], modes?: { "/abs/path": 0o755 } }
 //                                                                                              <- { type: "seeded" }
-//   -> { type: "attach", memory, req, rep, gen?, client?, events?, eventSeq?, quiet? }          <- { type: "attached" }
+//   -> { type: "attach", memory, req, rep, gen?, client?, events?, eventSeq?, quiet?, prof? }   <- { type: "attached" }
 //   -> { type: "detach", client }: the session ends (its process did), as the FS Worker's detach: its generation word and
 //      event port are no longer served                                                        <- { type: "detached" }
 //   -> { type: "sessions" }                                                                    <- { type: "sessions", n }
@@ -13,6 +13,8 @@
 // "host:<client>", paths under the mount point /workspace, a rename is a delete and a create, repeats coalesced.
 // eventSeq: byte offset in memory of an Int32 incremented before each events message to that port, its seq.
 // quiet: byte offset in memory of an Int32 the client sets while it watches nothing: no events messages to it then.
+// prof: byte offset in memory of an Int32 the client sets while it profiles (WEBPOD_HOST_STATS), and 8 bytes on of
+// [count, ms] by 9P message type (256 Float64 pairs): each request adds to its type's then, as the FS Worker's.
 import { RingConsumer, RingProducer, releaseWaits, waitReadable, waitWritable } from "../dist/abi/index.js";
 
 const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, MKNOD: 18, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
@@ -283,10 +285,17 @@ async function pump(m) {
   // Any change bumps the generation word of every other session (their caches are dropped).
   const serve = session(() => { for (const g of gens) if (g !== gen) Atomics.add(g, 0, 1); }, event);
   const rx = new RingConsumer(m.memory, m.req), tx = new RingProducer(m.memory, m.rep);
+  const prof = typeof m.prof === "number" ? { on: new Int32Array(m.memory, m.prof, 1), tab: new Float64Array(m.memory, m.prof + 8, 512) } : null;
   while (!ended) {
     const batch = rx.drain(256);
     if (!batch.length) { await waitReadable(rx, { signal }); continue; }
-    for (const msg of batch) { served++; const reply = serve(msg); flushEvents(); while (!ended && !tx.tryPush(reply)) await waitWritable(tx, reply.length, { signal }); }
+    for (const msg of batch) {
+      served++;
+      const t = performance.now(), reply = serve(msg);
+      if (prof && Atomics.load(prof.on, 0)) { prof.tab[msg[4] * 2]++; prof.tab[msg[4] * 2 + 1] += performance.now() - t; }
+      flushEvents();
+      while (!ended && !tx.tryPush(reply)) await waitWritable(tx, reply.length, { signal });
+    }
   }
   // Nothing writes its rings again: a wait left on them kept them, and Chromium had no room for an ArrayBuffer after
   // about 700 processes.

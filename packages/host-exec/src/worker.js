@@ -200,7 +200,7 @@ async function boot(m) {
   const givenChunks = { ...m.libChunks };
   const libChunks = new Map();
   let libChunk = null;
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
@@ -229,7 +229,10 @@ async function boot(m) {
     const vfs = Object.fromEntries((host.vfs?.mounts ?? []).filter((x) => x.vfs.cstats).map((x) => [x.prefix, x.vfs.cstats]));
     mark("exit");
     const c = host.ctx ?? {}, ms = (o) => (o ? { ...o, ms: r(o.ms) } : undefined);
-    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {}, ...(host.acfStats ? { acf: { ...host.acfStats, ms: r(host.acfStats.ms) } } : {}),
+    const p9 = { ...stats.p9, waitMs: r(stats.p9.waitMs), types: byTypeName(stats.p9.types ?? {}), callTypes: byTypeName(stats.p9.callTypes ?? {}) };
+    // (the FS Worker's time on its requests, by mount)
+    const server = Object.fromEntries((host.vfs?.mounts ?? []).filter((x) => x.prof).map((x) => [x.prefix, x.prof.take()]).filter(([, t]) => Object.keys(t).length));
+    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9, server, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {}, ...(host.acfStats ? { acf: { ...host.acfStats, ms: r(host.acfStats.ms) } } : {}),
       timeOrigin: r(workerOrigin), marks: MARKS.map(([k, t]) => [k, r(t)]), lib: ms(c.libCompile), cjs: ms(c.cjsStats), esm: ms(c.esmStats) };
     hostPost({ type: "trace", pid: host.pid, text: "stats " + JSON.stringify(out) });
   };
@@ -375,7 +378,7 @@ async function boot(m) {
     // quiet: set while no fs.watch is on this mount, so the server does not post its events.
     const quiet = events && typeof s.quiet === "number" ? new Int32Array(s.memory, s.quiet, 1) : null;
     if (quiet) Atomics.store(quiet, 0, 1);
-    return { prefix, vfs, events, seqNow: () => (seq ? Atomics.load(seq, 0) : null), quiet, watching: 0 };
+    return { prefix, vfs, events, seqNow: () => (seq ? Atomics.load(seq, 0) : null), quiet, watching: 0, prof: serverProfile(s) };
   };
   // ---- fs.watch (src/impl-fsevent.js): the mounts' event streams (the FS Worker's: every origin, this
   // process's own changes included) as inotify reports them to libuv. A watched file: "change" when it is
@@ -1446,6 +1449,7 @@ async function boot(m) {
     host.procStart = { argv: [...(s.argv ?? [])], env: { ...(s.env ?? {}) }, at: Date.now() };
     if (m.proc && !host.thread) hostPost({ type: "proc-info", argv: host.procStart.argv, env: host.procStart.env, cwd: host.cwd, start: host.procStart.at });
     stats.t0 = performance.now();
+    if (host.env.WEBPOD_HOST_STATS) for (const x of host.vfs.mounts) x.prof?.start();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
     if (host.env.WEBPOD_HOST_DIAG) installDiag();
     if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);
