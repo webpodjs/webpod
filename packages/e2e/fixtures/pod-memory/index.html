@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>pod memory</title>
+<pre id="out"></pre>
+<script type="module">
+  //: What a page keeps of the pods it booted and disposed (pod-memory.spec.ts): nothing of their engines' memory. Each
+  // mock engine's memory (fixtures/host-mock), the SharedArrayBuffer of its channels message, is seen through a
+  // WeakRef; it is gone after a GC once its pod is disposed. iOS Safari ran out of memory at a page's third pod.
+  const memories = [];
+  const NativeWorker = globalThis.Worker;
+  globalThis.Worker = class extends NativeWorker {
+    constructor(url, options) {
+      super(url, options);
+      this.addEventListener("message", (e) => {
+        if (e.data?.type === "channels" && e.data.memory instanceof SharedArrayBuffer) memories.push(new WeakRef(e.data.memory));
+      });
+    }
+  };
+  const { Pod } = await import("/sdk/index.js");
+  /** Boots and disposes n pods, one after the other; resolves to the number of engine memories seen. */
+  window.__bootAndDispose = async (n) => {
+    for (let i = 0; i < n; i++) {
+      const pod = await Pod.boot({ memory: "64MiB", engine: { manifestUrl: "/host-mock/manifest.json" } });
+      const r = await pod.exec("echo", [String(i)]);
+      if (r.stdout !== i + "\n") throw new Error("echo " + i + ": " + JSON.stringify(r));
+      await pod.dispose();
+    }
+    return memories.length;
+  };
+  /** The engine memories not collected yet, after a GC (gc(): --js-flags=--expose-gc). */
+  window.__alive = async () => {
+    globalThis.gc();
+    await new Promise((r) => setTimeout(r, 50));
+    globalThis.gc();
+    return memories.filter((m) => m.deref() !== undefined).length;
+  };
+  window.__ready = true;
+</script>
