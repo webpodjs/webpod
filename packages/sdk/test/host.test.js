@@ -169,6 +169,39 @@ test("an engine without prepare boots as before", { skip }, async () => {
   }
 });
 
+test("a cold boot's engine reporting no channels once its downloads are done is started again, once, in a fresh Worker; not while it downloads", { skip }, async () => {
+  const logs = [];
+  const onLog = (l, t) => logs.push(t);
+  const made = [];
+  const stuckFirst = (url, type) => {
+    made.push(made.length === 0 ? "stalled" : "fresh");
+    return nodeWorker(made.length === 1 ? { stallBoot: true } : {})(url, type);
+  };
+  let pod = await Pod.boot({ memory: "256MiB", engine: engine({ onLog, createWorker: stuckFirst, engineStartStallMs: 300 }) });
+  try {
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.deepEqual(made, ["stalled", "fresh"]);
+    assert.ok(logs.some((l) => /^the engine reported no channels 0\.3 s after it was downloaded \(its last step: .*\): starting a fresh one$/.test(l)), JSON.stringify(logs));
+    const events = pod.backend.timeline.map((e) => e.event);
+    assert.ok(events.indexOf("engine started again") >= 0 && events.indexOf("engine started again") < events.indexOf("channels"), JSON.stringify(events));
+    assert.equal((await pod.exec("echo", ["again"])).stdout, "again\n");
+  } finally {
+    await pod.dispose();
+  }
+  // Its guest package still coming in after the boot message (an engine prepared with the ROMs only): no restart.
+  made.length = 0;
+  logs.length = 0;
+  const slow = (url, type) => (made.push("slow"), nodeWorker({ downloadMs: 900 })(url, type));
+  pod = await Pod.boot({ memory: "256MiB", engine: engine({ onLog, createWorker: slow, engineStartStallMs: 300 }) });
+  try {
+    assert.deepEqual(made, ["slow"]);
+    assert.ok(!logs.some((l) => /starting a fresh one/.test(l)), JSON.stringify(logs));
+    assert.ok(pod.backend.timeline.some((e) => e.event === "downloaded"), JSON.stringify(pod.backend.timeline));
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("device table, net attachment and lifecycle", { skip }, async () => {
   let netRings;
   const host = await PodHost.start({
@@ -648,8 +681,8 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   } finally {
     await resumed.dispose();
   }
-  // Its engine ready but reporting no channels (Firefox 161+, while the FS Worker restores): started again, once, in a
-  // fresh Worker, which resumes the snapshot.
+  // Its engine ready but reporting no channels (Firefox under WebDriver BiDi, while the FS Worker restores): started
+  // again, once, in a fresh Worker, which resumes the snapshot.
   const made = [];
   const stuckFirst = (url, type) => {
     made.push(made.length === 0 ? "stalled" : "fresh");
