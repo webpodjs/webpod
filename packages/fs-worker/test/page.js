@@ -1318,6 +1318,64 @@ async function run() {
       await ew.request({ type: "stop" }, (m) => m.type === "stopped");
       ew.w.terminate();
     }
+    // A stop of a pod resumed from a boot snapshot before its RAM was stored (a dispose soon after the boot; boot-stop/:
+    // nothing of its RAM in the store before): it stores the RAM, saying so first (storing), and the snapshot is complete
+    // for the next boot. With another FS Worker waiting for the pod's lock (a boot of the pod, here or in another tab,
+    // which waits 3 s for it), 1 s more at most: then it stops storing and lets go of the pod, the snapshot not complete
+    // (STOP_BOOT_DIR: a published one, whose RAM takes longer to store).
+    const stopHdr = await fetch("/fixture/boot-stop/boot.json");
+    if (wsPersistent && stopHdr.ok) {
+      const sh = await stopHdr.json();
+      const smeta = { ...sh.binding };
+      delete smeta.image;
+      const said = (w) => {
+        const seen = [];
+        w.wait((m) => (m.type === "storing" && seen.push(m.what), false), 60000);
+        return seen;
+      };
+      const open = async (podId) => {
+        const w = startWorker();
+        const v = await w.request({ type: "init", podId, imageUrl: "/fixture/root.img", dataSize: sh.data.size }, (m) => m.type === "volumes" || m.type === "error");
+        return { w, v };
+      };
+      const resumed = async (podId) => {
+        const { w, v } = await open(podId);
+        const i = await w.request({ type: "fetch-boot-snapshot", url: "/fixture/boot-stop/", name: "boot", key: "sk" }, (m) => m.type === "boot-snapshot" || m.type === "error");
+        const mem = new SharedArrayBuffer(ramOffset + sh.ram.size);
+        const rm = await w.request({ type: "restore-memory", name: "boot", memory: mem, ramOffset, ramSize: sh.ram.size, meta: smeta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+        const bad = [v, i, rm].filter((x) => x.type === "error");
+        return { w, up: bad.length ? bad : i.fetchedBytes > 0 };
+      };
+      const ready = async (w) => (await w.request({ type: "boot-snapshot-ready", name: "boot", key: "sk" }, (m) => m.type === "boot-snapshot-ready")).ready;
+      const stopped = async (w) => {
+        await w.request({ type: "stop" }, (m) => m.type === "stopped");
+        w.w.terminate();
+      };
+      const a = await resumed("wanted-at-stop");
+      const aSaid = said(a.w);
+      t = performance.now();
+      const next = startWorker();
+      const nextVol = next.request({ type: "init", podId: "wanted-at-stop", imageUrl: "/fixture/root.img", dataSize: sh.data.size }, (m) => m.type === "volumes" || m.type === "error");
+      for (let i = 0; i < 100 && !(await navigator.locks.query()).pending?.some((l) => l.name === "webpod:pod:wanted-at-stop"); i++) await new Promise((res) => setTimeout(res, 20));
+      await stopped(a.w);
+      const nv = await nextVol;
+      const openMs = Math.round(performance.now() - t);
+      const nextReady = nv.type === "volumes" && (await ready(next));
+      await stopped(next);
+      const cut = a.w.logs.some((l) => /its RAM not all stored at stop/.test(l.text ?? ""));
+      check("a stop right after the resume from a boot snapshot, another FS Worker waiting for the pod's lock (a boot of it): the pod let go of within that wait, its RAM stored (the snapshot complete for that boot) or the store cut (not)",
+        a.up === true && aSaid.join() === "the boot snapshot's RAM" && nv.type === "volumes" && openMs < 3000 && nextReady === !cut,
+        { up: a.up, said: aSaid, next: nv.type === "error" ? nv : nv.type, openMs, nextReady, cut, logs: a.w.logs.map((l) => l.text ?? l.message).filter((x) => /boot snapshot/.test(x)) });
+      const b = await resumed("store-at-stop");
+      const bSaid = said(b.w);
+      await stopped(b.w);
+      const after = await open("store-at-stop");
+      const afterReady = after.v.type === "volumes" && (await ready(after.w));
+      await stopped(after.w);
+      check("... none waiting: it stores the RAM, saying so first (storing), and the snapshot is complete for the next boot",
+        b.up === true && bSaid.join() === "the boot snapshot's RAM" && afterReady, { up: b.up, said: bSaid, afterReady });
+      timings.storeAtStop = { openMs, cut };
+    }
     // A warm boot's RAM read chunk by chunk: once the pod is up, its pack is written (one file of its chunks), which
     // the next warm boot reads in one, to the same RAM.
     if (wsPersistent) {

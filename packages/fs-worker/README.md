@@ -120,10 +120,11 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 //          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage
                                          // (the SDK sends it on pagehide / hidden)
-{ type: "stop", quick?, done? } // -> { type: "stopped" }; quick: the page is going into the back/forward
-                                         // cache and spins on done (two Int32s: [0] 1 once the ring waits are settled,
-                                         // when the SDK may terminate this Worker; [1] 1 once stopped, 2 if that failed):
-                                         // the RAM of a boot snapshot it resumed from is not stored (DeviceWorker.stopNow)
+{ type: "stop", quick?, done? } // -> { type: "stopped" }; quick: the RAM of a boot snapshot it resumed from is not
+                                         // stored: a pod whose storage is deleted next, or the page going into the
+                                         // back/forward cache, which spins on done (two Int32s: [0] 1 once the ring waits
+                                         // are settled, when the SDK may terminate this Worker; [1] 1 once stopped, 2 if
+                                         // that failed; DeviceWorker.stopNow)
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths },
 ...{ class: "9p", id: <share>, msize, mountPoint }, { class: "9p", id: "webpod-trees", msize, trees: true }],
@@ -132,6 +133,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 { type: "workspace-held" } // a "shared" workspace taken over: this tab holds it, serves host sessions
 { type: "step", text } // init's step ("init: volumes",...): what a "no reply to init" names
+{ type: "storing", what } // at stop, as it stores a boot snapshot's RAM that is all in (the snapshot complete for
+                                         // the next boot): the SDK waits for stopped up to 20 s from then, not 2 s.
+                                         // Once another FS Worker waits for the pod's lock (a boot of the pod), 1 s
+                                         // more at most: then it stops storing and lets go of the pod
 { type: "storage-stalled", what, ms, advice } // a storage call pending long after init, below
 { type: "download", bytes } // all this Worker's fetches downloaded so far (image chunks, a boot
                                          // snapshot's import, manifests), at most every 250 ms while it

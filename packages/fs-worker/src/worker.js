@@ -575,6 +575,15 @@ function flushForHosts() {
   if (hosts.size) flushEvents(false);
 }
 
+/** How long a store at stop goes on once another FS Worker waits for the pod (it waits 3 s for the pod's lock). */
+const WANTED_STORE_MS = 1000;
+/** Whether another FS Worker waits for this pod's lock (volume.rs `lock_name`): a boot of the pod, here or in another tab. */
+async function podWanted() {
+  if (!podId || ephemeral) return false;
+  const q = await self.navigator?.locks?.query().catch(() => null);
+  return !!q?.pending?.some((l) => l.name === `webpod:pod:${podId}`);
+}
+
 /** What holds a pod's storage and does not answer, as the errors say it. */
 const FROZEN_HOLDER = "a page in the back/forward cache or a frozen tab may hold it (iOS Safari keeps a page it left so, with its pod, unless the page's SDK let go of it there); close that tab, or end the browser, then reload";
 
@@ -1721,10 +1730,31 @@ async function stop(quick, settled = () => {}) {
   await Promise.allSettled(pumps);
   settled();
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
-  // follows; the next import downloads what the store lacks). The host waits for it longer (storing).
-  if (ramResumed && !quick) {
-    post({ type: "storing", what: "the boot snapshot's RAM" });
-    await snapshots?.persistRam().then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
+  // follows; the next import downloads what the store lacks). The host waits longer for a store that completes the
+  // snapshot for the next boot (storing): not for a RAM not all in, whose next boot is cold anyway. Once another FS
+  // Worker waits for the pod (a boot of it, which waits 3 s for its lock), WANTED_STORE_MS more at most: then the store
+  // stops at its next few chunks and this one lets go, that boot cold as it would be without the store.
+  if (ramResumed && !quick && snapshots) {
+    if (!ramIncomplete) post({ type: "storing", what: "the boot snapshot's RAM" });
+    let cut;
+    const wanted = new Promise((r) => (cut = r));
+    let checked = -Infinity;
+    let since = null;
+    // (before each few chunks; once cut, the store waits for ever and this Worker ends)
+    const gate = async () => {
+      if (since === null && performance.now() - checked >= 200) {
+        checked = performance.now();
+        if (await podWanted()) since = performance.now();
+      }
+      if (since === null || performance.now() - since < WANTED_STORE_MS) return;
+      cut();
+      return new Promise(() => {});
+    };
+    const persisted = snapshots.persistRam(gate).then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
+    if (!(await Promise.race([persisted.then(() => true), wanted.then(() => false)]))) {
+      snapshots.discardUnpersisted();
+      log("info", "boot snapshot: its RAM not all stored at stop (another boot of the pod waits for its storage): that boot is cold");
+    }
   } else snapshots?.discardUnpersisted();
   flushEvents();
   for (const h of hosts.values()) h?.events?.close();

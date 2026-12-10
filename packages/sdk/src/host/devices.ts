@@ -62,6 +62,8 @@ export class DeviceWorker {
   #memory: SharedArrayBuffer | undefined;
   /** While `stop` waits: what extends its grace when the Worker says it is storing. */
   #storing: (() => void) | undefined;
+  /** While `stop` waits for what the Worker stores (its ring waits are settled by then): ends that wait (stopNow). */
+  #cutStore: (() => void) | undefined;
 
   constructor(
     readonly url: string,
@@ -192,9 +194,12 @@ export class DeviceWorker {
 
   #stopping: Promise<void> | undefined;
 
-  /** Asks the Worker to stop (it may flush), then terminates it. Idempotent. */
-  stop(graceMs = 2000): Promise<void> {
-    this.#stopping ??= this.#stop(graceMs);
+  /**
+   * Asks the Worker to stop (it may flush), then terminates it. Idempotent. `quick`: it leaves undone what can wait
+   * (the FS Worker: storing a boot snapshot's RAM, for a pod whose storage is deleted next).
+   */
+  stop(graceMs = 2000, options: { quick?: boolean } = {}): Promise<void> {
+    this.#stopping ??= this.#stop(graceMs, options.quick === true);
     return this.#stopping;
   }
 
@@ -205,8 +210,14 @@ export class DeviceWorker {
    * at most, then stopped, `graceMs` more at most. It is terminated then, which lets go of its locks and handles where
    * it could not get there itself (WebKit does part of a Worker's storage and Web Locks on the page's thread, which
    * spins), but not before its ring waits are settled: one pending hung iOS 26's `terminate()`. True once terminated.
+   * A `stop` that waits for what the Worker stores (`storing`, its ring waits settled) ends at once, that store cut.
    */
   stopNow(ms = 1000, graceMs = 150): boolean {
+    if (this.#cutStore) {
+      this.#terminate();
+      this.#cutStore();
+      return true;
+    }
     if (this.#stopping || this.#error) return true;
     const word = new Int32Array(new SharedArrayBuffer(8));
     this.post({ type: "stop", quick: true, done: word.buffer });
@@ -236,20 +247,21 @@ export class DeviceWorker {
     this.#downloads.clear();
   }
 
-  async #stop(graceMs: number): Promise<void> {
+  async #stop(graceMs: number, quick: boolean): Promise<void> {
     if (!this.#error) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const grace = new Promise<void>((r) => {
         timer = setTimeout(r, graceMs);
-        // (storing what the next boot needs: until STORE_GRACE_MS from then)
+        // (storing what the next boot needs: until STORE_GRACE_MS from then, or stopNow)
         this.#storing = () => {
           clearTimeout(timer);
           timer = setTimeout(r, Math.max(graceMs, STORE_GRACE_MS));
+          this.#cutStore = r;
         };
       });
-      await Promise.race([this.request({ type: "stop" }, (m) => m.type === "stopped").catch(() => {}), grace]);
+      await Promise.race([this.request({ type: "stop", ...(quick ? { quick: true } : {}) }, (m) => m.type === "stopped").catch(() => {}), grace]);
       clearTimeout(timer);
-      this.#storing = undefined;
+      this.#storing = this.#cutStore = undefined;
     }
     this.#terminate();
     // What it had not answered fails now, not at its timeout.
@@ -652,7 +664,8 @@ export interface FsWorkerAttachment {
    * detached its pumps end (detach-engine), and another engine may attach them again. `release` stops it.
    */
   hold(): void;
-  release(): Promise<void>;
+  /** `store: false`: what it stores at stop for the pod's next boot (a boot snapshot's RAM) is not, its storage deleted next. */
+  release(options?: { store?: boolean }): Promise<void>;
 }
 
 /**
@@ -708,10 +721,11 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   let stopping: Promise<void> | undefined;
   let held = false;
   let engineDetach: Promise<void> | undefined;
+  const stop = (quick = false) => (stopping ??= worker.stop(undefined, { quick }));
   const detachVolume = (key: string) => () => {
     const had = live.delete(key);
     if (live.size > 0) return stopping ?? Promise.resolve();
-    if (!held) return (stopping ??= worker.stop());
+    if (!held) return stop();
     if (!had) return engineDetach ?? Promise.resolve();
     engineDetach = worker.request({ type: "detach-engine" }, (m) => m.type === "engine-detached").then(() => {}, () => {});
     return engineDetach;
@@ -852,9 +866,9 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     hold() {
       held = true;
     },
-    release() {
+    release(options) {
       held = false;
-      return (stopping ??= worker.stop());
+      return stop(options?.store === false);
     },
     snapshots: {
       take: async (name, meta = {}) => (await worker.request({ type: "snapshot", name, meta }, (m) => m.type === "snapshot")).info as SnapshotInfo,

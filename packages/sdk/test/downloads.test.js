@@ -73,6 +73,53 @@ test("DeviceWorker: stop waits longer for a Worker that says it is storing (a bo
   assert.equal(w.fake().terminated, true);
 });
 
+test("DeviceWorker.stopNow: a stop that waits for what the Worker stores ends at once, the Worker terminated; its own bounds stay", async () => {
+  // A Worker that stores at stop and has not stopped when the page goes into the back/forward cache.
+  let fake;
+  const dw = new DeviceWorker("fake", {
+    createWorker: () => (fake = {
+      onmessage: null, onerror: null, terminated: false, posted: [],
+      terminate() { this.terminated = true; },
+      postMessage(m) {
+        this.posted.push(m);
+        if (m.type === "stop" && !m.quick) this.onmessage({ data: { type: "storing", what: "the boot snapshot's RAM" } });
+      },
+    }),
+    onLog: () => {},
+  });
+  let ended = false;
+  const stopping = dw.stop(100).then(() => (ended = true));
+  await sleep(300);
+  assert.equal(fake.terminated, false, "past its grace: it waits for the store");
+  const t0 = performance.now();
+  assert.equal(dw.stopNow(), true);
+  assert.ok(performance.now() - t0 < 50, "at once");
+  assert.equal(fake.terminated, true);
+  assert.deepEqual(fake.posted.map((m) => m.type), ["stop"], "no other stop");
+  await stopping;
+  assert.equal(ended, true);
+  await assert.rejects(dw.request({ type: "snapshots" }, () => true), (e) => e.code === "DISPOSED");
+  // stopNow's own quick stop: its ring waits settled at once, its stopped never: its grace (150 ms), whatever it says.
+  let q;
+  const quick = new DeviceWorker("fake", {
+    createWorker: () => (q = {
+      onmessage: null, onerror: null, terminated: false,
+      terminate() { this.terminated = true; },
+      postMessage(m) {
+        if (m.type !== "stop") return;
+        Atomics.store(new Int32Array(m.done), 0, 1);
+        this.onmessage({ data: { type: "storing", what: "the boot snapshot's RAM" } });
+      },
+    }),
+    onLog: () => {},
+  });
+  const t1 = performance.now();
+  assert.equal(quick.stopNow(), true);
+  const took = performance.now() - t1;
+  assert.ok(took >= 140 && took < 400, `its grace only (${Math.round(took)} ms)`);
+  assert.equal(q.terminated, true);
+});
+
 test("DeviceWorker: a download request waits while the Worker's downloads make progress, fails once they make none", async () => {
   const { dw, fake, download } = fakeWorker();
   download(1e6); // before the request: not counted in its error
