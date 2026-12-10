@@ -26,7 +26,7 @@ Published next to the engine build; URLs relative to the manifest:
   "assets": { "wasm": "qemu-system-x86_64.wasm", "kernel": "bzImage", "initrd": "initramfs.cpio.zst" } }
 ```
 
-The host resolves `assets` to absolute URLs and passes them through untouched. Optional `build` and `kernel` objects identify the engine build and guest kernel; memory snapshots are bound to them. Optional `features` lists what the engine does beyond this protocol: `lazy-ram`, a guest resumed from a memory snapshot runs before all of its RAM is in ([snapshot.md](snapshot.md), "Lazy RAM restore"; QEMU-Wasm's from 0.5). The QEMU-Wasm build emits a flat asset map instead (`{ js, wasm, worker, data, dataLoader, qemuArgs, build, kernel }`), which the host normalizes to the form above with `engine-worker.js` as the Worker. `qemuArgs` names a module exporting `buildArgs(boot)`, which turns the boot message into QEMU arguments.
+The host resolves `assets` to absolute URLs and passes them through untouched. Optional `build` and `kernel` objects identify the engine build and guest kernel; memory snapshots are bound to them. Optional `features` lists what the engine does beyond this protocol: `lazy-ram`, a guest resumed from a memory snapshot runs before all of its RAM is in ([snapshot.md](snapshot.md), "Lazy RAM restore"; QEMU-Wasm's from 0.5). The QEMU-Wasm build emits a flat asset map instead (`{ js, wasm, worker, data, dataLoader, romsData, romsDataLoader, qemuArgs, build, kernel }`), which the host normalizes to the form above with `engine-worker.js` as the Worker. `data` is the guest package (firmware, option ROMs, kernel, initramfs), `romsData` (from 0.5) the firmware and option ROMs alone (340 KB, 121 KB gzipped, against 22.2 MB and 5.8 MB): an incoming boot runs no kernel, and the engine Worker gives such a boot only the ROMs where it has them (`buildArgs`'s `resumeOnly`: the PVH option ROM given as `-option-rom`, so the machine's RAM blocks are the same; snapshot.md §5). `qemuArgs` names a module exporting `buildArgs(boot)`, which turns the boot message into QEMU arguments.
 
 ## 3. Messages
 
@@ -47,10 +47,15 @@ Host -> engine:
                                         // Worker cannot always tell (an iPad asking for desktop
                                         // pages has a Mac's user agent). QEMU-Wasm: WebKit keeps
                                         // 1000 JIT modules instead of 3000
-{ type: "prepare", assets, memory?, tbSize? } // optional, before boot: initialise the runtime
+{ type: "prepare", assets, memory?, tbSize?, guest? } // optional, before boot: initialise the runtime
                                         // (compile, instantiate, guest package, threads); boot may
                                         // follow at once and then only runs main. Engines without it
-                                        // ignore the message. SDK: sent while the FS Worker opens
+                                        // ignore the message. SDK: sent while the FS Worker opens.
+                                        // guest: "later": the boot may resume a snapshot (SDK: a boot
+                                        // snapshot was chosen, or a memory snapshot given), which its
+                                        // message says (incoming). QEMU-Wasm then compiles the wasm and
+                                        // fetches the ROMs only; an incoming boot instantiates with them,
+                                        // any other one fetches the whole package first
 { type: "stop" } // engine answers "exit"; host terminates after a grace period
 { type: "fs", id, op: "read" | "write" | "unlink", path, data? } // engine's emscripten FS (state files)
 
