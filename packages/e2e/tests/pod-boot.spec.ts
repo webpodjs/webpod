@@ -111,10 +111,13 @@ for (const m of MODES) {
   // First visit from the image's published boot snapshot (engine.bootSnapshot): needs <image>/boot/,
   // e.g. webpod-build snapshot <staged images/base> --engine <engine dist> --data 256 (the fixture's
   // data disk; its NIC and /workspace share are the default device table's). The first boot of the
-  // pod resumes from it on the snapshot's machine (1 GiB from boot.json); the second boots cold on it.
-  test('Pod.boot with a published boot snapshot: warm first boot, cold later boots' + m.title, async ({ page, browserName, request }) => {
+  // pod resumes from it on the snapshot's machine (1 GiB from boot.json); the second resumes it too on the
+  // pod's own disk (a snapshot taken before the data disk, boot.json point "pre-root"), or boots cold (older).
+  test('Pod.boot with a published boot snapshot: warm first boot, later boots warm (pre-root) or cold' + m.title, async ({ page, browserName, request }) => {
     test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-    test.skip(!(await request.get('/images/base/boot/boot.json')).ok(), 'no boot snapshot staged under images/base/boot/');
+    const snap = await request.get('/images/base/boot/boot.json');
+    test.skip(!snap.ok(), 'no boot snapshot staged under images/base/boot/');
+    const preRoot = (await snap.json()).point === 'pre-root';
     test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
     test.setTimeout(300_000);
     const pod = `e2e-boot-${browserName}-${Date.now()}`;
@@ -132,7 +135,7 @@ for (const m of MODES) {
     expect(first.bootedFrom).toBe('snapshot');
     expect(first.wrote).toBe('survives reboot');
     const second = await boot(2);
-    expect(second.bootedFrom).toBe('cold');
+    expect(second.bootedFrom).toBe(preRoot ? 'snapshot' : 'cold');
     expect(second.persisted).toBe('survives reboot');
   });
 

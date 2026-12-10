@@ -38,21 +38,19 @@ writeFileSync(join(fixture, "root.img.prefetch.json"), JSON.stringify({ manifest
 // Optional: a real guest RAM image (e.g. from bench/snapshot/native_route_c.py) for memory
 // snapshot timings.
 if (process.env.RAM_IMAGE) writeFileSync(join(fixture, "ram.img"), readFileSync(process.env.RAM_IMAGE));
-// A published boot snapshot directory (webpod-build snapshot <image>/boot), or else a small one made
-// here the same way: 16 MiB of RAM, an 8 MiB data disk (an ext4 superblock's magic), their manifests
-// and packs, a device state, boot.json (with each volume's chunkSize, for the test page).
-if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
-else {
-  const boot = join(fixture, "boot");
+// A small boot snapshot made here as webpod-build snapshot makes one: 16 MiB of RAM, an 8 MiB data disk (an ext4
+// superblock's magic), their manifests and packs, a device state, boot.json (with each volume's chunkSize, for the
+// test page). seed shifts its bytes: another seed's chunks are others.
+function makeBoot(boot, seed) {
   mkdirSync(boot);
   const ram = Buffer.alloc(16 << 20);
-  for (let i = 0; i < 2 << 20; i++) ram[i] = (i * 2246822519) >>> 25;
-  for (let i = 4 << 20; i < 5 << 20; i++) ram[i] = text[i % text.length];
+  for (let i = 0; i < 2 << 20; i++) ram[i] = ((i + seed) * 2246822519) >>> 25;
+  for (let i = 4 << 20; i < 5 << 20; i++) ram[i] = text[(i + seed) % text.length];
   const data = Buffer.alloc(8 << 20);
-  for (let i = 0; i < 1 << 20; i++) data[i] = (i * 3266489917) >>> 26;
+  for (let i = 0; i < 1 << 20; i++) data[i] = ((i + seed) * 3266489917) >>> 26;
   data[1080] = 0x53;
   data[1081] = 0xef;
-  const devstate = Buffer.from(Array.from({ length: 50000 }, (_, i) => (i * 40503) >>> 8));
+  const devstate = Buffer.from(Array.from({ length: 50000 }, (_, i) => ((i + seed) * 40503) >>> 8));
   const vols = { ram: [ram, 65536], data: [data, 262144] };
   const hdr = { binding: { cmdline: "console=hvc0", cpu: "qemu64", cpus: "1", devices: "e2e", engine: "e2e", image: "0".repeat(64), kernel: "e2e", machine: "pc", ram: String(ram.length) } };
   for (const [name, [blob, chunkSize]] of Object.entries(vols)) {
@@ -66,6 +64,11 @@ else {
   hdr.devstate = { file: "devstate.bin", sha256: createHash("sha256").update(devstate).digest("hex"), size: devstate.length };
   writeFileSync(join(boot, "boot.json"), JSON.stringify(hdr));
 }
+// A published boot snapshot directory (webpod-build snapshot <image>/boot), or else a small one made here. Another
+// small one for the background fetch's check (boot-bg: nothing of it in the store before it).
+if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
+else makeBoot(join(fixture, "boot"), 0);
+makeBoot(join(fixture, "boot-bg"), 1);
 // A boot snapshot for a lazy RAM restore (boot.json's ram.hot): 4 MiB of RAM in 64 chunks of 64 KiB, some zero, one
 // repeated. lazy-slow/ serves its RAM pack's ranges after LAZY_DELAY_MS, lazy-fail/ fails them (all but its index).
 {

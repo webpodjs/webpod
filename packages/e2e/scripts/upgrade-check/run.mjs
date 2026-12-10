@@ -32,10 +32,14 @@ const imageId = (d, n) => (existsSync(join(d, `images/${n}/boot/boot.json`)) ? j
 const SAME_ENGINE = engineId(REL.old) === engineId(REL.new);
 const SAME_IMAGE = { base: imageId(REL.old, "base") === imageId(REL.new, "base"), "node-fast": imageId(REL.old, "node-fast") === imageId(REL.new, "node-fast") };
 const NODE_FAST = existsSync(join(REL.old, "images/node-fast/root.erofs")) && existsSync(join(REL.new, "images/node-fast/root.erofs"));
+// A boot snapshot taken before the data disk (boot.json point "pre-root", 0.5 on) resumes on a pod's later boots too,
+// on its own disk; an older one on its first boot only.
+const preRoot = (d, n) => existsSync(join(d, `images/${n}/boot/boot.json`)) && json(join(d, `images/${n}/boot/boot.json`)).point === "pre-root";
+const LATER = Object.fromEntries(Object.entries(REL).map(([r, d]) => [r, Object.fromEntries(["base", "node-fast"].map((n) => [n, preRoot(d, n) ? "snapshot" : "cold"]))]));
 // Whether the old release reads packs (0.3.1 on: its FS Worker knows init.workspace.packs): a pod the new one packed
 // opens there; one before refuses it (the guard, EIO). The new one packs by default in Safari, iOS and Firefox.
 const OLD_READS_PACKS = readFileSync(join(REL.old, "fs-worker/worker.js"), "utf8").includes("packsMode");
-console.log(`old ${REL.old}, new ${REL.new}: same engine ${SAME_ENGINE}, same base image ${SAME_IMAGE.base}, node-fast ${NODE_FAST ? "same image " + SAME_IMAGE["node-fast"] : "not staged in both"}, the old release reads packs ${OLD_READS_PACKS}`);
+console.log(`old ${REL.old}, new ${REL.new}: same engine ${SAME_ENGINE}, same base image ${SAME_IMAGE.base}, node-fast ${NODE_FAST ? "same image " + SAME_IMAGE["node-fast"] : "not staged in both"}, the old release reads packs ${OLD_READS_PACKS}, later boots from the boot snapshots: ${JSON.stringify(LATER)}`);
 
 async function serve() {
   const prefixes = {};
@@ -97,8 +101,8 @@ async function phase(label, ctx, b, rec, ephemeral) {
     await check("e: dispose", () => dispose(page), is("ok"));
     return;
   }
-  // b: the base image's boot snapshot (a pod's first boot only)
-  await check("b: boot", () => boot(page, { rel, pod: "b", boot: true, net: true }), booted(label === "A" ? "snapshot" : "cold"));
+  // b: the base image's boot snapshot (a pod's first boot; its later ones with a pre-root snapshot)
+  await check("b: boot", () => boot(page, { rel, pod: "b", boot: true, net: true }), booted(label === "A" ? "snapshot" : LATER[rel].base));
   if (label === "A") await check("b: write", () => sh(page, "echo b-A > /root/b.txt && echo bws-A > /workspace/b.txt && sync && echo ok"), is("ok\n"));
   await check("b: read", () => sh(page, "cat /root/b.txt /workspace/b.txt"), is("b-A\nbws-A\n"));
   await check("b: dispose", () => dispose(page), is("ok"));
@@ -142,14 +146,14 @@ async function phase(label, ctx, b, rec, ephemeral) {
     await check(`s: restore s1 (old's disk snapshot; ${sameImg ? "restores" : "refused"})`, async () => { const x = await boot(page, { rel, pod: "s", restore: "s1" }); return { error: x.error, read: x.error ? null : await sh(page, "cat /root/s.txt /workspace/s.txt") }; }, restored("s-A\nws-A\n", sameImg));
     await check("s: dispose", () => dispose(page), is("ok"));
     // u2: a pod the new release made, from its boot snapshot
-    await check("u2: boot", () => boot(page, { rel, pod: "u2", boot: true, net: true }), booted(label === "B" ? "snapshot" : "cold"));
+    await check("u2: boot", () => boot(page, { rel, pod: "u2", boot: true, net: true }), booted(label === "B" ? "snapshot" : LATER[rel].base));
     if (label === "B") await check("u2: write", () => sh(page, "echo u2-B > /root/u2.txt && echo u2ws-B > /workspace/u2.txt && sync && echo ok"), is("ok\n"));
     await check("u2: read", () => sh(page, "cat /root/u2.txt /workspace/u2.txt"), is("u2-B\nu2ws-B\n"));
     await check("u2: dispose", () => dispose(page), is("ok"));
   }
   if (NODE_FAST) {
     // nf: node-fast, host mode (its host shares), as webpodexec.top's fast mode
-    await check("nf: boot", () => boot(page, { rel, pod: "nf", image: "node-fast", boot: true, host: true, net: true }), booted(label === "A" ? "snapshot" : "cold"));
+    await check("nf: boot", () => boot(page, { rel, pod: "nf", image: "node-fast", boot: true, host: true, net: true }), booted(label === "A" ? "snapshot" : LATER[rel]["node-fast"]));
     if (label === "A") await check("nf: writes", () => sh(page, "mkdir -p /var/lib/upg /root/.cache/webpod && echo nf-A > /workspace/nf.txt && echo nfd-A > /var/lib/upg/nf.txt && echo nfh-A > /root/nf.txt && printf '{\"guest\":[\"upgrade-check/bin/x.js\"]}\\n' > /root/.cache/webpod/host-exec-fallback.json && sync && echo ok"), is("ok\n"));
     // (B's nfd-B is gone in C when B's restore of nfs1 restored: the same node-fast image in both)
     await check("nf: files", () => sh(page, "cat /workspace/nf.txt /var/lib/upg/nf.txt /root/nf.txt /root/.cache/webpod/host-exec-fallback.json; cat /var/lib/upg/nf2.txt 2>/dev/null || echo no-nf2"), is(`nf-A\nnfd-A\nnfh-A\n{"guest":["upgrade-check/bin/x.js"]}\n${label === "C" && !SAME_IMAGE["node-fast"] ? "nfd-B" : "no-nf2"}\n`));
@@ -162,7 +166,7 @@ async function phase(label, ctx, b, rec, ephemeral) {
       await check("nf: dispose 2", () => dispose(page), is("ok"));
     }
     if (label !== "A") {
-      await check("nf2: boot", () => boot(page, { rel, pod: "nf2", image: "node-fast", boot: true, host: true, net: true }), booted(label === "B" ? "snapshot" : "cold"));
+      await check("nf2: boot", () => boot(page, { rel, pod: "nf2", image: "node-fast", boot: true, host: true, net: true }), booted(label === "B" ? "snapshot" : LATER[rel]["node-fast"]));
       if (label === "B") await check("nf2: write", () => sh(page, "echo nf2-B > /root/nf2.txt && sync && echo ok"), is("ok\n"));
       await check("nf2: read", () => sh(page, "cat /root/nf2.txt"), is("nf2-B\n"));
       await check("nf2: dispose", () => dispose(page), is("ok"));

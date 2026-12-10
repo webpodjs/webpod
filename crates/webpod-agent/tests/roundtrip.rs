@@ -1517,6 +1517,26 @@ fn bad_frames_are_skipped() {
     assert_eq!(run.status, Some(ExitStatus::Code(0)));
 }
 
+/// The host's go for the initramfs' hold that came after the hold stopped waiting is the first input of the boot's
+/// first agent: dropped, and the session goes on.
+#[test]
+fn a_late_go_for_the_initramfs_is_dropped() {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_webpod-agent"));
+    cmd.arg("--stdio");
+    let mut host = Host::start_unanswered(cmd);
+    host.tx
+        .write_all(b"go 1765000000000 00112233445566778899aabbccddeeff\n")
+        .unwrap();
+    host.send(HostMsg::Rejoin {
+        version: PROTOCOL_VERSION,
+        session: host.session,
+    });
+    let r = host.run("sh", &["-c", "echo ok"], |_| {});
+    assert_eq!(text(&r.stdout), "ok\n");
+    assert_eq!(r.status, Some(ExitStatus::Code(0)));
+}
+
 /// A process running in the guest (a zombie is not).
 fn running(pid: u32) -> bool {
     stat(pid).is_some_and(|s| s.1 != 'Z')

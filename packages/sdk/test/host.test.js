@@ -894,6 +894,91 @@ test("a boot snapshot's RAM restored lazily by an engine with lazy-ram: its end 
   }
 });
 
+test("a pre-root boot snapshot (taken at the initramfs' hold): later boots resume it with their own data disk, its go once it holds", { skip }, async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { createServer } = await import("node:http");
+  const snapDir = mkdtempSync("/tmp/webpod-pre-root-");
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  // An engine whose initramfs holds for the host's go.
+  const holdManifest = { ...manifest, features: ["hold"] };
+  const held = (extra = {}, data = {}) => engine({ loadManifest: async () => holdManifest, createWorker: nodeWorker({ hold: true, ...data }), onLog, ...extra });
+  const fsFactory = (data) => () => fsWorker("mock-fs-worker.mjs", { podId: "p9" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, ...data }), onLog });
+  const gone = () => logs.filter((l) => l.startsWith("mock engine: hold "));
+  // A cold boot: go once pre-root is on the console (none before: the engine would not pass it), with the clock and
+  // entropy. Then the "published" snapshot: a memory snapshot of it, standing in for one taken at the hold.
+  const source = await Pod.boot({ memory: "256MiB", engine: held({ fs: fsFactory({}) }) });
+  assert.equal(source.backend.bootedFrom, "cold");
+  assert.deepEqual(gone(), ["mock engine: hold go clock=now entropy=64"], JSON.stringify(logs));
+  assert.ok(!logs.includes("mock engine: agent port written before the hold"), JSON.stringify(logs));
+  await source.backend.snapshotMemory("published");
+  const kernelCmdline = source.backend.host.boot.kernelCmdline;
+  await source.dispose();
+  const server = createServer((req, res) => {
+    if (req.url !== "/img/boot/boot.json") return res.writeHead(404).end();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ kind: "boot", point: "pre-root", data: { size: 2 ** 31 }, boot: { memory: "256M", cpus: 1, kernelCmdline } }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const bootSnapshot = `http://127.0.0.1:${server.address().port}/img/boot`;
+  try {
+    // First boot: resumed with the snapshot's data disk; the resumed initramfs gets its go (no Resume: its agent is
+    // not running yet).
+    logs.length = 0;
+    let pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: true, bootFrom: "published" }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(logs.includes("fs restore boot"), JSON.stringify(logs));
+    assert.deepEqual(gone(), ["mock engine: hold go clock=now entropy=64"], JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["fresh"])).stdout, "fresh\n");
+    await pod.dispose();
+    // A later boot whose store lacks the snapshot (its import would download it all): cold, and the snapshot fetched
+    // in the background for the next boot.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false, bootFrom: "published" }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.includes(`boot snapshot ${bootSnapshot}/: not in this pod's store yet; cold boot, and the snapshot fetched for the next one`), JSON.stringify(logs));
+    assert.ok(pod.backend.timeline.some((e) => e.event === "boot snapshot not in the store, cold boot"));
+    for (let i = 0; i < 100 && !logs.some((l) => l.includes("fetched for the next boot")); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(logs.includes(`fs fetch-boot-snapshot ${bootSnapshot}/ as boot background`) && logs.includes(`boot snapshot ${bootSnapshot}/: fetched for the next boot (1.2 MB)`), JSON.stringify(logs));
+    assert.ok(!logs.includes("fs restore boot"), JSON.stringify(logs));
+    await pod.dispose();
+    // The next one resumes it from the store, with its own data disk: no import, no restore.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(!logs.some((l) => l.startsWith("fs fetch-boot-snapshot")) && !logs.includes("fs restore boot"), JSON.stringify(logs));
+    assert.ok(pod.backend.timeline.some((e) => e.event === "boot snapshot in the store"));
+    assert.deepEqual(gone(), ["mock engine: hold go clock=now entropy=64"], JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["returning"])).stdout, "returning\n");
+    await pod.dispose();
+    // bootSnapshotResume "always": the data disk the snapshot's again.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false, bootFrom: "published" }), bootSnapshot, bootSnapshotResume: "always" }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(logs.includes("fs restore boot"), JSON.stringify(logs));
+    await pod.dispose();
+    // A data disk of another size: cold, said, and on the timeline; nothing fetched (it would not resume either).
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false, bootFrom: "published", dataSize: 2 ** 30 }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.includes("boot snapshot: the pod's data disk has 1073741824 bytes, the snapshot's 2147483648 (webpod-build snapshot --data): booting cold"), JSON.stringify(logs));
+    assert.ok(pod.backend.timeline.some((e) => e.event === "boot snapshot: another data disk size, cold boot"));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(!logs.some((l) => l.startsWith("fs fetch-boot-snapshot")), JSON.stringify(logs));
+    assert.deepEqual(gone(), ["mock engine: hold go clock=now entropy=64"], JSON.stringify(logs));
+    await pod.dispose();
+    // A go that comes after the hold gave up reaches the agent, which drops it (or none goes: the agent said hello).
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({}) }, { holdMs: 0 }) });
+    assert.ok(logs.includes("mock engine: hold gave up"), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["late"])).stdout, "late\n");
+    await pod.dispose();
+  } finally {
+    server.close();
+    rmSync(snapDir, { recursive: true, force: true });
+  }
+});
+
 test("an image's boot snapshot variants: the first by default, the one of the app's memory, the least memory on a constrained device", { skip }, async () => {
   const { createServer } = await import("node:http");
   const server = createServer((req, res) => {

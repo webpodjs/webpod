@@ -23,7 +23,8 @@ export interface EngineManifest {
   kernel?: Record<string, unknown> | string;
   /**
    * What the engine does beyond the protocol. `lazy-ram`: a guest resumed from a memory snapshot may run before all
-   * of its RAM is in (its RAM announced with `lazy`, docs/design/snapshot.md "Lazy RAM restore").
+   * of its RAM is in (its RAM announced with `lazy`, docs/design/snapshot.md "Lazy RAM restore"). `hold`: its
+   * initramfs holds before the data disk for a go line on the agent's port (docs/design/agent-protocol.md).
    */
   features?: string[];
 }

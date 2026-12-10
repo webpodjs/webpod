@@ -2,13 +2,16 @@ import { test, expect } from './fixtures';
 
 // The image's boot snapshot as `webpod-build snapshot` makes it by default (2 GiB data disk, a NIC, the image's
 // host shares, as fixtures/boot-timing boots): a pod's first visit resumes from it (the engine starts while it is
-// imported), its next boot is cold.
-test('first visit resumes from the boot snapshot, the next boot is cold', async ({ page, browserName, request }) => {
+// imported), and so does its next boot, on its own data disk, when the snapshot was taken before the data disk
+// (boot.json point "pre-root"); with an older one the next boot is cold.
+test('first visit resumes from the boot snapshot, the next boot too (pre-root) or cold', async ({ page, browserName, request }) => {
   test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS (scripts/stage-pod.sh)');
-  test.skip(!(await request.get('/images/base/boot/boot.json')).ok(), 'no boot snapshot staged under images/base/boot/');
+  const boot = await request.get('/images/base/boot/boot.json');
+  test.skip(!boot.ok(), 'no boot snapshot staged under images/base/boot/');
   test.setTimeout(300_000);
+  const preRoot = (await boot.json()).point === 'pre-root';
   const pod = `boot-${browserName}-${Date.now()}`;
-  for (const want of ['snapshot', 'cold']) {
+  for (const want of ['snapshot', preRoot ? 'snapshot' : 'cold']) {
     await page.goto(`/boot-timing/index.html?pod=${pod}&boot=1`);
     const r = await page.evaluate(() => (window as any).__timing);
     expect(r.ok, r.error).toBe(true);
@@ -16,6 +19,24 @@ test('first visit resumes from the boot snapshot, the next boot is cold', async 
     expect(r.echo).toBe('up\n');
     console.log(browserName, want, JSON.stringify(r.t), JSON.stringify(r.timeline.map((e: { at: number; event: string }) => e.event + '@' + e.at)));
   }
+});
+
+// A pre-root boot snapshot's guest has probed its data disk: a pod whose disk has another size boots cold, and says why.
+test('a data disk of another size than the boot snapshot\'s boots cold, and says why', async ({ page, browserName, request }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS (scripts/stage-pod.sh)');
+  const boot = await request.get('/images/base/boot/boot.json');
+  test.skip(!boot.ok(), 'no boot snapshot staged under images/base/boot/');
+  const snap = await boot.json();
+  test.skip(snap.point !== 'pre-root', 'the staged boot snapshot was taken with the data disk mounted');
+  test.setTimeout(300_000);
+  const size = snap.data.size / 2;
+  await page.goto(`/boot-timing/index.html?pod=boot-size-${browserName}-${Date.now()}&boot=1&data=${size}`);
+  const r = await page.evaluate(() => (window as any).__timing);
+  expect(r.ok, r.error).toBe(true);
+  expect(r.bootedFrom).toBe('cold');
+  expect(r.t.log ?? [], JSON.stringify(r.t.log)).toContain(`boot snapshot: the pod's data disk has ${size} bytes, the snapshot's ${snap.data.size} (webpod-build snapshot --data): booting cold`);
+  expect(r.timeline.map((e: { event: string }) => e.event)).toContain('boot snapshot: another data disk size, cold boot');
+  expect(r.echo).toBe('up\n');
 });
 
 // engine.bootSnapshotResume "always": every boot of the pod resumes from the boot snapshot, the next one too.

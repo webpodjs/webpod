@@ -51,6 +51,11 @@ export interface AgentBackendOptions {
    * it is scanned for the agent's hello, requested with one Resume.
    */
   resume?: boolean;
+  /**
+   * Bytes for the guest's initramfs on the agent's port, before the agent runs (the go of its hold,
+   * engines/qemu-wasm/guest/init): written once it resolves, unless the agent said hello first (it went on without them).
+   */
+  preface?: Promise<Uint8Array>;
   /** Milliseconds to wait for the agent's hello (visible time: a hidden page pauses it). Default 30000. */
   helloTimeoutMs?: number;
   /**
@@ -853,6 +858,13 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   // make the agent drop processes the new session already started. (An agent that restarts its
   // session on its own says hello anyway.)
   if (options.resume) void send({ type: "resume" }).catch(() => {});
+  void options.preface
+    ?.then((bytes) => {
+      if (greeted || closed !== undefined) return;
+      writes = writes.then(() => writer.write(bytes));
+      return writes;
+    })
+    .catch(() => {});
   const helloDeadline = helloWait(options.helloTimeoutMs ?? 30000, options.helloDownloads);
   const agent = await Promise.race([hello.promise, helloDeadline.promise]).finally(helloDeadline.cancel);
   await answer(agent);

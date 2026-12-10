@@ -64,7 +64,7 @@ await bootPod({
 });
 ```
 
-文件通过清单按内容寻址：可以永久缓存它们，新镜像发布到新的路径下。启动快照（`webpod-build snapshot`，`docs/design/snapshot.md`）放在镜像旁边的 `boot/` 中，使用同样的 CORS 头：`boot.json`、`devstate.bin`，以及 `ram.img` / `data.img` 的 `.wpim` 和 `.wpz`（原始文件是稀疏文件，只作后备）。其他 guest 内存的变体放在它旁边（`boot-384m/`：`webpod-build snapshot --ram 384` 写出的是 `boot/`，再把它移到那里，webpod-images 的 `build.sh` 对镜像的 `boot-variants` 就是这样做的）：把它们都传入（`boot: [".../boot/", ".../boot-384m/"]`），SDK 会选与 `memory` 相同的那个，未给出时在手机或平板上选内存最小的那个。它们与引擎构建绑定：每个新引擎都要重新制作，并将其 URL 与镜像的一起传入（`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`）。如果镜像的 `build.json` 中有 `shares`（`node-fast`：`["webpod-home", "webpod-tmp"]`，即宿主进程的 `$HOME` 和 `/tmp`），它的启动快照是带着这些 9P 设备制作的：要把它们交给它的 FS Worker（`init.shares`；`bootPod` 会这样做），否则快照无法恢复（SDK 会在日志中说明），pod 将冷启动。
+文件通过清单按内容寻址：可以永久缓存它们，新镜像发布到新的路径下。启动快照（`webpod-build snapshot`，`docs/design/snapshot.md`）放在镜像旁边的 `boot/` 中，使用同样的 CORS 头：`boot.json`、`devstate.bin`，以及 `ram.img` / `data.img` 的 `.wpim` 和 `.wpz`（原始文件是稀疏文件，只作后备）。其他 guest 内存的变体放在它旁边（`boot-384m/`：`webpod-build snapshot --ram 384` 写出的是 `boot/`，再把它移到那里，webpod-images 的 `build.sh` 对镜像的 `boot-variants` 就是这样做的）：把它们都传入（`boot: [".../boot/", ".../boot-384m/"]`），SDK 会选与 `memory` 相同的那个，未给出时在手机或平板上选内存最小的那个。它们与引擎构建绑定：每个新引擎都要重新制作，并将其 URL 与镜像的一起传入（`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`）。pod 每次启动都会从它恢复（0.5 的快照在挂载 pod 的数据盘之前拍摄）：首次启动使用快照的数据盘，之后的启动使用 pod 自己的数据盘，其大小必须与快照的相同（`webpod-build snapshot --data`，默认 2 GiB，与 `bootPod` 的 `dataSize` 相同；大小不同时冷启动），前提是快照已在 pod 的存储中。镜像的快照更新后的首次启动，会使用已缓存的镜像冷启动，并以低优先级在后台获取新快照，供下次启动使用。如果镜像的 `build.json` 中有 `shares`（`node-fast`：`["webpod-home", "webpod-tmp"]`，即宿主进程的 `$HOME` 和 `/tmp`），它的启动快照是带着这些 9P 设备制作的：要把它们交给它的 FS Worker（`init.shares`；`bootPod` 会这样做），否则快照无法恢复（SDK 会在日志中说明），pod 将冷启动。
 
 ## 发布资产
 
