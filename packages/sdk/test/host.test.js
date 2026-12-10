@@ -836,6 +836,56 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
   }
 });
 
+test("a boot snapshot's RAM restored lazily by an engine with lazy-ram: its end in the timeline, or the engine's with why", { skip }, async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { createServer } = await import("node:http");
+  const snapDir = mkdtempSync("/tmp/webpod-boot-lazy-");
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const fsFactory = (data) => () => fsWorker("mock-fs-worker.mjs", { podId: "p9" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, ...data }), onLog });
+  const source = await Pod.boot({ memory: "256MiB", engine: engine({ fs: fsFactory({}) }) });
+  await source.backend.snapshotMemory("published");
+  const kernelCmdline = source.backend.host.boot.kernelCmdline;
+  await source.dispose();
+  const server = createServer((req, res) => {
+    if (req.url !== "/img/boot/boot.json") return res.writeHead(404).end();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ kind: "boot", boot: { memory: "256M", cpus: 1, kernelCmdline } }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const bootSnapshot = `http://127.0.0.1:${server.address().port}/img/boot`;
+  const lazyEngine = (fs) => engine({ fs, bootSnapshot, onLog, loadManifest: async () => ({ ...manifest, features: ["lazy-ram"] }), createWorker: nodeWorker({ lazyRam: true }) });
+  try {
+    // Asked for at the import, given the engine's lazy state at the restore; its end in the timeline.
+    let pod = await Pod.boot({ engine: lazyEngine(fsFactory({ dataFresh: true, bootFrom: "published", lazyRam: { ms: 150 } })) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(logs.includes("fs fetch-boot-snapshot lazy") && logs.includes("fs restore-memory lazyOffset=64"), JSON.stringify(logs));
+    const events = () => pod.backend.timeline.map((e) => e.event);
+    assert.ok(events().includes("ram restored (lazily: 5 chunks, 1.3 MB to load)"), JSON.stringify(events()));
+    for (let i = 0; i < 100 && !events().some((e) => e.startsWith("ram loaded")); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(events().includes("ram loaded (150 ms, 2 waits, 0.3 s waited)"), JSON.stringify(events()));
+    assert.equal((await pod.exec("echo", ["lazily"])).stdout, "lazily\n");
+    await pod.dispose();
+    // Its RAM cannot all come in: the engine ends, saying why.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: lazyEngine(fsFactory({ dataFresh: true, bootFrom: "published", lazyRam: { ms: 1500, fail: true } })) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.deepEqual(await pod.backend.host.exited, { reason: "error", message: "guest RAM: mock: HTTP 500" });
+    assert.ok(logs.includes("guest RAM: mock: HTTP 500"), JSON.stringify(logs));
+    await pod.dispose();
+    // An engine without lazy-ram: the RAM imported and restored whole.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true, bootFrom: "published", lazyRam: { ms: 10 } }), bootSnapshot, onLog }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(!logs.includes("fs fetch-boot-snapshot lazy") && !logs.some((l) => l.startsWith("fs restore-memory lazyOffset")), JSON.stringify(logs));
+    assert.ok(pod.backend.timeline.some((e) => e.event === "ram restored"));
+    await pod.dispose();
+  } finally {
+    server.close();
+    rmSync(snapDir, { recursive: true, force: true });
+  }
+});
+
 test("an image's boot snapshot variants: the first by default, the one of the app's memory, the least memory on a constrained device", { skip }, async () => {
   const { createServer } = await import("node:http");
   const server = createServer((req, res) => {

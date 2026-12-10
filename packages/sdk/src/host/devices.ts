@@ -130,9 +130,10 @@ export class DeviceWorker {
   /**
    * Posts `message` and resolves with the first reply `match` accepts. With `downloadStallMs` the request is a
    * download (a boot snapshot's import): it fails only once the Worker's downloads made no progress for that
-   * long, instead of after the Worker's timeoutMs.
+   * long, instead of after the Worker's timeoutMs, nor did `downloads` (others on the same network, which it may wait
+   * behind: the engine's).
    */
-  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = [], options: { downloadStallMs?: number } = {}): Promise<Reply> {
+  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = [], options: { downloadStallMs?: number; downloads?: { onDownload(listener: () => void): () => void } } = {}): Promise<Reply> {
     if (this.#error) return Promise.reject(this.#error);
     return new Promise<Reply>((resolve, reject) => {
       const type = (message as Reply).type;
@@ -146,12 +147,14 @@ export class DeviceWorker {
         });
       } else {
         const from = this.#downloaded;
+        let unsubscribe = () => {};
         const watch = progressTimeout(stallMs, stallMs, (hidden, busy) => {
           unsubscribe();
           this.#waiters.delete(waiter);
           reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: ${type}: its download made no progress for ${Math.round(stallMs / 1000)} s (${mb(this.#downloaded - from)} MB downloaded)${hiddenNote(hidden, busy)}`));
         });
-        const unsubscribe = this.onDownload(watch.progress);
+        const offs = [this.onDownload(watch.progress), options.downloads?.onDownload(watch.progress)];
+        unsubscribe = () => offs.forEach((off) => off?.());
         cancel = () => {
           watch.cancel();
           unsubscribe();
@@ -582,6 +585,11 @@ export interface FsWorkerAttachment {
    * any. What waits for it (the guest's disk, its workspace) waits on.
    */
   onStorageStalled?(listener: (what: string, ms: number, advice: string) => void): () => void;
+  /**
+   * A lazy RAM restore's end (restore-memory's `lazy`): `ram-loaded` with its statistics, or `ram-failed` with why.
+   * Returns the unsubscribe function.
+   */
+  onLazyRam?(listener: (m: { type: "ram-loaded" | "ram-failed"; name: string; message?: string; [k: string]: unknown }) => void): () => void;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
   /**
@@ -628,6 +636,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   let ephemeral: FsEphemeral | null = null;
   const heldListeners = new Set<() => void>();
   const stallListeners = new Set<(what: string, ms: number, advice: string) => void>();
+  const lazyListeners = new Set<Parameters<NonNullable<FsWorkerAttachment["onLazyRam"]>>[0]>();
   let stalled: [string, number, string] | null = null;
   const worker = new DeviceWorker(url, {
     ...options,
@@ -644,6 +653,9 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       if (m.type === "storage-stalled") {
         stalled = [String(m.what), Number(m.ms), String(m.advice ?? "")];
         for (const l of [...stallListeners]) l(...stalled);
+      }
+      if (m.type === "ram-loaded" || m.type === "ram-failed") {
+        for (const l of [...lazyListeners]) l(m as Parameters<typeof l>[0]);
       }
       options.onMessage?.(m);
     },
@@ -742,6 +754,10 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     onWorkspaceHeld(listener) {
       heldListeners.add(listener);
       return () => heldListeners.delete(listener);
+    },
+    onLazyRam(listener) {
+      lazyListeners.add(listener);
+      return () => lazyListeners.delete(listener);
     },
     onStorageStalled(listener) {
       stallListeners.add(listener);

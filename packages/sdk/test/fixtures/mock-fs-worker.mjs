@@ -106,6 +106,7 @@ parentPort.on("message", async (msg) => {
   } else if (msg.type === "fetch-boot-snapshot") {
     // A published boot snapshot: the memory snapshot workerData.bootFrom stands in for it.
     post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}` });
+    if (msg.lazy) post({ type: "log", level: "info", text: "fs fetch-boot-snapshot lazy" });
     const from = workerData?.bootFrom;
     if (!from || !existsSync(`${SNAP_DIR}/${from}.json`)) return post({ type: "error", message: `fetch-boot-snapshot: ${msg.url}boot.json: HTTP 404` });
     // A download that takes a while (the engine starts meanwhile).
@@ -133,7 +134,13 @@ parentPort.on("message", async (msg) => {
     const mismatches = Object.keys(msg.meta).filter((k) => JSON.stringify(s.meta[k]) !== JSON.stringify(msg.meta[k]));
     if (mismatches.length) return post({ type: "error", message: `restore-memory: snapshot ${msg.name} does not match this machine: ${mismatches.join("; ")}` });
     new Uint8Array(memoryOf(msg), msg.ramOffset, msg.ramSize).set(s.ram);
-    post({ type: "memory-restored", name: msg.name, bytes: s.ram.length, deviceState: s.deviceState.slice() });
+    // workerData.lazyRam { ms, fail? }: a lazy restore (the engine's lazyOffset), its end after ms.
+    const lazy = workerData?.lazyRam && msg.lazyOffset !== undefined ? workerData.lazyRam : null;
+    if (msg.lazyOffset !== undefined) post({ type: "log", level: "info", text: `fs restore-memory lazyOffset=${msg.lazyOffset}` });
+    post({ type: "memory-restored", name: msg.name, bytes: s.ram.length, deviceState: s.deviceState.slice(), ...(lazy ? { lazy: { missing: 5, bytes: 1.25e6 } } : {}) });
+    if (lazy) {
+      setTimeout(() => post(lazy.fail ? { type: "ram-failed", name: msg.name, message: "guest RAM: mock: HTTP 500" } : { type: "ram-loaded", name: msg.name, ms: lazy.ms, waits: 2, waitMs: 340, chunks: 5 }), lazy.ms);
+    }
   } else if (msg.type === "snapshots") {
     post({ type: "snapshots", list: [...snaps.values()] });
   } else if (msg.type === "delete-snapshot") {

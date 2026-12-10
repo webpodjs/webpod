@@ -660,7 +660,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   // The engine stage, in the background (none in a host-only pod).
   const engineStage = (async (): Promise<GuestUp> => {
     if (noGuest) throw new WebPodError("UNSUPPORTED", NO_GUEST);
-    const devices: StageDevices = { fs, mounts: {}, workspaceFs, onEngine, timeline, isDisposed: () => disposed };
+    // The engine's download, which a boot snapshot's import (at a lower priority) may wait behind.
+    const engineDownloads = new Set<() => void>();
+    const devices: StageDevices = { fs, mounts: {}, workspaceFs, onEngine, onEngineDownload: () => engineDownloads.forEach((l) => l()), timeline, isDisposed: () => disposed };
     // The site's storage did not answer the FS Worker, which went on in memory: no snapshots there.
     const stalled = fs?.ephemeral?.data === "stalled" || fs?.ephemeral?.workspace === "stalled";
     if (published && bootUrl && resume && stalled) options.onLog?.("warn", "boot snapshot: the site's storage did not answer; booting cold");
@@ -672,8 +674,14 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
         // its whole RAM back before the devices attach; prefetch-memory reads it while they do.
         if (!fs?.dataFresh && (await bootSnapshotReady(bootFs, published.key))) mark("boot snapshot in the store");
         else {
-          // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s).
-          const r = await bootFs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT, key: published.key }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000 });
+          // An engine that runs a resumed guest as its RAM comes in: the RAM left for then (an image whose pack has
+          // what a resume touches first; restore-memory's lazyOffset).
+          const lazy = (await prepared?.catch(() => undefined))?.manifest.features?.includes("lazy-ram") === true;
+          // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s),
+          // nor does the engine's, which its ranges (low priority) wait behind: at 2 Mbit/s, the data disk's and the
+          // device state's got nothing for more than 30 s of the engine's 8 MB when the RAM was left for later.
+          const downloads = { onDownload: (l: () => void) => (engineDownloads.add(l), () => engineDownloads.delete(l)) };
+          const r = await bootFs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT, key: published.key, ...(lazy ? { lazy: true } : {}) }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000, downloads });
           options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
           mark("boot snapshot imported");
         }
@@ -1015,6 +1023,8 @@ interface StageDevices {
   workspaceFs: Partial<WorkspaceFs> | undefined;
   /** An engine started: its console. */
   onEngine(host: PodHost, console: ByteChannel): void;
+  /** The engine's download made progress. */
+  onEngineDownload?(): void;
   timeline: { t0: number; events: BootEvent[] };
   isDisposed(): boolean;
 }
@@ -1215,6 +1225,7 @@ async function bootEngine(
     bootTimeoutMs: options.engineTimeoutMs,
     downloadStallMs: options.downloadStallMs,
     downloads: fsAttachment?.worker,
+    onDownload: devices.onEngineDownload,
     tbSize,
     constrained: constrainedDevice(),
     pumps: options.pumps,
@@ -1275,10 +1286,23 @@ async function bootEngine(
       const [ram] = blocks;
       const meta = await binding(host);
       const restored = await fsAttachment.worker.request(
-        { type: "restore-memory", name: snapshot, ...fsAttachment.worker.engineMemory(host.memory), ramOffset: ram.offset, ramSize: ram.size, meta, fresh: true },
+        { type: "restore-memory", name: snapshot, ...fsAttachment.worker.engineMemory(host.memory), ramOffset: ram.offset, ramSize: ram.size, meta, fresh: true, ...(ram.lazy ? { lazyOffset: ram.lazy } : {}) },
         (m) => m.type === "memory-restored" && m.name === snapshot,
       );
-      host.mark("ram restored");
+      const lazy = restored.lazy as { missing: number; bytes?: number } | undefined;
+      if (lazy && lazy.missing > 0) {
+        // The guest runs as the rest of its RAM comes in; if it cannot all come in, the pod ends saying why.
+        host.mark(`ram restored (lazily: ${lazy.missing} chunks, ${Math.round(Number(lazy.bytes ?? 0) / 1e5) / 10} MB to load)`);
+        const off = fsAttachment.onLazyRam?.((m) => {
+          if (m.name !== snapshot) return;
+          off?.();
+          if (m.type === "ram-loaded") host.mark(`ram loaded (${Math.round(Number(m.ms ?? 0))} ms, ${Number(m.waits ?? 0)} waits, ${Math.round(Number(m.waitMs ?? 0) / 100) / 10} s waited)`);
+          else {
+            options.onLog?.("warn", String(m.message));
+            host.fail(String(m.message));
+          }
+        });
+      } else host.mark("ram restored");
       workspaceSession = restored.workspaceSession === true;
       await host.engineFs("write", STATE_FILE, new Uint8Array(restored.deviceState as Uint8Array));
       host.mark("device state written");
