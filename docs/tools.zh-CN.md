@@ -335,6 +335,7 @@ pandoc 3.14，由 GHC 的 WebAssembly 后端从其 tag 为 wasm32-wasi 构建，
 
 1. 若 `PATH` 上更靠后有一个不是启动器的同名程序，则运行它：镜像自带的，或 `apk add` 安装的（环境中设置 `WPM_NATIVE=0` 可跳过）。
 2. 否则按清单的 `guestRun`：`wasm`（默认）由容器的 node 运行同一个 wasm；`path` 以 127 退出并提示 `jq: this runs in the guest, which has no jq of its own on PATH; install the guest's (apk add jq)`；`none` 以 126 退出并提示 `python3.15: @webpodjs/tool-cpython runs on webpod's host only, ...`。node 程序由容器的 node 运行。
+   - 当清单的 `guest` 字段没有说明原因时，这两种提示都会说明命令为什么在容器中运行。容器的 node shim（0.5 镜像中的 agent）通过 `WEBPOD_GUEST_REASON` 传递原因：`jq: this runs in the guest because its directory / is not in a host share (/workspace, /root, /tmp), and the guest has no jq of its own on PATH; cd into a host share, or install the guest's (apk add jq)`。其他原因包括宿主无法运行的情况（`jq's needs (spawn) is not supported in host mode`），以及没有宿主模式的 Pod。
 
 在启用宿主模式的 `node-fast` Pod 中，`WEBPOD_NODE=guest <command>` 会让工具在容器中运行，与 node 的行为相同。从宿主转到容器的命令会产生一个 `fallback` 事件（`pod.hostExec.on("fallback", ...)`），并附带原因。
 

@@ -39,9 +39,13 @@ impl Fixture {
         std::fs::create_dir_all(dir.join("root")).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_webpod-agent"), dir.join("bin/node"))
             .unwrap();
-        // The guest's node: says so, echoes its stdin, exits 3.
+        // The guest's node: says so, and why on stderr, echoes its stdin, exits 3.
         let guest = dir.join("guest-node");
-        std::fs::write(&guest, "#!/bin/sh\necho \"guest node: $*\"\ncat\nexit 3\n").unwrap();
+        std::fs::write(
+            &guest,
+            "#!/bin/sh\necho \"guest node: $*\"\necho \"why: $WEBPOD_GUEST_REASON\" >&2\ncat\nexit 3\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&guest, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         std::fs::write(dir.join("ws/app.js"), "").unwrap();
@@ -386,9 +390,11 @@ fn host_fallback_runs_the_guest_node_with_stdin_untouched() {
         id,
         reason: "test".into(),
     });
-    let (status, out, _) = output(child);
+    let (status, out, err) = output(child);
     assert_eq!(status.code(), Some(3));
     assert_eq!(out, "guest node: app.js x\nkept\n");
+    // (the host's reason, in its environment)
+    assert_eq!(err, "why: test\n");
 }
 
 #[test]
@@ -405,10 +411,23 @@ fn prechecks_send_it_to_the_guest() {
     ] {
         let mut child = fx.shim(cwd, args, env);
         drop(child.stdin.take());
-        let (status, out, _) = output(child);
+        let (status, out, err) = output(child);
         assert_eq!(status.code(), Some(3), "{args:?} {env:?}");
         assert!(out.starts_with("guest node: "), "{out}");
+        assert!(
+            err.starts_with("why: ") && err.len() > "why: \n".len(),
+            "{err}"
+        );
     }
+    // The cwd outside the host's mounts: its words, the mounts named
+    let mut child = fx.shim("ws/excluded", &["../app.js"], &[]);
+    drop(child.stdin.take());
+    let (_, _, err) = output(child);
+    let ws = real(&fx.dir.join("ws"));
+    assert_eq!(
+        err,
+        format!("why: its directory {ws}/excluded is not in a host share ({ws})\n")
+    );
     fx.quiet(100);
 }
 

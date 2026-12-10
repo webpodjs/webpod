@@ -335,6 +335,7 @@ In the guest (no host mode, or one of the cases above):
 
 1. A program of the same name further on `PATH` that is not a launcher runs instead: the image's, or what `apk add` installed (`WPM_NATIVE=0` in the environment skips it).
 2. Else the manifest's `guestRun`: `wasm` (the default) runs the same wasm on the guest's node; `path` exits 127 with `jq: this runs in the guest, which has no jq of its own on PATH; install the guest's (apk add jq)`; `none` exits 126 with `python3.15: @webpodjs/tool-cpython runs on webpod's host only, ...`. A node program runs on the guest's node.
+   - Both messages say why the command runs in the guest when the manifest's `guest` fields do not. The guest's node shim (the 0.5 images' agent) passes its reason in `WEBPOD_GUEST_REASON`: `jq: this runs in the guest because its directory / is not in a host share (/workspace, /root, /tmp), and the guest has no jq of its own on PATH; cd into a host share, or install the guest's (apk add jq)`. Other reasons are what the host could not run (`jq's needs (spawn) is not supported in host mode`) and a pod without host mode.
 
 `WEBPOD_NODE=guest <command>` runs a tool in the guest in a `node-fast` pod with host mode, as it does node. A command that went to the guest from the host is a `fallback` event (`pod.hostExec.on("fallback", ...)`), with the reason.
 

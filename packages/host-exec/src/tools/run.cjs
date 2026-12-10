@@ -102,8 +102,13 @@ module.exports = function run(launcher, command) {
     }
     // The guest's node is the image's: JSPI only behind a flag (node 22).
     if (plan.needs.jspi && (typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")) die(126, command + ": " + plan.pkg.name + " needs JS Promise Integration (WebAssembly.Suspending), which this node has not: it runs on webpod's host");
-    // guestRun "path": the wasm is no help in the guest (git's subprocesses): the guest's own program or nothing.
-    if (plan.guestRun === "none") die(126, command + ": " + plan.pkg.name + " runs on webpod's host only" + (plan.guest ? " (" + plan.guest + ")" : "") + ", and this is the guest (no host mode, or what the host cannot give it)");
+    // guestRun "path": the wasm is no help in the guest (git's subprocesses): the guest's own program or nothing. Why it
+    // is here, when the manifest's guest fields do not say: the node shim's reason (webpod's agent, WEBPOD_GUEST_REASON:
+    // a cwd outside the host's shares, what the host could not run), with the remedy of the cwd's.
+    const why = plan.guest ? null : process.env.WEBPOD_GUEST_REASON || null;
+    const cd = why?.startsWith("its directory ") ? "cd into a host share, or " : "";
+    if (plan.guestRun === "none") die(126, command + ": " + plan.pkg.name + " runs on webpod's host only" + (plan.guest ? " (" + plan.guest + ")" : "") + ", and this is the guest (" + (why ? "it runs here because " + why + (cd ? "; cd into a host share" : "") : "no host mode, or what the host cannot give it") + ")");
+    if (plan.guestRun === "path" && why) die(127, command + ": this runs in the guest because " + why + ", and the guest has no " + command + " of its own on PATH; " + cd + "install the guest's (apk add " + command + ")");
     if (plan.guestRun === "path") die(127, command + ": this runs in the guest, which has no " + command + " of its own on PATH" + (plan.guest ? " (" + plan.guest + ")" : "") + "; install the guest's (apk add " + command + ")");
   } else {
     // The caps are the WASI runner's (stdin, net, spawn, threads): a node program has node's own (process.stdin, node:net,
