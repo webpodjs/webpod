@@ -1699,6 +1699,12 @@ async function lazyRam() {
     pf.imp.lazy === true && pf.rst.type === "restored" && pf.rm?.lazy?.missing > 0 && /guest RAM: .*HTTP 500/.test(failed?.message) && Atomics.load(ef.lz, 5) === 5,
     { imp: err(pf.imp) ?? pf.imp.lazy, rm: err(pf.rm) ?? pf.rm?.lazy, failed, state: Array.from(ef.lz.subarray(0, 8)) });
   await end(pf);
+  // (what came in is stored at the stop, but the snapshot is not complete in the store: the next boot imports the rest)
+  const pn = { wk: startWorker() };
+  await pn.wk.request({ type: "init", podId: "e2e-lazy-fail", imageUrl: "/fixture/root.img", dataSize: hdr.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 }, sweepChunksMs: 1e9 }, (m) => m.type === "volumes" || m.type === "error");
+  const after = await pn.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-fail" }, (m) => m.type === "boot-snapshot-ready");
+  check("lazy RAM: one that did not all come in is not complete in the store after the pod's stop", after.ready === false, { ready: after.ready });
+  await end(pn);
 
   // Slowly (each range LAZY_DELAY_MS), with poison: the chunks not in yet hold its pattern; the last chunk, asked for,
   // comes in before the second half of the pack; a write to a chunk not in yet is said, and the chunk is the

@@ -141,6 +141,8 @@ let snapshots = null;
 let restoredSession = null;
 /** restore-memory succeeded in this Worker. */
 let ramResumed = false;
+/** A lazy restore's RAM is not all in (it is loading, or its load failed): the boot snapshot is not complete in the store. */
+let lazyRamMissing = false;
 let attached = 0;
 /** Ends the pumps of the engine's devices (detach-engine: the pod goes on, a cold boot may attach another engine). */
 let engineAbort = new AbortController();
@@ -1366,11 +1368,13 @@ async function restoreMemoryLazy(m) {
   const missing = plan.order.reduce((s, f) => s + all(f).filter((i) => !resident(i)).length, 0);
   const bytes = plan.order.reduce((s, f, k) => s + (resident(f) ? 0 : plan.lens[k]), 0);
   if (missing > 0) Atomics.store(lz, LZ.armed, 1);
+  lazyRamMissing = missing > 0;
   lr.kick?.();
   lr.done.then(
     (r) => {
       Atomics.store(lz, LZ.armed, 0);
       if (lazyRam === lr) lazyRam = null;
+      lazyRamMissing = false;
       snapshots.lazyRamDone(m.name);
       if (missing > 0) post({ type: "ram-loaded", name: m.name, ms: Math.round(performance.now() - lr.t0), waits: Atomics.load(lz, LZ.waits), waitMs: Atomics.load(lz, LZ.waitMs), ...r, ...(lazyPoison ? { poisonViolations: violations } : {}) });
       // (as a full restore's: stored once the pod is quiet, then its pack)
@@ -1383,9 +1387,8 @@ async function restoreMemoryLazy(m) {
       Atomics.store(lz, LZ.failed, 5);
       for (let w = 0; w < words; w++) Atomics.notify(lz, LZ.bits + w);
       if (stopping) return;
-      const message = `guest RAM: ${e?.message ?? e}`;
-      log("warn", message);
-      post({ type: "ram-failed", name: m.name, message });
+      // (the host says it: the SDK's boot falls back to a cold one, or the pod's engine ends with it)
+      post({ type: "ram-failed", name: m.name, message: `guest RAM: ${e?.message ?? e}` });
     },
   );
   return { name: m.name, bytes: 0, deviceState, workspaceSession: restoredSession === m.name, lazy: { missing, bytes } };
@@ -1708,8 +1711,9 @@ async function onStop({ quick = false, done } = {}) {
 async function stop(quick, settled = () => {}) {
   stopping = true;
   clearTimeout(sweepTimer);
-  // A RAM not all in yet (a lazy restore): what came in is stored, but the boot snapshot is not complete in the store.
-  const ramIncomplete = lazyRam !== null;
+  // A RAM not all in (a lazy restore still loading, or one whose load failed): what came in is stored, but the boot
+  // snapshot is not complete in the store.
+  const ramIncomplete = lazyRamMissing;
   stopLazyRam();
   // The ring waits have no timeout: wake the pumps now, and settle every wait before the host
   // terminates this Worker.
