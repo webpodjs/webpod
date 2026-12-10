@@ -637,6 +637,8 @@ A stat the cache answers does not wait for the prefetches on their way: it takes
 
 A read-only open in a directory the process listed, right after the one before it there in readdir's order, three times in a row, sends the opens of the next files with it, 8 and then up to 32 as the walk goes on: each file's walk, open, attributes and first 64 KB, without waiting for them. The program's open and stat of such a file then need no round trip: rg, `grep -r`, any walk that reads what it lists. An open sent ahead is let go unused when another process has changed the tree since, this process changed something in that directory or a tree, or the program skipped the file or went on elsewhere. `rg -c` over that checkout of TypeScript took 4.1 s instead of 5.9 s.
 
+A lookup (a stat, a read-only open) whose walk stops at a missing directory of its path counts a miss in the directory it got to; at the fourth there, that directory is listed (one round trip), and lookups under the names it does not have get ENOENT without a request, until another process changes the tree. git looks each blob up as a loose object first (`.git/objects/<xx>/<rest>`) before it reads the pack, an lstat and an open of a path whose directory is not there: a `git clone --depth 1` of TypeScript checked out 69,831 files in 14.8 s instead of 16.7 s.
+
 ### Memory
 
 What host processes hold in the browser, for setting a pod's limits on phones and tablets. On iOS and iPadOS the app's page, the execution origin's frame and every Worker (the engine's, the FS and net Workers, host processes) share one WebContent process, and with it the tab's memory limit; desktop Chromium runs the execution origin, another site, in a renderer process of its own.

@@ -12,6 +12,8 @@ const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR =
 const PREFETCH_FIRST = 32, PREFETCH = 256, PREFETCH_STREAK = 4, AHEAD = 65536;
 // Opens sent ahead (openAheadFrom): the first batch and the most in one, the opens in readdir order in a row that start it.
 const OPENS_FIRST = 8, OPENS = 32, OPENS_STREAK = 2;
+// Lookups under a directory that found a directory of their path missing, before it is listed (missedIn).
+const ABSENT_STREAK = 4;
 // Read-ahead: the window a sequential read gets next, and what the windows of a client's fds hold at most.
 const AHEAD_NEXT = 256 << 10, AHEAD_BUDGET = 8 << 20;
 const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
@@ -226,6 +228,8 @@ export class P9Vfs {
     // Read-only opens sent ahead of the program's, by key (openAheadFrom): a program that opens a directory's files in
     // readdir order (rg, grep -r) finds the next ones open, their attributes and first bytes there.
     this.opens = new Map();
+    // Lookups that found a directory of their path missing, by the directory they were in (missedIn).
+    this.misses = new Map();
     // The keys of the stats, listings and dirs entries by their directory's key, the directories' up to the root:
     // what a tree's change drops (touched(path, true): a rename, a directory removed, each of rm -rf's), without a look
     // at every entry. Names whose entries went otherwise stay until then, or flush().
@@ -372,7 +376,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.dropOpens(null, 0); this.inflight.clear(); this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.dropOpens(null, 0); this.inflight.clear(); this.misses.clear(); this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /** A fid the directory cache lets go: clunked, or once no call holds it. */
   dropDir(fid) { if (this.holds.has(fid)) this.dropped.add(fid); else this.clunk(fid); }
   hold(fid) { this.holds.set(fid, (this.holds.get(fid) ?? 0) + 1); }
@@ -589,15 +593,20 @@ export class P9Vfs {
     this.post(e.done(), (r) => { walk = r; });
     this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
     this.clunk(fid);
-    return () => this.statReplies(walk, attr, rest, follow);
+    return () => this.statReplies(walk, attr, rest, follow, names, base);
   }
-  statReplies(walk, attr, rest, follow) {
+  statReplies(walk, attr, rest, follow, names, base) {
     const werr = this.lerror(walk);
-    if (werr) return werr.code === "ENOENT" ? (() => { throw werr; })() : null; // first name missing in a directory
+    // first name missing in a directory
+    if (werr) { if (werr.code !== "ENOENT") return null; if (rest.length > 1) this.missedIn(names.slice(0, base).join("/")); throw werr; }
     const w = new Dec(walk), k = w.u16(), qids = [];
     for (let j = 0; j < k; j++) qids.push(w.qid());
     for (let i = 0; i < qids.length; i++) if (qids[i].type & QTSYMLINK && (i < rest.length - 1 || follow)) { this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1; return null; }
-    if (k < rest.length) throw this.err(qids[k - 1].type & QTDIR ? 2 : 20); // ENOENT : ENOTDIR
+    if (k < rest.length) {
+      if (!(qids[k - 1].type & QTDIR)) throw this.err(20); // ENOTDIR
+      if (k < rest.length - 1) this.missedIn(names.slice(0, base + k).join("/"));
+      throw this.err(2);
+    }
     if (this.lerror(attr)) { this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1; return null; }
     this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
     return this.attrs(new Dec(attr));
@@ -874,6 +883,21 @@ export class P9Vfs {
     if (k) this.cstats.kinds = (this.cstats.kinds ?? 0) + 1;
     return k;
   }
+  /**
+   * A lookup in directory dir (its key) found the next directory of its path missing: git's lookups of a loose object
+   * (.git/objects/<xx>/<rest>, for each blob a checkout writes, whose objects are in a pack) were a round trip each. At the
+   * ABSENT_STREAK-th, dir is read (one round trip, listingOf), and the lookups under the names it does not have are
+   * answered here (knownAbsentUp) while nobody else changes the tree.
+   */
+  missedIn(dir) {
+    if (!this.gen || !this.post || this.listed.has(dir) || this.lookups.get(dir) === false) return;
+    const n = (this.misses.get(dir) ?? 0) + 1;
+    this.misses.set(dir, n);
+    if (n < ABSENT_STREAK) return;
+    this.misses.delete(dir);
+    this.lookups.set(dir, 1);
+    if (this.listingOf(dir)) this.cstats.absentListed = (this.cstats.absentListed ?? 0) + 1;
+  }
   /** The names in directory dir (its key), read whole at its second lookup here (entryType), else null. */
   listingOf(dir) {
     const have = this.listed.get(dir);
@@ -941,7 +965,12 @@ export class P9Vfs {
     // What another client did since (a child made the file a lookup here found missing: create-expo-app's template) first.
     if (this.gen) this.fresh();
     if (this.gen && (flags & (O.ACCMODE | O.TRUNC | O.CREAT))) this.touched(path);
-    if (this.gen && !(flags & O.CREAT)) { const neg = this.stats.get(this.keyOf(path) + "\0" + (flags & O.NOFOLLOW ? 0 : 1)); if (neg?.err) { this.cstats.statHits++; return () => { throw neg.err; }; } }
+    if (this.gen && !(flags & O.CREAT)) {
+      const key = this.keyOf(path), neg = this.stats.get(key + "\0" + (flags & O.NOFOLLOW ? 0 : 1));
+      if (neg?.err) { this.cstats.statHits++; return cached(() => { throw neg.err; }); }
+      // (a directory of its path not there: its listing up the path says so)
+      if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); return cached(() => { throw err; }); }
+    }
     // A read-only open ( for WASI, every one since: pnpm's reads a file 4 KB at a time and fstats it, @pnpm/wasm's
     // WASI on node's fs): a Tgetattr and a Tread of up to AHEAD bytes on its fid go with the open's, for the first fstat
     // and the reads within them (keepAhead, read, fstat).
@@ -1060,7 +1089,7 @@ export class P9Vfs {
     }
     return () => {
       this.keepParent(pwalk, pfid, names.slice(0, -1).join("/"), rest.length - 1, g);
-      return this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key });
+      return this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key, names, base });
     };
   }
   /**
@@ -1078,7 +1107,7 @@ export class P9Vfs {
     else this.clunk(pfid);
     return ok;
   }
-  openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key }) {
+  openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key, names, base }) {
     const walked = !this.lerror(walk) && new Dec(walk).u16() === rest.length;
     const qids = [];
     if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
@@ -1105,7 +1134,10 @@ export class P9Vfs {
     const werr = this.lerror(walk);
     if (!(flags & O.CREAT) && (werr ? werr.code === "ENOENT" : qids.length < rest.length)) {
       const last = qids[qids.length - 1];
-      throw this.err(qids.length && !(last.type & QTDIR) ? 20 : 2);
+      if (qids.length && !(last.type & QTDIR)) throw this.err(20);
+      // a directory of its path missing: in the one the walk got to
+      if (qids.length < rest.length - 1) this.missedIn(names.slice(0, base + qids.length).join("/"));
+      throw this.err(2);
     }
     return null;
   }
