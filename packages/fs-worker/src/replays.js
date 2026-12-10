@@ -56,6 +56,13 @@ export class Replays {
   #progress = -Infinity;
   /** The agent answers its replays (replayed): expected ones wait for its answer. */
   #answers = false;
+  /**
+   * Pending replays gone (done, given up, replaced), and how many were when the waiters were last looked at: a waiter
+   * can go on only once one went. Each change taken looked at every waiter against every pending path: 200 page writes
+   * waiting under a new directory, among 600 others the page had just made, kept the FS Worker busy for 1.2 s.
+   */
+  #gone = 0;
+  #looked = 0;
 
   constructor(now = () => performance.now()) {
     this.now = now;
@@ -76,7 +83,7 @@ export class Replays {
    */
   replayed(seq) {
     const now = this.now();
-    for (const [path, p] of this.#pending) if (p.seq <= seq) this.#pending.delete(path);
+    for (const [path, p] of this.#pending) if (p.seq <= seq) this.#drop(path);
     for (const [path, p] of this.#expected) if (p.seq <= seq) this.#expected.delete(path);
     this.#progress = now;
     this.#answers = true;
@@ -98,8 +105,9 @@ export class Replays {
           const r = { type: e.type, seq: ++this.#seq, at: now, need, seen: new Set() };
           if (e.host) {
             this.#expected.set(e.path, r);
-            this.#pending.delete(e.path);
+            this.#drop(e.path);
           } else {
+            this.#drop(e.path);
             this.#pending.set(e.path, r);
             this.#expected.delete(e.path);
           }
@@ -128,7 +136,7 @@ export class Replays {
       // Part of the replay; its last event completes it, and every replay queued before it.
       r.seen.add(tmp ? `tmp-${e.type}` : e.type);
       if (r.need.some((keys) => keys.every((k) => r.seen.has(k)))) {
-        for (const [q, p] of this.#pending) if (p.seq <= r.seq) this.#pending.delete(q);
+        for (const [q, p] of this.#pending) if (p.seq <= r.seq) this.#drop(q);
         for (const [q, p] of this.#expected) if (p.seq <= r.seq) this.#expected.delete(q);
         this.#progress = now;
       }
@@ -181,6 +189,10 @@ export class Replays {
     return this.#pending.size > 0 || this.#waiters.length > 0;
   }
 
+  #drop(path) {
+    if (this.#pending.delete(path)) this.#gone++;
+  }
+
   #blocks(paths, read) {
     for (const p of this.#pending.keys()) if (paths.some((q) => (read ? p === q : related(p, q)))) return true;
     return false;
@@ -197,10 +209,11 @@ export class Replays {
     }
     let first = Infinity;
     for (const [path, p] of this.#pending) {
-      if (now - Math.max(p.at, this.#progress) > REPLAY_TIMEOUT_MS) this.#pending.delete(path);
+      if (now - Math.max(p.at, this.#progress) > REPLAY_TIMEOUT_MS) this.#drop(path);
       else first = Math.min(first, p.seq);
     }
-    if (this.#waiters.length === 0) return;
+    if (this.#waiters.length === 0 || this.#gone === this.#looked) return;
+    this.#looked = this.#gone;
     const waiting = this.#waiters;
     this.#waiters = [];
     for (const w of waiting) {
