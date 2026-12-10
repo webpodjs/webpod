@@ -490,6 +490,9 @@ async function run() {
   const h2 = hostRings();
   await wk.request({ type: "attach", id: "webpod-ws", client: "h2", memory: h2.memory, fromEngine: h2.fromEngine, toEngine: h2.toEngine, gen: h2.gen, uid: 2000, gid: 2000 }, (m) => m.client === "h2");
   rep = await hx(h2, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "u", "", u32(2000))]);
+  // (the replays of the changes above settled first: the guest's touch of a replay is a change, which bumps h1's too)
+  await fs.settle();
+  await replayQ;
   g0 = Atomics.load(h2.word, 0);
   const g1own = Atomics.load(h1.word, 0);
   rep = await hx(h1, [p9(110, 10, u32(0), u32(2), u16(1), "h.txt"), p9(12, 11, u32(2), u32(2)), p9(118, 12, u32(2), u64(4), u32(5), enc.encode(" more")), p9(120, 13, u32(2))]);
@@ -1388,9 +1391,14 @@ async function run() {
       const nRam = new Uint8Array(nMem, ramOffset, bgHdr.ram.size);
       let same = nr.type === "memory-restored";
       for (let i = 0; same && i < want.length; i++) if (nRam[i] !== want[i]) same = false;
-      check("a background fetch for the next boot: stored as it comes, complete, its RAM's pack written, the next boot's RAM from the store",
-        bv.type === "volumes" && bi.type === "boot-snapshot" && bi.fetchedBytes > 0 && bready.ready && nready.ready && same && (!wsPersistent || bpacks.includes(bgHdr.ram.manifest)),
-        { bi: bi.type === "error" ? bi : bi.fetchedBytes, bready, nready, bpacks, nr: nr.type === "error" ? nr : same });
+      // Without OPFS (Playwright's WebKit in its default, ephemeral context: getDirectory fails, as in Safari's Private
+      // Browsing) the snapshot goes to the IndexedDB fallback, and the next Worker restores its RAM from there, but its
+      // key, a file in OPFS, cannot be kept: no boot finds it complete.
+      const noOpfs = bv.ephemeral?.workspace === "no-opfs";
+      check(noOpfs ? "a background fetch for the next boot, without OPFS: stored (IndexedDB), the next boot's RAM from the store; its key not kept, so not complete"
+          : "a background fetch for the next boot: stored as it comes, complete, its RAM's pack written, the next boot's RAM from the store",
+        bv.type === "volumes" && bi.type === "boot-snapshot" && bi.fetchedBytes > 0 && same && (noOpfs ? !bready.ready && !nready.ready : bready.ready && nready.ready && (!wsPersistent || bpacks.includes(bgHdr.ram.manifest))),
+        { bi: bi.type === "error" ? bi : bi.fetchedBytes, bready, nready, bpacks, nr: nr.type === "error" ? nr : same, ephemeral: bv.ephemeral });
       await nw.request({ type: "stop" }, (m) => m.type === "stopped");
       nw.w.terminate();
       for (let i = 0; bpacks.includes(bgHdr.ram.manifest) && i < 30 && !(await (await packDir()).removeEntry(bgHdr.ram.manifest).then(() => true, () => false)); i++) await new Promise((res) => setTimeout(res, 100));
