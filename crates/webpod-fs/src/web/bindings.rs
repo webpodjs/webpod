@@ -1800,6 +1800,18 @@ impl SnapshotStore {
     }
 }
 
+/// `getValue`'s store key of `name` (one component of `[A-Za-z0-9._-]`), beside the store's manifests and chunks.
+fn value_key(name: &str) -> Result<String, JsValue> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(JsValue::from_str(&format!("bad value name {name:?}")));
+    }
+    Ok(format!("values/{name}"))
+}
+
 macro_rules! with_snaps {
     ($self:ident, |$s:ident| $body:expr) => {{
         let snaps = $self.snaps.clone();
@@ -2199,6 +2211,44 @@ impl SnapshotStore {
             sink.write(&data).await.map_err(err_js)?;
             let m = sink.finish().await.map_err(err_js)?;
             Ok(Uint8Array::from(m.encode().as_slice()).into())
+        })
+    }
+
+    /// The small value kept under `name` in this pod's store (`putValue`), `null` when there is none: the FS Worker's
+    /// boot snapshot keys where the origin's OPFS cannot hold them (an IndexedDB store's pod: Safari's private
+    /// browsing, WebKit's temporary profiles).
+    #[wasm_bindgen(js_name = getValue)]
+    pub fn get_value(&self, name: String) -> Promise {
+        with_snaps!(self, |s| async {
+            let key = value_key(&name)?;
+            let v = crate::snapshot::BlobStore::get(s.store(), &key)
+                .await
+                .map_err(err_js)?;
+            Ok(v.map_or(JsValue::NULL, |v| {
+                JsValue::from_str(&String::from_utf8_lossy(&v))
+            }))
+        })
+    }
+
+    #[wasm_bindgen(js_name = putValue)]
+    pub fn put_value(&self, name: String, value: String) -> Promise {
+        with_snaps!(self, |s| async {
+            let key = value_key(&name)?;
+            crate::snapshot::BlobStore::put(s.store(), &key, value.as_bytes())
+                .await
+                .map_err(err_js)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    #[wasm_bindgen(js_name = deleteValue)]
+    pub fn delete_value(&self, name: String) -> Promise {
+        with_snaps!(self, |s| async {
+            let key = value_key(&name)?;
+            crate::snapshot::BlobStore::delete(s.store(), &key)
+                .await
+                .map_err(err_js)?;
+            Ok(JsValue::UNDEFINED)
         })
     }
 
