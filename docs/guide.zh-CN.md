@@ -37,11 +37,11 @@ pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 I
 2. **仿真引擎**：`webpod-engine-qemu-wasm-<version>.tar.zst`（GPL-2.0 协议，独立分发）。
 3. **容器镜像**：内置镜像（`base`、`node`、`node-fast`、`python`，由 [webpod-images](https://github.com/webpodjs/webpod-images) 以相同版本号发布），或通过 `webpod-build` 构建的自定义镜像。
 
-> **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），pod 首次启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
+> **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），pod 启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
 >
 > 在手机与平板上，如果镜像提供了小内存的启动快照（webpod-images 的 `node-fast` 与 `node`：`boot-384m/`，客户机内存 384 MiB 而不是 1 GiB；客户机内存是 pod 占用的大头，而这些设备上页面可用的内存很少），pod 会使用它：SDK 在 `bootSnapshot` 的多个 URL 中选择，应用给出 `memory` 时选与之相同的那个。
 >
-> 仅限首次启动：之后的启动是冷启动，因为数据盘此后已被改动。设置 `bootSnapshotResume: "always"`（`bootPod` 的选项，或 `engine.bootSnapshotResume`）后每次启动都从快照恢复，每次都重新使用快照的数据盘：**容器在共享目录（`/workspace`、`$HOME`、`/tmp`）之外对根文件系统的改动会在每次启动时被丢弃**（`apk add`、`npm i -g`、其他位置的文件）。它要求工作区没有 `localPaths`（与宿主进程的要求相同）；有 `localPaths` 时 pod 冷启动。
+> 每次启动都会从快照恢复（自 0.5 起，快照在挂载 pod 的数据盘之前拍摄）：首次启动使用快照的数据盘，之后的启动使用 pod 自己的数据盘，保持上次留下的样子，前提是快照已在 pod 的存储中。尚未存有快照的 pod（镜像更新后的首次启动）会使用已缓存的镜像冷启动，并在后台获取快照，供下次启动使用。数据盘的大小必须与快照的相同（2 GiB，即 `bootPod` 的默认值）；大小不同时 pod 冷启动。0.4 及更早版本镜像的快照是在挂载数据盘之后拍摄的：只有 pod 的首次启动能从它恢复。设置 `bootSnapshotResume: "always"`（`bootPod` 的选项，或 `engine.bootSnapshotResume`）后，每次启动都重新使用快照的数据盘恢复：**容器在共享目录（`/workspace`、`$HOME`、`/tmp`）之外对根文件系统的改动会在每次启动时被丢弃**（`apk add`、`npm i -g`、其他位置的文件）。它要求工作区没有 `localPaths`（与宿主进程的要求相同）；有 `localPaths` 时，0.5 的快照以 pod 现有的数据盘恢复，更早的快照则冷启动。
 
 下载方式请参阅 [docs/quickstart.md](quickstart.md) 以及 [docs/deploy.md](deploy.md) 的“Release assets”一节。
 

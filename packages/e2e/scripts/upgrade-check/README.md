@@ -32,7 +32,7 @@ Both releases are served at once on `http://localhost:4173` (`PORT`), under `/ol
 
 Three phases: A on the old release, B on the new one, C on the old one again. Each pod is booted, checked and disposed in its own page.
 
-- **b**: a new pod resumes from the old release's boot snapshot of `base`; later boots are cold, with its files.
+- **b**: a new pod resumes from the old release's boot snapshot of `base`; later boots resume too on a release whose snapshot was taken before the data disk (`boot.json` `point` `pre-root`, 0.5 on), else they are cold, with its files either way.
 - **u1** (host mode): files written by the page (nested directories, 8 MiB checked by sha256) and by the guest (a symbolic link, the data disk, `$HOME`), and `node_modules` from a host `npm install` (require, `npm ls`). They are read in B and C, along with what B wrote. Whether `AsyncLocalStorage` follows `await` is recorded (0.3 changed it).
 - **m**, **s**: the old release's memory snapshot and disk snapshot, opened by the new one.
   - A memory snapshot is bound to the engine build: it resumes if both releases have the same engine, else the boot falls back to a cold boot that says why. The disks come from the snapshot either way.
@@ -44,7 +44,7 @@ Three phases: A on the old release, B on the new one, C on the old one again. Ea
 - **pk**, **pk2**, **mx-pk**: pods the new release packed (`workspace: { packs: true }`, docs/design/workspace-packs.md), opened by the old one: one with packs (0.3.1 on) reads them, one without refuses them (EIO, nothing changed) and the new one opens them again; `pk2` went back with `packs: false` first, which every release opens. The new release packs by default in Safari, iOS and Firefox: against a release without packs, any pod it packed there is refused in C, so run it against the last release.
 - **e** (WebKit's ephemeral context): a disk snapshot kept in IndexedDB, restored by both releases.
 
-The engines' and images' ids (`engine-manifest.json`, `images/<name>/boot/boot.json`) decide what is expected of the snapshots, and whether the old release's FS Worker knows packs what is expected of `pk`; the first line of output says which apply.
+The engines' and images' ids (`engine-manifest.json`, `images/<name>/boot/boot.json`) decide what is expected of the snapshots, a boot snapshot's `point` what is expected of a pod's later boots, and whether the old release's FS Worker knows packs what is expected of `pk`; the first line of output says which apply.
 
 ## Results
 

@@ -45,8 +45,9 @@ declare module "virtual:webpod" {
      */
     boot?: string | string[] | false;
     /**
-     * `"always"`: resume the boot snapshot on every boot, not only the pod's first, on the snapshot's data disk again
-     * each time (what the guest changed outside `/workspace`, `$HOME` and `/tmp` is discarded). Default `"first"`.
+     * `"always"`: resume the boot snapshot on the snapshot's data disk again at every boot (what the guest changed
+     * outside `/workspace`, `$HOME` and `/tmp` is discarded). Default `"first"`: the pod's first boot takes the
+     * snapshot's data disk, later ones resume on the pod's own (a snapshot of 0.5's webpod-build) or boot cold (older).
      */
     bootSnapshotResume?: "first" | "always";
     /** Shared /workspace (9P, live between the page and the guest). Default true. */

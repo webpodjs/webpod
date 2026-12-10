@@ -2336,9 +2336,19 @@ impl SnapshotStore {
     /// metadata. Resolves to `{ info, fetchedBytes, lazy }`; a second import of the same snapshot
     /// downloads nothing but `boot.json` and the manifests. With `lazy`, for a snapshot whose pack
     /// is in the order a resume touches its RAM (`boot.json` `ram.hot`), its RAM's chunks are left
-    /// for the guest to load as it runs (`lazy: true` then; `lazyRamPlan` on).
+    /// for the guest to load as it runs (`lazy: true` then; `lazyRamPlan` on). `background`: an
+    /// import for a later boot, no restore after it: every range is stored as it arrives, nothing of
+    /// the RAM is kept in memory for prefetch-memory, and the RAM chunks the store had are read back
+    /// (a corrupt one is downloaded again).
     #[wasm_bindgen(js_name = importBoot)]
-    pub fn import_boot(&self, base_url: String, name: String, lazy: bool) -> Promise {
+    pub fn import_boot(
+        &self,
+        base_url: String,
+        name: String,
+        lazy: bool,
+        background: Option<bool>,
+    ) -> Promise {
+        let background = background.unwrap_or(false);
         let prefetched = self.prefetched.clone();
         let unpersisted = self.unpersisted.clone();
         let pack_wanted = self.pack_wanted.clone();
@@ -2367,7 +2377,7 @@ impl SnapshotStore {
             let hot = json_str(&hdr, &["ram", "hot", "chunks"])
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(0.0);
-            let defer = lazy && hot > 0.0 && packed.is_some();
+            let defer = lazy && !background && hot > 0.0 && packed.is_some();
             *lazy_ram.borrow_mut() = None;
             let mut known = HashMap::new();
             let mut kept = HashSet::new();
@@ -2380,23 +2390,25 @@ impl SnapshotStore {
                     packed.as_deref(),
                     &ram_m,
                     s.store(),
-                    || js_sys::Date::now() - t0 >= SLOW_IMPORT_MS,
+                    || background || js_sys::Date::now() - t0 >= SLOW_IMPORT_MS,
                     |i, d, stored| {
                         let h = *ram_m.hash(i);
                         if stored {
                             kept.insert(h);
                         }
-                        known.insert(h, Rc::<[u8]>::from(d));
+                        if !(background && stored) {
+                            known.insert(h, Rc::<[u8]>::from(d));
+                        }
                     },
                 )
                 .await
                 .map_err(err_js)?
             };
             // What the store had (another pod of the origin imported it) is read back while
-            // the data disk and the device state are imported.
+            // the data disk and the device state are imported (in the background: after them).
             let mut reader = s.store().clone();
             let ram = async {
-                if defer {
+                if defer || background {
                     return Ok(None);
                 }
                 LoadedRam::assemble(&ram_m, &known, &mut reader)
@@ -2461,7 +2473,28 @@ impl SnapshotStore {
             let (n, data_m, dev_m) = rest?;
             fetched += n;
             let loaded = match loaded {
-                Ok(l) => l,
+                Ok(Some(l)) => Some(l),
+                // In the background: what the store had is read back now (a corrupt chunk downloaded again).
+                Ok(None) if background => {
+                    if discard_corrupt(&ram_m, s.store(), &kept)
+                        .await
+                        .map_err(err_js)?
+                        > 0
+                    {
+                        fetched += import_published(
+                            &url,
+                            packed.as_deref(),
+                            &ram_m,
+                            s.store(),
+                            || true,
+                            |_, _, _| {},
+                        )
+                        .await
+                        .map_err(err_js)?;
+                    }
+                    None
+                }
+                Ok(None) => None,
                 // Chunks the store had were corrupt (discarded as they were read): downloaded now,
                 // the ones just downloaded stored first.
                 Err(_) => {
@@ -2495,6 +2528,11 @@ impl SnapshotStore {
                         .borrow_mut()
                         .extend(known.into_iter().filter(|(h, _)| !kept.contains(h)));
                     // (once persistRam stored its chunks: the next warm boot reads it in one)
+                    *pack_wanted.borrow_mut() = Some(ram_m.clone());
+                }
+                // Stored whole, no restore after it: its pack once the FS Worker asks (packRam).
+                None if background => {
+                    *prefetched.borrow_mut() = None;
                     *pack_wanted.borrow_mut() = Some(ram_m.clone());
                 }
                 None => {

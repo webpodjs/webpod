@@ -38,16 +38,18 @@ const USAGE: &str = "usage:
   webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--node PATH] [--ram MIB]
                         [--cpus N] [--data MIB] [--cmdline STR] [--no-net] [--warmup CMD]
                         [--timeout SECS]
-      Boot snapshot (booted, agent ready) of a built image for the browser engine in DIR
-      (its dist: engine-manifest.json, qemu-args.js, packaged guest files), made with
-      native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
-      writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
-      boot.json with the binding header) after resuming it once as a check. --cmdline
-      is appended to the engine's kernel command line (default init_on_free=1). Defaults
-      (--ram 1024, --data 2048, a NIC) are bootPod's, so its pods match the snapshot's binding;
-      --no-net for pods without guest networking. --warmup runs CMD on the guest console
-      before the snapshot and keeps the page cache it filled (e.g. 'node -e 0': node's code is
-      then in the snapshot's RAM instead of fetched on its first start after a resume).
+      Boot snapshot of a built image for the browser engine in DIR (its dist:
+      engine-manifest.json, qemu-args.js, packaged guest files; 0.5 or later), made with
+      native QEMU 8.2 on the engine's own command line (buildArgs, run with node): the
+      guest held by the initramfs before the pod's data disk, so that every pod resumes it.
+      Writes <image dir>/boot/ (ram.img, data.img: the data disk formatted, devstate.bin,
+      their manifests, boot.json with the binding header) after resuming it once as a check.
+      --cmdline is appended to the engine's kernel command line (default init_on_free=1).
+      Defaults (--ram 1024, --data 2048, a NIC) are bootPod's, so its pods match the
+      snapshot's binding (a pod's own data disk must be --data's size); --no-net for pods
+      without guest networking. --warmup runs CMD in the image before the snapshot and keeps
+      the page cache it filled (e.g. 'node -e 0': node's code is then in the snapshot's RAM
+      instead of fetched on its first start after a resume).
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.

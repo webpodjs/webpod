@@ -1250,6 +1250,52 @@ async function run() {
   const bootHdr = await fetch("/fixture/boot/boot.json");
   if (bootHdr.ok) {
     const hdr = await bootHdr.json();
+    // A cold boot's fetch for the pod's next boot (background; boot-bg, a snapshot of its own: nothing of it in the
+    // store before): every range stored as it comes, its key kept once it is in, its RAM's pack written; the pod's next
+    // Worker finds it complete and restores its RAM.
+    {
+      const bgHdr = await (await fetch("/fixture/boot-bg/boot.json")).json();
+      const init = { type: "init", podId: "bg-next", imageUrl: "/fixture/root.img", dataSize: bgHdr.data.size };
+      const bw = startWorker();
+      const bv = await bw.request(init, (m) => m.type === "volumes" || m.type === "error");
+      const bi = await bw.request({ type: "fetch-boot-snapshot", url: "/fixture/boot-bg/", name: "boot", key: "bk", background: true }, (m) => m.type === "boot-snapshot" || m.type === "error");
+      const bready = await bw.request({ type: "boot-snapshot-ready", name: "boot", key: "bk" }, (m) => m.type === "boot-snapshot-ready");
+      // (removed again below: the warm boots' checks further on count the packs)
+      const packDir = () => navigator.storage.getDirectory().then((d) => d.getDirectoryHandle("webpod-snapshot-chunks")).then((d) => d.getDirectoryHandle("packs"));
+      const packList = async () => {
+        const out = [];
+        try {
+          for await (const k of (await packDir()).keys()) out.push(k);
+        } catch {}
+        return out;
+      };
+      let bpacks = [];
+      for (let i = 0; wsPersistent && i < 50 && !(bpacks.length === 1 && !bpacks[0].includes(".")); i++) {
+        await new Promise((res) => setTimeout(res, 300));
+        bpacks = await packList();
+      }
+      await bw.request({ type: "stop" }, (m) => m.type === "stopped");
+      bw.w.terminate();
+      const nw = startWorker();
+      await nw.request(init, (m) => m.type === "volumes" || m.type === "error");
+      const nready = await nw.request({ type: "boot-snapshot-ready", name: "boot", key: "bk" }, (m) => m.type === "boot-snapshot-ready");
+      const nmeta = { ...bgHdr.binding };
+      delete nmeta.image;
+      const nMem = new SharedArrayBuffer(ramOffset + bgHdr.ram.size);
+      const nr = await nw.request({ type: "restore-memory", name: "boot", memory: nMem, ramOffset, ramSize: bgHdr.ram.size, meta: nmeta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+      const want = new Uint8Array(await (await fetch("/fixture/boot-bg/ram.img")).arrayBuffer());
+      const nRam = new Uint8Array(nMem, ramOffset, bgHdr.ram.size);
+      let same = nr.type === "memory-restored";
+      for (let i = 0; same && i < want.length; i++) if (nRam[i] !== want[i]) same = false;
+      check("a background fetch for the next boot: stored as it comes, complete, its RAM's pack written, the next boot's RAM from the store",
+        bv.type === "volumes" && bi.type === "boot-snapshot" && bi.fetchedBytes > 0 && bready.ready && nready.ready && same && (!wsPersistent || bpacks.length === 1),
+        { bi: bi.type === "error" ? bi : bi.fetchedBytes, bready, nready, bpacks, nr: nr.type === "error" ? nr : same });
+      await nw.request({ type: "stop" }, (m) => m.type === "stopped");
+      nw.w.terminate();
+      for (const k of bpacks) {
+        for (let i = 0; i < 30 && !(await (await packDir()).removeEntry(k).then(() => true, () => false)); i++) await new Promise((res) => setTimeout(res, 100));
+      }
+    }
     t = performance.now();
     const imp = await wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot1" }, (m) => m.type === "boot-snapshot" || m.type === "error");
     const importMs = performance.now() - t;

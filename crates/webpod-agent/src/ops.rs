@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use crate::leftovers;
 
-// <linux/fs.h>: _IOWR('X', 119, int) / _IOWR('X', 120, int); <linux/random.h>: _IOW('R', 3, int[2]).
+// <linux/fs.h>: _IOWR('X', 119, int) / _IOWR('X', 120, int); <linux/random.h>: _IOW('R', 3, int[2]), _IO('R', 7).
 const FIFREEZE: libc::c_ulong = 0xC004_5877;
 const FITHAW: libc::c_ulong = 0xC004_5878;
 const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 
 struct Frozen {
     files: Vec<File>,
@@ -130,6 +131,10 @@ pub fn reseed(unix_ms: u64, entropy: &[u8]) -> io::Result<()> {
         // Without CAP_SYS_ADMIN the bytes are still mixed in, just not credited.
         urandom.write_all(entropy)?;
     }
+    // The kernel's RNG reseeds from them now, not at its next interval (up to a minute): until then a resumed guest's
+    // random bytes would still be the snapshot's. Without CAP_SYS_ADMIN it fails, and the interval it is.
+    // SAFETY: an ioctl without an argument.
+    unsafe { libc::ioctl(urandom.as_raw_fd(), RNDRESEEDCRNG as _) };
     Ok(())
 }
 

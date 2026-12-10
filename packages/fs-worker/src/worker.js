@@ -1835,13 +1835,19 @@ self.onmessage = async ({ data: m }) => {
       }
       case "fetch-boot-snapshot": {
         needSnapshots();
+        // background: a cold boot's, for the pod's next boot (no restore follows): once the devices are quiet, every
+        // range stored as it comes, so that it is complete (its key kept, its RAM pack written) when it is in.
+        if (m.background === true) await quiet();
         // Until it is complete again, no later boot skips the import.
         await clearBootKey();
         bootKey = typeof m.key === "string" ? m.key : null;
         stopLazyRam();
-        const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name, m.lazy === true));
-        // Nothing downloaded: every chunk was in the store, and verified (a lazy RAM's are not yet).
-        if (Number(r.fetchedBytes ?? 0) === 0 && !r.lazy) await writeBootKey(bootKey);
+        const background = m.background === true;
+        const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name, m.lazy === true && !background, background));
+        // Nothing downloaded: every chunk was in the store, and verified (a lazy RAM's are not yet); in the background
+        // everything is stored as it comes, and the store's own read back.
+        if ((Number(r.fetchedBytes ?? 0) === 0 && !r.lazy) || background) await writeBootKey(bootKey);
+        if (background && !ephemeral) void snapshots.packRam(quiet).catch((e) => log("warn", `RAM pack: ${e?.message ?? e}`));
         return post({ type: "boot-snapshot", ...r });
       }
       case "boot-snapshot-ready": {

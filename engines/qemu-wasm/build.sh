@@ -52,6 +52,8 @@ path = f"{out}/engine-manifest.json"
 m = json.load(open(path))
 m["build"] = {"commit": commit, "wasm": sha(f"{out}/{m['wasm']}")}
 m["kernel"] = {"vmlinux": sha(f"{out}/guest/vmlinux"), "initramfs": sha(f"{out}/guest/initramfs.cpio")}
+# The guest's initramfs holds before the data disk for the host's go line (guest/init): feature hold.
+m["features"] = sorted(set(m.get("features", [])) | {"hold"})
 json.dump(m, open(path, "w"), indent=2)
 PY
 ls -l "$out"

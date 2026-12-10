@@ -25,7 +25,7 @@ parentPort.on("message", async (msg) => {
   if (msg.type === "init") {
     const devices = [
       { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true, indirect: true },
-      { serial: "webpod-data", sizeBytes: 2 ** 31, readOnly: false },
+      { serial: "webpod-data", sizeBytes: workerData?.dataSize ?? 2 ** 31, readOnly: false },
     ];
     if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20, ...(msg.workspace.localPaths ? { localPaths: msg.workspace.localPaths } : {}) });
     const at = { "webpod-home": "/root", "webpod-tmp": "/tmp" };
@@ -102,16 +102,20 @@ parentPort.on("message", async (msg) => {
   } else if (msg.type === "boot-snapshot-ready") {
     // workerData.bootReady: the key a complete import left (a later boot's).
     post({ type: "log", level: "info", text: `fs boot-snapshot-ready ${msg.name} key=${msg.key?.split("\n")[0]}` });
-    post({ type: "boot-snapshot-ready", ready: workerData?.bootReady === true && existsSync(`${SNAP_DIR}/${msg.name}.json`) });
+    // (or the key a background import left, a cold boot's for the next one)
+    const kept = existsSync(`${SNAP_DIR}/${msg.name}.key`) && readFileSync(`${SNAP_DIR}/${msg.name}.key`, "utf8") === String(msg.key);
+    post({ type: "boot-snapshot-ready", ready: (workerData?.bootReady === true || kept) && existsSync(`${SNAP_DIR}/${msg.name}.json`) });
   } else if (msg.type === "fetch-boot-snapshot") {
     // A published boot snapshot: the memory snapshot workerData.bootFrom stands in for it.
-    post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}` });
+    post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}${msg.background ? " background" : ""}` });
     if (msg.lazy) post({ type: "log", level: "info", text: "fs fetch-boot-snapshot lazy" });
     const from = workerData?.bootFrom;
     if (!from || !existsSync(`${SNAP_DIR}/${from}.json`)) return post({ type: "error", message: `fetch-boot-snapshot: ${msg.url}boot.json: HTTP 404` });
     // A download that takes a while (the engine starts meanwhile).
     if (workerData?.importMs) await new Promise((r) => setTimeout(r, workerData.importMs));
     for (const ext of ["json", "ram"]) copyFileSync(`${SNAP_DIR}/${from}.${ext}`, `${SNAP_DIR}/${msg.name}.${ext}`);
+    // A background import is complete once it is in: its key kept.
+    if (msg.background) writeFileSync(`${SNAP_DIR}/${msg.name}.key`, String(msg.key));
     post({ type: "boot-snapshot", info: { name: msg.name }, fetchedBytes: 1234567 });
   } else if (msg.type === "restore") {
     post({ type: "log", level: "info", text: `fs restore ${msg.name}` });

@@ -146,7 +146,7 @@ pub fn run<R: Read, W: Write + Send + 'static>(
     let procs: Procs = Arc::default();
     let watches = Watches::default();
     let synced = match start {
-        Start::First => Ok(Some(Vec::new())),
+        Start::First => skip_late_go(&mut reader),
         Start::AfterDeadAgent | Start::Again => skip_to_rejoin(&mut reader, session, &out),
     };
     let result = match synced {
@@ -204,6 +204,45 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
             return;
         }
     }
+}
+
+/// One byte of the input; None at its end.
+fn read_byte<R: Read>(reader: &mut R) -> io::Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    loop {
+        match reader.read(&mut b) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(b[0])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The host's go for the initramfs' hold (`go <unix ms> <entropy>`, engines/qemu-wasm/guest/init) is the first
+/// session's first input when it came after the hold stopped waiting: dropped, up to its newline. No frame starts with
+/// `go ` (its length would be above MAX_FRAME). Returns what was read past it; None at the end of the input.
+fn skip_late_go<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    const GO: &[u8] = b"go ";
+    let mut head = Vec::with_capacity(GO.len());
+    while head.len() < GO.len() {
+        match read_byte(reader)? {
+            Some(b) => head.push(b),
+            None => return Ok((!head.is_empty()).then_some(head)),
+        }
+        if !GO.starts_with(&head) {
+            return Ok(Some(head));
+        }
+    }
+    loop {
+        match read_byte(reader)? {
+            Some(b'\n') => break,
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+    eprintln!("webpod-agent: dropped the host's go for the initramfs' hold, which came after it");
+    Ok(Some(Vec::new()))
 }
 
 /// Drops the input up to the host's Rejoin for `session` (length 11, its tag, the version, `session`): what the host

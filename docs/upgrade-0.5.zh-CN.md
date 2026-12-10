@@ -28,6 +28,7 @@
   - `HostExecStatus.node` 可能为 `"starting"`，但仅在使用它时出现。由 TypeScript 检查穷尽性的、针对 `node` 的 `switch` 需要加上这一分支。
   - `pod.ready` 新增了 `workspace`。
 - **自定义的 net Worker**（使用其他脚本的 `netWorker(url)`）：SDK 发送 `start` 的时间可能晚于启动开始时。0.5 的 net Worker 在收到第一条这类消息时才获取其 wasm，而不是在加载时获取。
+- **pod 之后的启动也会从镜像的启动快照恢复**，使用 pod 自己的数据盘，而不再冷启动：0.5 的快照在挂载数据盘之前拍摄。pod 在 0.5 上的第一次启动仍是冷启动（使用已缓存的镜像），并在后台获取新快照；之后的启动都会从快照恢复。它们要求数据盘与快照的大小相同：`dataSize` 不是 2 GiB（`bootPod` 的默认值，即 `webpod-build snapshot` 的 `--data`）时，pod 冷启动（首次启动也是如此），日志会说明原因。请将 0.5 的 SDK 与 0.5 的引擎一起使用：旧版 SDK 不会发送其 initramfs 等待的 go，因此每次启动都会多花 3 秒，之后的启动也仍是冷启动。
 
 ## 执行源
 
@@ -45,5 +46,5 @@
 
 ## 镜像与宿主进程
 
-- **自己的镜像**需要 0.5 的 agent，宿主进程的 unix 套接字才能到达客户机：使用旧 agent 时，unix 套接字只在宿主进程之间连接，与 0.4 相同。只有用 `webpod-trees` 共享构建的镜像（`webpod-build build --share webpod-trees`，其启动快照中包含该共享），只读树才会进入客户机。
+- **自己的镜像**需要 0.5 的 agent，宿主进程的 unix 套接字才能到达客户机：使用旧 agent 时，unix 套接字只在宿主进程之间连接，与 0.4 相同。只有用 `webpod-trees` 共享构建的镜像（`webpod-build build --share webpod-trees`，其启动快照中包含该共享），只读树才会进入客户机。请用 0.5 的 `webpod-build snapshot` 和 0.5 的引擎重新制作它们的启动快照（它拒绝更早的引擎），`--data` 设为你的 pod 数据盘的大小。
 - **宿主进程的同步文件调用在休眠前最多自旋 50 µs** 等待回复，这段时间会占用一个 CPU 核心。`hostExec: { workerOptions: { clientSpinUs: 0 } }` 会立即休眠，与 0.4 相同。

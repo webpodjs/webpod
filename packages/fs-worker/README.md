@@ -104,14 +104,18 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // downloaded nothing, or whose RAM was stored since, said so
                                          // (webpod-pods/<pod>/boot-snapshot.key; cleared when an import
                                          // starts, a restore of it fails, or it is deleted)
-{ type: "fetch-boot-snapshot", url, name, key? } // -> { type: "boot-snapshot", info, fetchedBytes }: imports a
-                                         // published boot snapshot (`webpod-build snapshot` output at url)
-                                         // as snapshot name; downloads only the chunks the store lacks
+{ type: "fetch-boot-snapshot", url, name, key?, background? } // -> { type: "boot-snapshot", info, fetchedBytes }:
+                                         // imports a published boot snapshot (`webpod-build snapshot` output
+                                         // at url) as snapshot name; downloads only the chunks the store lacks
                                          // (its RAM, downloaded or read back from the store, stays in
                                          // memory for prefetch-memory; what was downloaded is stored
                                          // 3 s after restore-memory, or on stop; from 5 s into the
                                          // import as it arrives, which a later import does not
-                                         // download again)
+                                         // download again). background: for a later boot (the SDK's after a
+                                         // cold boot), no restore after it: it starts once the devices are
+                                         // quiet, stores every range as it arrives (none of the RAM kept in
+                                         // memory), reads back the chunks the store had, keeps key once it
+                                         // is in, and writes the RAM's pack. Snapshot calls wait for it
 // info = { name, created (ms), volumes: { data, workspace?, p9?, ram?, devstate? } (manifest ids),
 //          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage

@@ -80,23 +80,32 @@ parentPort.on("message", async (msg) => {
     if (workerData?.lateRam) setTimeout(() => post({ type: "ram", ram: [ram] }), 30);
     if (workerData?.channelsMs) await new Promise((r) => setTimeout(r, workerData.channelsMs));
     post({ type: "channels", memory, skipped, ram: workerData?.lateRam ? [] : [ram], devices: layout.filter((d) => !skip.has(d.class)).map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
+    let consoleTx;
     for (const d of layout) {
       if (skip.has(d.class)) continue;
       const rx = new RingConsumer(memory, d.toEngine);
       const tx = new RingProducer(memory, d.fromEngine);
       if (d.class === "console") {
+        consoleTx = tx;
         await push(tx, new TextEncoder().encode("mock engine booted\r\nwebpod: init ready after 0.01s\r\n"));
         pump(rx, (m) => push(tx, m));
       } else if (d.class === "qmp") {
         serveQmp(rx, tx);
       } else if (d.class === "agent") {
         if (d.name !== "org.webpod.agent") return post({ type: "error", message: "bad agent port name" });
-        agentProc = spawn(workerData.agentBin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
-        agentProc.stdout.on("data", (b) => {
-          agentProc.stdout.pause();
-          push(tx, new Uint8Array(b.buffer, b.byteOffset, b.length)).then(() => agentProc.stdout.resume());
-        });
-        pump(rx, (m) => new Promise((r) => (agentProc.stdin.write(m) ? r() : agentProc.stdin.once("drain", r))));
+        const startAgent = () => {
+          agentProc = spawn(workerData.agentBin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
+          agentProc.stdout.on("data", (b) => {
+            agentProc.stdout.pause();
+            push(tx, new Uint8Array(b.buffer, b.byteOffset, b.length)).then(() => agentProc.stdout.resume());
+          });
+        };
+        const toAgent = (m) => new Promise((r) => (agentProc.stdin.write(m) ? r() : agentProc.stdin.once("drain", r)));
+        if (workerData?.hold) holdForGo(msg.incoming === true, rx, consoleTx, startAgent, toAgent);
+        else {
+          startAgent();
+          pump(rx, toAgent);
+        }
       } else if (d.class === "net") {
         pump(rx, (frame) => push(tx, frame));
       } else if (d.class === "9p") {
@@ -154,6 +163,52 @@ parentPort.on("message", async (msg) => {
     post({ type: "exit", code: 0 });
   }
 });
+
+/**
+ * workerData.hold: the agent's port as the initramfs' hold has it (engines/qemu-wasm/guest/init): a cold boot says
+ * pre-root on the console, then a line from the host lets it go on (a resumed one holds already); the agent starts
+ * after it. workerData.holdMs: a cold boot's hold gives up after it (the agent then gets what comes later).
+ */
+function holdForGo(resumed, rx, consoleTx, startAgent, toAgent) {
+  let holding = resumed;
+  let started = false;
+  let buf = new Uint8Array(0);
+  const go = () => {
+    started = true;
+    startAgent();
+  };
+  if (!resumed) {
+    setTimeout(async () => {
+      holding = true;
+      await push(consoleTx, new TextEncoder().encode("webpod: t=0.10 pre-root\r\n"));
+      if (workerData.holdMs === undefined) return;
+      const giveUp = () => {
+        if (started) return;
+        post({ type: "log", level: "info", text: "mock engine: hold gave up" });
+        go();
+        if (buf.length) toAgent(buf);
+      };
+      if (workerData.holdMs === 0) giveUp();
+      else setTimeout(giveUp, workerData.holdMs);
+    }, 20);
+  }
+  pump(rx, async (m) => {
+    if (started) return toAgent(m);
+    if (!holding) post({ type: "log", level: "info", text: "mock engine: agent port written before the hold" });
+    const joined = new Uint8Array(buf.length + m.length);
+    joined.set(buf);
+    joined.set(m, buf.length);
+    buf = joined;
+    const nl = buf.indexOf(10);
+    if (nl < 0) return;
+    const line = new TextDecoder().decode(buf.subarray(0, nl));
+    const [word, ms, entropy] = line.split(" ");
+    const what = word === "go" ? `go clock=${Math.abs(Number(ms) - Date.now()) < 60000 ? "now" : ms} entropy=${/^[0-9a-f]+$/.test(entropy ?? "") ? entropy.length : "none"}` : `got ${JSON.stringify(line)}`;
+    post({ type: "log", level: "info", text: `mock engine: hold ${what}` });
+    go();
+    if (nl + 1 < buf.length) await toAgent(buf.subarray(nl + 1));
+  });
+}
 
 // Minimal QMP: greeting, capabilities, stop/cont, x-ignore-shared migrate to/from the engine FS.
 function serveQmp(rx, tx) {
