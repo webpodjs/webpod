@@ -227,7 +227,7 @@ const pod = await Pod.boot({
 });
 ```
 
-使用 `node-fast` 时，把它的宿主共享加入 `init`（`shares: ["webpod-home", "webpod-tmp"]`，即其 build.json 中的值）：这样宿主进程就有可写的 `$HOME` 和 `/tmp`，客户机也会挂载它们（packages/fs-worker/README.md 的“Host shares”），并且它的启动快照可以恢复。
+使用 `node-fast` 时，无论 `init.shares` 列出什么，FS Worker 都会提供其 build.json 声明的宿主共享（0.5 中为 `webpod-home`、`webpod-tmp` 和 `webpod-trees`）：这样宿主进程就有可写的 `$HOME` 和 `/tmp`，客户机也会挂载它们（packages/fs-worker/README.md 的“Host shares”），它的启动快照（这些共享正是其设备）也可以恢复。
 
 - 控制器运行在 iframe 中，与 FS 和 net Worker 相邻：宿主 Worker 及其池、node 的 lib（`node-lib.json` 及其分块，由 iframe 的页面获取一次并共享，因为 Worker 不能自行获取）、编译好的 wasm Module，以及工作区中的 npm wasm 缓存。应用中的 `pod.hostExec` 是它的代理：`status` 随启动一起到达，`enabled` 和 `fallback` 事件通过控制通道传递，`PodProcess.runner` 在 spawn 时即可知。
 - `hostExec` 以数据形式传递：`workerUrl`、`tree`（URL 或 `ArrayBuffer`，不能是 `SharedArrayBuffer`）和 `sources` 由 iframe 的页面解析；`onLog` 留在应用中；`createWorker`、`preflight` 和 `sources: false` 会被拒绝（`UNSUPPORTED`）。Worker 默认为执行源的 `host-exec/worker.js`，npm 只读树默认为其 `host-exec/tree.bin`（即发布版的 `webpod-npm-tree-<version>.bin`；没有它时，node 可以在那里运行，npm 则不能）。
