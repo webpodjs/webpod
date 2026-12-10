@@ -20,6 +20,15 @@ test("dist has no runtime dependency on @webpodjs/abi; the ring copy is current"
   assert.equal(readFileSync(new URL("../src/host/ring.ts", import.meta.url), "utf8"), abi, "rebuild: src/host/ring.ts differs from @webpodjs/abi");
 });
 
+test("every source map in dist carries its sources: a bundler serving dist (vite dev) finds none missing", () => {
+  const maps = files(dist).filter((f) => f.endsWith(".map"));
+  assert.ok(maps.length > 0);
+  for (const f of maps) {
+    const map = JSON.parse(readFileSync(f, "utf8"));
+    assert.ok(map.sources.length > 0 && map.sourcesContent?.length === map.sources.length && map.sourcesContent.every((s) => typeof s === "string"), `${f}: its sources are not in it (sourcesContent)`);
+  }
+});
+
 test("every relative import in dist resolves", () => {
   for (const f of modules) {
     for (const s of specifiers(readFileSync(f, "utf8")).filter((s) => s.startsWith("."))) {
