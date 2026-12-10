@@ -17,6 +17,7 @@ use super::opfs::{OpfsProbe, probe_opfs, probe_opfs_again};
 use super::room;
 use crate::error::{Error, Result};
 use crate::workspace::log::{reserve_room, reserve_to};
+use crate::workspace::pack_tail::{PackTail, Split, TAIL_MAX};
 use crate::workspace::read_cache::{Cached, ReadCache};
 use crate::workspace::{
     ContentStore, Errno, Ino, LogFile, MemoryContent, MemoryLogFile, Timespec, Workspace,
@@ -125,6 +126,8 @@ pub struct OpfsContent {
     packs: Option<Packs>,
     /// Ranges of objects and packs small reads read ([`READ_BLOCK`] from each miss's offset).
     cache: ReadCache,
+    /// The pack appended to's last appends, not written yet ([`PackTail`]).
+    tail: Option<PackTail>,
 }
 
 /// What a small read of an object or a pack that misses [`OpfsContent`]'s cache reads, and how
@@ -972,6 +975,7 @@ impl OpfsContent {
             bg: Rc::default(),
             packs: None,
             cache: ReadCache::new(READ_BLOCK, READ_RANGES),
+            tail: None,
         }
     }
 
@@ -988,6 +992,49 @@ impl OpfsContent {
             handles: HashMap::new(),
         });
         c
+    }
+
+    /// Writes `data` at `offset` of pack `n` (a full origin: again once room was made).
+    async fn write_pack(&mut self, n: u32, offset: u64, data: &[u8]) -> Result<()> {
+        let h = self.packs()?.handle(n).await?;
+        let mut r = write_at(&h, offset, data);
+        if matches!(r, Err(Error::NoSpace(_))) && made_room(&self.bg, data.len()).await {
+            r = write_at(&h, offset, data);
+        }
+        // (a write that failed may have written some of its bytes)
+        match r {
+            Ok(()) => {
+                self.cache.wrote(Cached::Pack(n), offset, data);
+                Ok(())
+            }
+            Err(e) => {
+                self.cache.forget(Cached::Pack(n));
+                Err(no_space_if_full(e).await)
+            }
+        }
+    }
+
+    /// Pack `n`'s file at `offset` (through the read cache).
+    async fn read_pack(&mut self, n: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let file = Cached::Pack(n);
+        if self.cache.read(file, offset, buf) {
+            return Ok(buf.len());
+        }
+        let fill = self.cache.fill_len(buf.len());
+        let h = self.packs()?.handle(n).await?;
+        cached_read(&mut self.cache, file, &h, offset, buf, fill)
+    }
+
+    /// The tail written, if there is one; it stays when that fails (its bytes are earlier files').
+    async fn write_tail(&mut self) -> Result<()> {
+        let Some(t) = self.tail.take() else {
+            return Ok(());
+        };
+        let written = self.write_pack(t.pack, t.start, &t.bytes).await;
+        if written.is_err() {
+            self.tail = Some(t);
+        }
+        written
     }
 
     /// The objects' directory, made at the open ([`ContentStore::prepare`]) before anything is
@@ -1622,6 +1669,9 @@ impl ContentStore for OpfsContent {
     /// stop before `size`: its last byte is below it).
     async fn pack_create(&mut self, n: u32, _size: u64) -> Result<()> {
         self.cache.forget(Cached::Pack(n));
+        if self.tail.as_ref().is_some_and(|t| t.pack == n) {
+            self.tail = None;
+        }
         let p = self.packs()?;
         let dir = p.dir(true).await?.expect("made");
         let name = n.to_string();
@@ -1644,37 +1694,62 @@ impl ContentStore for OpfsContent {
         Ok(())
     }
 
+    /// An append that goes on from the tail joins it, written with it once it makes [`TAIL_MAX`]
+    /// bytes (a failure takes the append back out: the caller's file goes elsewhere, the earlier
+    /// ones stay for the next try). Any other write writes the tail first; a small one starts the
+    /// next tail.
     async fn pack_write(&mut self, n: u32, offset: u64, data: &[u8]) -> Result<()> {
-        let h = self.packs()?.handle(n).await?;
-        let mut r = write_at(&h, offset, data);
-        // A full origin: again once room was made.
-        if matches!(r, Err(Error::NoSpace(_))) && made_room(&self.bg, data.len()).await {
-            r = write_at(&h, offset, data);
-        }
-        // (a write that failed may have written some of its bytes)
-        match r {
-            Ok(()) => {
-                self.cache.wrote(Cached::Pack(n), offset, data);
-                Ok(())
+        if let Some(t) = self.tail.as_mut().filter(|t| t.continues(n, offset)) {
+            let keep = t.bytes.len();
+            t.bytes.extend_from_slice(data);
+            if t.bytes.len() < TAIL_MAX {
+                return Ok(());
             }
-            Err(e) => {
-                self.cache.forget(Cached::Pack(n));
-                Err(no_space_if_full(e).await)
+            let written = self.write_tail().await;
+            if written.is_err() {
+                if let Some(t) = self.tail.as_mut() {
+                    t.bytes.truncate(keep);
+                }
             }
+            return written;
         }
+        self.write_tail().await?;
+        if data.len() < TAIL_MAX {
+            self.tail = Some(PackTail {
+                pack: n,
+                start: offset,
+                bytes: data.to_vec(),
+            });
+            return Ok(());
+        }
+        self.write_pack(n, offset, data).await
     }
 
     async fn pack_read(&mut self, n: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let file = Cached::Pack(n);
-        if self.cache.read(file, offset, buf) {
-            return Ok(buf.len());
+        let split = self
+            .tail
+            .as_ref()
+            .filter(|t| t.pack == n)
+            .map(|t| t.split(offset, buf.len()));
+        match split {
+            Some(Split::Tail) => Ok(self.tail.as_ref().expect("there").copy(offset, buf)),
+            Some(Split::Both(head)) => {
+                let got = self.read_pack(n, offset, &mut buf[..head]).await?;
+                if got < head {
+                    return Ok(got);
+                }
+                let t = self.tail.as_ref().expect("there");
+                Ok(head + t.copy(t.start, &mut buf[head..]))
+            }
+            _ => self.read_pack(n, offset, buf).await,
         }
-        let fill = self.cache.fill_len(buf.len());
-        let h = self.packs()?.handle(n).await?;
-        cached_read(&mut self.cache, file, &h, offset, buf, fill)
     }
 
+    /// The tail first: the records that point into the pack come after its flush.
     async fn pack_flush(&mut self, n: u32) -> Result<()> {
+        if self.tail.as_ref().is_some_and(|t| t.pack == n) {
+            self.write_tail().await?;
+        }
         let Some(h) = self.packs()?.handles.get(&n).cloned() else {
             return Ok(());
         };
@@ -1686,6 +1761,9 @@ impl ContentStore for OpfsContent {
 
     async fn pack_remove(&mut self, n: u32) -> Result<()> {
         self.cache.forget(Cached::Pack(n));
+        if self.tail.as_ref().is_some_and(|t| t.pack == n) {
+            self.tail = None;
+        }
         let p = self.packs()?;
         if let Some(h) = p.handles.remove(&n) {
             h.close();
@@ -1731,7 +1809,11 @@ impl ContentStore for OpfsContent {
 
     async fn pack_len(&mut self, n: u32) -> Result<u64> {
         let h = self.packs()?.handle(n).await?;
-        Ok(h.get_size().map_err(js_err)? as u64)
+        let len = h.get_size().map_err(js_err)? as u64;
+        Ok(match &self.tail {
+            Some(t) if t.pack == n => len.max(t.end()),
+            _ => len,
+        })
     }
 
     async fn room_for(&mut self, bytes: u64) -> bool {
