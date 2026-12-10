@@ -1,5 +1,6 @@
-//! `webpod-build snapshot`: a boot snapshot ("booted, agent ready") of an image, made with
-//! native QEMU for the browser engine (docs/design/snapshot.md, route (c) and section 4).
+//! `webpod-build snapshot`: a boot snapshot of an image, made with native QEMU for the browser engine
+//! (docs/design/snapshot.md, route (c) and section 4): the guest booted and held by the initramfs before the pod's data
+//! disk (its hold: `pre-root` on the console), so that every pod resumes it, whatever its disk holds.
 //!
 //! The QEMU command line is the engine's own (`buildArgs` of its `engine-worker.js`, run with
 //! node, for the pod's default device table) with only the backends swapped for native ones:
@@ -16,7 +17,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -40,8 +41,9 @@ pub struct SnapshotOptions {
     pub cmdline: String,
     /// Include the NIC, as a pod with guest networking has (bootPod's default).
     pub net: bool,
-    /// Run on the console before the snapshot (e.g. `node -e 0`), whose page cache it keeps:
-    /// what it read is in the snapshot's RAM instead of fetched on first use after a resume.
+    /// Run in the image before the snapshot (e.g. `node -e 0`; the initramfs runs it in a throwaway overlay of the
+    /// root disk), whose page cache it keeps: what it read is in the snapshot's RAM instead of fetched on first use
+    /// after a resume.
     pub warmup: Option<String>,
     pub chunk_size: u32,
     pub timeout: Duration,
@@ -229,14 +231,16 @@ fn image_shares(image: &Path) -> Result<Vec<String>> {
 
 /// The NIC's native backend: a hub port with nothing else on the hub. Not QEMU's user network,
 /// whose `slirp` vmstate section the browser engine (netdev webpod) cannot load. The guest has
-/// no lease when the snapshot is taken (udhcpc keeps asking) and gets one from the net Worker
-/// within about a second of the resume.
+/// not asked for a lease when the snapshot is taken (pod-init does, after the initramfs' hold).
 const NATIVE_NET: &str = "hubport,hubid=0";
 
-/// The CA bundles the agent appends the pod CA to (`ca::BUNDLES`): copied up (`touch -c`) and read.
-const CA_WARMUP: &str = "for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
-    /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; \
-    do [ -f \"$f\" ] && touch -c \"$f\" && cat \"$f\" >/dev/null; done; sync";
+/// The CA bundles the agent appends the pod CA to (`ca::BUNDLES`), read in the warmup: the pod's copy-up of them after
+/// a resume reads them from the page cache.
+const CA_WARMUP: &str = "cat /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+    /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem";
+
+/// What the initramfs says on the console each time it holds (engines/qemu-wasm/guest/init: `webpod: t=… pre-root`).
+const HOLD: &str = " pre-root";
 
 /// QEMU option values escape commas by doubling them.
 fn opt_path(p: &Path) -> String {
@@ -382,6 +386,9 @@ struct Machine<'a> {
     engine: &'a Engine,
     table: Value,
     wasm_args: Vec<String>,
+    /// The engine's arguments for the check's resume: incoming, and `resumeOnly` (no kernel or initramfs, as the
+    /// engine Worker resumes with its ROM package) where the engine's qemu-args.js has it.
+    resume_args: Vec<String>,
     work: PathBuf,
 }
 
@@ -391,11 +398,16 @@ impl Machine<'_> {
         ram_file: &Path,
         data: &Path,
         incoming: bool,
+        env: &[(&str, PathBuf)],
     ) -> Result<(Child, BTreeMap<String, PathBuf>)> {
         let root = self.o.image.join("root.erofs");
         fs::create_dir_all(self.work.join(EMPTY_EXPORT)).map_err(|e| e.to_string())?;
         let (args, sockets) = native_args(
-            &self.wasm_args,
+            if incoming {
+                &self.resume_args
+            } else {
+                &self.wasm_args
+            },
             &self.table,
             &Run {
                 ram: ram_file,
@@ -410,7 +422,8 @@ impl Machine<'_> {
         }
         let mut cmd = Command::new(&self.o.qemu);
         cmd.args(&args);
-        if incoming {
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+        if incoming && !args.iter().any(|a| a == "-incoming") {
             cmd.args(["-incoming", "defer"]);
         }
         let child = cmd
@@ -497,15 +510,43 @@ impl Qmp {
     }
 }
 
-/// The guest console (hvc0, a shell started by the pod init).
-struct Console(UnixStream);
+/// The guest console (hvc0): the initramfs' lines, then a shell started by the pod init.
+struct Console(UnixStream, String);
 
 impl Console {
     fn connect(path: &Path) -> Result<Self> {
         let s = UnixStream::connect(path).map_err(|e| format!("console: {e}"))?;
         s.set_read_timeout(Some(Duration::from_millis(200)))
             .map_err(|e| e.to_string())?;
-        Ok(Console(s))
+        Ok(Console(s, String::new()))
+    }
+
+    /// Waits until the console has said `needle` `count` times in all (the initramfs says `pre-root` at each hold).
+    fn wait(&mut self, needle: &str, count: usize, timeout: Duration) -> Result<()> {
+        let t = Instant::now();
+        while self.1.matches(needle).count() < count {
+            if t.elapsed() > timeout {
+                let tail: String = self
+                    .1
+                    .chars()
+                    .rev()
+                    .take(600)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                return Err(format!(
+                    "console: no {needle:?} within {timeout:?}; it said: {tail}"
+                ));
+            }
+            let mut buf = [0u8; 4096];
+            match self.0.read(&mut buf) {
+                Ok(0) => return Err("console: closed".into()),
+                Ok(n) => self.1.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Runs `line` until the shell answers; the marker is computed by the shell, so the tty
@@ -571,12 +612,196 @@ impl Agent {
         }
     }
 
-    /// What PodHost sends after a resume: `Resume` (tag 0x0f); the agent answers with a Hello.
-    fn resume(&mut self, timeout: Duration) -> Result<Duration> {
+    /// Sends `msg` and waits for its answer (a Result or CaInstalled of request `req`), skipping other frames.
+    fn request(
+        &mut self,
+        req: u32,
+        msg: &webpod_agent_proto::HostMsg,
+        timeout: Duration,
+    ) -> Result<webpod_agent_proto::GuestMsg> {
+        use webpod_agent_proto::{GuestMsg, ReadFrame};
+        webpod_agent_proto::write_message(&mut self.0, msg).map_err(|e| format!("agent: {e}"))?;
         self.0
-            .write_all(&[1, 0, 0, 0, 0x0f])
-            .map_err(|e| format!("agent: {e}"))?;
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| e.to_string())?;
+        loop {
+            match webpod_agent_proto::read_message_or_skip::<GuestMsg, _>(&mut self.0) {
+                Ok(Some(ReadFrame::Message(
+                    m @ (GuestMsg::Result { req: r, .. } | GuestMsg::CaInstalled { req: r, .. }),
+                ))) if r == req => return Ok(m),
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("agent: closed".into()),
+                Err(e) => return Err(format!("agent: no answer within {timeout:?}: {e}")),
+            }
+        }
+    }
+
+    /// A request answered with a Result: errno 0, or why not.
+    fn ok(&mut self, req: u32, msg: &webpod_agent_proto::HostMsg, timeout: Duration) -> Result<()> {
+        match self.request(req, msg, timeout)? {
+            webpod_agent_proto::GuestMsg::Result { errno: 0, .. } => Ok(()),
+            webpod_agent_proto::GuestMsg::Result { errno, message, .. } => {
+                Err(format!("errno {errno}: {message}"))
+            }
+            m => Err(format!("agent: {m:?}")),
+        }
+    }
+
+    /// mount(2) of 9P share `source` on `target`, as PodHost mounts the shares (packages/sdk/src/host/backend.ts).
+    fn mount(
+        &mut self,
+        req: u32,
+        source: &str,
+        target: &str,
+        msize: u64,
+        timeout: Duration,
+    ) -> Result<()> {
+        let msg = webpod_agent_proto::HostMsg::Mount {
+            req,
+            source: source.into(),
+            target: target.into(),
+            fstype: "9p".into(),
+            options: format!(
+                "trans=virtio,version=9p2000.L,msize={msize},cache=none,access=client,posixacl"
+            ),
+        };
+        self.ok(req, &msg, timeout)
+    }
+
+    /// What PodHost asks of a resumed guest besides the mounts: Reseed, and its pod CA's install (a test CA here: the
+    /// install's fast path, which a first spawn waits for). The RAM they touch is in the touch order then.
+    fn after_hello(&mut self, timeout: Duration) -> Result<()> {
+        use webpod_agent_proto::{GuestMsg, HostMsg};
+        let unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_millis() as u64;
+        let entropy = vec![0x5a; 32];
+        self.ok(
+            100,
+            &HostMsg::Reseed {
+                req: 100,
+                unix_ms,
+                entropy,
+            },
+            timeout,
+        )
+        .map_err(|e| format!("reseed: {e}"))?;
+        let pem = TEST_CA.to_string();
+        match self.request(101, &HostMsg::InstallCa { req: 101, pem }, timeout)? {
+            GuestMsg::CaInstalled {
+                bundle: Some(_), ..
+            } => Ok(()),
+            m => Err(format!("CA install: {m:?}")),
+        }
+    }
+
+    /// A line to the initramfs' hold, which reads the agent's port before the agent runs: `warmup <command>`, `drop`,
+    /// `go <unix ms> <entropy>`.
+    fn line(&mut self, line: &str) -> Result<()> {
+        self.0
+            .write_all(format!("{line}\n").as_bytes())
+            .map_err(|e| format!("agent: {e}"))
+    }
+
+    /// What PodHost sends a guest resumed at the hold: go, with the clock and fresh entropy; the boot goes on and the
+    /// agent says Hello.
+    fn go(&mut self, timeout: Duration) -> Result<Duration> {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_millis();
+        let mut entropy = [0u8; 32];
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut entropy))
+            .map_err(|e| format!("/dev/urandom: {e}"))?;
+        self.line(&format!("go {ms} {}", hex(&entropy)))?;
         self.hello(timeout)
+    }
+}
+
+/// A CA certificate for the self-check's install (its key is nowhere: nothing is signed with it).
+const TEST_CA: &str = include_str!("../../webpod-agent/src/testdata/pod-ca.pem");
+
+/// The 9P shares of `table` PodHost mounts after a resume, where it mounts them (the workspace, the image's host
+/// shares `webpod-home` and `webpod-tmp`), with their msize.
+fn share_mounts(table: &Value) -> Vec<(String, &'static str, u64)> {
+    let empty = Vec::new();
+    table
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter(|d| d["class"] == "9p")
+        .filter_map(|d| {
+            let id = d["id"].as_str()?;
+            let at = match id {
+                "webpod-ws" => "/workspace",
+                "webpod-home" => "/root",
+                "webpod-tmp" => "/tmp",
+                _ => return None,
+            };
+            Some((id.to_string(), at, d["msize"].as_u64().unwrap_or(524288)))
+        })
+        .collect()
+}
+
+/// The order in which a resume first touches its RAM (`src/touch.c`, preloaded into the self-check's QEMU, Linux):
+/// QEMU's RAM is an empty file whose pages are read from the snapshot's RAM image as they are first touched, and
+/// logged. Elsewhere none: the RAM's pack stays in chunk order.
+struct Touch {
+    env: Vec<(&'static str, PathBuf)>,
+    log: PathBuf,
+}
+
+impl Touch {
+    #[cfg(webpod_touch)]
+    fn new(work: &Path, ram: &Path, image: &Path) -> Result<Option<Self>> {
+        const SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/touch.so"));
+        let so = work.join("touch.so");
+        fs::write(&so, SO).map_err(|e| format!("{}: {e}", so.display()))?;
+        let size = fs::metadata(image)
+            .map_err(|e| format!("{}: {e}", image.display()))?
+            .len();
+        File::create(ram)
+            .and_then(|f| f.set_len(size))
+            .map_err(|e| format!("{}: {e}", ram.display()))?;
+        let log = work.join("touch.log");
+        Ok(Some(Self {
+            env: vec![
+                ("LD_PRELOAD", so),
+                ("WEBPOD_TOUCH_RAM", ram.to_path_buf()),
+                ("WEBPOD_TOUCH_SRC", image.to_path_buf()),
+                ("WEBPOD_TOUCH_LOG", log.clone()),
+            ],
+            log,
+        }))
+    }
+
+    #[cfg(not(webpod_touch))]
+    fn new(_work: &Path, _ram: &Path, _image: &Path) -> Result<Option<Self>> {
+        Ok(None)
+    }
+
+    /// The chunks of `chunk_size` bytes in the order of their first touch, or why there is none: touch.c's
+    /// `#unavailable` (no userfaultfd: it needs root or vm.unprivileged_userfaultfd=1) or `#error` lines.
+    fn chunks(&self, chunk_size: u32) -> std::result::Result<Vec<usize>, String> {
+        let log =
+            fs::read_to_string(&self.log).map_err(|e| format!("{}: {e}", self.log.display()))?;
+        if let Some(why) = log.lines().find(|l| l.starts_with('#')) {
+            return Err(why.trim_start_matches('#').to_string());
+        }
+        let per = (u64::from(chunk_size) / 4096).max(1);
+        let mut seen = std::collections::HashSet::new();
+        let order: Vec<usize> = log
+            .lines()
+            .filter_map(|l| l.trim().parse::<u64>().ok())
+            .map(|page| (page / per) as usize)
+            .filter(|c| seen.insert(*c))
+            .collect();
+        if order.is_empty() {
+            return Err("the resume touched no page".into());
+        }
+        Ok(order)
     }
 }
 
@@ -617,7 +842,7 @@ fn qemu_version(qemu: &str) -> String {
     format!("qemu-{v}")
 }
 
-/// Boots, waits for the agent, quiesces, saves, self-checks; writes `<image>/boot/`.
+/// Boots to the initramfs' hold, warms up, saves, self-checks; writes `<image>/boot/`.
 pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let boot = o.image.join("boot");
     fs::create_dir_all(&boot).map_err(|e| format!("{}: {e}", boot.display()))?;
@@ -625,6 +850,15 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let engine = Engine::open(&o.engine, &work)?;
+    let holds = engine.manifest["features"]
+        .as_array()
+        .is_some_and(|f| f.iter().any(|v| v == "hold"));
+    if !holds {
+        return Err(format!(
+            "{}: its initramfs has no hold (engine-manifest.json features: hold): boot snapshots need an engine of 0.5 or later",
+            o.engine.display()
+        ));
+    }
     let root = o.image.join("root.erofs");
     let root_size = fs::metadata(&root)
         .map_err(|e| format!("{}: {e}", root.display()))?
@@ -638,11 +872,15 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         "devices": table,
     });
     let wasm_args = engine.args(&o.node, &boot_msg)?;
+    let mut resume_msg = boot_msg.clone();
+    resume_msg["incoming"] = json!(true);
+    resume_msg["resumeOnly"] = json!(true);
     let m = Machine {
         o,
         engine: &engine,
         table: table.clone(),
         wasm_args: wasm_args.clone(),
+        resume_args: engine.args(&o.node, &resume_msg)?,
         work: work.clone(),
     };
     let shm = if Path::new("/dev/shm").is_dir() {
@@ -658,26 +896,29 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         .map_err(|e| format!("{}: {e}", data.display()))?;
 
     let t0 = Instant::now();
-    let (mut qa, socks) = m.start(&ram_a, &data, false)?;
+    let (mut qa, socks) = m.start(&ram_a, &data, false, &[])?;
+    // (the console from the kernel's start: the initramfs says when it holds)
+    let mut con = Console::connect(&socks["console"]);
     let mut agent = Agent::connect(&socks["agent"]);
     let result = (|| -> Result<Value> {
+        let con = con.as_mut().map_err(|e| e.clone())?;
         let agent = agent.as_mut().map_err(|e| e.clone())?;
-        let ready = agent.hello(o.timeout)?;
-        let mut con = Console::connect(&socks["console"])?;
+        // The initramfs holds before the data disk (formatted there: the data.img fresh pods get); the snapshot is
+        // taken in its hold, after the warmup, or with the page cache dropped without one.
+        con.wait(HOLD, 1, o.timeout)?;
+        let held = t0.elapsed();
         let warm = Instant::now();
-        match &o.warmup {
-            // Its page cache stays: it is what the warmup is for.
-            Some(w) => con.run(&format!("({w}) >/dev/null 2>&1; sync"), o.timeout)?,
-            None => con.run(
-                "sync; echo 3 > /proc/sys/vm/drop_caches",
-                Duration::from_secs(30),
-            )?,
+        let lines = match &o.warmup {
+            // Its page cache stays: it is what the warmup is for. So does the CA bundles' (the agent appends the pod
+            // CA to them after a resume, crates/webpod-agent/src/ca.rs).
+            Some(w) => vec![format!("warmup {w}"), format!("warmup {CA_WARMUP}")],
+            None => vec!["drop".to_string()],
         };
+        for (i, l) in lines.iter().enumerate() {
+            agent.line(l)?;
+            con.wait(HOLD, i + 2, o.timeout)?;
+        }
         let warmup_ms = warm.elapsed().as_millis() as u64;
-        // What the host does right after a resume: install the pod CA (the agent appends it to these
-        // bundles, crates/webpod-agent/src/ca.rs). Copied up into the data disk and read once, they
-        // are in the snapshot instead of fetched from the root image and copied up then.
-        con.run(CA_WARMUP, Duration::from_secs(30))?;
         let mut qmp = Qmp::connect(&socks["qmp"])?;
         qmp.cmd("stop", json!({}))?;
         qmp.cmd(
@@ -701,7 +942,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         }
         let _ = qmp.cmd("quit", json!({}));
         Ok(
-            json!({ "agentReadyMs": ready.as_millis() as u64, "bootMs": t0.elapsed().as_millis() as u64, "warmupMs": warmup_ms }),
+            json!({ "holdMs": held.as_millis() as u64, "bootMs": t0.elapsed().as_millis() as u64, "warmupMs": warmup_ms }),
         )
     })();
     if result.is_err() {
@@ -713,55 +954,93 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let nonzero = sparse_copy(&ram_a, &ram)?;
     let _ = fs::remove_file(&ram_a);
 
-    // Self-check: resume from the artefacts in a fresh QEMU, on copies of the RAM and data disk.
+    // Self-check: resume from the artefacts in a fresh QEMU, on copies of the RAM and data disk, as PodHost does
+    // after a resume: go, the agent's Hello, Reseed, the pod CA, the shares mounted; then the guest's own look at its
+    // root. Where touch.c runs (Linux), the RAM's pages come in as the resumed guest first touches them, which orders
+    // the RAM's pack; a check that fails so is run again without it (the order is worth no failed image build).
     let t1 = Instant::now();
-    sparse_copy(&ram, &ram_b)?;
     let data_check = work.join("data-check.img");
-    sparse_copy(&data, &data_check)?;
-    let (mut qb, socks) = m.start(&ram_b, &data_check, true)?;
-    let check = (|| -> Result<u64> {
-        let mut qmp = Qmp::connect(&socks["qmp"])?;
-        // Connected before the guest runs, as PodHost's ring is.
-        let mut agent = Agent::connect(&socks["agent"])?;
-        qmp.cmd(
-            "migrate-set-capabilities",
-            json!({ "capabilities": [{ "capability": "x-ignore-shared", "state": true }] }),
-        )?;
-        let dev = boot.join("devstate.bin");
-        qmp.cmd(
-            "migrate-incoming",
-            json!({ "uri": format!("file:{}", dev.display()) }),
-        )?;
-        qmp.wait_status(
-            "query-status",
-            "status",
-            &["paused", "running"],
-            Duration::from_secs(30),
-        )?;
-        qmp.cmd("cont", json!({}))?;
-        let mut con = Console::connect(&socks["console"])?;
-        let out = con.run(
-            "cat /etc/webpod/image.json >/dev/null && mount | grep -c ' on / type overlay'",
-            Duration::from_secs(30),
-        )?;
-        if !out.contains("\n1") {
-            return Err("resumed guest does not see its overlay root".into());
+    let check = |touch: Option<&Touch>| -> Result<u64> {
+        if touch.is_none() {
+            sparse_copy(&ram, &ram_b)?;
         }
-        agent
-            .resume(Duration::from_secs(30))
-            .map_err(|e| format!("resumed guest: {e}"))?;
-        let _ = qmp.cmd("quit", json!({}));
-        Ok(t1.elapsed().as_millis() as u64)
-    })();
-    let _ = qb.kill();
-    let _ = qb.wait();
-    let _ = fs::remove_file(&ram_b);
-    let resume_ms = check?;
+        sparse_copy(&data, &data_check)?;
+        let env = touch.map_or(&[][..], |t| &t.env);
+        let (mut qb, socks) = m.start(&ram_b, &data_check, true, env)?;
+        let r = (|| -> Result<u64> {
+            let mut qmp = Qmp::connect(&socks["qmp"])?;
+            // Connected before the guest runs, as PodHost's ring is.
+            let mut agent = Agent::connect(&socks["agent"])?;
+            qmp.cmd(
+                "migrate-set-capabilities",
+                json!({ "capabilities": [{ "capability": "x-ignore-shared", "state": true }] }),
+            )?;
+            let dev = boot.join("devstate.bin");
+            qmp.cmd(
+                "migrate-incoming",
+                json!({ "uri": format!("file:{}", dev.display()) }),
+            )?;
+            qmp.wait_status(
+                "query-status",
+                "status",
+                &["paused", "running"],
+                Duration::from_secs(30),
+            )?;
+            qmp.cmd("cont", json!({}))?;
+            agent
+                .go(Duration::from_secs(60))
+                .map_err(|e| format!("resumed guest: {e}"))?;
+            agent
+                .after_hello(Duration::from_secs(30))
+                .map_err(|e| format!("resumed guest: {e}"))?;
+            for (req, (share, at, msize)) in share_mounts(&table).into_iter().enumerate() {
+                agent
+                    .mount(req as u32 + 1, &share, at, msize, Duration::from_secs(30))
+                    .map_err(|e| format!("resumed guest: mount {share} on {at}: {e}"))?;
+            }
+            let mut con = Console::connect(&socks["console"])?;
+            let out = con.run(
+                "cat /etc/webpod/image.json >/dev/null && mount | grep -c ' on / type overlay'",
+                Duration::from_secs(30),
+            )?;
+            if !out.contains("\n1") {
+                return Err("resumed guest does not see its overlay root".into());
+            }
+            let _ = qmp.cmd("quit", json!({}));
+            Ok(t1.elapsed().as_millis() as u64)
+        })();
+        let _ = qb.kill();
+        let _ = qb.wait();
+        let _ = fs::remove_file(&ram_b);
+        r
+    };
+    let touch = Touch::new(&work, &ram_b, &ram)?;
+    let mut hot = Vec::new();
+    let resume_ms = match &touch {
+        Some(t) => match check(Some(t)) {
+            Ok(ms) => {
+                match t.chunks(o.chunk_size) {
+                    Ok(order) => hot = order,
+                    Err(why) => eprintln!(
+                        "webpod-build: no RAM touch order ({why}): the RAM pack is in chunk order"
+                    ),
+                }
+                ms
+            }
+            Err(e) => {
+                eprintln!(
+                    "webpod-build: the self-check with the RAM touch order failed ({e}): checking without it, the RAM pack in chunk order"
+                );
+                check(None)?
+            }
+        },
+        None => check(None)?,
+    };
 
     let ram_m = crate::build::write_manifest(&ram, o.chunk_size)?;
     let data_m = crate::build::write_manifest(&data, o.chunk_size)?;
-    let ram_z = crate::build::write_pack(&ram, &ram_m)?;
-    let data_z = crate::build::write_pack(&data, &data_m)?;
+    let (ram_z, hot_bytes) = crate::build::write_pack(&ram, &ram_m, &hot)?;
+    let (data_z, _) = crate::build::write_pack(&data, &data_m, &[])?;
     let root_m =
         Manifest::decode(&fs::read(o.image.join("root.erofs.wpim")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -773,15 +1052,18 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     binding.insert("image".into(), root_m.id());
     let header = json!({
         "kind": "boot",
+        // Taken at the initramfs' hold, before the pod's data disk: a pod with a disk of its own (of the snapshot's
+        // size) resumes it too (packages/sdk/src/host/backend.ts).
+        "point": "pre-root",
         "binding": binding,
         "boot": boot_msg,
         "layout": layout,
         "native": qemu_version(&o.qemu),
-        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z },
+        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z, "hot": { "chunks": hot.len(), "packedBytes": hot_bytes } },
         "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes(), "packed": "data.img.wpz", "packedBytes": data_z },
         "devstate": { "file": "devstate.bin", "sha256": hex(&Sha256::digest(&dev_bytes)), "size": dev_bytes.len() },
         "warmup": o.warmup,
-        "timing": { "agentReadyMs": timing["agentReadyMs"], "bootMs": timing["bootMs"], "warmupMs": timing["warmupMs"], "nativeResumeCheckMs": resume_ms },
+        "timing": { "holdMs": timing["holdMs"], "bootMs": timing["bootMs"], "warmupMs": timing["warmupMs"], "nativeResumeCheckMs": resume_ms },
     });
     fs::write(
         boot.join("boot.json"),
@@ -961,6 +1243,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(image_shares(&dir).unwrap(), shares);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_shares_podhost_mounts_after_a_resume() {
+        let shares = [
+            "webpod-home".to_string(),
+            "webpod-tmp".to_string(),
+            "webpod-trees".to_string(),
+        ];
+        let table = device_table(8138752, 64 << 20, true, &shares);
+        assert_eq!(
+            share_mounts(&table),
+            vec![
+                ("webpod-ws".to_string(), "/workspace", 524288),
+                ("webpod-home".to_string(), "/root", 524288),
+                ("webpod-tmp".to_string(), "/tmp", 524288),
+            ]
+        );
+    }
+
+    #[test]
+    fn touched_pages_give_chunks_in_first_touch_order() {
+        let dir = std::env::temp_dir().join(format!("webpod-touch-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("touch.log");
+        // 4 KiB pages: 64 per 256 KiB chunk
+        fs::write(&log, "130\n0\n129\n63\n64\nbad\n4000\n").unwrap();
+        let t = Touch {
+            env: vec![],
+            log: log.clone(),
+        };
+        assert_eq!(t.chunks(262144).unwrap(), vec![2, 0, 1, 62]);
+        assert_eq!(t.chunks(4096).unwrap(), vec![130, 0, 129, 63, 64, 4000]);
+        // touch.c's reasons: no order
+        fs::write(&log, "#unavailable userfaultfd: Operation not permitted\n").unwrap();
+        assert_eq!(
+            t.chunks(262144).unwrap_err(),
+            "unavailable userfaultfd: Operation not permitted"
+        );
+        fs::write(&log, "130\n#error UFFDIO_COPY: Bad address\n").unwrap();
+        assert!(
+            t.chunks(262144)
+                .unwrap_err()
+                .starts_with("error UFFDIO_COPY")
+        );
+        fs::write(&log, "").unwrap();
+        assert!(t.chunks(262144).is_err());
+        fs::remove_file(&log).unwrap();
+        assert!(t.chunks(262144).is_err(), "no log: no order");
         fs::remove_dir_all(&dir).unwrap();
     }
 

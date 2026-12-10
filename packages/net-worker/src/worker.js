@@ -14,7 +14,10 @@
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 
-const ready = init();
+// Its wasm, fetched by the first message that needs it (start, attach, ca): a pod that wants its workspace first starts
+// this Worker once its FS Worker is open, whose downloads this one's would share.
+let wasm = null;
+const ready = () => (wasm ??= init());
 // This build's version: the package's (scripts/release/version.mjs sets it for a release; the repository stays at 0.0.0),
 // which ready tells the SDK (host-exec's controller refuses another release's net Worker for host processes).
 const VERSION = "0.0.0";
@@ -501,7 +504,7 @@ async function pump() {
 let starting = null;
 function onStart(m) {
   return (starting ??= (async () => {
-    await ready;
+    await ready();
     set_logger((level, text) => log(level, text), m.logLevel ?? null);
     noGuest = m.guest === false;
     const network = { ...(m.network ?? {}), ...(noGuest ? { guest: false } : {}) };
@@ -603,7 +606,7 @@ self.onmessage = async ({ data: m }) => {
         post({ type: "stats", stats: pod ? { ...pod.stats(), peerPorts: peers.size, pendingInbound: pendingInbound.length, at: performance.timeOrigin + performance.now() } : null });
         break;
       case "ca":
-        await ready;
+        await ready();
         post({ type: "ca", pem: pod ? pod.ca_certificate() : "" });
         break;
       case "relay-token": {

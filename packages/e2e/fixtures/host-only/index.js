@@ -59,6 +59,11 @@ async function run() {
     out.toolPwd = (await pod.exec("probe", ["pwd"], { cwd: "/tmp" })).stdout;
     // (PWD: the WASI runner's plan sets it; the launcher as a node script would not)
     out.toolEnv = (await pod.exec("probe", ["env", "PWD"])).stdout;
+    // WEBPOD_HOST_STATS: a node process's and a WASI program's stats traces, with the FS Worker's time on their requests.
+    const from = logs.length, env = { WEBPOD_HOST_STATS: "1" };
+    await pod.exec("node", ["-e", "const fs = require('fs'); fs.writeFileSync('/workspace/s.txt', 'x'); fs.readFileSync('/workspace/s.txt'); fs.writeFileSync('/root/.s', 'y')"], { env });
+    await pod.exec("probe", ["cat", "/workspace/s.txt"], { env });
+    out.stats = logs.slice(from).filter((l) => l.includes(" stats {")).map((l) => JSON.parse(l.slice(l.indexOf(" stats {") + 7)));
     // node-pty's binding (host-exec's impl-node-pty.js): a terminal's program runs in the guest, and there is none.
     await pod.fs.mkdir("/workspace/node_modules/node-pty/build/Release", { recursive: true });
     await pod.fs.writeFile("/workspace/node_modules/node-pty/build/Release/pty.node", "");
@@ -67,6 +72,31 @@ async function run() {
     out.home = (await pod.exec("node", ["-e", "require('fs').writeFileSync(require('os').homedir() + '/.x', 'h'); console.log(require('fs').readFileSync('/root/.x', 'utf8'))"])).stdout.trim();
     out.homeFromPage = await pod.fs.readFile("/root/.x", "utf8").catch((e) => e.code);
     out.ready = await pod.ready.guest.then(() => "resolved", (e) => e.code);
+    // pod.fs.watch: a host process's changes come in batches (the workspace's and a share's); exclude leaves
+    // node_modules out.
+    const watchFlood = async (dir, n, exclude) => {
+      const r = { created: 0, calls: 0, events: 0, excluded: 0 };
+      const seen = new Set();
+      await pod.fs.mkdir(dir, { recursive: true });
+      const w = await pod.fs.watch(dir, (evs) => {
+        r.calls++;
+        r.events += evs.length;
+        for (const e of evs) {
+          if (e.path.includes("/node_modules/")) r.excluded++;
+          else if (e.type === "create") seen.add(e.path);
+        }
+      }, { recursive: true, ...(exclude ? { exclude } : {}) });
+      const name = exclude ? "(i % 2 ? '/node_modules/x/f' : '/f')" : "'/f'";
+      const files = "const fs = require('fs'); const d = " + JSON.stringify(dir) + "; " + (exclude ? "fs.mkdirSync(d + '/node_modules/x', { recursive: true }); " : "") + "for (let i = 0; i < " + n + "; i++) fs.writeFileSync(d + " + name + " + i, 'x');";
+      const ran = await pod.exec("node", ["-e", files]);
+      if (ran.code !== 0) throw new Error("watch: " + ran.stderr);
+      const want = exclude ? n / 2 : n;
+      for (let i = 0; i < 100 && seen.size < want; i++) await new Promise((res) => setTimeout(res, 50));
+      await w.close();
+      return { ...r, created: seen.size };
+    };
+    out.watch = await watchFlood("/workspace/w", 2000, ["**/node_modules/**"]);
+    out.watchHome = await watchFlood("/root/w", 400);
   } finally {
     await pod.dispose();
   }

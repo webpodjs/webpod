@@ -16,16 +16,21 @@ const enabled = !!process.env.WEBPOD_E2E_POD;
 type Ready = { error?: string; log?: string; bootedFrom?: string };
 type BootEvent = { at: number; event: string };
 
-/** The staged engine's download as the boot reports it (MB of 10^6 bytes): its wasm and its guest package. */
-const engineMb = (() => {
+/**
+ * The staged engine's downloads (bytes): its wasm and its guest package, the package's gzip copy where the engine has
+ * one (engine-manifest.json's dataGzip, which every browser here decodes).
+ */
+const engineBytes = (() => {
   const root = (process.env.WEBPOD_E2E_ROOTS ?? '').split(':').find((r) => r && existsSync(join(r, 'engine/engine-manifest.json')));
-  if (!root) return '?';
+  if (!root) return null;
   const m = JSON.parse(readFileSync(join(root, 'engine/engine-manifest.json'), 'utf8'));
-  return ((statSync(join(root, 'engine', m.wasm)).size + statSync(join(root, 'engine', m.data)).size) / 1e6).toFixed(1);
+  return [m.wasm, m.dataGzip ?? m.data].map((f: string) => statSync(join(root, 'engine', f)).size);
 })();
+/** The staged engine's download as the boot reports it (MB of 10^6 bytes). */
+const engineMb = engineBytes ? ((engineBytes[0] + engineBytes[1]) / 1e6).toFixed(1) : '?';
 
-/** 0.3 MB/s for each asset: the guest package (22 MB) takes 74 s, longer than the 60 s deadline. */
-const RATE = 300_000;
+/** Each asset at this rate: the larger (the wasm's 6.7 MB, the guest package's gzip copy 5.9) takes 75 s, longer than the 60 s deadline. */
+const RATE = engineBytes ? Math.floor(Math.max(...engineBytes) / 75) : 300_000;
 
 test('a first boot on a slow network downloads the engine longer than the boot deadline and boots', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
@@ -49,7 +54,7 @@ for (const prepare of [true, false]) {
   test(`a download that stalls fails after downloadStallMs, saying how far it got (${how})`, async ({ page }) => {
     test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
     test.setTimeout(120_000);
-    // Each asset's first MB, then nothing: 2 MB of the staged engine's (v0.2.4's 28.8: the wasm's 6.7, the guest package's 22.1).
+    // Each asset's first MB, then nothing: 2 MB of the staged engine's (0.4.2's 12.5: the wasm's 6.7, the guest package's gzip copy 5.9).
     const t0 = Date.now();
     await page.goto(`/pod-live/index.html?pod=e2e-stall-${Date.now()}&engine=/slow/stall-1000000/engine/engine-manifest.json&stallMs=3000${prepare ? '' : '&prepare=0'}`);
     const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);

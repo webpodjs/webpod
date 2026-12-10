@@ -6,13 +6,13 @@ No GPL component is included, and npm is not bundled (host processes read it fro
 
 | Component | Where in dist/ | License |
 |---|---|---|
-| Node.js `lib/`, the version of node-version.json | `node-lib.json` | MIT, `LICENSE.node` (Node's LICENSE file as released) |
-| acorn, acorn-walk (Node's `deps/acorn`) | `node-lib.json` (`internal/deps/acorn/...`) | MIT, in `LICENSE.node` |
+| Node.js `lib/`, the version of node-version.json | `node-lib.json` and its chunks (`node-lib-*.json`) | MIT, `LICENSE.node` (Node's LICENSE file as released) |
+| acorn, acorn-walk (Node's `deps/acorn`) | `node-lib-acorn.json` (`internal/deps/acorn/...`) | MIT, in `LICENSE.node` |
 | cjs-module-lexer (Node's `deps/cjs-module-lexer`) | `node-lib.json` | MIT, in `LICENSE.node` |
 | minimatch (Node's `deps/minimatch`) | `node-lib.json` | ISC, in `LICENSE.node` |
 | undici (Node's `deps/undici`) | `node-lib.json` | MIT, in `LICENSE.node` |
 | llhttp, the wasm build undici ships | `host-node.js` (`llhttpWasmBase64`) | MIT, in `LICENSE.node` |
-| amaro (Node's `deps/amaro`, TypeScript type stripping) | `node-lib.json` | MIT, in `LICENSE.node` |
+| amaro (Node's `deps/amaro`, TypeScript type stripping) | `node-lib-typescript.json` | MIT, in `LICENSE.node` |
 | V8's ValueSerializer wire format (`v8/src/objects/value-serializer.cc`: tags, layout, version 15), which `src/impl-serdes.js` follows (our JS, no V8 code) | `host-node.js` (`serdes`) | BSD-3-Clause, V8's license in `LICENSE.node` |
 | Node.js `src/node_dotenv.cc` (`Dotenv::ParseContent`, ported line for line to `parseDotenv` in `src/impls.js`; `GetDataFromArgs` and `SetEnvironment`, which `--env-file` in `src/boot.js` follows) and `src/node_process_methods.cc` (`LoadEnvFile`), of the version of node-version.json | `host-node.js` | MIT, `LICENSE.node` |
 | HdrHistogram_c (Node's `deps/histogram`), ported to JS in `src/impl-loop.js` (`HdrHistogram`: bucket layout, equivalent-value ranges, the percentile iterator) as `src/node_histogram.cc` uses it | `host-node.js` | CC0 1.0 or BSD-2-Clause, in `LICENSE.node` |

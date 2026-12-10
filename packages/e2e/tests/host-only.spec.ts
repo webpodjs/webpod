@@ -25,11 +25,26 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.tool).toEqual({ runner: 'host', stdout: 'a|b c\n', code: 0 });
   expect(r.toolPwd).toBe('/tmp\n');
   expect(r.toolEnv).toBe('/workspace\n');
+  // WEBPOD_HOST_STATS: the FS Worker's time on a process's requests by mount and type ([count, ms]), a WASI program's
+  // calls by name.
+  const counted = (o: Record<string, [number, number]> | undefined) => !!o && Object.keys(o).length > 0 && Object.values(o).every(([n, ms]) => n > 0 && ms >= 0);
+  // (node -e's: busyMs, no argv after node's options)
+  const node = r.stats.find((s: { busyMs?: number }) => s.busyMs !== undefined), probe = r.stats.find((s: { argv: string }) => s.argv === 'probe cat /workspace/s.txt');
+  expect(counted(node?.server['/workspace']) && counted(node?.server['/root']), JSON.stringify(r.stats)).toBe(true);
+  expect(node.p9.types.Twalk).toBeGreaterThan(0);
+  expect(counted(probe?.server['/workspace']) && counted(probe?.calls) && probe.calls.fd_read[0] > 0, JSON.stringify(r.stats)).toBe(true);
   expect(r.pty).toBe("node-pty: a terminal's program runs in the guest, and this pod has none (guest: false)");
   expect(r.etc).toBe('ENOENT');
   expect(r.home).toBe('h');
   expect(r.homeFromPage).toBe('h');
   expect(r.ready).toBe('UNSUPPORTED');
+  // A watcher gets a host process's changes in batches (a call per change before: 2000 and 800 of them), without the
+  // excluded ones.
+  expect(r.watch.created).toBe(1000);
+  expect(r.watch.excluded).toBe(0);
+  expect(r.watch.calls * 5, JSON.stringify(r.watch)).toBeLessThan(r.watch.events);
+  expect(r.watchHome.created).toBe(400);
+  expect(r.watchHome.calls * 5, JSON.stringify(r.watchHome)).toBeLessThan(r.watchHome.events);
   // Nothing of an engine or an image was fetched.
   const fetched = (r.resources as { name: string; bytes: number }[]).map((x) => x.name);
   // (host-exec's own chunks, fetched ahead once the page is idle, are no engine's: host-node-prisma-engine.js)

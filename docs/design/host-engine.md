@@ -26,7 +26,7 @@ Published next to the engine build; URLs relative to the manifest:
   "assets": { "wasm": "qemu-system-x86_64.wasm", "kernel": "bzImage", "initrd": "initramfs.cpio.zst" } }
 ```
 
-The host resolves `assets` to absolute URLs and passes them through untouched. Optional `build` and `kernel` objects identify the engine build and guest kernel; memory snapshots are bound to them. The QEMU-Wasm build emits a flat asset map instead (`{ js, wasm, worker, data, dataLoader, qemuArgs, build, kernel }`), which the host normalizes to the form above with `engine-worker.js` as the Worker. `qemuArgs` names a module exporting `buildArgs(boot)`, which turns the boot message into QEMU arguments.
+The host resolves `assets` to absolute URLs and passes them through untouched. Optional `build` and `kernel` objects identify the engine build and guest kernel; memory snapshots are bound to them. Optional `features` lists what the engine does beyond this protocol: `lazy-ram`, a guest resumed from a memory snapshot runs before all of its RAM is in ([snapshot.md](snapshot.md), "Lazy RAM restore"); `hold`, its initramfs holds before the data disk for a go line on the agent's port ([agent-protocol.md](agent-protocol.md), "Before the agent"), which the host sends once `pre-root` is on the console (QEMU-Wasm's from 0.5, both). The QEMU-Wasm build emits a flat asset map instead (`{ js, wasm, worker, data, dataLoader, romsData, romsDataLoader, qemuArgs, build, kernel }`), which the host normalizes to the form above with `engine-worker.js` as the Worker. `data` is the guest package (firmware, option ROMs, kernel, initramfs), `romsData` (from 0.5) the firmware and option ROMs alone (340 KB, 121 KB gzipped, against 22.2 MB and 5.8 MB): an incoming boot runs no kernel, and the engine Worker gives such a boot only the ROMs where it has them (`buildArgs`'s `resumeOnly`: the PVH option ROM given as `-option-rom`, so the machine's RAM blocks are the same; snapshot.md §5). `qemuArgs` names a module exporting `buildArgs(boot)`, which turns the boot message into QEMU arguments.
 
 ## 3. Messages
 
@@ -47,10 +47,15 @@ Host -> engine:
                                         // Worker cannot always tell (an iPad asking for desktop
                                         // pages has a Mac's user agent). QEMU-Wasm: WebKit keeps
                                         // 1000 JIT modules instead of 3000
-{ type: "prepare", assets, memory?, tbSize? } // optional, before boot: initialise the runtime
+{ type: "prepare", assets, memory?, tbSize?, guest? } // optional, before boot: initialise the runtime
                                         // (compile, instantiate, guest package, threads); boot may
                                         // follow at once and then only runs main. Engines without it
-                                        // ignore the message. SDK: sent while the FS Worker opens
+                                        // ignore the message. SDK: sent while the FS Worker opens.
+                                        // guest: "later": the boot may resume a snapshot (SDK: a boot
+                                        // snapshot was chosen, or a memory snapshot given), which its
+                                        // message says (incoming). QEMU-Wasm then compiles the wasm and
+                                        // fetches the ROMs only; an incoming boot instantiates with them,
+                                        // any other one fetches the whole package first
 { type: "stop" } // engine answers "exit"; host terminates after a grace period
 { type: "fs", id, op: "read" | "write" | "unlink", path, data? } // engine's emscripten FS (state files)
 
@@ -83,9 +88,11 @@ Engine -> host:
   devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[],
   skipped?: number[], // slots the engine cannot provide (their device Workers are released)
   ram: { id, offset, size }[] } // guest RAM in `memory`; may be empty, see "ram"
-{ type: "ram", memory: SharedArrayBuffer, ram: { id, offset, size }[] }
+{ type: "ram", memory: SharedArrayBuffer, ram: { id, offset, size, lazy? }[] }
                                         // RAM announced after channels (machine init); memory is
-                                        // the current buffer (differs only if the memory grew)
+                                        // the current buffer (differs only if the memory grew);
+                                        // lazy (engines with lazy-ram): the offset in memory of the
+                                        // block's lazy restore state (snapshot.md, "Lazy RAM restore")
 { type: "prepared" } // after prepare (before any boot output)
 { type: "progress", loaded: number, total: number, done: boolean }
                                         // optional: the download of the engine's assets (wasm and guest
@@ -97,18 +104,19 @@ Engine -> host:
                                         // (QEMU-Wasm: src/include/qemu/webpod-stats.h)
 { type: "started" } // guest running
 { type: "exit", code: number }
-{ type: "error", message: string }
+{ type: "error", message: string } // also: a chunk of a lazily restored RAM that did not come in
+                                        // (the engine stopped meanwhile)
 { type: "log", level: string, text: string } // optional (QEMU stdout/stderr)
 { type: "fs-result", id, data?, error? } // answer to "fs"
 ```
 
-`toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure. It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s) of visible time from the boot message, or, from an engine that reports `progress`, from the end of its download: the download itself fails only when it makes no progress for `downloadStallMs` (`engine.downloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. Its error says the boot's last step (`(its last step: engine main, at 4.2 s)`: stuck in QEMU before its chardevs; `downloaded`: in the runtime's start, its threads). The FS Worker's downloads (`download`, §4) time the same way what waits on them: a boot snapshot's import (`fetch-boot-snapshot`) fails when they make no progress for `downloadStallMs`, and the agent's hello (`engine.bootTimeoutMs`, default 120 s: a cold boot reads the image as it goes) waits on past its deadline until they do. `channels` never waits for RAM: block devices issue requests before machine init (which announces RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram` message) only before taking or filling a memory snapshot.
+`toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure. It waits for `channels` `bootTimeoutMs` (`engine.engineTimeoutMs`, default 60 s) of visible time from the boot message, or, from an engine that reports `progress`, from the end of its download: the download itself fails only when it makes no progress for `downloadStallMs` (`engine.downloadStallMs`, default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. Past `bootTimeoutMs` it waits on while the FS Worker's downloads make progress (`PodHost.start`'s `downloads`: a boot snapshot's import shares the network, and the engine's scripts can wait behind it), and fails once they have made none for `downloadStallMs`, so a stuck engine still fails. Its error says the boot's last step (`(its last step: engine main, at 4.2 s)`: stuck in QEMU before its chardevs; `downloaded`: in the runtime's start, its threads). The FS Worker's downloads (`download`, §4) time the same way what waits on them: a boot snapshot's import (`fetch-boot-snapshot`) fails when they make no progress for `downloadStallMs`, and the agent's hello (`engine.bootTimeoutMs`, default 120 s: a cold boot reads the image as it goes) waits on past its deadline until they do. `channels` never waits for RAM: block devices issue requests before machine init (which announces RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram` message) only before taking or filling a memory snapshot.
 
 ## 3b. Memory snapshots (route (c), [snapshot.md](snapshot.md))
 
 Guest RAM is a shared block in the engine's memory and migration runs with `x-ignore-shared`, so the QEMU migration stream carries device/CPU state only. `EngineBackend.snapshotMemory(name)`: drop the guest's page cache (agent) → QMP `migrate-set-capabilities` x-ignore-shared, `stop`, `migrate file:/tmp/webpod-snapshot.state`, poll `query-migrate` → engine `fs` read of the state file → FS Worker `snapshot-memory` (RAM straight from `memory` + device state + disks + binding) → `cont`.
 
-`Pod.boot({ engine: { snapshot: name, fs: () => fsWorker(url, {...spec, restore: name }) } })`: `boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place, checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image) → engine `fs` write of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's agent drops the old session and says hello again; the host skips bytes up to that hello) → `Reseed` (clock, RNG). Any failure stops that engine and cold boots with a fresh FS Worker from the factory (unless `snapshotFallback: false`). The boot timeline gets `ram`, `ram restored`, `device state written`, `migrate-incoming`, `resumed`.
+`Pod.boot({ engine: { snapshot: name, fs: () => fsWorker(url, {...spec, restore: name }) } })`: `boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place, checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image; with the block's `lazy`, a boot snapshot's RAM may come in as the guest runs, [snapshot.md](snapshot.md) "Lazy RAM restore") → engine `fs` write of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's agent drops the old session and says hello again; the host skips bytes up to that hello) → `Reseed` (clock, RNG). Any failure stops that engine and cold boots with a fresh FS Worker from the factory (unless `snapshotFallback: false`). The boot timeline gets `ram`, `ram restored` (`ram restored (lazily: <chunks> chunks, <MB> MB to load)`, then `ram loaded (<ms> ms, <n> waits, <s> s waited)` once it is all in), `device state written`, `migrate-incoming`, `resumed`.
 
 ## 4. Device Workers
 

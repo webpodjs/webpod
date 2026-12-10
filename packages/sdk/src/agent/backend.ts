@@ -5,6 +5,7 @@ import type { AgentRestart, BackendProcess, BackendSpawnRequest, ExitStatus, FsE
 import { hiddenNote, progressTimeout, visibleDeadline, visibleTimeout } from "../timers.js";
 import { ProcessOutput } from "../output.js";
 import { AgentFs, errnoError } from "./fs.js";
+import type { HostGuestUnix, HostUnixConn, HostUnixEvent } from "../host-exec/controller.js";
 import {
   DEFAULT_WINDOW,
   FrameDecoder,
@@ -13,6 +14,7 @@ import {
   type FsReply,
   type GuestHostModeMsg,
   type GuestMsg,
+  type GuestUnixMsg,
   type ListenEntryMsg,
   type HostModeMsg,
   type HostMsg,
@@ -49,6 +51,11 @@ export interface AgentBackendOptions {
    * it is scanned for the agent's hello, requested with one Resume.
    */
   resume?: boolean;
+  /**
+   * Bytes for the guest's initramfs on the agent's port, before the agent runs (the go of its hold,
+   * engines/qemu-wasm/guest/init): written once it resolves, unless the agent said hello first (it went on without them).
+   */
+  preface?: Promise<Uint8Array>;
   /** Milliseconds to wait for the agent's hello (visible time: a hidden page pauses it). Default 30000. */
   helloTimeoutMs?: number;
   /**
@@ -114,6 +121,12 @@ export interface AgentBackend extends PodBackend {
    * to an older agent.
    */
   notifyChanges(changes: FsEvent[]): Promise<boolean>;
+  /**
+   * The agent's last answer to a replay, less than a second ago, said that nothing in the guest watches the workspace's
+   * file system with inotify (agents with `fs-watched`): a recursive mkdir then makes its levels at once. Unknown (an
+   * older agent, no answer yet) is false.
+   */
+  unwatched?(): boolean;
   /** Every guest file system to disk (`sync`; agents with `fs-sync`, else nothing). */
   sync(): Promise<void>;
   /** sync + FIFREEZE of each mount point; the agent thaws by itself after `timeoutMs`. */
@@ -124,11 +137,19 @@ export interface AgentBackend extends PodBackend {
   mount(source: string, target: string, fstype: string, options?: string): Promise<void>;
   /** Host processes' ports held in the guest (agents with `host-listen`), else null. */
   readonly hostListen: import("../host-exec/controller.js").HostGuestPorts | null;
+  /** Host processes' unix sockets in the guest (agents with `host-unix`), else null. */
+  readonly hostUnix: HostGuestUnix | null;
   /** Host mode, when the agent has it (`host-exec`), else null. */
   readonly hostMode: HostModeChannel | null;
   /** kill(2) in the guest with user `uid`'s permission (agents with `kill`): 0 or the errno; else null. */
   readonly killPid: ((pid: number, signal: number, uid: number) => Promise<number>) | null;
 }
+
+/**
+ * How long the agent's answer that nothing in the guest watches the workspace's file system holds (fs-watched), for
+ * the page's recursive mkdirs; the next replay's answer replaces it.
+ */
+const UNWATCHED_MS = 1000;
 
 /** The bytes of FsReplay / FsNotify parts: well within a frame (MAX_FRAME), a few round trips for a big batch. */
 const REPLAY_PART_BYTES = 256 * 1024;
@@ -272,6 +293,63 @@ class AgentProcess implements BackendProcess {
   }
 }
 
+const isUnix = (m: GuestMsg): m is GuestUnixMsg => m.type.startsWith("unix");
+
+/** A unix connection of the agent's (`host-unix`): its frames, and what came before its onmessage was set. */
+class AgentUnixConn implements HostUnixConn {
+  #onmessage: ((m: HostUnixEvent) => void) | null = null;
+  readonly #queue: HostUnixEvent[] = [];
+  #closed = false;
+
+  constructor(
+    readonly conn: number,
+    readonly send: (msg: HostMsg) => Promise<void>,
+    readonly forget: (conn: number) => void,
+  ) {}
+
+  get onmessage(): ((m: HostUnixEvent) => void) | null {
+    return this.#onmessage;
+  }
+
+  set onmessage(f: ((m: HostUnixEvent) => void) | null) {
+    this.#onmessage = f;
+    if (f) for (const m of this.#queue.splice(0)) f(m);
+  }
+
+  /** From the agent (a "close" also when its session ended). */
+  deliver(m: HostUnixEvent): void {
+    if (m.type === "close") {
+      if (this.#closed) return;
+      this.#closed = true;
+      this.forget(this.conn);
+    }
+    if (this.#onmessage) this.#onmessage(m);
+    else this.#queue.push(m);
+  }
+
+  #send(msg: HostMsg): void {
+    if (!this.#closed) void this.send(msg).catch(() => {});
+  }
+
+  write(data: Uint8Array): void {
+    for (let off = 0; off < data.length; off += MAX_CHUNK) this.#send({ type: "unixData", conn: this.conn, data: data.subarray(off, off + MAX_CHUNK) });
+  }
+
+  ack(bytes: number): void {
+    this.#send({ type: "unixAck", conn: this.conn, bytes });
+  }
+
+  end(): void {
+    this.#send({ type: "unixEnd", conn: this.conn });
+  }
+
+  close(): void {
+    this.#send({ type: "unixClose", conn: this.conn });
+    this.#closed = true;
+    this.forget(this.conn);
+  }
+}
+
 /** Connects to a guest agent over `transport` and waits for its hello. */
 /**
  * The hello's deadline: helloTimeoutMs of visible time; with downloads it waits for, on past it until they make no
@@ -306,10 +384,16 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const procs = new Map<number, AgentProcess>();
   const fsRequests = new Map<number, Deferred<FsReply>>();
   const caRequests = new Map<number, { installed: Deferred<CaInstallResult>; settled: Deferred<string[]> }>();
-  const opRequests = new Map<number, Deferred<void>>();
+  const opRequests = new Map<number, Deferred<string>>();
   const listenRequests = new Map<number, Deferred<{ req: number; port: number } | { errno: number }>>();
   const connectRequests = new Map<number, Deferred<{ port: number } | { errno: number }>>();
   const killRequests = new Map<number, Deferred<number>>();
+  // Host unix sockets: the listeners bound in the guest (`ok` once the agent said so; bound again in its next session,
+  // by their requests), the requests waiting for an answer, the connections.
+  const unixListens = new Map<number, { path: string; uid: number; gid: number; umask: number; onConnection: (conn: HostUnixConn) => void; ok: boolean }>();
+  const unixListenRequests = new Map<number, Deferred<number>>();
+  const unixConnectRequests = new Map<number, Deferred<{ conn: HostUnixConn } | { errno: number }>>();
+  const unixConns = new Map<number, AgentUnixConn>();
   const watches = new Map<number, { listener: (events: FsEventMsg[]) => void; path: string; recursive: boolean }>();
   let nextReq = 1;
   let nextWatch = 1;
@@ -347,6 +431,12 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     connectRequests.clear();
     for (const r of killRequests.values()) r.reject(error);
     killRequests.clear();
+    for (const r of unixListenRequests.values()) r.reject(error);
+    unixListenRequests.clear();
+    for (const r of unixConnectRequests.values()) r.reject(error);
+    unixConnectRequests.clear();
+    for (const c of [...unixConns.values()]) c.deliver({ type: "close" });
+    unixConns.clear();
     for (const r of listenSnapshots.values()) r.reject(error);
     listenSnapshots.clear();
     for (const r of caRequests.values()) {
@@ -429,6 +519,51 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       }
     }
   };
+  const unixConn = (conn: number) => {
+    const c = new AgentUnixConn(conn, send, (n) => unixConns.get(n) === c && unixConns.delete(n));
+    unixConns.set(conn, c);
+    return c;
+  };
+  const onUnix = (msg: GuestUnixMsg) => {
+    switch (msg.type) {
+      case "unixListening": {
+        const pending = unixListenRequests.get(msg.req);
+        unixListenRequests.delete(msg.req);
+        const l = unixListens.get(msg.req);
+        if (msg.errno !== 0) unixListens.delete(msg.req);
+        else if (l) l.ok = true;
+        return pending?.resolve(msg.errno);
+      }
+      case "unixAccepted": {
+        const c = unixConn(msg.conn);
+        const l = unixListens.get(msg.req);
+        if (!l) return c.close();
+        try {
+          l.onConnection(c);
+        } catch (err) {
+          log("warn", `a unix connection listener threw: ${(err as Error).message}`);
+          c.close();
+        }
+        return;
+      }
+      case "unixConnected": {
+        const pending = unixConnectRequests.get(msg.req);
+        unixConnectRequests.delete(msg.req);
+        if (msg.errno !== 0) return pending?.resolve({ errno: msg.errno });
+        const c = unixConn(msg.conn);
+        if (!pending) return c.close();
+        return pending.resolve({ conn: c });
+      }
+      case "unixData":
+        return unixConns.get(msg.conn)?.deliver({ type: "data", data: msg.data });
+      case "unixAck":
+        return unixConns.get(msg.conn)?.deliver({ type: "ack", bytes: msg.bytes });
+      case "unixEnd":
+        return unixConns.get(msg.conn)?.deliver({ type: "end" });
+      case "unixClose":
+        return unixConns.get(msg.conn)?.deliver({ type: "close" });
+    }
+  };
   const restartListeners = new Set<(e: AgentRestart) => void>();
   const emitRestart = (e: AgentRestart) => {
     for (const l of [...restartListeners]) {
@@ -505,6 +640,19 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
         () => {},
       );
     }
+    for (const [req, l] of unixListens) {
+      if (!l.ok) {
+        unixListens.delete(req);
+        continue;
+      }
+      const pending = new Deferred<number>();
+      unixListenRequests.set(req, pending);
+      void send({ type: "unixListen", req, path: l.path, uid: l.uid, gid: l.gid, umask: l.umask }).catch(() => {});
+      pending.promise.then(
+        (errno) => errno && log("warn", `unix socket ${l.path.replace(/^\0/, "@")} of a host process is not bound in the guest any more (errno ${errno})`),
+        () => {},
+      );
+    }
     for (const [watch, w] of watches) {
       const req = nextReq++;
       const pending = new Deferred<FsReply>();
@@ -558,7 +706,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     if (msg.type === "result") {
       const pending = opRequests.get(msg.req);
       opRequests.delete(msg.req);
-      if (msg.errno === 0) pending?.resolve();
+      if (msg.errno === 0) pending?.resolve(msg.message);
       else pending?.reject(errnoError(msg.errno, msg.message || `errno ${msg.errno}`));
       return;
     }
@@ -568,6 +716,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       return;
     }
     if (msg.type === "listening") return onListening(msg);
+    if (isUnix(msg)) return onUnix(msg);
     if (msg.type === "hostConnected") {
       const pending = connectRequests.get(msg.req);
       connectRequests.delete(msg.req);
@@ -709,6 +858,13 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   // make the agent drop processes the new session already started. (An agent that restarts its
   // session on its own says hello anyway.)
   if (options.resume) void send({ type: "resume" }).catch(() => {});
+  void options.preface
+    ?.then((bytes) => {
+      if (greeted || closed !== undefined) return;
+      writes = writes.then(() => writer.write(bytes));
+      return writes;
+    })
+    .catch(() => {});
   const helloDeadline = helloWait(options.helloTimeoutMs ?? 30000, options.helloDownloads);
   const agent = await Promise.race([hello.promise, helloDeadline.promise]).finally(helloDeadline.cancel);
   await answer(agent);
@@ -758,10 +914,14 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
   const replayAcks = /(^|\s)fs-replay(\s|$)/.test(agent);
-  // Freeze/Thaw/Reseed/Mount answer quickly; an agent that does not know the message never does.
-  const op = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<void> => {
+  const watchedAnswers = /(^|\s)fs-watched(\s|$)/.test(agent);
+  // Until when nothing in the guest watches the workspace's file system, by the agent's last answer (fs-watched).
+  let unwatchedUntil = 0;
+  // Freeze/Thaw/Reseed/Mount answer quickly; an agent that does not know the message never does. Resolves to the
+  // answer's message.
+  const request = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<string> => {
     const req = nextReq++;
-    const pending = new Deferred<void>();
+    const pending = new Deferred<string>();
     opRequests.set(req, pending);
     const cancel = visibleTimeout(timeoutMs, (hidden, busy) => {
       if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)${hiddenNote(hidden, busy)}`));
@@ -773,12 +933,13 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     });
     return pending.promise;
   };
+  const op = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<void> => request(build, timeoutMs).then(() => {});
   // A part of the page's changes whose replay the agent's restart cut off goes to its next session: a replay can be
-  // done again, and settle() waits for it.
-  const replay = async (changes: FsEventMsg[]): Promise<void> => {
+  // done again, and settle() waits for it. Resolves to the agent's answer ("unwatched": nothing watches).
+  const replay = async (changes: FsEventMsg[]): Promise<string> => {
     for (;;) {
       try {
-        return await op((req) => ({ type: "fsReplay", req, changes }), 600000);
+        return await request((req) => ({ type: "fsReplay", req, changes }), 600000);
       } catch (e) {
         if (!(e instanceof WebPodError && e.code === "AGENT_RESTARTED" && closed === undefined)) throw e;
       }
@@ -814,6 +975,44 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
           connectRequests.set(req, pending);
           send({ type: "hostConnect", req, port }).catch((e) => {
             connectRequests.delete(req);
+            pending.reject(e);
+          });
+          return pending.promise;
+        },
+      }
+    : null;
+
+  // Host processes' unix sockets (agents with host-unix): a listener is known before its answer (a guest connection may
+  // come right after it), and its socket bound again in the agent's next session.
+  const hostUnix: HostGuestUnix | null = /(^|\s)host-unix(\s|$)/.test(agent)
+    ? {
+        listen(path, uid, gid, umask, onConnection) {
+          const req = nextReq++;
+          const pending = new Deferred<number>();
+          unixListenRequests.set(req, pending);
+          unixListens.set(req, { path, uid, gid, umask, onConnection, ok: false });
+          send({ type: "unixListen", req, path, uid, gid, umask }).catch((e) => {
+            unixListenRequests.delete(req);
+            pending.reject(e);
+          });
+          return pending.promise.then(
+            (errno) => (errno === 0 ? { req } : { errno }),
+            (e) => {
+              unixListens.delete(req);
+              throw e;
+            },
+          );
+        },
+        unlisten(req) {
+          unixListens.delete(req);
+          void send({ type: "unixUnlisten", req }).catch(() => {});
+        },
+        connect(path, uid, gid) {
+          const req = nextReq++;
+          const pending = new Deferred<{ conn: HostUnixConn } | { errno: number }>();
+          unixConnectRequests.set(req, pending);
+          send({ type: "unixConnect", req, path, uid, gid }).catch((e) => {
+            unixConnectRequests.delete(req);
             pending.reject(e);
           });
           return pending.promise;
@@ -896,6 +1095,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     },
     onAgentRestart,
     hostListen,
+    hostUnix,
     hostMode,
     listens,
     killPid,
@@ -911,8 +1111,14 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       const parts = replayParts(changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })));
       if (!replayAcks) return parts.reduce((p, part) => p.then(() => send({ type: "fsNotify", changes: part })), Promise.resolve()).then(() => false);
       // Each answered once its part is replayed: behind a backlog of earlier ones, so no 30 s limit.
-      return parts.reduce((p, part) => p.then(() => replay(part)), Promise.resolve()).then(() => true);
+      return parts
+        .reduce((p, part) => p.then(async (none) => (await replay(part)) === "unwatched" && none), Promise.resolve(true))
+        .then((none) => {
+          unwatchedUntil = watchedAnswers && none ? performance.now() + UNWATCHED_MS : 0;
+          return true;
+        });
     },
+    unwatched: () => unwatchedUntil > performance.now(),
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
       const id = nextId++;

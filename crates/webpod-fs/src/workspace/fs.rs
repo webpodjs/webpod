@@ -22,6 +22,10 @@ pub(crate) const INLINE_MAX: u64 = 16 << 10;
 /// Total inline bytes kept in memory by default ([`Workspace::set_inline_budget`]); beyond it,
 /// files go to the content store.
 pub const INLINE_BUDGET: u64 = 64 << 20;
+/// A new file still open this long (s) is logged by the next periodic sync with what it has then
+/// ([`Workspace::materialize`]): a long download or an appended log is partial after a crash, as
+/// before, rather than lost whole.
+pub(crate) const PENDING_OPEN_SECS: i64 = 5;
 
 /// Options for [`Workspace::open`].
 pub struct WorkspaceOptions {
@@ -162,10 +166,32 @@ pub struct Workspace<C, L> {
     /// Files truncated to 0 while open (O_TRUNC, ftruncate), logged at their last close
     /// ([`Workspace::replaced`]).
     truncated: BTreeSet<Ino>,
+    /// The small files with objects of their own still to move into packs ([`Workspace::migrate_step`]),
+    /// the next last; `None` until the first step lists them.
+    migrating: Option<Vec<Ino>>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
     pub(crate) inline_bytes: u64,
     inline_budget: u64,
+    /// Opened from version 2's log with version 1's guard lost (unreadable): written again.
+    recovered: bool,
+    /// Opened without a log: a new store, its root made by this open.
+    fresh: bool,
+    /// What the log's writes failed with (not ENOSPC) for changes refused since
+    /// [`Workspace::take_log_failures`], each text once.
+    log_failures: Vec<String>,
+    /// New regular files whose creation is not logged yet ([`Pending`]): it is logged with their
+    /// bytes once those are durable ([`Workspace::materialize`]), so that after a crash a new file
+    /// is whole or absent (docs/design/workspace-fs.md). Their links by directory and name.
+    pending: BTreeMap<Ino, Pending>,
+    pending_at: HashMap<(Ino, Vec<u8>), Ino>,
+    /// A log write failed for want of space since the last one that did not: new files are logged
+    /// at once meanwhile, so that the create that finds no room gets ENOSPC.
+    log_full: bool,
+    /// Objects of files whose removal is logged but maybe not durable yet: removed once the log is
+    /// flushed ([`Workspace::flush_log`]), so that a power loss that drops the removal's record
+    /// leaves the file as it was, with its bytes, not reading zeros.
+    doomed: Vec<Ino>,
 }
 
 fn valid_name(name: &[u8]) -> R<()> {
@@ -184,6 +210,23 @@ struct Meta {
     attr: Attr,
     parent: Ino,
     name: Vec<u8>,
+}
+
+/// A new regular file whose creation is not logged yet ([`Workspace::materialize`]): its links
+/// (none once all were removed while it is open) and when it was made.
+struct Pending {
+    links: Vec<(Ino, Vec<u8>)>,
+    since: Timespec,
+}
+
+/// What a sync logs of the new files whose creation is not logged: the closed ones (the sync
+/// after a burst), those and the ones open for [`PENDING_OPEN_SECS`] (the periodic sync), or all
+/// (a sync).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Closed,
+    Periodic,
+    All,
 }
 
 /// What a structural operation changed in memory, put back when its log record cannot be
@@ -276,6 +319,26 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Logs `ops`; when that fails, puts back what `u` recorded and returns the error. A packed
     /// file's pack is flushed before a record that points into it.
     async fn commit(&mut self, ops: &[Op], u: Undo) -> R<()> {
+        // What refers to new files whose creation is not logged goes with them later; a record left
+        // with only directories' times is not written (their next one has them).
+        let kept: Vec<Op>;
+        let ops = if self.pending.is_empty() {
+            ops
+        } else {
+            kept = ops
+                .iter()
+                .filter(|op| !self.logs_pending(op))
+                .cloned()
+                .collect();
+            if kept.len() < ops.len()
+                && kept
+                    .iter()
+                    .all(|op| matches!(op, Op::Put(n) if n.attr.kind == Kind::Dir))
+            {
+                return Ok(());
+            }
+            &kept[..]
+        };
         let packs: Vec<u32> = ops
             .iter()
             .filter_map(|op| match op {
@@ -290,13 +353,114 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 return Err(e);
             }
         }
-        match self.log.append(ops).await {
-            Ok(()) => Ok(()),
+        let mut appended = self.log.append(ops).await;
+        if matches!(appended, Err(crate::Error::NoSpace(_))) && self.made_room().await {
+            appended = self.log.append(ops).await;
+        }
+        match appended {
+            Ok(()) => {
+                self.log_full = false;
+                Ok(())
+            }
             Err(e) => {
                 self.undo(u);
+                self.log_full |= matches!(e, crate::Error::NoSpace(_));
+                if let crate::Error::Io(m) = &e {
+                    if !self.log_failures.contains(m) {
+                        self.log_failures.push(m.clone());
+                    }
+                }
                 Err(e.into())
             }
         }
+    }
+
+    /// Whether `op` refers to a new file whose creation is not logged ([`Workspace::pending`]).
+    fn logs_pending(&self, op: &Op) -> bool {
+        match op {
+            Op::Put(n) => self.pending.contains_key(&n.attr.ino),
+            Op::Del(ino) | Op::Link { ino, .. } => self.pending.contains_key(ino),
+            Op::Unlink { dir, name } => self.pending_at.contains_key(&(*dir, name.clone())),
+        }
+    }
+
+    /// If `ino` is a new file whose creation is not logged: linked as `dir/name` too.
+    fn pending_linked(&mut self, ino: Ino, dir: Ino, name: &[u8]) {
+        if let Some(p) = self.pending.get_mut(&ino) {
+            p.links.push((dir, name.to_vec()));
+            self.pending_at.insert((dir, name.to_vec()), ino);
+        }
+    }
+
+    /// If `ino` is a new file whose creation is not logged: no longer linked as `dir/name`, and gone
+    /// with its node.
+    fn pending_unlinked(&mut self, ino: Ino, dir: Ino, name: &[u8]) {
+        let Some(p) = self.pending.get_mut(&ino) else {
+            return;
+        };
+        p.links.retain(|(d, n)| !(*d == dir && n == name));
+        self.pending_at.remove(&(dir, name.to_vec()));
+        if !self.nodes.contains_key(&ino) {
+            self.pending.remove(&ino);
+        }
+    }
+
+    /// Logs the creation of those of `inos` that are new files not logged yet and linked, each one's
+    /// bytes made durable first (its object, or its pack; an inline file's are in its node), all in
+    /// one record: after a crash each is whole or absent. One whose bytes cannot be made durable (on
+    /// a full origin, an object that could not be made), and after it those whose bytes need a flush
+    /// (not tried), or all of them when the record cannot be written, stay as they are for a later
+    /// sync, with the error.
+    async fn materialize(&mut self, inos: &[Ino]) -> R<()> {
+        let mut failed = None;
+        let (mut ops, mut dirs, mut done) = (Vec::new(), BTreeSet::new(), Vec::new());
+        for &ino in inos {
+            let links = match self.pending.get(&ino) {
+                Some(p) if !p.links.is_empty() => p.links.clone(),
+                _ => continue,
+            };
+            let n = &self.nodes[&ino];
+            let flush =
+                n.inline.is_none() && n.packed.is_none_or(|e| self.pack_dirty.contains(&e.pack));
+            if flush && failed.is_some() {
+                continue;
+            }
+            if let Err(e) = self.flush_bytes(ino).await {
+                failed = Some(e);
+                continue;
+            }
+            ops.push(self.put(ino));
+            for (dir, name) in links {
+                dirs.insert(dir);
+                ops.push(Op::Link { dir, name, ino });
+            }
+            done.push(ino);
+        }
+        if !done.is_empty() {
+            ops.extend(dirs.into_iter().map(|d| self.put(d)));
+            if let Err(e) = self.log.append(&ops).await {
+                self.log_full |= matches!(e, crate::Error::NoSpace(_));
+                return Err(e.into());
+            }
+            self.log_full = false;
+            for ino in done {
+                for link in self.pending.remove(&ino).map_or(Vec::new(), |p| p.links) {
+                    self.pending_at.remove(&link);
+                }
+                self.dirty.remove(&ino);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The store as a compaction writes it: without the new files whose creation is not logged,
+    /// nor their links.
+    fn log_snapshot(&self) -> Vec<Op> {
+        let mut ops = snapshot(&self.nodes);
+        if !self.pending.is_empty() {
+            ops.retain(|op| !self.logs_pending(op));
+        }
+        ops
     }
 
     /// Opens a workspace from its log files and content store, replaying the log, dropping a
@@ -369,13 +533,54 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         strict: bool,
     ) -> R<Self> {
         let (mut log, mut txns) = LogPair::open(logs).await?;
-        if log.guarded() {
+        let mut recovered = false;
+        if !log.guarded() && txns.is_empty() {
+            // Version 1's pair has no log (both files missing, empty, or torn at their first
+            // record): a fresh store only if nothing else is in it. Version 2's pair holding a log
+            // means version 1's guard was lost (a short read, a crash between a truncate and its
+            // write): the store opens from version 2, the guard written again. Contents with no
+            // log at all are not taken for garbage, nor is a log file with bytes but no log that
+            // reads (all of a store's files may be inline in its log): the store is refused as it
+            // is.
+            let mut unreadable = log.unreadable();
+            if let Some(v2) = alt.take() {
+                let (log2, txns2) = LogPair::open(v2).await?;
+                if !txns2.is_empty() && log2.version() == V2 {
+                    let mut v1 = log.into_files();
+                    let g = guard();
+                    for f in v1.iter_mut() {
+                        let _ = async {
+                            f.truncate(0).await?;
+                            f.write_at(0, &g).await?;
+                            f.flush().await
+                        }
+                        .await;
+                    }
+                    alt = Some(v1);
+                    (log, txns) = (log2, txns2);
+                    recovered = true;
+                } else {
+                    unreadable |= log2.unreadable();
+                    alt = Some(log2.into_files());
+                }
+            }
+            if txns.is_empty()
+                && (unreadable
+                    || !content.list().await?.is_empty()
+                    || !content.pack_list().await?.is_empty())
+            {
+                return Err(Errno::EUCLEAN);
+            }
+        }
+        if recovered {
+            // (opened from version 2's log above)
+        } else if log.guarded() {
             // Version 2: its log is the other pair (a version 1 caller gets the EIO a release
             // without packs gets).
             let v2 = alt.take().ok_or(Errno::EIO)?;
             let (log2, txns2) = LogPair::open(v2).await?;
             if txns2.is_empty() || log2.version() != V2 {
-                return Err(Errno::EIO); // the guard without its log: nothing to open
+                return Err(Errno::EUCLEAN); // the guard without its log: nothing to open
             }
             // Both of version 1's files the guard (a switch whose second guard failed left one
             // the old log): best effort.
@@ -393,9 +598,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
             alt = Some(v1);
             (log, txns) = (log2, txns2);
-        } else if let Some(v2) = alt.as_mut() {
+        } else if let Some(v2) = alt.as_mut().filter(|_| !txns.is_empty()) {
             // A switch to version 2 that did not finish (the guard is written before anything
-            // else goes to version 2): what it left goes.
+            // else goes to version 2): what it left goes, version 1's log being there.
             for f in v2.iter_mut() {
                 f.truncate(0).await?;
                 f.flush().await?;
@@ -405,7 +610,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
         }
         let mut nodes = HashMap::new();
-        if txns.is_empty() {
+        let fresh = txns.is_empty();
+        if fresh {
             let now = (opts.clock)();
             let mut root = new_node(
                 ROOT_INO,
@@ -438,6 +644,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 None => {}
             }
         }
+        // The store opens (a refusal above left it as it was): what its contents need is made.
+        content.prepare().await?;
         // Orphans: inodes unlinked while open when the crash happened (or the dump was taken).
         let orphans: Vec<Ino> = nodes
             .values()
@@ -486,10 +694,18 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             compact_off: false,
             dirty: BTreeSet::new(),
             truncated: BTreeSet::new(),
+            migrating: None,
             events: Vec::new(),
             opts,
             inline_bytes,
             inline_budget: INLINE_BUDGET,
+            recovered,
+            fresh,
+            log_failures: Vec::new(),
+            pending: BTreeMap::new(),
+            pending_at: HashMap::new(),
+            log_full: false,
+            doomed: Vec::new(),
         };
         // Best effort: what fails (a full origin) leaves the store as it is, at version 2, its
         // packs read; changed nodes stay dirty for the next sync.
@@ -533,7 +749,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     }
 
     fn put(&self, ino: Ino) -> Op {
-        Op::Put(Box::new(self.nodes[&ino].clone()))
+        Op::Put(Box::new(logged(&self.nodes[&ino])))
     }
 
     /// Guest path of a directory (of any inode: its primary link's).
@@ -642,10 +858,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             let mut u = Undo::default();
             u.dirty.push((ino, self.dirty.remove(&ino)));
             u.removed.push(self.nodes.remove(&ino).expect("exists"));
+            let logged = !self.pending.contains_key(&ino);
             self.commit(&[Op::Del(ino)], u).await?;
+            self.pending.remove(&ino);
             match inline {
                 Some(len) => self.inline_bytes -= len,
-                None if object => self.content.remove(ino).await?,
+                None if object => self.remove_object(ino, logged).await?,
                 None => self.pack_gone = true,
             }
         }
@@ -667,7 +885,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// its node logged now rather than at the next sync, as ext4's auto_da_alloc does: the
     /// truncate was logged at once, so a state rebuilt from the log before that sync (a crash,
     /// another tab taking the workspace over) would have the file empty. Best effort: what fails
-    /// stays dirty for the next sync. New files keep the periodic sync (npm install's thousands).
+    /// stays dirty for the next sync. New files wait for a sync (npm install's thousands): the FS
+    /// Worker's of the closed files shortly after a burst of changes ([`Workspace::sync_closed`]).
     async fn replaced(&mut self, ino: Ino) {
         if self.truncated.remove(&ino) && self.dirty.contains(&ino) {
             let _ = self.make_durable(ino).await;
@@ -707,9 +926,16 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if matches!(kind, Kind::Dir | Kind::Symlink) {
             return Err(Errno::EINVAL);
         }
-        let ino = self
+        let ino = match self
             .add_entry_with(dir, name, kind, perm, uid, gid, &[], rdev)
-            .await?;
+            .await
+        {
+            Err(Errno::ENOSPC) if self.made_room().await => {
+                self.add_entry_with(dir, name, kind, perm, uid, gid, &[], rdev)
+                    .await?
+            }
+            r => r?,
+        };
         self.getattr(ino)
     }
 
@@ -812,7 +1038,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             },
             self.put(dir),
         ];
-        if let Err(e) = self.commit(&ops, u).await {
+        // A regular file is logged once its bytes are durable ([`Workspace::materialize`]), unless the
+        // origin is known to be full: then at once, as before, for the create that finds no room to
+        // get ENOSPC.
+        if kind == Kind::File && !self.log_full && !self.content.known_full() {
+            let links = Vec::new();
+            self.pending.insert(ino, Pending { links, since: now });
+            self.pending_linked(ino, dir, name);
+        } else if let Err(e) = self.commit(&ops, u).await {
             if object {
                 let _ = self.content.remove(ino).await;
             }
@@ -863,6 +1096,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.put(ino),
         ];
         self.commit(&ops, u).await?;
+        // (a new file whose creation is not logged: logged with its links)
+        self.pending_linked(ino, dir, name);
         let path = self.entry_path(dir, name);
         self.event(EventKind::Create, path, false);
         self.getattr(ino)
@@ -949,9 +1184,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         ];
         let (more, remove) = self.drop_link(ino, dir, name, now, &mut u);
         ops.extend(more);
+        let logged = !self.pending.contains_key(&ino);
         self.commit(&ops, u).await?;
+        self.pending_unlinked(ino, dir, name);
         if remove {
-            self.content.remove(ino).await?;
+            self.remove_object(ino, logged).await?;
         }
         self.event(EventKind::Delete, path, rmdir);
         Ok(())
@@ -998,12 +1235,45 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 _ => {}
             }
         }
-        // Over a file (write-file-atomic: a temp file written, then renamed over the old one): the
-        // source's bytes made durable and its node logged first, as ext4's auto_da_alloc does, so
-        // that a state rebuilt from the log has its contents under the name, not the empty file it
-        // was until a sync. Best effort: the rename goes on.
-        if dst.is_some() && !src_dir && self.dirty.contains(&src) {
-            let _ = self.make_durable(src).await;
+        // A new file whose creation is not logged, over one that is: logged first, with its bytes, or
+        // a crash after the rename's record would leave neither (write-file-atomic). A directory's
+        // closed new files too: a tree written in a temporary directory and renamed into place (wpm's
+        // packages) is then whole under its new name, none of its files absent. The rename fails if
+        // they cannot be. An open one stays as it is (whole or absent after a crash), and so does a
+        // new file renamed to a free name or over another new one.
+        let new: Vec<Ino> = if src_dir {
+            self.pending
+                .iter()
+                .filter(|&(&i, p)| {
+                    self.nodes[&i].pins == 0
+                        && p.links.iter().any(|&(d, _)| self.is_ancestor(src, d))
+                })
+                .map(|(&i, _)| i)
+                .collect()
+        } else if self.pending.contains_key(&src)
+            && dst.is_some_and(|d| !self.pending.contains_key(&d))
+        {
+            vec![src]
+        } else {
+            Vec::new()
+        };
+        self.materialize(&new).await?;
+        // The source's bytes made durable first, a directory's files' too (their nodes logged in one
+        // record before the rename's, a file's in it): a state rebuilt from the log (a page gone at
+        // once, before the next sync) has the contents under the new name, not the partial ones an
+        // earlier sync logged. A file renamed over another, as ext4's auto_da_alloc does; a tree
+        // renamed into place, as data=ordered gives it. Best effort: the rename goes on.
+        let mut src_durable = false;
+        if src_dir {
+            let moved: Vec<Ino> = self
+                .dirty
+                .iter()
+                .copied()
+                .filter(|&i| i != src && !self.pending.contains_key(&i) && self.is_ancestor(src, i))
+                .collect();
+            let _ = self.make_durable_all(&moved).await;
+        } else if self.dirty.contains(&src) && !self.pending.contains_key(&src) {
+            src_durable = self.flush_bytes(src).await.is_ok();
         }
         let (opath, npath) = (self.entry_path(odir, oname), self.entry_path(ndir, nname));
         let now = self.now();
@@ -1065,9 +1335,18 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             ops.push(self.put(ndir));
         }
         ops.push(self.put(src));
+        let dst_logged = dst.is_some_and(|d| !self.pending.contains_key(&d));
         self.commit(&ops, u).await?;
+        if let Some(d) = dst {
+            self.pending_unlinked(d, ndir, nname);
+        }
+        self.pending_unlinked(src, odir, oname);
+        self.pending_linked(src, ndir, nname);
+        if src_durable {
+            self.dirty.remove(&src);
+        }
         if let Some(ino) = remove_content {
-            self.content.remove(ino).await?;
+            self.remove_object(ino, dst_logged).await?;
         }
         self.event(EventKind::Delete, opath, src_dir);
         self.event(EventKind::Create, npath, src_dir);
@@ -1075,6 +1354,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     }
 
     pub async fn setattr(&mut self, ino: Ino, set: SetAttr) -> R<Attr> {
+        match self.set_attr(ino, set).await {
+            Err(Errno::ENOSPC) if self.made_room().await => self.set_attr(ino, set).await,
+            r => r,
+        }
+    }
+
+    async fn set_attr(&mut self, ino: Ino, set: SetAttr) -> R<Attr> {
         let n = self.node(ino)?;
         let (kind, old_size) = (n.attr.kind, n.attr.size);
         if let Some(size) = set.size {
@@ -1216,6 +1502,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
 
     /// Writes `data` at `offset`, extending the file as needed.
     pub async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> R<usize> {
+        match self.write_bytes(ino, offset, data).await {
+            Err(Errno::ENOSPC) if self.made_room().await => {
+                self.write_bytes(ino, offset, data).await
+            }
+            r => r,
+        }
+    }
+
+    async fn write_bytes(&mut self, ino: Ino, offset: u64, data: &[u8]) -> R<usize> {
         let a = self.node(ino)?.attr;
         match a.kind {
             Kind::File => {}
@@ -1291,17 +1586,88 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
 
     /// Makes `ino`'s data and attributes durable.
     pub async fn fsync(&mut self, ino: Ino) -> R<()> {
-        self.node(ino)?;
+        // A new file not logged yet, or a directory's (their links; their bytes too, as they are):
+        // logged now.
+        let new: Vec<Ino> = if self.node(ino)?.attr.kind == Kind::Dir {
+            self.pending
+                .iter()
+                .filter(|(_, p)| p.links.iter().any(|&(d, _)| d == ino))
+                .map(|(&i, _)| i)
+                .collect()
+        } else {
+            self.pending
+                .contains_key(&ino)
+                .then_some(ino)
+                .into_iter()
+                .collect()
+        };
+        self.materialize(&new).await?;
         if self.dirty.contains(&ino) {
             self.make_durable(ino).await?;
         }
+        self.flush_log().await
+    }
+
+    /// The object of `ino`, a file whose removal was just logged (`logged`; else a new file whose
+    /// creation never was): removed once that record is flushed ([`Workspace::doomed`]), or now.
+    async fn remove_object(&mut self, ino: Ino, logged: bool) -> R<()> {
+        if logged {
+            self.doomed.push(ino);
+            return Ok(());
+        }
+        Ok(self.content.remove(ino).await?)
+    }
+
+    /// After an ENOSPC: whether room was made, by removing the objects of the files whose removal
+    /// waits for the log's flush (the log flushed first), for what found none to be tried again.
+    async fn made_room(&mut self) -> bool {
+        !self.doomed.is_empty() && self.flush_log().await.is_ok()
+    }
+
+    /// Flushes the log, then removes the objects of the files whose removal it now holds durably
+    /// ([`Workspace::doomed`]). One that cannot be removed is an orphan, which the next open collects.
+    async fn flush_log(&mut self) -> R<()> {
         self.log.flush().await?;
+        for ino in std::mem::take(&mut self.doomed) {
+            let _ = self.content.remove(ino).await;
+        }
         Ok(())
     }
 
     /// A dirty `ino`'s bytes made durable (its object, or its pack), then its node logged (the log
     /// not flushed); still dirty if this fails, for a later fsync or sync.
     async fn make_durable(&mut self, ino: Ino) -> R<()> {
+        if self.pending.contains_key(&ino) {
+            return self.materialize(&[ino]).await;
+        }
+        self.flush_bytes(ino).await?;
+        self.log.append(&[self.put(ino)]).await?;
+        self.dirty.remove(&ino);
+        Ok(())
+    }
+
+    /// [`Workspace::make_durable`] of `inos`, their nodes logged in one record; those whose bytes
+    /// could not be made durable stay dirty.
+    async fn make_durable_all(&mut self, inos: &[Ino]) -> R<()> {
+        let mut done = Vec::new();
+        for &ino in inos {
+            if self.flush_bytes(ino).await.is_ok() {
+                done.push(ino);
+            }
+        }
+        if done.is_empty() {
+            return Ok(());
+        }
+        let puts: Vec<Op> = done.iter().map(|&i| self.put(i)).collect();
+        self.log.append(&puts).await?;
+        for ino in done {
+            self.dirty.remove(&ino);
+        }
+        Ok(())
+    }
+
+    /// A file's bytes made durable: its object, or its pack (an inline file's are in its node).
+    async fn flush_bytes(&mut self, ino: Ino) -> R<()> {
         let n = &self.nodes[&ino];
         let flushed = match (&n.inline, n.packed) {
             (None, None) if n.attr.kind == Kind::File => self.content.flush(ino).await,
@@ -1312,19 +1678,54 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
             _ => Ok(()),
         };
-        flushed?;
-        self.log.append(&[self.put(ino)]).await?;
-        self.dirty.remove(&ino);
-        Ok(())
+        Ok(flushed?)
     }
 
     /// Makes everything durable, compacting the log when it has grown.
     pub async fn sync(&mut self) -> R<()> {
+        self.sync_files(Scope::All).await
+    }
+
+    /// [`Workspace::sync`] but for the files open now, which stay dirty for a later sync (at its
+    /// close a file goes into a pack, or a store holding a new file's bytes back makes its object:
+    /// flushing it now would make that object first): the FS Worker's sync shortly after a burst
+    /// of changes, so that a page gone at once (a crash, a killed browser) leaves the files
+    /// written and closed just before it as they were. Of the new files not logged yet, the closed
+    /// ones are logged ([`Workspace::materialize`]).
+    pub async fn sync_closed(&mut self) -> R<()> {
+        self.sync_files(Scope::Closed).await
+    }
+
+    async fn sync_files(&mut self, scope: Scope) -> R<()> {
+        let closed = scope == Scope::Closed;
+        // New files whose creation is not logged: the closed ones, at the periodic sync the ones
+        // open for a while too, at a sync all; each with its bytes ([`Workspace::materialize`]).
+        let now = (scope == Scope::Periodic && !self.pending.is_empty()).then(|| self.now());
+        let new: Vec<Ino> = self
+            .pending
+            .iter()
+            .filter(|&(i, p)| {
+                !p.links.is_empty()
+                    && (scope == Scope::All
+                        || self.nodes.get(i).is_some_and(|n| n.pins == 0)
+                        || now.is_some_and(|t| t.sec - p.since.sec >= PENDING_OPEN_SECS))
+            })
+            .map(|(&i, _)| i)
+            .collect();
+        let new_failed = self.materialize(&new).await.err();
         // (truncated without an open: no close follows; the sync logs it)
         let nodes = &self.nodes;
         self.truncated
             .retain(|i| nodes.get(i).is_some_and(|n| n.pins > 0));
-        let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
+        let dirty: Vec<Ino> = if closed {
+            let (open, shut): (BTreeSet<Ino>, BTreeSet<Ino>) = std::mem::take(&mut self.dirty)
+                .into_iter()
+                .partition(|i| nodes.get(i).is_some_and(|n| n.pins > 0));
+            self.dirty = open;
+            shut.into_iter().collect()
+        } else {
+            std::mem::take(&mut self.dirty).into_iter().collect()
+        };
         // Packs first: the records point into them. A file whose contents cannot be made durable
         // (on a full origin, an object that could not be made) stays dirty, and so do those with
         // objects after it, not tried: the next sync logs them. The others' records are logged all
@@ -1344,6 +1745,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             let Some(n) = self.nodes.get(&ino) else {
                 continue;
             };
+            // (a new file not logged yet: by materialize, above, when it is due)
+            if self.pending.contains_key(&ino) {
+                kept.push(ino);
+                continue;
+            }
             let durable = if n.inline.is_some() || n.attr.kind != Kind::File {
                 true
             } else if n.packed.is_some() {
@@ -1371,21 +1777,29 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.log.append(&ops).await
         };
         if let Err(e) = logged {
+            self.log_full |= matches!(e, crate::Error::NoSpace(_));
             self.dirty
                 .extend(dirty.into_iter().filter(|i| self.nodes.contains_key(i)));
-            let _ = self.log.flush().await;
+            let _ = self.flush_log().await;
             return Err(e.into());
+        }
+        if !ops.is_empty() {
+            self.log_full = false;
         }
         self.dirty.extend(kept);
         if let Some(e) = failed {
-            let _ = self.log.flush().await;
+            let _ = self.flush_log().await;
             return Err(e.into());
+        }
+        if let Some(e) = new_failed {
+            let _ = self.flush_log().await;
+            return Err(e);
         }
         // Durable first: a compaction (into the other file) that fails, as on a full origin where
         // that file has no room (WebKit), leaves them logged, and is tried again later.
-        self.log.flush().await?;
+        self.flush_log().await?;
         if self.log.wants_compaction() || self.log.shrunk(self.nodes.len()) {
-            let snap = snapshot(&self.nodes);
+            let snap = self.log_snapshot();
             if self.log.compact(&snap).await.is_err() {
                 self.log.defer_compaction();
             }
@@ -1409,7 +1823,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// sync saw a packed file go: a guest's `rm -rf` may be removing the files a step would move.
     /// Not at a close or a page's hide, whose sync no later one follows to log the step.
     pub async fn periodic_sync(&mut self) -> R<()> {
-        self.sync().await?;
+        self.sync_files(Scope::Periodic).await?;
         if !std::mem::take(&mut self.pack_churn) && (self.pack_check || self.compacting.is_some()) {
             self.pack_check = false;
             self.compact_step().await;
@@ -1521,6 +1935,75 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.compacting = None;
             self.pack_gone = true;
         }
+    }
+
+    /// A step of moving the small files that have objects of their own into packs, where packs are
+    /// on: a store written while they were off (Chromium's before 0.5) reads every such file through
+    /// an OPFS handle of its own, about 1 ms each in Chromium against a pack's few µs. Up to
+    /// `max_files` of them, and `max_bytes` of their contents (one file at least), siblings
+    /// together (a directory read in order reads its pack in order). Only closed files without
+    /// changes to log (an open one goes at its close, a dirty one at a later step). Each is a
+    /// [`Workspace::pack_file`]: logged at the next sync, its object removed after that. How many
+    /// went; 0 once none is left (or the origin has no room, or a move failed: not again in this
+    /// session).
+    pub async fn migrate_step(&mut self, max_files: usize, max_bytes: u64) -> R<usize> {
+        if !self.packing() {
+            return Ok(0);
+        }
+        let movable = |n: &Node| {
+            n.attr.kind == Kind::File
+                && n.inline.is_none()
+                && n.packed.is_none()
+                && n.pins == 0
+                && n.attr.nlink > 0
+                && (1..=PACK_MAX).contains(&n.attr.size)
+        };
+        if self.migrating.is_none() {
+            let mut todo: Vec<(Ino, &[u8], Ino)> = self
+                .nodes
+                .values()
+                .filter(|n| movable(n))
+                .map(|n| (n.parent, n.name.as_slice(), n.attr.ino))
+                .collect();
+            todo.sort_unstable();
+            self.migrating = Some(todo.into_iter().rev().map(|(_, _, ino)| ino).collect());
+        }
+        // Room for the step's extents, their objects going only after the next sync.
+        if !self
+            .content
+            .room_for(max_bytes.max(PACK_MAX).saturating_mul(2))
+            .await
+        {
+            return Ok(0);
+        }
+        let (mut moved, mut bytes) = (0, 0u64);
+        while moved < max_files {
+            let Some(&ino) = self.migrating.as_ref().and_then(|v| v.last()) else {
+                break;
+            };
+            let size = match self.nodes.get(&ino) {
+                Some(n)
+                    if movable(n) && !self.dirty.contains(&ino) && !self.stale.contains(&ino) =>
+                {
+                    n.attr.size
+                }
+                _ => {
+                    self.migrating.as_mut().expect("listed").pop();
+                    continue;
+                }
+            };
+            if moved > 0 && bytes + size > max_bytes {
+                break;
+            }
+            self.migrating.as_mut().expect("listed").pop();
+            if let Err(e) = self.pack_file(ino).await {
+                self.migrating = Some(Vec::new());
+                return Err(e);
+            }
+            moved += 1;
+            bytes += size;
+        }
+        Ok(moved)
     }
 
     /// `ino`'s extent `e` appended to the pack appended to (or a new one): where it is now.
@@ -1677,7 +2160,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let Some(mut v2) = self.alt.take() else {
             return Err(Errno::EIO);
         };
-        let snap = snapshot(&self.nodes);
+        let snap = self.log_snapshot();
         let created = match LogPair::init(&mut v2, V2, FEATURE_PACKS, &snap).await {
             Ok(len) => len,
             Err(e) => {
@@ -1730,7 +2213,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         self.sync().await?;
         let mut v1 = self.alt.take().ok_or(Errno::EIO)?;
-        let snap = snapshot(&self.nodes);
+        let snap = self.log_snapshot();
         let created = match LogPair::init(&mut v1, super::log::V1, 0, &snap).await {
             Ok(len) => len,
             Err(e) => {
@@ -1816,6 +2299,22 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         self.log.version()
     }
 
+    /// Whether it opened from version 2's log with version 1's guard unreadable (written again).
+    pub fn recovered(&self) -> bool {
+        self.recovered
+    }
+
+    /// Whether it opened without a log: a new store (an empty root), nothing written to it before.
+    pub fn fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// What the log's writes failed with (an OPFS error's `"<name>: <message>"`, not ENOSPC) for
+    /// the changes refused with EIO since the last call, each text once.
+    pub fn take_log_failures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log_failures)
+    }
+
     /// The content store, version 1's log files, version 2's (when opened with
     /// [`Workspace::open_v2`]) and the options.
     #[allow(clippy::type_complexity)]
@@ -1832,6 +2331,20 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     #[cfg(test)]
     pub(crate) fn is_dirty(&self, ino: Ino) -> bool {
         self.dirty.contains(&ino)
+    }
+
+    /// What [`Workspace::into_parts_v2`] would give, the workspace going on.
+    #[cfg(test)]
+    pub(crate) fn parts_clone(&self) -> (C, [L; 2], Option<[L; 2]>)
+    where
+        C: Clone,
+        L: Clone,
+    {
+        let active = self.log.files().clone();
+        match (self.log.version() == V2, &self.alt) {
+            (true, Some(v1)) => (self.content.clone(), v1.clone(), Some(active)),
+            (_, alt) => (self.content.clone(), active, alt.clone()),
+        }
     }
 
     /// What [`Workspace::into_parts_v2`] would give for a store at version 2, the workspace going
@@ -1866,7 +2379,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// the log has grown past 4 MiB and its snapshot size).
     pub async fn compact(&mut self) -> R<()> {
         self.sync().await?;
-        let snap = snapshot(&self.nodes);
+        let snap = self.log_snapshot();
         self.log.compact(&snap).await?;
         Ok(())
     }
@@ -2091,11 +2604,28 @@ fn new_node(ino: Ino, kind: Kind, perm: u32, uid: u32, gid: u32, now: Timespec) 
     }
 }
 
+/// A node as its `Op::Put` has it: without its directory entries, which are logged as `Link`s
+/// (`write_op` never wrote them). A clone of them copied a directory's every entry at each change
+/// in it: a create in a directory of 25,000 files took 1.4 ms.
+fn logged(n: &Node) -> Node {
+    Node {
+        attr: n.attr,
+        xattrs: n.xattrs.clone(),
+        target: n.target.clone(),
+        entries: BTreeMap::new(),
+        parent: n.parent,
+        name: n.name.clone(),
+        inline: n.inline.clone(),
+        packed: n.packed,
+        pins: n.pins,
+    }
+}
+
 /// Ops recreating every node and entry.
 fn snapshot(nodes: &HashMap<Ino, Node>) -> Vec<Op> {
     let mut ops: Vec<Op> = nodes
         .values()
-        .map(|n| Op::Put(Box::new(n.clone())))
+        .map(|n| Op::Put(Box::new(logged(n))))
         .collect();
     for n in nodes.values() {
         for (name, &ino) in &n.entries {

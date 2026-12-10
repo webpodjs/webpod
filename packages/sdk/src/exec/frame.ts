@@ -13,16 +13,24 @@
 // (logs, console bytes, engine exit) and asks for relay tokens (the app's getToken).
 import { Pod } from "../pod.js";
 import { WebPodError } from "../errors.js";
-import type { BackendProcess, BootOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
+import { deleteLocalStorage, listLocalStorage } from "../storage.js";
+import { registryOff } from "../storage-registry.js";
+import { keepPageOnRestore } from "../bfcache.js";
+import type { BackendProcess, BootOptions, FsWatchOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
 import { Rpc, WithTransfer, portToWritable, readableToPort, toWireError } from "./wire.js";
-import { EXEC_PROTOCOL } from "./protocol.js";
+import { EXEC_PROTOCOL, FEATURES } from "./protocol.js";
 import type { HostExecController, HostExecStatus } from "../host-exec/controller.js";
 import type { RouteContext } from "../host-exec/route.js";
 
 const here = new URL(location.href);
+// Where its pods' storage is, the app's page notes (pod.backend.storage.lost): this origin's is what the browser clears.
+registryOff();
+// Its pods let go of their storage as the page goes into the back/forward cache (bfcache.ts), here too; whether the
+// page reloads once it is back is the app's page's (its pods' "released").
+keepPageOnRestore();
 const hosts: Promise<string[]> = fetch(new URL("./webpod-exec.json", here), { cache: "no-store" })
   .then((r) => (r.ok ? r.json() : {}))
   .then((j: { hosts?: unknown }) => (Array.isArray(j.hosts) ? j.hosts.filter((h): h is string => typeof h === "string") : []))
@@ -49,7 +57,8 @@ window.addEventListener("message", (event) => {
     }
     attached = true;
     serve(port, event.origin);
-    port.postMessage({ type: "ready", crossOriginIsolated: globalThis.crossOriginIsolated === true, protocol: EXEC_PROTOCOL });
+    // features: what this frame does beyond the protocol's version (an app checks before it asks for it).
+    port.postMessage({ type: "ready", crossOriginIsolated: globalThis.crossOriginIsolated === true, protocol: EXEC_PROTOCOL, features: FEATURES });
   });
 });
 
@@ -84,6 +93,20 @@ function serve(port: MessagePort, appOrigin: string): void {
 
   const rpc: Rpc = new Rpc(port, {
     ping: () => "pong",
+    // Pod.listStorage and Pod.deleteStorage with this execution origin: the pods' storage is this frame's (its
+    // partition). A wait for the pod's locks ends when the app aborts it (a message on the port).
+    "storage.list": ([options]) => listLocalStorage({ sizes: (options as { sizes?: unknown } | undefined)?.sizes === true }),
+    async "storage.delete"([podId, options], ports) {
+      const o = (options ?? {}) as { wait?: unknown; caKey?: unknown };
+      const abort = new AbortController();
+      const cancel = ports[0];
+      if (cancel) cancel.onmessage = () => abort.abort();
+      try {
+        return await deleteLocalStorage(String(podId), { wait: o.wait === true, ...(cancel ? { signal: abort.signal } : {}), ...(o.caKey === undefined ? {} : { caKey: o.caKey as string | null }) });
+      } finally {
+        cancel?.close();
+      }
+    },
     async boot([key, spec, callbacks]) {
       const k = String(key);
       if (pods.has(k)) throw new WebPodError("EINVAL", `pod ${k} exists`);
@@ -100,6 +123,13 @@ function serve(port: MessagePort, appOrigin: string): void {
       if (net) nets.set(k, net);
       const b = p.backend as Partial<EngineBackend>;
       void b.exited?.then((exit) => rpc.emit("exited", { key: k, exit }));
+      // Booted with waitFor "workspace": the host stage's end comes with the host event (its controller's state first).
+      const hostStarting = (spec as BootOptions).waitFor === "workspace";
+      if (hostStarting)
+        p.ready.host.then(
+          () => rpc.emit("host", { key: k, state: "ready" }),
+          (e) => rpc.emit("host", { key: k, state: "failed", error: toWireError(e) }),
+        );
       // Booted with waitFor "host": what the guest brings comes with the guest event, once it is up (or why not).
       if (p.guestState === "booting")
         p.ready.guest.then(
@@ -111,6 +141,7 @@ function serve(port: MessagePort, appOrigin: string): void {
         storage: b.storage ?? null,
         has: { console: !!b.console, net: !!b.net, snapshots: !!b.snapshots, snapshotMemory: typeof b.snapshotMemory === "function" },
         hostExec: hostExecState(p),
+        hostState: hostStarting ? "starting" : "ready",
         guestState: p.guestState,
         ...guestInfo(p),
       };
@@ -142,13 +173,14 @@ function serve(port: MessagePort, appOrigin: string): void {
     "hostExec.memReport"([key, options]) {
       return (pod(key).hostExec as HostExecController)._memReport((options ?? {}) as { timeoutMs?: number });
     },
-    async dispose([key]) {
+    async dispose([key, options]) {
       const p = pods.get(String(key));
       if (!p) return;
       pods.delete(String(key));
       nets.delete(String(key));
       netWatches.get(String(key))?.();
-      await p.dispose();
+      // (deleteStorage: the pod's storage is this frame's)
+      await p.dispose({ deleteStorage: (options as { deleteStorage?: unknown } | undefined)?.deleteStorage === true });
     },
     timeline: ([key]) => engine(key).timeline ?? [],
     "console.open"([key], ports) {
@@ -197,7 +229,7 @@ function serve(port: MessagePort, appOrigin: string): void {
     "fs.sync": ([key]) => pod(key).fs.sync?.(),
     async "fs.watch"([key, path, options], ports) {
       const events = ports[0];
-      const w = await pod(key).fs.watch(String(path), (e) => events.postMessage(e), options as { recursive?: boolean } | undefined);
+      const w = await pod(key).fs.watch(String(path), (e) => events.postMessage(e), options as FsWatchOptions | undefined);
       const id = nextId++;
       watchers.set(id, {
         close: async () => {
@@ -249,7 +281,9 @@ function serve(port: MessagePort, appOrigin: string): void {
     const deny: NetworkRoute = { host: app.hostname.replace(/^\[|\]$/g, ""), ports: Number(app.port || (app.protocol === "https:" ? 443 : 80)), via: "deny" };
     const network: NetworkOptions = { ...spec.network, routes: [...(spec.network?.routes ?? []), deny] };
     if (spec.network?.relay && has.has("network.relay.getToken")) network.relay = { ...spec.network.relay, getToken: () => rpc.call<string>("getToken", [key]) };
-    return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object) };
+    // (an ephemeral pod: its FS Worker's init says so)
+    const fsInit = spec.ephemeral ? { ephemeral: spec.ephemeral } : undefined;
+    return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object, fsInit) };
   }
 }
 

@@ -380,7 +380,9 @@ pub type Ack = (Out, u32);
 /// `ack` (FsReplay), the batch is skipped while nothing watches its file system with inotify (a
 /// watcher that starts later reads the tree as it is), and so is each change no inotify watch can
 /// see ([`replay_seen`]); answered either way: one with nothing replayed [`SKIPPED_SPACING`]
-/// after the last such one at the soonest.
+/// after the last such one at the soonest. The answer of a batch skipped because nothing watches
+/// its file system says so (`message` "unwatched", feature `fs-watched`): for a second after it,
+/// the SDK makes a page `mkdir -p`'s levels at once rather than one at a time for a watcher.
 pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
     type Batch = (Vec<FsEvent>, Option<Ack>);
     static QUEUE: OnceLock<Mutex<mpsc::Sender<Batch>>> = OnceLock::new();
@@ -391,6 +393,7 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
             let mut skipped: Option<Instant> = None;
             let mut made = HashMap::new();
             for (changes, ack) in rx {
+                let mut unwatched = false;
                 let replayed = if ack.is_none() {
                     replay(&changes);
                     true
@@ -410,6 +413,7 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
                         }
                     }
                 } else {
+                    unwatched = true;
                     false
                 };
                 if !replayed {
@@ -421,10 +425,11 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
                     skipped = Some(Instant::now());
                 }
                 if let Some((out, req)) = ack {
+                    let message = if unwatched { UNWATCHED } else { "" };
                     out.send(GuestMsg::Result {
                         req,
                         errno: 0,
-                        message: String::new(),
+                        message: message.into(),
                     })
                     .ok();
                 }
@@ -459,6 +464,9 @@ impl Default for InotifyMarks {
         }
     }
 }
+
+/// The answer of an FsReplay batch skipped because nothing watches its file system with inotify.
+pub const UNWATCHED: &str = "unwatched";
 
 /// The SDK sends the next batch once this one is answered: skipped batches answered at once made a
 /// host npm install send one per guest round trip (2 200 for ng's, each costing the guest; 300 with

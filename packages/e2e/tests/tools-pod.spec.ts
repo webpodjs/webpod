@@ -262,7 +262,8 @@ test('node image: a login shell has HOME and wpm\'s launchers on PATH', async ({
   // (exec: its stderr after its stdout)
   for (const out of [runs.exec, runs.tty]) {
     expect(out).toMatch(/\nexit=127\n/);
-    expect(out).toMatch(/\ngit: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\n/);
+    // (an agent of 0.5 says why it runs there)
+    expect(out).toMatch(/\ngit: this runs in the guest(?:, which has no git| because [^\n]+, and the guest has no git) of its own on PATH; (?:cd into a host share, or )?install the guest's \(apk add git\)\n/);
   }
 });
 
@@ -565,7 +566,7 @@ test('node image: wpm runs in the guest, where its packages are, and so do its t
   expect(tools).toEqual({ installed: ['@webpodjs/tool-ripgrep', '@webpodjs/tool-git'], list: ['@webpodjs/tool-git', '@webpodjs/tool-ripgrep'], which: '@webpodjs/tool-ripgrep' });
   expect(runs.list).toEqual({ code: 0, out: '@webpodjs/tool-git @webpodjs/tool-ripgrep\n' });
   expect(runs.rg).toEqual({ code: 0, out: 'a needle\n' });
-  expect(runs.git.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\nexit=127\n$/);
+  expect(runs.git.out).toMatch(/git: this runs in the guest(?:, which has no git| because [^\n]+, and the guest has no git) of its own on PATH; (?:cd into a host share, or )?install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');

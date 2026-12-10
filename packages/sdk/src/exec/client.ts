@@ -7,9 +7,10 @@ import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, Di
 import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
 import type { PodSnapshots } from "../host/backend.js";
+import type { PodStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
-import { EXEC_PROTOCOL } from "./protocol.js";
+import { EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
 import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
 import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
@@ -136,8 +137,10 @@ class RemoteHostExec implements HostExecSide {
     return null;
   }
 
-  runnerOf(req: BackendSpawnRequest): HostRunner {
+  runnerOf(req: BackendSpawnRequest): HostRunner | undefined {
     const { route } = this.#state;
+    // (before the host stage is done: not known yet)
+    if (this.#state.status.node === "starting") return undefined;
     if (!this.#state.enabled || !route) return "guest";
     if (route.noGuest && hostShellRoute(req, route) && !("reason" in hostShellRoute(req, route)!)) return "host";
     return routeTopLevel(req, route)?.runner === "host" ? "host" : "guest";
@@ -156,6 +159,8 @@ interface Frame {
   lifetime: Lifetime;
   pods: Map<string, PodLink>;
   crossOriginIsolated: boolean;
+  /** What the frame does beyond its protocol's version (its ready message's features). */
+  features: Set<string>;
   stopPing: () => void;
 }
 
@@ -166,7 +171,10 @@ interface PodLink {
   hostExecState?: (s: RemoteHostExecState) => void;
   agentRestart?: (e: AgentRestart) => void;
   guest?: (e: { state: "ready" | "failed"; error?: WireError } & Partial<GuestInfo>) => void;
+  host?: (e: { state: "ready" | "failed"; error?: WireError }) => void;
   netListen?: (c: PodListenChange) => void;
+  /** Events of the boot's host stage that came before the boot's reply (the handlers are set after it). */
+  early?: { ev: string; [k: string]: unknown }[];
 }
 
 const frames = new Map<string, Promise<Frame>>();
@@ -207,6 +215,21 @@ export function checkSite(appOrigin: string, execOrigin: string): "other" | "sam
   return "same";
 }
 
+/** Pod.allowSameSiteExecutionOrigin: an execution origin on the app's own site is accepted, with a warning. */
+export const sameSiteExecution = { allowed: false };
+
+/**
+ * What openFrame does with an execution origin on `appOrigin`'s page: refuse it (`error`), warn (`warn`), or neither.
+ * One on the app's site is refused unless `allowSameSite` (Pod.allowSameSiteExecutionOrigin), then warned of.
+ */
+export function execSiteCheck(appOrigin: string, execOrigin: string, allowSameSite: boolean): { error?: string; warn?: string } {
+  const site = checkSite(appOrigin, execOrigin);
+  if (site === "same" && !allowSameSite) return { error: `executionOrigin ${execOrigin} is the same site as this app (${appOrigin}): it would get the app's cookies with its requests; use a site of its own (or set Pod.allowSameSiteExecutionOrigin to accept that)` };
+  if (site === "same") return { warn: `webpod: executionOrigin ${execOrigin} is the same site as this app (${appOrigin}): it gets the app's SameSite cookies with its requests, and can set cookies for the app's domain (Pod.allowSameSiteExecutionOrigin)` };
+  if (site === "unsure") return { warn: `webpod: executionOrigin ${execOrigin} may be the same site as ${appOrigin}; use a site of its own` };
+  return {};
+}
+
 function attachFrame(url: string): Promise<Frame> {
   const existing = frames.get(url);
   if (existing) return existing;
@@ -221,9 +244,9 @@ async function openFrame(url: string): Promise<Frame> {
   if (!doc) throw new WebPodError("UNSUPPORTED", "executionOrigin needs a page (an iframe of the execution origin)");
   const origin = new URL(url, location.href).origin;
   if (origin === "null") throw new WebPodError("EINVAL", `executionOrigin ${url}: not an http(s) URL`);
-  const site = checkSite(location.origin, origin);
-  if (site === "same") throw new WebPodError("EINVAL", `executionOrigin ${origin} is the same site as this app (${location.origin}): it would get the app's cookies with its requests; use a site of its own`);
-  if (site === "unsure") console.warn(`webpod: executionOrigin ${origin} may be the same site as ${location.origin}; use a site of its own`);
+  const site = execSiteCheck(location.origin, origin, sameSiteExecution.allowed);
+  if (site.error) throw new WebPodError("EINVAL", site.error);
+  if (site.warn) console.warn(site.warn);
   const iframe = doc.createElement("iframe");
   iframe.title = "webpod execution origin";
   iframe.allow = "cross-origin-isolated";
@@ -232,7 +255,7 @@ async function openFrame(url: string): Promise<Frame> {
   iframe.src = new URL(url, location.href).href;
   const { port1, port2 } = new MessageChannel();
   let cleanup = () => {};
-  const ready = new Promise<{ crossOriginIsolated: boolean }>((resolve, reject) => {
+  const ready = new Promise<{ crossOriginIsolated: boolean; features: string[] }>((resolve, reject) => {
     const cancel = visibleTimeout(ATTACH_TIMEOUT, () => {
       cleanup();
       reject(new WebPodError("ENGINE_UNAVAILABLE", `execution origin ${url} did not answer (is it served, with CORP cross-origin and COEP, and does its CSP frame-ancestors list ${location.origin}?)`));
@@ -243,9 +266,9 @@ async function openFrame(url: string): Promise<Frame> {
       removeEventListener("message", onWindow);
       iframe.contentWindow!.postMessage({ type: "webpod-exec-attach", version: EXEC_PROTOCOL }, origin, [port2]);
     };
-    port1.onmessage = (e: MessageEvent<{ type?: string; message?: string; crossOriginIsolated?: boolean }>) => {
+    port1.onmessage = (e: MessageEvent<{ type?: string; message?: string; crossOriginIsolated?: boolean; features?: unknown }>) => {
       cleanup();
-      if (e.data?.type === "ready") resolve({ crossOriginIsolated: e.data.crossOriginIsolated === true });
+      if (e.data?.type === "ready") resolve({ crossOriginIsolated: e.data.crossOriginIsolated === true, features: Array.isArray(e.data.features) ? e.data.features.map(String) : [] });
       else reject(new WebPodError("UNSUPPORTED", `execution origin ${url} refused this app: ${e.data?.message ?? "no reason"}`));
     };
     cleanup = () => {
@@ -255,7 +278,7 @@ async function openFrame(url: string): Promise<Frame> {
     addEventListener("message", onWindow);
   });
   doc.body.appendChild(iframe);
-  let info: { crossOriginIsolated: boolean };
+  let info: { crossOriginIsolated: boolean; features: string[] };
   try {
     info = await ready;
   } catch (e) {
@@ -272,6 +295,7 @@ async function openFrame(url: string): Promise<Frame> {
     lifetime,
     pods,
     crossOriginIsolated: info.crossOriginIsolated,
+    features: new Set(info.features),
     stopPing: () => {},
     rpc: new Rpc(
       port1,
@@ -292,7 +316,12 @@ async function openFrame(url: string): Promise<Frame> {
         } else if (event.ev === "console") (link.callbacks["engine.onConsole"] as ((b: Uint8Array) => void) | undefined)?.(event.bytes as Uint8Array);
         else if (event.ev === "exited") link.exited(event.exit as EngineExit);
         else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
-        else if (event.ev === "hostExecState") link.hostExecState?.(event.state as RemoteHostExecState);
+        else if (event.ev === "hostExecState" || event.ev === "host") {
+          // (before the boot's reply: kept for its handlers)
+          if (event.ev === "hostExecState" && link.hostExecState) link.hostExecState(event.state as RemoteHostExecState);
+          else if (event.ev === "host" && link.host) link.host(event as unknown as Parameters<NonNullable<PodLink["host"]>>[0]);
+          else (link.early ??= []).push(event as { ev: string });
+        }
         else if (event.ev === "agentRestart") link.agentRestart?.(event.event as AgentRestart);
         else if (event.ev === "guest") link.guest?.(event as unknown as Parameters<NonNullable<PodLink["guest"]>>[0]);
         else if (event.ev === "netListen") link.netListen?.(event.change as PodListenChange);
@@ -345,6 +374,9 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   const url = options.executionOrigin;
   const { spec, callbacks } = splitBootOptions(options, new URL(url, location.href).origin);
   const frame = await attachFrame(url);
+  if (options.waitFor === "workspace" && !frame.features.has(WORKSPACE_FIRST)) {
+    throw new WebPodError("UNSUPPORTED", `waitFor "workspace": the execution origin ${url} is of an SDK before 0.5, which boots to "host" at the earliest`);
+  }
   const key = `p${nextKey++}`;
   let exited!: (exit: EngineExit) => void;
   const exitedP = new Promise<EngineExit>((resolve) => (exited = resolve));
@@ -364,7 +396,55 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   link.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
+  for (const e of link.early?.splice(0) ?? []) {
+    if (e.ev === "hostExecState") link.hostExecState(e.state as RemoteHostExecState);
+    else link.host?.(e as unknown as Parameters<NonNullable<PodLink["host"]>>[0]);
+  }
   return backend;
+}
+
+/**
+ * Calls `op` of the execution origin `url`'s frame outside any pod (Pod.listStorage, Pod.deleteStorage): a frame
+ * opened for it goes once no pod uses it. A frame from before the op: UNSUPPORTED.
+ */
+async function frameCall<T>(url: string, op: string, args: unknown[], transfer: Transferable[] = []): Promise<T> {
+  const frame = await attachFrame(url);
+  const key = `s${nextKey++}`;
+  frame.pods.set(key, { callbacks: {}, exited: () => {} });
+  try {
+    return await frame.rpc.call<T>(op, args, transfer);
+  } catch (e) {
+    if (e instanceof WebPodError && e.code === "PROTOCOL" && e.message.includes(`unknown op ${op}`)) {
+      throw new WebPodError("UNSUPPORTED", `the execution origin ${url} is older than this SDK: it has no ${op} (update its deployment)`);
+    }
+    throw e;
+  } finally {
+    release(frame, key);
+  }
+}
+
+/** Pod.listStorage of the pods that ran in execution origin `url`. */
+export function listRemoteStorage(url: string, options: { sizes?: boolean }): Promise<PodStorageInfo[]> {
+  return frameCall(url, "storage.list", [{ sizes: options.sizes === true }]);
+}
+
+/** Pod.deleteStorage of a pod that ran in execution origin `url`: the frame deletes it (its storage partition). */
+export async function deleteRemoteStorage(url: string, podId: string, options: { wait?: boolean; signal?: AbortSignal; caKey?: string | null }): Promise<{ removed: string[] }> {
+  const { signal } = options;
+  if (signal?.aborted) throw new WebPodError("ABORTED", `deleteStorage ${podId}: aborted`);
+  const transfer: Transferable[] = [];
+  let onAbort: (() => void) | undefined;
+  if (signal) {
+    const { port1, port2 } = new MessageChannel();
+    onAbort = () => port1.postMessage("abort");
+    signal.addEventListener("abort", onAbort, { once: true });
+    transfer.push(port2);
+  }
+  try {
+    return await frameCall(url, "storage.delete", [podId, { wait: options.wait === true, ...(options.caKey === undefined ? {} : { caKey: options.caKey }) }], transfer);
+  } finally {
+    if (onAbort) signal!.removeEventListener("abort", onAbort);
+  }
 }
 
 function release(frame: Frame, key: string): void {
@@ -382,6 +462,8 @@ type BootReply = GuestInfo & {
   storage: FsEphemeral | null;
   has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
   hostExec: RemoteHostExecState;
+  /** "starting": booted with waitFor "workspace", its end comes with the host event. Absent: done. */
+  hostState?: "starting" | "ready";
   /** Absent from a frame that boots to the guest only (the same version answers it). */
   guestState?: "booting" | "ready" | "failed" | "none";
 };
@@ -416,6 +498,12 @@ function remoteBackend(
       settleGuest(e.error ? fromWireError(e.error) : new WebPodError("ENGINE_UNAVAILABLE", "the guest did not come up"));
     }
   };
+  // The host stage (waitFor "workspace"): done in the reply, or with the host event.
+  let settleHost!: (e?: Error) => void;
+  const hostStage = new Promise<void>((resolve, reject) => (settleHost = (e) => (e ? reject(e) : resolve())));
+  hostStage.catch(() => {});
+  if (reply.hostState !== "starting") settleHost();
+  link.host = (e) => settleHost(e.state === "ready" ? undefined : e.error ? fromWireError(e.error) : new WebPodError("ENGINE_UNAVAILABLE", "the host stage did not complete"));
   const { rpc, lifetime } = frame;
   const call = <T>(op: string, args: unknown[] = [], transfer: Transferable[] = []) => rpc.call<T>(op, [key, ...args], transfer);
   // The pod's listening ports, host and guest: the frame's Pod watches them while someone here does (net.watch), and
@@ -524,6 +612,7 @@ function remoteBackend(
       return guestState;
     },
     guest,
+    hostStage,
     exited,
     fs,
     net,
@@ -562,9 +651,9 @@ function remoteBackend(
         resize: async (size) => void (await rpc.call("proc.resize", [await id, size])),
       };
     },
-    async dispose() {
+    async dispose(options) {
       try {
-        if (!rpc.closed) await call("dispose");
+        if (!rpc.closed) await call("dispose", [{ deleteStorage: options?.deleteStorage === true }]);
       } finally {
         release(frame, key);
       }

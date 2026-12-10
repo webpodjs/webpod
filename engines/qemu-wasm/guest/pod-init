@@ -26,6 +26,22 @@ mnt /tmp -t tmpfs -o mode=1777 tmpfs
 mnt /run -t tmpfs -o mode=755 tmpfs
 stage() { read -r up _ </proc/uptime; echo "webpod: t=$up $*"; }
 stage pod-init
+
+# No udev: create /dev/virtio-ports/<name> like its rules do.
+for port in /sys/class/virtio-ports/*; do
+  [ -r "$port/name" ] || continue
+  name=
+  read -r name <"$port/name"
+  [ -n "$name" ] && ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
+done
+
+# The agent first: the host waits for its Hello (a resumed boot snapshot's too, docs/design/snapshot.md).
+agent=/.webpod/bin/webpod-agent
+[ -x $agent ] || agent=/sbin/webpod-agent
+if [ -x $agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then
+  (while true; do $agent; sleep 1; done) </dev/null >/dev/null 2>&1 &
+fi
+
 [ -r /etc/hostname ] && hostname -F /etc/hostname || hostname webpod
 ip link set lo up 2>/dev/null
 
@@ -38,23 +54,10 @@ if [ -e /sys/class/net/eth0 ]; then
   udhcpc -i eth0 -s $script -b -t 10 -T 1 -x hostname:"$(hostname)" </dev/null >/dev/null 2>&1 &
 fi
 
-# No udev: create /dev/virtio-ports/<name> like its rules do.
-for port in /sys/class/virtio-ports/*; do
-  [ -r "$port/name" ] || continue
-  name=
-  read -r name <"$port/name"
-  [ -n "$name" ] && ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
-done
-
 # Shared folders (9p) are not mounted here: the host has the agent mount them after Hello or
 # Resume, so that boot snapshots hold no 9P state (docs/design/snapshot.md).
 
 stage mounts-done
-agent=/.webpod/bin/webpod-agent
-[ -x $agent ] || agent=/sbin/webpod-agent
-if [ -x $agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then
-  (while true; do $agent; sleep 1; done) </dev/null >/dev/null 2>&1 &
-fi
 
 read -r up _ </proc/uptime
 echo "webpod: init ready after ${up}s"

@@ -8,6 +8,8 @@
 //   /csp/<path>       iso + a CSP without 'unsafe-eval' (only 'wasm-unsafe-eval'), on every
 //                     response: pages and Worker scripts (fixtures/pod-csp)
 //   /cross-origin/<path>  iso with CORP cross-origin: a cross-origin iframe of an iso page (pod-frame)
+//   /dip/<path>       Document-Isolation-Policy isolate-and-require-corp, no COOP / COEP: a page isolated by DIP
+//                     (Chromium), which embeds the execution origin (exec-origin.spec.ts)
 //
 // /slow/<rate>/<path> (iso) is a slow network: the file (or the range asked for) at <rate> bytes per second.
 // /slow/stall-<n>/<path> sends a response's first n bytes and then nothing, the connection kept open;
@@ -48,6 +50,7 @@ const MODES = {
   'coep-credentialless': { ...ISOLATION, 'Cross-Origin-Embedder-Policy': 'credentialless' },
   csp: { ...ISOLATION, 'Content-Security-Policy': CSP },
   'cross-origin': { ...ISOLATION, 'Cross-Origin-Resource-Policy': 'cross-origin' },
+  dip: { 'Document-Isolation-Policy': 'isolate-and-require-corp', 'Cross-Origin-Resource-Policy': 'same-origin' },
 };
 const MAX_REPORT = 1 << 20;
 

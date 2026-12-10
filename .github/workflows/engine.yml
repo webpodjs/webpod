@@ -7,9 +7,12 @@ on:
     paths: ["engines/**", "crates/webpod-agent/**", "crates/webpod-agent-proto/**", ".github/workflows/engine.yml"]
   workflow_dispatch:
 
+# ubuntu-24.04, not ubuntu-latest: on the ubuntu-26.04 image that ubuntu-latest is moving to, apt sees only
+# packages.microsoft.com, and "playwright install --with-deps" finds none of its packages (gstreamer, libgtk-4-1,
+# fonts). Back to ubuntu-latest once Playwright supports 26.04.
 jobs:
   qemu-wasm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -36,12 +39,13 @@ jobs:
         run: |
           npm install
           (cd packages/abi && npx tsc -p .)
-          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i playwright@1 && npx playwright install --with-deps chromium
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i playwright@1
+          npx playwright install --with-deps chromium || { sleep 10; npx playwright install --with-deps chromium; }
           cp "$GITHUB_WORKSPACE/engines/qemu-wasm/demo/boot-test.mjs" /tmp/pw/
           cd "$GITHUB_WORKSPACE"
           node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist --mount /abi=packages/abi/dist &
           sleep 1
-          node /tmp/pw/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&net=1&qmp=1' --timeout-s 300 --agent --disk --net --snapshot
+          node /tmp/pw/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&net=1&qmp=1' --timeout-s 300 --agent --disk --net --snapshot --lazy
       - uses: actions/upload-artifact@v4
         with:
           name: webpod-engine-qemu-wasm

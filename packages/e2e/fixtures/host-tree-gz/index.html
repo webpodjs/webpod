@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: npm's tree from its gzip copy</title>
+<pre id="out"></pre>
+<script type="module">
+  // A host-only pod with hostExec.tree gz/tree.bin, which has a gzip copy (its program says so), then raw/tree.bin,
+  // which has none: what node /opt/hello/index.js prints, and the tree files this page fetched.
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+  window.__treeGz = (async () => {
+    const r = { decompressionStream: typeof DecompressionStream === "function" };
+    try {
+      for (const dir of ["gz", "raw"]) {
+        const podId = `tree-gz-${dir}-${Date.now()}`;
+        const pod = await Pod.boot({
+          guest: false,
+          executionOrigin: false,
+          engine: {
+            fs: async () => fsWorker("/pkg/fs-worker/dist/worker.js", { podId, workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] }),
+            net: netWorker("/pkg/net-worker/dist/worker.js"),
+          },
+          hostExec: { node: true, workerUrl: "/host-exec/dist/worker.js", tree: `/host-tree-gz/${dir}/tree.bin` },
+        });
+        try {
+          r[dir] = { node: await pod.exec("node", ["/opt/hello/index.js"]) };
+        } finally {
+          await pod.dispose();
+        }
+        r[dir].fetched = performance.getEntriesByType("resource").map((e) => new URL(e.name).pathname).filter((p) => p.startsWith(`/host-tree-gz/${dir}/`));
+      }
+    } catch (e) {
+      r.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
+    }
+    document.getElementById("out").textContent = JSON.stringify(r, null, 1);
+    return r;
+  })();
+</script>

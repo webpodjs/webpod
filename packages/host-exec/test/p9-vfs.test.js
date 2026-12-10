@@ -218,3 +218,140 @@ test("p9Link: a mkdir's cached walk, the tree changed meanwhile, then a call: th
   assert.equal(read(a, d + "/f"), "from b");
   assert.deepEqual(a.readdir(d).map((e) => e[0]).sort(), ["f", "g", "made", "made2"]);
 });
+
+test("a stat the cache answers takes only the replies already in; one of a name a prefetch asked for waits for it, not asking again", { skip }, () => {
+  const gen = new Int32Array(new SharedArrayBuffer(4)), serve = session(() => {}, () => {});
+  const walked = new Map();
+  const count = (msg) => {
+    if (msg[4] === WALK && msg[15] > 0) { const d = new DataView(msg.buffer, msg.byteOffset); let at = 17, name; for (let i = 0; i < msg[15]; i++) { const n = d.getUint16(at, true); name = td.decode(msg.subarray(at + 2, at + 2 + n)); at += 2 + n; } walked.set(name, (walked.get(name) ?? 0) + 1); }
+    return serve(msg.slice()).slice();
+  };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  // (poll: no reply is in yet)
+  const v = new P9Vfs({ call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), gen, msize: 65536 });
+  const d = "/workspace/prefetch-wait", names = Array.from({ length: 48 }, (_, i) => "f" + String(i).padStart(2, "0"));
+  v.mkdir(d);
+  for (const n of names) write(v, d + "/" + n, n);
+  // (another client's change: what this one knows of the directory goes, the stats come from the server again)
+  Atomics.add(gen, 0, 1);
+  v.readdir(d);
+  walked.clear();
+  let posted = false;
+  for (const n of names) {
+    const before = queue.length;
+    assert.equal(v.stat(d + "/" + n, false).size, 3, n);
+    // a hit that sent the next prefetch left its replies on their way
+    if (queue.length > before) posted = true;
+  }
+  assert.ok(posted, "a hit sent a prefetch and did not wait for it");
+  assert.deepEqual([...walked].filter(([, k]) => k > 1), [], "a name walked twice");
+  assert.equal(walked.size, names.length);
+});
+
+test("opens of a directory's files in readdir order: the next ones go ahead, each opened once; a change meanwhile is read as it is", { skip }, () => {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const serves = [0, 1].map((i) => session(() => Atomics.add(gens[1 - i], 0, 1), () => {}));
+  const lopens = new Map(), held = new Set(), walks = new Map();
+  // a's requests: its Tlopens by name (its walks' last names by fid), the fids it holds
+  const count = (msg) => {
+    const d = new DataView(msg.buffer, msg.byteOffset);
+    if (msg[4] === WALK) { const newfid = d.getUint32(11, true), k = d.getUint16(15, true); let at = 17, name = ""; for (let i = 0; i < k; i++) { const n = d.getUint16(at, true); name = td.decode(msg.subarray(at + 2, at + 2 + n)); at += 2 + n; } walks.set(newfid, name); }
+    if (msg[4] === 12) { const name = walks.get(d.getUint32(7, true)); lopens.set(name, (lopens.get(name) ?? 0) + 1); }
+    if (msg[4] === 120) held.delete(d.getUint32(7, true));
+    const r = serves[0](msg.slice()).slice();
+    if (msg[4] === WALK && r[4] === WALK + 1 && new DataView(r.buffer).getUint16(7, true) === d.getUint16(15, true)) held.add(d.getUint32(11, true));
+    return r;
+  };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  const opts = { prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), msize: 65536 };
+  const a = new P9Vfs({ ...opts, call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, gen: gens[0] });
+  const b = new P9Vfs({ ...opts, call: (msg) => serves[1](msg.slice()).slice(), gen: gens[1] });
+  const d = "/workspace/opens-ahead", names = Array.from({ length: 40 }, (_, i) => "f" + String(i).padStart(2, "0"));
+  b.mkdir(d);
+  b.mkdir(d + "/sub");
+  for (const n of names) write(b, d + "/" + n, "was " + n);
+  const listed = a.readdir(d).map((e) => e[0]);
+  const got = [];
+  for (const n of listed) {
+    if (n === "sub") continue;
+    // another client's change of the next file, this client's of the one after it, while their opens are on their way
+    if (n === "f10") write(a, d + "/f11", "now f11", O.WRONLY | 0o1000);
+    if (n === "f30") write(b, d + "/f31", "now f31");
+    a.stat(d + "/" + n, true);
+    got.push(read(a, d + "/" + n));
+  }
+  assert.deepEqual(got, names.map((n) => (n === "f11" ? "now f11" : n === "f31" ? "now f31" : "was " + n)));
+  assert.ok(a.cstats.opened >= 15, "opened ahead: " + a.cstats.opened);
+  // (those opened ahead before a change, this client's in the directory or another's, again after it)
+  assert.deepEqual([...lopens].filter(([n, k]) => k > 1 && n < "f10").map(([n]) => n), [], "opened twice");
+  a.drain();
+  // (but the directories' it caches)
+  assert.equal(held.size, a.dirs.size, "fids left held");
+});
+
+test("lookups under a directory whose next directory is missing: it is listed at the fourth, the next ones answered here; another client's change is seen", { skip }, () => {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const serves = [0, 1].map((i) => session(() => Atomics.add(gens[1 - i], 0, 1), () => {}));
+  let requests = 0;
+  const count = (msg) => { requests++; return serves[0](msg.slice()).slice(); };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  const opts = { prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), msize: 65536 };
+  const a = new P9Vfs({ ...opts, call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, gen: gens[0] });
+  const b = new P9Vfs({ ...opts, call: (msg) => serves[1](msg.slice()).slice(), gen: gens[1] });
+  // git's loose objects of a clone whose objects are in a pack: <gitdir>/objects/<xx>/<rest>, no <xx> there
+  const d = "/workspace/absent-dirs/objects";
+  b.mkdir("/workspace/absent-dirs");
+  b.mkdir(d);
+  b.mkdir(d + "/pack");
+  let before = 0;
+  for (let i = 0; i < 16; i++) {
+    const p = d + "/" + (10 + i).toString(16) + "/" + "0".repeat(38);
+    if (i === 4) before = requests;
+    assert.throws(() => a.stat(p, false), { code: "ENOENT" });
+    assert.throws(() => a.open(p, 0), { code: "ENOENT" });
+  }
+  assert.equal(requests - before, 0, "requests once the directory was listed");
+  // its own directory made there: there, and found
+  a.mkdir(d + "/ff");
+  write(a, d + "/ff/obj", "own");
+  assert.equal(read(a, d + "/ff/obj"), "own");
+  // another client's: seen (its change drops what this one knows)
+  b.mkdir(d + "/aa");
+  write(b, d + "/aa/obj", "other");
+  assert.equal(read(a, d + "/aa/obj"), "other");
+  assert.equal(a.stat(d + "/aa/obj", false).size, 5);
+});
+
+test("a write to a file its fd made brings the attributes for the fstat after it; a change since sends the fstat", { skip }, () => {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const serves = [0, 1].map((i) => session(() => Atomics.add(gens[1 - i], 0, 1), () => {}));
+  const getattrs = { n: 0 };
+  const count = (msg) => { if (msg[4] === 24) getattrs.n++; return serves[0](msg.slice()).slice(); };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  const opts = { prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), msize: 65536 };
+  const a = new P9Vfs({ ...opts, call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, gen: gens[0] });
+  const b = new P9Vfs({ ...opts, call: (msg) => serves[1](msg.slice()).slice(), gen: gens[1] });
+  const d = "/workspace/wrote-stat";
+  a.mkdir(d);
+  // a checkout's file: open, write, fstat, close
+  const fd = a.open(d + "/f", O.WRONLY | O.CREAT, 0o644);
+  a.write(fd, te.encode("hello"), 0, 5, -1);
+  const g0 = getattrs.n, st = a.fstat(fd);
+  assert.equal(getattrs.n, g0, "a getattr of its own");
+  assert.equal(st.size, 5);
+  assert.deepEqual(st, b.stat(d + "/f", false));
+  // written again: the new size; another client's change of it: asked again
+  a.write(fd, te.encode("!!"), 0, 2, -1);
+  assert.equal(a.fstat(fd).size, 7);
+  const g1 = getattrs.n;
+  write(b, d + "/f", "other", O.WRONLY | O.CREAT | 0o1000);
+  assert.equal(a.fstat(fd).size, 5);
+  assert.equal(getattrs.n, g1 + 1);
+  a.close(fd);
+  // a file opened to read and write, not made: no getattr with its writes
+  const fd2 = a.open(d + "/f", 2, 0);
+  const g2 = getattrs.n;
+  a.write(fd2, te.encode("x"), 0, 1, 0);
+  assert.equal(getattrs.n, g2);
+  a.close(fd2);
+});

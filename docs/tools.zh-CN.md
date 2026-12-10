@@ -62,6 +62,7 @@ wpm install --lazy '<json>'
 wpm list
 wpm remove <name | command | name@version>...
 wpm which <command>
+wpm repair <name@version>
 ```
 
 任一命令加上 `--json` 都会输出一行 JSON：`{ "<command>": ... }`，或者 `{ "error": { "message": ... } }` 并以退出码 1 结束。
@@ -90,6 +91,7 @@ wpm which <command>
 - `wpm list` 显示每个包及其命令（coreutils 的命令标记为 `(after the image's)`）、为首次使用而注册的包标记 `(not downloaded yet)`、`(not the default)`，以及其许可证与来源。`wpm which git` 说明在当前目录下 `git` 会运行什么：其启动器（`/root/.webpod/bin/git`，即要运行的东西）、包、版本、abi、启动器运行的文件（一个 `.wasm` 或 node 程序：不能直接运行它；容器的 shell 会把 `.wasm` 当作脚本），以及锁定它的 `.webpod/tools.json`。
 - `node`、`npm`、`npx`、`corepack`、`pnpm`、`pnpx`、`yarn`、`wpm`、`sh`、`bash`、`dash`、`ash` 与 `env` 永远不会成为工具的命令。
 - wpm 通过 Pod 的网络从 `npm_config_registry`（默认是 npm 的 registry）下载，与 `npm install` 一样；它会校验每个 tarball 的 sha512，且不运行任何包脚本。
+- 运行的内容与 wpm 安装时一致。wpm 在安装一个包时记录它的每个文件的大小和 sha512（包中的 `.wpm-files.json`）。启动器每次运行时都会按记录检查它的程序文件（大小），每次启动后检查一次所有文件（大小和 sha512），程序文件大小变化时也会再次检查。文件与记录不符的包（例如安装过程中页面关闭、安装被中断的包）会在运行前重新下载，并在 stderr 上输出一行：`wpm: @webpodjs/tool-git@2.56.1-wp.2: bin/git.wasm is not as installed: downloading the package again`。没有网络时它以 69 退出并说明原因。`wpm repair <name@version>` 可手动执行同样的操作。0.4.4 之前安装的包没有记录，不会被检查；`wpm install --force` 会重新安装它并写入记录。
 
 ## 首次使用时下载
 
@@ -138,6 +140,7 @@ const pod = await bootPod({
 | 路径 | |
 |---|---|
 | `$HOME/.webpod/pkgs/<name>@<version>/` | 已安装的包 |
+| `$HOME/.webpod/pkgs/<name>@<version>/.wpm-files.json` | 它安装时的文件，每个文件的大小和 sha512（见上文“wpm”） |
 | `$HOME/.webpod/bin/<command>` | 其命令的启动器 |
 | `$HOME/.webpod/bin-low/<command>` | 排在镜像程序之后的命令（coreutils 的）的启动器 |
 | `$HOME/.webpod/state.json` | 已安装与已注册的内容，以及每个命令的默认版本 |
@@ -257,7 +260,7 @@ CPython 官方的 WASI 构建，带 zlib、bz2、lzma、sqlite3、decimal 的 C 
 - **仅限宿主模式**：在容器中运行镜像自带的 `python3.15`，否则以 126 退出。
 - **REPL**（3.15.2-wp.4，配合 0.3.2 的宿主模式，其进程的子进程拥有父进程的终端）：终端上的 `python3.15` 是 CPython 的行式 REPL（显示其 banner、`>>>`，^D 退出；不是 PyREPL，它需要 termios，而 WASI 没有）。`PYTHON_BASIC_REPL` 只为 CPython 的 main 设置（由标准库的 `sitecustomize` 设置），不出现在程序的 `os.environ` 中（其子进程的环境中有）；你的环境中已有的值会保留。使用 `-S`、`-E` 或 `-I` 时，或者你自己的 `sitecustomize` 位于 `sys.path` 前面时则不设置：此时会先出现警告。在 `>>>` 处、`input()` 中、等待中（sleep、子进程、套接字）以及计算中（`while True: pass`：求值循环每 1024 次检查进行一次系统调用，宿主模式在那里投递信号）按下 ^C 都会触发 KeyboardInterrupt。
 - **进程**：`subprocess`（其子进程通过 `posix_spawn` 启动：与 node 进程的子进程一样是 Pod 中的程序，支持管道、cwd、env、退出码与信号）、`os.system` 与 `os.popen`（容器的 `sh -c`）、`os.posix_spawn`、`os.waitpid` 与 `os.kill`。没有 fork：`preexec_fn` 会抛出 `RuntimeError`，`pass_fds` 会抛出 `ValueError`；没有 `os.fork` 或 `multiprocessing`。
-- **套接字**：TCP、UDP、IPv6 与 Unix 套接字（在宿主进程之间）、`select.poll`、`socket.getaddrinfo` 以及经由 Pod 网络的 `ssl`，与 node 进程一样：`urllib` 与 `http.client` 支持 http 与 https URL，以及 `http.server` 的 `HTTPServer`。`ssl` 使用容器在 `/etc/ssl` 下的 CA 文件验证，宿主模式会把 Pod 的 CA 放在那里；`SSL_CERT_FILE` 与 `SSL_CERT_DIR` 按 OpenSSL 的方式读取。
+- **套接字**：TCP、UDP、IPv6 与 Unix 套接字（在宿主进程之间；代理程序支持 `host-unix` 时也可与客户机的程序相连）、`select.poll`、`socket.getaddrinfo` 以及经由 Pod 网络的 `ssl`，与 node 进程一样：`urllib` 与 `http.client` 支持 http 与 https URL，以及 `http.server` 的 `HTTPServer`。`ssl` 使用容器在 `/etc/ssl` 下的 CA 文件验证，宿主模式会把 Pod 的 CA 放在那里；`SSL_CERT_FILE` 与 `SSL_CERT_DIR` 按 OpenSSL 的方式读取。
 - **线程**（3.15.2-wp.3）：`threading`、`queue`、`concurrent.futures` 的线程池、`socketserver` 的 `ThreadingMixIn` 与 `http.server` 的 `ThreadingHTTPServer`（`python -m http.server`），线程的套接字、子进程与文件与进程共用。每个线程是运行在进程共享内存上的一个 Worker：启动需 50–80 ms，占用页面约 5 MB（Chromium；WebKit 中处于其内存波动范围内），其 8 MiB 的栈位于 1 GiB 内存之内（同时约 120 个线程；更多可用 `threading.stack_size()`）。Ctrl-C 与 `kill` 能在 100 ms 内到达正在 join、锁或队列中等待的脚本（`KeyboardInterrupt`，或 SIGTERM 导致的结束）。启用线程后，程序的每次文件调用都经过其进程的 Worker：WebKit 启动它约需 0.8 秒（不带线程为 0.65 秒），Chromium 与之前相同。不支持 `pthread_exit`、`threading.get_native_id`、`signal.pthread_kill` 或 `sigwait`；没有 `ProcessPoolExecutor` 或 `multiprocessing`（没有 fork）。没有 `compression.zstd`；没有 `pwd`、`grp` 或 `fcntl`。
 - 标准库是一个 zip，不含测试、IDLE、Tk 与 ensurepip。你自己的包放在 `PYTHONPATH` 上（或 `PYTHONUSERBASE` 的 `lib/python3.15/site-packages`）。`sys.platform` 为 `"wasi"`；本地时间为 UTC。
 
@@ -332,6 +335,7 @@ pandoc 3.14，由 GHC 的 WebAssembly 后端从其 tag 为 wasm32-wasi 构建，
 
 1. 若 `PATH` 上更靠后有一个不是启动器的同名程序，则运行它：镜像自带的，或 `apk add` 安装的（环境中设置 `WPM_NATIVE=0` 可跳过）。
 2. 否则按清单的 `guestRun`：`wasm`（默认）由容器的 node 运行同一个 wasm；`path` 以 127 退出并提示 `jq: this runs in the guest, which has no jq of its own on PATH; install the guest's (apk add jq)`；`none` 以 126 退出并提示 `python3.15: @webpodjs/tool-cpython runs on webpod's host only, ...`。node 程序由容器的 node 运行。
+   - 当清单的 `guest` 字段没有说明原因时，这两种提示都会说明命令为什么在容器中运行。容器的 node shim（0.5 镜像中的 agent）通过 `WEBPOD_GUEST_REASON` 传递原因：`jq: this runs in the guest because its directory / is not in a host share (/workspace, /root, /tmp), and the guest has no jq of its own on PATH; cd into a host share, or install the guest's (apk add jq)`。其他原因包括宿主无法运行的情况（`jq's needs (spawn) is not supported in host mode`），以及没有宿主模式的 Pod。
 
 在启用宿主模式的 `node-fast` Pod 中，`WEBPOD_NODE=guest <command>` 会让工具在容器中运行，与 node 的行为相同。从宿主转到容器的命令会产生一个 `fallback` 事件（`pod.hostExec.on("fallback", ...)`），并附带原因。
 
@@ -357,6 +361,7 @@ pandoc 3.14，由 GHC 的 WebAssembly 后端从其 tag 为 wasm32-wasi 构建，
   ```
 
 - **每个进程的开销**：轻量 WASI Worker 上的 wasm 程序约 4 MB，宿主 node 进程约 48 MB，另加程序自身的内存。每个工具的模块只编译一次（首次启动时 60 至 150 ms），并由页面中的进程共享。
+- **每次启动后包的第一次运行**：它的启动器先在宿主 node 上检查包的文件（见上文“wpm”）：git（解包后 4.6 MB）约多 0.5 s，pandoc（63 MB）约 1 s。之后的运行照旧在轻量 WASI Worker 上启动。
 
 ### Chromium 中的大量进程（0.2.5 及更早版本）
 

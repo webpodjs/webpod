@@ -43,6 +43,11 @@ export interface WorkspaceFsOptions {
    * batch): the FS Worker then needs no guest event to know it.
    */
   onPageChanges?: (events: FsEvent[]) => void | Promise<boolean | undefined> | undefined;
+  /**
+   * True while nothing in the guest watches the workspace with inotify (the agent said so a moment ago): a recursive
+   * mkdir then makes its levels at once, as Linux's `mkdir -p` does, rather than one at a time for a watcher.
+   */
+  unwatched?: () => boolean;
 }
 
 /** Ops that change the workspace: `settle()` waits for their replay. */
@@ -223,13 +228,13 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
 
   async function mkdir(path: string, opts: { recursive?: boolean; mode?: number }): Promise<void> {
     const mode = opts.mode ?? 0o755;
-    if (!opts.recursive || !replayed) {
+    if (!opts.recursive || !replayed || options.unwatched?.()) {
       await call("mkdir", path, opts.recursive ?? false, mode);
       return;
     }
     // One level at a time below the deepest existing one: the FS Worker holds each mkdir until
     // its parent is replayed, so every level is replayed while still empty and recursive guest
-    // watchers (watchdog, notify) watch it.
+    // watchers (watchdog, notify) watch it. (While nothing in the guest watches: all at once, above.)
     const parts = path.split("/").filter(Boolean);
     const prefix = (n: number) => `/${parts.slice(0, n).join("/")}`;
     let have = parts.length;

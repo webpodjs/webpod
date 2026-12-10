@@ -24,6 +24,8 @@ pub enum Errno {
     ELOOP = 40,
     ENODATA = 61,
     EOPNOTSUPP = 95,
+    /// A store whose metadata log cannot be read, with files in it: refused as it is.
+    EUCLEAN = 117,
 }
 
 impl Errno {
@@ -54,6 +56,7 @@ impl Errno {
             Errno::ELOOP => "ELOOP",
             Errno::ENODATA => "ENODATA",
             Errno::EOPNOTSUPP => "EOPNOTSUPP",
+            Errno::EUCLEAN => "EUCLEAN",
         }
     }
 }

@@ -38,6 +38,11 @@ function stagedBackend() {
     listen: async (addr, port, uid) => (log.push(["guest-listen", addr, port, uid]), { req: ++nextReq, port }),
     unlisten: (req) => log.push(["guest-unlisten", req]),
   };
+  const hostUnix = {
+    listen: async (path) => (log.push(["guest-unix-listen", path]), { req: ++nextReq }),
+    unlisten: (req) => log.push(["guest-unix-unlisten", req]),
+    connect: async () => ({ errno: 111 }),
+  };
   const be = {
     log,
     reads,
@@ -57,6 +62,9 @@ function stagedBackend() {
     },
     get hostListen() {
       return state === "ready" ? hostListen : null;
+    },
+    get hostUnix() {
+      return state === "ready" ? hostUnix : null;
     },
     get guestState() {
       return state;
@@ -93,20 +101,23 @@ test("before the guest: host processes run, with no fallback table and the net W
     assert.equal(roots.SSL_CERT_FILE, "/etc/webpod/pod-ca.pem");
     // A guest pid before the guest: no such process.
     assert.deepEqual(kill, { errno: 3 });
-    // A listen before the guest: the net Worker's port only; held in the guest once it is up.
-    const server = pod.spawn("node", js(["listen", "127.0.0.1", 5173], ["wait", 400], ["exit", 0]));
+    // A listen before the guest: the net Worker's port only; held in the guest once it is up. A unix listen: bound
+    // there once it is up.
+    const server = pod.spawn("node", js(["listen", "127.0.0.1", 5173], ["unix-listen", "/workspace/a.sock"], ["wait", 400], ["exit", 0]));
     await until(() => be.log.some((e) => e[0] === "net-listen"));
     assert.ok(!be.log.some((e) => e[0] === "guest-listen"));
+    assert.ok(!be.log.some((e) => e[0] === "guest-unix-listen"));
     await be.up();
     await pod.ready.guest;
     assert.equal(pod.guestState, "ready");
-    await until(() => be.log.some((e) => e[0] === "guest-listen"));
+    await until(() => be.log.some((e) => e[0] === "guest-listen") && be.log.some((e) => e[0] === "guest-unix-listen"));
     assert.deepEqual(be.log.find((e) => e[0] === "guest-listen"), ["guest-listen", "127.0.0.1", 5173, 0]);
+    assert.deepEqual(be.log.filter((e) => e[0] === "guest-unix-listen"), [["guest-unix-listen", "/workspace/a.sock"]]);
     assert.ok(be.reads.some(([s, p]) => s === "ready" && p === "/etc/webpod/host-exec.json"));
     const after = JSON.parse((await pod.exec("node", js(["info"]))).stdout);
     assert.deepEqual(after.guest, ["next"]);
     assert.equal((await server.exit).code, 0);
-    await until(() => be.log.some((e) => e[0] === "guest-unlisten"));
+    await until(() => be.log.some((e) => e[0] === "guest-unlisten") && be.log.some((e) => e[0] === "guest-unix-unlisten"));
   } finally {
     await pod.dispose();
   }
@@ -137,6 +148,36 @@ test("before the guest: the first spawn of a wpm tool is routed with the image's
       if (listing) assert.equal(runner("rg", { PATH: "/opt/x:/root/.webpod/bin" }), "guest");
       // The launcher's path itself: the host's either way.
       assert.equal(runner("/root/.webpod/bin/rg"), "host");
+    } finally {
+      await pod.dispose();
+    }
+  }
+});
+
+test("before the guest: a node Worker's own files (host-exec's boot-files.json) are fetched ahead at high priority", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  const list = ["worker.js", "host-node.js", "abi/index.js", "../elsewhere.js", "https://other.test/x.js", 7];
+  globalThis.fetch = async (url, init) => {
+    asked.push([String(url), init?.priority]);
+    if (String(url).endsWith("/boot-files.json")) return new Response(JSON.stringify(list));
+    return new Response("");
+  };
+  t.after(() => (globalThis.fetch = real));
+  for (const staged of [true, false]) {
+    asked.length = 0;
+    const be = stagedBackend();
+    await be.memFs.mkdir("/workspace", { recursive: true });
+    if (!staged) await be.up();
+    const workers = hostWorkers();
+    const pod = await Pod.boot({ backend: be, waitFor: "host", hostExec: { node: true, workerUrl: "https://app.test/hx/worker.js", createWorker: workers.create, preflight: ok, pool: 0 } });
+    try {
+      const want = staged ? ["boot-files.json", "worker.js", "host-node.js", "abi/index.js"].map((f) => ["https://app.test/hx/" + f, "high"]) : [];
+      await until(() => asked.filter(([u]) => u.startsWith("https://app.test/hx/") && !u.endsWith("node-lib.json")).length >= want.length);
+      await new Promise((r) => setTimeout(r, 20));
+      // (node-lib.json: the processes' sources, at high priority too)
+      assert.deepEqual(asked.filter(([u]) => !u.endsWith("/node-lib.json")), want);
+      assert.ok(asked.filter(([u]) => u.endsWith("/node-lib.json")).every(([, p]) => p === "high"));
     } finally {
       await pod.dispose();
     }

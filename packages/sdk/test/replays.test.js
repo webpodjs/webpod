@@ -270,3 +270,27 @@ test("1000 host creates without a guest watcher: nothing ever waits", () => {
   assert.equal(r.busy, false);
   r.replayed(r.seq);
 });
+
+test("ops waiting among many pending replays: a change taken looks at the waiters again only once a replay went", async () => {
+  const { r } = clock();
+  // 1000 new directories, then 1000 ops under the last of them, each with a change taken on its way (as the FS
+  // Worker takes them before an op's gate)
+  r.record(Array.from({ length: 1000 }, (_, i) => page("create", `/w/d${i}`, true)), true);
+  const waits = [];
+  const a = performance.now();
+  for (let i = 0; i < 1000; i++) {
+    r.record([], true);
+    waits.push(r.clear([`/w/d999/f${i}`]));
+  }
+  const ms = performance.now() - a;
+  assert.ok(waits.every((w) => w instanceof Promise));
+  assert.ok(ms < 1000, `${Math.round(ms)} ms`);
+  let done = 0;
+  for (const w of waits) void w.then(() => done++);
+  r.replayed(r.seq - 1);
+  await tick();
+  assert.equal(done, 0, "the directory they are under is still pending");
+  r.replayed(r.seq);
+  await tick();
+  assert.equal(done, 1000);
+});

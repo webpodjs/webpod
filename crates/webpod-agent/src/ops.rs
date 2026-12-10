@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use crate::leftovers;
 
-// <linux/fs.h>: _IOWR('X', 119, int) / _IOWR('X', 120, int); <linux/random.h>: _IOW('R', 3, int[2]).
+// <linux/fs.h>: _IOWR('X', 119, int) / _IOWR('X', 120, int); <linux/random.h>: _IOW('R', 3, int[2]), _IO('R', 7).
 const FIFREEZE: libc::c_ulong = 0xC004_5877;
 const FITHAW: libc::c_ulong = 0xC004_5878;
 const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 
 struct Frozen {
     files: Vec<File>,
@@ -130,6 +131,10 @@ pub fn reseed(unix_ms: u64, entropy: &[u8]) -> io::Result<()> {
         // Without CAP_SYS_ADMIN the bytes are still mixed in, just not credited.
         urandom.write_all(entropy)?;
     }
+    // The kernel's RNG reseeds from them now, not at its next interval (up to a minute): until then a resumed guest's
+    // random bytes would still be the snapshot's. Without CAP_SYS_ADMIN it fails, and the interval it is.
+    // SAFETY: an ioctl without an argument.
+    unsafe { libc::ioctl(urandom.as_raw_fd(), RNDRESEEDCRNG as _) };
     Ok(())
 }
 
@@ -146,12 +151,13 @@ pub fn mount(source: &str, target: &str, fstype: &str, options: &str) -> io::Res
         return Ok(());
     }
     std::fs::create_dir_all(target)?;
+    let (flags, data) = split_options(options);
     let c = |s: &str| CString::new(s).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
     let (src, tgt, fs, opts) = (
         c(source)?,
         CString::new(Path::new(target).as_os_str().as_bytes())?,
         c(fstype)?,
-        c(options)?,
+        c(&data)?,
     );
     // SAFETY: NUL-terminated strings; `opts` is the fs-specific data string.
     if unsafe {
@@ -159,7 +165,7 @@ pub fn mount(source: &str, target: &str, fstype: &str, options: &str) -> io::Res
             src.as_ptr(),
             tgt.as_ptr(),
             fs.as_ptr(),
-            0,
+            flags,
             opts.as_ptr().cast(),
         )
     } < 0
@@ -214,6 +220,22 @@ fn bind(source: &str, target: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Mount's options: `ro` among them is the mount flag (MS_RDONLY, as mount(8) takes it), the rest the file system's
+/// data string.
+fn split_options(options: &str) -> (libc::c_ulong, String) {
+    let mut flags = 0;
+    let data: Vec<&str> = options
+        .split(',')
+        .filter(|o| {
+            if *o == "ro" {
+                flags |= libc::MS_RDONLY;
+            }
+            *o != "ro" && !o.is_empty()
+        })
+        .collect();
+    (flags, data.join(","))
+}
+
 /// Unescapes a /proc/mounts field (space, tab, newline and backslash are octal: \040, \011,
 /// \012, \134).
 fn unescape(f: &str) -> String {
@@ -255,7 +277,7 @@ fn mounted_in(mounts: &str, source: &str, target: &str, fstype: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{mounted_in, target_mounted};
+    use super::{mounted_in, split_options, target_mounted};
 
     #[test]
     fn mounts_are_recognised() {
@@ -269,6 +291,19 @@ mod tests {
         assert!(!mounted_in(mounts, "webpod-ws", "/work", "9p"));
         assert!(mounted_in(mounts, "/dev/vdb", "/my data", "ext4"));
         assert!(mounted_in(mounts, "overlay", "/", "overlay"));
+    }
+
+    #[test]
+    fn ro_is_a_flag() {
+        assert_eq!(
+            split_options("ro,trans=virtio,cache=none"),
+            (libc::MS_RDONLY, "trans=virtio,cache=none".to_string())
+        );
+        assert_eq!(
+            split_options("trans=virtio"),
+            (0, "trans=virtio".to_string())
+        );
+        assert_eq!(split_options(""), (0, String::new()));
     }
 
     #[test]

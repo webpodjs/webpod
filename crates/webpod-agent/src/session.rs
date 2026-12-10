@@ -26,15 +26,16 @@ use crate::listen;
 use crate::ops;
 use crate::ports;
 use crate::sys;
+use crate::unix;
 
 /// Output credit granted by the host for one stream.
-struct Window {
+pub(crate) struct Window {
     state: Mutex<(u32, bool)>,
     cond: Condvar,
 }
 
 impl Window {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new((DEFAULT_WINDOW, false)),
             cond: Condvar::new(),
@@ -42,7 +43,7 @@ impl Window {
     }
 
     /// Waits for credit and takes up to `max` bytes of it; `None` once closed.
-    fn take(&self, max: u32) -> Option<u32> {
+    pub(crate) fn take(&self, max: u32) -> Option<u32> {
         let mut st = self.state.lock().unwrap();
         while st.0 == 0 && !st.1 {
             st = self.cond.wait(st).unwrap();
@@ -55,13 +56,13 @@ impl Window {
         Some(n)
     }
 
-    fn release(&self, n: u32) {
+    pub(crate) fn release(&self, n: u32) {
         let mut st = self.state.lock().unwrap();
         st.0 = st.0.saturating_add(n);
         self.cond.notify_all();
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.state.lock().unwrap().1 = true;
         self.cond.notify_all();
     }
@@ -145,7 +146,7 @@ pub fn run<R: Read, W: Write + Send + 'static>(
     let procs: Procs = Arc::default();
     let watches = Watches::default();
     let synced = match start {
-        Start::First => Ok(Some(Vec::new())),
+        Start::First => skip_late_go(&mut reader),
         Start::AfterDeadAgent | Start::Again => skip_to_rejoin(&mut reader, session, &out),
     };
     let result = match synced {
@@ -175,6 +176,7 @@ pub fn run<R: Read, W: Write + Send + 'static>(
 
     hostexec::reset(true);
     listen::reset();
+    unix::reset();
     ports::reset();
     watches.stop_all();
     for proc in procs.lock().unwrap().values() {
@@ -202,6 +204,45 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
             return;
         }
     }
+}
+
+/// One byte of the input; None at its end.
+fn read_byte<R: Read>(reader: &mut R) -> io::Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    loop {
+        match reader.read(&mut b) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(b[0])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The host's go for the initramfs' hold (`go <unix ms> <entropy>`, engines/qemu-wasm/guest/init) is the first
+/// session's first input when it came after the hold stopped waiting: dropped, up to its newline. No frame starts with
+/// `go ` (its length would be above MAX_FRAME). Returns what was read past it; None at the end of the input.
+fn skip_late_go<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    const GO: &[u8] = b"go ";
+    let mut head = Vec::with_capacity(GO.len());
+    while head.len() < GO.len() {
+        match read_byte(reader)? {
+            Some(b) => head.push(b),
+            None => return Ok((!head.is_empty()).then_some(head)),
+        }
+        if !GO.starts_with(&head) {
+            return Ok(Some(head));
+        }
+    }
+    loop {
+        match read_byte(reader)? {
+            Some(b'\n') => break,
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+    eprintln!("webpod-agent: dropped the host's go for the initramfs' hold, which came after it");
+    Ok(Some(Vec::new()))
 }
 
 /// Drops the input up to the host's Rejoin for `session` (length 11, its tag, the version, `session`): what the host
@@ -247,7 +288,7 @@ fn skip_to_rejoin<R: Read>(reader: &mut R, session: u64, out: &Out) -> io::Resul
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/design/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin listen-watch";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin listen-watch host-unix fs-watched";
 
 /// The session's Hello: `session=<hex>` for the host's Rejoin; `resumed` when it answers a Resume.
 fn hello(session: u64, resumed: bool) -> GuestMsg {
@@ -333,6 +374,7 @@ fn handle(msg: HostMsg, session: u64, procs: &Procs, watches: &Watches, out: &Ou
             reset(procs, watches);
             hostexec::reset(false);
             listen::reset();
+            unix::reset();
             ports::reset();
             out.send(hello(session, true)).ok();
         }
@@ -464,6 +506,31 @@ fn handle(msg: HostMsg, session: u64, procs: &Procs, watches: &Watches, out: &Ou
             out.send(GuestMsg::HostListening { req, errno, port }).ok();
         }
         HostMsg::HostUnlisten { req } => listen::unlisten(req),
+        // Inline as well: a UnixUnlisten and the UnixListen of the same path after it keep their order.
+        HostMsg::UnixListen {
+            req,
+            path,
+            uid,
+            gid,
+            umask,
+        } => {
+            let errno = unix::listen(req, &path, uid, gid, umask, out);
+            out.send(GuestMsg::UnixListening { req, errno }).ok();
+        }
+        HostMsg::UnixUnlisten { req } => unix::unlisten(req),
+        HostMsg::UnixConnect {
+            req,
+            path,
+            uid,
+            gid,
+        } => {
+            let out = out.clone();
+            thread::spawn(move || unix::connect(req, &path, uid, gid, &out));
+        }
+        HostMsg::UnixData { conn, data } => unix::data(conn, data),
+        HostMsg::UnixAck { conn, bytes } => unix::ack(conn, bytes),
+        HostMsg::UnixEnd { conn } => unix::end(conn),
+        HostMsg::UnixClose { conn } => unix::close(conn),
         HostMsg::WatchListen { req, interval_ms } => ports::watch(req, interval_ms, out),
         HostMsg::Kill {
             req,

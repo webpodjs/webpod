@@ -111,6 +111,19 @@ export interface FsWatcher {
   close(): Promise<void>;
 }
 
+export interface FsWatchOptions {
+  /** Changes in subdirectories too. */
+  recursive?: boolean;
+  /**
+   * Globs of paths whose changes the listener is not called with: a change is left out when its path relative to the
+   * watched one (the absolute path for a glob that starts with `/`), or one of its directories, matches one. `*`
+   * and `?` match within a path segment (names starting with `.` too), a `**` segment any number of segments,
+   * `[abc]` / `[!abc]` one character, `{a,b}` either. A `**` segment then `node_modules` leaves out every
+   * node_modules tree; the SDK's README has examples.
+   */
+  exclude?: string[];
+}
+
 /** Guest file system. Paths are absolute guest paths. */
 export interface PodFs {
   readFile(path: string): Promise<Uint8Array>;
@@ -134,8 +147,11 @@ export interface PodFs {
   chmod(path: string, mode: number): Promise<void>;
   symlink(target: string, path: string): Promise<void>;
   readlink(path: string): Promise<string>;
-  /** Calls `listener` with batches of coalesced changes under `path`. */
-  watch(path: string, listener: (events: FsEvent[]) => void, options?: { recursive?: boolean }): Promise<FsWatcher>;
+  /**
+   * Calls `listener` with batches of coalesced changes under `path`. The shared workspace and the host shares
+   * deliver a batch at most every 30 ms or so, however many changes it holds.
+   */
+  watch(path: string, listener: (events: FsEvent[]) => void, options?: FsWatchOptions): Promise<FsWatcher>;
   /**
    * Everything written so far on storage: a barrier after writes with `durable: false`
    * (`importTar` writes so, then syncs once). Optional: a PodFs without it writes durably.
@@ -177,6 +193,10 @@ export interface PodBackend {
   readonly hostNet?: import("./host-exec/controller.js").HostNet | null;
   /** Host processes' ports held in the guest and forwarded to them (agents with `host-listen`). */
   readonly hostListen?: import("./host-exec/controller.js").HostGuestPorts | null;
+  /** Host processes' unix sockets bound in the guest, guest programs' sockets reached (agents with `host-unix`). */
+  readonly hostUnix?: import("./host-exec/controller.js").HostGuestUnix | null;
+  /** Read-only trees in the guest (the FS Worker's `webpod-trees` share, once the guest is up), else null. */
+  readonly hostTrees?: import("./host-exec/controller.js").HostGuestTrees | null;
   /** The guest's node shim (agents with `host-exec`): HostSpawn and its stdio. */
   readonly hostMode?: import("./agent/backend.js").HostModeChannel | null;
   /**
@@ -193,6 +213,11 @@ export interface PodBackend {
   readonly guestState?: "booting" | "ready" | "failed" | "none";
   onGuest?(listener: () => unknown): () => void;
   readonly guest?: Promise<void>;
+  /**
+   * A backend handed out before its host stage is done (`waitFor: "workspace"`): resolves once the net Worker has
+   * started (host processes and `pod.net` wait for it), rejects with why it did not. Absent: done.
+   */
+  readonly hostStage?: Promise<void>;
   /** The pod CA certificate, before the guest has it installed ("" without one). */
   readonly podCa?: Promise<string>;
   /**
@@ -200,7 +225,8 @@ export interface PodBackend {
    * execution origin's backend, all of the pod's. The host processes' of this page come from its hostExec.
    */
   readonly listens?: PodListens | null;
-  dispose(): Promise<void>;
+  /** `deleteStorage`: an execution origin's backend deletes the pod's storage there once it is disposed. */
+  dispose(options?: { deleteStorage?: boolean }): Promise<void>;
 }
 
 /** A TCP port a process of the pod listens on (`pod.net.on("listen")`, `pod.net.listening()`). */
@@ -260,6 +286,16 @@ export interface BootOptions {
   /** Persistent volume name (OPFS). */
   persist?: string;
   /**
+   * Nothing of the pod is kept in the origin's storage: its data disk, workspace and host shares are in memory, as its
+   * snapshots' index (the boot snapshot's import too), and it holds none of the pod's locks: another tab's pod of the id
+   * is another pod. Its pod CA is this boot's, its preview ids this page's. `maxBytes`: what the workspace and $HOME may
+   * hold each (ENOSPC past it; default: no limit but the browser's memory). Its image's and boot snapshot's chunks go to
+   * the origin's shared caches, which a later pod of the image reads instead of downloading them; `cache: false`: in
+   * memory too, so the pod writes nothing to the origin's storage. Needs `engine.fs`, given as data (`{ url, init }`)
+   * or with `ephemeral` in its init (`fsWorker(url, { ...init, ephemeral: true })`); not with `persist`.
+   */
+  ephemeral?: boolean | { maxBytes?: number; cache?: boolean };
+  /**
    * `"auto"` (default) uses iso mode when the page is cross-origin isolated and noiso otherwise;
    * `"require"` fails without isolation.
    */
@@ -304,9 +340,11 @@ export interface BootOptions {
   /**
    * When `Pod.boot` resolves (docs/design/staged-boot.md): `"guest"` (default) once the guest is up; `"host"` once the
    * pod's devices are (the workspace in `pod.fs`, host processes, their ports), the guest booting on: what needs it
-   * waits for it (`pod.ready.guest`, `pod.guestState`). The same for a backend without stages.
+   * waits for it (`pod.ready.guest`, `pod.guestState`); `"workspace"` once the FS Worker serves the workspace and the
+   * host shares in `pod.fs`, the net Worker and host processes starting on (`pod.ready.host`): processes and
+   * `pod.net` wait for them, `pod.hostExec.status.node` is `"starting"` meanwhile. The same for a backend without stages.
    */
-  waitFor?: "host" | "guest";
+  waitFor?: "workspace" | "host" | "guest";
   /**
    * `false`: a host-only pod (docs/design/host-only.md): no engine and no guest, host processes only (node, npm, npx,
    * `sh -c` of the host shell's subset, wasm programs) on the FS Worker's workspace and host shares and the net Worker.
@@ -326,4 +364,6 @@ export interface PodConfig {
   defaults?: { memory?: boolean; cpus?: boolean };
   /** false: a host-only pod (BootOptions.guest). */
   guest?: false;
+  /** An ephemeral pod (BootOptions.ephemeral): nothing of it kept. */
+  ephemeral?: true;
 }

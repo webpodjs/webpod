@@ -8,15 +8,19 @@
 
 mod attr;
 mod content;
+#[cfg(test)]
+mod crash_tests;
 mod dump;
 mod errno;
 mod fs;
 pub mod log;
 mod node;
 mod pack;
+pub mod pack_tail;
 #[cfg(test)]
 mod pack_tests;
 mod path;
+pub mod read_cache;
 #[cfg(test)]
 mod tests;
 

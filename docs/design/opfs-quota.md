@@ -1,6 +1,6 @@
 # OPFS and the origin's quota: what a pod's files cost, and storing small files together
 
-Status: the changes proposed in §5 are implemented: npm's packuments kept compressed (§5.1: gzip on WebKit in 0.3.1, zstd in every browser from 0.3.2), the data disk's chunks presized (§5.2, 0.3.1), small files packed (§5.3, opt-in in 0.3.1, by default in Safari, iOS and Firefox from 0.3.2; the format is [workspace-packs.md](workspace-packs.md)) and room kept for the metadata log (§5.4, 0.3.2). The measurements below were taken with 0.3.1 pre-releases (dev.6, rc.0) in December 2026.
+Status: the changes proposed in §5 are implemented: npm's packuments kept compressed (§5.1: gzip on WebKit in 0.3.1, zstd in every browser from 0.3.2), the data disk's chunks presized (§5.2, 0.3.1), small files packed (§5.3, opt-in in 0.3.1, by default in Safari, iOS and Firefox from 0.3.2, in Chromium from 0.5; the format is [workspace-packs.md](workspace-packs.md)) and room kept for the metadata log (§5.4, 0.3.2). The measurements below were taken with 0.3.1 pre-releases (dev.6, rc.0) in December 2026.
 
 A nuxt `npm install` used about 1 GB of WebKit/Linux's quota for a 204 MB `node_modules`, and a benchmark install took +441 MB on iOS 18.6 against +101 MB on iOS 26.0. This page says how the FS Worker lays out a pod in OPFS, how each browser charges OPFS files (measured), where an install's quota goes (measured in a pod, and modelled for iOS 18), and what was changed, with the expected gains. The probes are `packages/e2e/fixtures/opfs-quota`, `packages/e2e/scripts/opfs-quota.mjs` and `packages/e2e/scripts/opfs-usage.mjs`.
 
@@ -211,5 +211,5 @@ The page prints its table (and keeps it in `window.__opfsQuota`, for the Web Ins
 
 1. 5.1: npm's packuments kept gzipped on WebKit in 0.3.1, as zstd in every browser from 0.3.2 (`packages/host-exec/scripts/npm-patches.mjs`).
 2. 5.2: presized data disk chunks in 0.3.1 (`crates/webpod-fs/src/web/opfs_chunked.rs`); Safari and iOS have the rule (§2).
-3. 5.3: packs, with their format version and the upgrade check's rollback phase ([workspace-packs.md](workspace-packs.md)): opt-in in 0.3.1, by default in Safari, iOS and Firefox from 0.3.2.
+3. 5.3: packs, with their format version and the upgrade check's rollback phase ([workspace-packs.md](workspace-packs.md)): opt-in in 0.3.1, by default in Safari, iOS and Firefox from 0.3.2, in Chromium from 0.5.
 4. 5.4: the metadata log's reserve in WebKit (`workspace::log::reserve_to`), 0.3.2.

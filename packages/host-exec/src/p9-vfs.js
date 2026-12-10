@@ -10,6 +10,10 @@ const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR =
 // Prefetched stats: the first batch, the most in one (a directory of node_modules/.pnpm may have tens of thousands
 // of entries), the misses in a row in a directory not listed that list it; the bytes a read-ahead reads with an open.
 const PREFETCH_FIRST = 32, PREFETCH = 256, PREFETCH_STREAK = 4, AHEAD = 65536;
+// Opens sent ahead (openAheadFrom): the first batch and the most in one, the opens in readdir order in a row that start it.
+const OPENS_FIRST = 8, OPENS = 32, OPENS_STREAK = 2;
+// Lookups under a directory that found a directory of their path missing, before it is listed (missedIn).
+const ABSENT_STREAK = 4;
 // Read-ahead: the window a sequential read gets next, and what the windows of a client's fds hold at most.
 const AHEAD_NEXT = 256 << 10, AHEAD_BUDGET = 8 << 20;
 const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
@@ -50,13 +54,47 @@ class Dec {
   u8() { return this.v.getUint8(this.n++); }
   u16() { const x = this.v.getUint16(this.n, true); this.n += 2; return x; }
   u32() { const x = this.v.getUint32(this.n, true); this.n += 4; return x; }
-  u64() { const x = this.v.getBigUint64(this.n, true); this.n += 8; return Number(x); }
+  // (as Number(getBigUint64), without a BigInt: 15 of them in each Rgetattr)
+  u64() { const lo = this.v.getUint32(this.n, true), hi = this.v.getUint32(this.n + 4, true); this.n += 8; return hi * 4294967296 + lo; }
   str() { const k = this.u16(); const s = td9.decode(this.m.subarray(this.n, this.n + k)); this.n += k; return s; }
   qid() { const type = this.u8(); this.n += 4; return { type, path: this.u64() }; }
   bytes(k) { const b = this.m.subarray(this.n, this.n + k); this.n += k; return b; }
 }
 
 export class P9Escape { constructor(path) { this.path = path; } }
+
+/**
+ * How long a host process's blocking wait for a 9P reply spins before it sleeps (µs; options.clientSpinUs, 0: it sleeps
+ * at once): the FS Worker answers most requests within it, and waking a thread from Atomics.wait took about as long as
+ * the request (Chromium: microsoft/TypeScript's 69,827 files read with readFileSync in 3.5 s instead of 5.7, searched by
+ * rg in 6.3 s instead of 10.3).
+ */
+export const CLIENT_SPIN_US = 50;
+
+// (9P's message names by type, Twalk for 110: WEBPOD_HOST_STATS's counts; a type T has no name for keeps its number)
+const T_NAMES = Object.fromEntries(Object.entries(T).map(([k, v]) => [v, "T" + k.toLowerCase()]));
+/** counts by 9P message type (their numbers) by their names. */
+export const byTypeName = (counts) => Object.fromEntries(Object.entries(counts).map(([t, n]) => [T_NAMES[t] ?? t, n]));
+
+/**
+ * WEBPOD_HOST_STATS: the FS Worker's time on a session's requests. The session's prof is the byte offset of an Int32
+ * the process sets while it profiles, and 8 bytes on of [count, ms] by 9P message type (256 Float64 pairs), which the
+ * FS Worker adds each of the session's requests to while the word is set. start() empties them and sets it; take() stops it and
+ * gives { Twalk: [count, ms], ... } of the types it served. null for a session without prof (an FS Worker before it).
+ */
+export function serverProfile(s) {
+  if (typeof s.prof !== "number") return null;
+  const on = new Int32Array(s.memory, s.prof, 1), tab = new Float64Array(s.memory, s.prof + 8, 512);
+  return {
+    start() { tab.fill(0); Atomics.store(on, 0, 1); },
+    take() {
+      Atomics.store(on, 0, 0);
+      const out = {};
+      for (let t = 0; t < 256; t++) if (tab[2 * t]) out[T_NAMES[t] ?? t] = [tab[2 * t], Math.round(tab[2 * t + 1] * 10) / 10];
+      return out;
+    },
+  };
+}
 
 /**
  * A 9P session's transport over its two rings (worker.js's mounts): call(Tmsg) -> Rmsg blocking, post(Tmsg, cb)
@@ -104,6 +142,7 @@ export function p9Link(tx, rx, o) {
   };
   const count = (msg) => { st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; };
   const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
+  const poll = () => { while (posted.length) { const r = rx.tryPop(); if (!r) break; take(r); } settle(); };
   const call = (msg) => {
     st.calls++; count(msg); callTypes[msg[4]] = (callTypes[msg[4]] ?? 0) + 1;
     send(msg);
@@ -139,7 +178,7 @@ export function p9Link(tx, rx, o) {
     waiters.push([postedN, cb]);
     takeReplies();
   };
-  return { call, post, drain, whenDrained, pending: () => posted.length };
+  return { call, post, drain, poll, whenDrained, pending: () => posted.length };
 }
 
 // p's components but empty ones and "." (as p.split("/").filter(...), one array and no closure per path)
@@ -153,6 +192,8 @@ const split = (p) => {
   return out;
 };
 const timeOf = (sec, nsec) => sec * 1000 + nsec / 1e6;
+/** A finish() that needs no reply (a cache's answer): stat() takes only the replies already in, without waiting. */
+const cached = (f) => { f.cached = true; return f; };
 
 export class P9Vfs {
   /**
@@ -175,8 +216,8 @@ export class P9Vfs {
    * @param dev       the mount's st_dev: each mount has its own, as each of the guest's 9P mounts has (servers number
    *                  their inodes alike, from 1: fs.cp's (dev, ino) checks would take one for another's)
    */
-  constructor({ call, post = null, drain = null, whenDrained = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096, serverAppend = false, dev = 0x9f9 }) {
-    Object.assign(this, { call, post, drain, drainedFn: whenDrained, serverAppend, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds, dev });
+  constructor({ call, post = null, drain = null, poll = null, whenDrained = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096, serverAppend = false, dev = 0x9f9 }) {
+    Object.assign(this, { call, post, drain, poll, drainedFn: whenDrained, serverAppend, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds, dev });
     this.nextFid = 1; this.freeFids = []; this.fds = new Map(); this.nextFd = 3;
     // Metadata caches (design §5, risk "9P round trips"): directory fids by path (walks start at
     // the deepest cached directory; mkdir/create/unlink/rename use the parent's fid without a walk
@@ -207,6 +248,13 @@ export class P9Vfs {
     // A prefetch's answers are kept unless something changed meanwhile: anyone else (gen), a tree here (mutTree), or
     // something in that directory (dirMut).
     this.listings = new Map(); this.dirMut = new Map(); this.mutTree = 0; this.streak = { dir: null, n: 0 };
+    // The keys a prefetch asked for, until their replies are taken: a stat of one waits for them rather than asks again.
+    this.inflight = new Set();
+    // Read-only opens sent ahead of the program's, by key (openAheadFrom): a program that opens a directory's files in
+    // readdir order (rg, grep -r) finds the next ones open, their attributes and first bytes there.
+    this.opens = new Map();
+    // Lookups that found a directory of their path missing, by the directory they were in (missedIn).
+    this.misses = new Map();
     // The keys of the stats, listings and dirs entries by their directory's key, the directories' up to the root:
     // what a tree's change drops (touched(path, true): a rename, a directory removed, each of rm -rf's), without a look
     // at every entry. Names whose entries went otherwise stay until then, or flush().
@@ -353,7 +401,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.dropOpens(null, 0); this.inflight.clear(); this.misses.clear(); this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /** A fid the directory cache lets go: clunked, or once no call holds it. */
   dropDir(fid) { if (this.holds.has(fid)) this.dropped.add(fid); else this.clunk(fid); }
   hold(fid) { this.holds.set(fid, (this.holds.get(fid) ?? 0) + 1); }
@@ -489,7 +537,11 @@ export class P9Vfs {
 
   // ---- the VFS interface (impl-fs.js) ----
   /** list: a stat of a program that walks directories (WASI's): see prefetchAt. */
-  stat(path, follow, list) { const finish = list ? this.statBegin(path, follow, true) : this.begin("stat", path, follow); this.drain?.(); return finish(); }
+  stat(path, follow, list) {
+    const finish = list ? this.statBegin(path, follow, true) : this.begin("stat", path, follow);
+    if (finish.cached && this.poll) this.poll(); else this.drain?.();
+    return finish();
+  }
   /**
    * Two-phase operations for a batch of asynchronous fs calls (impl-fs.js): begin(op,...args) sends what it
    * can and returns finish(), to be called after drain(); a batch of n calls then waits once instead of n times.
@@ -514,10 +566,11 @@ export class P9Vfs {
     this.fresh();
     const key = this.keyOf(path);
     const ck = key + "\0" + (follow ? 1 : 0);
-    const hit = key !== null && this.stats.get(ck);
-    if (hit) { this.cstats.statHits++; if (this.listings.size) this.prefetchAhead(key); return () => { if (hit.err) throw hit.err; return hit.st; }; }
+    let hit = key !== null && this.stats.get(ck);
+    if (!hit && key !== null && this.inflight.has(key)) { this.drain?.(); hit = this.stats.get(ck); }
+    if (hit) { this.cstats.statHits++; if (this.listings.size) this.prefetchAhead(key); return cached(() => { if (hit.err) throw hit.err; return hit.st; }); }
     if (key !== null && (this.listings.size || list)) this.prefetchAt(key, list);
-    if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); this.noteKey(key); return () => { throw err; }; }
+    if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); this.noteKey(key); return cached(() => { throw err; }); }
     this.cstats.statMisses++;
     const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
     // A change between begin and finish (another call of the batch) leaves the result uncached.
@@ -541,9 +594,9 @@ export class P9Vfs {
   fstatBegin(fd) {
     const f = this.fd(fd);
     if (!this.post) return () => this.getattr(f.fid);
-    // (the open's: openBegin's read-ahead)
-    const st = this.aheadStat(f);
-    if (st) return () => st;
+    // (the open's: openBegin's read-ahead; the last write's)
+    const st = this.aheadStat(f) ?? this.wroteStat(f);
+    if (st) return cached(() => st);
     let r;
     this.post(new Enc(T.GETATTR).u32(f.fid).u64(0x3fff).done(), (x) => { r = x; });
     return () => { const e = this.lerror(r); if (e) throw e; return this.attrs(new Dec(r)); };
@@ -565,20 +618,33 @@ export class P9Vfs {
     this.post(e.done(), (r) => { walk = r; });
     this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
     this.clunk(fid);
-    return () => this.statReplies(walk, attr, rest, follow);
+    return () => this.statReplies(walk, attr, rest, follow, names, base);
   }
-  statReplies(walk, attr, rest, follow) {
+  statReplies(walk, attr, rest, follow, names, base) {
     const werr = this.lerror(walk);
-    if (werr) return werr.code === "ENOENT" ? (() => { throw werr; })() : null; // first name missing in a directory
+    // first name missing in a directory
+    if (werr) { if (werr.code !== "ENOENT") return null; if (rest.length > 1) this.missedIn(names.slice(0, base).join("/")); throw werr; }
     const w = new Dec(walk), k = w.u16(), qids = [];
     for (let j = 0; j < k; j++) qids.push(w.qid());
     for (let i = 0; i < qids.length; i++) if (qids[i].type & QTSYMLINK && (i < rest.length - 1 || follow)) { this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1; return null; }
-    if (k < rest.length) throw this.err(qids[k - 1].type & QTDIR ? 2 : 20); // ENOENT : ENOTDIR
+    if (k < rest.length) {
+      if (!(qids[k - 1].type & QTDIR)) throw this.err(20); // ENOTDIR
+      if (k < rest.length - 1) this.missedIn(names.slice(0, base + k).join("/"));
+      throw this.err(2);
+    }
     if (this.lerror(attr)) { this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1; return null; }
     this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
     return this.attrs(new Dec(attr));
   }
-  fstat(fd) { const f = this.fd(fd), st = this.aheadStat(f); return st ?? this.getattr(f.fid); }
+  fstat(fd) { const f = this.fd(fd), st = this.aheadStat(f) ?? this.wroteStat(f); return st ?? this.getattr(f.fid); }
+  /** The attributes the fd's last write brought (write), while they hold: nothing changed the file or the tree since. */
+  wroteStat(f) {
+    const w = f.wst;
+    if (!w) return null;
+    if (w.g === this.seenGen && Atomics.load(this.gen, 0) === w.g && (this.inoMut.get(f.ino) ?? 0) === w.m && w.am === this.attrMut) { this.cstats.wroteStats = (this.cstats.wroteStats ?? 0) + 1; return w.st; }
+    f.wst = null;
+    return null;
+  }
   /** The attributes the fd's open read ahead (keepAhead), while they hold: the file unchanged, nor its names here. */
   aheadStat(f) { const a = f.ahead && this.aheadOf(f); return a && a.am === this.attrMut ? a.st : null; }
   /** This client changed the contents of inode ino (written, truncated): the read-ahead windows on it are dropped. */
@@ -594,7 +660,8 @@ export class P9Vfs {
     const st = this.attrs(new Dec(attr));
     if ((st.mode & S_IFMT) !== S_IFREG) return;
     const d = new Dec(data), n = d.u32();
-    f.ahead = { fd, st, am, off: 0, bytes: d.bytes(n).slice(), eof: n < want, g, ino: f.ino, m: this.inoMut.get(f.ino) ?? 0, next: null };
+    // (a view of the reply: each is a copy of its own, the ring's tryPop's)
+    f.ahead = { fd, st, am, off: 0, bytes: d.bytes(n), eof: n < want, g, ino: f.ino, m: this.inoMut.get(f.ino) ?? 0, next: null };
     this.aheadAdd(fd, f, n);
   }
   aheadAdd(fd, f, n) {
@@ -625,6 +692,85 @@ export class P9Vfs {
   }
   /** WASI's path_open for reading: open(), which reads ahead for every read-only open now. */
   openAhead(path, flags) { return this.open(path, flags); }
+  /**
+   * A read-only open of key in a directory the program listed (readdir): when it follows the last one there in readdir's
+   * order (an entry or a few after it), OPENS_STREAK times in a row, the next files' opens go out in the same round trip
+   * (openAheadFrom), OPENS_FIRST of them, more as the opens go on. The ones before it it did not open are let go.
+   */
+  noteOpen(key) {
+    const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), L = this.listings.get(dir);
+    if (!L?.types) { if (this.opens.size) this.dropOpens(null, 0); return; }
+    L.index ??= new Map(L.names.map((n, k) => [n, k]));
+    const j = L.index.get(key.slice(i + 1));
+    if (j === undefined) return;
+    const seq = L.lastOpen !== undefined && j > L.lastOpen && j - L.lastOpen <= 4;
+    L.lastOpen = j;
+    // (this client changed something in the directory, or a tree, since the last ones went: they go again)
+    if (L.openM !== undefined && (L.openM !== (this.dirMut.get(dir) ?? 0) || L.openT !== this.mutTree)) { this.dropOpens(null, 0); L.openNext = j + 1; L.openM = undefined; }
+    if (this.opens.size) this.dropOpens(dir, j);
+    if (!seq) { L.openStreak = 0; return; }
+    L.openStreak = (L.openStreak ?? 0) + 1;
+    if (L.openStreak < OPENS_STREAK) return;
+    L.openNext = Math.max(L.openNext ?? 0, j + 1);
+    L.openBatch ??= OPENS_FIRST;
+    if (L.openNext < L.names.length && L.openNext - j <= L.openBatch / 2) this.openAheadFrom(dir, L);
+  }
+  /** The next files of the listing from L.openNext on: Twalk, Tlopen, Tgetattr and a first Tread each, not waited for. */
+  openAheadFrom(dir, L) {
+    const dfid = dir === "" ? this.root : this.dirs.get(dir)?.fid;
+    if (dfid === undefined) return;
+    const g = this.seenGen, t = this.mutTree, m = this.dirMut.get(dir) ?? 0, want = Math.min(this.msize - IOHDR, AHEAD);
+    let k = L.openNext, n = 0;
+    for (; k < L.names.length && n < L.openBatch; k++) {
+      const name = L.names[k], key = dir ? dir + "/" + name : name;
+      if (L.types[k] !== "file" || this.opens.has(key)) continue;
+      n++;
+      const fid = this.fid(), o = { fid, dir, index: k, g, t, m, want, walk: null, lopen: null, attr: null, data: null };
+      this.opens.set(key, o);
+      // (its attributes are its stat's too: the program's stat of it before the open waits for them)
+      this.inflight.add(key);
+      this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(name).done(), (r) => { o.walk = r; });
+      this.post(new Enc(T.LOPEN).u32(fid).u32(O.RDONLY).done(), (r) => { o.lopen = r; });
+      this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { o.attr = r; this.prefetched(key, o.walk, r, g, t, dir, m); });
+      this.post(new Enc(T.READ).u32(fid).u64(0).u32(want).done(), (r) => { o.data = r; });
+    }
+    L.openNext = k;
+    L.openBatch = Math.min(OPENS, L.openBatch * 2);
+    L.openM = m;
+    L.openT = t;
+    this.cstats.opensAhead = (this.cstats.opensAhead ?? 0) + n;
+  }
+  /**
+   * key's open sent ahead, taken (its replies waited for if not in yet): a finish() giving the fd, with the attributes
+   * and first bytes as its read-ahead (keepAhead), or null (none, or not usable: the tree changed since, anyone's
+   * change or this client's in its directory; not a regular file of one link; an error): open's own way then.
+   */
+  opened(key, path) {
+    const o = this.opens.get(key);
+    if (!o) return null;
+    this.opens.delete(key);
+    if (o.data === null) this.drain?.();
+    const fresh = o.g === this.seenGen && Atomics.load(this.gen, 0) === o.g && o.t === this.mutTree && (this.dirMut.get(o.dir) ?? 0) === o.m;
+    const w = this.lerror(o.walk) ? null : new Dec(o.walk);
+    if (!w || w.u16() !== 1) { this.freeFids.push(o.fid); return null; }
+    const qid = w.qid(), st = fresh && !this.lerror(o.lopen) && !this.lerror(o.attr) ? this.attrs(new Dec(o.attr)) : null;
+    if (!st || qid.type & (QTSYMLINK | QTDIR) || (st.mode & S_IFMT) !== S_IFREG || st.nlink !== 1) { this.clunk(o.fid); return null; }
+    this.cstats.opened = (this.cstats.opened ?? 0) + 1;
+    return cached(() => {
+      const fd = this.nextFd++, f = { fid: o.fid, pos: 0, append: false, acc: O.RDONLY, dir: false, path, ino: qid.path };
+      this.fds.set(fd, f);
+      this.keepAhead(fd, f, { attr: o.attr, data: o.data, want: o.want, g: o.g, c: this.contentMut, am: this.attrMut });
+      return fd;
+    });
+  }
+  /** Lets go of the opens sent ahead but those of dir from index `from` on (dir null: all). */
+  dropOpens(dir, from) {
+    for (const [key, o] of this.opens) {
+      if (o.dir === dir && o.index >= from) continue;
+      this.opens.delete(key);
+      if (o.walk && this.lerror(o.walk)) this.freeFids.push(o.fid); else this.clunk(o.fid);
+    }
+  }
   /** An fd's read-ahead while it is current: nobody else changed the tree since, nor this client the file. */
   aheadOf(f) {
     const a = f.ahead;
@@ -667,7 +813,7 @@ export class P9Vfs {
       nx.done = true;
       if (this.lerror(r) || a.next !== nx || f.ahead !== a) return;
       const d = new Dec(r), n = d.u32();
-      nx.bytes = d.bytes(n).slice();
+      nx.bytes = d.bytes(n);
       nx.eof = n < want;
       this.aheadBytes += n;
     });
@@ -724,10 +870,11 @@ export class P9Vfs {
     let j = from, n = 0;
     for (; j < L.names.length && n < L.batch; j++) {
       const name = L.names[j], key = dir ? dir + "/" + name : name;
-      if (name === skip || this.stats.has(key + "\0" + 0)) continue;
+      if (name === skip || this.stats.has(key + "\0" + 0) || this.inflight.has(key)) continue;
       n++;
       const fid = this.fid();
       let walk;
+      this.inflight.add(key);
       this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(name).done(), (r) => { walk = r; });
       this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => this.prefetched(key, walk, r, g, t, dir, m));
       this.clunk(fid);
@@ -737,6 +884,7 @@ export class P9Vfs {
   }
   /** A prefetched stat, kept as statBegin keeps one (not a hard-linked file's; a symlink's as lstat's only). */
   prefetched(key, walk, attr, g, t, dir, m) {
+    this.inflight.delete(key);
     if (this.seenGen !== g || Atomics.load(this.gen, 0) !== g || this.mutTree !== t || (this.dirMut.get(dir) ?? 0) !== m) return;
     if (!walk || this.lerror(walk) || this.lerror(attr)) return;
     const w = new Dec(walk);
@@ -768,6 +916,21 @@ export class P9Vfs {
     if (k) this.cstats.kinds = (this.cstats.kinds ?? 0) + 1;
     return k;
   }
+  /**
+   * A lookup in directory dir (its key) found the next directory of its path missing: git's lookups of a loose object
+   * (.git/objects/<xx>/<rest>, for each blob a checkout writes, whose objects are in a pack) were a round trip each. At the
+   * ABSENT_STREAK-th, dir is read (one round trip, listingOf), and the lookups under the names it does not have are
+   * answered here (knownAbsentUp) while nobody else changes the tree.
+   */
+  missedIn(dir) {
+    if (!this.gen || !this.post || this.listed.has(dir) || this.lookups.get(dir) === false) return;
+    const n = (this.misses.get(dir) ?? 0) + 1;
+    this.misses.set(dir, n);
+    if (n < ABSENT_STREAK) return;
+    this.misses.delete(dir);
+    this.lookups.set(dir, 1);
+    if (this.listingOf(dir)) this.cstats.absentListed = (this.cstats.absentListed ?? 0) + 1;
+  }
   /** The names in directory dir (its key), read whole at its second lookup here (entryType), else null. */
   listingOf(dir) {
     const have = this.listed.get(dir);
@@ -797,7 +960,11 @@ export class P9Vfs {
     const bits = st.uid === uid ? (st.mode >> 6) & 7 : st.gid === gid ? (st.mode >> 3) & 7 : st.mode & 7;
     if ((bits & mode) !== mode) throw this.err(13);
   }
-  open(path, flags, mode = 0o666) { const finish = this.openBegin(path, flags, mode); this.drain?.(); return finish(); }
+  open(path, flags, mode = 0o666) {
+    const finish = this.openBegin(path, flags, mode);
+    if (finish.cached && this.poll) this.poll(); else this.drain?.();
+    return finish();
+  }
   /**
    * A file's bytes, as open() then readAll(), in one round trip for one of up to msize - IOHDR bytes (a module's
    * load was three, open, getattr and read): its Tgetattr and first Tread go with open's walk and Tlopen, on its fid.
@@ -831,12 +998,23 @@ export class P9Vfs {
     // What another client did since (a child made the file a lookup here found missing: create-expo-app's template) first.
     if (this.gen) this.fresh();
     if (this.gen && (flags & (O.ACCMODE | O.TRUNC | O.CREAT))) this.touched(path);
-    if (this.gen && !(flags & O.CREAT)) { const neg = this.stats.get(this.keyOf(path) + "\0" + (flags & O.NOFOLLOW ? 0 : 1)); if (neg?.err) { this.cstats.statHits++; return () => { throw neg.err; }; } }
+    if (this.gen && !(flags & O.CREAT)) {
+      const key = this.keyOf(path), neg = this.stats.get(key + "\0" + (flags & O.NOFOLLOW ? 0 : 1));
+      if (neg?.err) { this.cstats.statHits++; return cached(() => { throw neg.err; }); }
+      // (a directory of its path not there: its listing up the path says so)
+      if (key !== null && this.knownAbsentUp(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); return cached(() => { throw err; }); }
+    }
     // A read-only open ( for WASI, every one since: pnpm's reads a file 4 KB at a time and fstats it, @pnpm/wasm's
     // WASI on node's fs): a Tgetattr and a Tread of up to AHEAD bytes on its fid go with the open's, for the first fstat
     // and the reads within them (keepAhead, read, fstat).
     let ahead = null;
     if (!after && this.post && this.gen && !(flags & (O.ACCMODE | O.CREAT | O.TRUNC | O.DIRECTORY)) && !this.knownNotFile(path)) {
+      const key = this.keyOf(path);
+      if (key) {
+        const pre = this.opened(key, path);
+        this.noteOpen(key);
+        if (pre) return pre;
+      }
       ahead = { want: Math.min(this.msize - IOHDR, AHEAD), attr: null, data: null, g: this.seenGen, c: this.contentMut, am: this.attrMut };
       after = { send: (fid) => {
         this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { ahead.attr = r; });
@@ -849,7 +1027,7 @@ export class P9Vfs {
       // after (readFile): whether what it sent went with the fid the open took.
       if (after) after.took = !!got;
       const { fid, qid } = got || this.openSlow(path, flags, mode);
-      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), acc: flags & O.ACCMODE, dir: !!(qid.type & QTDIR), path, ino: qid.path };
+      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), acc: flags & O.ACCMODE, dir: !!(qid.type & QTDIR), path, ino: qid.path, made: !!(flags & (O.CREAT | O.TRUNC)) };
       this.fds.set(fd, f);
       if (flags & O.TRUNC && !f.dir) this.inoChanged(f.ino);
       if (ahead && after.took && !f.dir) this.keepAhead(fd, f, ahead);
@@ -944,7 +1122,7 @@ export class P9Vfs {
     }
     return () => {
       this.keepParent(pwalk, pfid, names.slice(0, -1).join("/"), rest.length - 1, g);
-      return this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key });
+      return this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key, names, base });
     };
   }
   /**
@@ -962,7 +1140,7 @@ export class P9Vfs {
     else this.clunk(pfid);
     return ok;
   }
-  openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key }) {
+  openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key, names, base }) {
     const walked = !this.lerror(walk) && new Dec(walk).u16() === rest.length;
     const qids = [];
     if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
@@ -989,7 +1167,10 @@ export class P9Vfs {
     const werr = this.lerror(walk);
     if (!(flags & O.CREAT) && (werr ? werr.code === "ENOENT" : qids.length < rest.length)) {
       const last = qids[qids.length - 1];
-      throw this.err(qids.length && !(last.type & QTDIR) ? 20 : 2);
+      if (qids.length && !(last.type & QTDIR)) throw this.err(20);
+      // a directory of its path missing: in the one the walk got to
+      if (qids.length < rest.length - 1) this.missedIn(names.slice(0, base + qids.length).join("/"));
+      throw this.err(2);
     }
     return null;
   }
@@ -1062,9 +1243,23 @@ export class P9Vfs {
     const placed = f.append && this.serverAppend;
     let at = placed ? 0 : f.append ? this.getattr(f.fid).size : pos < 0 ? f.pos : pos, done = 0;
     const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    // A file this fd made or truncated (a checkout's, an extract's): the last chunk's Tgetattr goes with it, for the
+    // fstat that comes next (git's of each file it checks out, a round trip of its own: wroteStat).
+    const stat = f.made && this.post && this.gen && !placed;
     while (done < len) {
       const chunk = src.subarray(off + done, off + Math.min(len, done + this.msize - IOHDR));
-      const k = this.rpc(new Enc(T.WRITE).u32(f.fid).u64(at + done).u32(chunk.length).raw(chunk).done()).u32();
+      const msg = new Enc(T.WRITE).u32(f.fid).u64(at + done).u32(chunk.length).raw(chunk).done();
+      let k;
+      if (stat && done + chunk.length >= len) {
+        let w, a;
+        this.post(msg, (r) => { w = r; });
+        this.post(new Enc(T.GETATTR).u32(f.fid).u64(0x3fff).done(), (r) => { a = r; });
+        this.drain();
+        const e = this.lerror(w);
+        if (e) throw e;
+        k = new Dec(w).u32();
+        f.wst = !this.lerror(a) && k === chunk.length ? { st: this.attrs(new Dec(a)), g: this.seenGen, m: this.inoMut.get(f.ino) ?? 0, am: this.attrMut } : null;
+      } else k = this.rpc(msg).u32();
       done += k;
       if (k < chunk.length) break;
     }
@@ -1149,7 +1344,7 @@ export class P9Vfs {
           d = this.rpc(new Enc(T.READDIR).u32(fid).u64(offset).u32(count).done());
         }
         this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
-        if (!plain && fresh && this.seenGen === g) { this.listings.set(key, { names: out.map((x) => x[0]), index: null, last: undefined, next: 0, batch: PREFETCH_FIRST }); this.noteKey(key); }
+        if (!plain && fresh && this.seenGen === g) { this.listings.set(key, { names: out.map((x) => x[0]), types: out.map((x) => x[1]), index: null, last: undefined, next: 0, batch: PREFETCH_FIRST }); this.noteKey(key); }
         return out;
       } finally { this.clunk(fid); }
     };

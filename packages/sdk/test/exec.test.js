@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { DEFAULT_EXECUTION_ORIGIN, Pod, VERSION, WebPodError } from "../dist/index.js";
 import { Rpc, WithTransfer, portToWritable, readableFromPort, readableToPort, writableToPort } from "../dist/exec/wire.js";
 import { engineFromSpecs, frameHostExec, splitBootOptions } from "../dist/exec/options.js";
-import { checkSite } from "../dist/exec/client.js";
+import { checkSite, execSiteCheck, sameSiteExecution } from "../dist/exec/client.js";
 
 const bytes = (n, v = 1) => new Uint8Array(n).fill(v);
 async function drain(stream) {
@@ -259,4 +259,19 @@ test("same site: refused for the same host or a subdomain, unsure for short seco
   assert.equal(checkSite("https://app.example.com", "https://webpod-exec.net"), "other");
   assert.equal(checkSite("https://a.example.co.uk", "https://b.example.co.uk"), "unsure");
   assert.equal(checkSite("https://a.example.co.uk", "https://b.other.co.uk"), "other");
+});
+
+test("same site: refused unless Pod.allowSameSiteExecutionOrigin, then warned of", () => {
+  assert.match(execSiteCheck("https://webpod.top", "https://exec.webpod.top", false).error, /same site as this app.*Pod\.allowSameSiteExecutionOrigin/);
+  const allowed = execSiteCheck("https://webpod.top", "https://exec.webpod.top", true);
+  assert.equal(allowed.error, undefined);
+  assert.match(allowed.warn, /same site as this app.*SameSite cookies/);
+  assert.deepEqual(execSiteCheck("https://webpod.top", "https://webpodexec.top", false), {});
+  assert.match(execSiteCheck("https://a.example.co.uk", "https://b.example.co.uk", false).warn, /may be the same site/);
+  // The switch, as the frame's check reads it; refused again by default.
+  assert.equal(Pod.allowSameSiteExecutionOrigin, false);
+  Pod.allowSameSiteExecutionOrigin = true;
+  assert.equal(sameSiteExecution.allowed, true);
+  Pod.allowSameSiteExecutionOrigin = "yes";
+  assert.equal(Pod.allowSameSiteExecutionOrigin, false, "only true allows it");
 });

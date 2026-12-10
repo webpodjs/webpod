@@ -6,6 +6,8 @@
 //     [--shadow]                    its "shadow": false commands too go before the image's programs on PATH
 //   wpm install --lazy <json>       launchers only, [{ name, version, integrity, commands, low? }]: downloaded on first use
 //   wpm list | wpm remove <name|command|name@version>... | wpm which <command>          --json: machine-readable output
+//   wpm repair <name@version>       downloads an installed package again into place (its launchers and state as they are):
+//                                   the launchers do when one of its files does not match its record (run.cjs)
 // spec: git (@webpodjs/tool-git: the version the nearest .webpod/tools.json pins, else the latest), git@<version or
 // dist-tag>, @scope/name[@...], npm:<name>[@...], ./file.tgz.
 // The registry is npm_config_registry's; every tarball's sha512 is checked; no package script runs.
@@ -28,6 +30,21 @@ const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); }
 const writeJson = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = p + ".tmp-" + process.pid; fs.writeFileSync(t, JSON.stringify(v, null, 2) + "\n"); fs.renameSync(t, p); };
 const fsView = { text: (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } }, exists: (p) => fs.existsSync(p) };
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// Each file of a package as installed, its size and sha512 (R.RECORD in its directory, written before the directory
+// takes its name): the launchers' runner checks what runs against it (run.cjs).
+const sha512 = (p) => "sha512-" + require("crypto").createHash("sha512").update(fs.readFileSync(p)).digest("base64");
+function recordFiles(dir) {
+  const files = {};
+  const walk = (d, rel) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name), r = rel + e.name;
+      if (e.isDirectory()) walk(p, r + "/");
+      else if (e.isFile() && r !== R.RECORD) files[r] = [fs.statSync(p).size, sha512(p)];
+    }
+  };
+  walk(dir, "");
+  writeJson(path.join(dir, R.RECORD), { version: 1, files });
+}
 
 // bin/ and state.json change under a lock (a directory): installs of two processes do not interleave.
 function locked(f) {
@@ -99,7 +116,9 @@ async function fetchOne({ name, spec, file, integrity, force, commands, shadow }
     const all = Object.keys(m.commands), unknown = (commands ?? []).filter((c) => !all.includes(c));
     if (unknown.length) fail(pj.name + "@" + pj.version + " has no command " + unknown.join(", ") + " (it has " + all.join(", ") + ")");
     const cmds = commands ?? all, low = shadow ? [] : cmds.filter((c) => !R.shadows(m, c));
-    const entry = { name: pj.name, version: pj.version, integrity: meta.dist.integrity, abi: m.abi ?? null, commands: cmds, ...(low.length ? { low } : {}), size: du(tmp), ...(pj.license ? { license: pj.license } : {}), ...(m.source ? { source: m.source } : {}), installed: new Date().toISOString() };
+    // (file: the tarball it came from, for wpm repair)
+    const entry = { name: pj.name, version: pj.version, integrity: meta.dist.integrity, abi: m.abi ?? null, commands: cmds, ...(low.length ? { low } : {}), size: du(tmp), ...(pj.license ? { license: pj.license } : {}), ...(m.source ? { source: m.source } : {}), ...(file ? { file } : {}), installed: new Date().toISOString() };
+    recordFiles(tmp);
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     fs.rmSync(dir, { recursive: true, force: true });
     fs.renameSync(tmp, dir);
@@ -193,6 +212,18 @@ async function install(specs, o) {
   return out;
 }
 
+// A package whose files do not match its record (run.cjs): downloaded again into place as it was installed (its
+// version's tarball from the registry, or the file it came from, its integrity checked), its launchers and state as
+// they are.
+async function repair(keys) {
+  if (keys.length !== 1) fail("wpm repair <name@version>");
+  const entry = state().packages[keys[0]];
+  if (!entry || entry.lazy) fail(keys[0] + " is not installed");
+  if (entry.file && !fs.existsSync(entry.file)) fail(keys[0] + " was installed from " + entry.file + ", which is not there any more");
+  await fetchOne({ name: entry.name, spec: entry.version, file: entry.file, integrity: entry.integrity, force: true, commands: entry.commands }, npmLib(require, REGISTRY));
+  return [keys[0]];
+}
+
 function remove(names) {
   if (!names.length) fail("wpm remove <name|command|name@version>...");
   return locked(() => {
@@ -228,6 +259,7 @@ const human = {
   install: (r) => r.map((p) => (p.lazy ? "registered " : "installed ") + p.name + "@" + p.version + ": " + p.commands.join(", ")).join("\n"),
   list: (r) => r.length ? r.map((p) => p.name + "@" + p.version + (p.lazy ? " (not downloaded yet)" : "") + "  " + p.commands.map((c) => ((p.low ?? []).includes(c) ? c + " (after the image's)" : c)).join(", ") + (p.default ? "" : "  (not the default)") + (p.license ? "  " + p.license : "") + (p.source ? "  source " + p.source : "")).join("\n") : "no tools in " + HOME + " (with hostExec, node-fast's $HOME is a host share: a pod booted without it has another $HOME)",
   remove: (r) => r.map((k) => "removed " + k).join("\n"),
+  repair: (r) => r.map((k) => "repaired " + k).join("\n"),
   // The launcher first: what to run (the file is a WebAssembly module or a node program, which a shell does not run).
   which: (r) => r.command + ": " + r.launcher + " runs " + r.package + "@" + r.version + " (" + r.abi + ") " + (r.file ?? "") + (r.installed ? "" : " (not installed)") + (r.pinnedBy ? " (pinned by " + r.pinnedBy + ")" : "") + (r.error ? "\n" + r.error : ""),
 };
@@ -236,7 +268,7 @@ const human = {
 // which are the guest's: wpm runs there instead (WEBPOD_NODE=guest, a host process's child in the guest), and the
 // tools it installs run there too.
 function inGuest(op, argv) {
-  if (!globalThis[Symbol.for("webpod.host")] || !["install", "i", "add", "list", "ls", "remove", "rm", "uninstall", "which"].includes(op)) return false;
+  if (!globalThis[Symbol.for("webpod.host")] || !["install", "i", "add", "list", "ls", "remove", "rm", "uninstall", "which", "repair"].includes(op)) return false;
   try {
     fs.mkdirSync(HOME, { recursive: true });
     return false;
@@ -249,7 +281,7 @@ function inGuest(op, argv) {
 }
 
 const USAGE = "usage: wpm install [<spec>...] [--save] [--force] [--shadow] [--commands a,b] [--integrity <sha512>] | wpm install --lazy <json>\n" +
-  "       wpm list | wpm remove <name|command|name@version>... | wpm which <command>    (--json: machine-readable)\n";
+  "       wpm list | wpm remove <name|command|name@version>... | wpm which <command> | wpm repair <name@version>    (--json: machine-readable)\n";
 
 async function main(argv) {
   if (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "version") { process.stdout.write(readJson(path.join(__dirname, "..", "package.json"))?.version + "\n"); return; }
@@ -275,6 +307,7 @@ async function main(argv) {
   else if (op === "list" || op === "ls") { const s = state(); r = Object.keys(s.packages).sort().map((k) => info(s, k)); }
   else if (op === "remove" || op === "rm" || op === "uninstall") r = remove(args);
   else if (op === "which") r = which(args[0]);
+  else if (op === "repair") r = await repair(args);
   else { process.stderr.write(USAGE); process.exitCode = 2; return; }
   if (o.json) process.stdout.write(JSON.stringify({ [op === "i" || op === "add" ? "install" : op === "ls" ? "list" : op === "rm" || op === "uninstall" ? "remove" : op]: r }) + "\n");
   else if (!o.quiet) { const k = op === "i" || op === "add" ? "install" : op === "ls" ? "list" : op === "rm" || op === "uninstall" ? "remove" : op; const t = human[k](r); if (t) process.stdout.write(t + "\n"); }

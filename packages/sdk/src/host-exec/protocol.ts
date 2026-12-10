@@ -26,6 +26,11 @@ export interface HostSessionRef {
    * the server does not post them then. 0: posted.
    */
   quiet?: number;
+  /**
+   * Byte offset of an Int32 the process sets while it profiles (WEBPOD_HOST_STATS), and 8 bytes on of 256 [count, ms]
+   * Float64 pairs, by 9P message type, that the server adds each of the session's requests to meanwhile.
+   */
+  prof?: number;
   /** The server writes at the end of a file opened with O_APPEND, whatever the offset (the FS Worker since). */
   append?: boolean;
 }
@@ -93,8 +98,13 @@ export interface BootMessage {
   tree?: SharedArrayBuffer | ArrayBuffer;
   /** More trees over it, in order (more of hostExec.tree's, addTree's): a later one's entries over an earlier one's. */
   trees?: SharedArrayBuffer[];
-  /** node-lib.json's UTF-8 bytes, one copy for every Worker (else the Worker fetches it). */
+  /** node-lib.json, indexed (the controller's indexSources), one copy for every Worker (else the Worker fetches it). */
   sources?: SharedArrayBuffer;
+  /**
+   * node-lib.json's chunks the controller has (node-lib-<name>.json: by file, each indexed): a process that compiles a
+   * module of another asks for it (lib-chunk).
+   */
+  libChunks?: Record<string, SharedArrayBuffer>;
   /** The process's sockets: a port the net Worker serves (`host-socket`). */
   net?: MessagePort;
   options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; asyncBatches?: boolean; debug?: boolean };
@@ -180,6 +190,8 @@ export interface StartMessage {
   trees?: SharedArrayBuffer[];
   /** wasm Modules compiled since its boot (BootMessage.wasmModules'), by the same keys: a Worker of the pool booted ahead. */
   wasmModules?: Record<string, WebAssembly.Module>;
+  /** node-lib.json's chunks the controller fetched since its boot (BootMessage.libChunks'). */
+  libChunks?: Record<string, SharedArrayBuffer>;
 }
 
 /** A file of the guest's root (StartMessage.rootFiles): its absolute path, mode (S_IFREG and the bits) and bytes; or a link (S_IFLNK), its target's. */
@@ -351,10 +363,11 @@ export type WorkerToPage =
   | { type: "unlisten"; req: number }
   /**
    * Unix sockets between host processes (host-exec's src/unix-socket.js): a listener by key (its socket file's
-   * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult; a connection asked for (answered
-   * `unix-connected`, a UnixToWorker); one of the process's connections it closed.
+   * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult (umask: the process's, for its socket
+   * file in the guest); a connection asked for (answered `unix-connected`, a UnixToWorker); one of the process's
+   * connections it closed.
    */
-  | { type: "unix-listen"; key: string }
+  | { type: "unix-listen"; key: string; umask?: number }
   | { type: "unix-unlisten"; req: number }
   | { type: "unix-connect"; id: number; key: string }
   | { type: "unix-close"; cid: number }
@@ -395,7 +408,12 @@ export type WorkerToPage =
    * cannot fetch itself (its CSP is connect-src 'none'): the page fetches it while the process blocks on ctl for an
    * AssetResult, the bytes after it.
    */
-  | { type: "asset"; name: string };
+  | { type: "asset"; name: string }
+  /**
+   * A chunk of node-lib.json (node-lib-<name>.json, next to it) the process compiles a module of, as an asset: the page
+   * fetches it (once for the page) while the process blocks on ctl for an AssetResult, its indexed bytes after it.
+   */
+  | { type: "lib-chunk"; name: string };
 
 /**
  * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
@@ -437,7 +455,8 @@ export type UnixListenResult = { req: number } | { error: number };
 export type UnixToWorker =
   | { type: "unix-accept"; req: number; cid: number; port: MessagePort }
   | { type: "unix-connected"; id: number; cid: number; port: MessagePort }
-  | { type: "unix-connected"; id: number; error: "ECONNREFUSED" }
+  /** errno: the guest's (a negative Linux errno), when the agent tried there too (`guest`, agents with host-unix). */
+  | { type: "unix-connected"; id: number; error: "ECONNREFUSED"; errno?: number; guest?: true }
   | { type: "unix-gone"; cid: number };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */

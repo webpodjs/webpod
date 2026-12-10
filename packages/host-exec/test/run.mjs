@@ -59,6 +59,16 @@ function check(c, r) {
   if (c.sessions !== undefined && r.sessions !== c.sessions) errs.push("9P sessions left open " + r.sessions + ", expected " + c.sessions);
   // (host mode only: natively there is no 9P)
   if (c.maxRequests !== undefined && r.requests !== undefined && r.requests > c.maxRequests) errs.push("9P requests " + r.requests + ", expected " + c.maxRequests + " at most");
+  // stats: [argv, paths] each: the stats trace (WEBPOD_HOST_STATS) of a process whose argv matches has each path
+  // (dot-separated) with a count, [count, ms] or a number, above 0 (host mode only).
+  for (const [argv, paths] of r.stats ? c.stats : []) {
+    const s = r.stats.find((x) => argv.test(x.argv));
+    if (!s) { errs.push("no stats trace of " + argv + " in " + JSON.stringify(r.stats.map((x) => x.argv))); continue; }
+    for (const p of paths) {
+      const v = p.split(".").reduce((o, k) => o?.[k], s);
+      if (!((Array.isArray(v) ? v[0] : v) > 0)) errs.push("stats of " + argv + ": " + p + " is " + JSON.stringify(v));
+    }
+  }
   // (a process's children end with it, but detached ones: a Worker left running is one that did not end)
   if (r.live?.workers) errs.push("Workers left running: " + r.live.running.join(", "));
   // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.

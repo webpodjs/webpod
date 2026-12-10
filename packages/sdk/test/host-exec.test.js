@@ -1417,6 +1417,49 @@ test("node-lib.json: fetched once for the Workers; the default one may fail (eac
   await c.pod.dispose();
 });
 
+test("node-lib.json's chunks: next to it, once for the page when a process asks (never another file), then given to the Workers booted or started later, and fetched ahead once a Worker booted", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  const lib = { a: "core a", b: { chunk: "node-lib-x.json" }, c: { chunk: "node-lib-y.json" } };
+  const files = { "node-lib.json": lib, "node-lib-x.json": { b: "chunk b" }, "node-lib-y.json": { c: "chunk c" } };
+  globalThis.fetch = async (url, init) => {
+    const u = String(url), name = u.slice(u.lastIndexOf("/") + 1);
+    asked.push([u, init?.priority]);
+    return u.startsWith("https://x.example/lib/") && files[name] ? new Response(JSON.stringify(files[name])) : new Response("", { status: 404 });
+  };
+  t.after(() => (globalThis.fetch = real));
+  const chunks = (u) => asked.filter(([x]) => /node-lib-/.test(x) && x.startsWith(u));
+  // (sources elsewhere than the Worker: the chunks are next to node-lib.json)
+  const { pod, workers } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: "https://x.example/lib/node-lib.json", pool: 1, chunksAheadMs: 60_000 });
+  const run = async (...actions) => (await pod.exec("node", js(...actions))).stdout.trim().split("\n");
+  assert.deepEqual(JSON.parse((await run(["libChunks"]))[0]), { boot: [], start: [], shared: true, lib: "a=core a,b@node-lib-x.json,c@node-lib-y.json" });
+  assert.deepEqual(await run(["lib-chunk", "node-lib-x.json"], ["lib-chunk", "node-lib-x.json"], ["lib-chunk", "../hx/worker.js"], ["lib-chunk", "https://evil.example/node-lib-x.json"], ["lib-chunk", "node-lib-z.json"]), [
+    JSON.stringify({ size: 32 }) + " b=chunk b",
+    JSON.stringify({ size: 32 }) + " b=chunk b",
+    JSON.stringify({ error: "../hx/worker.js: not a chunk of node-lib.json" }),
+    JSON.stringify({ error: "https://evil.example/node-lib-x.json: not a chunk of node-lib.json" }),
+    JSON.stringify({ error: "ENGINE_UNAVAILABLE: host-exec sources https://x.example/lib/node-lib-z.json: HTTP 404" }),
+  ]);
+  assert.deepEqual(chunks("https://"), [["https://x.example/lib/node-lib-x.json", "high"], ["https://x.example/lib/node-lib-z.json", "high"]]);
+  // The Workers after it have it, booted with it or given it at their start (the pool's, booted before), shared.
+  for (let i = 0; i < 2; i++) {
+    const seen = JSON.parse((await run(["libChunks"]))[0]);
+    assert.deepEqual([...seen.boot, ...seen.start], ["node-lib-x.json"]);
+    assert.equal(seen.shared, true);
+  }
+  assert.ok(workers.made.some((w) => w.boot.libChunks?.["node-lib-x.json"] instanceof SharedArrayBuffer));
+  assert.equal(chunks("https://").length, 2);
+  await pod.dispose();
+  // Fetched ahead (low priority) once a Worker booted, those of node-lib.json; with sources: false, none (none known).
+  asked.length = 0;
+  const ahead = await boot({ workerUrl: "https://x.example/lib/worker.js", pool: 0, chunksAheadMs: 50 });
+  await ahead.pod.exec("node", js(["exit", 0]));
+  await until(() => chunks("https://").length === 1);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(chunks("https://"), [["https://x.example/lib/node-lib-y.json", "low"]]);
+  await ahead.pod.dispose();
+});
+
 test("unix sockets: listeners by key, a MessagePort between the two processes, ECONNREFUSED, the other end told when one goes", async () => {
   const { pod } = await boot({ pool: 0 });
   const td = new TextDecoder();
@@ -1445,6 +1488,78 @@ test("unix sockets: listeners by key, a MessagePort between the two processes, E
   assert.equal((await holder.exit).code, 0);
   // Its listener went with it.
   assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, '{"error":"ECONNREFUSED"}\n');
+  await pod.dispose();
+});
+
+test("unix sockets with the guest (host-unix): a listen binds the path in the guest first, a guest program's connection reaches the process, a connect reaches a guest program's socket", async () => {
+  const be = backend();
+  const log = [];
+  const te = new TextEncoder(), td = new TextDecoder();
+  // The agent's end of a connection: what the controller sends it.
+  const conn = () => {
+    const c = { sent: [], onmessage: null };
+    c.write = (d) => c.sent.push(["data", td.decode(d)]);
+    c.ack = (n) => c.sent.push(["ack", n]);
+    c.end = () => c.sent.push(["end"]);
+    c.close = () => c.sent.push(["close"]);
+    return c;
+  };
+  let accept = null;
+  const out = [];
+  be.hostUnix = {
+    listen: async (path, uid, gid, umask, onConnection) => {
+      log.push(["listen", path, uid, gid, umask]);
+      if (path.endsWith("taken.sock")) return { errno: 98 };
+      accept = onConnection;
+      return { req: 70 + log.length };
+    },
+    unlisten: (req) => log.push(["unlisten", req]),
+    connect: async (path, uid, gid) => {
+      log.push(["connect", path, uid, gid]);
+      if (path.endsWith("none.sock")) return { errno: 111 };
+      const c = conn();
+      out.push(c);
+      // The guest program answers at once.
+      setTimeout(() => {
+        c.onmessage({ type: "data", data: te.encode("from the guest") });
+        c.onmessage({ type: "end" });
+      }, 5);
+      return { conn: c };
+    },
+  };
+  const workers = hostWorkers();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, uid: 1000, gid: 100 } });
+  const listener = pod.spawn("node", js(["unix-listen", "/workspace/s.sock", 0o27], ["unix-listen", "/workspace/taken.sock"], ["hang"]), { stdin: "" });
+  const reader = listener.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  let text = "";
+  while (text.split("\n").length < 3) text += (await reader.read()).value;
+  // Bound in the guest before the listen returned; a path the guest has taken still listens on the host.
+  assert.deepEqual(log.slice(0, 2), [["listen", "/workspace/s.sock", 1000, 100, 0o27], ["listen", "/workspace/taken.sock", 1000, 100, 0o22]]);
+  assert.match(text, /^\{"req":\d+\}\n\{"req":\d+\}\n$/);
+  const lpid = await listener.pid;
+  // A guest program connects: the process answers it (the mock: "hello from <pid>", then its end).
+  const g = conn();
+  accept(g);
+  await until(() => g.sent.some((e) => e[0] === "end"));
+  assert.deepEqual(g.sent, [["data", `hello from ${lpid}`], ["end"]]);
+  g.onmessage({ type: "ack", bytes: 5 });
+  // A host process's connect to a path no host process listens on: the guest program's socket, as the process.
+  const r = await pod.exec("node", js(["unix-connect", "/workspace/app.sock"]));
+  assert.equal(r.stdout, "got from the guest\n");
+  assert.deepEqual(log[2], ["connect", "/workspace/app.sock", 1000, 100]);
+  // The process's FIN and close went to the guest's end.
+  await until(() => out[0].sent.some((e) => e[0] === "close"));
+  assert.deepEqual(out[0].sent, [["end"], ["close"]]);
+  // Nobody listens in the guest either: its errno, without host-exec's note.
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/none.sock"]))).stdout, '{"error":"ECONNREFUSED","errno":-111,"guest":true}\n');
+  // A host process's listener still takes host connections.
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, `got hello from ${lpid}\n`);
+  // The listener's process is gone: its bind in the guest is released, its guest connection closes.
+  listener.kill("SIGKILL");
+  await listener.exit;
+  await until(() => log.some((e) => e[0] === "unlisten") && g.sent.some((e) => e[0] === "close"));
+  assert.deepEqual(log.filter((e) => e[0] === "unlisten"), [["unlisten", 71]]);
   await pod.dispose();
 });
 
@@ -1493,17 +1608,29 @@ test("UDP between host processes: ports, EADDRINUSE, a datagram to the socket bo
   await pod.dispose();
 });
 
-test("npm's tree: tree.bin next to the Worker by default, if there is one; a given one", async (t) => {
+test("npm's tree: tree.bin next to the Worker by default, if there is one, from its gzip copy if it has one; a given one", async (t) => {
   const real = globalThis.fetch;
   const asked = [];
   const bin = new Uint8Array([1, 2, 3]);
-  globalThis.fetch = async (url) => (asked.push(String(url)), String(url).includes("/ok/") ? new Response(bin) : new Response("", { status: 404 }));
+  const { gzipSync } = await import("node:zlib");
+  // /ok/: the tree, no gzip copy; /gz/: the tree's gzip copy too
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    asked.push(u);
+    if (u.endsWith(".gz")) return u.includes("/gz/") ? new Response(gzipSync(bin)) : new Response("", { status: 404 });
+    return u.includes("/ok/") || u.includes("/gz/") ? new Response(bin) : new Response("", { status: 404 });
+  };
   t.after(() => (globalThis.fetch = real));
   const info = async (pod) => JSON.parse((await pod.exec("node", js(["info"]))).stdout);
   const a = await boot({ workerUrl: "https://x.example/ok/worker.js", sources: false, pool: 0 });
   assert.equal((await info(a.pod)).tree, true);
-  assert.deepEqual(asked, ["https://x.example/ok/tree.bin"]);
+  assert.deepEqual(asked, ["https://x.example/ok/tree.bin.gz", "https://x.example/ok/tree.bin"]);
   await a.pod.dispose();
+  asked.length = 0;
+  const g = await boot({ workerUrl: "https://x.example/gz/worker.js", sources: false, pool: 0 });
+  assert.equal((await info(g.pod)).tree, true);
+  assert.deepEqual(asked, ["https://x.example/gz/tree.bin.gz"]);
+  await g.pod.dispose();
   // None there: node still runs on the host, without a tree, and the log says so.
   const logs = [];
   const b = await boot({ workerUrl: "https://x.example/missing/worker.js", sources: false, pool: 0, onLog: (level, text) => logs.push([level, text]) });
@@ -1515,7 +1642,7 @@ test("npm's tree: tree.bin next to the Worker by default, if there is one; a giv
   asked.length = 0;
   const c = await boot({ workerUrl: "https://x.example/missing/worker.js", tree: "https://cdn.example/ok/npm-tree.bin", sources: false, pool: 0 });
   assert.equal((await info(c.pod)).tree, true);
-  assert.deepEqual(asked, ["https://cdn.example/ok/npm-tree.bin"]);
+  assert.deepEqual(asked, ["https://cdn.example/ok/npm-tree.bin.gz", "https://cdn.example/ok/npm-tree.bin"]);
   await c.pod.dispose();
 });
 
@@ -1574,6 +1701,52 @@ test("trees: hostExec.tree's several, then addTree's: one SharedArrayBuffer each
   await assert.rejects(pod.hostExec.addTree(ab(9), { roots: ["relative"] }), (e) => e instanceof WebPodError && e.code === "EINVAL");
   await pod.dispose();
   await assert.rejects(pod.hostExec.addTree(ab(9)), (e) => e instanceof WebPodError && e.code === "DISPOSED");
+});
+
+test("trees in the guest (hostTrees): every tree but npm's, at its roots, once the guest is up; addTree's before it resolves", async () => {
+  const te = new TextEncoder();
+  // host-exec's tree format: [u32 path length][path][u32 mode][u32 data length][data].
+  const tree = (paths) => {
+    const parts = paths.map((p) => te.encode(p));
+    const buf = new ArrayBuffer(parts.reduce((n, p) => n + 13 + p.length, 0)), dv = new DataView(buf), u8 = new Uint8Array(buf);
+    let o = 0;
+    for (const p of parts) {
+      dv.setUint32(o, p.length, true);
+      u8.set(p, o + 4);
+      dv.setUint32(o + 4 + p.length, 0o100644, true);
+      dv.setUint32(o + 8 + p.length, 1, true);
+      u8[o + 12 + p.length] = 120;
+      o += 13 + p.length;
+    }
+    return buf;
+  };
+  const added = [];
+  const logs = [];
+  const be = backend();
+  be.hostTrees = {
+    add: async (buf, roots) => {
+      added.push([buf, roots]);
+      if (roots.includes("/broken")) throw new Error("mount failed");
+      return { kept: roots.filter((r) => r === "/srv") };
+    },
+  };
+  const workers = hostWorkers();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const npm = tree(["/usr/local/lib/node_modules/npm/package.json"]);
+  const app = tree(["/opt/srv/out/a.js", "/opt/srv/package.json", "/opt/srv/node_modules/x/index.js"]);
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, tree: [npm, app], onLog: (l, t) => logs.push(l + " " + t) } });
+  await until(() => added.length === 1);
+  // (the app's tree, as host processes have it: a SharedArrayBuffer; its roots its files' directories, outermost)
+  assert.ok(added[0][0] instanceof SharedArrayBuffer);
+  assert.deepEqual(added[0][1], ["/opt/srv"]);
+  await pod.hostExec.addTree(tree(["/srv/x"]), { roots: ["/srv/"] });
+  assert.deepEqual(added.map(([, r]) => r), [["/opt/srv"], ["/srv"]]);
+  assert.ok(logs.some((l) => l === "info host-exec: the guest has files of its own at /srv: a tree's files there are the host processes' only"), logs.join("\n"));
+  // One that fails: logged, addTree still resolves (host processes have it).
+  await pod.hostExec.addTree(tree(["/broken/y"]), { roots: ["/broken"] });
+  assert.ok(logs.some((l) => /^warn host-exec: a tree is not in the guest \(mount failed\)/.test(l)), logs.join("\n"));
+  assert.equal(added.length, 3);
+  await pod.dispose();
 });
 
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {
@@ -1906,6 +2079,25 @@ test("pod.spawn of a tool: what the plan cannot run on the WASI runner runs its 
   assert.deepEqual(await argvOf(pod, ["x"], { WEBPOD_WASI: "0" }), viaNode);
   await be.fs.rm(RG_DIR, { recursive: true });
   assert.deepEqual(await argvOf(pod), viaNode);
+  await pod.dispose();
+});
+
+test("pod.spawn of a tool with wpm's record: its launcher on host node until its runner checked the package at this boot, then the WASI runner", async () => {
+  const node = [["start"]];
+  const { pod, be } = await toolPod();
+  // (on the WASI runner the manifest's MOCK_ACTIONS: its start's line last)
+  const argvOf = async () => JSON.parse((await pod.exec("rg", ["x"], { cwd: "/workspace", env: { MOCK_ACTIONS: JSON.stringify(node) } })).stdout.trim().split("\n").at(-1)).argv;
+  const viaNode = ["/usr/local/bin/node", "/root/.webpod/bin/rg", "x"];
+  await be.fs.writeFile(RG_DIR + "/rg.wasm", "wasm bytes");
+  await be.fs.writeFile(RG_DIR + "/.wpm-files.json", JSON.stringify({ version: 1, files: {} }));
+  assert.deepEqual(await argvOf(), viaNode);
+  // The runner's mark of this boot's check (in the temporary directory): the program's file at its size now.
+  await be.fs.mkdir("/tmp/.wpm-checked", { recursive: true });
+  await be.fs.writeFile("/tmp/.wpm-checked/" + encodeURIComponent("@webpodjs/tool-ripgrep@15.1.0-wp.1"), JSON.stringify({ "rg.wasm": 10 }));
+  assert.deepEqual(await argvOf(), ["rg", "x"]);
+  // Its file of another size since: the launcher again, which checks the package.
+  await be.fs.writeFile(RG_DIR + "/rg.wasm", "other wasm bytes");
+  assert.deepEqual(await argvOf(), viaNode);
   await pod.dispose();
 });
 

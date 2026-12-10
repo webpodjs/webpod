@@ -64,6 +64,15 @@ pod.on("agent-restart", ({ session, ended, final, reason }) => {
 
 `final` is true when the pod does not go on: the agent restarted more than `engine.agentRestarts` times within a minute (default 3; 0 ends the pod at the first restart), came back as another agent, or is from before 0.3 (without `rejoin`). A host process's guest child ends as killed by SIGKILL; host processes started by the guest's `node` shim end as by SIGHUP. A disk snapshot (`pod.snapshot`) the restart came in the middle of fails with `AGENT_RESTARTED` and is not kept. A restart while `Pod.boot` runs fails the boot.
 
+**The page in the back/forward cache.** When the page goes into the browser's back/forward cache (`pagehide` with `persisted`), the pod lets go of what another page of it needs: its host processes end, and its FS Worker closes the pod's storage (its Web Locks, its OPFS handles) and is terminated. iOS Safari keeps such a page frozen with its Workers, and the next page of the pod could not boot until Safari was ended. The pod then refuses calls (`DISPOSED`). In an execution origin, its frame does the same at its own `pagehide`. When the page is back (`pageshow` with `persisted`), the pod is disposed and emits `released`, and the page reloads unless a listener calls `preventDefault()`:
+
+```js
+pod.on("released", (event) => {
+  // event.reason: "back-forward-cache"
+  event.preventDefault(); // keep the page, and boot the pod again
+});
+```
+
 Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` and `noiso` otherwise (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
 
 ## Output
@@ -135,9 +144,11 @@ for await (const chunk of pod.fs.createReadStream("/var/log/x")) { /*... */ }
 await pod.fs.lstat("/l"); await pod.fs.symlink("t", "/l"); await pod.fs.readlink("/l");
 await pod.fs.rename("/a", "/b"); await pod.fs.chmod("/b", 0o755);
 const w = await pod.fs.watch("/workspace", (events) => { // [{ type: "create" | "modify" | "delete" | "overflow", path }]
-});
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
 await w.close();
 ```
+
+`pod.fs.watch` calls its listener with batches of changes. The shared workspace and the host shares deliver one every 30 ms or so at most, whoever made the changes. `exclude` takes globs. A change is left out when its path relative to the watched one matches a glob, or one of the path's directories does; a glob that starts with `/` is matched against the absolute path. `*` and `?` match within a segment, names starting with `.` included. A `**` segment matches any number of segments, `[abc]` and `[!abc]` match one character, and `{a,b}` matches either alternative (not nested). VS Code's `files.watcherExclude` globs work as they are. A batch with nothing left calls nobody. The SDK filters before the listener, in the execution origin when there is one, so excluded changes never cross to the embedding page.
 
 Tar archives of any `PodFs` tree (POSIX ustar with pax headers: modes, mtimes, symlinks, long and UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or a copy into another pod:
 
@@ -158,19 +169,28 @@ With a shared workspace (`fsWorker(url, { workspace: { mountPoint } })`), the gu
 
 `Pod.boot({ waitFor: "host" })` resolves before the engine has booted the guest, once the FS Worker, the net Worker, the workspace and host processes are ready (`timeline` mark `host ready`); the guest boots on (`guest ready`). `pod.ready.guest` resolves then, or rejects with why the guest did not come up, and `pod.guestState` says where it is (`"booting"`, `"ready"`, `"failed"`). Until then what needs the guest waits for it (`pod.fs` outside the workspace, guest processes, snapshots) and `pod.backend.host` throws `UNSUPPORTED`. The device Workers are the pod's: an engine that ends (a resume that fails, before the cold boot) takes only its rings, `pod.dispose()` stops them. `docs/guide.md`, "Before the guest is up"; `docs/design/staged-boot.md`.
 
+`Pod.boot({ waitFor: "workspace" })` resolves sooner still, once the FS Worker serves the workspace (`timeline` mark `workspace ready`). The net Worker's `start` is sent only then, so its download does not share a slow network with the FS Worker's. `pod.ready.host` resolves once the net Worker and host processes are ready, or rejects with why not (`pod.ready.guest` then too). Until then:
+- processes, `pod.net` and `pod.tools` wait;
+- `pod.hostExec.status.node` is `"starting"`;
+- a process's `runner` is `undefined` until it is routed.
+
+In an execution origin, a frame from before 0.5 cannot do it: `UNSUPPORTED`, its message starting `UNSUPPORTED: waitFor "workspace":`.
+
 The engine Worker starts while the FS Worker opens its volumes (`engine.prepare`, default true): engines that support `prepare` compile and instantiate the engine and start its threads meanwhile, so the boot itself only runs QEMU's main (about 0.1–0.3 s off a warm resume). To start it earlier, e.g. on page load, pass `engine.prepared: PodHost.prepare({ manifestUrl, memoryBytes })`; a prepared engine serves one boot.
 
 ## Hidden pages
 
 Browsers throttle hidden pages. Chromium and Firefox run a hidden page's main-thread timers at about 1 Hz, so the host pumps the console, agent and QMP rings in a Worker (`engine.pumps`, default `"worker"`) and the guest keeps its speed. Safari freezes a background tab's JavaScript entirely after about 7 s (a covered window is only throttled): the pod, the agent connection and pending commands stop until the tab is visible again. That is WebKit platform behaviour; nothing in the page can keep running.
 
-Boot and command timeouts (`engine.engineTimeoutMs`, `engine.bootTimeoutMs`, agent, QMP and device Worker requests) count visible time only, so a pod booted or used in a background tab does not fail for time it never got. A timeout that fires after the page was hidden during the wait says so: `guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`.
+Boot and command timeouts (`engine.engineTimeoutMs`, `engine.bootTimeoutMs`, agent, QMP and device Worker requests) count only the time the page is visible and its main thread free (`src/timers.ts`), so a pod booted or used in a background tab, or while the app's page runs a long task (a large app's startup, which holds back the answers they wait for), does not fail for time it never got. A timeout that fires after the page was hidden or busy during the wait says so: `guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`, `... (main thread busy for 12 s meanwhile, not counted)`.
 
 Downloads are not timed: on a slow network a first boot takes as long as it takes. The engine's (its wasm and guest package, about 29 MB): `engine.engineTimeoutMs` counts from its end, and the download fails only when it makes no progress for `engine.downloadStallMs` (default 30 s), as `downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`. The same goes for a boot snapshot's import (27 MB for the node image; one cut short leaves what it stored to the next visit) and for the image's chunks a cold boot reads before the agent says hello (`engine.bootTimeoutMs` waits on while the FS Worker downloads).
 
 A boot that fails says how far it got: `engine did not report its channels (its last step: engine main, at 4.2 s)`, `guest agent did not say hello (its last step: console: webpod: formatting /dev/vdb, at 12.3 s)`; the FS Worker's `no reply to init` names its step (`init: workspace`). Once the agent said hello, the last steps (the pod CA, the shares' mounts) have 60 s.
 
 A site's storage left inconsistent (Safari's website data of the site deleted in part) may stop answering. The FS Worker gives a first call 10 s, then opens the pod in memory in this tab (the data disk and the workspace: `pod.backend.storage` is `{ data: "stalled", workspace: "stalled" }`, nothing is kept, no snapshots) with a warning that names the call and says to clear the site's data. A call that stops answering later (20 s) fails a boot in progress: `EIO: the site's storage did not answer: OPFS getFileHandle("…") pending for 20 s; …`, and is a warning after it.
+
+A pod whose storage the browser cleared (Safari's tracking prevention deletes a cross-site execution origin's) boots empty. The app's page notes in its localStorage where each pod it boots has storage: a boot that finds every store of the pod new while an earlier boot found them sets `pod.backend.storage.lost` (`{ since, seen }`, ms since the epoch) and warns (`engine.onLog`). `pod.backend.storage.fresh` says every store was new, at a first boot too. `docs/guide.md`, "Storage the Browser Cleared".
 
 ## Guest networking (egress)
 
@@ -206,7 +226,27 @@ Each member gets a stable /26 in 198.19.0.0/16 from its host name (packages/net-
 
 With an FS Worker (`engine.fs`), `pod.snapshot(name, meta?)` freezes the guest's data file system (`engine.freezePaths`, default `["/data"]`), snapshots the data disk and `/workspace` (content addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / export(name)` (one `File`) `/ import(file, name?)`. Restore by booting with `fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
 
-A published boot snapshot (`<image>/boot/`, `webpod-build snapshot`) makes even a pod's first boot warm: `engine: { bootSnapshot: "/images/base/boot/", fs: () => fsWorker(url, spec) }`. When the FS Worker reports a data disk never written, the SDK imports the snapshot (only the chunks it lacks), restores the data disk from it and resumes; any failure boots cold with a fresh FS Worker. `bootSnapshot` may list an image's variants (`["…/boot/", "…/boot-384m/"]`, other guest RAMs): their `boot.json`s are read and one is taken, the one of `memory` when the app gives it, else the one of the least memory on a constrained device (`navigator.deviceMemory` at most 4, a phone or a tablet), the first elsewhere. Later boots are cold (the data disk has changed since), unless `engine.bootSnapshotResume` is `"always"`: then every boot restores the snapshot's data disk again and resumes, which discards what the guest changed in its root file system outside the shares (`/workspace`, `$HOME`, `/tmp`); a workspace with `localPaths` (on the data disk) boots cold then, with a warning. Memory, vCPUs and the kernel command line left to their defaults come from its `boot.json` on every boot of the pod; the data disk must be at least as large as the snapshot's, and the devices the same (NIC: `engine.net`; workspace share: needs a snapshot with it).
+A published boot snapshot (`<image>/boot/`, `webpod-build snapshot`) makes a pod's boots warm, its first too: `engine: { bootSnapshot: "/images/base/boot/", fs: () => fsWorker(url, spec) }`. The SDK imports the snapshot (only the chunks it lacks; nothing once it is complete in the pod's store), restores the data disk from it when the FS Worker reports a data disk never written, and resumes; any failure boots cold on the same FS Worker. A snapshot of 0.5's `webpod-build` (`boot.json` `"point": "pre-root"`) is held by the initramfs before the pod's data disk: a later boot resumes it on the pod's own data disk, which must have the snapshot's size (`boot.json`'s `data.size`; another size boots cold, with a warning and `boot snapshot: another data disk size, cold boot` on `pod.backend.timeline`), and only from the pod's store: one that does not have it complete there (its first boot after the image changed) boots cold (`boot snapshot not in the store, cold boot`), from the image it has cached, and once its guest is up the FS Worker fetches the snapshot in the background for the next boot (logged as `fetched for the next boot`); so does a cold boot after a resume that failed. An older snapshot (taken with the data disk mounted) resumes on the first boot only. `bootSnapshot` may list an image's variants (`["…/boot/", "…/boot-384m/"]`, other guest RAMs): their `boot.json`s are read and one is taken, the one of `memory` when the app gives it, else the one of the least memory on a constrained device (`navigator.deviceMemory` at most 4, a phone or a tablet), the first elsewhere. With `engine.bootSnapshotResume: "always"` every boot restores the snapshot's data disk again and resumes, which discards what the guest changed in its root file system outside the shares (`/workspace`, `$HOME`, `/tmp`); a workspace with `localPaths` (on the data disk) keeps its disk then, with a warning (an older snapshot boots cold). Memory, vCPUs and the kernel command line left to their defaults come from its `boot.json` on every boot of the pod; the data disk restored from it must be at least as large as the snapshot's, and the devices the same (NIC: `engine.net`; workspace share: needs a snapshot with it).
+
+## A pod's storage
+
+`Pod.listStorage(options?)` lists the pods that have storage in this origin: `[{ id, inUse, bytes? }]`, by the id their FS Worker was given (`init.podId`; `bootPod`'s `id`). `inUse` means a tab or worker holds one of the pod's locks: it is booted somewhere, or still closing. `sizes: true` adds `bytes`, the sizes of the pod's files added up, which reads each file's metadata (slower for a workspace of many files). `Pod.deleteStorage(id, options?)` deletes what the pod keeps: its data disk, its snapshot store (the import of its boot snapshot too), its workspace, its home share, its pod CA (`caKey`, default the id; `null` keeps it) and its IndexedDB stores. The next boot of the id is a first boot. It resolves to the stores it removed (`{ removed: ["webpod-ws/<id>", ...] }`) and fails with `EBUSY` while the pod is in use, unless `wait: true` (abort it with `signal`). It takes the pod's locks first, so nothing can open the pod while it deletes. Chunks the origin's pods share (snapshot chunks, RAM packs, the image cache) stay; the FS Worker's sweep removes those no pod refers to. A pod that ran in an execution origin keeps its storage there: pass the same `executionOrigin` as its `Pod.boot` (a pod with `hostExec.node` and no `executionOrigin` ran in `Pod.defaultExecutionOrigin`), and the frame does it. An execution origin deployed before 0.5 answers `UNSUPPORTED`.
+
+```ts
+for (const p of await Pod.listStorage({ executionOrigin, sizes: true })) console.log(p.id, p.inUse, p.bytes);
+await pod.dispose();
+await Pod.deleteStorage("my-project", { executionOrigin }); // { removed: [...] }
+```
+
+`pod.dispose({ deleteStorage: true })` disposes the pod, then deletes its storage where it ran: in its execution origin's frame when it has one. It fails with `EBUSY` if another tab still has the pod, and leaves the storage in place.
+
+`Pod.boot({ ephemeral: true })` boots a pod that keeps nothing. The FS Worker gets `ephemeral` in its init: `Pod.boot` adds it when `engine.fs` is given as data (`{ url, init }`, as in an execution origin); a factory or an attachment has to put it in its own init, which `Pod.boot` checks (`EINVAL` otherwise). An ephemeral pod has:
+- its data disk, workspace and host shares in memory, each capped by `maxBytes` if given (`ENOSPC` past it);
+- its snapshots' index in memory, including the boot snapshot's import;
+- none of the pod's Web Locks and no sharing between tabs;
+- a pod CA made for this boot, and preview ids that last only as long as the page.
+
+Its image and snapshot chunks go to the origin's shared, content-addressed caches, and it holds `webpod:snapshot-chunks` shared while it lives so the sweep leaves them. With `cache: false` they stay in memory and the pod writes nothing to the origin's storage. `ephemeral` and `persist` together are `EINVAL`. `bootPod({ ephemeral })` passes it through.
 
 ## Tests
 

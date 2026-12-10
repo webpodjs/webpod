@@ -24,7 +24,9 @@ export interface ExposeOptions {
    * URL of dist/preview-relay.html on an origin of its own: previews then run on that origin, where
    * the guest's pages cannot reach this app's DOM, storage, OPFS or tokens. `{id}` in it is
    * replaced by an id of the preview (random, one per pod and port, kept in this origin's
-   * localStorage), for an origin per preview: `https://{id}.preview.example-usercontent.com/preview-relay.html`.
+   * localStorage: a persistent pod's by its `persist` name, the same after a reload; held by the page while exposed,
+   * so another tab of that pod gets its own meanwhile), for an origin per preview:
+   * `https://{id}.preview.example-usercontent.com/preview-relay.html`.
    * With `{id}` in its host name, the preview is that origin's root (`https://<id>.preview.example-usercontent.com/`),
    * so the guest's pages see the paths the guest serves (client-side routers); its preview worker
    * then needs `Service-Worker-Allowed: /` when it is not at the root, else previews keep the prefix.
@@ -183,12 +185,15 @@ function dropRelay(url: string, relay: Relay): void {
 const IDS_KEY = "webpod-preview-ids";
 let memoryIds: Record<string, string> = {};
 
-/** The id of the preview of `podId`:`port`: random, kept in localStorage (else for this page's life). */
-function previewId(podId: string, port: number): string {
-  const key = `${podId}:${port}`;
+/**
+ * The id of the preview of `key`:`port` (`key`: the pod's persist name, else its id): random, kept in localStorage
+ * (else, and without `keep`: an ephemeral pod's, for this page's life).
+ */
+function previewId(key0: string, port: number, keep = true): string {
+  const key = `${key0}:${port}`;
   let ids = memoryIds;
   try {
-    ids = { ...JSON.parse(globalThis.localStorage?.getItem(IDS_KEY) ?? "{}"), ...memoryIds };
+    if (keep) ids = { ...JSON.parse(globalThis.localStorage?.getItem(IDS_KEY) ?? "{}"), ...memoryIds };
   } catch {
     // no storage: ids for this page's life
   }
@@ -198,12 +203,53 @@ function previewId(podId: string, port: number): string {
     ids[key] = id;
     memoryIds = { ...memoryIds, [key]: id };
     try {
-      globalThis.localStorage?.setItem(IDS_KEY, JSON.stringify(ids));
+      if (keep) globalThis.localStorage?.setItem(IDS_KEY, JSON.stringify(ids));
     } catch {
       // as above
     }
   }
   return id;
+}
+
+/** The preview ids this page holds, by "<podId>:<port>": each with its Web Lock's release. */
+const claims = new Map<string, { id: string; release: () => void }>();
+
+/**
+ * The id of the preview of `podId`'s `port`, held by this page while it is exposed (the Web Lock
+ * `webpod:preview:<id>`): the one kept for `key` (a persistent pod's persist name: the same preview origin after a
+ * reload), unless another page holds it (another tab of that pod, which keeps it), then a new one for this exposure.
+ * Without Web Locks, the kept one.
+ */
+export async function claimPreviewId(key: string, podId: string, port: number, keep = true): Promise<string> {
+  const mine = claims.get(`${podId}:${port}`);
+  if (mine) return mine.id;
+  const kept = previewId(key, port, keep);
+  const locks = (globalThis.navigator as Navigator | undefined)?.locks;
+  if (!locks) return kept;
+  for (const id of [kept, crypto.randomUUID().replaceAll("-", "")]) {
+    const release = await new Promise<(() => void) | null>((resolve) => {
+      locks.request(`webpod:preview:${id}`, { ifAvailable: true }, (lock) => (lock ? new Promise<void>((done) => resolve(done)) : resolve(null))).catch(() => resolve(null));
+    });
+    if (!release) continue;
+    // (claimed meanwhile by another exposure of this port: that one's)
+    const other = claims.get(`${podId}:${port}`);
+    if (other) {
+      release();
+      return other.id;
+    }
+    claims.set(`${podId}:${port}`, { id, release });
+    return id;
+  }
+  return kept;
+}
+
+/** Lets go of the preview id of `podId`'s `port` (all its ports without one). */
+function unclaim(podId: string, port?: number): void {
+  for (const [k, c] of claims) {
+    if (port === undefined ? !k.startsWith(`${podId}:`) : k !== `${podId}:${port}`) continue;
+    claims.delete(k);
+    c.release();
+  }
 }
 
 /** `{id}` in the host name of a relay URL: an origin per preview, whose root the preview can be. */
@@ -288,11 +334,14 @@ const checkPort = (port: number) => {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new WebPodError("EINVAL", `invalid port: ${port}`);
 };
 
-/** Registers `podId` with the preview worker and returns the preview base URL for `port`. */
-export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}): Promise<string> {
+/**
+ * Registers `podId` with the preview worker and returns the preview base URL for `port`; `idKey`: what its preview id
+ * is kept by (a persistent pod's persist name, for the same preview origin after a reload; default its id).
+ */
+export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}, idKey = podId, keepIds = true): Promise<string> {
   checkPort(port);
   const key = `${podId}:${port}`, generation = generations.get(podId) ?? 0, portGeneration = portGenerations.get(key) ?? 0;
-  const { url, via } = await register(podId, sink, port, options);
+  const { url, via } = await register(podId, sink, port, options, idKey, keepIds);
   if ((generations.get(podId) ?? 0) !== generation) return url;
   let ports = exposures.get(podId);
   if (!ports) exposures.set(podId, (ports = new Map()));
@@ -307,10 +356,10 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
 }
 
 /** exposePort's registration: the preview's URL, and the relay it goes through (its URL; null: this origin). */
-async function register(podId: string, sink: NetPortSink, port: number, options: ExposeOptions): Promise<{ url: string; via: string | null }> {
+async function register(podId: string, sink: NetPortSink, port: number, options: ExposeOptions, idKey: string, keepIds: boolean): Promise<{ url: string; via: string | null }> {
   if (options.relay) {
     const rooted = perPreviewOrigin(options.relay);
-    let url = options.relay.replaceAll("{id}", previewId(podId, port));
+    let url = options.relay.includes("{id}") ? options.relay.replaceAll("{id}", await claimPreviewId(idKey, podId, port, keepIds)) : options.relay;
     if (rooted) {
       // The origin is this preview's alone: its relay serves it at the root (preview-relay.ts).
       const u = new URL(url, globalThis.location?.href);
@@ -381,6 +430,7 @@ export function unexposePort(podId: string, port: number): void {
  * origin per preview), or this origin's worker once no other port of the pod is served through it.
  */
 function release(podId: string, port: number): void {
+  unclaim(podId, port);
   const ports = exposures.get(podId);
   const via = ports?.get(port);
   if (!ports || via === undefined) return;
@@ -398,6 +448,7 @@ function release(podId: string, port: number): void {
 /** Stops serving previews of `podId` from this page. */
 export function unexposePod(podId: string): void {
   generations.set(podId, (generations.get(podId) ?? 0) + 1);
+  unclaim(podId);
   exposures.delete(podId);
   withdrawn.delete(podId);
   for (const key of portGenerations.keys()) if (key.startsWith(podId + ":")) portGenerations.delete(key);

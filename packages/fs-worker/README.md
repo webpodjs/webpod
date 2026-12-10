@@ -9,6 +9,7 @@ The pod's FS Worker (`docs/design/host-engine.md` §4, `docs/design/storage.md`,
 | `webpod-ws` | 9p | shared `/workspace` (inode store on OPFS, memory fallback) |
 | `webpod-home` | 9p | host processes' `$HOME`, `/root` (`init.shares`; OPFS `webpod-home/<podId>`, memory fallback) |
 | `webpod-tmp` | 9p | host processes' `/tmp` (`init.shares`; in memory, root directory 1777) |
+| `webpod-trees` | 9p | host processes' read-only trees for the guest (`init.shares`; served from the trees `tree-add` hands over, `src/trees.js`) |
 
 and the page side of `/workspace` over a MessagePort (`createWorkspaceFs` in `@webpodjs/sdk`).
 
@@ -28,16 +29,24 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                     // memory (and onConflict's ephemeral): sparse, memory for what is written
                                     // imageUrl null: no disks (a host-only pod): the workspace and the shares only;
                                     // manifestUrl, dataSize, dataBackend, packedUrl and prefetch are not used
-  onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
+  ephemeral?: true | { maxBytes?, cache? }, // an ephemeral pod: data disk, workspace, shares and snapshots'
+                                    // index in memory, no lock, no tabs; chunks in the shared caches unless cache:
+                                    // false (docs/design/storage.md "Ephemeral pods"); ephemeral.pod in the reply
+  onConflict?: "fail"|"ephemeral", // fail: the pod's lock held by another page is waited for 3 s first (one going
+                                    // into the back/forward cache lets go of it at its pagehide); after that, EIO, saying
+                                    // whether its holder answered (a frozen page's does not)
+  workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
   localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
   shareTabs?: true, // another tab holds the workspace: served by it (src/tabs.js), else
                                     // in memory here (false; ephemeral.workspace "locked")
   packs?: true | false }, // small files closed through 9P go into packs (the workspace and
                                     // webpod-home; docs/design/workspace-packs.md; releases before 0.3.1
-                                    // then refuse the pod, EIO): unset, in Firefox and in WebKit where new
-                                    // files go through sync access handles (Safari, iOS; not a quota under
-                                    // 2 GiB, Linux); true: in every browser; false: none, and a pod with
-                                    // packs back to the format they read
+                                    // then refuse the pod, EIO): unset, in Chromium, Firefox and in WebKit
+                                    // where new files go through sync access handles (Safari, iOS; not a
+                                    // quota under 2 GiB, Linux), and outside WebKit small files a pod has
+                                    // as files of their own move into packs in the background; true: in
+                                    // every browser; false: none, and a pod with packs back to the format
+                                    // they read
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)
@@ -58,6 +67,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // the ops before it are done and the guest replayed
                                          // the creates and deletes so far
 { type: "fs-port", port: MessagePort, share: id } // a share's page side (pod.fs on its mount point): the same RPC, no replays
+{ type: "tree-add", req, share: "webpod-trees", tree: SharedArrayBuffer } // -> { type: "tree-added", req, error? }:
+                                         // a tree (host-exec's format) for the guest, over the ones before
 { type: "stats" } // -> { type: "stats", root: { fetchedBytes, transferredBytes,
                                          // packed, packFallback?, fetchRequests, cacheHits, memoryHits },
                                          // workspace: content stats, wasmBytes: the wasm memory's size }
@@ -93,22 +104,29 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // downloaded nothing, or whose RAM was stored since, said so
                                          // (webpod-pods/<pod>/boot-snapshot.key; cleared when an import
                                          // starts, a restore of it fails, or it is deleted)
-{ type: "fetch-boot-snapshot", url, name, key? } // -> { type: "boot-snapshot", info, fetchedBytes }: imports a
-                                         // published boot snapshot (`webpod-build snapshot` output at url)
-                                         // as snapshot name; downloads only the chunks the store lacks
+{ type: "fetch-boot-snapshot", url, name, key?, background? } // -> { type: "boot-snapshot", info, fetchedBytes }:
+                                         // imports a published boot snapshot (`webpod-build snapshot` output
+                                         // at url) as snapshot name; downloads only the chunks the store lacks
                                          // (its RAM, downloaded or read back from the store, stays in
                                          // memory for prefetch-memory; what was downloaded is stored
                                          // 3 s after restore-memory, or on stop; from 5 s into the
                                          // import as it arrives, which a later import does not
-                                         // download again)
+                                         // download again). background: for a later boot (the SDK's after a
+                                         // cold boot), no restore after it: it starts once the devices are
+                                         // quiet, stores every range as it arrives (none of the RAM kept in
+                                         // memory), reads back the chunks the store had, keeps key once it
+                                         // is in, and writes the RAM's pack. Snapshot calls wait for it
 // info = { name, created (ms), volumes: { data, workspace?, p9?, ram?, devstate? } (manifest ids),
 //          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage
                                          // (the SDK sends it on pagehide / hidden)
-{ type: "stop" }
+{ type: "stop", quick?, done? } // -> { type: "stopped" }; quick: the page is going into the back/forward
+                                         // cache and spins on done (two Int32s: [0] 1 once the ring waits are settled,
+                                         // when the SDK may terminate this Worker; [1] 1 once stopped, 2 if that failed):
+                                         // the RAM of a boot snapshot it resumed from is not stored (DeviceWorker.stopNow)
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths },
-...{ class: "9p", id: <share>, msize, mountPoint }],
+...{ class: "9p", id: <share>, msize, mountPoint }, { class: "9p", id: "webpod-trees", msize, trees: true }],
   ephemeral: { data: ""|"locked"|"memory"|"stalled", workspace: ""|"locked"|"no-opfs"|"shared"|"stalled" }, dataFresh,
   sharePorts: true } // fs-port takes share: id (the shares' page sides)
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
@@ -123,7 +141,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 
 The site's storage not answering: WebKit's storage of a site left inconsistent (its website data deleted in part) may never settle some calls. The Worker tracks its calls to OPFS, IndexedDB and Web Locks (`src/storage-watch.js`; a lock request that waits for another tab's lock is not one). In `init`, the OPFS probe and a volume's lock give up after `storageTimeoutMs`, any other call of an init step after 1.5 times that: the step opens in memory then (the data disk, the workspace; `ephemeral` `"stalled"`), what comes after it too, snapshots are unavailable, and a warning names the call and says how to fix it (clear the site's data). After init, a call pending twice `storageTimeoutMs` is reported once: a warning and `storage-stalled` (the SDK fails a boot in progress with it).
 
-Block rings carry `webpod_abi::blk` messages (`docs/design/abi.md`), the 9p rings raw 9P2000.L messages. `dataFresh`: nothing was ever written to the data disk and `init` restored no snapshot, i.e. a new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker also serves indirect block requests, whose data it reads from and writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`). The workspace is synced every second and on `stop`; change events are pushed to every page port every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
+Block rings carry `webpod_abi::blk` messages (`docs/design/abi.md`), the 9p rings raw 9P2000.L messages. `dataFresh`: nothing was ever written to the data disk and `init` restored no snapshot, i.e. a new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker also serves indirect block requests, whose data it reads from and writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`). The workspace is synced every second and on `stop`, and its closed files 100 ms after its changes stop (a burst of them: one sync); change events are pushed to every page port every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
 
 With OPFS, snapshot chunks are the origin's, shared by its pods (`webpod-snapshot-chunks`, `docs/design/storage.md` "Snapshots"): a boot snapshot another pod imported downloads only its manifests and device state. `snapshot`, `snapshot-memory`, `fetch-boot-snapshot` and `import-snapshot` hold the Web Lock `webpod:snapshot-chunks` shared, the sweep of the chunks no pod refers to holds it exclusively.
 
@@ -131,7 +149,9 @@ With OPFS, snapshot chunks are the origin's, shared by its pods (`webpod-snapsho
 
 `init.shares` adds 9P devices after `webpod-ws`, in its order, for host processes (`hostExec`): `webpod-home` (`/root`, kept in OPFS under `webpod-home/<podId>` with the Web Lock `webpod:home:<podId>`, root directory 0700; in memory when another tab holds it) and `webpod-tmp` (`/tmp`, in memory, gone with the Worker, root directory 1777, at most 512 MiB of file contents: `{ id: "webpod-tmp", maxBytes }` in `init.shares` sets it, ENOSPC past it; small files kept inline add at most 64 MiB). An image declares the ones its boot snapshot was taken with (`webpod-build build --share`, build.json `shares`; the Vite plugin passes them): their devices are attached whether `hostExec` is on or not, so the snapshot's device layout matches, and the SDK mounts them in the guest only with `hostExec`. A share is opened at its first 9P request or host session: a pod that never mounts it creates nothing in OPFS. Shares serve the guest and host sessions only: no page port, no inotify replay of host changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again). With `hostExec` the guest's own `/tmp` is the share too: 9P is slower than tmpfs, which programs that make many temporary files (compilers and the like) notice.
 
-Unix sockets and FIFOs work on them in the guest as on tmpfs (bind, connect, mkfifo), but only on one side: a host process cannot connect to a guest's socket file, nor the other way. `flock` locks between guest processes; the server grants every `Tlock`, so a guest's and a host process's locks do not exclude each other.
+`webpod-trees` (an image that declares it: its boot snapshot has the device) is the read-only trees of host processes (`hostExec.tree`, `pod.hostExec.addTree`) for the guest, docs/design/agent-protocol.md "Read-only trees in the guest": `tree-add` hands the Worker a tree's SharedArrayBuffer (not copied), each tree over the ones before (a later one's entry at a path over an earlier one's, directories merged), served by a 9P2000.L server of its own (`src/trees.js`): owner root, the trees' modes, the time of the tree's addition, every change EROFS. Its volume has no mount point (`trees: true`): the SDK mounts it in the guest with the first tree for it. No host sessions, no page port, nothing in storage or snapshots.
+
+Unix sockets and FIFOs work on them in the guest as on tmpfs (bind, connect, mkfifo). A unix socket reaches the other side when the agent has `host-unix` (`docs/design/agent-protocol.md` "Host unix sockets": the agent binds a host process's listener's path in the guest, and connects a host process to a guest program's socket); without it a host process cannot connect to a guest's socket file, nor the other way. `flock` locks between guest processes; the server grants every `Tlock`, so a guest's and a host process's locks do not exclude each other.
 
 ## Test
 

@@ -62,6 +62,7 @@ wpm install --lazy '<json>'
 wpm list
 wpm remove <name | command | name@version>...
 wpm which <command>
+wpm repair <name@version>
 ```
 
 `--json`, with any of them, prints one line of JSON: `{ "<command>": ... }`, or `{ "error": { "message": ... } }` and exit code 1.
@@ -90,6 +91,7 @@ wpm which <command>
 - `wpm list` shows each package with its commands (`(after the image's)` for coreutils'), `(not downloaded yet)` for one registered for its first use, `(not the default)`, its license and its source. `wpm which git` says what `git` runs in this directory: its launcher (`/root/.webpod/bin/git`, what to run), the package, the version, the abi and the file the launcher runs (a `.wasm` or a node program: not one to run itself; the guest's shell takes a `.wasm` for a script), and the `.webpod/tools.json` that pins it.
 - `node`, `npm`, `npx`, `corepack`, `pnpm`, `pnpx`, `yarn`, `wpm`, `sh`, `bash`, `dash`, `ash` and `env` are never a tool's command.
 - wpm downloads from `npm_config_registry` (npm's registry by default) through the pod's network, as `npm install` does, checks each tarball's sha512 and runs no package script.
+- What runs is as wpm installed it. wpm records each file of a package, its size and sha512, as it installs it (`.wpm-files.json` in the package). A launcher checks its program's file against the record at every run (its size) and every file once per boot (size and sha512), and again when the program's file changed size. A package whose files do not match, as one whose install was cut off when the page went, is downloaded again before it runs, with one line on stderr: `wpm: @webpodjs/tool-git@2.56.1-wp.2: bin/git.wasm is not as installed: downloading the package again`. Without the network it exits 69 and says why. `wpm repair <name@version>` does the same by hand. A package installed before 0.4.4 has no record and is not checked; `wpm install --force` installs it again with one.
 
 ## On first use
 
@@ -138,6 +140,7 @@ const pod = await bootPod({
 | Path | |
 |---|---|
 | `$HOME/.webpod/pkgs/<name>@<version>/` | an installed package |
+| `$HOME/.webpod/pkgs/<name>@<version>/.wpm-files.json` | its files as installed, each one's size and sha512 ("wpm", above) |
 | `$HOME/.webpod/bin/<command>` | its commands' launchers |
 | `$HOME/.webpod/bin-low/<command>` | the launchers of commands that come after the image's programs (coreutils') |
 | `$HOME/.webpod/state.json` | what is installed and registered, and each command's default version |
@@ -257,7 +260,7 @@ CPython's own WASI build with zlib, bz2, lzma, sqlite3, decimal's C implementati
 - **Host mode only**: in the guest an image's own `python3.15` runs, else it exits 126.
 - **The REPL** (3.15.2-wp.4, with host mode 0.3.2, whose processes' children have their parent's terminal): `python3.15` on a terminal is CPython's line REPL (its banner, `>>>`, ^D to leave; not PyREPL, which needs termios, which WASI has not). `PYTHON_BASIC_REPL` is set for CPython's main only (the standard library's `sitecustomize`), not in the program's `os.environ` (its children's environment has it); one your environment has is kept. Not with `-S`, `-E` or `-I`, nor with a `sitecustomize` of your own first on `sys.path`: the warning then comes first. ^C at `>>>`, in `input()`, in a wait (a sleep, a child, a socket) and in a computation (`while True: pass`: the eval loop makes a system call every 1024 of its checks, where host mode delivers a signal) is a KeyboardInterrupt.
 - **Processes**: `subprocess` (its children on `posix_spawn`: the pod's programs, as a node process's, with pipes, cwd, env, exit codes and signals), `os.system` and `os.popen` (the guest's `sh -c`), `os.posix_spawn`, `os.waitpid` and `os.kill`. No fork: `preexec_fn` raises `RuntimeError` and `pass_fds` `ValueError`; there is no `os.fork` or `multiprocessing`.
-- **Sockets**: TCP, UDP, IPv6 and unix sockets (between host processes), `select.poll`, `socket.getaddrinfo` and `ssl` over the pod's network, as a node process's: `urllib` and `http.client` with http and https URLs, `http.server`'s `HTTPServer`. `ssl` verifies with the guest's CA files at `/etc/ssl`, where host mode puts the pod's CA; `SSL_CERT_FILE` and `SSL_CERT_DIR` as OpenSSL reads them.
+- **Sockets**: TCP, UDP, IPv6 and unix sockets (between host processes, and with the guest's programs when the agent has `host-unix`), `select.poll`, `socket.getaddrinfo` and `ssl` over the pod's network, as a node process's: `urllib` and `http.client` with http and https URLs, `http.server`'s `HTTPServer`. `ssl` verifies with the guest's CA files at `/etc/ssl`, where host mode puts the pod's CA; `SSL_CERT_FILE` and `SSL_CERT_DIR` as OpenSSL reads them.
 - **Threads** (3.15.2-wp.3): `threading`, `queue`, `concurrent.futures`' thread pools, `socketserver`'s `ThreadingMixIn` and `http.server`'s `ThreadingHTTPServer` (`python -m http.server`), a thread's sockets, subprocesses and files as the process's. A thread is a Worker on the process's shared memory: it takes 50–80 ms to start and about 5 MB of the page (Chromium; WebKit's is within its memory's noise), its 8 MiB stack within the memory's 1 GiB (about 120 threads at once; `threading.stack_size()` for more). Ctrl-C and `kill` reach a script that waits in a join, a lock or a queue within 100 ms (a `KeyboardInterrupt`, SIGTERM's end). With threads every file call of the program goes through its process's Worker: WebKit starts it in about 0.8 s (0.65 s without), Chromium as before. No `pthread_exit`, `threading.get_native_id`, `signal.pthread_kill` or `sigwait`; no `ProcessPoolExecutor` or `multiprocessing` (no fork). No `compression.zstd`; no `pwd`, `grp` or `fcntl`.
 - The standard library is one zip, without the tests, IDLE, Tk and ensurepip. Your own packages go on `PYTHONPATH` (or `PYTHONUSERBASE`'s `lib/python3.15/site-packages`). `sys.platform` is `"wasi"`; local time is UTC.
 
@@ -332,6 +335,7 @@ In the guest (no host mode, or one of the cases above):
 
 1. A program of the same name further on `PATH` that is not a launcher runs instead: the image's, or what `apk add` installed (`WPM_NATIVE=0` in the environment skips it).
 2. Else the manifest's `guestRun`: `wasm` (the default) runs the same wasm on the guest's node; `path` exits 127 with `jq: this runs in the guest, which has no jq of its own on PATH; install the guest's (apk add jq)`; `none` exits 126 with `python3.15: @webpodjs/tool-cpython runs on webpod's host only, ...`. A node program runs on the guest's node.
+   - Both messages say why the command runs in the guest when the manifest's `guest` fields do not. The guest's node shim (the 0.5 images' agent) passes its reason in `WEBPOD_GUEST_REASON`: `jq: this runs in the guest because its directory / is not in a host share (/workspace, /root, /tmp), and the guest has no jq of its own on PATH; cd into a host share, or install the guest's (apk add jq)`. Other reasons are what the host could not run (`jq's needs (spawn) is not supported in host mode`) and a pod without host mode.
 
 `WEBPOD_NODE=guest <command>` runs a tool in the guest in a `node-fast` pod with host mode, as it does node. A command that went to the guest from the host is a `fallback` event (`pod.hostExec.on("fallback", ...)`), with the reason.
 
@@ -357,6 +361,7 @@ In the guest (no host mode, or one of the cases above):
   ```
 
 - **What a process costs**: about 4 MB for a wasm program on the light WASI Worker, about 48 MB for a host node process, plus the program's own memory. Each tool's module is compiled once (60 to 150 ms on its first start) and shared by the page's processes.
+- **A package's first run at each boot**: its launcher checks the package's files first ("wpm", above), on host node: about 0.5 s more for git (4.6 MB unpacked), about 1 s for pandoc (63 MB). The runs after it start on the light WASI Worker as before.
 
 ### Many processes in Chromium (0.2.5 and earlier)
 

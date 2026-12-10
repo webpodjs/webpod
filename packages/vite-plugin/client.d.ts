@@ -3,7 +3,7 @@
 declare module "virtual:webpod" {
   import type { NetworkOptions, Pod } from "@webpodjs/sdk";
 
-  /** URL prefix of the assets, e.g. "/webpod/". */
+  /** URL prefix of the assets, in the installed SDK's version's directory (webpodexec.top's layout), e.g. "/webpod/v0.5.0/". */
   export const base: string;
   export const urls: {
     engineManifest: string;
@@ -45,8 +45,9 @@ declare module "virtual:webpod" {
      */
     boot?: string | string[] | false;
     /**
-     * `"always"`: resume the boot snapshot on every boot, not only the pod's first, on the snapshot's data disk again
-     * each time (what the guest changed outside `/workspace`, `$HOME` and `/tmp` is discarded). Default `"first"`.
+     * `"always"`: resume the boot snapshot on the snapshot's data disk again at every boot (what the guest changed
+     * outside `/workspace`, `$HOME` and `/tmp` is discarded). Default `"first"`: the pod's first boot takes the
+     * snapshot's data disk, later ones resume on the pod's own (a snapshot of 0.5's webpod-build) or boot cold (older).
      */
     bootSnapshotResume?: "first" | "always";
     /** Shared /workspace (9P, live between the page and the guest). Default true. */
@@ -64,8 +65,19 @@ declare module "virtual:webpod" {
     hostExec?: import("@webpodjs/sdk").HostExecOptions;
     /** Pod.boot's `tools`: launchers for these tool packages, downloaded on first use (default: the image's build.json `tools`). */
     tools?: import("@webpodjs/sdk").ToolLock[];
-    /** Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on (`pod.ready.guest`). Default `"guest"`. */
-    waitFor?: "host" | "guest";
+    /**
+     * The execution origin: `false` boots the pod in this page (host processes too: only for code you trust); the
+     * URL of an `exec-frame.html` boots it in that deploy of the execution origin's files (the same version's, e.g.
+     * `"https://exec.example.net/webpod/v0.4.1/sdk/exec-frame.html"`), chosen at run time. Default: the plugin's.
+     */
+    executionOrigin?: false | string;
+    /**
+     * Pod.boot's `waitFor`: `"host"` resolves once the workspace and host processes are ready, the guest booting on
+     * (`pod.ready.guest`); `"workspace"` once the workspace is, host processes starting on (`pod.ready.host`). Default `"guest"`.
+     */
+    waitFor?: "workspace" | "host" | "guest";
+    /** Pod.boot's `ephemeral`: nothing of the pod is kept (its data disk, workspace and $HOME in memory); `id` names no storage then. */
+    ephemeral?: boolean | { maxBytes?: number; cache?: boolean };
   }
 
   export function bootPod(options?: BootPodOptions): Promise<Pod>;

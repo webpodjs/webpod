@@ -27,6 +27,12 @@ pub trait ContentStore {
     async fn flush(&mut self, ino: Ino) -> Result<()>;
     /// Every inode with an object, for garbage collection of orphans after a crash.
     async fn list(&mut self) -> Result<Vec<Ino>>;
+    /// Makes what the store needs before anything is made, written or removed in it (an OPFS
+    /// store's `blobs/`). Called once its open is not refused: until then only [`ContentStore::list`]
+    /// and the packs' calls are made, so that a refused open leaves the store as it was.
+    async fn prepare(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Whether the store keeps packs: files of many small files' contents, appended to
     /// (docs/design/workspace-packs.md; [`Workspace`](super::Workspace) decides what goes where).
@@ -67,6 +73,12 @@ pub trait ContentStore {
     /// Pack `n`'s length in storage (its last byte, garbage included).
     async fn pack_len(&mut self, _n: u32) -> Result<u64> {
         Err(no_packs())
+    }
+    /// Whether the origin is known to be full, or nearly (a write or a creation failed for want of
+    /// space lately): the workspace then logs a new file at once rather than with its bytes, so
+    /// that the create that finds no room gets ENOSPC.
+    fn known_full(&self) -> bool {
+        false
     }
     /// Whether the origin has room for `bytes` more (a compaction's new pack, before its old one
     /// goes); true when the store cannot tell.

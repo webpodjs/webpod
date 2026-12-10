@@ -1,5 +1,6 @@
 import { withAsyncIterator } from "./streams.js";
 import { WebPodError } from "./errors.js";
+import { excluder } from "./fs/glob.js";
 import { ProcessOutput } from "./output.js";
 import type {
   AgentRestart,
@@ -22,6 +23,7 @@ import { parseSize } from "./units.js";
 import { connectOverPort, fetchOverPort } from "./net/client.js";
 import type { PodSocket } from "./net/client.js";
 import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod, unexposePort } from "./net/preview.js";
+import { holdUntilPageCached, type PodReleased } from "./bfcache.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
 
@@ -132,10 +134,14 @@ function randomId(): string {
   if (c?.randomUUID) return c.randomUUID().replace(/-/g, "").slice(0, 16);
   return Math.random().toString(16).slice(2, 18);
 }
-import { startEngineBackend } from "./host/backend.js";
+import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
+import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { bootRemote } from "./exec/client.js";
+import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
+import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
+import { forgetStorage, noteStorage, originOf } from "./storage-registry.js";
+import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
 import { podTools, type PodTools } from "./tools.js";
 
@@ -198,7 +204,8 @@ function resolveConfig(options: BootOptions): PodConfig {
   const cpus = options.cpus ?? 1;
   if (!Number.isInteger(cpus) || cpus < 1) throw new WebPodError("EINVAL", `invalid cpus: ${cpus}`);
   if (cpus > 1 && mode === "noiso") throw new WebPodError("UNSUPPORTED", "cpus > 1 requires cross-origin isolation");
-  if (options.guest === false) return { image: "", memoryBytes: 0, cpus: 0, persist: options.persist ?? null, mode, guest: false };
+  const ephemeral = ephemeralOf(options) ? { ephemeral: true as const } : {};
+  if (options.guest === false) return { image: "", memoryBytes: 0, cpus: 0, persist: options.persist ?? null, mode, guest: false, ...ephemeral };
   return {
     image: options.image ?? DEFAULT_IMAGE,
     memoryBytes: options.memory === undefined ? DEFAULT_MEMORY : parseSize(options.memory),
@@ -206,17 +213,56 @@ function resolveConfig(options: BootOptions): PodConfig {
     persist: options.persist ?? null,
     mode,
     defaults: { memory: options.memory === undefined, cpus: options.cpus === undefined },
+    ...ephemeral,
   };
 }
 
+/** BootOptions.ephemeral as the FS Worker's init takes it (null: not ephemeral). */
+function ephemeralOf(options: BootOptions): { maxBytes?: number; cache?: boolean } | null {
+  const e = options.ephemeral;
+  if (e === undefined || e === false) return null;
+  if (options.persist !== undefined) throw new WebPodError("EINVAL", "ephemeral: a pod that keeps nothing has no persist name");
+  if (e === true) return {};
+  if (typeof e !== "object" || e === null) throw new WebPodError("EINVAL", `ephemeral: true or { maxBytes?, cache? }, not ${String(e)}`);
+  const out: { maxBytes?: number; cache?: boolean } = {};
+  if (e.maxBytes !== undefined) {
+    if (!Number.isFinite(e.maxBytes) || e.maxBytes <= 0) throw new WebPodError("EINVAL", `ephemeral.maxBytes: a number of bytes, not ${String(e.maxBytes)}`);
+    out.maxBytes = Math.floor(e.maxBytes);
+  }
+  if (e.cache !== undefined) out.cache = e.cache !== false;
+  return out;
+}
 
-/** `backend` with `release` run once it is disposed (same object, its dispose wrapped). */
-function withRelease<B extends PodBackend>(backend: B, release: (() => void) | null): B {
+/**
+ * After a boot, in the app's page: the pod noted where its storage is (`at`: an execution origin's page, or this page),
+ * `storage.lost` set when a boot there found it before and this one none (storage-registry.ts). Where it was noted.
+ */
+function noteBoot(options: BootOptions, at: string | undefined, podId: unknown, storage: FsEphemeral | null | undefined): { origin: string; name: string } | null {
+  const origin = originOf(at);
+  const name = options.persist ?? (typeof podId === "string" && podId !== "" ? podId : undefined);
+  if (!origin || !name || !storage) return null;
+  const onLog = options.engine?.onLog;
+  noteStorage(origin, name, storage, (text) => {
+    try {
+      if (onLog) onLog("warn", text);
+      else console.warn(`webpod: ${text}`);
+    } catch {
+      // (the app's onLog threw: the boot goes on)
+    }
+  });
+  return { origin, name };
+}
+
+/**
+ * `backend` with `release` run once it is disposed (same object, its dispose wrapped, its options passed on: an
+ * execution origin's pod deletes its storage there with `deleteStorage`). Exported for the SDK's tests.
+ */
+export function withRelease<B extends PodBackend>(backend: B, release: (() => void) | null): B {
   if (!release) return backend;
   const dispose = backend.dispose.bind(backend);
-  backend.dispose = async () => {
+  backend.dispose = async (options) => {
     try {
-      await dispose();
+      await dispose(options);
     } finally {
       release();
     }
@@ -257,7 +303,7 @@ function bytesOption(name: string, value: unknown): number {
  * What pod.spawn returns for a backend's process: its output is taken from the backend's streams at once while
  * nothing reads them, the last `limit` bytes of each kept, and at the reader's pace once something does.
  */
-function podProcess(proc: BackendProcess, runner: "guest" | "host", stdin: WritableStream<Uint8Array>, limit: number, command: string): PodProcess {
+function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undefined, stdin: WritableStream<Uint8Array>, limit: number, command: string): PodProcess {
   let warned = false;
   const onDrop = () => {
     if (warned) return;
@@ -297,7 +343,9 @@ function podProcess(proc: BackendProcess, runner: "guest" | "host", stdin: Writa
     },
     kill: (signal) => proc.kill(signal),
     resize: (size) => proc.resize(size),
-    runner: proc.runner ?? runner,
+    get runner() {
+      return proc.runner ?? runner();
+    },
   };
 }
 
@@ -352,17 +400,22 @@ export class Pod {
   /** Identifies this pod in preview URLs. */
   readonly id = randomId();
   /**
-   * The boot's stages (docs/design/staged-boot.md): `host` (the workspace, host processes, their ports), `guest` (the
-   * guest is up: everything). Both resolved after a boot with `waitFor: "guest"` (the default); after `"host"`,
-   * `guest` resolves later, or rejects with why the guest did not come up (the pod has a handler of its own for it).
+   * The boot's stages (docs/design/staged-boot.md): `workspace` (the workspace and the host shares in `pod.fs`), `host`
+   * (host processes, their ports, `pod.net`), `guest` (the guest is up: everything). All resolved after a boot with
+   * `waitFor: "guest"` (the default); after `"host"`, `guest` resolves later, after `"workspace"` `host` too, or they
+   * reject with why that stage did not come up (the pod has handlers of its own for them).
    */
-  readonly ready: { readonly host: Promise<void>; readonly guest: Promise<void> };
+  readonly ready: { readonly workspace: Promise<void>; readonly host: Promise<void>; readonly guest: Promise<void> };
   #backend: PodBackend;
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
   readonly #listens: ListenTable;
   readonly #outputBuffer: number;
   #disposed = false;
+  /** The page went into the back/forward cache (bfcache.ts): its pod let go there, disposed once it is back. */
+  #released = false;
+  readonly #onReleased = new Set<(event: PodReleased) => void>();
+  readonly #unhold: () => void;
 
   /**
    * Where pods with host processes run unless they say otherwise (`hostExec.node` without
@@ -370,6 +423,21 @@ export class Pod {
    * from the app. Set it to your own deployment, or to false to run them in the page by default.
    */
   static defaultExecutionOrigin: string | false = DEFAULT_EXECUTION_ORIGIN;
+
+  /**
+   * Whether an execution origin on the app's own site (a subdomain of its domain, another port of its host) is
+   * accepted. Default false: refused with EINVAL, since the pod's code there gets the app's SameSite cookies with its
+   * requests and can set cookies for the app's domain. An app that offers one knowingly (to have its pods use the
+   * app's storage where a browser limits a third-party frame's, such as Safari) sets it to true; the SDK then warns
+   * of it once per frame (docs/deploy.md, "Execution origin").
+   */
+  static get allowSameSiteExecutionOrigin(): boolean {
+    return sameSiteExecution.allowed;
+  }
+
+  static set allowSameSiteExecutionOrigin(allow: boolean) {
+    sameSiteExecution.allowed = allow === true;
+  }
 
   /**
    * Where `pod.net.expose` shows previews when its options name no `relay`: the SDK's own preview
@@ -387,15 +455,36 @@ export class Pod {
     this.fs = this.#guardFs(backend.fs);
     const guest = backend.guest ?? Promise.resolve();
     guest.catch(() => {});
-    this.ready = { host: Promise.resolve(), guest };
+    const host = Promise.all([backend.hostStage, hostExec instanceof PendingHostExec ? hostExec.up : null]).then(() => {});
+    host.catch(() => {});
+    this.ready = { workspace: Promise.resolve(), host, guest };
     this.#listens = new ListenTable(() => [this.#hostExec.listens, this.#backend.listens].filter((s): s is PodListens => !!s));
+    // (its host processes and its FS Worker let go themselves: their controller's and backend's holds)
+    this.#unhold = holdUntilPageCached({
+      release: () => {
+        this.#released = true;
+        unexposePod(this.id);
+        this.#listens.dispose();
+      },
+      restored: (event) => {
+        for (const l of [...this.#onReleased]) {
+          try {
+            l(event);
+          } catch {
+            // (the others still run)
+          }
+        }
+        void this.dispose().catch(() => {});
+      },
+    });
     this.net = {
       on: (event, listener) => (this.#disposed ? () => {} : this.#listens.on(event, listener)),
       listening: async () => {
         this.#check();
         return this.#listens.listening();
       },
-      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }),
+      // (a persistent pod's preview ids are kept by its persist name: the same preview origins after a reload)
+      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }, this.config.persist ? `persist:${this.config.persist}` : this.id, !this.config.ephemeral),
       unexpose: (port) => unexposePort(this.id, port),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
@@ -408,6 +497,32 @@ export class Pod {
   /** `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")` (`https://localhost`: a host TLS server's). */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     return fetchOverPort(this.#netSink(), input, init);
+  }
+
+  /**
+   * The pods that have storage in this origin (or, with `executionOrigin`, in that one's frame): their ids (the FS
+   * Worker's `init.podId`), whether a tab or worker has them now, and with `sizes` what their files hold.
+   */
+  static async listStorage(options: ListStorageOptions = {}): Promise<PodStorageInfo[]> {
+    const { executionOrigin, ...rest } = options;
+    return typeof executionOrigin === "string" ? listRemoteStorage(executionOrigin, rest) : listLocalStorage(rest);
+  }
+
+  /**
+   * Deletes what pod `podId` keeps in this origin (or in `executionOrigin`'s): its data disk, snapshot store (its
+   * imported boot snapshot too), workspace, home share and pod CA; the next boot of the id is a first boot. Fails
+   * with `EBUSY` while the pod is in use (booted in this page or another tab, or still closing) unless `wait`.
+   * Chunks shared by the origin's pods (snapshot chunks, RAM packs, the image cache) stay; the FS Worker's sweep
+   * removes those no pod refers to. Resolves to the stores it removed.
+   */
+  static async deleteStorage(podId: string, options: DeleteStorageOptions = {}): Promise<{ removed: string[] }> {
+    const { executionOrigin, ...rest } = options;
+    const remote = typeof executionOrigin === "string";
+    const done = remote ? await deleteRemoteStorage(executionOrigin, podId, rest) : await deleteLocalStorage(podId, rest);
+    // (this page's note of it: under its persist name, which caKey is, or its id)
+    const origin = originOf(remote ? executionOrigin : undefined);
+    if (origin) forgetStorage(origin, typeof rest.caKey === "string" ? [podId, rest.caKey] : [podId]);
+    return done;
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
@@ -425,7 +540,7 @@ export class Pod {
   }
 
   static async #boot(options: BootOptions): Promise<Pod> {
-    if (options.waitFor !== undefined && options.waitFor !== "host" && options.waitFor !== "guest") throw new WebPodError("EINVAL", `waitFor: "host" or "guest", not ${String(options.waitFor)}`);
+    if (options.waitFor !== undefined && options.waitFor !== "workspace" && options.waitFor !== "host" && options.waitFor !== "guest") throw new WebPodError("EINVAL", `waitFor: "workspace", "host" or "guest", not ${String(options.waitFor)}`);
     const outputBuffer = options.outputBuffer === undefined ? DEFAULT_OUTPUT_BUFFER : bytesOption("outputBuffer", options.outputBuffer);
     checkHostOnly(options);
     // Host processes run in an execution origin unless the app says where (false: this page).
@@ -437,7 +552,9 @@ export class Pod {
         if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", options.guest === false ? "guest: false: needs engine.fs" : "no engine configured: pass options.engine (manifestUrl)");
         // hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
         const backend = await bootRemote({ ...options, executionOrigin: execution });
-        return new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
+        const pod = new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
+        pod.#stored = noteBoot(options, execution, (options.engine as { fs?: { init?: { podId?: unknown } } }).fs?.init?.podId, backend.storage);
+        return pod;
       } catch (e) {
         release?.();
         if (defaulted && e instanceof WebPodError && e.code !== "DISPOSED") {
@@ -448,6 +565,8 @@ export class Pod {
       }
     }
     const config = resolveConfig(options);
+    const ephemeral = ephemeralOf(options);
+    if (ephemeral && options.backend !== undefined) throw new WebPodError("EINVAL", "ephemeral: a pod on the engine's FS Worker (engine.fs), not a custom backend");
     if (options.hostExec?.node === true && !options.hostExec.workerUrl) {
       throw new WebPodError("EINVAL", "hostExec.node needs hostExec.workerUrl (@webpodjs/host-exec's dist/worker.js)");
     }
@@ -458,23 +577,39 @@ export class Pod {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
       else if (options.engine) {
         // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
-        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) });
+        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine, ephemeral ? { ephemeral } : undefined), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) }, { workspaceFirst: options.waitFor === "workspace" });
+        // A factory or an attachment of the app's: its init has to say so.
+        if (ephemeral && (backend as StagedEngineBackend).storage?.pod !== true) {
+          await backend.dispose().catch(() => {});
+          throw new WebPodError("EINVAL", "ephemeral: the FS Worker keeps this pod's storage: give engine.fs as data ({ url, init }), or ephemeral: true in its init");
+        }
       }
       else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
     } catch (e) {
       release?.();
       throw e;
     }
+    const stored = noteBoot(options, undefined, (backend as Partial<StagedEngineBackend>).podId, (backend as Partial<StagedEngineBackend>).storage);
     backend = withRelease(backend, release);
-    let hostExec: HostExecController;
-    try {
-      hostExec = await HostExecController.create(backend, options.hostExec);
-    } catch (e) {
-      await backend.dispose().catch(() => {});
-      throw e;
+    // The host stage: the net Worker (the backend's), then the controller of host processes.
+    const staged = backend;
+    const hostUp = (async () => {
+      await staged.hostStage;
+      return HostExecController.create(staged, options.hostExec);
+    })();
+    let hostExec: HostExecSide;
+    if (options.waitFor === "workspace") hostExec = new PendingHostExec(hostUp, { node: options.hostExec?.node === true, backend });
+    else {
+      try {
+        hostExec = await hostUp;
+      } catch (e) {
+        await backend.dispose().catch(() => {});
+        throw e;
+      }
     }
-    // The devices stage is done: with waitFor "host" the pod is handed out now, the guest comes later.
-    if (options.waitFor !== "host" && backend.guest && backend.guestState !== "none") {
+    // The host stage is done (or, with waitFor "workspace", goes on): the pod is handed out now with "host", the guest
+    // comes later.
+    if (options.waitFor !== "host" && options.waitFor !== "workspace" && backend.guest && backend.guestState !== "none") {
       try {
         await backend.guest;
       } catch (e) {
@@ -483,7 +618,9 @@ export class Pod {
         throw e;
       }
     }
-    return new Pod(config, backend, hostExec, outputBuffer);
+    const pod = new Pod(config, backend, hostExec, outputBuffer);
+    pod.#stored = stored;
+    return pod;
   }
 
   /** Tool packages (wpm): command-line tools built for WebAssembly, run on the host with hostExec. */
@@ -497,9 +634,22 @@ export class Pod {
    * ran have ended (their `exit` rejected with `AGENT_RESTARTED`, as what else waited for it); the pod goes on with
    * the new session unless `event.final`. Returns a function that unsubscribes.
    */
-  on(event: "agent-restart", listener: (event: AgentRestart) => void): () => void {
+  on(event: "agent-restart", listener: (event: AgentRestart) => void): () => void;
+  /**
+   * `released`: the page went into the back/forward cache (pagehide with `persisted`), where the pod let go of its
+   * storage, its host processes and its Workers' locks, so that another page of the pod can boot (iOS Safari keeps such
+   * a page frozen with them); the page is back now (pageshow), the pod disposed. The page reloads once the listeners
+   * ran, unless one calls `event.preventDefault()` (then boot the pod again).
+   */
+  on(event: "released", listener: (event: PodReleased) => void): () => void;
+  on(event: "agent-restart" | "released", listener: ((event: AgentRestart) => void) | ((event: PodReleased) => void)): () => void {
+    if (event === "released") {
+      const l = listener as (event: PodReleased) => void;
+      this.#onReleased.add(l);
+      return () => void this.#onReleased.delete(l);
+    }
     if (event !== "agent-restart") throw new WebPodError("EINVAL", `unknown pod event: ${String(event)}`);
-    return this.#backend.onAgentRestart?.(listener) ?? (() => {});
+    return this.#backend.onAgentRestart?.(listener as (event: AgentRestart) => void) ?? (() => {});
   }
 
   /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */
@@ -547,7 +697,7 @@ export class Pod {
   }
 
   get disposed(): boolean {
-    return this.#disposed;
+    return this.#disposed || this.#released;
   }
 
   spawn(command: string, args: string[] = [], options: SpawnOptions = {}): PodProcess {
@@ -559,7 +709,11 @@ export class Pod {
     const req = { command, args, cwd: options.cwd, env, pty, user: options.user };
     const host = this.#hostExec.spawn(req);
     const proc: BackendProcess = host ?? this.#backend.spawn(req);
-    const runner = host ? "host" : (this.#hostExec.runnerOf?.(req) ?? "guest");
+    // (one spawned before the host stage is done has its runner once it is routed)
+    const side = this.#hostExec;
+    const routed = host ? () => host.runner : side.runnerOf ? () => side.runnerOf!(req) : () => "guest" as const;
+    const first = routed();
+    const runner = first === undefined ? routed : () => first;
     if (options.stdin === undefined) return podProcess(proc, runner, proc.stdin, limit, command);
     toStream(options.stdin)
       .pipeTo(proc.stdin)
@@ -591,13 +745,44 @@ export class Pod {
     }
   }
 
-  async dispose(): Promise<void> {
-    if (this.#disposed) return;
+  /**
+   * Stops the pod. `deleteStorage`: then deletes what it keeps in the origin's storage (`Pod.deleteStorage` of its FS
+   * Worker's pod id, where it ran: in its execution origin's frame there), so that the next boot of the id is a first
+   * one; `EBUSY` if another tab has the pod (its storage stays). An ephemeral pod keeps nothing.
+   */
+  async dispose(options: { deleteStorage?: boolean } = {}): Promise<void> {
+    const del = options.deleteStorage === true && !this.config.ephemeral;
+    if (this.#disposed) {
+      if (del && !this.#storageDeleted) await this.#deleteStorage(false);
+      return;
+    }
     this.#disposed = true;
+    this.#unhold();
     unexposePod(this.id);
     this.#listens.dispose();
     await this.#hostExec.dispose();
-    await this.#backend.dispose();
+    const remote = typeof (this.#backend as Partial<RemoteBackend>).executionOrigin === "string";
+    await this.#backend.dispose(remote && del ? { deleteStorage: true } : undefined);
+    if (remote && del) {
+      this.#storageDeleted = true;
+      if (this.#stored) forgetStorage(this.#stored.origin, [this.#stored.name]);
+    }
+    if (del && !remote) await this.#deleteStorage(true);
+  }
+
+  #storageDeleted = false;
+  /** Where Pod.boot noted the pod's storage (storage-registry.ts). */
+  #stored: { origin: string; name: string } | null = null;
+
+  /** dispose's deleteStorage in this origin (an execution origin's backend does it there). */
+  async #deleteStorage(disposed: boolean): Promise<void> {
+    const remote = typeof (this.#backend as Partial<RemoteBackend>).executionOrigin === "string";
+    if (remote && !disposed) throw new WebPodError("EINVAL", "deleteStorage: an execution origin's pod deletes its storage as it is disposed (pod.dispose({ deleteStorage: true }))");
+    const podId = (this.#backend as Partial<StagedEngineBackend>).podId;
+    if (!podId) throw new WebPodError("EINVAL", "deleteStorage: this pod has no FS Worker storage (a custom backend)");
+    await deleteLocalStorage(podId, { caKey: this.config.persist ?? null });
+    this.#storageDeleted = true;
+    if (this.#stored) forgetStorage(this.#stored.origin, [this.#stored.name]);
   }
 
   #netSink(): NetPortSink {
@@ -608,6 +793,7 @@ export class Pod {
   }
 
   #check(): void {
+    if (this.#released) throw new WebPodError("DISPOSED", "pod has been released: the page went into the back/forward cache (pod.on(\"released\"))");
     if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
   }
 
@@ -635,7 +821,23 @@ export class Pod {
       chmod: guard(fs.chmod),
       symlink: guard(fs.symlink),
       readlink: guard(fs.readlink),
-      watch: guard(fs.watch),
+      watch: async (path, listener, options) => {
+        check();
+        const exclude = options?.exclude;
+        if (exclude !== undefined && !(Array.isArray(exclude) && exclude.every((g) => typeof g === "string"))) {
+          throw new WebPodError("EINVAL", "watch: exclude must be an array of glob strings");
+        }
+        const excluded = excluder(path, exclude);
+        if (!excluded) return fs.watch(path, listener, options);
+        return fs.watch(
+          path,
+          (events) => {
+            const kept = events.filter((e) => !excluded(e.path));
+            if (kept.length) listener(kept);
+          },
+          options,
+        );
+      },
       ...(fs.sync ? { sync: guard(fs.sync) } : {}),
     };
   }

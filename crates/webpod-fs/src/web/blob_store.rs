@@ -1,18 +1,23 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
+use std::rc::Rc;
 
 use js_sys::{AsyncIterator, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, made, make_file, make_subdir, subdir};
+use super::idb::idb_exists;
 use super::js::{
-    await_promise, get, js_err, large_quota, room_for, storage, writable_create, write_blob,
-    write_blob_header_last, write_whole,
+    await_promise, get, js_err, large_quota, room_for, storage, storage_stalled, writable_create,
+    write_blob, write_blob_header_last, write_whole,
 };
+use super::opfs::{OpfsProbe, REFUSED_RETRY_MS, REFUSED_TRIES, probe_opfs_again};
 use crate::error::{Error, Result};
 use crate::image::Manifest;
 use crate::snapshot::{
-    BlobStore, ReadRange, Snapshots, WithSharedChunks, join_all, ram_pack_chunks,
+    BlobStore, MemoryBlobStore, ReadRange, Snapshots, WithSharedChunks, join_all, ram_pack_chunks,
     ram_pack_head_len, ram_pack_header, ram_pack_index, ram_pack_key, referenced_chunks,
     sweep_shared,
 };
@@ -190,6 +195,26 @@ impl BlobStore for OpfsBlobStore {
 pub const SHARED_CHUNKS_DIR: &str = "webpod-snapshot-chunks";
 /// OPFS directory of the pods' snapshot stores (`<pod>/index`, `<pod>/manifests/`, ...).
 pub const SNAPSHOTS_DIR: &str = "webpod-snapshots";
+/// A store's snapshot index, there once it has a snapshot (`snapshot::index`).
+const INDEX_KEY: &str = "index";
+
+/// Whether OPFS holds snapshots of `pod`: its index in `webpod-snapshots/<pod>/`. A listing, which
+/// needs no sync access handle; false when OPFS cannot be read at all.
+async fn opfs_snapshots(pod: &str) -> bool {
+    let found = async {
+        let root: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
+            .await?
+            .unchecked_into();
+        let Some(top) = subdir(&root, SNAPSHOTS_DIR, false).await? else {
+            return Ok(false);
+        };
+        let Some(dir) = subdir(&top, pod, false).await? else {
+            return Ok(false);
+        };
+        Ok::<bool, Error>(file(&dir, INDEX_KEY, false).await?.is_some())
+    };
+    found.await.unwrap_or(false)
+}
 
 /// The origin's snapshot chunks in OPFS, `webpod-snapshot-chunks/<hh>/<hash>` (as the image chunk
 /// cache, `webpod-chunks`), under the keys `chunks/<hash>`. A chunk is written whole or not at
@@ -618,27 +643,111 @@ pub async fn gc_shared_chunks(mut gate: impl AsyncFnMut() -> bool) -> Result<Sha
 /// A pod's snapshot store in OPFS: its own directory, the origin's shared chunks.
 pub type OpfsPodSnapshots = WithSharedChunks<OpfsBlobStore, OpfsSharedChunks>;
 
-/// The pod snapshot store: OPFS, or IndexedDB where OPFS sync handles do not work. A clone is
-/// another handle on the same storage.
+/// A blob store in memory, shared by its clones: an ephemeral pod's snapshot store.
+#[derive(Clone, Default)]
+pub struct SharedMemoryStore(Rc<RefCell<MemoryBlobStore>>);
+
+impl BlobStore for SharedMemoryStore {
+    async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.borrow().blobs.get(key).cloned())
+    }
+    async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        self.0
+            .borrow_mut()
+            .blobs
+            .insert(key.to_string(), data.to_vec());
+        Ok(())
+    }
+    async fn contains(&mut self, key: &str) -> Result<bool> {
+        Ok(self.0.borrow().blobs.contains_key(key))
+    }
+    async fn delete(&mut self, key: &str) -> Result<()> {
+        self.0.borrow_mut().blobs.remove(key);
+        Ok(())
+    }
+    async fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+        let p = format!("{prefix}/");
+        Ok(self
+            .0
+            .borrow()
+            .blobs
+            .keys()
+            .filter(|k| k.starts_with(&p) && !k[p.len()..].contains('/'))
+            .cloned()
+            .collect())
+    }
+}
+
+thread_local! {
+    /// The ephemeral pods' snapshot stores, by pod id (`AnyBlobStore::open_ephemeral`).
+    static EPHEMERAL: RefCell<HashMap<String, AnyBlobStore>> = RefCell::new(HashMap::new());
+}
+
+/// The pod snapshot store: OPFS, or IndexedDB where OPFS sync handles do not work; an ephemeral
+/// pod's in memory. A clone is another handle on the same storage.
 #[derive(Clone)]
 pub enum AnyBlobStore {
     Opfs(OpfsPodSnapshots),
     Idb(super::IdbBlobStore),
+    /// An ephemeral pod's: the index and manifests in memory, the chunks in the origin's shared
+    /// store (content addressed: another pod of the image downloads less).
+    Ephemeral(WithSharedChunks<SharedMemoryStore, OpfsSharedChunks>),
+    /// An ephemeral pod's that writes nothing to the origin's storage (or without OPFS): all of it
+    /// in memory.
+    Memory(SharedMemoryStore),
 }
 
 impl AnyBlobStore {
+    /// Makes `pod`'s snapshot store an ephemeral one, which every later open of it gets: in memory,
+    /// with the chunks in the origin's shared store when `shared` (and OPFS works).
+    pub async fn open_ephemeral(pod: &str, shared: bool) -> Result<Self> {
+        let store = if shared && super::probe_opfs_sync().await {
+            Self::Ephemeral(WithSharedChunks {
+                pod: SharedMemoryStore::default(),
+                shared: OpfsSharedChunks::open().await?,
+            })
+        } else {
+            Self::Memory(SharedMemoryStore::default())
+        };
+        EPHEMERAL.with(|e| e.borrow_mut().insert(pod.to_string(), store.clone()));
+        Ok(store)
+    }
+
     /// `webpod-snapshots/<pod>` in OPFS, with the chunks in `webpod-snapshot-chunks`, else
-    /// IndexedDB database `webpod-snapshots-<pod>` (chunks and all).
+    /// IndexedDB database `webpod-snapshots-<pod>` (chunks and all); an ephemeral pod's
+    /// (`open_ephemeral`) in memory. Where the pod's snapshots are, they are opened: OPFS refused
+    /// while it holds them is probed again, then an error, not an empty store in IndexedDB; and
+    /// with OPFS working, those IndexedDB holds (a boot where OPFS failed) and OPFS not.
     pub async fn open_snapshots(pod: &str) -> Result<Self> {
-        if super::probe_opfs_sync().await {
+        if let Some(store) = EPHEMERAL.with(|e| e.borrow().get(pod).cloned()) {
+            return Ok(store);
+        }
+        let idb_name = format!("webpod-snapshots-{pod}");
+        let mut sync = super::probe_opfs_sync().await;
+        // (storage that stalled is asked nothing more: the store in IndexedDB, as before)
+        let in_opfs = storage_stalled().is_none() && opfs_snapshots(pod).await;
+        if !sync && in_opfs && storage_stalled().is_none() {
+            sync = probe_opfs_again().await != OpfsProbe::No;
+            if !sync && storage_stalled().is_none() {
+                return Err(Error::Io(format!(
+                    "pod {pod:?}: its snapshots are in OPFS, which refused its sync access handles for {} s: not opened, and nothing in them changed",
+                    REFUSED_TRIES * REFUSED_RETRY_MS / 1000
+                )));
+            }
+        }
+        if sync && !in_opfs && idb_exists(&idb_name).await.unwrap_or(false) {
+            let mut s = super::IdbBlobStore::open(&idb_name).await?;
+            if s.contains(INDEX_KEY).await? {
+                return Ok(Self::Idb(s));
+            }
+        }
+        if sync {
             Ok(Self::Opfs(WithSharedChunks {
                 pod: OpfsBlobStore::open(&format!("{SNAPSHOTS_DIR}/{pod}")).await?,
                 shared: OpfsSharedChunks::open().await?,
             }))
         } else {
-            Ok(Self::Idb(
-                super::IdbBlobStore::open(&format!("webpod-snapshots-{pod}")).await?,
-            ))
+            Ok(Self::Idb(super::IdbBlobStore::open(&idb_name).await?))
         }
     }
 }
@@ -648,6 +757,8 @@ macro_rules! any {
         match $s {
             AnyBlobStore::Opfs($x) => $e,
             AnyBlobStore::Idb($x) => $e,
+            AnyBlobStore::Ephemeral($x) => $e,
+            AnyBlobStore::Memory($x) => $e,
         }
     };
 }
@@ -688,11 +799,14 @@ impl BlobStore for AnyBlobStore {
     ) -> Result<bool> {
         any!(self, s => s.with_blob(key, f).await)
     }
-    /// OPFS's; IndexedDB (where OPFS's sync access handles do not work) keeps none.
+    /// OPFS's; IndexedDB (where OPFS's sync access handles do not work) and an ephemeral pod keep
+    /// none.
     async fn put_ram_pack(&mut self, m: &Manifest) -> Result<bool> {
         match self {
             AnyBlobStore::Opfs(s) => s.put_ram_pack(m).await,
-            AnyBlobStore::Idb(_) => Ok(false),
+            AnyBlobStore::Idb(_) | AnyBlobStore::Ephemeral(_) | AnyBlobStore::Memory(_) => {
+                Ok(false)
+            }
         }
     }
 }

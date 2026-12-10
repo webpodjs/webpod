@@ -1,12 +1,13 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { AgentRestart, BackendProcess, PodBackend, PodConfig, PodFs, PodListens } from "../types.js";
 import { createFsRouter } from "../fs-router.js";
-import type { HostSessions } from "../host-exec/controller.js";
+import type { HostGuestTrees, HostSessions } from "../host-exec/controller.js";
 import type { ByteChannel } from "./channel.js";
 import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine, type ShareAttachment, lastStep } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
+import { holdUntilPageCached } from "../bfcache.js";
 import { ramBytes, snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
@@ -60,10 +61,12 @@ export interface EngineOptions {
    */
   bootSnapshot?: string | string[];
   /**
-   * When the pod resumes from `bootSnapshot`: `"first"` (default) on its first boot only, later boots are cold;
-   * `"always"` on every boot: the data disk is the snapshot's again each time, which discards what the guest changed
-   * in its root file system outside the shares (`apk add`, `npm i -g`, files outside `/workspace`, `$HOME` and
-   * `/tmp`). Needs a workspace without `localPaths` (they live on the data disk); with some it boots cold.
+   * When the pod resumes from `bootSnapshot` with the snapshot's data disk: `"first"` (default) on its first boot only
+   * (a later boot resumes a snapshot taken before the data disk, boot.json `point` "pre-root", on the pod's own disk,
+   * and boots cold with an older one); `"always"` on every boot: the data disk is the snapshot's again each time,
+   * which discards what the guest changed in its root file system outside the shares (`apk add`, `npm i -g`, files
+   * outside `/workspace`, `$HOME` and `/tmp`). Needs a workspace without `localPaths` (they live on the data disk);
+   * with some, a pre-root snapshot resumes on the pod's own disk, an older one boots cold.
    */
   bootSnapshotResume?: "first" | "always";
   /**
@@ -78,7 +81,7 @@ export interface EngineOptions {
    * `createWorkspaceFs`; mounted at `fs.workspaceMount`, `onPageChanges` is wired to the guest's
    * inotify replay.
    */
-  createWorkspaceFs?: (port: MessagePort, options: { onPageChanges: (events: FsEvent[]) => void }) => PodFs;
+  createWorkspaceFs?: (port: MessagePort, options: { onPageChanges: (events: FsEvent[]) => void; unwatched?: () => boolean }) => PodFs;
   /** File systems frozen around a disk snapshot (the ext4 data disk under the overlay). Default ["/data"]. */
   freezePaths?: string[];
   /** Extra block devices (or a function producing them before the engine boots). */
@@ -97,8 +100,10 @@ export interface EngineOptions {
   onConsole?: (bytes: Uint8Array) => void;
   /**
    * Milliseconds until the engine reports its channels. Default 60000. This and the other boot and
-   * command timeouts count visible time only: a hidden page pauses them (browsers throttle hidden
-   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile. They count
+   * command timeouts count only visible time with the page's main thread free: a hidden page pauses
+   * them (browsers throttle hidden pages, Safari freezes them), and so does a long task on its main
+   * thread (it holds back the answers they wait for); their errors say when the page was hidden or
+   * busy meanwhile. They count
    * from the end of the engine's download (its wasm and guest package), which has a watch of its own:
    * downloadStallMs.
    */
@@ -155,6 +160,8 @@ export interface EngineBackend extends AgentBackend {
   readonly net: NetPortSink | null;
   /** Why storage is not persistent, as reported by the FS Worker (null without one). */
   readonly storage: FsEphemeral | null;
+  /** The FS Worker's pod id (its storage's), null without one. */
+  readonly podId: string | null;
   /** Disk snapshots (null without an FS Worker). */
   readonly snapshots: PodSnapshots | null;
   /**
@@ -186,6 +193,8 @@ const STATE_FILE = "/tmp/webpod-snapshot.state";
  */
 async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean, resumedHost: boolean): Promise<void> {
   for (const s of shares) {
+    // The trees' share is mounted with its first tree (guestTrees).
+    if (s.trees && resumedHost) await detachTrees(agent, s.id);
     if (!s.mountPoint) continue;
     // A guest resumed from a memory snapshot without its 9P session (taken before the FS Worker
     // saved sessions) may still have the share mounted on the snapshot's session, whose fids this
@@ -256,6 +265,65 @@ async function installPodCa(agent: AgentBackend, pem: string, host: PodHost): Pr
   return { settled: result.settled };
 }
 
+/** Where the guest mounts the read-only trees' share (docs/design/agent-protocol.md "Read-only trees in the guest"). */
+const TREES_MOUNT = "/run/webpod/trees";
+
+/**
+ * The read-only trees in the guest: a tree goes to the FS Worker's share (over the ones before), the share is mounted on
+ * TREES_MOUNT at the first, and each root of the tree that the guest does not have or has empty is bound from it (a
+ * root inside one bound already is there with it: the share is all the trees at once). A root the guest has with files
+ * in it is left to them.
+ */
+function guestTrees(share: NonNullable<FsWorkerAttachment["treesShare"]>, agent: AgentBackend): HostGuestTrees {
+  let mounted: Promise<void> | null = null;
+  const bound: string[] = [];
+  const inside = (p: string, dir: string) => p === dir || p.startsWith(dir === "/" ? "/" : `${dir}/`);
+  return {
+    async add(tree, roots) {
+      await share.add(tree);
+      mounted ??= agent.mount(share.id, TREES_MOUNT, "9p", `ro,trans=virtio,version=9p2000.L,msize=${share.msize},cache=none,access=client`).catch((e) => {
+        mounted = null;
+        throw e;
+      });
+      await mounted;
+      const kept: string[] = [];
+      for (const root of [...new Set(roots)].sort()) {
+        if (bound.some((b) => inside(root, b))) continue;
+        let empty: boolean;
+        try {
+          const st = await agent.fs.stat(root);
+          empty = st.type === "dir" && (await agent.fs.readdir(root)).length === 0;
+        } catch (e) {
+          if ((e as WebPodError).code !== "ENOENT") throw e;
+          empty = true;
+        }
+        if (!empty) {
+          kept.push(root);
+          continue;
+        }
+        // (the agent makes the directory in the guest's root file system)
+        await agent.mount(`${TREES_MOUNT}${root === "/" ? "" : root}`, root, "bind");
+        bound.push(root);
+      }
+      return { kept };
+    },
+  };
+}
+
+/**
+ * A guest resumed from a memory snapshot may have the trees' share mounted (and bound) on the snapshot's 9P session,
+ * whose fids this FS Worker does not know: every mount of it goes (lazily, the innermost first), and is made again
+ * when the trees are added.
+ */
+async function detachTrees(agent: AgentBackend, id: string): Promise<void> {
+  const bb = "/.webpod/bin/busybox";
+  const script = `b=${bb}; $b awk -v id="$1" '$1 == id { print $2 }' /proc/mounts | $b sort -r | while read -r m; do $b umount -l "$m"; done`;
+  const p = agent.spawn({ command: bb, args: ["sh", "-c", script, "sh", id], cwd: "/", user: "0:0" });
+  void p.stdout.cancel().catch(() => {});
+  void p.stderr.cancel().catch(() => {});
+  await p.exit.catch(() => {});
+}
+
 /** Lazily unmounts `mountPoint` in the guest; false when nothing was mounted there. */
 async function detachMount(agent: AgentBackend, mountPoint: string): Promise<boolean> {
   const p = agent.spawn({ command: "umount", args: ["-l", mountPoint], cwd: "/", user: "0:0" });
@@ -282,7 +350,7 @@ async function qmpUntil(host: PodHost, command: string, done: (r: { status?: str
   const cancel = visibleTimeout(timeoutMs, (hidden, busy) => (expired = hiddenNote(hidden, busy)));
   try {
     for (;;) {
-      const r = await host.qmp!.execute<{ status?: string }>(command);
+      const r = await host.qmp!.execute<{ status?: string }>(command, undefined, timeoutMs);
       if (done(r)) return r;
       if (r.status === "failed") throw new WebPodError("EIO", `${command}: ${JSON.stringify(r)}`);
       if (expired !== undefined) throw new WebPodError("EIO", `${command} timed out (${r.status})${expired}`);
@@ -319,6 +387,16 @@ function withLastStep(e: unknown, host: PodHost): unknown {
   return e instanceof WebPodError ? new WebPodError(e.code, `${e.message.slice(e.code.length + 2)}${lastStep(host.timeline)}`) : e;
 }
 
+/**
+ * A boot's error once its engine has ended (what waited on it saw only its channels close): why it ended, a resumed
+ * guest's RAM that did not all come in (`ramFailed`, the FS Worker's why) or the engine's own error; else `e`.
+ */
+async function bootError(e: unknown, host: PodHost, ramFailed: string | undefined): Promise<unknown> {
+  const exit = ramFailed === undefined ? await Promise.race([host.exited, undefined]) : undefined;
+  const why = ramFailed ?? (exit?.reason === "error" ? exit.message : undefined);
+  return why ? new WebPodError("ENGINE_UNAVAILABLE", why) : e;
+}
+
 /** Options of one boot: EngineOptions plus what a boot snapshot fixes. */
 type BootEngineOptions = EngineOptions & { kernelCmdline?: string };
 
@@ -330,6 +408,14 @@ interface PublishedBoot {
   kernelCmdline?: string;
   /** The host shares in its device table (9p devices besides webpod-ws). */
   hostShares?: string[];
+  /**
+   * Taken at the initramfs' hold, before the data disk (boot.json `point` "pre-root"): a pod with a data disk of its
+   * own resumes it too, and keeps its disk. Else taken with the guest up, its data disk mounted: only a pod's first boot
+   * resumes it, with the snapshot's disk.
+   */
+  preRoot: boolean;
+  /** Its data disk's size (boot.json `data.size`): a pre-root snapshot resumes only with a data disk of this size. */
+  dataBytes?: number;
 }
 
 /** The machine a published boot snapshot was taken on (its boot.json `boot` message). */
@@ -338,9 +424,11 @@ async function loadPublishedBoot(url: string, onLog?: (level: string, text: stri
     const res = await fetch(`${url}boot.json`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const key = await res.text();
-    const boot = (JSON.parse(key) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string; devices?: { class?: string; id?: string }[] } }).boot ?? {};
+    const json = JSON.parse(key) as { point?: string; data?: { size?: number }; boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string; devices?: { class?: string; id?: string }[] } };
+    const boot = json.boot ?? {};
     const hostShares = Array.isArray(boot.devices) ? boot.devices.filter((d) => d?.class === "9p" && d.id !== "webpod-ws").map((d) => String(d.id)) : undefined;
-    return { key: `${url}\n${key}`, memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline, ...(hostShares ? { hostShares } : {}) };
+    const dataBytes = typeof json.data?.size === "number" ? json.data.size : undefined;
+    return { key: `${url}\n${key}`, memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline, ...(hostShares ? { hostShares } : {}), preRoot: json.point === "pre-root", ...(dataBytes !== undefined ? { dataBytes } : {}) };
   } catch (e) {
     onLog?.("warn", `boot snapshot ${url}: ${(e as Error).message}; booting without it`);
     return undefined;
@@ -388,6 +476,8 @@ export interface StagedEngineBackend extends Omit<EngineBackend, "bootedFrom" | 
   onGuest(listener: () => unknown): () => void;
   /** The pod CA certificate of the net Worker, before the guest has it installed ("" without one). */
   readonly podCa: Promise<string>;
+  /** The host stage: the net Worker started (resolved already unless the boot asked for the workspace first). */
+  readonly hostStage: Promise<void>;
   /** How the guest booted; null until it is up. */
   readonly bootedFrom: "cold" | "snapshot" | null;
 }
@@ -408,10 +498,11 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
 const EARLY_CHANGES = 10000;
 
 /**
- * The devices stage, then the engine stage in the background (docs/design/staged-boot.md): resolves once the FS
- * Worker, the net Worker and the workspace serve, with a backend whose guest parts arrive at `guest`.
+ * The workspace and host stages, then the engine stage in the background (docs/design/staged-boot.md): resolves once
+ * the FS Worker, the net Worker and the workspace serve (`workspaceFirst`: once the FS Worker and the workspace do,
+ * the net Worker's start at `hostStage`), with a backend whose guest parts arrive at `guest`.
  */
-export async function startEngineBackend(config: PodConfig, engineOptions: EngineOptions): Promise<StagedEngineBackend> {
+export async function startEngineBackend(config: PodConfig, engineOptions: EngineOptions, stages: { workspaceFirst?: boolean } = {}): Promise<StagedEngineBackend> {
   let options: BootEngineOptions = engineOptions;
   if (options.bootSnapshotResume !== undefined && options.bootSnapshotResume !== "first" && options.bootSnapshotResume !== "always") {
     throw new WebPodError("EINVAL", `engine.bootSnapshotResume: "first" or "always", not ${String(options.bootSnapshotResume)}`);
@@ -430,9 +521,13 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   // The FS Worker opens its volumes while boot.json loads; the engine waits for it (its machine).
   const opening = typeof options.fs === "function" ? options.fs() : undefined;
   opening?.catch(() => {}); // reported below
-  // The net Worker's stack starts meanwhile too (host sockets, the CA): the pod's from now on.
-  const netStarted = options.net?.start?.(noGuest ? { guest: false } : undefined);
+  // The net Worker's stack starts meanwhile too (host sockets, the CA): the pod's from now on. With the workspace first,
+  // once the FS Worker is open: their downloads would share the network, and the workspace come no earlier.
+  let startNet: (() => void) | undefined;
+  const net = options.net;
+  const netStarted = net?.start ? new Promise<void>((resolve, reject) => (startNet = () => net.start!(noGuest ? { guest: false } : undefined).then(resolve, reject))) : undefined;
   netStarted?.catch(() => {}); // reported below
+  if (!stages.workspaceFirst) startNet?.();
   const chosen = bootUrls.length ? await chooseBootSnapshot(bootUrls, config, options.onLog) : undefined;
   const bootUrl = chosen?.url;
   const published = chosen?.boot;
@@ -443,18 +538,20 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     if (options.cmdline === undefined && published.kernelCmdline !== undefined) options = { ...options, kernelCmdline: published.kernelCmdline };
   }
   const tbSize = options.tbSize ?? (constrainedDevice() ? 128 : 256);
-  const prepare = (): Promise<PreparedEngine> | undefined => {
+  // `later`: the boot may resume (a boot snapshot was chosen, or a memory snapshot given), so the engine may leave the
+  // guest package to its boot message (an incoming boot needs only its ROMs); a cold boot's engine fetches it at once.
+  const prepare = (later = false): Promise<PreparedEngine> | undefined => {
     if (options.prepare === false || noGuest) return undefined;
-    const p = PodHost.prepare({ manifestUrl: options.manifestUrl!, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest });
+    const p = PodHost.prepare({ manifestUrl: options.manifestUrl!, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest, ...(later ? { guest: "later" as const } : {}) });
     p.catch(() => {}); // reported by the boot that awaits it
     return p;
   };
   // The engine starts while the FS Worker opens (or restores) its volumes.
-  const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
+  const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare(!!published || !!options.snapshot);
   let fs: FsWorkerAttachment | undefined;
   try {
     fs = typeof options.fs === "function" ? await opening : options.fs;
-    await netStarted;
+    if (!stages.workspaceFirst) await netStarted;
   } catch (e) {
     void prepared?.then((p) => p.terminate(), () => {});
     void opening?.then((a) => a.release?.() ?? a.worker.stop(), () => {});
@@ -466,20 +563,34 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   // A pod that resumes on every boot takes the snapshot's data disk again: what is on it now goes.
   const always = options.bootSnapshotResume === "always" && !!published && !!fs && !fs.dataFresh;
   const local = always ? fs!.shares.filter((s) => !s.host).flatMap((s) => (s.localPaths ?? []).map((p) => `${s.mountPoint}/${p}`)) : [];
-  if (local.length) options.onLog?.("warn", `bootSnapshotResume "always" needs a workspace without localPaths (${local.join(", ")} live on the data disk): booting cold`);
-  const resume = !!fs?.dataFresh || (always && local.length === 0);
-  if (always && resume) options.onLog?.("info", "boot snapshot: resuming it again (bootSnapshotResume \"always\"): the data disk becomes the snapshot's");
+  const again = always && local.length === 0;
+  // A snapshot taken before the data disk (pre-root) resumes with the pod's own disk too, which it keeps.
+  const ownDisk = !!published?.preRoot && !!fs && !fs.dataFresh && !again;
+  if (local.length) options.onLog?.("warn", `bootSnapshotResume "always" needs a workspace without localPaths (${local.join(", ")} live on the data disk): ${ownDisk ? "resuming the boot snapshot with the data disk as it is" : "booting cold"}`);
+  let resume = !!fs?.dataFresh || again || ownDisk;
+  if (again) options.onLog?.("info", "boot snapshot: resuming it again (bootSnapshotResume \"always\"): the data disk becomes the snapshot's");
+  // A pre-root snapshot's guest knows its data disk's size (not what is on it): a disk of another size boots cold.
+  const dataDisk = fs?.blocks.find((b) => b.serial === "webpod-data");
+  if (resume && published?.preRoot && published.dataBytes !== undefined && dataDisk && dataDisk.sizeBytes !== published.dataBytes) {
+    options.onLog?.("warn", `boot snapshot: the pod's data disk has ${dataDisk.sizeBytes} bytes, the snapshot's ${published.dataBytes} (webpod-build snapshot --data): booting cold`);
+    mark("boot snapshot: another data disk size, cold boot");
+    resume = false;
+  }
   if (published?.hostShares && resume) {
     // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
-    const served = fs!.hostShares.map((h) => h.id);
+    const served = fs!.shares.filter((s) => s.host || s.trees).map((s) => s.id);
     const missing = published.hostShares.filter((id) => !served.includes(id));
     const extra = served.filter((id) => !published.hostShares!.includes(id));
     if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
     if (extra.length) options.onLog?.("warn", `the FS Worker serves host shares ${extra.join(", ")} that this image's boot snapshot does not have (webpod-build build --share): the pod boots cold`);
   }
 
+  // The image's boot snapshot is fetched for the pod's next boot once this one is up, cold (below).
+  let fetchLater = false;
   // The guest's parts, once it is up.
   let agent: AgentBackend | null = null;
+  /** The read-only trees in the guest (hostTrees), for this agent's guest. */
+  let trees: { agent: AgentBackend; trees: HostGuestTrees } | null = null;
   let guestState: GuestState = noGuest ? "none" : "booting";
   let disposed = false;
   let engine: PodHost | null = null;
@@ -532,6 +643,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
         if (earlyChanges && earlyChanges.length + events.length <= EARLY_CHANGES) earlyChanges.push(...events);
         else earlyChanges = null;
       },
+      unwatched: () => agent?.unwatched?.() ?? false,
     });
     mounts[workspace] = workspaceFs as PodFs;
   }
@@ -547,6 +659,15 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   }
   const podFs = createFsRouter(noGuest ? noGuestRoot(Object.keys(mounts)) : deferredFs(() => withGuest().then((a) => a.fs)), mounts);
   const hostShares = options.hostShares === true ? (fs?.hostShares ?? []) : [];
+  mark("workspace ready");
+  // The host stage: the net Worker's (at once, unless the workspace came first).
+  if (stages.workspaceFirst) startNet?.();
+  const hostStage = (async () => {
+    await netStarted;
+    mark("host ready");
+  })();
+  hostStage.catch(() => {});
+  if (!stages.workspaceFirst) await hostStage;
   const podCa = (async () => ((await options.net?.caCertificate?.()) || ""))();
   podCa.catch(() => {});
 
@@ -574,45 +695,67 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     void channel.readable.pipeTo(consoleOut.writable, { preventClose: true, preventAbort: true, preventCancel: true }).catch(() => {});
   };
 
-  mark("host ready");
-
   // The engine stage, in the background (none in a host-only pod).
   const engineStage = (async (): Promise<GuestUp> => {
     if (noGuest) throw new WebPodError("UNSUPPORTED", NO_GUEST);
-    const devices: StageDevices = { fs, mounts: {}, workspaceFs, onEngine, timeline, isDisposed: () => disposed };
+    // The engine's download, which a boot snapshot's import (at a lower priority) may wait behind.
+    const engineDownloads = new Set<() => void>();
+    const devices: StageDevices = { fs, mounts: {}, workspaceFs, onEngine, onEngineDownload: () => engineDownloads.forEach((l) => l()), timeline, isDisposed: () => disposed };
     // The site's storage did not answer the FS Worker, which went on in memory: no snapshots there.
     const stalled = fs?.ephemeral?.data === "stalled" || fs?.ephemeral?.workspace === "stalled";
     if (published && bootUrl && resume && stalled) options.onLog?.("warn", "boot snapshot: the site's storage did not answer; booting cold");
     else if (published && bootUrl && resume && fs) {
       const bootFs = fs;
-      // Imported while the engine starts (it takes longer); the devices attach once it is done.
-      const imported = (async () => {
-        // Complete in the pod's store already (a later boot, bootSnapshotResume "always"): no import, which would read
-        // its whole RAM back before the devices attach; prefetch-memory reads it while they do.
-        if (!fs?.dataFresh && (await bootSnapshotReady(bootFs, published.key))) mark("boot snapshot in the store");
-        else {
-          // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s).
-          const r = await bootFs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT, key: published.key }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000 });
-          options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
-          mark("boot snapshot imported");
+      // Complete in the pod's store already (a later boot): no import, which would read its whole RAM back before the
+      // devices attach; prefetch-memory reads it while they do.
+      const inStore = !fs.dataFresh && (await bootSnapshotReady(bootFs, published.key));
+      if (ownDisk && !inStore) {
+        // A later boot resumes the snapshot only from the pod's store: its import would download it all (28 MB for
+        // node-fast, about 25 s at 10 Mbit/s) where a cold boot reads the image the pod has cached (about 6 s). It
+        // boots cold, and fetches the snapshot for the next boot.
+        options.onLog?.("info", `boot snapshot ${bootUrl}: not in this pod's store yet; cold boot, and the snapshot fetched for the next one`);
+        mark("boot snapshot not in the store, cold boot");
+        fetchLater = true;
+      } else {
+        // Imported while the engine starts (it takes longer); the devices attach once it is done.
+        const imported = (async () => {
+          if (inStore) mark("boot snapshot in the store");
+          else {
+            // An engine that runs a resumed guest as its RAM comes in: the RAM left for then (an image whose pack has
+            // what a resume touches first; restore-memory's lazyOffset).
+            const lazy = (await prepared?.catch(() => undefined))?.manifest.features?.includes("lazy-ram") === true;
+            // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s),
+            // nor does the engine's, which its ranges (low priority) wait behind: at 2 Mbit/s, the data disk's and the
+            // device state's got nothing for more than 30 s of the engine's 8 MB when the RAM was left for later.
+            const downloads = { onDownload: (l: () => void) => (engineDownloads.add(l), () => engineDownloads.delete(l)) };
+            const r = await bootFs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT, key: published.key, ...(lazy ? { lazy: true } : {}) }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000, downloads });
+            options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
+            mark("boot snapshot imported");
+          }
+          // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach; a pod's own
+          // stays (a pre-root snapshot's guest mounts it after the resume).
+          if (ownDisk) return;
+          await bootFs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
+          mark("data disk restored");
+        })();
+        imported.catch(() => {}); // fails the boot that waits for it
+        try {
+          // One taken with the guest up was taken while its DHCP client was still asking (no DHCP server natively): it
+          // retries by itself within a second or so.
+          return await bootEngine(config, options, devices, BOOT_SNAPSHOT, prepared, tbSize, imported, published.preRoot);
+        } catch (e) {
+          if (disposed) throw e;
+          const why = (e as Error).message;
+          options.onLog?.("warn", `boot snapshot not resumed (${why}); cold boot`);
+          mark(`boot snapshot not resumed (${why}), cold boot`);
+          // Fetched again for the next boot (a pre-root snapshot resumes then), unless it does not match this machine.
+          fetchLater = published.preRoot && !/does not match this machine/.test(why);
+          void prepared?.then((p) => p.terminate(), () => {});
+          // Not stopped halfway through restoring the data disk: the cold boot gets it whole. The FS Worker is the
+          // pod's (its page and host processes use it): the cold boot attaches its volumes again.
+          await imported.catch(() => {});
+          return bootEngine(config, options, devices, undefined, prepare(), tbSize);
         }
-        // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach.
-        await bootFs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
-        mark("data disk restored");
-      })();
-      imported.catch(() => {}); // fails the boot that waits for it
-      try {
-        // Taken while the guest's DHCP client was still asking (no DHCP server natively): it retries
-        // by itself within a second or so.
-        return await bootEngine(config, options, devices, BOOT_SNAPSHOT, prepared, tbSize, imported);
-      } catch (e) {
-        if (disposed) throw e;
-        options.onLog?.("warn", `boot snapshot not resumed (${(e as Error).message}); cold boot`);
-        void prepared?.then((p) => p.terminate(), () => {});
-        // Not stopped halfway through restoring the data disk: the cold boot gets it whole. The FS Worker is the
-        // pod's (its page and host processes use it): the cold boot attaches its volumes again.
-        await imported.catch(() => {});
-        return bootEngine(config, options, devices, undefined, prepare(), tbSize);
       }
     }
     if (options.snapshot) {
@@ -621,6 +764,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       } catch (e) {
         if (disposed || options.snapshotFallback === false || typeof options.fs !== "function") throw e;
         options.onLog?.("warn", `snapshot ${options.snapshot} not resumed (${(e as Error).message}); cold boot`);
+        mark(`snapshot ${options.snapshot} not resumed (${(e as Error).message}), cold boot`);
         return bootEngine(config, options, devices, undefined, prepare(), tbSize);
       }
     }
@@ -659,6 +803,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       });
       resolveGuest(g.agent);
       mark("guest ready");
+      // A cold boot whose next boot can resume the image's boot snapshot: fetched for it, in the background (the FS
+      // Worker starts once its devices are quiet; its downloads go at low priority). Not for a pod kept in memory.
+      if (fetchLater && g.bootedFrom === "cold" && fs && bootUrl && published && (fs.ephemeral?.data ?? "") === "") fetchForNextBoot(fs, bootUrl, published.key, options, () => disposed);
       await Promise.all([...guestListeners].map(async (l) => l()));
     },
     (e) => {
@@ -686,9 +833,19 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   };
   globalThis.addEventListener?.("pagehide", flush);
   globalThis.document?.addEventListener?.("visibilitychange", onVisibility);
+  // Into the back/forward cache (bfcache.ts): the FS Worker closes the pod's stores now, their locks and handles,
+  // after the host processes ended (late). The engine and the net Worker hold nothing of the pod's another page needs:
+  // they go at the dispose once the page is back.
+  const unhold = holdUntilPageCached({
+    late: true,
+    release: () => {
+      if (fs && !fs.worker.stopNow()) options.onLog?.("warn", "the page went into the back/forward cache: the FS Worker did not close the pod's storage in time, another page of the pod may not boot until this one is gone");
+    },
+  });
   const unlisten = () => {
     globalThis.removeEventListener?.("pagehide", flush);
     globalThis.document?.removeEventListener?.("visibilitychange", onVisibility);
+    unhold();
   };
   const freezePaths = options.freezePaths ?? ["/data"];
   const snapshotFs = fs;
@@ -781,6 +938,14 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     get hostListen() {
       return agent?.hostListen ?? null;
     },
+    get hostUnix() {
+      return agent?.hostUnix ?? null;
+    },
+    get hostTrees() {
+      if (!agent || !fs?.treesShare || !/(^|\s)mount-bind(\s|$)/.test(agent.agent)) return null;
+      if (trees?.agent !== agent) trees = { agent, trees: guestTrees(fs.treesShare, agent) };
+      return trees.trees;
+    },
     get hostMode() {
       return agent?.hostMode ?? null;
     },
@@ -789,6 +954,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     },
     installCa: async (pem) => (await withGuest()).installCa(pem),
     notifyChanges: async (changes) => (agent ? agent.notifyChanges(changes) : false),
+    unwatched: () => agent?.unwatched?.() ?? false,
     // Before the guest there is nothing of it to sync.
     sync: async () => {
       if (agent) await agent.sync();
@@ -843,6 +1009,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       }
     },
     storage: fs?.ephemeral ?? null,
+    podId: fs?.podId ?? null,
     get host() {
       return engineNow();
     },
@@ -851,7 +1018,20 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     get timeline() {
       return timeline.events;
     },
-    net: options.net?.openPort ? { openPort: (port) => options.net!.openPort!(port) } : null,
+    // (before the host stage is done, a connection waits for the net Worker, and fails with what failed it)
+    net: options.net?.openPort
+      ? {
+          openPort: (port) =>
+            void hostStage.then(
+              () => options.net!.openPort!(port),
+              (e) => {
+                port.postMessage({ t: "error", message: String((e as Error)?.message ?? e) });
+                port.close();
+              },
+            ),
+        }
+      : null,
+    hostStage,
     async dispose() {
       if (disposed) return;
       disposed = true;
@@ -893,6 +1073,19 @@ async function bootSnapshotReady(fs: FsWorkerAttachment, key: string): Promise<b
   }
 }
 
+/**
+ * Fetches the image's boot snapshot into the pod's store for its next boot (after a cold boot, in the background): the
+ * FS Worker starts once its devices are quiet, downloads what its store lacks at low priority, stores it as it comes and
+ * keeps it complete (boot-snapshot-ready). One that makes no progress for downloadStallMs, or the pod's end, leaves what
+ * it stored to the next.
+ */
+function fetchForNextBoot(fs: FsWorkerAttachment, url: string, key: string, options: BootEngineOptions, disposed: () => boolean): void {
+  fs.worker.request({ type: "fetch-boot-snapshot", url, name: BOOT_SNAPSHOT, key, background: true }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000 }).then(
+    (r) => options.onLog?.("info", `boot snapshot ${url}: fetched for the next boot (${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB)`),
+    (e) => void (disposed() || options.onLog?.("info", `boot snapshot ${url}: not fetched for the next boot (${(e as Error).message})`)),
+  );
+}
+
 /** What the engine stage takes from the devices stage. */
 interface StageDevices {
   fs: FsWorkerAttachment | undefined;
@@ -901,6 +1094,8 @@ interface StageDevices {
   workspaceFs: Partial<WorkspaceFs> | undefined;
   /** An engine started: its console. */
   onEngine(host: PodHost, console: ByteChannel): void;
+  /** The engine's download made progress. */
+  onEngineDownload?(): void;
   timeline: { t0: number; events: BootEvent[] };
   isDisposed(): boolean;
 }
@@ -1023,7 +1218,7 @@ function deferredFs(get: () => Promise<PodFs>): PodFs {
  * A process that starts once `started` resolves (a guest one, before the guest is up): its pid, output and exit
  * come from it then; what is written to its stdin meanwhile waits; a kill before it started is sent once it has.
  */
-function deferredProcess(started: Promise<BackendProcess>): BackendProcess {
+export function deferredProcess(started: Promise<BackendProcess>): BackendProcess {
   const stdin = new TransformStream<Uint8Array, Uint8Array>();
   const stdout = new TransformStream<Uint8Array, Uint8Array>();
   const stderr = new TransformStream<Uint8Array, Uint8Array>();
@@ -1054,6 +1249,12 @@ function deferredProcess(started: Promise<BackendProcess>): BackendProcess {
   };
 }
 
+/** The go of the initramfs' hold (engines/qemu-wasm/guest/init): the wall clock, and 32 bytes for the guest's RNG. */
+function goLine(): Uint8Array {
+  const entropy = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return new TextEncoder().encode(`go ${Date.now()} ${entropy}\n`);
+}
+
 async function bootEngine(
   config: PodConfig,
   options: BootEngineOptions,
@@ -1063,6 +1264,8 @@ async function bootEngine(
   tbSize: number,
   /** A boot snapshot being imported (and restored): the devices attach once it is. */
   imported?: Promise<void>,
+  /** The snapshot was taken at the initramfs' hold (boot.json `point` "pre-root"): its go once it resumes. */
+  preRoot = false,
 ): Promise<GuestUp> {
   const fsAttachment = devices.fs;
   let extraBlocks: BlockAttachment[];
@@ -1078,6 +1281,7 @@ async function bootEngine(
   const prefetch = snapshot !== undefined && fsAttachment ? (imported ? imported.then(prefetchMemory) : prefetchMemory()) : undefined;
   prefetch?.catch(() => {}); // an FS Worker without it (or a missing snapshot) fails restore-memory instead
   const stall = storageStall(fsAttachment);
+  const blocks = [...(fsAttachment?.blocks ?? []), ...extraBlocks];
   const prepared = preparing ? await preparing : undefined;
   if (devices.isDisposed()) {
     prepared?.terminate();
@@ -1093,13 +1297,15 @@ async function bootEngine(
     cmdline: options.cmdline,
     kernelCmdline: options.kernelCmdline,
     net: options.net,
-    blocks: [...(fsAttachment?.blocks ?? []), ...extraBlocks],
+    blocks,
     shares: fsAttachment?.shares,
     createWorker: options.createWorker,
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
     downloadStallMs: options.downloadStallMs,
+    downloads: fsAttachment?.worker,
+    onDownload: devices.onEngineDownload,
     tbSize,
     constrained: constrainedDevice(),
     pumps: options.pumps,
@@ -1116,6 +1322,13 @@ async function bootEngine(
     await host.stop();
     throw new WebPodError("DISPOSED", "pod has been disposed");
   }
+  // The initramfs' hold before the data disk waits for the host's go (engines whose manifest's features have hold):
+  // the wall clock, and entropy for the kernel's RNG (a boot snapshot's RAM is every pod's). A snapshot taken there
+  // holds once it resumes; a cold boot once pre-root is on the console (its agent port open: the engine passes nothing
+  // before).
+  let onHold: (() => void) | undefined;
+  const holds = snapshot === undefined ? host.manifest.features?.includes("hold") === true && blocks.some((b) => b.serial === "webpod-root") : preRoot;
+  const held = !holds ? undefined : snapshot !== undefined ? Promise.resolve() : new Promise<void>((resolve) => (onHold = resolve));
   // Watch the console from the first byte: boot milestones (first output, "webpod: ..." lines from
   // the initramfs) until the agent says hello, and onConsole for as long as it is set.
   const [mine, theirs] = host.console.readable.tee();
@@ -1144,12 +1357,21 @@ async function bootEngine(
         const text = line.slice(0, nl).replace(/\r$/, "").trim();
         line = line.slice(nl + 1);
         if (/^(webpod:|\[\s*\d+\.\d+\])/.test(text)) host.mark(`console: ${text.slice(0, 120)}`);
+        if (onHold && /^webpod: t=\S+ pre-root$/.test(text)) {
+          onHold();
+          onHold = undefined;
+        }
       }
       if (line.length > 4096) line = line.slice(-4096);
     }
   })().catch(() => {});
   // The FS Worker restored the guest's 9P session with the snapshot: its mounts stay valid.
   let workspaceSession = false;
+  // A resumed guest's RAM that cannot all come in (lazy-ram) ends its engine: until this boot is done that is the
+  // boot's error (the engine stage then boots cold: nothing of the pod's ran in the guest yet), after it the pod's.
+  let ramFailed: string | undefined;
+  let offLazyRam: (() => void) | undefined;
+  let booted = false;
   if (snapshot !== undefined) {
     void prefetch?.then((m) => host.mark(`ram prefetched (${Math.round(Number(m.bytes ?? 0) / 1e6)} MB)`), () => {});
     try {
@@ -1160,25 +1382,44 @@ async function bootEngine(
       const [ram] = blocks;
       const meta = await binding(host);
       const restored = await fsAttachment.worker.request(
-        { type: "restore-memory", name: snapshot, ...fsAttachment.worker.engineMemory(host.memory), ramOffset: ram.offset, ramSize: ram.size, meta, fresh: true },
+        { type: "restore-memory", name: snapshot, ...fsAttachment.worker.engineMemory(host.memory), ramOffset: ram.offset, ramSize: ram.size, meta, fresh: true, ...(ram.lazy ? { lazyOffset: ram.lazy } : {}) },
         (m) => m.type === "memory-restored" && m.name === snapshot,
       );
-      host.mark("ram restored");
+      const lazy = restored.lazy as { missing: number; bytes?: number } | undefined;
+      if (lazy && lazy.missing > 0) {
+        // The guest runs as the rest of its RAM comes in; if it cannot all come in, its engine ends saying why.
+        host.mark(`ram restored (lazily: ${lazy.missing} chunks, ${Math.round(Number(lazy.bytes ?? 0) / 1e5) / 10} MB to load)`);
+        offLazyRam = fsAttachment.onLazyRam?.((m) => {
+          if (m.name !== snapshot) return;
+          offLazyRam?.();
+          if (m.type === "ram-loaded") host.mark(`ram loaded (${Math.round(Number(m.ms ?? 0))} ms, ${Number(m.waits ?? 0)} waits, ${Math.round(Number(m.waitMs ?? 0) / 100) / 10} s waited)`);
+          else {
+            // (during the boot, the boot's error says it)
+            if (booted) options.onLog?.("warn", String(m.message));
+            else ramFailed = String(m.message);
+            host.fail(String(m.message));
+          }
+        });
+      } else host.mark("ram restored");
       workspaceSession = restored.workspaceSession === true;
       await host.engineFs("write", STATE_FILE, new Uint8Array(restored.deviceState as Uint8Array));
       host.mark("device state written");
       await host.qmp.execute("migrate-set-capabilities", { capabilities: [{ capability: "x-ignore-shared", state: true }] });
       await host.qmp.execute("migrate-incoming", { uri: `file:${STATE_FILE}` });
       host.mark("migrate-incoming");
+      // A lazy restore's device state loads as the RAM it touches comes in: until that RAM's own wait gives up (30 s
+      // without progress), which ends the engine saying so.
       await qmpUntil(host, "query-status", (r) => {
         if (r.status === "paused" || r.status === "postmigrate") void host.qmp!.execute("cont").catch(() => {});
         return r.status === "running";
-      });
+      }, lazy && lazy.missing > 0 ? 60000 : undefined);
       host.mark("resumed");
     } catch (e) {
       stall.off();
+      offLazyRam?.();
+      const failed = await bootError(e, host, ramFailed);
       await host.stop();
-      throw e;
+      throw failed;
     }
   }
   let agent: AgentBackend | undefined;
@@ -1194,7 +1435,8 @@ async function bootEngine(
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
       // A cold boot reads the image as it goes: on a slow network its downloads take longer.
       helloDownloads: fsAttachment ? { stallMs: options.downloadStallMs ?? 30000, worker: fsAttachment.worker } : undefined,
-      resume: snapshot !== undefined,
+      resume: snapshot !== undefined && !preRoot,
+      preface: held?.then(goLine),
       // A guest process starts once the page's changes to the workspace are replayed in the guest.
       beforeSpawn: () => workspaceFs?.settle?.(),
       onLog: options.onLog ? (level, text) => options.onLog!(level, `webpod-agent: ${text}`) : undefined,
@@ -1230,7 +1472,8 @@ async function bootEngine(
     caInstalled = ca ? ca.then(() => {}) : null;
     caInstalled?.catch(() => {});
   } catch (e) {
-    const failed = withLastStep(e, host);
+    offLazyRam?.();
+    const failed = withLastStep(await bootError(e, host, ramFailed), host);
     await host.stop();
     throw failed;
   } finally {
@@ -1238,5 +1481,6 @@ async function bootEngine(
     stall.off();
   }
   host.mark("agent hello");
+  booted = true;
   return { host, agent: agent!, bootedFrom: snapshot !== undefined ? "snapshot" : "cold", caSettled, caInstalled, workspaceSession };
 }

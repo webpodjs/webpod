@@ -48,7 +48,7 @@ parentPort.on("message", async (msg) => {
   if (msg.type === "boot") {
     if (workerData?.failBoot) return post({ type: "error", message: "mock boot refused" });
     const { devices } = msg;
-    if (preparedWith) post({ type: "log", level: "info", text: `mock engine prepared: memory=${preparedWith.memory} tbSize=${preparedWith.tbSize} assets=${Object.keys(preparedWith.assets ?? {}).length}` });
+    if (preparedWith) post({ type: "log", level: "info", text: `mock engine prepared: memory=${preparedWith.memory} tbSize=${preparedWith.tbSize} assets=${Object.keys(preparedWith.assets ?? {}).length}${preparedWith.guest ? ` guest=${preparedWith.guest}` : ""}` });
     post({ type: "log", level: "info", text: `mock engine: ${devices.map((d) => `${d.class}:${d.id}`).join(",")} memory=${msg.memory} cpus=${msg.cpus} tbSize=${msg.tbSize}${msg.constrained ? " constrained" : ""} cmdline=${msg.kernelCmdline}` });
     // Rings live in the engine's own memory, 64-byte aligned, behind some "guest RAM".
     let off = 4096;
@@ -60,7 +60,8 @@ parentPort.on("message", async (msg) => {
       return { ...d, toEngine, fromEngine };
     });
     // "Guest RAM" after the rings; a fresh boot writes a recognisable pattern into it.
-    ram = { id: "pc.ram", offset: off, size: RAM_SIZE };
+    // workerData.lazyRam: the RAM's lazy restore state (its offset: the mock keeps none)
+    ram = { id: "pc.ram", offset: off, size: RAM_SIZE, ...(workerData?.lazyRam ? { lazy: 64 } : {}) };
     off += RAM_SIZE;
     const statsOffset = off;
     off += 144;
@@ -79,23 +80,39 @@ parentPort.on("message", async (msg) => {
     if (workerData?.lateRam) setTimeout(() => post({ type: "ram", ram: [ram] }), 30);
     if (workerData?.channelsMs) await new Promise((r) => setTimeout(r, workerData.channelsMs));
     post({ type: "channels", memory, skipped, ram: workerData?.lateRam ? [] : [ram], devices: layout.filter((d) => !skip.has(d.class)).map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
+    let consoleTx;
     for (const d of layout) {
       if (skip.has(d.class)) continue;
       const rx = new RingConsumer(memory, d.toEngine);
       const tx = new RingProducer(memory, d.fromEngine);
       if (d.class === "console") {
+        consoleTx = tx;
         await push(tx, new TextEncoder().encode("mock engine booted\r\nwebpod: init ready after 0.01s\r\n"));
         pump(rx, (m) => push(tx, m));
       } else if (d.class === "qmp") {
         serveQmp(rx, tx);
       } else if (d.class === "agent") {
         if (d.name !== "org.webpod.agent") return post({ type: "error", message: "bad agent port name" });
-        agentProc = spawn(workerData.agentBin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
-        agentProc.stdout.on("data", (b) => {
-          agentProc.stdout.pause();
-          push(tx, new Uint8Array(b.buffer, b.byteOffset, b.length)).then(() => agentProc.stdout.resume());
-        });
-        pump(rx, (m) => new Promise((r) => (agentProc.stdin.write(m) ? r() : agentProc.stdin.once("drain", r))));
+        const startAgent = () => {
+          agentProc = spawn(workerData.agentBin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
+          agentProc.stdout.on("data", (b) => {
+            agentProc.stdout.pause();
+            push(tx, new Uint8Array(b.buffer, b.byteOffset, b.length)).then(() => agentProc.stdout.resume());
+          });
+        };
+        const toAgent = (m) => new Promise((r) => (agentProc.stdin.write(m) ? r() : agentProc.stdin.once("drain", r)));
+        if (workerData?.hold) holdForGo(msg.incoming === true, rx, consoleTx, startAgent, toAgent);
+        else if (msg.incoming && workerData?.agentMs) {
+          // workerData.agentMs: a resumed guest's agent starts that late (its RAM not in yet).
+          setTimeout(() => {
+            if (stopped) return;
+            startAgent();
+            pump(rx, toAgent);
+          }, workerData.agentMs);
+        } else {
+          startAgent();
+          pump(rx, toAgent);
+        }
       } else if (d.class === "net") {
         pump(rx, (frame) => push(tx, frame));
       } else if (d.class === "9p") {
@@ -131,6 +148,9 @@ parentPort.on("message", async (msg) => {
       }
     }
     post({ type: "started" });
+    // workerData.ramFatalMs: a resumed guest's RAM chunk that did not come in ends the engine that long after the boot
+    // message, as QEMU-Wasm's (src/system/webpod-ram.c).
+    if (msg.incoming && workerData?.ramFatalMs) setTimeout(() => post({ type: "error", message: "qemu: guest RAM chunk 3 was not loaded within 30 s" }), workerData.ramFatalMs);
   } else if (msg.type === "fs") {
     try {
       if (msg.op === "read") {
@@ -153,6 +173,52 @@ parentPort.on("message", async (msg) => {
     post({ type: "exit", code: 0 });
   }
 });
+
+/**
+ * workerData.hold: the agent's port as the initramfs' hold has it (engines/qemu-wasm/guest/init): a cold boot says
+ * pre-root on the console, then a line from the host lets it go on (a resumed one holds already); the agent starts
+ * after it. workerData.holdMs: a cold boot's hold gives up after it (the agent then gets what comes later).
+ */
+function holdForGo(resumed, rx, consoleTx, startAgent, toAgent) {
+  let holding = resumed;
+  let started = false;
+  let buf = new Uint8Array(0);
+  const go = () => {
+    started = true;
+    startAgent();
+  };
+  if (!resumed) {
+    setTimeout(async () => {
+      holding = true;
+      await push(consoleTx, new TextEncoder().encode("webpod: t=0.10 pre-root\r\n"));
+      if (workerData.holdMs === undefined) return;
+      const giveUp = () => {
+        if (started) return;
+        post({ type: "log", level: "info", text: "mock engine: hold gave up" });
+        go();
+        if (buf.length) toAgent(buf);
+      };
+      if (workerData.holdMs === 0) giveUp();
+      else setTimeout(giveUp, workerData.holdMs);
+    }, 20);
+  }
+  pump(rx, async (m) => {
+    if (started) return toAgent(m);
+    if (!holding) post({ type: "log", level: "info", text: "mock engine: agent port written before the hold" });
+    const joined = new Uint8Array(buf.length + m.length);
+    joined.set(buf);
+    joined.set(m, buf.length);
+    buf = joined;
+    const nl = buf.indexOf(10);
+    if (nl < 0) return;
+    const line = new TextDecoder().decode(buf.subarray(0, nl));
+    const [word, ms, entropy] = line.split(" ");
+    const what = word === "go" ? `go clock=${Math.abs(Number(ms) - Date.now()) < 60000 ? "now" : ms} entropy=${/^[0-9a-f]+$/.test(entropy ?? "") ? entropy.length : "none"}` : `got ${JSON.stringify(line)}`;
+    post({ type: "log", level: "info", text: `mock engine: hold ${what}` });
+    go();
+    if (nl + 1 < buf.length) await toAgent(buf.subarray(nl + 1));
+  });
+}
 
 // Minimal QMP: greeting, capabilities, stop/cont, x-ignore-shared migrate to/from the engine FS.
 function serveQmp(rx, tx) {

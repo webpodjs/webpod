@@ -130,9 +130,10 @@ export class DeviceWorker {
   /**
    * Posts `message` and resolves with the first reply `match` accepts. With `downloadStallMs` the request is a
    * download (a boot snapshot's import): it fails only once the Worker's downloads made no progress for that
-   * long, instead of after the Worker's timeoutMs.
+   * long, instead of after the Worker's timeoutMs, nor did `downloads` (others on the same network, which it may wait
+   * behind: the engine's).
    */
-  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = [], options: { downloadStallMs?: number } = {}): Promise<Reply> {
+  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = [], options: { downloadStallMs?: number; downloads?: { onDownload(listener: () => void): () => void } } = {}): Promise<Reply> {
     if (this.#error) return Promise.reject(this.#error);
     return new Promise<Reply>((resolve, reject) => {
       const type = (message as Reply).type;
@@ -146,12 +147,14 @@ export class DeviceWorker {
         });
       } else {
         const from = this.#downloaded;
+        let unsubscribe = () => {};
         const watch = progressTimeout(stallMs, stallMs, (hidden, busy) => {
           unsubscribe();
           this.#waiters.delete(waiter);
           reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: ${type}: its download made no progress for ${Math.round(stallMs / 1000)} s (${mb(this.#downloaded - from)} MB downloaded)${hiddenNote(hidden, busy)}`));
         });
-        const unsubscribe = this.onDownload(watch.progress);
+        const offs = [this.onDownload(watch.progress), options.downloads?.onDownload(watch.progress)];
+        unsubscribe = () => offs.forEach((off) => off?.());
         cancel = () => {
           watch.cancel();
           unsubscribe();
@@ -183,6 +186,32 @@ export class DeviceWorker {
     return this.#stopping;
   }
 
+  /**
+   * `stop`, at once: the page is going into the back/forward cache, where this Worker would be frozen with what it
+   * has open (iOS Safari keeps it so). It stops leaving undone what can wait (`quick`), saying how far it got on words
+   * this thread spins on (the page's event loop does not run again before it is frozen): its ring waits settled, `ms`
+   * at most, then stopped, `graceMs` more at most. It is terminated then, which lets go of its locks and handles where
+   * it could not get there itself (WebKit does part of a Worker's storage and Web Locks on the page's thread, which
+   * spins), but not before its ring waits are settled: one pending hung iOS 26's `terminate()`. True once terminated.
+   */
+  stopNow(ms = 1000, graceMs = 150): boolean {
+    if (this.#stopping || this.#error) return true;
+    const word = new Int32Array(new SharedArrayBuffer(8));
+    this.post({ type: "stop", quick: true, done: word.buffer });
+    const spin = (i: number, until: number) => {
+      while (Atomics.load(word, i) === 0 && performance.now() < until);
+      return Atomics.load(word, i) !== 0;
+    };
+    if (!spin(0, performance.now() + ms)) return false;
+    spin(1, performance.now() + graceMs);
+    this.#worker.terminate();
+    this.#error = new WebPodError("DISPOSED", `device worker ${this.url} stopped: the page went into the back/forward cache`);
+    this.#stopping = Promise.resolve();
+    for (const w of this.#waiters) w.reject(this.#error);
+    this.#waiters.clear();
+    return true;
+  }
+
   async #stop(graceMs: number): Promise<void> {
     if (!this.#error) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -193,6 +222,10 @@ export class DeviceWorker {
       clearTimeout(timer);
     }
     this.#worker.terminate();
+    // What it had not answered fails now, not at its timeout.
+    this.#error ??= new WebPodError("DISPOSED", `device worker ${this.url} stopped`);
+    for (const w of this.#waiters) w.reject(this.#error);
+    this.#waiters.clear();
   }
 }
 
@@ -486,7 +519,7 @@ const WORKSPACE_SHARE = "webpod-ws";
 
 export type FsVolume =
   | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number; indirect?: boolean; indirectMin?: number }
-  | { class: "9p"; id: string; msize: number; localPaths?: string[]; mountPoint?: string };
+  | { class: "9p"; id: string; msize: number; localPaths?: string[]; mountPoint?: string; trees?: boolean };
 
 /**
  * Why storage is not persistent (from the FS Worker): "" = persistent. Workspace "shared": persistent,
@@ -496,7 +529,23 @@ export type FsVolume =
  */
 export interface FsEphemeral {
   data: "" | "locked" | "memory" | "stalled";
-  workspace: "" | "locked" | "no-opfs" | "shared" | "stalled";
+  workspace: "" | "locked" | "no-opfs" | "shared" | "stalled" | "memory";
+  /** An ephemeral pod (init.ephemeral): nothing of it is kept in the origin's storage. */
+  pod?: true;
+  /**
+   * Every store of the pod this tab opened from the origin's storage was new (its data disk never written, its workspace
+   * without a log): the pod's first boot in this origin, or its storage gone since (`lost`). false when one held data or
+   * another tab held it. Unset when none was opened from storage (in memory), and from FS Workers before 0.4.4.
+   */
+  fresh?: boolean;
+  /**
+   * The pod had storage in this origin, and this boot found none (`fresh`): the browser deleted it (Safari's tracking
+   * prevention deletes a cross-site execution origin's storage), or something deleted it without the SDK. The pod
+   * starts empty. When that storage was first seen and when a boot last found it (ms since the epoch), as the app's
+   * page remembers them (its localStorage; docs/design/storage.md, "Storage the browser cleared"). Set on the app's
+   * side of the pod only.
+   */
+  lost?: { since: number; seen: number };
 }
 
 export interface SnapshotInfo {
@@ -521,6 +570,8 @@ export interface FsSnapshots {
 
 export interface FsWorkerAttachment {
   readonly worker: DeviceWorker;
+  /** The pod id its init named (its storage's: `Pod.deleteStorage`), null without one. */
+  readonly podId: string | null;
   readonly snapshots: FsSnapshots;
   readonly blocks: BlockAttachment[];
   readonly shares: ShareAttachment[];
@@ -534,8 +585,19 @@ export interface FsWorkerAttachment {
    * any. What waits for it (the guest's disk, its workspace) waits on.
    */
   onStorageStalled?(listener: (what: string, ms: number, advice: string) => void): () => void;
+  /**
+   * A lazy RAM restore's end (restore-memory's `lazy`): `ram-loaded` with its statistics, or `ram-failed` with why.
+   * Returns the unsubscribe function.
+   */
+  onLazyRam?(listener: (m: { type: "ram-loaded" | "ram-failed"; name: string; message?: string; [k: string]: unknown }) => void): () => void;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
+  /**
+   * The read-only trees' share (`webpod-trees`, an image that declares it; docs/design/agent-protocol.md "Read-only
+   * trees in the guest"): `add` hands the FS Worker a tree for the guest (the SharedArrayBuffer itself), over the
+   * ones before. Null without it.
+   */
+  readonly treesShare: { id: string; msize: number; add(tree: SharedArrayBuffer): Promise<void> } | null;
   /**
    * The host shares (`init.shares`: webpod-home at /root, webpod-tmp at /tmp; e4-integration.md §2.3): their
    * devices are attached whenever the FS Worker serves them, the guest mounts them for `hostExec` only.
@@ -574,6 +636,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   let ephemeral: FsEphemeral | null = null;
   const heldListeners = new Set<() => void>();
   const stallListeners = new Set<(what: string, ms: number, advice: string) => void>();
+  const lazyListeners = new Set<Parameters<NonNullable<FsWorkerAttachment["onLazyRam"]>>[0]>();
   let stalled: [string, number, string] | null = null;
   const worker = new DeviceWorker(url, {
     ...options,
@@ -590,6 +653,9 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       if (m.type === "storage-stalled") {
         stalled = [String(m.what), Number(m.ms), String(m.advice ?? "")];
         for (const l of [...stallListeners]) l(...stalled);
+      }
+      if (m.type === "ram-loaded" || m.type === "ram-failed") {
+        for (const l of [...lazyListeners]) l(m as Parameters<typeof l>[0]);
       }
       options.onMessage?.(m);
     },
@@ -624,8 +690,31 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   const shares: ShareAttachment[] = [];
   const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
   const hostShares: { id: string; mountPoint: string }[] = [];
+  let treesShare: FsWorkerAttachment["treesShare"] = null;
+  let treeReqs = 0;
   for (const v of volumes) {
-    if (v.class === "9p") {
+    if (v.class === "9p" && v.trees === true) {
+      // Its device is the snapshot's; the host-exec controller mounts it in the guest once it has a tree there.
+      shares.push({
+        id: v.id,
+        msize: v.msize,
+        trees: true,
+        async attach({ memory, toEngine, fromEngine }: DeviceRings) {
+          live.add(`9p:${v.id}`);
+          await worker.request({ type: "attach", id: v.id, ...worker.engineMemory(memory), toEngine, fromEngine }, (m) => m.type === "ready" && m.id === v.id);
+        },
+        detach: detachVolume(`9p:${v.id}`),
+      });
+      treesShare = {
+        id: v.id,
+        msize: v.msize,
+        async add(tree) {
+          const req = ++treeReqs;
+          const m = await worker.request({ type: "tree-add", req, share: v.id, tree }, (r) => r.type === "tree-added" && r.req === req);
+          if (typeof m.error === "string") throw new WebPodError("EINVAL", `${v.id}: ${m.error}`);
+        },
+      };
+    } else if (v.class === "9p") {
       const host = v.id !== WORKSPACE_SHARE && v.mountPoint !== undefined;
       if (host) hostShares.push({ id: v.id, mountPoint: v.mountPoint! });
       shares.push({
@@ -658,12 +747,17 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   }
   return {
     worker,
+    podId: typeof init.podId === "string" ? init.podId : null,
     blocks,
     shares,
     ephemeral,
     onWorkspaceHeld(listener) {
       heldListeners.add(listener);
       return () => heldListeners.delete(listener);
+    },
+    onLazyRam(listener) {
+      lazyListeners.add(listener);
+      return () => lazyListeners.delete(listener);
     },
     onStorageStalled(listener) {
       stallListeners.add(listener);
@@ -672,6 +766,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     },
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,
+    treesShare,
     hostShares,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
     ...(reply.sharePorts === true ? { openSharePort: (id: string, port: MessagePort) => worker.post({ type: "fs-port", port, share: id }, [port]) } : {}),
@@ -686,13 +781,16 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       const eventSeq = gen + 4;
       // An Int32 the process sets while nothing on it watches: the FS Worker posts no events messages then.
       const quiet = gen + 8;
-      const memory = new SharedArrayBuffer(gen + 64);
+      // WEBPOD_HOST_STATS: an Int32 the process sets while it profiles, and 8 bytes on the FS Worker's account of the
+      // session's requests meanwhile ([count, ms] by 9P message type: 256 Float64 pairs).
+      const prof = gen + 64;
+      const memory = new SharedArrayBuffer(prof + 8 + 256 * 16);
       initRing(memory, req, HOST_RING);
       initRing(memory, rep, HOST_RING);
       // The session's change events (fs.watch in host processes): one end to the FS Worker, the other to the process.
       const events = new MessageChannel();
       await worker.request(
-        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, ...(groups ? { groups } : {}), events: events.port2, eventSeq, quiet },
+        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, ...(groups ? { groups } : {}), events: events.port2, eventSeq, quiet, prof },
         (m) => m.type === "ready" && m.client === client,
         [events.port2],
       );
@@ -705,6 +803,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         gen,
         eventSeq,
         quiet,
+        prof,
         // This FS Worker's P9Server places the writes of fids opened with O_APPEND at the end itself.
         append: true,
         events: events.port1,

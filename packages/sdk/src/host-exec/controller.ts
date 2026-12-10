@@ -1,9 +1,11 @@
 import { STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
+import { holdUntilPageCached } from "../bfcache.js";
 import { constrainedDevice } from "../features.js";
 import { ProcessOutput } from "../output.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodListen, PodListenChange, PodListens, Signal } from "../types.js";
 import { SIGNAL_NUMBERS } from "../types.js";
+import { fetchGzipShared } from "./gzip.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
@@ -76,6 +78,50 @@ export interface HostGuestPorts {
   connect?(port: number): Promise<{ port: number } | { errno: number }>;
 }
 
+/**
+ * The guest side of host processes' unix sockets (the agent's UnixListen and UnixConnect, docs/design/agent-protocol.md
+ * "Host unix sockets"): a listener's path bound in the guest, a connection to a guest program's socket.
+ */
+export interface HostGuestUnix {
+  /**
+   * Binds `path` (a leading "\0": abstract) in the guest for a process of uid/gid (its socket file 0777 & ~umask, as the
+   * process's bind made it): the guest's connections to it go to onConnection. Or a Linux errno.
+   */
+  listen(path: string, uid: number, gid: number, umask: number, onConnection: (conn: HostUnixConn) => void): Promise<{ req: number } | { errno: number }>;
+  unlisten(req: number): void;
+  /** A host process of uid/gid connects to the guest's socket at `path`: the connection, or a Linux errno. */
+  connect(path: string, uid: number, gid: number): Promise<{ conn: HostUnixConn } | { errno: number }>;
+}
+
+/** What comes from the guest on a HostUnixConn: its bytes, its acks of what was written, its end, its close. */
+export type HostUnixEvent = { type: "data"; data: Uint8Array } | { type: "ack"; bytes: number } | { type: "end" } | { type: "close" };
+
+/** One connection between a host process and a guest program (UnixData, UnixAck, UnixEnd, UnixClose). */
+export interface HostUnixConn {
+  /** Bytes for the guest program, each acknowledged (an "ack" event) once written there. */
+  write(data: Uint8Array): void;
+  /** The host side took `bytes` of the guest's: the agent reads that much more of its socket. */
+  ack(bytes: number): void;
+  /** The host side's shutdown: the other way stays open. */
+  end(): void;
+  /** Closed (or reset) on the host side: nothing more comes either way. */
+  close(): void;
+  /** Events that come before it is set wait for it. A "close" is the last. */
+  onmessage: ((m: HostUnixEvent) => void) | null;
+}
+
+/**
+ * The read-only trees in the guest (an image whose boot snapshot has the `webpod-trees` share;
+ * docs/design/agent-protocol.md "Read-only trees in the guest"): a tree the FS Worker serves there, bound at its roots.
+ */
+export interface HostGuestTrees {
+  /**
+   * Adds `tree` over the ones before, and binds each of `roots` that the guest does not have, or has empty, from the
+   * share: the roots left to the guest's own files.
+   */
+  add(tree: SharedArrayBuffer, roots: string[]): Promise<{ kept: string[] }>;
+}
+
 /** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */
 export interface HostExecOptions {
   /** Host node for `pod.spawn("node" | "npm" | "npx", ...)`. Default false. */
@@ -96,7 +142,9 @@ export interface HostExecOptions {
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
    * fetching and holding its own copy. Default: node-lib.json next to `workerUrl` (if the page cannot
    * fetch it, each Worker tries itself); a URL: that one, and failing to fetch it fails the Workers'
-   * boot; false: each Worker fetches it.
+   * boot; false: each Worker fetches it. Its chunks (node-lib-<name>.json, what few processes compile:
+   * TypeScript's type stripping, the REPL, the test runner) are next to it, fetched by the page when a
+   * process first needs one, or once the page is idle.
    */
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
@@ -185,7 +233,8 @@ export interface HostExecOptions {
 export type HostRunner = "guest" | "host";
 
 export interface HostExecStatus {
-  node: "on" | "off" | "unavailable";
+  /** `"starting"`: the boot's host stage is not done (`waitFor: "workspace"`): processes wait for it. */
+  node: "on" | "off" | "unavailable" | "starting";
   /** Why `node` is "unavailable". */
   reason?: string;
   runners: "node"[];
@@ -258,10 +307,13 @@ export interface HostMemReport {
 
 /** What a Pod drives: the controller itself, or its proxy for a pod in an execution origin. */
 export interface HostExecSide extends PodHostExec {
-  /** Starts `req` as a host process here, or null (the backend runs it: the guest, or the execution origin). */
-  spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null;
-  /** Where the backend will run `req` when `spawn` returned null (default "guest"). */
-  runnerOf?(req: BackendSpawnRequest): HostRunner;
+  /**
+   * Starts `req` as a host process here, or null (the backend runs it: the guest, or the execution origin). Before the
+   * host stage is done (`waitFor: "workspace"`), one that waits for it, its `runner` once routed.
+   */
+  spawn(req: BackendSpawnRequest): BackendProcess | null;
+  /** Where the backend will run `req` when `spawn` returned null (default "guest"; undefined: not known yet). */
+  runnerOf?(req: BackendSpawnRequest): HostRunner | undefined;
   /** The listening ports of the host processes it runs (`pod.net.on("listen")`). */
   readonly listens?: PodListens;
   dispose(): Promise<void>;
@@ -282,6 +334,12 @@ const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm
 const DEFAULT_ENV = { PATH: "/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low", HOME: "/root" };
 /** How long the controller's start waits for its first tool index at most (the pod is handed out with it). */
 const FIRST_INDEX_MS = 2000;
+/** After a process's Worker is gone, what it sent before may still be on its way on a connection's port. */
+const UNIX_GONE_MS = 50;
+/** A process's closed connection with a guest program waits this long at most for the port's last message. */
+const UNIX_CLOSE_MS = 1000;
+/** A unix socket's key as a message says it: an abstract name with "@" (as ss and lsof show it). */
+const sockName = (key: string) => (key.startsWith("\0") ? "@" + key.slice(1) : key);
 const ENOBUFS = -105;
 const ETIMEDOUT = -110;
 const ENOENT = -2;
@@ -348,6 +406,8 @@ export interface HostWorker {
   stop?: Int32Array;
   /** The keys of the wasm Modules it has (its boot's, its starts', its own): _startFields. */
   modules?: Set<string>;
+  /** The files of node-lib.json's chunks it was given (its boot's, its starts'): _startFields. */
+  libChunks?: Set<string>;
   /**
    * Who hands its process's stdin over on demand: a child that
    * inherits that stdin asks there too, a spawnSync one through this.
@@ -371,6 +431,35 @@ export interface HostWorker {
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
   mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
+}
+
+/** A host process's unix listener: its process's identity and umask, and its bind in the guest (`host-unix`). */
+interface UnixListener {
+  readonly rec: HostWorker;
+  readonly req: number;
+  readonly uid: number;
+  readonly gid: number;
+  readonly umask: number;
+  /** The agent's UnixListen request while the path is bound in the guest, else null. */
+  guest: number | null;
+  /** A UnixListen is on its way. */
+  holding: boolean;
+}
+
+/** A connection between a host process and a guest program (`host-unix`). */
+interface UnixBridge {
+  readonly conn: HostUnixConn;
+  /** The controller's end; the process has the other. */
+  readonly port: MessagePort;
+  /** The process's Worker: null while it passes its end to another (a handle sent over IPC), until that one adopts it. */
+  host: HostWorker | null;
+  /** An adoption that came before its pass. */
+  early?: HostWorker;
+  /** The process ended its side (its end came on the port). */
+  ended: boolean;
+  /** The process closed its end before its side ended: the fallback timer. */
+  closing?: ReturnType<typeof setTimeout>;
+  closed: boolean;
 }
 
 /**
@@ -476,6 +565,7 @@ export class HostExecController implements HostExecSide {
   #burstTimer: ReturnType<typeof setTimeout> | null = null;
   #lastTake = -Infinity;
   #chunksAhead = false;
+  #bootFilesFetched = false;
   #chunksTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
@@ -504,7 +594,9 @@ export class HostExecController implements HostExecSide {
   #guestTable: string[] = [];
   #listenReqs = 0;
   /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
-  readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
+  readonly #unixListeners = new Map<string, UnixListener>();
+  /** Connections between a host process and a guest program (`host-unix`), by id. */
+  readonly #unixGuest = new Map<number, UnixBridge>();
   /** (An end is null while a process passes it to another, a handle sent over IPC, until that one adopts it.) */
   readonly #unixConns = new Map<number, [HostWorker | null, HostWorker | null]>();
   /** Ends adopted before their pass came (the two come from different Workers): cid -> the adopting process. */
@@ -519,6 +611,9 @@ export class HostExecController implements HostExecSide {
   #baseLoaded: SharedArrayBuffer[] | null = null;
   /** The trees addTree added, in order, with their roots for the shim (none: treeRoots). */
   readonly #added: { buf: SharedArrayBuffer; roots?: string[] }[] = [];
+  /** The trees handed to the guest (the backend's hostTrees), and the last of those hand-overs (one at a time). */
+  readonly #treesInGuest = new Set<SharedArrayBuffer>();
+  #treesToGuestDone: Promise<void> = Promise.resolve();
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
   /** Whether host processes can start (a Worker booted with its session): null until known. */
@@ -529,6 +624,9 @@ export class HostExecController implements HostExecSide {
   readonly #importedKeys = new Map<string, CryptoKey>();
   /** The asset files the processes asked for (HOST_ASSETS), fetched once for the page. */
   readonly #assets = new Map<string, Promise<Uint8Array>>();
+  /** node-lib.json's chunk files (#loadSources'), and those it has (#libChunk), indexed: handed to every Worker booted or started later. */
+  #libChunkFiles: string[] = [];
+  readonly #libChunks: Record<string, SharedArrayBuffer> = {};
   #disposed = false;
   /** What `enabled` was set to (applied when host processes can start: this tab took the workspace over). */
   #wanted = true;
@@ -568,7 +666,17 @@ export class HostExecController implements HostExecSide {
       Atomics.store(new Int32Array(this.#pids), 0, this.#pidBase);
       Atomics.store(new Int32Array(this.#pids), 1, (crypto.getRandomValues(new Uint32Array(1))[0] | 1) >> 0);
     }
+    // Into the back/forward cache (bfcache.ts): its processes end and its Workers go now, their locks with them (a
+    // SQLite file's, host-lock.js), before the FS Worker closes the pod's storage.
+    this.#unhold = holdUntilPageCached({
+      release: () => {
+        for (const p of this.#stopAll()) void p.then((w) => this.#retire(w), () => {});
+        this.#shim?.close();
+      },
+    });
   }
+
+  readonly #unhold: () => void;
 
   /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */
   static async create(backend: PodBackend, options: HostExecOptions = {}): Promise<HostExecController> {
@@ -663,6 +771,8 @@ export class HostExecController implements HostExecSide {
       if (this.#pids && Atomics.load(new Int32Array(this.#pids), 0) < base) Atomics.store(new Int32Array(this.#pids), 0, base);
     }
     this.#holdListens();
+    for (const [key, l] of this.#unixListeners) if (!l.rec.dead) void this.#unixHold(key, l);
+    void this.#treesToGuest();
     // (the guest's directories of PATH, before the launchers' there: known now)
     void this._indexTools();
     const hostMode = this.#backend.hostMode;
@@ -724,8 +834,10 @@ export class HostExecController implements HostExecSide {
     if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
     // The fallback tables and the pod CA are the guest's: before it is up (a staged boot), host processes start with
     // none and the net Worker's CA, and get them once it is (#onGuest).
-    if (this.#guestBooting()) void this.#loadEarlyCa();
-    else {
+    if (this.#guestBooting()) {
+      this.#prefetchBootFiles();
+      void this.#loadEarlyCa();
+    } else {
       await this._reloadTables();
       this.#watchCa();
     }
@@ -735,11 +847,38 @@ export class HostExecController implements HostExecSide {
     let wait: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([this._indexTools(), new Promise<void>((resolve) => (wait = setTimeout(resolve, FIRST_INDEX_MS)))]);
     clearTimeout(wait);
+    if (!this.#guestBooting()) void this.#treesToGuest();
     const hostMode = this.#backend.hostMode;
     if (hostMode) {
       this.#shim ??= new ShimBridge(this, hostMode);
       this.#probeShim();
     }
+  }
+
+  /**
+   * The read-only trees in the guest (the backend's hostTrees: an image whose snapshot has the webpod-trees share),
+   * for processes that fall back to the guest and the guest's children of host processes: every tree but npm's (the
+   * guest has its own npm there), at its roots, once the guest is up; one added later as it is added.
+   */
+  #treesToGuest(): Promise<void> {
+    this.#treesToGuestDone = this.#treesToGuestDone.then(async () => {
+      const guest = this.#backend.hostTrees;
+      if (!guest || this.#disposed || this.#guestBooting()) return;
+      const trees = await this.#loadTrees().catch(() => [] as SharedArrayBuffer[]);
+      const npm = this.#baseLoaded?.[0];
+      for (const t of trees) {
+        if (t === npm || this.#treesInGuest.has(t)) continue;
+        this.#treesInGuest.add(t);
+        const roots = this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath);
+        try {
+          const { kept } = await guest.add(t, roots);
+          if (kept.length) this.#log("info", `host-exec: the guest has files of its own at ${kept.join(", ")}: a tree's files there are the host processes' only`);
+        } catch (e) {
+          this.#log("warn", `host-exec: a tree is not in the guest (${(e as Error).message}): processes that fall back there do not find its files`);
+        }
+      }
+    });
+    return this.#treesToGuestDone;
   }
 
   /**
@@ -782,12 +921,12 @@ export class HostExecController implements HostExecSide {
     const parts = Array.isArray(tree) ? tree : [tree];
     if (!parts.length) throw new WebPodError("EINVAL", "addTree: no tree");
     // (in parallel: a tree in parts fetched at once, each one where the pod runs)
-    const bufs = await Promise.all(parts.map(sharedTree));
+    const bufs = await Promise.all(parts.map((x) => sharedTree(x)));
     // (after hostExec.tree's: the Workers booted from now on get them in order)
     await this.#loadTrees().catch(() => {});
     const kept = roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {};
     for (const buf of bufs) this.#added.push({ buf, ...kept });
-    await this.#announce();
+    await Promise.all([this.#announce(), this.#treesToGuest()]);
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
@@ -933,6 +1072,9 @@ export class HostExecController implements HostExecSide {
     if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
     const file = plan.file;
     if (!seen(file)) return null;
+    // (its package not checked at this boot, or its file changed size since: the launcher runs as the node script it is,
+    // its runner checking the package first)
+    if (plan.check && plan.check.size !== (await fs.stat(file).then((s) => s.size, () => null))) return null;
     const marker = readMarker(texts.get(real) ?? "");
     const what = `${marker?.command ?? launcher} (${plan.pkg.name}@${plan.pkg.version})`;
     // (WEBPOD_WASIX_RUN: wpm's runner's, not the program's)
@@ -1002,13 +1144,20 @@ export class HostExecController implements HostExecSide {
 
   async dispose(): Promise<void> {
     if (this.#disposed) return;
+    const warm = this.#stopAll();
+    await this.#announce();
+    this.#shim?.close();
+    await Promise.allSettled(warm.map((p) => p.then((w) => this.#retire(w))));
+  }
+
+  /** What dispose does at once: its processes killed, its Workers terminated; the pool's booting ones, to retire. */
+  #stopAll(): Promise<HostWorker>[] {
     this.#disposed = true;
     this.#enabled = false;
+    this.#unhold();
     this.#offHeld?.();
     this.#offGuest?.();
     this.#statusListeners.clear();
-    await this.#announce();
-    this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
     this.#burstTimer = null;
@@ -1016,7 +1165,7 @@ export class HostExecController implements HostExecSide {
     const warm = [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)];
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
-    await Promise.allSettled(warm.map((p) => p.then((w) => this.#retire(w))));
+    return warm;
   }
 
   get #execPath(): string {
@@ -1112,14 +1261,17 @@ export class HostExecController implements HostExecSide {
    * @internal What a start to `w` carries besides its process: rootFiles (the pod's CA), when there are some; the wasm
    * Modules compiled since it booted (wasmModules), which a Worker of the pool booted ahead has not got.
    */
-  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: SharedArrayBuffer[] } {
+  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: SharedArrayBuffer[]; libChunks?: Record<string, SharedArrayBuffer> } {
     const fresh = Object.keys(this.#wasmModules).filter((k) => !w.modules?.has(k));
     for (const k of fresh) (w.modules ??= new Set()).add(k);
+    // (and node-lib.json's chunks fetched since: a node Worker's)
+    const chunks = w.libChunks ? Object.keys(this.#libChunks).filter((k) => !w.libChunks!.has(k)) : [];
+    for (const k of chunks) w.libChunks!.add(k);
     // The trees added since it booted (a pool's Worker).
     const trees = [...(this.#baseLoaded ?? []), ...this.#added.map((a) => a.buf)];
     const more = trees.slice(w.trees ?? trees.length);
     w.trees = trees.length;
-    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more } : {}) };
+    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more } : {}), ...(chunks.length ? { libChunks: Object.fromEntries(chunks.map((k) => [k, this.#libChunks[k]])) } : {}) };
   }
 
   /** @internal The pod's CA variables, for a host process's environment (its own win). */
@@ -1519,8 +1671,10 @@ export class HostExecController implements HostExecSide {
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
     const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false, trees: trees.length };
     if (wasi) rec.stop = new Int32Array(new SharedArrayBuffer(4));
-    // (the Modules its boot hands over: a start gives it the ones compiled after, _startFields)
+    // (the Modules its boot hands over: a start gives it the ones compiled after, _startFields; node-lib.json's chunks too)
     rec.modules = new Set(Object.keys(this.#wasmModules));
+    const libChunks = wasi ? {} : { ...this.#libChunks };
+    if (!wasi) rec.libChunks = new Set(Object.keys(libChunks));
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -1557,8 +1711,8 @@ export class HostExecController implements HostExecSide {
     w.onmessage = ({ data }) => this.#onWorker(rec, data as WorkerToPage);
     w.onerror = (e) => rec.report?.({ type: "error", message: e.message ?? "worker error" });
     const mount = (prefix: string, s: HostSession) => {
-      const { memory, req, rep, gen, eventSeq, quiet, append } = s;
-      return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
+      const { memory, req, rep, gen, eventSeq, quiet, prof, append } = s;
+      return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(prof !== undefined ? { prof } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
     };
     let netPort: MessagePort | undefined;
     if (this.#backend.hostNet && net) {
@@ -1586,6 +1740,7 @@ export class HostExecController implements HostExecSide {
         ...(trees.length ? { tree: trees[0] } : {}),
         ...(trees.length > 1 ? { trees: trees.slice(1) } : {}),
         ...(sources ? { sources } : {}),
+        ...(Object.keys(libChunks).length ? { libChunks } : {}),
         ...(netPort ? { net: netPort } : {}),
         // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
         options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
@@ -1618,7 +1773,9 @@ export class HostExecController implements HostExecSide {
     this.#chunksTimer = setTimeout(() => {
       this.#chunksTimer = null;
       const fetchAll = () => {
-        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name).catch(() => {});
+        if (this.#disposed) return;
+        for (const name of HOST_CHUNKS) this.#asset(name, "low").catch(() => {});
+        for (const name of this.#libChunkFiles) this.#libChunk(name, "low").catch(() => {});
       };
       const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
       if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
@@ -1626,8 +1783,31 @@ export class HostExecController implements HostExecSide {
     }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
   }
 
+  /**
+   * A node Worker's own files (host-exec's dist/boot-files.json: worker.js and what it loads as it starts), fetched once
+   * at high priority while the guest boots, for the HTTP cache. The browser loads a Worker's scripts at low priority:
+   * behind the guest's downloads that began first (the engine, the boot snapshot, at low priority too), which the first
+   * Workers waited for (10 Mbit/s: the first host process 40 s after the boot, and a Worker's boot timed out). A
+   * host-exec without the list (older) is not fetched ahead.
+   */
+  #prefetchBootFiles(): void {
+    if (this.#bootFilesFetched || !this.#o.workerUrl) return;
+    this.#bootFilesFetched = true;
+    const get = (url: string) => fetch(url, { priority: "high" });
+    void (async () => {
+      const base = new URL(this.#o.workerUrl!, globalThis.location?.href);
+      const dir = new URL(".", base).href;
+      const r = await get(new URL("boot-files.json", base).href);
+      const files: unknown = r.ok ? await r.json() : [];
+      for (const f of Array.isArray(files) ? files : []) {
+        const url = typeof f === "string" ? new URL(f, base).href : "";
+        if (url.startsWith(dir)) get(url).then((x) => x.arrayBuffer(), () => {}).catch(() => {});
+      }
+    })().catch(() => {});
+  }
+
   /** An asset file next to the Worker: only HOST_ASSETS' names, never a URL of the process's. */
-  #asset(name: string): Promise<Uint8Array> {
+  #asset(name: string, priority: RequestPriority = "high"): Promise<Uint8Array> {
     if (!HOST_ASSETS.includes(name)) return Promise.reject(new Error("not an asset of host-exec's"));
     let p = this.#assets.get(name);
     if (!p) {
@@ -1636,7 +1816,7 @@ export class HostExecController implements HostExecSide {
         const url = new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
         let res: Response;
         try {
-          res = await fetch(url);
+          res = await fetch(url, { priority });
         } catch (e) {
           throw new Error(`${url}: ${(e as Error).message}`);
         }
@@ -1667,7 +1847,7 @@ export class HostExecController implements HostExecSide {
       } catch {
         return Promise.resolve([]);
       }
-      return fetchShared(url, "tree").then(
+      return fetchShared(url, "tree", { gzip: true }).then(
         (b) => [b],
         (e) => {
           this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
@@ -1675,7 +1855,13 @@ export class HostExecController implements HostExecSide {
         },
       );
     }
-    return Promise.all((Array.isArray(t) ? t : [t]).map(sharedTree));
+    return Promise.all((Array.isArray(t) ? t : [t]).map((x) => sharedTree(x, true)));
+  }
+
+  /** node-lib.json's URL: hostExec.sources, else next to the Worker (whose chunks are next to it). */
+  #sourcesUrl(): string {
+    const s = this.#o.sources;
+    return typeof s === "string" ? new URL(s, globalThis.location?.href).href : new URL("node-lib.json", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
   }
 
   /**
@@ -1687,22 +1873,50 @@ export class HostExecController implements HostExecSide {
     if (s === false) return Promise.resolve(undefined);
     let url: string;
     try {
-      url = s ?? new URL("node-lib.json", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+      url = this.#sourcesUrl();
     } catch {
       return Promise.resolve(undefined);
     }
     // Every pod of the page shares one copy.
     let p = SOURCES.get(url);
     if (!p) {
-      p = fetchShared(url, "sources").then(indexSources);
+      p = fetchShared(url, "sources").then(async (json) => {
+        const chunks = new Set<string>();
+        return { sab: await indexSourcesInSteps(json, chunks), chunks: [...chunks] };
+      });
       SOURCES.set(url, p);
       p.catch(() => SOURCES.delete(url));
     }
-    if (s !== undefined) return p;
-    return p.catch((e) => {
+    const lib = p.then(({ sab, chunks }) => {
+      this.#libChunkFiles = chunks;
+      return sab;
+    });
+    if (s !== undefined) return lib;
+    return lib.catch((e) => {
       this.#log("warn", `host-exec: ${(e as Error).message}; each Worker loads its own`);
       return undefined;
     });
+  }
+
+  /**
+   * A chunk of node-lib.json (node-lib-<name>.json next to it), once for the page, indexed: a process compiles a module
+   * of it (lib-chunk), or the page is idle (#fetchChunksAhead). Only such a name, never a URL of the process's.
+   */
+  #libChunk(name: string, priority: RequestPriority = "high"): Promise<SharedArrayBuffer> {
+    if (!/^node-lib-[a-z0-9-]+\.json$/.test(name)) return Promise.reject(new Error(`${name}: not a chunk of node-lib.json`));
+    let url: string;
+    try {
+      url = new URL(name, this.#sourcesUrl()).href;
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    let p = LIB_CHUNKS.get(url);
+    if (!p) {
+      p = fetchShared(url, "sources", { priority }).then((json) => indexSourcesInSteps(json));
+      LIB_CHUNKS.set(url, p);
+      p.catch(() => LIB_CHUNKS.delete(url));
+    }
+    return p.then((sab) => (this.#libChunks[name] = sab));
   }
 
   #onWorker(rec: HostWorker, m: WorkerToPage): void {
@@ -1759,16 +1973,23 @@ export class HostExecController implements HostExecSide {
       case "unlisten":
         return this.#unlisten(rec, m.req);
       case "unix-listen":
-        return void writeCtl(rec.ctl, this.#unixListen(rec, m.key));
+        return void this.#unixListen(rec, m.key, m.umask ?? 0o22).then((r) => writeCtl(rec.ctl, r));
       case "unix-unlisten":
-        for (const [key, l] of this.#unixListeners) if (l.rec === rec && l.req === m.req) this.#unixListeners.delete(key);
+        for (const [key, l] of this.#unixListeners) {
+          if (l.rec !== rec || l.req !== m.req) continue;
+          this.#unixListeners.delete(key);
+          this.#unixUnhold(l);
+        }
         return;
       case "unix-connect":
         return this.#unixConnect(rec, m.id, m.key);
-      case "unix-close":
+      case "unix-close": {
         this.#unixConns.delete(m.cid);
         this.#unixEarly.delete(m.cid);
+        const b = this.#unixGuest.get(m.cid);
+        if (b) this.#unixClosed(m.cid, b);
         return;
+      }
       case "unix-pass":
       case "unix-adopt":
         return this.#unixMove(rec, m.type, m.cid);
@@ -1808,6 +2029,15 @@ export class HostExecController implements HostExecSide {
         return void this.#webcrypto(m.calls)
           .catch((e): CryptoResult => ({ error: { name: "OperationError", message: String((e as Error)?.message ?? e) } }))
           .then((r) => writeCtl(rec.ctl, r) || writeCtl(rec.ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than hostExec.syncBufferBytes" } }));
+      case "lib-chunk":
+        // Without it (a build without it, a failed request) the process falls back.
+        return void this.#libChunk(m.name).then(
+          (sab) => writeAsset(rec.ctl, { size: sab.byteLength }, new Uint8Array(sab)) || writeAsset(rec.ctl, { error: `${m.name} is larger than hostExec.syncBufferBytes` }),
+          (e) => {
+            this.#log("warn", `host-exec: ${m.name}: ${(e as Error).message}`);
+            writeAsset(rec.ctl, { error: (e as Error).message });
+          },
+        );
       case "asset":
         // Without the file (a build without it, a failed request) the binding that asked falls back.
         return void this.#asset(m.name).then(
@@ -1943,19 +2173,72 @@ export class HostExecController implements HostExecSide {
 
   /**
    * A process listens on a unix socket: connections to key go to it from now on (as a socket file bound again after
-   * the last one's was removed, the newest listener has the path).
+   * the last one's was removed, the newest listener has the path). With an agent that has `host-unix` the path is
+   * bound in the guest too before the listen returns (a guest client right after it finds it); while the guest boots,
+   * once it is up.
    */
-  #unixListen(rec: HostWorker, key: string): UnixListenResult {
+  async #unixListen(rec: HostWorker, key: string, umask: number): Promise<UnixListenResult> {
     if (rec.dead) return { error: -ENOTSUP };
     const req = ++this.#unixIds;
-    this.#unixListeners.set(key, { rec, req });
+    const { uid, gid } = rec.identity ?? this._identity();
+    const old = this.#unixListeners.get(key);
+    if (old) this.#unixUnhold(old);
+    const l: UnixListener = { rec, req, uid, gid, umask, guest: null, holding: false };
+    this.#unixListeners.set(key, l);
+    await this.#unixHold(key, l);
     return { req };
   }
 
-  /** A connection between two host processes: a MessageChannel, one end to each of their Workers. */
+  /** A listener's path bound in the guest (agents with `host-unix`): the guest's programs connect to it. */
+  async #unixHold(key: string, l: UnixListener): Promise<void> {
+    const guest = this.#backend.hostUnix;
+    if (!guest || l.guest !== null || l.holding || this.#guestBooting()) return;
+    l.holding = true;
+    const r = await guest.listen(key, l.uid, l.gid, l.umask, (conn) => this.#unixAccept(key, l, conn)).catch(() => null);
+    l.holding = false;
+    if (!r) return;
+    if ("errno" in r) return this.#log("warn", `host-exec: unix socket ${sockName(key)} could not be bound in the guest too (errno ${r.errno}): the guest's programs do not reach the host process's listener`);
+    if (this.#unixListeners.get(key) !== l || l.rec.dead) return guest.unlisten(r.req);
+    l.guest = r.req;
+  }
+
+  #unixUnhold(l: UnixListener): void {
+    if (l.guest !== null) this.#backend.hostUnix?.unlisten(l.guest);
+    l.guest = null;
+  }
+
+  /** A guest program connected to a host process's listener (`host-unix`): to the process as a host client's would. */
+  #unixAccept(key: string, l: UnixListener, conn: HostUnixConn): void {
+    if (this.#unixListeners.get(key) !== l || l.rec.dead) return conn.close();
+    const cid = ++this.#unixIds;
+    const { port1, port2 } = new MessageChannel();
+    this.#unixBridge(cid, conn, port2, l.rec);
+    l.rec.w.postMessage({ type: "unix-accept", req: l.req, cid, port: port1 } satisfies UnixToWorker, [port1]);
+  }
+
+  /**
+   * A connection between two host processes: a MessageChannel, one end to each of their Workers. No host process
+   * listening on key, it is a guest program's socket (`host-unix`): the agent connects as the process.
+   */
   #unixConnect(rec: HostWorker, id: number, key: string): void {
     const l = this.#unixListeners.get(key);
     const post = (to: HostWorker, m: UnixToWorker) => to.w.postMessage(m, "port" in m ? [m.port] : []);
+    const guest = this.#backend.hostUnix;
+    if ((!l || l.rec.dead) && guest && !this.#guestBooting()) {
+      const { uid, gid } = rec.identity ?? this._identity();
+      void guest.connect(key, uid, gid).then(
+        (r) => {
+          if ("errno" in r) return post(rec, { type: "unix-connected", id, error: "ECONNREFUSED", errno: -r.errno, guest: true });
+          if (rec.dead) return r.conn.close();
+          const cid = ++this.#unixIds;
+          const { port1, port2 } = new MessageChannel();
+          this.#unixBridge(cid, r.conn, port1, rec);
+          post(rec, { type: "unix-connected", id, cid, port: port2 });
+        },
+        () => post(rec, { type: "unix-connected", id, error: "ECONNREFUSED", guest: true }),
+      );
+      return;
+    }
     if (!l || l.rec.dead) return post(rec, { type: "unix-connected", id, error: "ECONNREFUSED" });
     const cid = ++this.#unixIds;
     const { port1, port2 } = new MessageChannel();
@@ -1965,10 +2248,71 @@ export class HostExecController implements HostExecSide {
   }
 
   /**
+   * A connection between a host process (the other end of `port`) and a guest program (the agent's conn): unix-socket.js's
+   * protocol on the port (data and acks both ways, end, reset), the agent's messages on conn.
+   */
+  #unixBridge(cid: number, conn: HostUnixConn, port: MessagePort, host: HostWorker): void {
+    const b: UnixBridge = { conn, port, host, ended: false, closed: false };
+    this.#unixGuest.set(cid, b);
+    port.onmessage = ({ data: m }: MessageEvent) => {
+      if (m.type === "data") conn.write(m.data);
+      else if (m.type === "ack") conn.ack(m.bytes);
+      else if (m.type === "end") {
+        b.ended = true;
+        conn.end();
+        if (b.closing) this.#unixUnbridge(cid, b, false);
+      } else if (m.type === "reset") this.#unixUnbridge(cid, b, false);
+    };
+    conn.onmessage = (m) => {
+      if (m.type === "data") {
+        const data = m.data.byteLength === m.data.buffer.byteLength ? m.data : m.data.slice();
+        port.postMessage({ type: "data", data }, [data.buffer]);
+      } else if (m.type === "ack") port.postMessage({ type: "ack", bytes: m.bytes });
+      else if (m.type === "end") port.postMessage({ type: "end" });
+      else {
+        port.postMessage({ type: "reset" });
+        this.#unixUnbridge(cid, b, true);
+      }
+    };
+  }
+
+  /**
+   * The process closed its end (unix-close): the guest's goes once what it sent came (its end is the port's last
+   * message, or a reset), or after a while.
+   */
+  #unixClosed(cid: number, b: UnixBridge): void {
+    if (b.ended) return this.#unixUnbridge(cid, b, false);
+    b.closing = setTimeout(() => this.#unixUnbridge(cid, b, false), UNIX_CLOSE_MS);
+  }
+
+  /** The bridge is over: the agent's end closed (unless the guest's close ended it), the port with it. */
+  #unixUnbridge(cid: number, b: UnixBridge, byGuest: boolean): void {
+    if (b.closed) return;
+    b.closed = true;
+    if (b.closing) clearTimeout(b.closing);
+    this.#unixGuest.delete(cid);
+    b.conn.onmessage = null;
+    if (!byGuest) b.conn.close();
+    b.port.onmessage = null;
+    b.port.close();
+  }
+
+  /**
    * A process passes its end of a connection to another (unix-pass), which adopts it (unix-adopt): the other end is
    * told when the adopting process goes, not the one that passed it.
    */
   #unixMove(rec: HostWorker, type: "unix-pass" | "unix-adopt", cid: number): void {
+    const b = this.#unixGuest.get(cid);
+    if (b) {
+      if (type === "unix-adopt") {
+        if (b.host === null) b.host = rec;
+        else b.early = rec;
+      } else if (b.host === rec) {
+        b.host = b.early ?? null;
+        delete b.early;
+      }
+      return;
+    }
     const ends = this.#unixConns.get(cid);
     if (!ends) return;
     if (type === "unix-pass") {
@@ -1983,9 +2327,20 @@ export class HostExecController implements HostExecSide {
     else this.#unixEarly.set(cid, rec);
   }
 
-  /** A process's Worker is gone: its listeners with it, the other ends of its connections are told. */
+  /**
+   * A process's Worker is gone: its listeners with it, the other ends of its connections are told (a guest program's
+   * once what the process sent before has come).
+   */
   #unixGone(w: HostWorker): void {
-    for (const [key, l] of this.#unixListeners) if (l.rec === w) this.#unixListeners.delete(key);
+    for (const [key, l] of this.#unixListeners) {
+      if (l.rec !== w) continue;
+      this.#unixListeners.delete(key);
+      this.#unixUnhold(l);
+    }
+    for (const [cid, b] of this.#unixGuest) {
+      if (b.early === w) delete b.early;
+      if (b.host === w) setTimeout(() => b.host === w && this.#unixUnbridge(cid, b, false), UNIX_GONE_MS);
+    }
     for (const [cid, rec] of this.#unixEarly) if (rec === w) this.#unixEarly.delete(cid);
     for (const [cid, ends] of this.#unixConns) {
       if (!ends.includes(w)) continue;
@@ -2604,6 +2959,8 @@ interface ToolPlan {
   memoryMB: number;
   missing: unknown;
   error: unknown;
+  /** A package with wpm's record: its file's size at this boot's check of it (null: not checked yet). */
+  check: { mark: string; size: number | null } | null;
 }
 type ResolveTool = (req: { launcher: string; args: string[]; env: Record<string, string>; cwd: string }, fs: { text(path: string): string | null; exists(path: string): boolean }) => ToolPlan;
 
@@ -2620,15 +2977,28 @@ function wasiWorkerUrl(workerUrl: string): string {
   }
 }
 
-const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
+/** node-lib.json by URL (indexed, and its chunks' files), and its chunks by URL (indexed): one copy for the page. */
+const SOURCES = new Map<string, Promise<{ sab: SharedArrayBuffer; chunks: string[] }>>();
+const LIB_CHUNKS = new Map<string, Promise<SharedArrayBuffer>>();
 
 /**
- * node-lib.json in the form the Workers read without parsing it whole (each keeps only the modules it compiles):
- * "WPNL", a u32 count, a u32 offset and length for each module's id and then its source (UTF-8), then the bytes.
+ * node-lib.json (or one of its chunks) in the form the Workers read without parsing it whole (each keeps only the
+ * modules it compiles): "WPNL", a u32 count, a u32 offset and length for each module's id and then its source (UTF-8),
+ * then the bytes. A module of a chunk (`{ chunk: "node-lib-<name>.json" }` in node-lib.json) has the chunk's file for
+ * its source, its length's top bit set; `chunks` gets those files.
  */
-export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
-  const lib = JSON.parse(new TextDecoder().decode(new Uint8Array(json).slice())) as Record<string, string>;
-  const parts = Object.entries(lib).flatMap(([id, src]) => [te.encode(id), te.encode(src)]);
+export function indexSources(json: SharedArrayBuffer, chunks?: Set<string>): SharedArrayBuffer {
+  const lib = JSON.parse(new TextDecoder().decode(new Uint8Array(json).slice())) as Record<string, string | { chunk: string }>;
+  const parts: Uint8Array[] = [];
+  const inChunk = new Set<number>();
+  for (const [id, src] of Object.entries(lib)) {
+    parts.push(te.encode(id));
+    if (typeof src !== "string") {
+      chunks?.add(src.chunk);
+      inChunk.add(parts.length);
+    }
+    parts.push(te.encode(typeof src === "string" ? src : src.chunk));
+  }
   const head = 8 + parts.length * 8;
   const sab = new SharedArrayBuffer(head + parts.reduce((t, p) => t + p.length, 0));
   const u8 = new Uint8Array(sab);
@@ -2638,10 +3008,187 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
   let at = head;
   parts.forEach((p, i) => {
     dv.setUint32(8 + i * 8, at, true);
-    dv.setUint32(12 + i * 8, p.length, true);
+    dv.setUint32(12 + i * 8, (inChunk.has(i) ? 0x80000000 : 0) + p.length, true);
     u8.set(p, at);
     at += p.length;
   });
+  return sab;
+}
+
+/** Yields to the page: its input and rendering go before what follows (scheduler.yield where it has one, else a task). */
+function yieldToPage(): Promise<void> {
+  const s = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  if (typeof s?.yield === "function") return s.yield();
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(0);
+  });
+}
+
+/** A JSON text that indexSourcesInSteps does not read as it is: indexSources reads it. */
+class NotPlain extends Error {}
+
+/**
+ * indexSources' index, the same bytes, read from the JSON's bytes in steps of about `stepMs` that yield to the page
+ * between them: each string is unescaped into the index as it is met, without a JSON.parse of the whole file and the
+ * copies around it (node-lib.json's indexing kept the page busy 26–53 ms, its TypeScript chunk's 14–25 ms, then their
+ * garbage). A file it does not read so is indexSources': a module id that is an array index or repeated (JSON.parse's
+ * object would change their order or value), or another shape than modules' strings and chunks.
+ */
+export async function indexSourcesInSteps(json: SharedArrayBuffer, chunks?: Set<string>, stepMs = 8): Promise<SharedArrayBuffer> {
+  try {
+    return await scanSources(new Uint8Array(json), chunks, stepMs);
+  } catch (e) {
+    if (!(e instanceof NotPlain)) throw e;
+    return indexSources(json, chunks);
+  }
+}
+
+async function scanSources(src: Uint8Array, chunks: Set<string> | undefined, stepMs: number): Promise<SharedArrayBuffer> {
+  // (unescaped bytes take no more room than their escapes)
+  const data = new Uint8Array(src.length);
+  // Each part's start and end in data: a module's id, then its source (or its chunk's file).
+  const parts: number[] = [];
+  const inChunk = new Set<number>();
+  const ids = new Set<string>();
+  const found = new Set<string>();
+  const td = new TextDecoder();
+  let i = 0;
+  let o = 0;
+  let check = 0;
+  let step = performance.now();
+  const ws = () => {
+    while (src[i] === 0x20 || src[i] === 0x0a || src[i] === 0x0d || src[i] === 0x09) i++;
+  };
+  const expect = (b: number) => {
+    ws();
+    if (src[i] !== b) throw new NotPlain();
+    i++;
+  };
+  const hex4 = (at: number): number => {
+    let v = 0;
+    for (let k = at; k < at + 4; k++) {
+      const c = src[k];
+      const d = c >= 0x30 && c <= 0x39 ? c - 0x30 : c >= 0x61 && c <= 0x66 ? c - 0x57 : c >= 0x41 && c <= 0x46 ? c - 0x37 : -1;
+      if (d < 0) throw new NotPlain();
+      v = v * 16 + d;
+    }
+    return v;
+  };
+  const put = (cp: number) => {
+    if (cp < 0x80) data[o++] = cp;
+    else if (cp < 0x800) {
+      data[o++] = 0xc0 | (cp >> 6);
+      data[o++] = 0x80 | (cp & 0x3f);
+    } else if (cp < 0x10000) {
+      data[o++] = 0xe0 | (cp >> 12);
+      data[o++] = 0x80 | ((cp >> 6) & 0x3f);
+      data[o++] = 0x80 | (cp & 0x3f);
+    } else {
+      data[o++] = 0xf0 | (cp >> 18);
+      data[o++] = 0x80 | ((cp >> 12) & 0x3f);
+      data[o++] = 0x80 | ((cp >> 6) & 0x3f);
+      data[o++] = 0x80 | (cp & 0x3f);
+    }
+  };
+  // The JSON string at i, unescaped into data: TextEncoder's bytes of JSON.parse's string (a lone surrogate U+FFFD).
+  const string = async (): Promise<[number, number]> => {
+    ws();
+    if (src[i] !== 0x22) throw new NotPlain();
+    i++;
+    const start = o;
+    for (;;) {
+      if (i >= check) {
+        check = i + 65536;
+        if (performance.now() - step > stepMs) {
+          await yieldToPage();
+          step = performance.now();
+        }
+      }
+      const b = src[i];
+      if (b === 0x22) {
+        i++;
+        return [start, o];
+      }
+      if (b === undefined || b < 0x20) throw new NotPlain();
+      if (b !== 0x5c) {
+        data[o++] = b;
+        i++;
+        continue;
+      }
+      const e = src[i + 1];
+      i += 2;
+      if (e === 0x22 || e === 0x5c || e === 0x2f) data[o++] = e;
+      else if (e === 0x6e) data[o++] = 0x0a;
+      else if (e === 0x74) data[o++] = 0x09;
+      else if (e === 0x72) data[o++] = 0x0d;
+      else if (e === 0x62) data[o++] = 0x08;
+      else if (e === 0x66) data[o++] = 0x0c;
+      else if (e === 0x75) {
+        const u = hex4(i);
+        i += 4;
+        if (u >= 0xd800 && u <= 0xdbff && src[i] === 0x5c && src[i + 1] === 0x75) {
+          const lo = hex4(i + 2);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            i += 6;
+            put(0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00));
+            continue;
+          }
+        }
+        put(u >= 0xd800 && u <= 0xdfff ? 0xfffd : u);
+      } else throw new NotPlain();
+    }
+  };
+  expect(0x7b);
+  ws();
+  if (src[i] === 0x7d) i++;
+  else
+    for (;;) {
+      const key = await string();
+      const id = td.decode(data.subarray(key[0], key[1]));
+      if (/^(0|[1-9][0-9]*)$/.test(id) || ids.has(id)) throw new NotPlain();
+      ids.add(id);
+      parts.push(key[0], key[1]);
+      expect(0x3a);
+      ws();
+      if (src[i] === 0x7b) {
+        // { "chunk": "node-lib-<name>.json" }
+        i++;
+        const k = await string();
+        if (td.decode(data.subarray(k[0], k[1])) !== "chunk") throw new NotPlain();
+        o = k[0];
+        expect(0x3a);
+        const v = await string();
+        found.add(td.decode(data.subarray(v[0], v[1])));
+        expect(0x7d);
+        inChunk.add(parts.length);
+        parts.push(v[0], v[1]);
+      } else parts.push(...(await string()));
+      ws();
+      if (src[i] !== 0x2c) break;
+      i++;
+    }
+  if (parts.length > 0) expect(0x7d);
+  ws();
+  if (i !== src.length) throw new NotPlain();
+  for (const c of found) chunks?.add(c);
+  const n = parts.length / 2;
+  const head = 8 + n * 8;
+  const sab = new SharedArrayBuffer(head + o);
+  const u8 = new Uint8Array(sab);
+  const dv = new DataView(sab);
+  u8.set(te.encode("WPNL"));
+  dv.setUint32(4, n / 2, true);
+  for (let p = 0; p < n; p++) {
+    const s = parts[2 * p];
+    dv.setUint32(8 + p * 8, head + s, true);
+    dv.setUint32(12 + p * 8, (inChunk.has(2 * p) ? 0x80000000 : 0) + (parts[2 * p + 1] - s), true);
+  }
+  u8.set(data.subarray(0, o), head);
   return sab;
 }
 
@@ -2650,8 +3197,20 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
  * A URL's bytes on a SharedArrayBuffer. With a Content-Length (and no Content-Encoding, which the length would be the
  * encoded one of) the body is read into one of that size as it comes: no second copy of a big tree meanwhile.
  */
-async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
-  const r = await fetch(url);
+async function fetchShared(url: string, what: string, { gzip = false, priority = "high" as RequestPriority } = {}): Promise<SharedArrayBuffer> {
+  // Before the guest's downloads, which go at low priority (the engine, the image, the boot snapshot): host processes
+  // wait for these (what is fetched ahead goes at low priority too).
+  const init: RequestInit = { priority } as RequestInit;
+  // Its gzip copy first, if it has one (gzip.ts): a tree is a quarter of its size so.
+  if (gzip) {
+    try {
+      const sab = await fetchGzipShared(url, init);
+      if (sab) return sab;
+    } catch {
+      // (cut short, corrupt: the file itself)
+    }
+  }
+  const r = await fetch(url, init);
   if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
   const length = Number(r.headers.get("content-length") ?? NaN);
   const encoded = (r.headers.get("content-encoding") ?? "identity") !== "identity";
@@ -2681,9 +3240,12 @@ function toShared(bytes: Uint8Array): SharedArrayBuffer {
   return sab;
 }
 
-/** A tree on a SharedArrayBuffer: a URL fetched, an ArrayBuffer copied once (each Worker would get a copy of its own). */
-function sharedTree(t: HostTree): Promise<SharedArrayBuffer> {
-  if (typeof t === "string") return fetchShared(t, "tree");
+/**
+ * A tree on a SharedArrayBuffer: a URL fetched (`gzip`: from its gzip copy if it has one, hostExec.tree's), an
+ * ArrayBuffer copied once (each Worker would get a copy of its own).
+ */
+function sharedTree(t: HostTree, gzip = false): Promise<SharedArrayBuffer> {
+  if (typeof t === "string") return fetchShared(t, "tree", { gzip });
   if (typeof SharedArrayBuffer === "function" && t instanceof SharedArrayBuffer) return Promise.resolve(t);
   if (t instanceof ArrayBuffer) return Promise.resolve(toShared(new Uint8Array(t)));
   return Promise.reject(new WebPodError("EINVAL", "a tree is a SharedArrayBuffer, an ArrayBuffer or a URL"));

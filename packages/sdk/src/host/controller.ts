@@ -1,5 +1,5 @@
 import { WebPodError } from "../errors.js";
-import { hiddenNote, visibleTimeout } from "../timers.js";
+import { hiddenNote, progressTimeout, visibleTimeout } from "../timers.js";
 import { type ByteChannel, PumpChannels, type PumpWorker, type RingByteChannel, ringByteChannel } from "./channel.js";
 import { QmpClient } from "./qmp.js";
 
@@ -21,6 +21,12 @@ export interface EngineManifest {
   build?: Record<string, unknown> | string;
   /** Guest kernel identity (QEMU-Wasm: { vmlinux, initramfs } sha256, or a string); part of snapshot bindings. */
   kernel?: Record<string, unknown> | string;
+  /**
+   * What the engine does beyond the protocol. `lazy-ram`: a guest resumed from a memory snapshot may run before all
+   * of its RAM is in (its RAM announced with `lazy`, docs/design/snapshot.md "Lazy RAM restore"). `hold`: its
+   * initramfs holds before the data disk for a go line on the agent's port (docs/design/agent-protocol.md).
+   */
+  features?: string[];
 }
 
 /** The boot message PodHost sent the engine (docs/design/host-engine.md), without its assets. */
@@ -125,6 +131,8 @@ export interface ShareAttachment {
   localPaths?: string[];
   /** A host share (`$HOME`, `/tmp` of host processes): mounted only for `hostExec` (`EngineOptions.hostShares`). */
   host?: boolean;
+  /** The read-only trees' share (`webpod-trees`): no mountPoint, the host-exec controller mounts it once it has a tree. */
+  trees?: boolean;
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }
@@ -158,6 +166,13 @@ export interface PodHostOptions {
    * progress (visible time): then the boot fails, saying how far it got. Default 30000.
    */
   downloadStallMs?: number;
+  /**
+   * Other downloads of the boot on the same network (the FS Worker's: a boot snapshot's import): the deadline for the
+   * engine's channels waits on past its end while they make progress (downloadStallMs).
+   */
+  downloads?: { onDownload(listener: () => void): () => void };
+  /** The engine's download made progress (`progress`): other downloads of the boot that wait behind it go on waiting. */
+  onDownload?: () => void;
   /** Start paused, waiting for an incoming migration (memory snapshot restore). */
   incoming?: boolean;
   /** TCG translation buffer in MiB (QEMU-Wasm: committed whole, part of the engine's memory). Engine default when unset. */
@@ -191,6 +206,8 @@ export interface RamBlock {
   id: string;
   offset: number;
   size: number;
+  /** Where its lazy restore state is in the engine's memory (engines with `lazy-ram`). */
+  lazy?: number;
 }
 
 const CAPACITY: Record<DeviceClass, number> = {
@@ -237,7 +254,7 @@ export function lastStep(timeline: readonly BootEvent[]): string {
  * download cut short having left nothing in the HTTP cache. While it downloads, the boot fails only when the download
  * makes no progress for stallMs, saying so. `step`: where the boot got to, for the deadline's error.
  */
-function bootClock(bootMs: number, stallMs: number, step: () => string) {
+function bootClock(bootMs: number, stallMs: number, step: () => string, downloads?: PodHostOptions["downloads"]) {
   let reject!: (e: Error) => void;
   const promise = new Promise<never>((_, r) => (reject = r));
   promise.catch(() => {});
@@ -248,7 +265,19 @@ function bootClock(bootMs: number, stallMs: number, step: () => string) {
   const mb = (n: number) => (n / 1e6).toFixed(1);
   const deadline = () => {
     stop?.();
-    stop = visibleTimeout(bootMs, (hidden, busy) => reject(new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${step()}${hiddenNote(hidden, busy)}`)));
+    const fail = (hidden: number, busy: number) => reject(new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${step()}${hiddenNote(hidden, busy)}`));
+    if (!downloads) {
+      stop = visibleTimeout(bootMs, fail);
+      return;
+    }
+    // Sharing the network with them, the engine's scripts can wait behind them (a 2 Mbit/s link took the boot past
+    // its deadline, and the pod booted cold after the whole boot snapshot was downloaded).
+    const watch = progressTimeout(bootMs, stallMs, fail);
+    const unsubscribe = downloads.onDownload(watch.progress);
+    stop = () => {
+      watch.cancel();
+      unsubscribe();
+    };
   };
   const stall = () => {
     stop?.();
@@ -440,7 +469,7 @@ export class PodHost {
     const assets = resolveAssets(manifest, base);
     const worker = (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
     const prepared = new PreparedEngine(manifest, assets, worker);
-    worker.postMessage({ type: "prepare", assets, memory: memoryArg(options.memoryBytes), ...(options.tbSize ? { tbSize: options.tbSize } : {}) });
+    worker.postMessage({ type: "prepare", assets, memory: memoryArg(options.memoryBytes), ...(options.tbSize ? { tbSize: options.tbSize } : {}), ...(options.guest ? { guest: options.guest } : {}) });
     return prepared;
   }
 
@@ -495,13 +524,17 @@ export class PodHost {
     const assets = prepared?.assets ?? resolveAssets(manifest, base);
     const worker = prepared?.worker ?? (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
     mark("worker");
+    // The rings' pump Worker, made with the engine's: its script, loaded at a Worker's priority, waited behind a boot
+    // snapshot's import on a slow network (2 Mbit/s: QMP's greeting came two minutes after the engine's channels).
+    const usePumpWorker = (options.pumps ?? (typeof Worker === "function" || options.createPumpWorker ? "worker" : "main")) === "worker";
+    const pumps = usePumpWorker ? new PumpChannels((options.createPumpWorker ?? defaultPumpWorker)()) : null;
 
     let statsOffset: number | undefined;
     let finish!: (e: EngineExit) => void;
     const exited = new Promise<EngineExit>((r) => (finish = r));
     let markStarted!: () => void;
     const started = new Promise<void>((r) => (markStarted = r));
-    const clock = bootClock(options.bootTimeoutMs ?? 60000, options.downloadStallMs ?? 30000, () => lastStep(timeline));
+    const clock = bootClock(options.bootTimeoutMs ?? 60000, options.downloadStallMs ?? 30000, () => lastStep(timeline), options.downloads);
     const channels = new Promise<Extract<EngineMsg, { type: "channels" }>>((resolve, reject) => {
       const fail = (exit: EngineExit) => {
         reject(new WebPodError("ENGINE_UNAVAILABLE", `engine stopped during boot: ${exit.message ?? `exit code ${exit.code}`}`));
@@ -522,6 +555,7 @@ export class PodHost {
             return mark(`engine ${msg.name}`);
           case "progress":
             if (msg.done) mark("downloaded");
+            options.onDownload?.();
             return clock.progress(msg);
           case "stats":
             statsOffset = msg.offset;
@@ -558,6 +592,7 @@ export class PodHost {
       ch = await Promise.race([channels, clock.promise, ...(options.beforeAttach ? [options.beforeAttach.then(() => new Promise<never>(() => {}))] : [])]);
     } catch (e) {
       worker.terminate();
+      pumps?.terminate();
       finish({ reason: "terminated" });
       await detachAll();
       throw e;
@@ -583,13 +618,12 @@ export class PodHost {
       }
     } catch (e) {
       worker.terminate();
+      pumps?.terminate();
       finish({ reason: "terminated" });
       await detachAll();
       throw e;
     }
     const attached = attach.filter(([spec]) => !skipped.has(spec.slot));
-    const usePumpWorker = (options.pumps ?? (typeof Worker === "function" || options.createPumpWorker ? "worker" : "main")) === "worker";
-    const pumps = usePumpWorker ? new PumpChannels((options.createPumpWorker ?? defaultPumpWorker)()) : null;
     const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish, ch.ram ?? [], pumps);
     host.#onLog = options.onLog;
     host.#statsOffset = statsOffset;
@@ -659,6 +693,12 @@ export class PodHost {
     this.#worker.terminate();
     this.#finish({ reason: "terminated" });
   }
+
+  /** Ends the engine with an error: what the guest cannot go on without failed (`exited` says why). */
+  fail(message: string): void {
+    this.#finish({ reason: "error", message });
+    this.terminate();
+  }
 }
 
 type PreparedEvent = { message: { data: unknown } } | { error: { message?: string } };
@@ -667,6 +707,11 @@ export interface PrepareOptions {
   manifestUrl: string;
   memoryBytes: number;
   tbSize?: number;
+  /**
+   * "later": the boot may resume a snapshot (its message says whether: `incoming`), so an engine that can leave the
+   * guest package to it does (QEMU-Wasm: an incoming boot needs only its ROMs; any other one fetches the package then).
+   */
+  guest?: "later";
   createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
   loadManifest?: (url: string) => Promise<EngineManifest>;
 }
@@ -758,6 +803,7 @@ function normalizeManifest(m: EngineManifest | Record<string, unknown>): EngineM
       assets,
       build: typeof flat.build === "string" ? flat.build : object(flat.build),
       kernel: typeof flat.kernel === "string" ? flat.kernel : object(flat.kernel),
+      ...(Array.isArray(flat.features) ? { features: flat.features.filter((f): f is string => typeof f === "string") } : {}),
     };
   }
   throw new WebPodError("ENGINE_UNAVAILABLE", "unrecognised engine manifest");

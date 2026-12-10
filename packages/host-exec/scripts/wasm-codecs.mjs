@@ -13,9 +13,10 @@ import { join } from "node:path";
 import { cacheDir } from "./node-source.mjs";
 
 const here = new URL("..", import.meta.url).pathname;
-const ZLIB = { name: "zlib", version: "1.3.1", url: "https://zlib.net/fossils/zlib-1.3.1.tar.gz", sha256: "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23", env: "ZLIB_SRC" };
-const BROTLI = { name: "brotli", version: "1.1.0", url: "https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz", sha256: "e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff", env: "BROTLI_SRC" };
-const ZSTD = { name: "zstd", version: "1.5.7", url: "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz", sha256: "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3", env: "ZSTD_SRC" };
+// Each source's tarball is the first of its urls whose bytes have its sha256 (zlib.net answers some fetches with a page).
+const ZLIB = { name: "zlib", version: "1.3.1", urls: ["https://zlib.net/fossils/zlib-1.3.1.tar.gz", "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"], sha256: "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23", env: "ZLIB_SRC" };
+const BROTLI = { name: "brotli", version: "1.1.0", urls: ["https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz"], sha256: "e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff", env: "BROTLI_SRC" };
+const ZSTD = { name: "zstd", version: "1.5.7", urls: ["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"], sha256: "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3", env: "ZSTD_SRC" };
 const CFLAGS = ["--target=wasm32", "-O3", "-nostdlib", "-ffreestanding", "-fno-builtin", "-I" + join(here, "wasm/include")];
 const exports = (...names) => ["-Wl,--no-entry", ...names.map((n) => "-Wl,--export=" + n)];
 const ZLIB_FILES = ["inflate.c", "inftrees.c", "inffast.c", "adler32.c", "crc32.c", "deflate.c", "trees.c"];
@@ -25,15 +26,41 @@ const BROTLI_EXPORTS = ["BrotliEncoderCreateInstance", "BrotliEncoderSetParamete
 const ZSTD_EXPORTS = ["ZSTD_createCCtx", "ZSTD_freeCCtx", "ZSTD_CCtx_setParameter", "ZSTD_CCtx_setPledgedSrcSize", "ZSTD_compressStream2", "ZSTD_CCtx_reset", "ZSTD_createDCtx", "ZSTD_freeDCtx", "ZSTD_DCtx_setParameter", "ZSTD_decompressStream", "ZSTD_DCtx_reset", "ZSTD_CCtx_loadDictionary", "ZSTD_DCtx_loadDictionary", "ZSTD_isError", "ZSTD_getErrorCode", "ZSTD_getErrorName", "malloc", "free"];
 const cFiles = (dir) => readdirSync(dir).filter((n) => n.endsWith(".c")).sort().map((n) => join(dir, n));
 
+// A source's urls in turn; each is fetched a second time after a network error or a 5xx.
+async function download(spec) {
+  const failed = [];
+  for (const [i, url] of spec.urls.entries()) {
+    let why;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let res, data;
+      try {
+        res = await fetch(url);
+        if (res.ok) data = Buffer.from(await res.arrayBuffer());
+      } catch (e) {
+        why = String(e?.cause?.code ?? e?.message ?? e);
+        continue;
+      }
+      if (!res.ok) {
+        why = "HTTP " + res.status;
+        if (res.status >= 500) continue;
+        break;
+      }
+      const sum = createHash("sha256").update(data).digest("hex");
+      if (sum === spec.sha256) return data;
+      why = "sha256 " + sum + " (" + data.length + " bytes of " + res.headers.get("content-type") + "), expected " + spec.sha256;
+      break;
+    }
+    failed.push(url + ": " + why);
+    if (i + 1 < spec.urls.length) console.warn("warning: " + spec.name + " " + spec.version + ": " + url + ": " + why + "; trying " + spec.urls[i + 1]);
+  }
+  throw new Error(failed.join("; "));
+}
+
 async function fetchSource(spec) {
   if (process.env[spec.env]) return process.env[spec.env];
   const dir = join(cacheDir(), spec.name + "-src", spec.version);
   if (existsSync(join(dir, ".complete"))) return dir;
-  const res = await fetch(spec.url);
-  if (!res.ok) throw new Error(spec.url + ": HTTP " + res.status);
-  const data = Buffer.from(await res.arrayBuffer());
-  const sum = createHash("sha256").update(data).digest("hex");
-  if (sum !== spec.sha256) throw new Error(spec.url + ": sha256 " + sum + ", expected " + spec.sha256);
+  const data = await download(spec);
   const tmp = dir + ".tmp";
   rmSync(tmp, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });

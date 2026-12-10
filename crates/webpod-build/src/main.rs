@@ -15,15 +15,16 @@ use webpod_fs::image::{Manifest, hash_chunk};
 const USAGE: &str = "usage:
   webpod-build build <source> -o OUT_DIR [--platform os/arch] [--creds user:pass]
                      [--chunk-size BYTES] [--compress lz4|lz4hc|...] [--add DIR]...
-                     [--mkfs PATH] [--keep-tar] [--share webpod-home|webpod-tmp]...
+                     [--mkfs PATH] [--keep-tar] [--share webpod-home|webpod-tmp|webpod-trees]...
                      [--env KEY=VALUE]... [--tools FILE]
       Build a webpod image from an OCI image. <source> is a registry reference
       (alpine:3.20, ghcr.io/org/img@sha256:...), oci:DIR (OCI image layout) or
       docker-archive:FILE (docker save). Writes OUT_DIR/root.erofs, root.erofs.wpim,
       image.json and build.json. --add puts a host directory on top of the image
-      (root-owned). --share declares a host share (build.json \"shares\"): its pods attach
+      (root-owned). --share declares a share (build.json \"shares\"): its pods attach
       that 9P device after the workspace's and its boot snapshot has it (host processes'
-      $HOME and /tmp with hostExec). --env sets a variable of the image's environment
+      $HOME and /tmp with hostExec; webpod-trees: host processes' read-only trees for
+      the guest). --env sets a variable of the image's environment
       (image.json, over its OCI config's). --tools FILE (a JSON list of { name, version,
       integrity, commands }) is build.json \"tools\": tool packages its pods get wpm's launchers
       for, downloaded on first use. build.json \"guestPath\" names what each directory of the
@@ -37,16 +38,18 @@ const USAGE: &str = "usage:
   webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--node PATH] [--ram MIB]
                         [--cpus N] [--data MIB] [--cmdline STR] [--no-net] [--warmup CMD]
                         [--timeout SECS]
-      Boot snapshot (booted, agent ready) of a built image for the browser engine in DIR
-      (its dist: engine-manifest.json, qemu-args.js, packaged guest files), made with
-      native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
-      writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
-      boot.json with the binding header) after resuming it once as a check. --cmdline
-      is appended to the engine's kernel command line (default init_on_free=1). Defaults
-      (--ram 1024, --data 2048, a NIC) are bootPod's, so its pods match the snapshot's binding;
-      --no-net for pods without guest networking. --warmup runs CMD on the guest console
-      before the snapshot and keeps the page cache it filled (e.g. 'node -e 0': node's code is
-      then in the snapshot's RAM instead of fetched on its first start after a resume).
+      Boot snapshot of a built image for the browser engine in DIR (its dist:
+      engine-manifest.json, qemu-args.js, packaged guest files; 0.5 or later), made with
+      native QEMU 8.2 on the engine's own command line (buildArgs, run with node): the
+      guest held by the initramfs before the pod's data disk, so that every pod resumes it.
+      Writes <image dir>/boot/ (ram.img, data.img: the data disk formatted, devstate.bin,
+      their manifests, boot.json with the binding header) after resuming it once as a check.
+      --cmdline is appended to the engine's kernel command line (default init_on_free=1).
+      Defaults (--ram 1024, --data 2048, a NIC) are bootPod's, so its pods match the
+      snapshot's binding (a pod's own data disk must be --data's size); --no-net for pods
+      without guest networking. --warmup runs CMD in the image before the snapshot and keeps
+      the page cache it filled (e.g. 'node -e 0': node's code is then in the snapshot's RAM
+      instead of fetched on its first start after a resume).
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.
@@ -221,7 +224,7 @@ fn pack_cmd(args: &[String]) -> Result<(), String> {
     let wpim = format!("{image}.wpim");
     let manifest = Manifest::decode(&std::fs::read(&wpim).map_err(|e| format!("{wpim}: {e}"))?)
         .map_err(|e| e.to_string())?;
-    let packed = build::write_pack(std::path::Path::new(image), &manifest)?;
+    let (packed, _) = build::write_pack(std::path::Path::new(image), &manifest, &[])?;
     println!(
         "{}",
         serde_json::json!({ "pack": format!("{image}.wpz"), "packedBytes": packed, "uniqueBytes": manifest.unique_bytes() })

@@ -162,9 +162,10 @@ pub fn set_env(image_json: &mut Value, env: &[(String, String)]) {
     }
 }
 
-/// The host shares an image may declare: host processes' `$HOME` and
-/// `/tmp`, served by the FS Worker (`init.shares`) and mounted in the guest with `hostExec` only.
-pub const HOST_SHARES: [&str; 2] = ["webpod-home", "webpod-tmp"];
+/// The shares an image may declare, served by the FS Worker (`init.shares`): host processes' `$HOME` and
+/// `/tmp`, mounted in the guest with `hostExec` only, and the read-only trees of host processes
+/// (`webpod-trees`), mounted in the guest once there is a tree for it.
+pub const HOST_SHARES: [&str; 3] = ["webpod-home", "webpod-tmp", "webpod-trees"];
 
 /// A tar layer from a host directory: sorted walk, root ownership, `mtime` for everything.
 pub fn dir_layer(dir: &Path, mtime: u64) -> Result<Vec<u8>> {
@@ -419,13 +420,30 @@ pub(crate) fn write_manifest(image: &Path, chunk_size: u32) -> Result<Manifest> 
 /// Deflate level of packed images (`.wpz`).
 const PACK_LEVEL: u8 = 6;
 
-/// Writes `<image>.wpz`, the packed (transport-compressed) form of `image`; returns its size.
-pub(crate) fn write_pack(image: &Path, manifest: &Manifest) -> Result<u64> {
+/// Writes `<image>.wpz`, the packed (transport-compressed) form of `image`, the chunks of `first` first in that order
+/// (`webpod_fs::image::pack_in_order`); returns its size and the bytes those chunks take in it.
+pub(crate) fn write_pack(image: &Path, manifest: &Manifest, first: &[usize]) -> Result<(u64, u64)> {
     let mut f = io::BufReader::new(File::open(image).map_err(err(image))?);
-    let pack = webpod_fs::image::pack(&mut f, manifest, PACK_LEVEL).map_err(|e| e.to_string())?;
+    let pack = if first.is_empty() {
+        webpod_fs::image::pack(&mut f, manifest, PACK_LEVEL)
+    } else {
+        webpod_fs::image::pack_in_order(&mut f, manifest, PACK_LEVEL, first)
+    }
+    .map_err(|e| e.to_string())?;
     let out = PathBuf::from(format!("{}.wpz", image.display()));
     fs::write(&out, &pack).map_err(err(&out))?;
-    Ok(pack.len() as u64)
+    // (the pack's index: 16 bytes a chunk after a 48-byte header, its offset and stored length first)
+    let mut offsets = std::collections::HashSet::new();
+    let mut first_bytes = 0u64;
+    for &i in first.iter().filter(|&&i| i < manifest.chunk_count()) {
+        let at = 48 + 16 * i;
+        let offset = u64::from_le_bytes(pack[at..at + 8].try_into().expect("8 bytes"));
+        let len = u32::from_le_bytes(pack[at + 8..at + 12].try_into().expect("4 bytes"));
+        if len > 0 && offsets.insert(offset) {
+            first_bytes += u64::from(len);
+        }
+    }
+    Ok((pack.len() as u64, first_bytes))
 }
 
 fn err(p: &Path) -> impl FnOnce(io::Error) -> String + '_ {
@@ -509,7 +527,7 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
     f.set_len(len.div_ceil(4096) * 4096).map_err(err(&erofs))?;
     drop(f);
     let manifest = write_manifest(&erofs, o.chunk_size)?;
-    let packed = write_pack(&erofs, &manifest)?;
+    let (packed, _) = write_pack(&erofs, &manifest, &[])?;
     let path = cfg["env"].as_array().and_then(|env| {
         env.iter()
             .filter_map(|e| e.as_str()?.strip_prefix("PATH="))

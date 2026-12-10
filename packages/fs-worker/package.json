@@ -31,6 +31,7 @@
   },
   "scripts": {
     "build:wasm": "sh build.sh",
+    "test": "node --test test/*.test.mjs",
     "test:browser": "node test/browser.mjs"
   }
 }

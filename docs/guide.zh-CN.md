@@ -21,11 +21,11 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ### 浏览器兼容性
 
-- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步访问句柄、JSPI、宿主执行模式）。
+- **Chromium（Chrome / Edge）**：完整支持（OPFS 同步访问句柄、JSPI、宿主执行模式；自 0.5 起默认开启工作区小文件打包）。
 - **Firefox**：完整支持（OPFS；Firefox 153 起支持 JSPI；默认开启工作区小文件打包）。
 - **Safari / WebKit（macOS & iOS）**：支持，Safari 与 iOS 上默认开启工作区小文件打包。WebKit 下容器的 CPU 仿真明显较慢，Node.js 场景建议使用宿主执行模式（`node-fast` 镜像并启用 `hostExec`）。WebKit 的存储配额行为有所不同，详见 [docs/deploy.md](deploy.md) 的“Storage”一节。
 
-Pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 IndexedDB）。
+pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 IndexedDB）。
 
 ---
 
@@ -37,17 +37,17 @@ Pod 的磁盘与缓存保存在页面源的 OPFS 中（OPFS 不可用时使用 I
 2. **仿真引擎**：`webpod-engine-qemu-wasm-<version>.tar.zst`（GPL-2.0 协议，独立分发）。
 3. **容器镜像**：内置镜像（`base`、`node`、`node-fast`、`python`，由 [webpod-images](https://github.com/webpodjs/webpod-images) 以相同版本号发布），或通过 `webpod-build` 构建的自定义镜像。
 
-> **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），Pod 首次启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
+> **提示**：请保持引擎与镜像版本一致。发布的镜像带有与该版本引擎构建绑定的启动快照（Boot Snapshot），pod 启动只需数秒即可从快照恢复，而无需约 20 秒的 Linux 冷启动；引擎构建不匹配时会冷启动。
 >
-> 在手机与平板上，如果镜像提供了小内存的启动快照（webpod-images 的 `node-fast` 与 `node`：`boot-384m/`，guest 内存 384 MiB 而不是 1 GiB；guest 内存是 Pod 占用的大头，而这些设备上页面可用的内存很少），Pod 会使用它：SDK 在 `bootSnapshot` 的多个 URL 中选择，应用给出 `memory` 时选与之相同的那个。
+> 在手机与平板上，如果镜像提供了小内存的启动快照（webpod-images 的 `node-fast` 与 `node`：`boot-384m/`，客户机内存 384 MiB 而不是 1 GiB；客户机内存是 pod 占用的大头，而这些设备上页面可用的内存很少），pod 会使用它：SDK 在 `bootSnapshot` 的多个 URL 中选择，应用给出 `memory` 时选与之相同的那个。
 >
-> 仅限首次启动：之后的启动是冷启动，因为数据盘此后已被改动。设置 `bootSnapshotResume: "always"`（`bootPod` 的选项，或 `engine.bootSnapshotResume`）后每次启动都从快照恢复，每次都重新使用快照的数据盘：**容器在共享目录（`/workspace`、`$HOME`、`/tmp`）之外对根文件系统的改动会在每次启动时被丢弃**（`apk add`、`npm i -g`、其他位置的文件）。它要求工作区没有 `localPaths`（与宿主进程的要求相同）；有 `localPaths` 时 Pod 冷启动。
+> 每次启动都会从快照恢复（自 0.5 起，快照在挂载 pod 的数据盘之前拍摄）：首次启动使用快照的数据盘，之后的启动使用 pod 自己的数据盘，保持上次留下的样子，前提是快照已在 pod 的存储中。尚未存有快照的 pod（镜像更新后的首次启动）会使用已缓存的镜像冷启动，并在后台获取快照，供下次启动使用。数据盘的大小必须与快照的相同（2 GiB，即 `bootPod` 的默认值）；大小不同时 pod 冷启动。0.4 及更早版本镜像的快照是在挂载数据盘之后拍摄的：只有 pod 的首次启动能从它恢复。设置 `bootSnapshotResume: "always"`（`bootPod` 的选项，或 `engine.bootSnapshotResume`）后，每次启动都重新使用快照的数据盘恢复：**容器在共享目录（`/workspace`、`$HOME`、`/tmp`）之外对根文件系统的改动会在每次启动时被丢弃**（`apk add`、`npm i -g`、其他位置的文件）。它要求工作区没有 `localPaths`（与宿主进程的要求相同）；有 `localPaths` 时，0.5 的快照以 pod 现有的数据盘恢复，更早的快照则冷启动。
 
 下载方式请参阅 [docs/quickstart.md](quickstart.md) 以及 [docs/deploy.md](deploy.md) 的“Release assets”一节。
 
 ---
 
-## 3. 启动一个 Pod
+## 3. 启动一个 pod
 
 ### 通过 `@webpodjs/vite-plugin` 启动（推荐）
 
@@ -74,7 +74,7 @@ import { bootPod, preview } from "virtual:webpod";
 
 const pod = await bootPod({
   image: "node-fast",
-  id: "my-workspace", // Pod 的持久化存储：刷新后使用同一 id 即为同一个 Pod
+  id: "my-workspace", // pod 的持久化存储：刷新后使用同一 id 即为同一个 pod
   hostExec: { node: true },
 });
 ```
@@ -107,9 +107,9 @@ const pod = await Pod.boot({
 
 引擎选项（启动快照、日志、超时）、宿主执行模式与执行源的说明见 [packages/sdk/README.md](../packages/sdk/README.md) 与 [docs/deploy.md](deploy.md)。
 
-### guest 就绪之前（`waitFor: "host"`）
+### 客户机就绪之前（`waitFor: "host"`）
 
-`Pod.boot` 默认在 guest 启动完成后才返回。传入 `waitFor: "host"` 后，只要 pod 自身这一侧就绪（FS Worker 与工作区、net Worker、宿主进程）就会返回，引擎在后台继续启动。这样编辑器可以在 Linux 启动完成之前就显示文件树，并启动宿主进程（`node`、`npm`、Node 扩展宿主）：
+`Pod.boot` 默认在客户机启动完成后才返回。传入 `waitFor: "host"` 后，只要 pod 自身这一侧就绪（FS Worker 与工作区、net Worker、宿主进程）就会返回，引擎在后台继续启动。这样编辑器可以在 Linux 启动完成之前就显示文件树，并启动宿主进程（`node`、`npm`、Node 扩展宿主）：
 
 ```js
 const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "host" });
@@ -120,7 +120,18 @@ const git = pod.exec("git", ["status"]); // 等 guest 就绪后在 guest 中运�
 await pod.ready.guest; // guest 已就绪：pod.guestState 为 "ready"
 ```
 
-guest 就绪之前，需要 guest 的操作会等待它：工作区以外路径的 `pod.fs`、在 guest 中运行的进程（node、npm、npx 以及 wpm 工具以外的命令，后者由镜像对其 `PATH` 的清单路由到宿主：见 [host-exec.zh-CN.md](host-exec.zh-CN.md) 的“客户机就绪之前”；以及带 `pty` 的进程）、快照。连接只有 guest 才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果 guest 没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要 guest 的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
+客户机就绪之前，需要客户机的操作会等待它：工作区以外路径的 `pod.fs`、在客户机中运行的进程（node、npm、npx 以及 wpm 工具以外的命令，后者由镜像对其 `PATH` 的清单路由到宿主：见 [host-exec.zh-CN.md](host-exec.zh-CN.md) 的“客户机就绪之前”；以及带 `pty` 的进程）、快照。连接只有客户机才能提供服务的端口会被直接拒绝（`ECONNREFUSED`）。如果客户机没能启动，`pod.ready.guest` 以 `Pod.boot` 本来会抛出的错误 reject，`pod.guestState` 变为 `"failed"`，所有需要客户机的调用都以同一错误 reject；工作区与宿主进程继续可用，直到 `pod.dispose()`。等待中的调用本身没有超时，需要时请让 `pod.ready.guest` 与自己的超时竞争（race）。详见 [design/staged-boot.md](design/staged-boot.md)。
+
+**工作区优先**（`waitFor: "workspace"`）：FS Worker 一旦提供工作区（以及由它提供时的 `$HOME` 和 `/tmp`），`Pod.boot` 就返回，早于 net Worker 和宿主进程。在慢速网络上，net Worker 的下载不再与 FS Worker 的下载争抢带宽，因此编辑器的文件树会更早出现：10 Mbit/s 下约早 1.4 s，2 Mbit/s 下约早 6 s，而宿主进程就绪的时间与 `"host"` 大致相同。工作区上的 `pod.fs` 立即可用，包括 `watch`。进程、`pod.net` 和 `pod.tools` 会等待 `pod.ready.host`，在此之前 `pod.hostExec.status.node` 为 `"starting"`。在此期间启动的进程会在宿主阶段完成后才开始运行；在那之前它的 `runner` 为 `undefined`。
+
+```js
+const pod = await bootPod({ image: "node-fast", hostExec: { node: true }, waitFor: "workspace" });
+await pod.fs.readdir("/workspace"); // 立即可用
+pod.hostExec.status.node; // "starting"
+await pod.ready.host; // 宿主进程、pod.net：与 waitFor "host" 之后相同
+```
+
+如果宿主阶段失败（net Worker 没能启动），`pod.ready.host` 以该错误 reject；等待它的进程和连接，以及 `pod.ready.guest`，也以同一错误 reject。工作区继续可用，因此应用可以提示“终端不可用”，同时保留编辑器。0.5 之前的执行源无法以这种方式启动：`Pod.boot` 会立即以 `UNSUPPORTED` reject（消息以 `UNSUPPORTED: waitFor "workspace":` 开头），此时可以改用 `waitFor: "host"` 启动。
 
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
@@ -166,12 +177,12 @@ const { code, signal } = await proc.exit;
 
 ## 5. 文件系统、持久化与快照
 
-每个 Pod 包含三层存储结构：
+每个 pod 包含三层存储结构：
 
 | 挂载点 | 底层存储 | 行为说明 |
 |---|---|---|
 | `/`（根文件系统） | 只读 EROFS 镜像，以数据盘作为 overlay 的可写上层 | 镜像按块通过 HTTP Range 懒加载并缓存在 OPFS 中；对 `/` 下任意位置的写入都落在数据盘上 |
-| `/data`（数据盘） | 以 OPFS 分块存储的 ext4 块设备 | 跨刷新持久化，每个 Pod `id` 一个 |
+| `/data`（数据盘） | 以 OPFS 分块存储的 ext4 块设备 | 跨刷新持久化，每个 pod `id` 一个 |
 | `/workspace`（共享工作区） | 基于 9P 的共享卷（OPFS） | 页面（`pod.fs`）与容器/宿主进程均可直接读写，支持变更监听与多标签页共享 |
 
 ### 文件读写示例
@@ -192,6 +203,15 @@ const tar = await new Response(exportTar(pod.fs, "/workspace")).blob();
 await importTar(other.fs, tar, "/workspace");
 ```
 
+要跟踪变更（例如编辑器的文件树、构建），可以用 `pod.fs.watch`，它按批调用监听函数。`/workspace` 和宿主共享目录（`/root`、`/tmp`）大约每 30 ms 最多送出一批，无论变更来自页面、客户机进程、宿主进程还是其他标签页。`exclude` 可以排除不需要的路径，例如依赖目录。其中的 glob 相对于被监视的路径，与 VS Code 的 `files.watcherExclude` 一致：
+
+```ts
+const watcher = await pod.fs.watch("/workspace", (events) => {
+  for (const { type, path } of events) console.log(type, path); // "create" | "modify" | "delete" | "overflow"
+}, { recursive: true, exclude: ["**/node_modules/*/**", "**/.git/objects/**"] });
+await watcher.close();
+```
+
 ### 快照保存与恢复
 
 ```ts
@@ -205,6 +225,65 @@ const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { r
 
 快照与拍摄时的镜像绑定：在其他镜像上恢复会被拒绝。
 
+### 列出与删除 pod
+
+pod 的存储会一直留在浏览器中，直到被删除。`Pod.listStorage` 列出有存储的 pod：它们的 id、此刻是否有标签页在使用，以及（传入 `sizes: true` 时）大约占用多少字节。`Pod.deleteStorage` 删除一个 pod 的存储：数据盘、工作区、主目录、快照和 pod CA。之后用这个 id 启动会从空开始。pod 正在使用中时（在本页或其他标签页中）它会拒绝（`EBUSY`），除非传入 `wait: true`。请先 dispose 该 pod。对于在执行源中运行过的 pod（`hostExec`），请传入它启动时使用的同一个 `executionOrigin`：
+
+```ts
+import { Pod } from "@webpodjs/sdk";
+
+const pods = await Pod.listStorage({ sizes: true }); // [{ id: "my-workspace", inUse: false, bytes: 52428800 }, ...]
+await pod.dispose();
+await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspace", "webpod-ws/my-workspace", ...] }
+```
+
+`pod.dispose({ deleteStorage: true })` 一次完成这两步：先 dispose 该 pod，再在它运行的地方删除它的存储。
+
+### 浏览器清除的存储
+
+浏览器可能在应用没有要求的情况下清除 pod 的存储。Safari 的跟踪防护会删除跨站执行源的存储，其中的每个 pod，至多每小时一次（见 [docs/deploy.zh-CN.md](deploy.zh-CN.md) 的“执行源中的存储”），用户也可能清除某个站点的数据。此后 pod 会以空的状态启动，如同新的 pod。为了把这种情况与首次启动区分开，应用页面会在它自己的 localStorage 中记下它启动的每个 pod 的存储所在的位置：执行源，或者页面自己的源。
+
+之后的某次启动如果发现 pod 的所有存储都是新的，就会把 `pod.backend.storage.lost` 设为 `{ since, seen }`：这份存储最初被记下的时间，以及上一次启动找到它的时间（自 epoch 起的毫秒数）。它还会通过 `engine.onLog` 记录一条警告，没有 `engine.onLog` 时使用 `console.warn`。请告知用户，而不是只显示一个空项目：
+
+```ts
+import type { FsEphemeral } from "@webpodjs/sdk";
+
+const lost = (pod.backend as { storage?: FsEphemeral | null }).storage?.lost;
+if (lost) showNotice(`浏览器清除了这个项目的文件（上次打开于 ${new Date(lost.seen).toLocaleString()}）。`);
+```
+
+- 每次发现 pod 的存储全部是新的启动，`pod.backend.storage.fresh` 都为 true，首次启动也是如此。只有发现存储已丢失的那一次启动会报告 `lost`，之后的启动都是正常启动。
+- 记录按 pod 的 `persist` 名称保存，没有时按它的 id 保存。`Pod.deleteStorage` 和 `pod.dispose({ deleteStorage: true })` 会删除这条记录，因此下一次启动是首次启动。对于 `persist` 名称与 id 不同的 pod，请把该名称作为 `caKey` 传给 `Pod.deleteStorage`。
+- 临时 pod 从不被记录。
+- 清除应用自身站点的数据时，这些记录也会一起被清除，因此在页面中运行的 pod 此时不会被报告。
+
+### 往返缓存中的页面
+
+浏览器可能把用户离开的页面冻结后保留在往返缓存（back/forward cache）中，以便用户点“后退”时立即显示。iOS Safari 会把页面的 Worker 连同它们打开的 pod 存储（Web Lock 和 OPFS 句柄）一起冻结，于是同一 pod 的另一个页面无法启动（`pod "..." is already open in another tab or worker`），直到结束 Safari。因此，当页面进入往返缓存时（`persisted` 为真的 `pagehide`），pod 会主动释放：
+
+- 它的宿主进程结束；
+- 它的 FS Worker 关闭 pod 的存储并被终止；
+- pod 拒绝之后的调用（`DISPOSED`）。
+
+执行源的 iframe 会收到自己的 `pagehide`，同样如此。页面恢复时（`persisted` 为真的 `pageshow`），pod 已被 dispose，并发出 `released` 事件；随后页面重新加载，从而重新启动 pod，除非某个监听器调用了 `preventDefault()`：
+
+```ts
+pod.on("released", (event) => {
+  event.preventDefault(); // 保留页面原样：自行重新启动 Pod
+  void bootAgain();
+});
+```
+
+当另一个页面持有 pod 的存储时，正在启动的页面会先等待最多 3 s，以防那个页面仍在释放。若之后存储仍被持有，启动会以 `EIO` 失败；若持有者也没有应答，错误信息会说明原因：旧版 SDK 的页面留在往返缓存中，或是被冻结的标签页。请关闭那个标签页或结束浏览器，然后重新加载。纯宿主 pod 则会改为在内存中使用工作区，并给出说明同样原因的警告。
+
+### 临时 pod
+
+用 `ephemeral: true` 启动的 pod 不保留任何东西。它的数据盘、工作区和主目录都在内存中，pod 被 dispose 或页面关闭后即消失。它不持有锁，所以即使 id 相同，每个标签页也会得到各自独立的 pod，`Pod.listStorage` 也永远不会列出它。适合用于嵌入和一次性沙箱。镜像和启动快照的下载仍会进入源级共享缓存，因此同一镜像的下一个 pod 启动更快；`ephemeral: { cache: false }` 会把这些也留在内存中，这样完全不会向浏览器存储写入任何内容。`maxBytes` 限制工作区和主目录各自最多能存放的数据量，超出后写入会以 `ENOSPC` 失败：
+
+```ts
+const pod = await bootPod({ image: "node-fast", ephemeral: { maxBytes: 512 << 20 } });
+```
+
 更多关于配额管理、工作区小文件打包与 IndexedDB 回退的细节，请参阅 [docs/design/storage.md](design/storage.md)。
 
 ---
@@ -213,7 +292,7 @@ const restored = await bootPod({ image: "node-fast", id: "my-workspace", fs: { r
 
 ### 出站网络（Egress）
 
-默认情况下，容器及宿主进程的 HTTP(S) 与 WebSocket 流量会通过浏览器原生 `fetch()` / `WebSocket` 透明发出，并由每个 Pod 独立的 CA 证书完成 TLS 拦截与信任。对于已开放 CORS 的源（如 npm、PyPI）可开箱即用。
+默认情况下，容器及宿主进程的 HTTP(S) 与 WebSocket 流量会通过浏览器原生 `fetch()` / `WebSocket` 透明发出，并由每个 pod 独立的 CA 证书完成 TLS 拦截与信任。对于已开放 CORS 的源（如 npm、PyPI）可开箱即用。
 
 如需访问未开放 CORS 的站点或使用原始 TCP/UDP 协议，可配置 CORS 代理或 L4 中继：
 
@@ -243,7 +322,7 @@ const url = await pod.net.expose(5173, preview);
 // 直接从宿主页面调用容器内 HTTP 接口
 const resp = await pod.fetch("http://localhost:5173/api/health");
 
-// 撤销该端口的预览：其 URL（包括已打开的预览）返回 503，与未暴露的 Pod 相同；其他端口的预览不受影响
+// 撤销该端口的预览：其 URL（包括已打开的预览）返回 503，与未暴露的 pod 相同；其他端口的预览不受影响
 pod.net.unexpose(5173);
 ```
 

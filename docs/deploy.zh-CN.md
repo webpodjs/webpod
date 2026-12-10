@@ -25,17 +25,26 @@ Cross-Origin-Embedder-Policy: require-corp
 
 在控制台中检查：`crossOriginIsolated === true`。
 
+请通过 **HTTP/2 或 HTTP/3** 提供这些资源，并使用会按优先级调度响应的服务器（Cloudflare 以及大多数 CDN 都会）：pod 的客户机下载（引擎、镜像、启动快照）以低优先级进行，宿主进程的文件（node 的库、npm 的树、node Worker 的脚本）以高优先级进行。这样在慢速网络上宿主进程会先启动，而客户机就绪的时间与之前相同（Chromium，10 Mbit/s：第一个宿主进程在启动后 11 秒运行，此前为 37–41 秒）。在 HTTP/1.1 上，优先级的作用很小。自建的服务器只有在其套接字中待发送的数据很少时才能按优先级调度：请把 `TCP_NOTSENT_LOWAT` 设得较低（Linux 上 `net.ipv4.tcp_notsent_lowat = 16384`，Cloudflare 就是这样设置的）。否则已经排进套接字的低优先级数据会先发出：在 2 Mbit/s 的链路上，FS Worker 的 21 KB 镜像清单在引擎的数据之后等了 11 秒。
+
+**两个大文件带有 gzip 副本**（自 0.5 起），首次打开时会改为获取它们：引擎的客户机包（`engine/webpod-guest.data.gz`：22.2 MB 中的 5.9 MB，位于引擎的 dist 中，并在其 `engine-manifest.json` 中列为 `dataGzip`），以及宿主进程使用的 npm 只读树（`host-exec/tree.bin.gz`：17.1 MB 中的 4.0 MB）。CDN 会压缩文本，但不压缩 `application/octet-stream`，因此在浏览器支持 `DecompressionStream` 时，引擎和 SDK 会获取这些副本并边下载边解码（只读树直接解码进它的 `SharedArrayBuffer`）。请按原样提供它们，使用 `application/octet-stream`（或 `application/gzip`），**不要带 `Content-Encoding`**：浏览器解码后交出的副本不会被采用，文件本身会被重新获取。没有副本时会直接获取文件本身（只读树在其副本返回 404 之后）。`vite build` 会随 `hostExec.tree` 写出只读树的副本；以其他方式提供 host-exec 时，可用 `gzip -9 -k tree.bin` 生成，或使用 vite 插件的 `gzipCopy`，后者还会把只读树的大小写进 gzip 头，页面因此无需多一次复制即可解码。在 10 Mbit/s 下（HTTP/1.1，Chromium），首次打开一个带宿主进程的 `node-fast` Pod 下载了 64.2 MB（原为 93.5 MB），第一个宿主进程在 49 s 时运行（原为 71 s），客户机在 53 s 时就绪（原为 76 s）。
+
 ## `vite build` 的产物
 
 ```
 dist/index.html, dist/assets/... the app
 dist/webpod-sw.js preview service worker (pod.net.expose), scope: the app
-dist/webpod/engine/                   engine build (engine-manifest.json, .wasm, .data, ...)
-dist/webpod/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
-dist/webpod/images/<name>/ pod images, unless copy: { images: false }
+dist/webpod/v<version>/engine/        engine build (engine-manifest.json, .wasm, .data, ...)
+dist/webpod/v<version>/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
+dist/webpod/v<version>/host-exec/     host processes' Worker and npm's tree.bin (hostExec)
+dist/webpod/v<version>/images/<name>/ pod images, unless copy: { images: false }
 ```
 
 service worker 必须留在应用的根路径（它的作用域必须包含页面）。`.wasm` 必须以 `application/wasm` 提供（用于流式编译）。
+
+`<version>` 是所安装的 `@webpodjs/sdk` 的版本，与 webpodexec.top（`/webpod/v<version>/`）相同，所以每个新版本都有新的路径。
+- **永久缓存**：某个发布版本的 `fs-worker/`、`net-worker/` 和 `host-exec/`，它们在该路径下永不改变（`Cache-Control: public, max-age=31536000, immutable`）。对于版本与 SDK 相同的已安装包，`vite preview` 会发送这个响应头。npm 只读树（`host-exec/tree.bin`）的 URL 带有其内容哈希（`?<hash>`），所以 `host-exec/` 的规则对它同样安全。
+- **重新验证**：其余文件。`engine/` 和 `images/` 是你自己的目录，新的引擎或镜像构建会在同一路径下改变它们；HTML 同样需要重新验证。
 
 ## 镜像
 
@@ -55,7 +64,7 @@ await bootPod({
 });
 ```
 
-文件通过清单按内容寻址：可以永久缓存它们，新镜像发布到新的路径下。启动快照（`webpod-build snapshot`，`docs/design/snapshot.md`）放在镜像旁边的 `boot/` 中，使用同样的 CORS 头：`boot.json`、`devstate.bin`，以及 `ram.img` / `data.img` 的 `.wpim` 和 `.wpz`（原始文件是稀疏文件，只作后备）。其他 guest 内存的变体放在它旁边（`boot-384m/`，`webpod-build snapshot --ram 384`）：把它们都传入（`boot: [".../boot/", ".../boot-384m/"]`），SDK 会选与 `memory` 相同的那个，未给出时在手机或平板上选内存最小的那个。它们与引擎构建绑定：每个新引擎都要重新制作，并将其 URL 与镜像的一起传入（`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`）。如果镜像的 `build.json` 中有 `shares`（`node-fast`：`["webpod-home", "webpod-tmp"]`，即宿主进程的 `$HOME` 和 `/tmp`），它的启动快照是带着这些 9P 设备制作的：要把它们交给它的 FS Worker（`init.shares`；`bootPod` 会这样做），否则快照无法恢复（SDK 会在日志中说明），pod 将冷启动。
+文件通过清单按内容寻址：可以永久缓存它们，新镜像发布到新的路径下。启动快照（`webpod-build snapshot`，`docs/design/snapshot.md`）放在镜像旁边的 `boot/` 中，使用同样的 CORS 头：`boot.json`、`devstate.bin`，以及 `ram.img` / `data.img` 的 `.wpim` 和 `.wpz`（原始文件是稀疏文件，只作后备）。其他 guest 内存的变体放在它旁边（`boot-384m/`：`webpod-build snapshot --ram 384` 写出的是 `boot/`，再把它移到那里，webpod-images 的 `build.sh` 对镜像的 `boot-variants` 就是这样做的）：把它们都传入（`boot: [".../boot/", ".../boot-384m/"]`），SDK 会选与 `memory` 相同的那个，未给出时在手机或平板上选内存最小的那个。它们与引擎构建绑定：每个新引擎都要重新制作，并将其 URL 与镜像的一起传入（`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`）。pod 每次启动都会从它恢复（0.5 的快照在挂载 pod 的数据盘之前拍摄）：首次启动使用快照的数据盘，之后的启动使用 pod 自己的数据盘，其大小必须与快照的相同（`webpod-build snapshot --data`，默认 2 GiB，与 `bootPod` 的 `dataSize` 相同；大小不同时冷启动），前提是快照已在 pod 的存储中。镜像的快照更新后的首次启动，会使用已缓存的镜像冷启动，并以低优先级在后台获取新快照，供下次启动使用。如果镜像的 `build.json` 中有 `shares`（`node-fast`：`["webpod-home", "webpod-tmp"]`，即宿主进程的 `$HOME` 和 `/tmp`），它的启动快照是带着这些 9P 设备制作的：要把它们交给它的 FS Worker（`init.shares`；`bootPod` 会这样做），否则快照无法恢复（SDK 会在日志中说明），pod 将冷启动。
 
 ## 发布资产
 
@@ -63,17 +72,18 @@ await bootPod({
 
 | 资产 | 发布 | 内容 |
 |---|---|---|
-| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | 引擎 dist（`engine-manifest.json` 及其列出的文件）。QEMU-Wasm 采用 GPL-2.0 许可，与 Apache-2.0 许可的各个包分开分发 |
+| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | 引擎 dist（`engine-manifest.json` 及其列出的文件；自 0.5 起包括客户机包的 gzip 副本 `webpod-guest.data.gz`，以及恢复时改为加载的 ROM 包 `webpod-guest-roms.data` 及其 gzip 副本和加载器）。QEMU-Wasm 采用 GPL-2.0 许可，与 Apache-2.0 许可的各个包分开分发 |
 | `webpodjs-<package>-X.Y.Z.tgz` | webpod | npm 包：`@webpodjs/sdk`、`react`、`vite-plugin`、`fs-worker`、`net-worker`、`abi` |
 | `webpodjs-host-exec-X.Y.Z.tgz` | webpod | `@webpodjs/host-exec`（自 0.2.0 起）：宿主进程的 node Worker，只打包，不发布到 npm |
 | `release.json`、`SHA256SUMS` | webpod | 索引（引擎构建 id、各个包）和校验和 |
 | `webpod-image-<name>-X.Y.Z.tar.zst` | webpod-images | 内置镜像（`base`、`node`、`node-fast`、`python`）：`root.erofs`、`.wpim`、`.wpz`、`image.json`、`build.json` 和 `boot/`（针对本发布版引擎的启动快照）。`node-fast`（自 0.2.0 起）是用于宿主进程的 `node`（`docs/host-exec.md`） |
-| `webpod-npm-tree-X.Y.Z.bin` | webpod-images | 宿主进程使用的 npm 只读树（`hostExec.tree`，自 0.2.0 起）：node 镜像自带的 npm，自 0.3.0 起包括它的 corepack，自 0.3.2 起包括它的 yarn 1 |
+| `webpod-npm-tree-X.Y.Z.bin` | webpod-images | 宿主进程使用的 npm 只读树（`hostExec.tree`，自 0.2.0 起）：node 镜像自带的 npm，自 0.3.0 起包括它的 corepack，自 0.3.2 起包括它的 yarn 1。请把它的 gzip 副本以 `tree.bin.gz` 的名字放在旁边（见上文） |
 | `images.json`、`SHA256SUMS` | webpod-images | 索引（引擎构建、各镜像、每个启动快照绑定的引擎、只读树的 npm 版本）和校验和 |
 
 ```sh
-v=0.3.2; base=https://github.com/webpodjs/webpod/releases/download/v$v
-images=$base   # up to 0.3.2; later releases: https://github.com/webpodjs/webpod-images/releases/download/v$v
+v=X.Y.Z   # 某个发布版的版本号：https://github.com/webpodjs/webpod/releases
+base=https://github.com/webpodjs/webpod/releases/download/v$v
+images=https://github.com/webpodjs/webpod-images/releases/download/v$v   # 0.3.2 及以前：images=$base
 curl -LO "$base/webpod-engine-qemu-wasm-$v.tar.zst" && curl -L "$base/SHA256SUMS" | sha256sum --ignore-missing -c
 curl -LO "$images/webpod-image-node-$v.tar.zst" && curl -L "$images/SHA256SUMS" | sha256sum --ignore-missing -c
 mkdir -p webpod/engine webpod/images/node
@@ -148,7 +158,7 @@ await bootPod({
 每个文件都要带上这些响应头：`Cross-Origin-Embedder-Policy: require-corp` 和 `Cross-Origin-Resource-Policy: cross-origin`（由跨源隔离的应用嵌入），以及 `Content-Security-Policy: frame-ancestors https://app.example.com`（同样的源）。如果这些文件不在源的根路径，`preview-serviceworker.js` 还需要 `Service-Worker-Allowed: /`：在每个预览一个源的情况下，中继为整个源注册该 worker，以便在根路径提供预览（没有这个头时，worker 只作用于文件所在的目录，预览保留前缀，并在控制台中给出警告）。带 `previewOrigin: { url, hosts }` 运行 `vite build` 会写出该目录（`dist-preview/`，附带一个供 Netlify 和 Cloudflare Pages 使用的 `_headers` 文件）；应用随后使用 `relay: "<url>preview-relay.html"`。
 
 - **使用另一个站点**，即另一个可注册域名下的主机名（为 `app.example.com` 使用 `example-usercontent.com`），而不是应用的子域名：子域名共享为父域设置的 cookie，并且属于同站。
-- **每个预览一个源**：在中继 URL 中加入 `{id}`（`https://{id}.preview.example-usercontent.com/preview-relay.html`），并在每个子域名上提供相同的文件（通配符 DNS 和证书）。SDK 为每个 pod 和端口用一个随机 id 替换 `{id}`，保存在应用源的 localStorage 中（重新加载后同一预览得到同一个源）。这样每个预览源只服务一个 pod：应用只打开该 pod 的端口，因此一个 pod 的页面无法访问另一个 pod 或其预览。别人不知道这些名称，而且浏览器按嵌入站点对 iframe 的 service worker 进行分区，所以多个应用共享的域名可以接纳其中任何一个（`{ "hosts": ["*"] }`、`frame-ancestors *`）。如果该域名在公共后缀列表（Public Suffix List）上，预览的 cookie 也会相互隔离。
+- **每个预览一个源**：在中继 URL 中加入 `{id}`（`https://{id}.preview.example-usercontent.com/preview-relay.html`），并在每个子域名上提供相同的文件（通配符 DNS 和证书）。SDK 为每个 pod 和端口用一个随机 id 替换 `{id}`，保存在应用源的 localStorage 中：用 `persist` 启动的 pod 按该名称保存这些 id，因此重新加载后其预览得到同样的源（其他 pod 的 id 每次启动都是新的）。页面在暴露预览期间持有这些 id（Web Lock），因此同一个持久 pod 的第二个标签页在此期间会得到它自己的 id。这样每个预览源只服务一个 pod：应用只打开该 pod 的端口，因此一个 pod 的页面无法访问另一个 pod 或其预览。别人不知道这些名称，而且浏览器按嵌入站点对 iframe 的 service worker 进行分区，所以多个应用共享的域名可以接纳其中任何一个（`{ "hosts": ["*"] }`、`frame-ancestors *`）。如果该域名在公共后缀列表（Public Suffix List）上，预览的 cookie 也会相互隔离。
 - **不含 `{id}` 时，一个预览源服务应用的所有 pod**：任何 pod 提供的页面都能访问在该源上预览的每个 pod 的每个端口（通过与它同源的中继 iframe），可以操纵它们的预览，并在共享的 service worker 中替它们作答。
 - 无论哪种情况，客户机的页面都与它自己的中继 iframe 同源：它可以注销该源的 service worker，但这只会破坏它自己的预览。
 - `<PodPreview>` 会对预览源上的预览启用沙箱（`@webpodjs/react` 的 `PREVIEW_SANDBOX`：允许脚本、同源、表单、模态框、弹出窗口、下载，但不允许顶层导航），因此客户机的页面无法把应用页面导航走；SDK 的中继 iframe 只有 `allow-scripts allow-same-origin`。你自己的 iframe 也可以使用同样的 `sandbox`。
@@ -219,7 +229,7 @@ const pod = await Pod.boot({
 
 使用 `node-fast` 时，把它的宿主共享加入 `init`（`shares: ["webpod-home", "webpod-tmp"]`，即其 build.json 中的值）：这样宿主进程就有可写的 `$HOME` 和 `/tmp`，客户机也会挂载它们（packages/fs-worker/README.md 的“Host shares”），并且它的启动快照可以恢复。
 
-- 控制器运行在 iframe 中，与 FS 和 net Worker 相邻：宿主 Worker 及其池、node 的 lib（`node-lib.json`，由 iframe 的页面获取一次并共享，因为 Worker 不能自行获取）、编译好的 wasm Module，以及工作区中的 npm wasm 缓存。应用中的 `pod.hostExec` 是它的代理：`status` 随启动一起到达，`enabled` 和 `fallback` 事件通过控制通道传递，`PodProcess.runner` 在 spawn 时即可知。
+- 控制器运行在 iframe 中，与 FS 和 net Worker 相邻：宿主 Worker 及其池、node 的 lib（`node-lib.json` 及其分块，由 iframe 的页面获取一次并共享，因为 Worker 不能自行获取）、编译好的 wasm Module，以及工作区中的 npm wasm 缓存。应用中的 `pod.hostExec` 是它的代理：`status` 随启动一起到达，`enabled` 和 `fallback` 事件通过控制通道传递，`PodProcess.runner` 在 spawn 时即可知。
 - `hostExec` 以数据形式传递：`workerUrl`、`tree`（URL 或 `ArrayBuffer`，不能是 `SharedArrayBuffer`）和 `sources` 由 iframe 的页面解析；`onLog` 留在应用中；`createWorker`、`preflight` 和 `sources: false` 会被拒绝（`UNSUPPORTED`）。Worker 默认为执行源的 `host-exec/worker.js`，npm 只读树默认为其 `host-exec/tree.bin`（即发布版的 `webpod-npm-tree-<version>.bin`；没有它时，node 可以在那里运行，npm 则不能）。
 - 它们的套接字经过 iframe 中的 net Worker，受其路由以及针对应用的 `deny` 路由约束：npm 能访问注册表，但不能访问应用。
 - 它们自己不做 TLS：它们的 HTTPS 通过浏览器的 `fetch()` 发出（由浏览器检查证书），而需要以 TLS 字节形式穿越网络的 TLS（中继路由）会被拒绝。它们的 TLS 服务器（`https`、vite 的 `--https`）接收的是明文：连接它们的一方来自浏览器内部（预览、`pod.fetch`、客户机、其他宿主进程），从不来自网络，因此保护它的是应用和预览源的 HTTPS。宿主进程到 pod 的 localhost 的 TLS 只有在对端是这样的服务器时才是明文；对那里的其他任何服务器（代理、隧道），它都会被拒绝（`docs/host-exec.md` 的“Security”）。
@@ -227,31 +237,37 @@ const pod = await Pod.boot({
 
 ### 托管执行源
 
-一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称）。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
+一个位于与应用**不同站点**上的静态主机（另一个可注册域名：不能是子域名，子域名共享应用的 cookie 且属于同站；SDK 会拒绝位于应用站点上的执行源，在无法判断时给出警告，例如 `co.uk` 下的两个名称；有意提供同站执行源的应用（让 pod 使用应用自身的存储，以避开浏览器对第三方 iframe 存储的限制，如 Safari 的配额，以及它会删除跨站 iframe 存储的跟踪防护，见下文）可设置 `Pod.allowSameSiteExecutionOrigin = true`：此时 pod 在那里运行的代码发出的请求会带上应用的 SameSite cookie，并且可以为应用的域名设置 cookie，SDK 会给出警告）。它的文件按版本各放在一个目录中，即 `webpod/v<version>/`（webpodexec.top 和 vite 插件的 `dist-exec/` 都如此），下文的路径都相对于这个目录。它提供 SDK 的 `dist/`（作为 `sdk/`，含 `exec-frame.html`）、引擎、FS 和 net Worker 以及镜像，完整的 host-exec `dist/`（作为 `host-exec/`：除了 `worker.js` 和 `host-node.js`，还有 iframe 为其 Worker 获取的文件 `node-lib.json`、wasm 构建，以及 `host-node-chunks.json` 列出的 host-node.js 分块 `host-node-*.js`；缺少某个分块时会给出一条指明它及其 URL 的警告，需要它的进程回退到客户机中运行），以及列出可以接入的应用源的 `sdk/webpod-exec.json`（`{ "hosts": ["https://app.example.com"] }`；iframe 会拒绝其他源）。响应头：
 
 | 路径 | 响应头 |
 |---|---|
-| 全部 | `Cross-Origin-Embedder-Policy: require-corp`、`Cross-Origin-Resource-Policy: cross-origin` |
+| 全部 | `Cross-Origin-Embedder-Policy: require-corp`、`Cross-Origin-Resource-Policy: cross-origin`、`Document-Isolation-Policy: isolate-and-require-corp` |
 | `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`（共享的执行源：`connect-src 'self' https:`，见下文） |
 | `fs-worker/*`、`net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
 | `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
 
-引擎的 Worker 需要 `'unsafe-eval'`：`engine-worker.js` 用 `new Function` 运行 emscripten 文件打包器的加载器（`webpod-guest-load.js`）。宿主进程的 Worker 也需要 `'unsafe-eval'`（node 的内置模块和 CommonJS 模块用 `new Function` 编译），并且不能连接任何地方：无论 npm 的代码如何使用，`connect-src 'none'` 都会阻止 `fetch`、`WebSocket`、`XMLHttpRequest` 和 `EventSource`（它们的套接字经过 net Worker，`node-lib.json` 来自 iframe 的页面；`blob:` 用于 ESM 加载器）。net Worker 必须保持 `connect-src` 开放：客户机的请求就是它的 `fetch()`。每个路径只设一个 CSP：第二个 CSP 只会进一步收紧第一个。应用的 iframe 由 SDK 设置 `allow="cross-origin-isolated"`；应用页面本身保持跨源隔离（只有在隔离的页面中，iframe 才能被隔离）。
+某个发布版本的 `sdk/`、`fs-worker/`、`net-worker/` 和 `host-exec/` 在其版本目录下永不改变，因此可以永久缓存（`Cache-Control: public, max-age=31536000, immutable`），webpodexec.top 和 vite 插件的 `_headers` 都是这样做的。iframe 以 `cache: "no-store"` 读取 `sdk/webpod-exec.json`。
 
-使用 `@webpodjs/vite-plugin` 时，`executionOrigin: true` 在 `vite dev` 和 `vite preview` 下提供执行源（另一个回环名称上的端口 + 2：应用在 `localhost` 时为 `127.0.0.1`，属于另一个站点），`executionOrigin: { url, hosts }` 让 `vite build` 把它写到 `dist-exec/`，并附带一个 `_headers` 文件（Netlify、Cloudflare Pages）；之后 `bootPod()` 就在那里启动。它的 `hostExec` 选项在那里以上述 CSP 提供 @webpodjs/host-exec 的 Worker（以及 npm 只读树），并开启 `executionOrigin`（除非它为 `false`）；`bootPod({ hostExec: { node: true } })` 会填入它们的 URL。
+引擎的 Worker 需要 `'unsafe-eval'`：`engine-worker.js` 用 `new Function` 运行 emscripten 文件打包器的加载器（`webpod-guest-load.js`）。宿主进程的 Worker 也需要 `'unsafe-eval'`（node 的内置模块和 CommonJS 模块用 `new Function` 编译），并且不能连接任何地方：无论 npm 的代码如何使用，`connect-src 'none'` 都会阻止 `fetch`、`WebSocket`、`XMLHttpRequest` 和 `EventSource`（它们的套接字经过 net Worker，`node-lib.json` 来自 iframe 的页面；`blob:` 用于 ESM 加载器）。net Worker 必须保持 `connect-src` 开放：客户机的请求就是它的 `fetch()`。每个路径只设一个 CSP：第二个 CSP 只会进一步收紧第一个。应用的 iframe 由 SDK 设置 `allow="cross-origin-isolated"`。通过 COOP 和 COEP，iframe 只有在隔离的页面中才能被隔离，因此在 Firefox 和 Safari 中应用页面本身需保持跨源隔离。Chromium（Chrome 和 Edge 137 及以后）依据 iframe 自己的 `Document-Isolation-Policy` 隔离它，与所在页面无关：无论该页面是通过 `Document-Isolation-Policy` 而非 COOP 和 COEP 隔离的（嵌入在另一站点页面中的应用，无法发送 COOP），还是完全没有隔离；iframe 的 Worker 也随之隔离。不支持它的浏览器会忽略该响应头；在 COOP / COEP 页面下，COEP 和 CORP 仍使 iframe 保持隔离。
+
+使用 `@webpodjs/vite-plugin` 时，`executionOrigin: true` 在 `vite dev` 和 `vite preview` 下提供执行源（另一个回环名称上的端口 + 2：应用在 `localhost` 时为 `127.0.0.1`，属于另一个站点），`executionOrigin: { url, hosts }` 让 `vite build` 把它写到 `dist-exec/`（文件位于 `webpod/v<version>/` 下），并附带一个 `_headers` 文件（Netlify、Cloudflare Pages）。`url` 是 `dist-exec/` 的托管位置：之后 `bootPod()` 就在 `<url>webpod/v<version>/sdk/exec-frame.html` 中启动。它的 `hostExec` 选项在那里以上述 CSP 提供 @webpodjs/host-exec 的 Worker（以及 npm 只读树），并开启 `executionOrigin`（除非它为 `false`）；`bootPod({ hostExec: { node: true } })` 会填入它们的 URL。
 
 **共享的执行源**（一个域名服务多个应用，类似预览域名）可以接纳任何应用（`{ "hosts": ["*"] }`、`frame-ancestors *`）：浏览器按顶层站点对嵌入 iframe 的存储进行分区，因此每个应用都会得到一个空的、独立的执行源。它的 iframe 页面还会得到 `connect-src 'self' https:`（vite 插件的 `executionHeaders(path, ["*"])`），因为各应用自己的镜像和启动快照位于别处（带 CORS 和 `Cross-Origin-Resource-Policy: cross-origin`）；iframe 的页面只运行 SDK 自己的脚本（`script-src 'self'`）。
 
 ### 执行源中的存储
 
-pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。
+pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。`Pod.listStorage({ executionOrigin })` 和 `Pod.deleteStorage(id, { executionOrigin })` 在 iframe 中运行，因此能找到这些 pod；0.5 之前部署的执行源对它们回答 `UNSUPPORTED`。
+
+**Safari 会删除跨站执行源的存储**：WebKit 的跟踪防护（ITP）会删除用户未以第一方身份交互过的站点（数周的浏览器使用期间没有交互，或从未交互）的所有脚本写入的存储（OPFS、IndexedDB、localStorage、Cache Storage），而且是在每个分区中删除。这发生在它的网站数据清除时：至多每小时一次，由导航以及浏览器启动触发。跨站执行源正是这样的站点，因为用户只会在 iframe 中看到它：其中的每个 pod，在每个应用之下，都会被删除，而应用自己的存储仍然保留；在标签页中打开着的 pod 只能凭它内存中的内容继续运行。在 iOS 26（模拟器）上，这发生在约一小时没有点击之后的第一次重新加载时，以及 Safari 结束并重新启动之后（ITP 的记录显示了每一次清除）。所有 Safari（macOS、iOS、iPadOS）以及 iOS 和 iPadOS 上的所有浏览器（都基于 WebKit）都是如此。这些 pod 之后会以空的状态启动，如同新的 pod（SDK 会指出这一点：`pod.backend.storage.lost`，见下文）。默认执行源 `webpodexec.top` 对任何应用而言都是另一个站点。需要在 Safari 中持久保存的 pod，请使用同站执行源（`Pod.allowSameSiteExecutionOrigin`，见上文“托管执行源”），其站点就是应用的站点，用户会与之交互；或者在应用页面中运行 pod（`executionOrigin: false`：仅用于你信任的代码，见上文“宿主进程”）。
 
 **WebKit 给跨源 iframe 的配额只有顶层源的十分之一**：在 Safari 和 iOS 上为若干 GB，在 Linux 上的 Playwright WebKit 中为 100 MB。在小容量 iPhone 上，存储量大的 pod（镜像、快照、大数据磁盘）可能比应用本身更早达到上限。源的存储满了会报 `ENOSPC`，无论在客户机中（`No space left on device`）还是对 `pod.fs`，而不是 `EIO`，在写入许多小文件时（npm）也是如此：找不到空间的那次写入或创建会立即得到它，工作区继续正常工作（删除文件后重新写入；在此之前刚被接受的少数文件会在下次同步时写入）。
 
 **WebKit 对通过同步访问句柄写入的每个文件按 1 MiB 的块计算配额**（包括其数据），FS Worker 对超过 16 KiB 的工作区文件、数据磁盘的块和镜像缓存使用同步访问句柄：Safari 27.2、iOS 18.6 和 26.0（模拟器）以及 Linux 上的 Playwright WebKit 都是如此，无论顶层页面还是跨站 iframe。关闭句柄或删除文件时这些配额不会归还，只有在页面关闭后才会归还：下一个页面从文件实际占用的大小开始计算。只用于读取的句柄不占用配额；`createWritable` 占用的是写入的字节数（iOS 18 没有 `createWritable`）。Chromium 在句柄打开期间预留同样的配额，关闭时归还。因此在 WebKit 支持 `createWritable` 且配额较小的地方（Linux 上的 Playwright WebKit：约 1 GB，在其他站点的 iframe 中为 100 MB），FS Worker 用它写入新文件：超过 16 KiB 的工作区文件在关闭时（或 fsync 时，或在下次同步时）整体写入；镜像缓存块和快照数据块立即写入。之后对这类文件的修改通过同步访问句柄进行，届时才计入其 MiB；数据磁盘的块（4 MiB，原地写入）和元数据日志仍使用同步访问句柄。在 Playwright WebKit（顶层页面）中，从快照启动 node-fast 计入 22.6 MB 而不是 47 MB，之后宿主模式下对 154 个包执行 `npm ci` 计入 190 MB 而不是 880 MB（文件实际占用 135 MB）。但每个 `createWritable` 流都会在浏览器的临时目录中留下整个文件的副本，WebKit 不会删除它们（macOS 会清理三天未使用的文件，iOS 在需要空间时清理）。Safari 和 iOS 的配额有数十 GB（在其他站点的 iframe 中为几 GB），并且会随使用量增长，它们会在拒绝请求之前测量源中的文件：在那里每个文件都通过同步访问句柄写入（0.3.2），不会留下副本，而 `navigator.storage.estimate()` 对自 WebKit 上次测量以来写入的每个文件计入 1 MiB 或更多（一次 npm 安装的数千个文件：页面存活期间可达数 GB），而不是文件实际占用的大小。iOS 18 没有 `createWritable`。`packages/fs-worker/test/quota-cap.html` 可在浏览器中测量这一点，无论顶层页面还是被其他站点嵌入。
 
 **Linux 上的 Playwright WebKit 给顶层页面的配额约为 1 GB**（Mac 上的 Safari 为数十 GB）：由于通过同步访问句柄写入的每个文件在页面关闭前至少按 1 MiB 计算，包含许多小文件的项目可能会把它填满。这时宿主模式下的 `npm install` 会在中途以 `ENOSPC` 失败，npm 把它记录为 tar 的一条警告：使用 `--loglevel=error` 时只剩下一个没有消息的 `exit 1`。新页面从文件实际占用的大小开始计算。
+
+**存储被浏览器清除的 pod** 会以空的状态启动，如同新的 pod，而 SDK 能把它与首次启动区分开。应用页面自己的存储仍然保留，它会记下它启动的每个 pod 的存储所在的位置。发现存储已丢失的那次启动会设置 `pod.backend.storage.lost` 并记录一条警告（[用户指南](guide.zh-CN.md) 的“浏览器清除的存储”）。
 
 ## 存储
 

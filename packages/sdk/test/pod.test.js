@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Pod, WebPodError, createFsRouter, detectFeatures, parseSize } from "../dist/index.js";
 import { constrainedDevice } from "../dist/features.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
+import { withRelease } from "../dist/pod.js";
 
 const boot = (options = {}) => Pod.boot({ backend: createMemoryBackend(), ...options });
 
@@ -120,6 +121,17 @@ test("dispose releases the backend and blocks further use (RT-022)", async () =>
   await boot();
 });
 
+test("ephemeral: rejected with a persist name, a custom backend or a bad maxBytes; dispose({ deleteStorage }) needs FS Worker storage", async () => {
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: true, persist: "p" }), (e) => e.code === "EINVAL");
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: true }), (e) => e.code === "EINVAL");
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: { maxBytes: 0 } }), (e) => e.code === "EINVAL");
+  await assert.rejects(Pod.boot({ backend: createMemoryBackend(), ephemeral: "yes" }), (e) => e.code === "EINVAL");
+  const pod = await Pod.boot({ backend: createMemoryBackend(), ephemeral: false });
+  assert.equal(pod.config.ephemeral, undefined);
+  await assert.rejects(pod.dispose({ deleteStorage: true }), (e) => e.code === "EINVAL");
+  assert.throws(() => pod.spawn("true"), (e) => e.code === "DISPOSED");
+});
+
 test("detectFeatures returns booleans outside a browser", async () => {
   const f = await detectFeatures();
   for (const [k, v] of Object.entries(f)) assert.equal(typeof v, "boolean", k);
@@ -164,6 +176,21 @@ test("memory fs: links, rename, chmod, watch", async () => {
   assert.equal(n, 1);
 });
 
+test("pod.fs.watch: exclude leaves those changes out, and calls with nothing left", async () => {
+  const pod = await boot();
+  await pod.fs.mkdir("/w/node_modules/x", { recursive: true });
+  const calls = [];
+  const watcher = await pod.fs.watch("/w", (e) => calls.push(e.map((x) => `${x.type} ${x.path}`)), { recursive: true, exclude: ["**/node_modules/*/**"] });
+  await pod.fs.writeFile("/w/node_modules/x/index.js", "1");
+  await pod.fs.mkdir("/w/node_modules/y");
+  await pod.fs.writeFile("/w/a.js", "1");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(calls, [["create /w/a.js"]]);
+  await watcher.close();
+  await assert.rejects(pod.fs.watch("/w", () => {}, { exclude: "**/node_modules" }), { code: "EINVAL" });
+  await assert.rejects(pod.fs.watch("/w", () => {}, { exclude: [1] }), { code: "EINVAL" });
+});
+
 test("fs router: longest prefix wins, EXDEV across mounts", async () => {
   const [root, ws, deep] = [createMemoryBackend().fs, createMemoryBackend().fs, createMemoryBackend().fs];
   for (const fs of [root, ws, deep]) await fs.mkdir("/workspace/deep", { recursive: true });
@@ -192,4 +219,18 @@ test("fs router: longest prefix wins, EXDEV across mounts", async () => {
   const counting = (fs, name) => Object.create(fs, { sync: { value: async () => void synced.push(name) } });
   await createFsRouter(counting(root, "root"), { "/workspace": counting(ws, "ws"), "/workspace/deep": counting(deep, "deep"), "/workspace/nm": null }).sync();
   assert.deepEqual(synced.sort(), ["deep", "root", "ws"]);
+});
+
+test("a pod on a LAN: its backend's dispose gets the options (an execution origin's pod deletes its storage), then the LAN is released", async () => {
+  // (Pod.boot wraps the backend of a pod with network.lan so that its dispose releases the LAN: a remote pod's
+  // dispose({ deleteStorage: true }) went through it without the option, and nothing was deleted)
+  const events = [];
+  const backend = { dispose: async (options) => void events.push(["dispose", options]) };
+  const wrapped = withRelease(backend, () => events.push(["release"]));
+  assert.equal(wrapped, backend);
+  await wrapped.dispose({ deleteStorage: true });
+  assert.deepEqual(events, [["dispose", { deleteStorage: true }], ["release"]]);
+  // Without a LAN: the backend as it is.
+  const plain = { dispose: async () => {} };
+  assert.equal(withRelease(plain, null).dispose, plain.dispose);
 });

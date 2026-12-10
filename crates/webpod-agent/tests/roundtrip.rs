@@ -128,6 +128,7 @@ impl Host {
                 let word = format!("pid-max={}", pid_max.trim());
                 assert!(agent.split(' ').any(|w| w == word), "{agent}");
                 assert!(agent.split(' ').any(|w| w == "rejoin"), "{agent}");
+                assert!(agent.split(' ').any(|w| w == "fs-watched"), "{agent}");
                 host.session = session_of(&agent);
             }
             m => panic!("expected hello, got {m:?}"),
@@ -1040,8 +1041,14 @@ fn fs_notify_replays_external_changes_for_inotify() {
         );
         match host.recv() {
             GuestMsg::FsEvents { events, .. } => seen.extend(events),
-            GuestMsg::Result { req: 77, errno, .. } => {
+            GuestMsg::Result {
+                req: 77,
+                errno,
+                message,
+            } => {
                 assert_eq!(errno, 0);
+                // (not "unwatched": the watch above is on this file system)
+                assert_eq!(message, "");
                 answered = true;
             }
             m => panic!("unexpected {m:?}"),
@@ -1510,6 +1517,26 @@ fn bad_frames_are_skipped() {
     assert_eq!(run.status, Some(ExitStatus::Code(0)));
 }
 
+/// The host's go for the initramfs' hold that came after the hold stopped waiting is the first input of the boot's
+/// first agent: dropped, and the session goes on.
+#[test]
+fn a_late_go_for_the_initramfs_is_dropped() {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_webpod-agent"));
+    cmd.arg("--stdio");
+    let mut host = Host::start_unanswered(cmd);
+    host.tx
+        .write_all(b"go 1765000000000 00112233445566778899aabbccddeeff\n")
+        .unwrap();
+    host.send(HostMsg::Rejoin {
+        version: PROTOCOL_VERSION,
+        session: host.session,
+    });
+    let r = host.run("sh", &["-c", "echo ok"], |_| {});
+    assert_eq!(text(&r.stdout), "ok\n");
+    assert_eq!(r.status, Some(ExitStatus::Code(0)));
+}
+
 /// A process running in the guest (a zombie is not).
 fn running(pid: u32) -> bool {
     stat(pid).is_some_and(|s| s.1 != 'Z')
@@ -1697,4 +1724,33 @@ fn after_a_dead_agent_the_input_is_dropped_up_to_the_rejoin() {
     assert_eq!(pid.trim(), host.agent.id().to_string());
     drop(host);
     std::fs::remove_dir_all(&state).ok();
+}
+
+/// An FsReplay that nothing in the guest watches the file system of says so ("unwatched", feature
+/// fs-watched), and replays nothing; the machine's other inotify watchers on /tmp, if any, make it
+/// an ordinary answer.
+#[test]
+fn an_fs_replay_nothing_watches_says_so() {
+    let mut host = Host::start();
+    let root = scratch("unwatched");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = format!("{root}/f");
+    std::fs::write(&file, b"f").unwrap();
+    host.send(HostMsg::FsReplay {
+        req: 5,
+        changes: vec![FsEvent {
+            kind: FsEventKind::Create,
+            path: file.clone(),
+        }],
+    });
+    match host.recv() {
+        GuestMsg::Result {
+            req: 5,
+            errno: 0,
+            message,
+        } => assert!(message.is_empty() || message == "unwatched", "{message}"),
+        m => panic!("unexpected {m:?}"),
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"f");
+    std::fs::remove_dir_all(&root).unwrap();
 }

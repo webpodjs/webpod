@@ -6,7 +6,10 @@
 #   lower  = webpod-root (EROFS, read-only)
 #   /data  = webpod-data (ext4; formatted on first boot), else a tmpfs (nothing persists)
 #   root   = overlay(lower, /data/upper, /data/work)
-#   /.webpod = tmpfs with bin/webpod-agent, bin/busybox and init (PID 1 in the new root)
+#   /.webpod = the initramfs' /webpod, bind mounted: bin/webpod-agent, bin/busybox and init (PID 1 in the new
+#              root), links to its own files
+# Between the root disk and the data disk it holds for the host (hold below): a boot snapshot is
+# taken there, before anything of the pod (its disk, its root, its agent), so every pod resumes it.
 # Without a root disk it stays in the initramfs (development and engine tests).
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin HOME=/root TERM=xterm-256color
 mount -t proc proc /proc
@@ -41,12 +44,15 @@ has_ext4_magic() {
   [ "$(dd if="$1" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "53ef" ]
 }
 
+format_data() {
+  log "formatting $1"
+  mke2fs -F -q -t ext4 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$1" && sync
+}
+
 mount_data() {
   mount -t ext4 -o noatime,discard "$1" /data 2>/dev/null && return 0
   if blank_disk "$1"; then
-    log "formatting $1"
-    mke2fs -F -q -t ext4 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$1" &&
-      mount -t ext4 -o noatime,discard "$1" /data && return 0
+    format_data "$1" && mount -t ext4 -o noatime,discard "$1" /data && return 0
     log "ERROR: cannot format $1"
     return 1
   fi
@@ -58,12 +64,85 @@ mount_data() {
   return 1
 }
 
+# warmup <command>: runs it in the image, in an overlay over /lower whose upper is a tmpfs, gone after it: the page
+# cache of what it read from the root disk stays, and the pod's root reads the same files (a boot snapshot's warmup).
+warmup() {
+  mkdir -p /warm /warm-rw
+  mount -t tmpfs -o mode=755 tmpfs /warm-rw && mkdir -p /warm-rw/upper /warm-rw/work &&
+    mount -t overlay overlay -o lowerdir=/lower,upperdir=/warm-rw/upper,workdir=/warm-rw/work /warm || return 1
+  mkdir -p /warm/proc /warm/dev /warm/tmp
+  mount -t proc proc /warm/proc && mount -t devtmpfs devtmpfs /warm/dev && mount -t tmpfs tmpfs /warm/tmp &&
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin chroot /warm /bin/sh -c "$1" </dev/null >/dev/null 2>&1
+  log "warmup: $1: $?"
+  umount /warm/tmp /warm/dev /warm/proc
+  umount /warm
+  umount /warm-rw
+}
+
+# The hold point: the host's lines on the agent's port (the agent is not running yet) until go, which lets the boot
+# go on (docs/design/snapshot.md, section 4):
+#   go <unix ms> <entropy, hex>   the wall clock, and bytes for the RNG: a boot snapshot's RAM is every pod's
+#   warmup <command>              (a boot snapshot's build) warmup above, then the hold again
+#   drop                          (a boot snapshot's build, without a warmup) the page cache dropped
+# Anything else, or nothing for 3 s (an older host, which sends none), lets it go on too. pre-root on the console
+# says it holds, the port open: the host writes then (the engine passes nothing to a port the guest has not opened),
+# and the snapshot's build takes the snapshot there. A go that comes later is the agent's to drop.
+hold_s=3 drop_caches=/proc/sys/vm/drop_caches held=
+hold() {
+  held=1
+  port=
+  for p in /sys/class/virtio-ports/*; do
+    [ -r "$p/name" ] || continue
+    n=
+    read -r n <"$p/name"
+    [ "$n" = org.webpod.agent ] && port=/dev/${p##*/}
+  done
+  [ -n "$port" ] || return 0
+  hold_lines 3<"$port" || log "cannot read $port: not holding"
+}
+
+# hold_lines: the host's lines on fd 3, until go.
+hold_lines() {
+  while :; do
+    stage pre-root
+    line=
+    read -t "$hold_s" -r line <&3 || true
+    case $line in
+    "warmup "*) warmup "${line#warmup }" ;;
+    drop) sync; echo 3 >"$drop_caches" ;;
+    go | "go "*)
+      set -f
+      set -- $line
+      set +f
+      [ -n "$2" ] && date -s "@$(($2 / 1000))" >/dev/null 2>&1
+      [ -n "$3" ] && printf %s "$3" >/dev/urandom
+      break
+      ;;
+    *) break ;;
+    esac
+  done
+}
+
 boot_pod() {
   root_dev=$(disk_by_serial webpod-root) || return 1
-  mkdir -p /lower /data /newroot
+  mkdir -p /lower /data /newroot /webpod
   mount -t erofs -o ro "$root_dev" /lower || { log "cannot mount $root_dev (EROFS)"; return 1; }
   stage root-mounted
-  if data_dev=$(disk_by_serial webpod-data); then
+  # /.webpod's files: links to the initramfs' own, which stay through the bind mount once it is freed (a boot
+  # snapshot's RAM has them once, not a copy as well).
+  mkdir -p /webpod/bin
+  ln /bin/busybox /webpod/bin/busybox
+  [ -x /sbin/webpod-agent ] && ln /sbin/webpod-agent /webpod/bin/webpod-agent
+  ln /etc/webpod-pod-init /webpod/init
+  ln /etc/webpod-udhcpc /webpod/udhcpc
+  chmod 755 /webpod/init /webpod/udhcpc
+  data_dev=$(disk_by_serial webpod-data) || data_dev=
+  # A blank data disk is formatted before the hold (a boot snapshot's then has the file system new pods get).
+  [ -n "$data_dev" ] && blank_disk "$data_dev" && format_data "$data_dev"
+  hold
+  if [ -n "$data_dev" ]; then
+    # What the kernel and the format read of the disk before the hold is a boot snapshot's disk's, not this pod's.
+    blockdev --flushbufs "$data_dev"
     mount_data "$data_dev" || { umount /lower; return 1; }
   else
     log "no webpod-data disk: changes will not persist"
@@ -74,13 +153,8 @@ boot_pod() {
   mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/upper,workdir=/data/work /newroot ||
     { log "overlay mount failed"; return 1; }
   [ -d /newroot/.webpod ] || mkdir /newroot/.webpod
-  mount -t tmpfs -o mode=755 tmpfs /newroot/.webpod
-  mkdir -p /newroot/.webpod/bin /newroot/data
-  cp /bin/busybox /newroot/.webpod/bin/busybox
-  [ -x /sbin/webpod-agent ] && cp /sbin/webpod-agent /newroot/.webpod/bin/webpod-agent
-  cp /etc/webpod-pod-init /newroot/.webpod/init
-  cp /etc/webpod-udhcpc /newroot/.webpod/udhcpc
-  chmod 755 /newroot/.webpod/init /newroot/.webpod/udhcpc
+  mount --bind /webpod /newroot/.webpod
+  mkdir -p /newroot/data
   mount --bind /data /newroot/data
   stage switch-root
   mount --move /dev /newroot/dev
@@ -88,7 +162,7 @@ boot_pod() {
   mount --move /proc /newroot/proc 2>/dev/null || umount /proc
   # switch_root would first delete the initramfs, ~0.45 s under TCG: free it in the background
   # instead (lowest priority, it finishes while the pod idles). Only initramfs paths: /lower and
-  # /data are mounted disks.
+  # /data are mounted disks, /webpod is /.webpod's.
   nice -n 19 rm -rf /bin /sbin /usr /etc /init /linuxrc </dev/null >/dev/null 2>&1 &
   cd /newroot
   mount --move . /
@@ -99,5 +173,7 @@ boot_pod() {
 if disk_by_serial webpod-root >/dev/null; then
   boot_pod
   log "pod root failed, staying in the initramfs"
+  # The host's go is the hold's, not the agent's (which reads the port next).
+  [ -n "$held" ] || hold
 fi
 exec /bin/sh /etc/webpod-pod-init

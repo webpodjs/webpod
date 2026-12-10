@@ -49,14 +49,25 @@ self.addEventListener("rejectionhandled", (e) => onRejection?.(1, e.promise));
 const EXEC_PATH = "/usr/local/bin/node";
 // The controller's indexed node-lib.json (the SDK's indexSources: "WPNL", u32 count, u32 offset and length of each
 // module's id and source, the UTF-8 bytes): each source is decoded when node compiles it, so a Worker holds only the
-// modules it uses (a JSON.parse of node-lib.json keeps all 8 MB in every Worker).
-const isIndexed = (sab) => sab.byteLength >= 8 && td.decode(new Uint8Array(sab, 0, 4).slice()) === "WPNL";
-function indexedSources(sab) {
-  const u8 = new Uint8Array(sab), dv = new DataView(sab), out = {};
-  const part = (i) => u8.slice(dv.getUint32(8 + i * 8, true), dv.getUint32(8 + i * 8, true) + dv.getUint32(12 + i * 8, true));
+// modules it uses (a JSON.parse of node-lib.json keeps all 4 MB in every Worker). A module of one of its chunks
+// (scripts/build.mjs LIB_CHUNKS; { chunk } in node-lib.json) has the chunk's file name for its source, its length's top
+// bit set: chunk(file) gives that chunk's sources.
+const isIndexed = (buf) => buf.byteLength >= 8 && td.decode(new Uint8Array(buf, 0, 4).slice()) === "WPNL";
+const IN_CHUNK = 0x80000000;
+function indexedSources(buf, chunk) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf), out = {};
+  const part = (i) => u8.slice(dv.getUint32(8 + i * 8, true), dv.getUint32(8 + i * 8, true) + (dv.getUint32(12 + i * 8, true) & ~IN_CHUNK));
   for (let i = 0, n = dv.getUint32(4, true); i < n; i++) {
-    Object.defineProperty(out, td.decode(part(2 * i)), { enumerable: true, configurable: true, get: () => td.decode(part(2 * i + 1)) });
+    const id = td.decode(part(2 * i));
+    const file = dv.getUint32(12 + (2 * i + 1) * 8, true) & IN_CHUNK ? td.decode(part(2 * i + 1)) : null;
+    Object.defineProperty(out, id, { enumerable: true, configurable: true, get: file ? () => chunk(file)[id] : () => td.decode(part(2 * i + 1)) });
   }
+  return out;
+}
+// node-lib.json as it is (the Worker's own fetch, an unindexed copy): its chunks' modules the same way.
+function parsedSources(text, chunk) {
+  const out = JSON.parse(text);
+  for (const [id, v] of Object.entries(out)) if (typeof v !== "string") Object.defineProperty(out, id, { enumerable: true, configurable: true, get: () => chunk(v.chunk)[id] });
   return out;
 }
 // Signals that do nothing to a node process without a handler for them: SIGCHLD, SIGCONT, SIGURG, SIGWINCH (their
@@ -177,14 +188,19 @@ async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
   // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
-  // A shared view cannot be decoded: copied first.
+  // A shared view cannot be decoded: copied first. Its chunks: libChunk, below.
+  const chunk = (file) => libChunk(file);
   const libSources = (m.sources
-    ? Promise.resolve().then(() => (isIndexed(m.sources) ? indexedSources(m.sources) : JSON.parse(td.decode(new Uint8Array(m.sources).slice()))))
+    ? Promise.resolve().then(() => (isIndexed(m.sources) ? indexedSources(m.sources, chunk) : parsedSources(td.decode(new Uint8Array(m.sources).slice()), chunk)))
     : fetch(new URL("./node-lib.json", self.location.href)).then((r) => {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
-      return r.json();
+      return r.text().then((text) => parsedSources(text, chunk));
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
+  // The chunks the controller has (libChunks: the boot's, then each start's), file -> its indexed copy.
+  const givenChunks = { ...m.libChunks };
+  const libChunks = new Map();
+  let libChunk = null;
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
@@ -213,7 +229,10 @@ async function boot(m) {
     const vfs = Object.fromEntries((host.vfs?.mounts ?? []).filter((x) => x.vfs.cstats).map((x) => [x.prefix, x.vfs.cstats]));
     mark("exit");
     const c = host.ctx ?? {}, ms = (o) => (o ? { ...o, ms: r(o.ms) } : undefined);
-    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {}, ...(host.acfStats ? { acf: { ...host.acfStats, ms: r(host.acfStats.ms) } } : {}),
+    const p9 = { ...stats.p9, waitMs: r(stats.p9.waitMs), types: byTypeName(stats.p9.types ?? {}), callTypes: byTypeName(stats.p9.callTypes ?? {}) };
+    // (the FS Worker's time on its requests, by mount)
+    const server = Object.fromEntries((host.vfs?.mounts ?? []).filter((x) => x.prof).map((x) => [x.prefix, x.prof.take()]).filter(([, t]) => Object.keys(t).length));
+    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9, server, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {}, ...(host.acfStats ? { acf: { ...host.acfStats, ms: r(host.acfStats.ms) } } : {}),
       timeOrigin: r(workerOrigin), marks: MARKS.map(([k, t]) => [k, r(t)]), lib: ms(c.libCompile), cjs: ms(c.cjsStats), esm: ms(c.esmStats) };
     hostPost({ type: "trace", pid: host.pid, text: "stats " + JSON.stringify(out) });
   };
@@ -329,7 +348,7 @@ async function boot(m) {
   host.clearTimeout = (t) => hostClearTimeout(t);
 
   // ---- 9P mounts: one session each, a request ring and a reply ring with Atomics.wait ----
-  const clientSpin = (opt.clientSpinUs ?? 0) / 1000;
+  const clientSpin = (opt.clientSpinUs ?? CLIENT_SPIN_US) / 1000;
   const drains = [];
   // Batches of asynchronous fs calls complete without blocking (whenDrained below) where Atomics.waitAsync wakes this
   // thread; without it a batch waits for its replies (options.asyncBatches: false, the same everywhere).
@@ -341,7 +360,7 @@ async function boot(m) {
     const st = host.stats.p9;
     // call, post, drain, whenDrained: the session's
     // transport, each reply to its request in the order they were sent.
-    const { call, post, drain, whenDrained } = p9Link(tx, rx, {
+    const { call, post, drain, poll, whenDrained } = p9Link(tx, rx, {
       st, spinMs: clientSpin, label: prefix, defer: (f) => host.defer(f), diag: (t) => diag(t), where: () => ", fsOp " + host.fsOp, letGCRun, waitGC,
       wait: (ta, i, v, ms) => Atomics.wait(ta, i, v, ms), waitAsync: (ta, i, v) => Atomics.waitAsync(ta, i, v), setTimer: (f, ms) => hostSetTimeout(f, ms), clearTimer: (t) => hostClearTimeout(t),
     });
@@ -350,7 +369,7 @@ async function boot(m) {
     const vfs = new P9Vfs({
       call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
       msize: Math.min(opt.msize ?? 512 << 10, tx.maxMessageLen & ~63), gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
-      ...(pipeline ? { post, drain, ...(asyncBatches ? { whenDrained } : {}) } : {}),
+      ...(pipeline ? { post, drain, poll, ...(asyncBatches ? { whenDrained } : {}) } : {}),
     });
     // eventSeq: an Int32 the server increments before it posts an events message, whose seq is the new value. A watch
     // started at seq n skips messages up to n: changes made before it (this process's own included, once drained).
@@ -359,7 +378,7 @@ async function boot(m) {
     // quiet: set while no fs.watch is on this mount, so the server does not post its events.
     const quiet = events && typeof s.quiet === "number" ? new Int32Array(s.memory, s.quiet, 1) : null;
     if (quiet) Atomics.store(quiet, 0, 1);
-    return { prefix, vfs, events, seqNow: () => (seq ? Atomics.load(seq, 0) : null), quiet, watching: 0 };
+    return { prefix, vfs, events, seqNow: () => (seq ? Atomics.load(seq, 0) : null), quiet, watching: 0, prof: serverProfile(s) };
   };
   // ---- fs.watch (src/impl-fsevent.js): the mounts' event streams (the FS Worker's: every origin, this
   // process's own changes included) as inotify reports them to libuv. A watched file: "change" when it is
@@ -445,21 +464,30 @@ async function boot(m) {
   host.fdIn = (fd) => fdPipes.get(fd)?.sab ?? null;
   host.fdBlocked = (fd) => { const p = fdPipes.get(fd); return !!p && p.available() === 0 && !p.closed(); };
   host.readFd = (fd, buf) => fdPipes.get(fd)?.read(buf, true) ?? 0;
-  // cb once ready(): Atomics.waitAsync on a pipe's write word i, raced by a short poll (WebKit sometimes never settles a
+  // cb once ready(): Atomics.waitAsync on a pipe's write word i, raced by a poll (WebKit sometimes never settles a
   // waitAsync, notified or timed out). One wait and one poll at a time: a wake-up that finds it not ready starts again
   // only the one that is not pending. (Each wake-up starting both made them multiply while nothing came: a terminal's
-  // stdin that nobody typed into took the page's memory within a minute.)
+  // stdin that nobody typed into took the page's memory within a minute.) The poll backs off while the word stays as it
+  // was, from 2 ms to 20 (2 ms without waitAsync): a wait that ends soon ends at once, a long one costs a timer every
+  // 20 ms. With a poll of 20 ms from the start, Firefox in a page that had run many processes took 16 s instead of 11
+  // for 81 forks and their IPC: there a hop often waited for the poll.
   const whenWord = (i, ready, cb) => {
-    let done = false, waiting = false, polling = false;
+    let done = false, waiting = false, polling = false, delay = 2, seen = Atomics.load(i, 0);
     const check = () => {
       if (done) return;
       const w = Atomics.load(i, 0);
       if (ready()) { done = true; return cb(); }
+      if (w !== seen) { seen = w; delay = 2; }
       if (!waiting && Atomics.waitAsync) {
         const x = Atomics.waitAsync(i, 0, w, 1000);
         if (x.async) { waiting = true; x.value.then(() => { waiting = false; check(); }); }
       }
-      if (!polling) { polling = true; hostSetTimeout(() => { polling = false; check(); }, waiting ? 20 : 2); }
+      if (!polling) {
+        polling = true;
+        const ms = delay;
+        if (Atomics.waitAsync) delay = Math.min(2 * delay, 20);
+        hostSetTimeout(() => { polling = false; check(); }, ms);
+      }
     };
     check();
   };
@@ -763,7 +791,7 @@ async function boot(m) {
   const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");
   const absDir = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
   // Unix sockets with the pod's other host processes (src/unix-socket.js), registered with the controller.
-  host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, setTimeout: hostSetTimeout });
+  host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, umask: () => host.umask, setTimeout: hostSetTimeout });
   unixMessage = (msg) => host.unix.onMessage(msg);
   // UDP with the pod's other host processes (src/udp-socket.js): a bound socket is a side effect (others reach it).
   host.udp = udpClient({ post: hostPost, call: ctlCall, warn: (why) => host.write(2, "webpod: " + why + "\n") });
@@ -1377,6 +1405,27 @@ async function boot(m) {
     e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
     throw e;
   });
+  // node-lib.json's chunks, as a process first compiles one of their modules: the controller's copy, else asked for on
+  // ctl (lib-chunk), which it fetches next to node-lib.json. Without it the process falls back as for host-node.js's.
+  libChunk = (file) => {
+    let s = libChunks.get(file);
+    if (s) return s;
+    let buf = givenChunks[file];
+    if (!buf) {
+      const r = ctlCall({ type: "lib-chunk", name: file }, true);
+      if (!r.bytes) {
+        const what = "host mode's " + file + " (" + (r.error ?? "no answer") + ")";
+        host.forceFallback(what);
+        const e = new Error("webpod: " + what + " could not be loaded; WEBPOD_NODE=guest runs this on regular node");
+        e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+        throw e;
+      }
+      buf = r.bytes.buffer;
+    }
+    s = isIndexed(buf) ? indexedSources(buf, chunk) : parsedSources(td.decode(new Uint8Array(buf).slice()), chunk);
+    libChunks.set(file, s);
+    return s;
+  };
   const sources = await libSources;
   mark("bootNode");
   const booted = HostNode.bootNode({
@@ -1389,6 +1438,8 @@ async function boot(m) {
     mark("start");
     // The Modules compiled since this Worker booted (a Worker of the pool booted ahead of them).
     for (const [key, mod] of Object.entries(s.wasmModules ?? {})) if (!modules.has(key)) { labelModule(mod, key); modules.set(key, mod); }
+    // (and node-lib.json's chunks the controller fetched since)
+    Object.assign(givenChunks, s.libChunks);
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
     // Files of the guest's root as the controller has them now (rootFiles), over the read-only tree's (ro-tree.js).
     // Trees added since this Worker booted (a pool's), then the guest's root files over them all.
@@ -1398,6 +1449,7 @@ async function boot(m) {
     host.procStart = { argv: [...(s.argv ?? [])], env: { ...(s.env ?? {}) }, at: Date.now() };
     if (m.proc && !host.thread) hostPost({ type: "proc-info", argv: host.procStart.argv, env: host.procStart.env, cwd: host.cwd, start: host.procStart.at });
     stats.t0 = performance.now();
+    if (host.env.WEBPOD_HOST_STATS) for (const x of host.vfs.mounts) x.prof?.start();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
     if (host.env.WEBPOD_HOST_DIAG) installDiag();
     if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);

@@ -6,7 +6,7 @@
 // Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -38,21 +38,19 @@ writeFileSync(join(fixture, "root.img.prefetch.json"), JSON.stringify({ manifest
 // Optional: a real guest RAM image (e.g. from bench/snapshot/native_route_c.py) for memory
 // snapshot timings.
 if (process.env.RAM_IMAGE) writeFileSync(join(fixture, "ram.img"), readFileSync(process.env.RAM_IMAGE));
-// A published boot snapshot directory (webpod-build snapshot <image>/boot), or else a small one made
-// here the same way: 16 MiB of RAM, an 8 MiB data disk (an ext4 superblock's magic), their manifests
-// and packs, a device state, boot.json (with each volume's chunkSize, for the test page).
-if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
-else {
-  const boot = join(fixture, "boot");
+// A small boot snapshot made here as webpod-build snapshot makes one: 16 MiB of RAM, an 8 MiB data disk (an ext4
+// superblock's magic), their manifests and packs, a device state, boot.json (with each volume's chunkSize, for the
+// test page). seed shifts its bytes: another seed's chunks are others.
+function makeBoot(boot, seed) {
   mkdirSync(boot);
   const ram = Buffer.alloc(16 << 20);
-  for (let i = 0; i < 2 << 20; i++) ram[i] = (i * 2246822519) >>> 25;
-  for (let i = 4 << 20; i < 5 << 20; i++) ram[i] = text[i % text.length];
+  for (let i = 0; i < 2 << 20; i++) ram[i] = ((i + seed) * 2246822519) >>> 25;
+  for (let i = 4 << 20; i < 5 << 20; i++) ram[i] = text[(i + seed) % text.length];
   const data = Buffer.alloc(8 << 20);
-  for (let i = 0; i < 1 << 20; i++) data[i] = (i * 3266489917) >>> 26;
+  for (let i = 0; i < 1 << 20; i++) data[i] = ((i + seed) * 3266489917) >>> 26;
   data[1080] = 0x53;
   data[1081] = 0xef;
-  const devstate = Buffer.from(Array.from({ length: 50000 }, (_, i) => (i * 40503) >>> 8));
+  const devstate = Buffer.from(Array.from({ length: 50000 }, (_, i) => ((i + seed) * 40503) >>> 8));
   const vols = { ram: [ram, 65536], data: [data, 262144] };
   const hdr = { binding: { cmdline: "console=hvc0", cpu: "qemu64", cpus: "1", devices: "e2e", engine: "e2e", image: "0".repeat(64), kernel: "e2e", machine: "pc", ram: String(ram.length) } };
   for (const [name, [blob, chunkSize]] of Object.entries(vols)) {
@@ -66,6 +64,45 @@ else {
   hdr.devstate = { file: "devstate.bin", sha256: createHash("sha256").update(devstate).digest("hex"), size: devstate.length };
   writeFileSync(join(boot, "boot.json"), JSON.stringify(hdr));
 }
+// A published boot snapshot directory (webpod-build snapshot <image>/boot), or else a small one made here. Another
+// small one for the background fetch's check (boot-bg: nothing of it in the store before it).
+if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
+else makeBoot(join(fixture, "boot"), 0);
+makeBoot(join(fixture, "boot-bg"), 1);
+// A boot snapshot for a lazy RAM restore (boot.json's ram.hot): 4 MiB of RAM in 64 chunks of 64 KiB, some zero, one
+// repeated. lazy-slow/ serves its RAM pack's ranges after LAZY_DELAY_MS, lazy-fail/ fails them (all but its index).
+{
+  const lazy = join(fixture, "lazy");
+  mkdirSync(lazy);
+  const ram = Buffer.alloc(4 << 20);
+  const cs = 65536;
+  // (xorshift32: bytes that do not deflate, so that the pack takes several requests)
+  let x = 0x9e3779b9;
+  const rnd = () => ((x ^= x << 13), (x ^= x >>> 17), (x ^= x << 5), x >>> 24);
+  for (let i = 0; i < 32 * cs; i++) ram[i] = rnd();
+  for (let i = 40 * cs; i < 48 * cs; i++) ram[i] = text[i % text.length];
+  for (let i = 48 * cs; i < 64 * cs; i++) ram[i] = rnd();
+  ram.copy(ram, 62 * cs, 61 * cs, 62 * cs);
+  const data = Buffer.alloc(1 << 20);
+  data[1080] = 0x53;
+  data[1081] = 0xef;
+  const devstate = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 7919) >>> 4));
+  const hdr = { binding: { cmdline: "console=hvc0", cpu: "qemu64", cpus: "1", devices: "e2e", engine: "e2e", image: "0".repeat(64), kernel: "e2e", machine: "pc", ram: String(ram.length) } };
+  for (const [name, blob, chunkSize] of [["ram", ram, cs], ["data", data, 262144]]) {
+    const file = join(lazy, `${name}.img`);
+    writeFileSync(file, blob);
+    build("manifest", file, "--chunk-size", String(chunkSize));
+    build("pack", file);
+    hdr[name] = { file: `${name}.img`, manifest: createHash("sha256").update(readFileSync(`${file}.wpim`)).digest("hex"), packed: `${name}.img.wpz`, size: blob.length, chunkSize };
+  }
+  hdr.ram.hot = { chunks: 8, packedBytes: 8 * cs };
+  writeFileSync(join(lazy, "devstate.bin"), devstate);
+  hdr.devstate = { file: "devstate.bin", sha256: createHash("sha256").update(devstate).digest("hex"), size: devstate.length };
+  writeFileSync(join(lazy, "boot.json"), JSON.stringify(hdr));
+  symlinkSync(lazy, join(fixture, "lazy-slow"));
+  symlinkSync(lazy, join(fixture, "lazy-fail"));
+}
+const lazyDelay = Number(process.env.LAZY_DELAY_MS ?? 1000);
 
 // WebKit's temporary directory (TMPDIR), where each createWritable stream leaves a copy of its file:
 // page.js's bigQuota checks count them (/tmp-copies), and they go with it at the end.
@@ -85,6 +122,12 @@ const server = createServer(async (req, res) => {
   }
   const base = Object.keys(roots).find((p) => url.startsWith(p));
   const headers = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "accept-ranges": "bytes" };
+  // (the body late, not the headers: the browser's cache holds a URL's other requests until a response's headers)
+  let late = false;
+  if (/^\/fixture\/lazy-(slow|fail)\/ram\.img\.wpz$/.test(url) && !/^bytes=0-/.test(req.headers.range ?? "")) {
+    if (url.startsWith("/fixture/lazy-fail/")) return res.writeHead(500, headers).end();
+    late = true;
+  }
   if (url === "/tmp-copies") return res.writeHead(200, { ...headers, "content-type": "application/json" }).end(JSON.stringify({ n: copiesLeft() }));
   if (!base) return res.writeHead(404, headers).end();
   const file = join(roots[base], url.slice(base.length));
@@ -101,7 +144,12 @@ const server = createServer(async (req, res) => {
           const body = Buffer.alloc(+m[2] + 1 - +m[1]);
           await fh.read(body, 0, body.length, +m[1]);
           headers["content-range"] = `bytes ${m[1]}-${m[2]}/${size}`;
-          return res.writeHead(206, headers).end(body);
+          res.writeHead(206, headers);
+          if (late) {
+            res.flushHeaders();
+            await new Promise((r) => setTimeout(r, lazyDelay));
+          }
+          return res.end(body);
         }
       } finally {
         await fh.close();
@@ -128,7 +176,7 @@ try {
   page.on("pageerror", (e) => console.error("[pageerror]", e.message));
   // ONLY=packs: that part alone (page.js)
   const [la, lb] = (process.env.LASTPACK ?? "").split(",");
-  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html${process.env.ONLY ? "?only=" + process.env.ONLY : ""}${lb ? "&a=" + la + "&b=" + lb : ""}${process.env.PACK ? "&pack=" + process.env.PACK : ""}${process.env.ROUNDS ? "&rounds=" + process.env.ROUNDS : ""}`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/test/page.html${process.env.ONLY ? "?only=" + process.env.ONLY : ""}${lb ? "&a=" + la + "&b=" + lb : ""}${process.env.PACK ? "&pack=" + process.env.PACK : ""}${process.env.ROUNDS ? "&rounds=" + process.env.ROUNDS : ""}${process.env.AFTER ? "&after=" + process.env.AFTER : ""}`);
   const result = await page.evaluate(() => window.result);
   for (const c of result.checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}${c.ok || c.detail === undefined ? "" : " " + JSON.stringify(c.detail)}`);
   if (result.error) console.log("ERROR", result.error);

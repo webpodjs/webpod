@@ -162,9 +162,12 @@ RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
       /qemu/pc-bios/qboot.rom /pack/
 
 FROM qemu AS pack
+# The firmware and option ROMs alone (romsData): what an incoming boot loads, which runs no kernel (qemu-args.js
+# resumeOnly); then the whole guest package (data) with the kernel and initramfs.
+RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest-roms.data --preload /pack --js-output=/out/webpod-guest-roms-load.js
 COPY --from=guest vmlinux initramfs.cpio /pack/
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
-    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "qemuArgs": "qemu-args.js"\n}\n' > /out/engine-manifest.json && \
+    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "romsData": "webpod-guest-roms.data",\n  "romsDataLoader": "webpod-guest-roms-load.js",\n  "qemuArgs": "qemu-args.js",\n  "features": ["lazy-ram"]\n}\n' > /out/engine-manifest.json && \
     ls -l /out
 
 FROM scratch

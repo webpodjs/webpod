@@ -16,7 +16,7 @@
 // Host sessions: a host process (@webpodjs/sdk's
 // hostExec) speaks 9P to the workspace in its own session, on its own rings.
 //   attach { id: "webpod-ws", client, memory, fromEngine, toEngine, gen?, spinUs?, uid?, gid?,
-//            groups?, events?, eventSeq?, quiet? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
+//            groups?, events?, eventSeq?, quiet?, prof? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
 //   detach { client }  ->  detached { client }  |  error { client, message }
 // - client: the session's name, unique in this tab; its changes have origin "host:<client>". To
 //   the guest they are the page's (flushEvents replays them); the page's watchers see them too.
@@ -34,6 +34,9 @@
 //   messages up to it (changes made before the watch, as inotify does).
 // - quiet: byte offset in `memory` of an Int32 the client sets while it watches nothing: no events
 // messages are posted (nor counted in eventSeq) then.
+// - prof: byte offset in `memory` of an Int32 the client sets while it profiles (WEBPOD_HOST_STATS), and 8 bytes on
+//   of 256 [count, ms] Float64 pairs, one for each 9P message type: each request of the session adds to its type's
+//   then (serveOf).
 // - spinUs: after answering, the session's pump polls its ring this long before it sleeps
 //   (default HOST_SPIN_US; 0: no polling). A blocked client's next request usually follows at once.
 // Only the tab that holds the workspace serves host sessions. Without any, nothing changes.
@@ -51,12 +54,17 @@
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
+//   webpod-trees: the read-only trees of host processes (hostExec.tree, addTree), for the guest only (src/trees.js;
+//                 docs/design/agent-protocol.md "Read-only trees in the guest"): served from the SharedArrayBuffers
+//                 tree-add hands over, each over the ones before; no host sessions, no page port, nothing in storage.
+//                 Its volume has no mountPoint (trees: true): the SDK mounts it once there is a tree for the guest.
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setChunkCacheReserve, setLargeQuota, setLogReserve, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
 import { STORAGE_ADVICE, stalledStorageCalls, watchStorage } from "./storage-watch.js";
 import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
+import { TreeShare } from "./trees.js";
 
 // This Worker's calls to the origin's storage, from the start: which one does not answer.
 watchStorage();
@@ -89,9 +97,12 @@ const quotaAsked = isWebKit()
  * start), how new files are written.
  */
 let webkit = null;
+// (a request that gets no reply before init's first step names where the Worker was: none, its module did not load)
+self.postMessage({ type: "step", text: "loading its wasm" });
 const ready = init().then(async (v) => {
   wasmReady = performance.now();
   wasmMemory = v.memory;
+  self.postMessage({ type: "step", text: "wasm ready" });
   let writable = false;
   if (isWebKit()) {
     const { quota, ms } = await quotaAsked;
@@ -110,6 +121,8 @@ const ready = init().then(async (v) => {
   return v;
 });
 let volumes = null;
+/** An ephemeral pod (init.ephemeral): { maxBytes, cache }, else null. */
+let ephemeral = null;
 /** WorkspaceFs, or a WorkspaceClient while another tab of the pod holds the workspace. */
 let workspace = null;
 /** Serves this tab's workspace to the pod's other tabs (tabs.js), while it holds it. */
@@ -128,12 +141,28 @@ let snapshots = null;
 let restoredSession = null;
 /** restore-memory succeeded in this Worker. */
 let ramResumed = false;
+/** A lazy restore's RAM is not all in (it is loading, or its load failed): the boot snapshot is not complete in the store. */
+let lazyRamMissing = false;
 let attached = 0;
 /** Ends the pumps of the engine's devices (detach-engine: the pod goes on, a cold boot may attach another engine). */
 let engineAbort = new AbortController();
 let stopping = false;
+/** onStop's, once a stop came (the page's quick one, then dispose's). */
+let stopped = null;
 const pumps = [];
+/** The page ports of the workspace (serveWorkspace's event broadcast of each). */
 const broadcasts = [];
+/**
+ * Events for the pages: posted at once after PAGE_MS without any, else PAGE_MS after the last post (by the next
+ * flush, the interval's at the latest) or PAGE_BATCH at a time. A host process that writes files one by one made one
+ * message per change, and one call of each page watcher (20,000 files: 40,000 of each). Taken (replays.record), not
+ * posted yet: pageEvents, and a share's `later`. Host sessions get every batch's at once (their fs.watch, their
+ * generation words), and what waits for the page's replays posts them first (settle, clearOf).
+ */
+const PAGE_MS = 30;
+const PAGE_BATCH = 4096;
+let pageEvents = [];
+let pagePostedAt = -Infinity;
 /** Host sessions by client: { origin, view, gen, events, seq, abort }. */
 const hosts = new Map();
 /** 9P requests that reach paths by name (P9Server::paths): walk, lcreate, symlink, mknod, rename, link, mkdir, renameat, unlinkat, remove. */
@@ -172,6 +201,7 @@ let wsOwner = { uid: 0, gid: 0 };
 const SHARES = {
   "webpod-home": { mountPoint: "/root", store: "webpod-home", mode: 0o700 },
   "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777, maxBytes: 512 << 20 },
+  "webpod-trees": { trees: true },
 };
 /** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, hosts }. */
 const shares = new Map();
@@ -208,6 +238,51 @@ const log = (level, text) => post({ type: "log", level, text });
 /** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */
 let constrainedHint;
 
+/**
+ * The small files a store has as objects of their own (written while packs were off: Chromium's stores before 0.5,
+ * Firefox's before 0.3.2) go into packs in the background where packs are on (WorkspaceFs.migrateStep): only while the
+ * devices are quiet (QUIET_MS without a request) and no object is being removed (in Firefox an object's open waits for
+ * the removals: 16 files took 600 ms instead of 60), in steps of about MIGRATE_STEP_MS (MIGRATE_FILES at most: each
+ * file's object is opened to be read) with a turn of the event loop between them (a request that comes waits for one
+ * step at most), MIGRATE_SLICE_MS of steps a second at most, until none is left. A moved file is logged at the next
+ * sync, its object removed after that. Not in WebKit, which gives the quota of what is removed back only once the page
+ * is gone (docs/design/workspace-packs.md §3).
+ */
+const MIGRATE_FILES = 16;
+const MIGRATE_BYTES = 1 << 20;
+const MIGRATE_STEP_MS = 15;
+const MIGRATE_SLICE_MS = 250;
+/** Files moved into packs so far, by store (the stats' `migrated`). */
+const migrated = {};
+function migrator(name, store) {
+  let busy = false, done = false, files = MIGRATE_FILES;
+  // (contentStats: undefined while a request holds the store)
+  const ready = (s) => performance.now() - lastActive >= QUIET_MS && s.contentStats()?.removing === 0;
+  return () => {
+    const s = store();
+    if (!s?.migrateStep || busy || done || packsMode !== "on" || isWebKit() || !ready(s)) return;
+    busy = true;
+    (async () => {
+      const until = performance.now() + MIGRATE_SLICE_MS;
+      while (performance.now() < until && ready(s)) {
+        const t = performance.now();
+        const n = await s.migrateStep(files, MIGRATE_BYTES);
+        if (!n) {
+          done = true;
+          if (migrated[name]) log("info", `${name}: ${migrated[name]} small files moved into packs`);
+          break;
+        }
+        migrated[name] = (migrated[name] ?? 0) + n;
+        files = Math.max(1, Math.min(MIGRATE_FILES, Math.floor((MIGRATE_STEP_MS * n) / Math.max(performance.now() - t, 0.1))));
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    })().catch((e) => {
+      done = true;
+      log("warn", `${name}: moving small files into packs: ${e?.message ?? e}`);
+    }).finally(() => (busy = false));
+  };
+}
+
 /** The longest wait before a store's periodic sync is tried again after it failed (ms). */
 const SYNC_RETRY_MAX_MS = 10000;
 
@@ -218,13 +293,21 @@ const SYNC_RETRY_MAX_MS = 10000;
  * guest's requests. After a failure the next ones wait longer, 2 s, 4 s, 8 s, then 10 s, until one succeeds: on
  * a full origin each makes the object it could not make again, a whole file's createWritable in WebKit (webpod-home's,
  * a 64 MiB one, every second), ahead of the requests. A failure is logged when it changes, else once a minute,
- * and so is the first success after it.
+ * and so is the first success after it. So is, once a text, what a metadata log write a change was refused for
+ * (EIO) failed with: the request's errno alone does not say.
  */
 function periodicSync(name, store) {
   let busy = false, failure = { text: "", at: 0 }, wait = 0, next = 0;
+  const logFailures = new Set();
   return () => {
     const s = store();
-    if (!s || busy || performance.now() < next) return;
+    if (!s) return;
+    for (const t of s.takeLogFailures()) {
+      if (logFailures.has(t)) continue;
+      logFailures.add(t);
+      log("warn", `${name}: a metadata log write failed (${t}): the change was refused (EIO)`);
+    }
+    if (busy || performance.now() < next) return;
     busy = true;
     Promise.resolve().then(() => s.periodicSync()).then(
       () => {
@@ -401,11 +484,17 @@ function relativePath(p) {
   return parts.length && !parts.includes("..") ? parts.join("/") : null;
 }
 
-/** A share's changes to its host sessions (else dropped: nobody else sees them). */
-function flushShare(sh) {
+/** A share's changes to its host sessions and its page ports (else dropped: nobody else sees them); `pages`: false, to these as pageEvents go. */
+function flushShare(sh, pages = true) {
   const events = sh.fs?.takeEvents() ?? [];
   if (events.length && sh.hosts.size) toHosts(events, sh.hosts);
-  if (events.length) for (const b of sh.pages) b(events);
+  if (!sh.pages.length) return;
+  for (const e of events) sh.later.push(e);
+  if (!sh.later.length || (!pages && sh.later.length < PAGE_BATCH && performance.now() - sh.postedAt < PAGE_MS)) return;
+  sh.postedAt = performance.now();
+  const out = sh.later;
+  sh.later = [];
+  for (const b of sh.pages) b(out);
 }
 
 /**
@@ -420,14 +509,16 @@ let packsMode = "off";
  * Where packs are on unless init's workspace.packs says otherwise: in WebKit where new files go through sync
  * access handles (a large quota: Safari, iOS 26; iOS 18, without createWritable), each of which it charges at least
  * 1 MiB of the quota until it measures the origin's files again, and in Firefox, which makes an OPFS file slowly
- * (nuxt's npm install from npm's cache took 39 s instead of 54). Not in WebKit with a small quota (Linux: Playwright,
- * GNOME Web, 1000 MiB), which charges createWritable's files their bytes (packs would only save time there, 23 s
- * instead of 27, while the bytes of files written again or deleted stay in their pack until it has no file left or
- * the next open), nor in Chromium (22 s against 23).
+ * (nuxt's npm install from npm's cache took 39 s instead of 54), and in Chromium, where reading a file that has an
+ * object of its own opens an OPFS handle for it, about 1 ms (30,000 files of a repository's sizes read in 2.4 s instead
+ * of 7.3, written in 7.3 s instead of 11.3; nuxt's npm install 47 s either way). Not in WebKit with a small quota
+ * (Linux: Playwright, GNOME Web, 1000 MiB), which charges createWritable's files their bytes (packs would only save
+ * time there, 23 s instead of 27, while the bytes of files written again or deleted stay in their pack until it has no
+ * file left or the next open).
  */
 function packsByDefault() {
   if (isWebKit()) return !webkit?.writable;
-  return /Firefox\//.test(self.navigator?.userAgent ?? "");
+  return true;
 }
 
 /** packs: false that could not take a store back (a full origin): releases before packs still refuse it. */
@@ -435,20 +526,23 @@ function warnUnpacked(name, fs) {
   if (packsMode === "unpack" && fs?.storeVersion === 2) log("warn", `${name}: packs: false could not take it back to the format releases before packs read (EIO there); it opens here as it is (docs/design/workspace-packs.md)`);
 }
 
-/** A share's WorkspaceFs, opened at first use. */
+/** A share's WorkspaceFs, opened at first use (webpod-trees': its TreeShare, there from init on). */
 function shareFs(sh) {
+  if (sh.trees) return Promise.resolve(sh.fs);
   sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
     if (sh.store) limitBuffered(fs);
     warnUnpacked(sh.id, fs);
     if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
+    if (fs.recovered) log("warn", `${sh.id}: its version 1 files (the guard of its packed format) could not be read: opened from its version 2 log, the guard written again`);
     sh.fs = fs;
     return fs;
   });
   return sh.opening;
 }
 
-function flushEvents() {
-  for (const sh of shares.values()) flushShare(sh);
+/** The changes made so far to the host sessions, the other tabs and the pages; `pages`: false, to the pages at most every PAGE_MS (pageEvents). */
+function flushEvents(pages = true) {
+  for (const sh of shares.values()) flushShare(sh, pages);
   if (!workspace) return;
   const all = workspace.takeEvents();
   if (all.length && hosts.size) toHosts(all);
@@ -458,7 +552,13 @@ function flushEvents() {
   // processes' (host:<client>), whose replays only become pending once the guest starts them (replays.js).
   const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page", ...(e.origin.startsWith("host:") ? { host: true } : {}) }));
   const events = replays.record(local, guestMounted);
-  if (events.length) for (const b of broadcasts) b(events, replays.seq);
+  if (!broadcasts.length) return;
+  for (const e of events) pageEvents.push(e);
+  if (!pageEvents.length || (!pages && pageEvents.length < PAGE_BATCH && performance.now() - pagePostedAt < PAGE_MS)) return;
+  pagePostedAt = performance.now();
+  const out = pageEvents;
+  pageEvents = [];
+  for (const b of broadcasts) b(out, replays.seq);
 }
 
 /** Workspace (or a share's) events to its host sessions: their generation words, then their event ports (unless quiet). */
@@ -472,12 +572,31 @@ function toHosts(events, sessions = hosts) {
 
 /** With host sessions, every change reaches them before its request is answered. */
 function flushForHosts() {
-  if (hosts.size) flushEvents();
+  if (hosts.size) flushEvents(false);
+}
+
+/** What holds a pod's storage and does not answer, as the errors say it. */
+const FROZEN_HOLDER = "a page in the back/forward cache or a frozen tab may hold it (iOS Safari keeps a page it left so, with its pod, unless the page's SDK let go of it there); close that tab, or end the browser, then reload";
+
+/** Whether the FS Worker of another tab that holds the pod's workspace answers on its channel (tabs.js), `ms` at most. */
+function holderAnswers(podId, ms = 1500) {
+  return new Promise((resolve) => {
+    const channel = new BroadcastChannel(`webpod:ws:${podId}`);
+    const done = (answered) => {
+      clearTimeout(timer);
+      channel.postMessage({ t: "bye", from: tabId });
+      channel.close();
+      resolve(answered);
+    };
+    const timer = setTimeout(() => done(false), ms);
+    channel.onmessage = ({ data }) => data?.t === "holder" && done(true);
+    channel.postMessage({ t: "hello", from: tabId });
+  });
 }
 
 /** Serves this tab's workspace to the pod's other tabs on `channel`. */
 function startHost(podId, channel) {
-  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: flushEvents, log });
+  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: () => flushEvents(), log });
 }
 
 /**
@@ -649,7 +768,17 @@ async function onInit(m) {
   // imageUrl null (or none): no disks (a host-only pod, docs/design/host-only.md): the workspace and the shares only.
   if (m.imageUrl == null && m.workspace === false && !m.shares?.length) throw new Error("init: no image, no workspace and no shares: nothing to serve");
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
-  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
+  // An ephemeral pod (init.ephemeral): its data disk, workspace and shares in memory, its snapshots' index too; no lock
+  // of the pod's, no other tabs. Its image's and boot snapshot's chunks go to the origin's shared caches (content
+  // addressed: a later pod of the image downloads less), unless cache is false: then nothing to the origin's storage.
+  ephemeral = m.ephemeral === true || (typeof m.ephemeral === "object" && m.ephemeral !== null) ? { maxBytes: Number(m.ephemeral?.maxBytes) || 0, cache: m.ephemeral?.cache !== false } : null;
+  lazyPoison = m.lazyRamPoison === true;
+  const dataBackend = ephemeral ? "memory" : (m.dataBackend ?? "auto");
+  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close()).catch(async (e) => {
+    // Held after the wait for a page that is going: one that answers is open, one that does not is frozen.
+    if (!/is already open in another tab or worker/.test(String(e?.message ?? e)) || (await holderAnswers(m.podId))) throw e;
+    throw new Error(`pod ${JSON.stringify(m.podId)} is already open in another tab or worker, which does not answer: ${FROZEN_HOLDER}`);
+  });
   const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
@@ -670,8 +799,11 @@ async function onInit(m) {
     if (!def) throw new Error(`init: unknown share ${id} (known: ${Object.keys(SHARES).join(", ")})`);
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
-    const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
-    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, hosts: new Map(), pages: [] });
+    // (an ephemeral pod's $HOME in memory too, with the pod's limit)
+    const store = ephemeral ? "" : def.store;
+    const max = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : ephemeral && def.store ? ephemeral.maxBytes : 0;
+    const limit = store === "" && max > 0 ? { maxBytes: Math.floor(max) } : {};
+    shares.set(id, { id, ...def, store, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -679,7 +811,9 @@ async function onInit(m) {
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
     const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
     wsOwner = { uid: w.uid ?? 0, gid: w.gid ?? 0 };
-    workspace = await openStep("workspace", () => WorkspaceFs.open(...args, packsMode), (ws) => ws.close());
+    workspace = ephemeral
+      ? await WorkspaceFs.openMemory(...args, ephemeral.maxBytes, packsMode)
+      : await openStep("workspace", () => WorkspaceFs.open(...args, packsMode), (ws) => ws.close());
     limitBuffered(workspace);
     warnUnpacked("workspace", workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
@@ -693,24 +827,34 @@ async function onInit(m) {
       }
     }
     wsEphemeral = workspace.ephemeral;
+    // In memory: an empty /workspace here, not kept (what is in storage stays as it is). Stalled storage is said below.
+    if (wsEphemeral === "locked") log("warn", `workspace: another tab or worker holds it (Web Lock webpod:ws:${m.podId})${w.shareTabs === false ? " and shareTabs is false" : ` and did not answer as its holder (${FROZEN_HOLDER})`}: it is in memory in this tab, empty and not kept; close the pod's other tabs (or wait for a page that is going) and reload`);
+    else if (wsEphemeral === "no-opfs") log("warn", "workspace: the origin's storage (OPFS sync access handles) does not work here: it is in memory in this tab, empty and not kept");
+    if (workspace.recovered) log("warn", "workspace: its version 1 files (the guard of its packed format) could not be read: opened from its version 2 log, the guard written again");
     // Kept on the guest's data disk (bind mounts the host makes): hidden from the page here.
     const localPaths = (w.localPaths ?? ["node_modules"]).map(relativePath).filter((p) => p !== null);
     hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
     // Also gives up replays without progress, waking what waits for them.
-    setInterval(flushEvents, 30);
+    setInterval(() => flushEvents(), 30);
     setInterval(periodicSync("workspace", () => workspace), 1000);
+    setInterval(migrator("workspace", () => workspace), 1000);
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
-  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, mountPoint: sh.mountPoint });
+  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, ...(sh.trees ? { trees: true } : { mountPoint: sh.mountPoint }) });
   // Their events reach their host sessions after each request; what no session takes is dropped here.
-  if (shares.size && !workspace) setInterval(flushEvents, 30);
+  if (shares.size && !workspace) setInterval(() => flushEvents(), 30);
   // webpod-home's (a share kept in OPFS), as the workspace's.
   for (const sh of shares.values()) if (sh.store) setInterval(periodicSync(sh.id, () => sh.fs), 1000);
+  for (const sh of shares.values()) if (sh.store) setInterval(migrator(sh.id, () => sh.fs), 1000);
   if (isWebKit()) setInterval(() => performance.now() - lastActive < IDLE_GC_MS && (gcLitter = new ArrayBuffer(4096)), 1000);
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
-  snapshots = storageStalled() ? null : await initStep("snapshots", () => SnapshotStore.open(m.podId)).catch((e) => {
+  // An ephemeral pod's chunks in the origin's shared store are held from the sweep (which does not see its index) while
+  // it lives: it holds the store's lock shared, as what stores chunks does.
+  if (ephemeral?.cache) navigator.locks?.request(CHUNK_LOCK, { mode: "shared" }, () => new Promise(() => {})).catch(() => {});
+  const openSnapshots = () => (ephemeral ? SnapshotStore.openEphemeral(m.podId, ephemeral.cache) : SnapshotStore.open(m.podId));
+  snapshots = storageStalled() && !ephemeral ? null : await initStep("snapshots", openSnapshots).catch((e) => {
     if (e instanceof StorageStall) markStorageStalled(e.message);
     log("warn", `snapshots unavailable: ${e?.message ?? e}`);
     return null;
@@ -721,7 +865,7 @@ async function onInit(m) {
     });
   }
   const stalled = storageStalled();
-  const dataEphemeral = !volumes?.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
+  const dataEphemeral = !volumes?.ephemeral ? "" : dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
   if (stalled) {
     // In memory, then: what this tab writes is gone with it.
     const what = [dataEphemeral === "stalled" && "the data disk", wsEphemeral === "stalled" && "the workspace"].filter(Boolean);
@@ -731,6 +875,15 @@ async function onInit(m) {
   // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
   // snapshot's data disk can replace it.
   const dataFresh = volumes !== null && volumes.dataFresh && !m.restore;
+  // fresh: every store of the pod opened from the origin's storage here was new (its data disk never written, its
+  // workspace without a log); false when one held data or another tab held it; unset when none was (in memory). The
+  // SDK tells the pod's first boot in the origin from its storage gone since (pod.backend.storage.lost).
+  const stores = ephemeral
+    ? []
+    : [
+        volumes && (dataEphemeral === "" ? dataFresh : dataEphemeral === "locked" ? false : null),
+        workspace && (wsEphemeral === "" ? workspace.fresh : wsEphemeral === "shared" || wsEphemeral === "locked" ? false : null),
+      ].filter((s) => s === true || s === false);
   // Where an init's time goes (iOS took 200-400 ms more in 0.1.3 than in 0.1.2), with
   // the sync access handles Safari refused and the retries' waits.
   const ms = (a, b) => Math.round(b - a);
@@ -738,11 +891,11 @@ async function onInit(m) {
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
   log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes?.openTimings ?? "none"}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
   // sharePorts: fs-port serves the shares' page sides too (share: id).
-  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh, sharePorts: true });
+  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral, ...(ephemeral ? { pod: true } : {}), ...(stores.length ? { fresh: stores.every(Boolean) } : {}) }, dataFresh, sharePorts: true });
   if (volumes && m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
   // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.
-  sweepChunks(typeof m.sweepChunksMs === "number" ? m.sweepChunksMs : 60000);
+  if (!ephemeral) sweepChunks(typeof m.sweepChunksMs === "number" ? m.sweepChunksMs : 60000);
 }
 
 /**
@@ -890,6 +1043,8 @@ async function bootKeyDir() {
   return (await root.getDirectoryHandle("webpod-pods", { create: true })).getDirectoryHandle(podId, { create: true });
 }
 async function readBootKey() {
+  // (an ephemeral pod's snapshots are in memory: none complete from before)
+  if (ephemeral) return null;
   try {
     return await (await (await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE)).getFile()).text();
   } catch {
@@ -897,7 +1052,7 @@ async function readBootKey() {
   }
 }
 async function writeBootKey(key) {
-  if (typeof key !== "string" || !podId) return;
+  if (typeof key !== "string" || !podId || ephemeral) return;
   try {
     const h = await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE, { create: true });
     if (typeof h.createWritable === "function") {
@@ -920,6 +1075,7 @@ async function writeBootKey(key) {
   }
 }
 async function clearBootKey() {
+  if (ephemeral) return;
   try {
     await (await bootKeyDir()).removeEntry(BOOT_KEY_FILE);
   } catch {
@@ -950,12 +1106,292 @@ async function restoreMemory(m) {
 let prefetchedState = null;
 async function prefetchMemory(name) {
   needSnapshots();
+  // (a RAM left for a lazy restore: nothing in the store to read ahead)
+  if (snapshots.lazyRamPending?.(name)) return { name, bytes: 0, lazy: true };
   const ram = await snapshots.manifest(name, "ram");
   if (!ram) throw new Error(`no memory snapshot ${name}`);
   const bytes = await snapshots.prefetchRam(ram);
   const packed = snapshots.prefetchedFromPack;
   prefetchedState = { name, deviceState: await snapshots.readBytes(await snapshots.manifest(name, "devstate")) };
   return { name, bytes, packed };
+}
+
+// Lazy RAM restore (docs/design/snapshot.md, "Lazy RAM restore"): the guest of a boot snapshot whose RAM importBoot left
+// for later (`lazy`) runs while it comes in. The engine announces its RAM's lazy state with the RAM
+// (src/include/qemu/webpod-lazy-ram.h): one resident bit per chunk, which this Worker sets once the chunk is written
+// in place, and the chunks the engine waits for, which go ahead of the rest. That state's u32 words:
+const LZ = { magic: 0, shift: 1, chunks: 2, armed: 3, demand: 4, failed: 5, waits: 6, waitMs: 7, bits: 8 };
+const LAZY_MAGIC = 0x524c5057;
+/**
+ * The pack's order comes in one request at a time, read as it comes (each chunk handed on once it is in), of about
+ * LAZY_SPAN_S of the rate the last one came at (LAZY_SPAN_MIN..LAZY_SPAN_MAX bytes; LAZY_SPAN_FIRST at first): requests
+ * side by side share the link, and the one holding what the guest touches next came in last.
+ */
+const LAZY_SPAN_S = 1;
+const LAZY_SPAN_FIRST = 1 << 20;
+const LAZY_SPAN_MIN = 256 * 1024;
+const LAZY_SPAN_MAX = 8 << 20;
+/**
+ * A chunk the engine waits for that no request holds yet is asked for at high priority, with the chunks after it in the
+ * pack up to LAZY_AHEAD bytes (the guest's next touches are often there): this many requests at once. One that the
+ * order's request holds waits for it (asked for again too, it took 20% more bytes at 10 Mbit/s, the guest up no sooner).
+ */
+const LAZY_URGENT = 4;
+const LAZY_AHEAD = 256 * 1024;
+/** A lazy RAM that makes no progress this long fails (the engine then ends, saying so): as long as the engine waits. */
+const LAZY_STALL_MS = 30000;
+/** init.lazyRamPoison (tests): the chunks not in yet hold this pattern, checked as each comes in (docs/design/snapshot.md). */
+const LAZY_POISON = 0x9b5a3c71;
+let lazyPoison = false;
+/** The boot snapshot's RAM coming in for a lazy restore (startLazyRam), until all of it is in. */
+let lazyRam = null;
+
+/**
+ * Reads the pack's range holding chunks `ks` (positions in `plan.order`, back to back in the pack) as it comes,
+ * handing each one to `got(k, bytes, offset)` once all of its bytes are in; `onBytes(n)` as they come. `priority`
+ * high for a chunk the engine waits for. A failed read goes again from the first chunk not handed on, 3 times without
+ * progress at most.
+ */
+async function readChunks(plan, ks, urgent, signal, got, onBytes) {
+  let from = 0, tries = 0;
+  for (;;) {
+    const start = from;
+    const offset = plan.offsets[ks[from]], last = ks[ks.length - 1];
+    const len = plan.offsets[last] + plan.lens[last] - offset;
+    try {
+      const res = await fetch(plan.url, { headers: { Range: `bytes=${offset}-${offset + len - 1}` }, priority: urgent ? "high" : "low", signal });
+      if (res.status !== 206 && res.status !== 200) throw new Error(`HTTP ${res.status}`);
+      const reader = res.body.getReader();
+      // (a server without ranges: the whole pack)
+      let at = res.status === 206 ? offset : 0, have = 0, pieces = [];
+      while (from < ks.length) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error(`${plan.offsets[ks[from]] - offset} of ${len} bytes`);
+        pieces.push(value);
+        have += value.length;
+        onBytes(value.length);
+        for (let k = ks[from]; from < ks.length && have >= plan.offsets[k] + plan.lens[k] - at; k = ks[from]) {
+          const all = pieces.length === 1 ? pieces[0] : concatBytes(pieces, have);
+          const end = plan.offsets[k] + plan.lens[k] - at;
+          got(k, all.subarray(plan.offsets[k] - at, end), plan.offsets[k]);
+          pieces = [all.subarray(end)];
+          have -= end;
+          at += end;
+          from++;
+        }
+      }
+      if (res.status === 200) reader.cancel().catch(() => {});
+      return;
+    } catch (e) {
+      if (signal.aborted) throw e;
+      tries = from > start ? 1 : tries + 1;
+      if (tries >= 3) throw new Error(`${plan.url} bytes ${offset}+${len}: ${e?.message ?? e}`);
+      await new Promise((r) => setTimeout(r, 500 * tries));
+    }
+  }
+}
+
+const concatBytes = (pieces, n) => {
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of pieces) out.set(p, (o += p.length) - p.length);
+  return out;
+};
+
+/**
+ * Starts loading snapshot `name`'s RAM, which importBoot left for a lazy restore: its chunks come in in the pack's
+ * order (what a resume touches first) from its data disk's restore on, while the engine starts, and are kept until
+ * restore-memory gives their place in the guest's memory (restoreMemoryLazy); from then on each is written there as
+ * it comes in, the chunks the engine waits for first. `done` resolves once all of them are in.
+ */
+function startLazyRam(name) {
+  stopLazyRam();
+  const lr = { name, t0: performance.now(), ctl: new AbortController(), kept: new Map(), target: null, kick: null, error: null };
+  lr.planned = snapshots.lazyRamPlan(name);
+  lr.done = lr.planned.then((plan) => loadLazyRam(lr, plan));
+  lr.done.catch((e) => {
+    lr.error = e;
+    lr.ctl.abort();
+  });
+  lazyRam = lr;
+  return lr;
+}
+
+/** Stops a lazy RAM load that no restore takes (a full restore instead, another import). */
+function stopLazyRam() {
+  lazyRam?.ctl.abort();
+  lazyRam = null;
+}
+
+/**
+ * Loads `plan`'s chunks (lazyRamPlan): in the pack's order, a request at a time at low priority (readChunks); once a
+ * restore took the load (`lr.target`), each chunk the engine waits for (its `wanted` bits) that no request holds yet
+ * ahead, at high priority. Each chunk is verified (lazyRamDecode) as it comes in, and written once. Fails once nothing
+ * has come in for LAZY_STALL_MS, or a request failed 3 times.
+ */
+async function loadLazyRam(lr, plan) {
+  const n = plan.order.length;
+  // A chunk's place in the order, by any of its indices (a chunk that repeats is loaded once).
+  const at = new Map();
+  plan.order.forEach((f, k) => at.set(f, k));
+  for (const [f, others] of plan.copies) {
+    const k = at.get(f);
+    if (k !== undefined) for (const o of others) at.set(o, k);
+  }
+  const state = new Uint8Array(n); // 0: not asked for, 1: asked for, 2: in
+  let left = n, next = 0, background = 0, urgentNow = 0, urgent = 0, rate = 0, progress = performance.now();
+  const inflight = new Set();
+  const got = (k, bytes, offset) => {
+    if (state[k] === 2) return;
+    const [data] = snapshots.lazyRamDecode(lr.name, offset, bytes, Uint32Array.of(plan.order[k]));
+    state[k] = 2;
+    left--;
+    if (lr.target) lr.target.put(plan.order[k], data);
+    else lr.kept.set(plan.order[k], data);
+  };
+  // The chunks not asked for yet from position `from` on, back to back in the pack, up to `max` bytes.
+  const run = (from, max) => {
+    const ks = [from];
+    let len = plan.lens[from];
+    for (let k = from + 1; k < n && state[k] === 0 && plan.offsets[k] === plan.offsets[k - 1] + plan.lens[k - 1] && len + plan.lens[k] <= max; k++) {
+      ks.push(k);
+      len += plan.lens[k];
+    }
+    return ks;
+  };
+  const ask = (ks, now) => {
+    for (const k of ks) state[k] = 1;
+    if (now) urgent++, urgentNow++;
+    else background++;
+    const t0 = performance.now();
+    let bytes = 0;
+    const entry = readChunks(plan, ks, now, lr.ctl.signal, got, (b) => ((bytes += b), (progress = performance.now())))
+      .finally(() => {
+        inflight.delete(entry);
+        if (now) urgentNow--;
+        else {
+          background--;
+          const s = (performance.now() - t0) / 1000;
+          if (s > 0.05) rate = bytes / s;
+        }
+      });
+    entry.catch(() => {}); // (the loop sees it fail)
+    inflight.add(entry);
+  };
+  // The chunks the engine waits for (wanted, not resident) that no request holds.
+  const waitedFor = (t) => {
+    const out = [];
+    for (let w = 0; w < t.words; w++) {
+      let v = Atomics.load(t.lz, LZ.bits + t.words + w) & ~Atomics.load(t.lz, LZ.bits + w);
+      while (v) {
+        const b = 31 - Math.clz32(v & -v);
+        v &= v - 1;
+        const k = at.get(w * 32 + b);
+        if (k !== undefined && state[k] === 0) out.push(k);
+      }
+    }
+    return out;
+  };
+  while (left > 0) {
+    const t = lr.target;
+    // (read before the wanted bits: a demand made after them wakes the wait below at once)
+    const demand = t ? Atomics.load(t.lz, LZ.demand) : 0;
+    if (t) {
+      for (const k of waitedFor(t)) {
+        if (urgentNow >= LAZY_URGENT) break;
+        if (state[k] === 0) ask(run(k, plan.lens[k] + LAZY_AHEAD), true);
+      }
+    }
+    while (next < n && state[next] !== 0) next++;
+    if (background === 0 && next < n) ask(run(next, rate ? Math.min(LAZY_SPAN_MAX, Math.max(LAZY_SPAN_MIN, rate * LAZY_SPAN_S)) : LAZY_SPAN_FIRST), false);
+    if (inflight.size === 0) throw new Error(`${left} chunks not asked for`);
+    const w = t && typeof Atomics.waitAsync === "function" ? Atomics.waitAsync(t.lz, LZ.demand, demand, 1000) : null;
+    const wake = w ? (w.async ? w.value : Promise.resolve()) : new Promise((r) => ((lr.kick = r), setTimeout(r, t ? 20 : 1000)));
+    await Promise.race([...inflight, wake]);
+    if (performance.now() - progress > LAZY_STALL_MS) throw new Error(`no progress for ${LAZY_STALL_MS / 1000} s`);
+  }
+  return { chunks: n, bytes: plan.lens.reduce((s, l) => s + l, 0), urgent };
+}
+
+/**
+ * Restores memory snapshot `m.name` lazily into the engine's RAM (`m.lazyOffset`, its lazy state): the zero chunks,
+ * those in the store and those in already at once, the rest as they come in, the guest running (startLazyRam).
+ * Resolves to what restoreMemory resolves to, with `lazy: { missing, bytes }`, or to null where the engine's lazy
+ * state does not fit the snapshot (a full restore then).
+ */
+async function restoreMemoryLazy(m) {
+  const mismatches = await memoryMismatches(m.name, m.meta ?? {});
+  if (mismatches.length && !m.force) throw new Error(`snapshot ${m.name} does not match this machine: ${mismatches.join("; ")}`);
+  const memory = engineMemoryOf(m);
+  const head = new Int32Array(memory, m.lazyOffset, LZ.bits);
+  const lr = lazyRam?.name === m.name ? lazyRam : startLazyRam(m.name);
+  const plan = await lr.planned;
+  if ((Atomics.load(head, LZ.magic) >>> 0) !== LAZY_MAGIC || 2 ** Atomics.load(head, LZ.shift) !== plan.chunkSize || Atomics.load(head, LZ.chunks) !== plan.chunks) return null;
+  const words = Math.ceil(plan.chunks / 32);
+  const lz = new Int32Array(memory, m.lazyOffset, LZ.bits + 2 * words);
+  const ram = new Uint8Array(memory, m.ramOffset, m.ramSize);
+  const cs = plan.chunkSize;
+  const copies = new Map(plan.copies.map(([first, others]) => [first, others]));
+  const all = (first) => [first, ...(copies.get(first) ?? [])];
+  const resident = (i) => (Atomics.load(lz, LZ.bits + (i >> 5)) & (1 << (i & 31))) !== 0;
+  const poison = (i) => new Uint32Array(memory, m.ramOffset + i * cs, Math.min(cs, m.ramSize - i * cs) / 4);
+  let violations = 0, poisoned = false;
+  const put = (first, data) => {
+    for (const i of all(first)) {
+      // (once in, the guest's: never written again)
+      if (resident(i)) continue;
+      if (poisoned && poison(i).some((x) => x !== LAZY_POISON)) {
+        violations++;
+        log("warn", `lazy RAM: chunk ${i} was written before it was in`);
+      }
+      ram.set(data, i * cs);
+      Atomics.or(lz, LZ.bits + (i >> 5), 1 << (i & 31));
+      Atomics.notify(lz, LZ.bits + (i >> 5));
+    }
+  };
+  for (const i of plan.zero) Atomics.or(lz, LZ.bits + (i >> 5), 1 << (i & 31));
+  const local = Array.from(plan.local);
+  for (let k = 0; k < local.length; k += 32) {
+    const got = await snapshots.lazyRamRead(m.name, local.slice(k, k + 32));
+    got.forEach((d, j) => put(local[k + j], d));
+  }
+  const deviceState = await snapshots.readBytes(await snapshots.manifest(m.name, "devstate"));
+  if (lr.error) throw lr.error;
+  if (lazyPoison) {
+    for (const f of plan.order) for (const i of all(f)) poison(i).fill(LAZY_POISON);
+    poisoned = true;
+  }
+  // From here on what comes in goes into place (no await until the engine's waits are armed).
+  lr.target = { lz, words, put };
+  for (const [f, d] of lr.kept) put(f, d);
+  lr.kept.clear();
+  const missing = plan.order.reduce((s, f) => s + all(f).filter((i) => !resident(i)).length, 0);
+  const bytes = plan.order.reduce((s, f, k) => s + (resident(f) ? 0 : plan.lens[k]), 0);
+  if (missing > 0) Atomics.store(lz, LZ.armed, 1);
+  lazyRamMissing = missing > 0;
+  lr.kick?.();
+  lr.done.then(
+    (r) => {
+      Atomics.store(lz, LZ.armed, 0);
+      if (lazyRam === lr) lazyRam = null;
+      lazyRamMissing = false;
+      snapshots.lazyRamDone(m.name);
+      if (missing > 0) post({ type: "ram-loaded", name: m.name, ms: Math.round(performance.now() - lr.t0), waits: Atomics.load(lz, LZ.waits), waitMs: Atomics.load(lz, LZ.waitMs), ...r, ...(lazyPoison ? { poisonViolations: violations } : {}) });
+      // (as a full restore's: stored once the pod is quiet, then its pack)
+      if (ephemeral) snapshots.discardUnpersisted();
+      else snapshots.persistRam(quiet).then(bootKeyAfterPersist).then(() => snapshots.packRam(quiet)).catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`));
+    },
+    (e) => {
+      if (lazyRam === lr) lazyRam = null;
+      // The engine's waits end with it (src/system/webpod-ram.c): the pod with an error, not stuck.
+      Atomics.store(lz, LZ.failed, 5);
+      for (let w = 0; w < words; w++) Atomics.notify(lz, LZ.bits + w);
+      if (stopping) return;
+      // (the host says it: the SDK's boot falls back to a cold one, or the pod's engine ends with it)
+      post({ type: "ram-failed", name: m.name, message: `guest RAM: ${e?.message ?? e}` });
+    },
+  );
+  return { name: m.name, bytes: 0, deviceState, workspaceSession: restoredSession === m.name, lazy: { missing, bytes } };
 }
 
 /** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
@@ -1026,7 +1462,8 @@ const REPLAY_RETRIES = 16;
 async function retryReplayed(view, batch, replies) {
   const first = replies.findIndex((r, i) => replayFailed(batch[i], r));
   if (first < 0) return;
-  flushEvents();
+  // (the guest's changes taken: a replay it has begun is pending now; the pages get theirs as usual, or from the wait)
+  flushEvents(false);
   if (!replays.busy) return;
   let retried = false;
   for (let i = first; i < batch.length; i++) {
@@ -1051,6 +1488,7 @@ async function attachHost(m, sh) {
   const client = String(m.client);
   const sessions = sh ? sh.hosts : hosts;
   if (sessions.has(client)) throw new Error("session already open");
+  if (sh?.trees) throw new Error(`${sh.id} serves the guest only`);
   if (!sh && typeof workspace?.forHost !== "function") throw new Error("host sessions need the tab that holds the workspace");
   // Taken before the share opens: a second attach of the client fails at once.
   sessions.set(client, null);
@@ -1070,13 +1508,15 @@ async function attachHost(m, sh) {
   const seq = m.events ? word(m.eventSeq) : null;
   const quietWord = m.events ? word(m.quiet) : null;
   const abort = new AbortController();
-  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, quiet: quietWord, abort };
+  // WEBPOD_HOST_STATS' account of the session's requests (serveOf): an Int32 its process sets, then [count, ms] by type.
+  const prof = Number.isInteger(m.prof) ? { on: new Int32Array(m.memory, m.prof, 1), tab: new Float64Array(m.memory, m.prof + 8, 512), last: 0 } : null;
+  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, quiet: quietWord, abort, prof };
   sessions.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   if (sh) {
     pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
-      const replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
-      flushShare(sh);
+      const replies = await Promise.all(batch.map(serveOf(h, mem)));
+      flushShare(sh, false);
       return replies;
     }, { signal: abort.signal, spinUs }));
     post({ type: "ready", id: sh.id, client });
@@ -1086,9 +1526,10 @@ async function attachHost(m, sh) {
     // The guest's changes first (guestIdle): a replay it has just begun (a deleted path made again, which a host
     // process must not open and write: the agent removes it after) makes this batch take the replays' way.
     await guestIdle();
-    flushEvents();
+    flushEvents(false);
     let replies;
-    if (!replays.busy) replies = await Promise.all(batch.map((msg) => p9Of(view, msg, mem)));
+    const serve = serveOf(h, mem);
+    if (!replays.busy) replies = await Promise.all(batch.map(serve));
     else {
       // The guest replays page and host changes for its watchers (replays.js): a created file is
       // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
@@ -1105,14 +1546,41 @@ async function attachHost(m, sh) {
           gate = wait && clearOf(reach.paths, true);
           if (gate) await gate;
         }
-        replies.push(await p9Of(view, msg, mem));
+        replies.push(await serve(msg));
       }
     }
     await retryReplayed(view, batch, replies);
-    flushEvents();
+    flushEvents(false);
     return replies;
   }, { signal: abort.signal, spinUs }));
   post({ type: "ready", id: "webpod-ws", client });
+}
+
+/**
+ * How a host session `h` serves a batch's requests: p9Of each, and while its process profiles (WEBPOD_HOST_STATS:
+ * attach's prof, the byte offset of an Int32 the process sets then, and 8 bytes on of [count, ms] by 9P message type,
+ * 256 Float64 pairs) each one's count and ms added to its type's, before its reply goes. A reply ready at once takes the
+ * time of its call; one that waited (an OPFS call, or the requests before it, which the workspace serves in order) from
+ * its call, or from the end of the one before when that came later, to its own.
+ */
+function serveOf(h, mem) {
+  const view = h.view, p = h.prof;
+  if (!p || !Atomics.load(p.on, 0)) return (msg) => p9Of(view, msg, mem);
+  return (msg) => {
+    const t = performance.now(), i = msg[4] * 2, r = p9Of(view, msg, mem);
+    if (!(r instanceof Promise)) {
+      p.tab[i]++;
+      p.tab[i + 1] += performance.now() - t;
+      return r;
+    }
+    return r.then((x) => {
+      const now = performance.now();
+      p.tab[i]++;
+      p.tab[i + 1] += now - Math.max(t, p.last);
+      p.last = now;
+      return x;
+    });
+  };
 }
 
 /** Ends a host session (of the workspace, or of share `id`): its pump, its fids, its event port. */
@@ -1154,7 +1622,7 @@ function onAttach(m) {
     pumps.push(pump(id, memory, m.fromEngine, m.toEngine, async (batch, tx, mem) => {
       const fs = sh.fs ?? (await shareFs(sh));
       const replies = await Promise.all(batch.map((msg) => p9Of(fs, msg, mem)));
-      if (sh.hosts.size) flushShare(sh);
+      if (sh.hosts.size) flushShare(sh, false);
       return replies;
     }, { signal: engineAbort.signal, engine: true }));
     attached++;
@@ -1182,7 +1650,7 @@ function onAttach(m) {
           return reply instanceof Promise ? reply.catch((e) => failed(msg, e)) : reply;
         }));
         // A replay may just have finished; host sessions see the guest's changes at once.
-        if (replays.busy || hosts.size) flushEvents();
+        if (replays.busy || hosts.size) flushEvents(false);
         return replies;
       } finally {
         if (making && --guestInFlight === 0) {
@@ -1217,16 +1685,44 @@ function onDetachEngine() {
   post({ type: "engine-detached" });
 }
 
-async function onStop() {
+/**
+ * The host stops this Worker. `quick`: the page is going into the back/forward cache, spinning on `done` before it is
+ * frozen (two Int32s: [0] set to 1 once the ring waits are settled, so that it may terminate this Worker, [1] to 1 once
+ * stopped, 2 if that failed). What can wait is left undone (the RAM of a boot snapshot it resumed from, downloaded again
+ * at the next boot). WebKit does part of a Worker's storage and Web Locks on the page's thread, which spins: there the
+ * stop gets as far as it can, and the page terminates this Worker once its waits are settled.
+ */
+async function onStop({ quick = false, done } = {}) {
+  const word = done instanceof SharedArrayBuffer ? new Int32Array(done) : null;
+  const settled = () => {
+    if (!word) return;
+    Atomics.store(word, 0, 1);
+    Atomics.notify(word, 0);
+  };
+  try {
+    await stop(quick === true, settled);
+    if (word) Atomics.store(word, 1, 1);
+  } finally {
+    if (word && Atomics.load(word, 1) === 0) Atomics.store(word, 1, 2);
+    if (word) Atomics.notify(word, 1);
+  }
+}
+
+async function stop(quick, settled = () => {}) {
   stopping = true;
   clearTimeout(sweepTimer);
+  // A RAM not all in (a lazy restore still loading, or one whose load failed): what came in is stored, but the boot
+  // snapshot is not complete in the store.
+  const ramIncomplete = lazyRamMissing;
+  stopLazyRam();
   // The ring waits have no timeout: wake the pumps now, and settle every wait before the host
   // terminates this Worker.
   await settleWaits();
   await Promise.allSettled(pumps);
+  settled();
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
   // follows; the next import downloads what the store lacks).
-  if (ramResumed) await snapshots?.persistRam().then(bootKeyAfterPersist, () => {});
+  if (ramResumed && !quick) await snapshots?.persistRam().then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
   for (const h of hosts.values()) h?.events?.close();
@@ -1264,23 +1760,42 @@ self.onmessage = async ({ data: m }) => {
           // guest's v9fs sees the share's files as they are, cache=none).
           const sh = shares.get(String(m.share));
           if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
+          if (sh.trees) throw new Error(`fs-port: ${sh.id} serves the guest only`);
           const fs = await shareFs(sh);
-          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh) }));
+          sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh, false) }));
           return;
         }
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
         return;
+      case "tree-add": {
+        // A tree for the guest (webpod-trees): its SharedArrayBuffer itself, over the trees before.
+        const sh = shares.get(String(m.share ?? "webpod-trees"));
+        if (!sh?.trees) return post({ type: "tree-added", req: m.req, error: `no share ${m.share ?? "webpod-trees"} (init.shares)` });
+        try {
+          sh.fs.add(m.tree);
+        } catch (e) {
+          return post({ type: "tree-added", req: m.req, error: e?.message ?? String(e) });
+        }
+        return post({ type: "tree-added", req: m.req });
+      }
       case "stats":
-        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null });
+        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null, migrated: { ...migrated } });
       case "snapshot":
         return post({ type: "snapshot", info: await addingChunks(() => takeSnapshot(m.name, m.meta)) });
-      case "restore":
-        return post({ type: "restored", info: await restoreSnapshot(m.name, m.force === true).catch(async (e) => {
+      case "restore": {
+        const info = await restoreSnapshot(m.name, m.force === true).catch(async (e) => {
           if (m.name === "boot") await clearBootKey();
           throw e;
-        }) });
+        });
+        // A RAM left for a lazy restore comes in from now on, while the engine starts (after the data disk: the
+        // chunks' checks would hold up its restore).
+        if (snapshots?.lazyRamPending?.(m.name) && lazyRam?.name !== m.name) startLazyRam(m.name);
+        return post({ type: "restored", info });
+      }
       case "snapshot-memory":
+        // (a guest still loading its RAM lazily: all of it first)
+        if (lazyRam?.target) await lazyRam.done;
         return post({ type: "snapshot-memory", info: await addingChunks(() => takeMemorySnapshot(m)) });
       case "memory-snapshot-check": {
         const mismatches = await memoryMismatches(m.name, m.meta ?? {});
@@ -1289,27 +1804,54 @@ self.onmessage = async ({ data: m }) => {
       case "prefetch-memory":
         return post({ type: "memory-prefetched", ...(await prefetchMemory(m.name)) });
       case "restore-memory": {
-        const r = await restoreMemory(m).catch(async (e) => {
+        const pending = !!snapshots?.lazyRamPending?.(m.name);
+        const r = await (async () => {
+          // A lazy RAM the engine can load as it runs (its lazy state); else all of it now, then a full restore.
+          const lazy = pending && Number.isInteger(m.lazyOffset) && m.lazyOffset > 0 ? await restoreMemoryLazy(m) : null;
+          if (lazy) return lazy;
+          if (pending) {
+            stopLazyRam();
+            await addingChunks(() => snapshots.lazyRamImport(m.name));
+          }
+          return restoreMemory(m);
+        })().catch(async (e) => {
           if (m.name === "boot") await clearBootKey();
           throw e;
         });
         post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
+        // (a lazy restore's RAM is stored once all of it is in: restoreMemoryLazy)
+        if (r.lazy) {
+          ramResumed = !ephemeral;
+          return;
+        }
         // A boot snapshot's RAM is stored once the pod is up (import kept it in memory), a few chunks at a time when
         // the devices are quiet (an npm install right after the boot first); then its pack, one file of its chunks
         // that the next warm boot reads in one (a RAM read chunk by chunk gets one too).
-        ramResumed = true;
+        // (an ephemeral pod's: kept for this boot only)
+        ramResumed = !ephemeral;
+        if (ephemeral) {
+          snapshots?.discardUnpersisted();
+          return;
+        }
         setTimeout(() => snapshots?.persistRam(quiet).then(bootKeyAfterPersist, (e) => log("warn", `persist RAM: ${e?.message ?? e}`))
           .then(() => snapshots?.packRam(quiet)).catch((e) => log("warn", `RAM pack: ${e?.message ?? e}`)), 3000);
         return;
       }
       case "fetch-boot-snapshot": {
         needSnapshots();
+        // background: a cold boot's, for the pod's next boot (no restore follows): once the devices are quiet, every
+        // range stored as it comes, so that it is complete (its key kept, its RAM pack written) when it is in.
+        if (m.background === true) await quiet();
         // Until it is complete again, no later boot skips the import.
         await clearBootKey();
         bootKey = typeof m.key === "string" ? m.key : null;
-        const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name));
-        // Nothing downloaded: every chunk was in the store, and verified.
-        if (Number(r.fetchedBytes ?? 0) === 0) await writeBootKey(bootKey);
+        stopLazyRam();
+        const background = m.background === true;
+        const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name, m.lazy === true && !background, background));
+        // Nothing downloaded: every chunk was in the store, and verified (a lazy RAM's are not yet); in the background
+        // everything is stored as it comes, and the store's own read back.
+        if ((Number(r.fetchedBytes ?? 0) === 0 && !r.lazy) || background) await writeBootKey(bootKey);
+        if (background && !ephemeral) void snapshots.packRam(quiet).catch((e) => log("warn", `RAM pack: ${e?.message ?? e}`));
         return post({ type: "boot-snapshot", ...r });
       }
       case "boot-snapshot-ready": {
@@ -1341,8 +1883,14 @@ self.onmessage = async ({ data: m }) => {
         // The page is going away (pagehide, hidden): the workspace and the data disk to storage.
         await Promise.all([workspace?.sync(), volumes?.flush(), ...[...shares.values()].map((sh) => (sh.store ? sh.fs?.sync() : null))]);
         return post({ type: "flushed" });
-      case "stop":
-        return await onStop();
+      case "stop": {
+        // (a second stop, after the page's quick one: once that one is done)
+        const again = stopped !== null;
+        stopped ??= onStop(m);
+        await stopped;
+        if (again) post({ type: "stopped" });
+        return;
+      }
       default:
         log("warn", `unknown message ${m?.type}`);
     }

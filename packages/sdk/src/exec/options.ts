@@ -34,14 +34,14 @@ export const HINTS: Record<string, string> = {
   "hostExec.createWorker": "host Workers are created in the execution origin; leave it out",
   "hostExec.preflight": "the execution origin checks itself; leave it out",
   "hostExec.tree": "pass hostExec.tree as a URL (relative to the execution origin's page) or an ArrayBuffer; a SharedArrayBuffer cannot cross origins",
-  "hostExec.sources": "host Workers there may not fetch (CSP connect-src 'none'): the frame fetches node-lib.json for them; leave hostExec.sources out or give its URL",
+  "hostExec.sources": "host Workers there may not fetch (CSP connect-src 'none'): the frame fetches node-lib.json and its chunks for them; leave hostExec.sources out or give its URL",
 };
 
 /**
  * `hostExec` where the pod runs, in the execution origin's frame (`page`: its URL). The Worker defaults to the
  * origin's own, `../host-exec/worker.js` from exec-frame.html (webpodexec.top's and the vite plugin's dist-exec/
  * layout; npm's tree is then its tree.bin, the controller's default). Its Workers may not fetch (connect-src
- * 'none'): node-lib.json comes from this page.
+ * 'none'): node-lib.json and its chunks come from this page.
  */
 export function frameHostExec(hostExec: NonNullable<BootOptions["hostExec"]>, page: string): NonNullable<BootOptions["hostExec"]> {
   if (hostExec.node !== true) return hostExec;
@@ -107,12 +107,13 @@ export function splitBootOptions(options: BootOptions, origin: string): { spec: 
  * `engine.fs` / `engine.net` given as specs (FsWorkerSpec, NetWorkerSpec) become what
  * createEngineBackend takes: an fsWorker factory and a netWorker attachment. Others pass through.
  */
-export function engineFromSpecs(engine: EngineOptions | ExecutionEngineOptions): EngineOptions {
+export function engineFromSpecs(engine: EngineOptions | ExecutionEngineOptions, fsInit?: Record<string, unknown>): EngineOptions {
   const { fs, net } = engine as { fs?: unknown; net?: unknown };
   const out = { ...engine } as EngineOptions;
   if (isSpec(fs)) {
     const s = fs as FsWorkerSpec;
-    out.fs = () => fsWorker(s.url, s.init ?? {}, s.options ?? {});
+    // (fsInit: what the boot adds to its init: an ephemeral pod's ephemeral)
+    out.fs = () => fsWorker(s.url, { ...s.init, ...fsInit }, s.options ?? {});
   }
   if (isSpec(net)) {
     const s = net as NetWorkerSpec;

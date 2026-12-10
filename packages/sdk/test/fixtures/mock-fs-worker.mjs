@@ -25,12 +25,14 @@ parentPort.on("message", async (msg) => {
   if (msg.type === "init") {
     const devices = [
       { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true, indirect: true },
-      { serial: "webpod-data", sizeBytes: 2 ** 31, readOnly: false },
+      { serial: "webpod-data", sizeBytes: workerData?.dataSize ?? 2 ** 31, readOnly: false },
     ];
     if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20, ...(msg.workspace.localPaths ? { localPaths: msg.workspace.localPaths } : {}) });
     const at = { "webpod-home": "/root", "webpod-tmp": "/tmp" };
     for (const id of msg.shares ?? []) devices.push({ class: "9p", id, msize: 1 << 20, mountPoint: at[id] });
-    post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs" }, dataFresh: workerData?.dataFresh === true && !msg.restore });
+    // (fresh: whether every store it opened from storage was new, as workerData says)
+    const fresh = workerData?.fresh === undefined ? {} : { fresh: workerData.fresh };
+    post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs", ...fresh }, dataFresh: workerData?.dataFresh === true && !msg.restore });
     post({ type: "log", level: "info", text: `fs init pod=${msg.podId}` });
     // A storage call that stopped answering after init.
     if (workerData?.stalled) post({ type: "storage-stalled", what: workerData.stalled, ms: 20000, advice: "clear the site's data" });
@@ -100,15 +102,20 @@ parentPort.on("message", async (msg) => {
   } else if (msg.type === "boot-snapshot-ready") {
     // workerData.bootReady: the key a complete import left (a later boot's).
     post({ type: "log", level: "info", text: `fs boot-snapshot-ready ${msg.name} key=${msg.key?.split("\n")[0]}` });
-    post({ type: "boot-snapshot-ready", ready: workerData?.bootReady === true && existsSync(`${SNAP_DIR}/${msg.name}.json`) });
+    // (or the key a background import left, a cold boot's for the next one)
+    const kept = existsSync(`${SNAP_DIR}/${msg.name}.key`) && readFileSync(`${SNAP_DIR}/${msg.name}.key`, "utf8") === String(msg.key);
+    post({ type: "boot-snapshot-ready", ready: (workerData?.bootReady === true || kept) && existsSync(`${SNAP_DIR}/${msg.name}.json`) });
   } else if (msg.type === "fetch-boot-snapshot") {
     // A published boot snapshot: the memory snapshot workerData.bootFrom stands in for it.
-    post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}` });
+    post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}${msg.background ? " background" : ""}` });
+    if (msg.lazy) post({ type: "log", level: "info", text: "fs fetch-boot-snapshot lazy" });
     const from = workerData?.bootFrom;
     if (!from || !existsSync(`${SNAP_DIR}/${from}.json`)) return post({ type: "error", message: `fetch-boot-snapshot: ${msg.url}boot.json: HTTP 404` });
     // A download that takes a while (the engine starts meanwhile).
     if (workerData?.importMs) await new Promise((r) => setTimeout(r, workerData.importMs));
     for (const ext of ["json", "ram"]) copyFileSync(`${SNAP_DIR}/${from}.${ext}`, `${SNAP_DIR}/${msg.name}.${ext}`);
+    // A background import is complete once it is in: its key kept.
+    if (msg.background) writeFileSync(`${SNAP_DIR}/${msg.name}.key`, String(msg.key));
     post({ type: "boot-snapshot", info: { name: msg.name }, fetchedBytes: 1234567 });
   } else if (msg.type === "restore") {
     post({ type: "log", level: "info", text: `fs restore ${msg.name}` });
@@ -131,7 +138,13 @@ parentPort.on("message", async (msg) => {
     const mismatches = Object.keys(msg.meta).filter((k) => JSON.stringify(s.meta[k]) !== JSON.stringify(msg.meta[k]));
     if (mismatches.length) return post({ type: "error", message: `restore-memory: snapshot ${msg.name} does not match this machine: ${mismatches.join("; ")}` });
     new Uint8Array(memoryOf(msg), msg.ramOffset, msg.ramSize).set(s.ram);
-    post({ type: "memory-restored", name: msg.name, bytes: s.ram.length, deviceState: s.deviceState.slice() });
+    // workerData.lazyRam { ms, fail? }: a lazy restore (the engine's lazyOffset), its end after ms.
+    const lazy = workerData?.lazyRam && msg.lazyOffset !== undefined ? workerData.lazyRam : null;
+    if (msg.lazyOffset !== undefined) post({ type: "log", level: "info", text: `fs restore-memory lazyOffset=${msg.lazyOffset}` });
+    post({ type: "memory-restored", name: msg.name, bytes: s.ram.length, deviceState: s.deviceState.slice(), ...(lazy ? { lazy: { missing: 5, bytes: 1.25e6 } } : {}) });
+    if (lazy) {
+      setTimeout(() => post(lazy.fail ? { type: "ram-failed", name: msg.name, message: "guest RAM: mock: HTTP 500" } : { type: "ram-loaded", name: msg.name, ms: lazy.ms, waits: 2, waitMs: 340, chunks: 5 }), lazy.ms);
+    }
   } else if (msg.type === "snapshots") {
     post({ type: "snapshots", list: [...snaps.values()] });
   } else if (msg.type === "delete-snapshot") {
@@ -149,8 +162,14 @@ parentPort.on("message", async (msg) => {
     post({ type: "log", level: "info", text: "fs detach-engine" });
     post({ type: "engine-detached" });
   } else if (msg.type === "stop") {
-    post({ type: "log", level: "info", text: "fs stop" });
+    post({ type: "log", level: "info", text: "fs stop" + (msg.quick ? " quick" : "") });
     stopped = true;
+    // (a quick one's words, as the FS Worker's: its waits settled, then stopped; workerData.stuck: neither, ever)
+    if (msg.done && !workerData?.stuck) {
+      const word = new Int32Array(msg.done);
+      Atomics.store(word, 0, 1);
+      Atomics.store(word, 1, 1);
+    }
     post({ type: "stopped" });
   }
 });

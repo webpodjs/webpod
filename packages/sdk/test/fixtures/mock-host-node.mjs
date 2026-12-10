@@ -6,6 +6,11 @@ import { PipeReader, PipeWriter, createPipe } from "../../dist/host-exec/pipe.js
 
 const te = new TextEncoder();
 const td = new TextDecoder();
+// node-lib.json indexed (the controller's indexSources): its modules as id=source, a chunk's as id@file.
+const indexedLib = (buf) => {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf), part = (i) => td.decode(u8.slice(dv.getUint32(8 + i * 8, true), dv.getUint32(8 + i * 8, true) + (dv.getUint32(12 + i * 8, true) & 0x7fffffff)));
+  return Array.from({ length: dv.getUint32(4, true) }, (_, i) => part(2 * i) + (dv.getUint32(12 + (2 * i + 1) * 8, true) & 0x80000000 ? "@" : "=") + part(2 * i + 1)).join(",");
+};
 let boot = null;
 const controls = [];
 let onControl = null;
@@ -189,6 +194,7 @@ async function run(m) {
     else if (op === "wasiInfo") out(1, JSON.stringify({ wasm: m.wasm ?? null, wasi: boot.wasi ?? null, sources: !!boot.sources, net: !!boot.net, ...(m.signals ? { signals: m.signals } : {}), ...(m.rootFiles ? { rootFiles: m.rootFiles.map((f) => f.path) } : {}) }) + "\n");
     //: start's rootFiles (their bytes, one SharedArrayBuffer for all) and the CA's variables of its environment
     else if (op === "rootFiles") out(1, JSON.stringify({ files: (m.rootFiles ?? []).map((f) => [f.path, f.mode.toString(8), new TextDecoder().decode(f.data.slice()), f.data.buffer instanceof SharedArrayBuffer]), SSL_CERT_FILE: m.env.SSL_CERT_FILE ?? null, SSL_CERT_DIR: m.env.SSL_CERT_DIR ?? null, CURL_CA_BUNDLE: m.env.CURL_CA_BUNDLE ?? null }) + "\n");
+    else if (op === "libChunks") out(1, JSON.stringify({ boot: Object.keys(boot.libChunks ?? {}), start: Object.keys(m.libChunks ?? {}), shared: [...Object.values(boot.libChunks ?? {}), ...Object.values(m.libChunks ?? {})].every((b) => b instanceof SharedArrayBuffer), lib: boot.sources ? indexedLib(boot.sources) : null }) + "\n");
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: [...Object.keys(boot.wasmModules ?? {}), ...Object.keys(m.wasmModules ?? {})], startWasm: Object.keys(m.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree, trees: [boot.tree, ...(boot.trees ?? []), ...(m.trees ?? [])].filter(Boolean).map((t) => [t instanceof SharedArrayBuffer, new Uint8Array(t)[0]]), bootTrees: boot.trees?.length ?? 0, startTrees: m.trees?.length ?? 0 }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
@@ -251,7 +257,7 @@ async function run(m) {
     else if (op === "unix-listen") {
       const ctl = new Int32Array(boot.ctl, 0, 2);
       Atomics.store(ctl, 0, 0);
-      parentPort.postMessage({ type: "unix-listen", key: x[0] });
+      parentPort.postMessage({ type: "unix-listen", key: x[0], ...(x[1] !== undefined ? { umask: x[1] } : {}) });
       while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
@@ -283,22 +289,24 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     }
-    else if (op === "asset") {
-      // worker.js host.codecWasm: a file next to the Worker, fetched by the controller; its JSON and the bytes' hex.
+    else if (op === "asset" || op === "lib-chunk") {
+      // worker.js host.codecWasm: a file next to the Worker, fetched by the controller; its JSON and the bytes' hex (a
+      // chunk of node-lib.json: its modules, from its indexed bytes, as id=source).
       const ctl = new Int32Array(boot.ctl, 0, 2);
       Atomics.store(ctl, 0, 0);
-      parentPort.postMessage({ type: "asset", name: x[0] });
+      parentPort.postMessage({ type: op, name: x[0] });
       while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
       const n = new DataView(boot.ctl).getUint32(8, true);
       const r = JSON.parse(td.decode(new Uint8Array(boot.ctl, 12, n).slice()));
-      out(1, JSON.stringify(r) + (r.size ? " " + Buffer.from(new Uint8Array(boot.ctl, 12 + n, r.size)).toString("hex") : "") + "\n");
+      const bytes = r.size ? new Uint8Array(boot.ctl, 12 + n, r.size).slice() : null;
+      out(1, JSON.stringify(r) + (bytes ? " " + (op === "asset" ? Buffer.from(bytes).toString("hex") : indexedLib(bytes.buffer)) : "") + "\n");
     }
     else if (op === "unix-connect") {
       // ["unix-connect", key, "hold"?]: what the listener sends until its FIN; held: then until it is gone.
       const id = Math.random();
       parentPort.postMessage({ type: "unix-connect", id, key: x[0] });
       const r = await unixMessage((u) => u.type === "unix-connected" && u.id === id);
-      if (r.error) out(1, JSON.stringify({ error: r.error }) + "\n");
+      if (r.error) out(1, JSON.stringify({ error: r.error, ...(r.errno !== undefined ? { errno: r.errno } : {}), ...(r.guest ? { guest: true } : {}) }) + "\n");
       else {
         let got = "";
         await new Promise((resolve) => r.port.on("message", (d) => { if (d.type === "data") got += td.decode(d.data); else if (d.type === "end") resolve(); }));
@@ -307,6 +315,8 @@ async function run(m) {
           await unixMessage((u) => u.type === "unix-gone" && u.cid === r.cid);
           out(1, "gone\n");
         }
+        // As close(2) of a connection whose bytes it read: its FIN, then the close.
+        r.port.postMessage({ type: "end" });
         r.port.close();
         parentPort.postMessage({ type: "unix-close", cid: r.cid });
       }

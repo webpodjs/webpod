@@ -574,6 +574,8 @@ fn session_survives_a_memory_snapshot() {
     assert_eq!(r.read(5, 39_990, 100), &big[39_990..]);
     let objects = r.ws.content_mut().objects.len();
     r.clunk(2);
+    // (its object once the record of its removal is flushed)
+    block_on(r.ws.sync()).unwrap();
     assert_eq!(
         r.ws.content_mut().objects.len(),
         objects - 1,

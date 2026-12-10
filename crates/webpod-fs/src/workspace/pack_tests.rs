@@ -207,6 +207,214 @@ fn a_switch_to_version_2_cut_short_leaves_a_store_both_releases_open() {
 }
 
 #[test]
+fn a_store_whose_guard_reads_empty_opens_from_version_2_and_gets_its_guard_again() {
+    let mut ws = open(new_store(), PackMode::On);
+    let (small, medium, big) = three(&mut ws);
+    block_on(ws.sync()).unwrap();
+    let good = close(ws, false);
+    assert!(guarded(&good.v1));
+    // Version 1's files read empty, or torn at their first record (a short read, a crash
+    // between a truncate and its write): not a fresh store, whose open would wipe it.
+    let torn = |f: &MemoryLogFile| {
+        let mut data = f.data.clone();
+        data.truncate(40);
+        MemoryLogFile {
+            durable: data.clone(),
+            data,
+        }
+    };
+    for v1 in [Default::default(), good.v1.clone().map(|f| torn(&f))] {
+        let mut ws = open(Store { v1, ..good.clone() }, PackMode::On);
+        assert!(ws.recovered());
+        assert_eq!(read(&mut ws, "small"), small);
+        assert_eq!(read(&mut ws, "medium"), medium);
+        assert_eq!(read(&mut ws, "big"), big);
+        let s = close(ws, true);
+        assert!(guarded(&s.v1));
+        assert!(!open(s, PackMode::On).recovered());
+    }
+}
+
+#[test]
+fn a_store_with_files_but_no_log_that_reads_is_refused_and_left_as_it_is() {
+    let mut ws = open(new_store(), PackMode::On);
+    three(&mut ws);
+    block_on(ws.sync()).unwrap();
+    let good = close(ws, false);
+    let gone = Store {
+        v1: Default::default(),
+        v2: Default::default(),
+        ..good.clone()
+    };
+    let before = (gone.content.objects.len(), gone.content.packs.len());
+    let mut opened = block_on(Workspace::open_v2(
+        gone.content.clone(),
+        gone.v1.clone(),
+        gone.v2.clone(),
+        opts(PackMode::On),
+    ));
+    assert!(
+        matches!(opened, Err(Errno::EUCLEAN)),
+        "{:?}",
+        opened.as_ref().err()
+    );
+    // Version 2's log gone, the guard there: refused as well.
+    opened = block_on(Workspace::open_v2(
+        good.content.clone(),
+        good.v1.clone(),
+        Default::default(),
+        opts(PackMode::On),
+    ));
+    assert!(matches!(opened, Err(Errno::EUCLEAN)));
+    assert_eq!(
+        (gone.content.objects.len(), gone.content.packs.len()),
+        before
+    );
+    // A store at version 1 (no packs): the same.
+    let mut ws: Ws = block_on(Workspace::open(
+        MemoryContent::with_packs(),
+        Default::default(),
+        opts(PackMode::Off),
+    ))
+    .unwrap();
+    put(&mut ws, "big", &bytes(PACK_MAX as usize + 1, 9));
+    block_on(ws.sync()).unwrap();
+    let (content, _, _, _) = ws.into_parts_v2();
+    assert_eq!(content.objects.len(), 1);
+    let refused: Result<Ws, _> = block_on(Workspace::open(
+        content.clone(),
+        Default::default(),
+        opts(PackMode::Off),
+    ));
+    assert!(matches!(refused, Err(Errno::EUCLEAN)));
+    // A fresh store (nothing in it) still opens.
+    let fresh: Result<Ws, _> = block_on(Workspace::open(
+        MemoryContent::with_packs(),
+        Default::default(),
+        opts(PackMode::Off),
+    ));
+    assert!(fresh.is_ok());
+}
+
+#[test]
+fn a_store_whose_files_are_all_in_its_log_is_refused_when_its_log_does_not_read() {
+    // Small files only: inline in the log, no object, no pack (hazel's iOS store).
+    let mut ws: Ws = block_on(Workspace::open(
+        MemoryContent::with_packs(),
+        Default::default(),
+        opts(PackMode::Off),
+    ))
+    .unwrap();
+    put(&mut ws, "a.txt", b"inline a");
+    put(&mut ws, "b.txt", b"inline b");
+    block_on(ws.sync()).unwrap();
+    let (content, v1, _, _) = ws.into_parts_v2();
+    assert!(content.objects.is_empty() && content.packs.is_empty());
+    let len = v1.iter().map(|f| f.data.len()).max().unwrap();
+    assert!(len > 0);
+    let file = |data: Vec<u8>| MemoryLogFile {
+        durable: data.clone(),
+        data,
+    };
+    // Its bytes gone but its size kept (zeros), or garbage: not a fresh store.
+    let zeros = [file(vec![0; len]), file(Vec::new())];
+    let junk = [
+        file((0..len).map(|i| (i * 7 + 3) as u8).collect()),
+        file(Vec::new()),
+    ];
+    for logs in [zeros, junk] {
+        let refused: Result<Ws, _> =
+            block_on(Workspace::open(content.clone(), logs, opts(PackMode::Off)));
+        assert!(
+            matches!(refused, Err(Errno::EUCLEAN)),
+            "{:?}",
+            refused.as_ref().err()
+        );
+    }
+    // The same through version 2's open (version 2's files not made).
+    let refused = block_on(Workspace::open_v2(
+        content.clone(),
+        [file(vec![0; len]), file(Vec::new())],
+        Default::default(),
+        opts(PackMode::On),
+    ));
+    assert!(matches!(refused, Err(Errno::EUCLEAN)));
+    // Both files empty and nothing else: nothing tells it from a fresh store.
+    let fresh: Result<Ws, _> = block_on(Workspace::open(
+        content.clone(),
+        Default::default(),
+        opts(PackMode::Off),
+    ));
+    assert!(fresh.is_ok_and(|ws| ws.lookup(ROOT_INO, b"a.txt").is_err()));
+}
+
+/// A log file counting the changes made to it (in a count shared by several).
+struct Watched(MemoryLogFile, std::rc::Rc<std::cell::Cell<u32>>);
+
+impl LogFile for Watched {
+    async fn read_all(&mut self) -> crate::error::Result<Vec<u8>> {
+        self.0.read_all().await
+    }
+    async fn write_at(&mut self, offset: u64, data: &[u8]) -> crate::error::Result<()> {
+        self.1.set(self.1.get() + 1);
+        self.0.write_at(offset, data).await
+    }
+    async fn truncate(&mut self, len: u64) -> crate::error::Result<()> {
+        self.1.set(self.1.get() + 1);
+        self.0.truncate(len).await
+    }
+    async fn flush(&mut self) -> crate::error::Result<()> {
+        self.0.flush().await
+    }
+}
+
+#[test]
+fn a_refused_open_changes_none_of_its_log_files() {
+    let mut ws: Ws = block_on(Workspace::open(
+        MemoryContent::with_packs(),
+        Default::default(),
+        opts(PackMode::Off),
+    ))
+    .unwrap();
+    put(&mut ws, "a.txt", b"inline a");
+    block_on(ws.sync()).unwrap();
+    let (inline, v1, _, _) = ws.into_parts_v2();
+    let len = v1.iter().map(|f| f.data.len()).max().unwrap();
+    let mut ws = open(new_store(), PackMode::On);
+    three(&mut ws);
+    block_on(ws.sync()).unwrap();
+    let packed = close(ws, false);
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let file = |data: Vec<u8>| {
+        Watched(
+            MemoryLogFile {
+                durable: data.clone(),
+                data,
+            },
+            changes.clone(),
+        )
+    };
+    let none = || [file(Vec::new()), file(Vec::new())];
+    let cases = [
+        // All its files inline, its log's bytes zeros.
+        (inline, [file(vec![0; len]), file(Vec::new())], none()),
+        // Objects and packs, no log at all.
+        (packed.content.clone(), none(), none()),
+        // The guard without its version 2 log.
+        (packed.content, packed.v1.map(|f| file(f.data)), none()),
+    ];
+    for (content, v1, v2) in cases {
+        let refused = block_on(Workspace::open_v2(content, v1, v2, opts(PackMode::On)));
+        assert!(
+            matches!(refused, Err(Errno::EUCLEAN)),
+            "{:?}",
+            refused.as_ref().err()
+        );
+    }
+    assert_eq!(changes.get(), 0);
+}
+
+#[test]
 fn a_packed_file_written_again_leaves_its_pack_and_goes_back_at_its_close() {
     let mut ws = open(new_store(), PackMode::On);
     let ino = put(&mut ws, "f", &bytes(3 * INLINE_MAX as usize, 7));
@@ -712,5 +920,132 @@ fn no_compaction_without_room_for_it() {
     let mut ws = open(close(ws, true), PackMode::On);
     for (i, d) in bs.iter().enumerate() {
         assert_eq!(&read(&mut ws, &format!("b{i}")), d, "b{i}");
+    }
+}
+
+#[test]
+fn small_files_with_objects_of_their_own_move_into_packs_a_step_at_a_time() {
+    // A store written with packs off: files past the inline limit have objects of their own.
+    let mut ws = open(new_store(), PackMode::Off);
+    let files: Vec<(String, Vec<u8>)> = (0..10)
+        .map(|i| {
+            (
+                format!("f{i}"),
+                bytes(INLINE_MAX as usize + 1 + 100 * i, i as u8),
+            )
+        })
+        .collect();
+    for (name, data) in &files {
+        put(&mut ws, name, data);
+    }
+    let big = bytes(PACK_MAX as usize + 1, 9);
+    put(&mut ws, "big", &big);
+    let open_data = bytes(INLINE_MAX as usize + 7, 4);
+    let held = put(&mut ws, "held", &open_data);
+    ws.pin(held).unwrap();
+    block_on(ws.sync()).unwrap();
+    assert_eq!(
+        block_on(ws.migrate_step(4, u64::MAX)),
+        Ok(0),
+        "packs off: none"
+    );
+    assert_eq!(ws.content().objects.len(), 12);
+    let mut ws = open(close(ws, false), PackMode::On);
+    ws.pin(held).unwrap();
+    // 4 at a time, and no more bytes than asked (one file at least).
+    assert_eq!(block_on(ws.migrate_step(100, INLINE_MAX)), Ok(1));
+    let mut steps = Vec::new();
+    loop {
+        let n = block_on(ws.migrate_step(4, u64::MAX)).unwrap();
+        block_on(ws.sync()).unwrap();
+        if n == 0 {
+            break;
+        }
+        steps.push(n);
+    }
+    assert_eq!(steps, [4, 4, 1]);
+    // The big one and the open one keep their objects.
+    let mut objects: Vec<Ino> = ws.content().objects.keys().copied().collect();
+    objects.sort_unstable();
+    let big_ino = ws.lookup(ROOT_INO, b"big").unwrap().ino;
+    assert_eq!(objects, [big_ino, held]);
+    for (name, data) in &files {
+        assert_eq!(read(&mut ws, name), *data, "{name}");
+    }
+    // After a restart; with packs off too (where a release does not pack, it reads packs).
+    for packs in [PackMode::On, PackMode::Off] {
+        ws = open(close(ws, false), packs);
+        for (name, data) in &files {
+            assert_eq!(read(&mut ws, name), *data, "{name}");
+        }
+        assert_eq!(read(&mut ws, "big"), big);
+        assert_eq!(read(&mut ws, "held"), open_data);
+    }
+}
+
+#[test]
+fn only_an_open_that_finds_no_log_is_fresh() {
+    // A new store, then the same store opened again: empty (its root logged by the first open),
+    // with files, after a crash; at version 1 (packs off) and at version 2.
+    for mode in [PackMode::Off, PackMode::On] {
+        let mut ws = open(new_store(), mode);
+        assert!(ws.fresh());
+        ws = open(close(ws, true), mode);
+        assert!(!ws.fresh(), "an empty store opened again ({mode:?})");
+        three(&mut ws);
+        block_on(ws.sync()).unwrap();
+        for crash in [false, true] {
+            ws = open(close(ws, crash), mode);
+            assert!(!ws.fresh(), "{mode:?}, crash {crash}");
+        }
+        assert_eq!(ws.store_version(), if mode == PackMode::On { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn a_tree_written_in_a_temporary_directory_and_renamed_into_place_is_whole_after_a_page_gone_at_once()
+ {
+    // wpm's install: a package unpacked into pkgs/.tmp-<pid>, the directory renamed to its name;
+    // the page gone at once (what was logged stays, the files' sizes a sync would have logged do
+    // not) before a sync. A new file renamed to a free name is absent (its creation is logged with
+    // its bytes, at the next sync), not empty.
+    for mode in [PackMode::Off, PackMode::On] {
+        let mut ws = open(new_store(), mode);
+        let tmp = block_on(ws.mkdir(ROOT_INO, b".tmp-1", 0o755, 0, 0))
+            .unwrap()
+            .ino;
+        let sub = block_on(ws.mkdir(tmp, b"bin", 0o755, 0, 0)).unwrap().ino;
+        let files = [
+            (tmp, "small", bytes(100, 1)),
+            (tmp, "medium", bytes(3 * INLINE_MAX as usize, 2)),
+            (sub, "big", bytes(PACK_MAX as usize + 1, 3)),
+        ];
+        for (dir, name, data) in &files {
+            let ino = block_on(ws.create(*dir, name.as_bytes(), Kind::File, 0o644, 0, 0, 0))
+                .unwrap()
+                .ino;
+            ws.pin(ino).unwrap();
+            block_on(ws.write(ino, 0, data)).unwrap();
+            block_on(ws.unpin(ino)).unwrap();
+        }
+        block_on(ws.rename(ROOT_INO, b".tmp-1", ROOT_INO, b"pkg")).unwrap();
+        let file = bytes(2 * INLINE_MAX as usize, 4);
+        put(&mut ws, "f.tmp", &file);
+        block_on(ws.rename(ROOT_INO, b"f.tmp", ROOT_INO, b"f")).unwrap();
+        let mut ws = open(close(ws, false), mode);
+        let pkg = ws.lookup(ROOT_INO, b"pkg").unwrap().ino;
+        let bin = ws.lookup(pkg, b"bin").unwrap().ino;
+        for (dir, name, data) in &files {
+            let at = if *dir == sub { bin } else { pkg };
+            let ino = ws.lookup(at, name.as_bytes()).unwrap().ino;
+            let mut buf = vec![0; ws.getattr(ino).unwrap().size as usize];
+            let n = block_on(ws.read(ino, 0, &mut buf)).unwrap();
+            assert_eq!(&buf[..n], &data[..], "{name} ({mode:?})");
+        }
+        assert_eq!(
+            ws.lookup(ROOT_INO, b"f").err(),
+            Some(Errno::ENOENT),
+            "{mode:?}"
+        );
     }
 }

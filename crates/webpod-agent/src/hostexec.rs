@@ -628,7 +628,11 @@ fn serve(conn: UnixStream) {
                 .find_map(|p| {
                     let seen = i.mounts.iter().any(|m| under(p, m))
                         && !i.excludes.iter().any(|x| under(p, x));
-                    (!seen).then(|| format!("{p} is not on the host's file systems"))
+                    // (the cwd's words are a tool launcher's in the guest too: src/tools/run.cjs's hint)
+                    let what = if p == &cwd { "its directory " } else { "" };
+                    (!seen).then(|| {
+                        format!("{what}{p} is not in a host share ({})", i.mounts.join(", "))
+                    })
                 }),
         }
     };
