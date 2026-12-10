@@ -15,9 +15,11 @@
 //                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
 //                     wasmModule?: WebAssembly.Module,  (compiled engine, e.g. cached by the host)
 //                     tbSize?: n }        (TCG buffer, MiB, default 256; memory = RAM + tbSize + 256 MiB)
-//                   { type: "prepare", assets, memory?, tbSize? }   (initialise the runtime ahead of
+//                   { type: "prepare", assets, memory?, tbSize?, guest? }   (initialise the runtime ahead of
 //                     boot: compile, instantiate, load the guest package, start the pthread pool;
-//                     -> "prepared"; memory/tbSize size the wasm memory, boot grows it if needed)
+//                     -> "prepared"; memory/tbSize size the wasm memory, boot grows it if needed;
+//                     guest: "later": the boot may be incoming, which the boot message says: compile and fetch
+//                     the ROM package only, and instantiate at boot with it or with the whole package)
 //                   { type: "stop" }
 //                   { type: "fs", id, op: "read" | "write" | "unlink", path, data? }
 //                     (emscripten FS of the engine, e.g. migration state files)
@@ -34,12 +36,14 @@
 //                   { type: "stats", offset }   (engine statistics in `memory`, layout in
 //                     src/include/qemu/webpod-stats.h; also sent as { type: "jit" } for older hosts)
 //                   { type: "stats-sample", stats: {...} }   (with boot.statsIntervalMs)
-//                   { type: "prepared" }   (after prepare: runtime initialised, QEMU's main not run)
+//                   { type: "prepared" }   (after prepare: runtime initialised, QEMU's main not run; with
+//                     guest: "later", the wasm compiled and the ROM package in)
 //                   { type: "phase", name: "main" }   (QEMU's main called: the runtime is up, its threads
 // loaded; a boot that stops before channels says how far it got)
 //                   { type: "progress", loaded, total, done }   (the wasm's and the guest package's download,
 //                     fetched here: bytes so far and in all, total 0 while a size is unknown; at most every
-// 250 ms, and done once both are in. The host times the boot by it)
+// 250 ms, and done once all are in, again after a package that boot asked for after prepare. The host
+// times the boot by it)
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }   (error: also a
 //                     guest RAM chunk a lazy restore did not bring in, the engine stopped meanwhile)
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
@@ -125,15 +129,8 @@ function checkAssets(assets) {
   }
 }
 
-/**
- * Runs the emscripten file packager output on mod: the guest package (BIOS, kernel, initramfs at
- * /pack) is fetched and mounted once the runtime starts. It is imported as an ES module
- * (guest-load-module.sh) rather than eval'd, so the CSP needs no 'unsafe-eval'.
- */
-async function loadGuestPackage(assets, mod) {
-  const { default: load } = await import(assets.dataLoaderModule);
-  load(mod);
-}
+/** An engine dist with the ROM package (romsData): what an incoming boot loads, without the kernel and initramfs. */
+const hasRoms = (assets) => !!(assets.romsData && assets.romsDataLoaderModule);
 
 /** Progress messages at most this often while the assets download. */
 const PROGRESS_MS = 250;
@@ -171,94 +168,132 @@ async function gunzipped(body) {
 }
 
 /**
- * The engine's two large assets, fetched here so that their download is seen (on a slow network the first boot
- * took longer than the host's deadline, which counted the download, and failed as ENGINE_UNAVAILABLE): the guest
- * package handed to the file packager (getPreloadedPackage), the wasm compiled as it streams in (instantiateWasm),
- * not fetched when the host gives a compiled Module (boot's wasmModule). Their bytes are posted as "progress"; a
- * response that is not ok fails with its status. Resolves once both are in (the wasm compiled) and the guest package
- * is in mod.
+ * The engine's large assets, fetched here so that their download is seen (on a slow network the first boot took longer
+ * than the host's deadline, which counted the download, and failed as ENGINE_UNAVAILABLE). Their bytes are posted as
+ * "progress", all of this Worker's downloads together (a guest package the boot message asked for after prepare's
+ * too); a response that is not ok fails with its status.
  */
-async function loadAssets(assets, mod, wasmModule) {
-  // The runtime's small scripts (the guest package's loader, emscripten's module, the pthreads' script), asked for
-  // with the downloads rather than once they are in: a Worker's module imports go at a lower priority than a boot
-  // snapshot's range requests, and on a slow network waited behind the whole RAM (2 Mbit/s: the loader 28 s, and the
-  // boot missed its deadline). Their imports below find them loaded; the pthreads' script is in the HTTP cache.
-  const scripts = Promise.all([import(assets.dataLoaderModule), import(assets.js), fetch(assets.worker, { credentials: "same-origin" }).then((r) => r.arrayBuffer())]);
+const downloads = { parts: [], expected: 0, last: 0, timer: null };
+function sendProgress() {
+  clearTimeout(downloads.timer);
+  downloads.timer = null;
+  downloads.last = performance.now();
+  let loaded = 0, total = 0, known = downloads.parts.length === downloads.expected, done = known;
+  for (const p of downloads.parts) {
+    loaded += p.loaded;
+    total += p.total;
+    if (!p.total) known = false;
+    if (!p.done) done = false;
+  }
+  post({ type: "progress", loaded, total: known ? total : 0, done });
+}
+const progressChanged = () => { downloads.timer ??= setTimeout(sendProgress, Math.max(0, PROGRESS_MS - (performance.now() - downloads.last))); };
+// Fails with what and where: a fetch that is refused, an HTTP error, a body cut short, a wasm that does not compile.
+// At low priority: a pod's host processes (node-lib.json, npm's tree) and its workspace come first where they share
+// the network (HTTP/2 and HTTP/3 send the higher priority's bytes first; the link stays busy either way).
+const download = (what, url, consume) => (async () => {
+  const res = await fetch(url, { credentials: "same-origin", priority: "low" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // Content-Length is the coded size when the response is coded (and the coding may be hidden from a cross-origin
+  // page): a size only when the body has as many bytes, else unknown.
+  const length = Number(res.headers.get("content-length"));
+  const p = { url, loaded: 0, total: !res.headers.get("content-encoding") && length > 0 ? length : 0, done: false };
+  downloads.parts.push(p);
+  sendProgress();
+  return consume(res.body.pipeThrough(new TransformStream({
+    transform(chunk, c) {
+      p.loaded += chunk.byteLength;
+      if (p.total && p.loaded > p.total) p.total = 0;
+      progressChanged();
+      c.enqueue(chunk);
+    },
+    flush() {
+      p.total = p.loaded;
+      p.done = true;
+      sendProgress();
+    },
+  })));
+})().catch((err) => { throw new Error(`${what} ${url}: ${err?.message ?? err}`); });
+
+/**
+ * The runtime's small scripts (the guest packages' loaders, emscripten's module, the pthreads' script), asked for with
+ * the downloads rather than once they are in: a Worker's module imports go at a lower priority than a boot snapshot's
+ * range requests, and on a slow network waited behind the whole RAM (2 Mbit/s: the loader 28 s, and the boot missed its
+ * deadline). Their imports below find them loaded; the pthreads' script is in the HTTP cache.
+ */
+function loadScripts(assets) {
+  const scripts = Promise.all([import(assets.dataLoaderModule), ...(hasRoms(assets) ? [import(assets.romsDataLoaderModule)] : []), import(assets.js), fetch(assets.worker, { credentials: "same-origin" }).then((r) => r.arrayBuffer())]);
   scripts.catch(() => {}); // the imports that need them fail with it
-  const parts = [];
-  const expected = wasmModule ? 1 : 2;
-  let last = 0, timer = null;
-  const send = () => {
-    clearTimeout(timer);
-    timer = null;
-    last = performance.now();
-    let loaded = 0, total = 0, known = parts.length === expected, done = known;
-    for (const p of parts) {
-      loaded += p.loaded;
-      total += p.total;
-      if (!p.total) known = false;
-      if (!p.done) done = false;
+}
+
+/** The wasm, compiled as it streams in (instantiateWasm); not fetched when the host gives a compiled Module (boot's wasmModule). */
+function fetchWasm(assets, wasmModule) {
+  if (wasmModule) return Promise.resolve(wasmModule);
+  downloads.expected++;
+  return download("engine wasm", assets.wasm, (body) => WebAssembly.compileStreaming(new Response(body, { headers: { "content-type": "application/wasm" } })));
+}
+
+/**
+ * A guest package for the file packager (getPreloadedPackage): `roms`, the firmware and option ROMs alone
+ * (romsData), else the whole one (BIOS, option ROMs, kernel, initramfs at /pack). Its gzip copy where the engine has one
+ * (engine-manifest.json's dataGzip: 22 MB, 5.9 gzipped, which CDNs do not compress as application/octet-stream) and the
+ * browser decodes gzip; the package itself otherwise, and when the copy fails (its progress then dropped).
+ */
+function fetchPackage(assets, roms) {
+  downloads.expected++;
+  const [what, data, gz] = roms ? ["guest ROM package", assets.romsData, assets.romsDataGzip] : ["guest package", assets.data, assets.dataGzip];
+  const raw = () => download(what, data, (body) => new Response(body).arrayBuffer());
+  if (!gz || typeof DecompressionStream !== "function") return raw();
+  return download(what, gz, gunzipped).catch((err) => {
+    const i = downloads.parts.findIndex((p) => p.url === gz);
+    if (i >= 0) downloads.parts.splice(i, 1);
+    post({ type: "log", level: "warn", text: `${err?.message ?? err}: the ${what} itself instead` });
+    return raw();
+  });
+}
+
+/**
+ * fetchPackage's, as { buffer, roms }; where the ROM package fails (a deployment that lacks it), the whole package
+ * instead, as an engine dist without it.
+ */
+async function guestPackage(assets, roms) {
+  if (roms) {
+    try {
+      return { buffer: await fetchPackage(assets, true), roms: true };
+    } catch (err) {
+      downloads.parts = downloads.parts.filter((p) => p.url !== assets.romsData && p.url !== assets.romsDataGzip);
+      downloads.expected--;
+      post({ type: "log", level: "warn", text: `${err?.message ?? err}: the whole guest package instead` });
     }
-    post({ type: "progress", loaded, total: known ? total : 0, done });
-  };
-  const changed = () => { timer ??= setTimeout(send, Math.max(0, PROGRESS_MS - (performance.now() - last))); };
-  // Fails with what and where: a fetch that is refused, an HTTP error, a body cut short, a wasm that does not compile.
-  // At low priority: a pod's host processes (node-lib.json, npm's tree) and its workspace come first where they share
-  // the network (HTTP/2 and HTTP/3 send the higher priority's bytes first; the link stays busy either way).
-  const download = (what, url, consume) => (async () => {
-    const res = await fetch(url, { credentials: "same-origin", priority: "low" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    // Content-Length is the coded size when the response is coded (and the coding may be hidden from a cross-origin
-    // page): a size only when the body has as many bytes, else unknown.
-    const length = Number(res.headers.get("content-length"));
-    const p = { url, loaded: 0, total: !res.headers.get("content-encoding") && length > 0 ? length : 0, done: false };
-    parts.push(p);
-    send();
-    return consume(res.body.pipeThrough(new TransformStream({
-      transform(chunk, c) {
-        p.loaded += chunk.byteLength;
-        if (p.total && p.loaded > p.total) p.total = 0;
-        changed();
-        c.enqueue(chunk);
-      },
-      flush() {
-        p.total = p.loaded;
-        p.done = true;
-        send();
-      },
-    })));
-  })().catch((err) => { throw new Error(`${what} ${url}: ${err?.message ?? err}`); });
-  // The guest package's gzip copy where the engine has one (engine-manifest.json's dataGzip: 22 MB, 5.9 gzipped, which
-  // CDNs do not compress as application/octet-stream) and the browser decodes gzip; the package itself otherwise, and
-  // when the copy fails (its progress then dropped).
-  const raw = () => download("guest package", assets.data, (body) => new Response(body).arrayBuffer());
-  const data = assets.dataGzip && typeof DecompressionStream === "function"
-    ? download("guest package", assets.dataGzip, gunzipped).catch((err) => {
-      const i = parts.findIndex((p) => p.url === assets.dataGzip);
-      if (i >= 0) parts.splice(i, 1);
-      post({ type: "log", level: "warn", text: `${err?.message ?? err}: the guest package itself instead` });
-      return raw();
-    })
-    : raw();
-  const wasm = wasmModule ? Promise.resolve(wasmModule)
-    : download("engine wasm", assets.wasm, (body) => WebAssembly.compileStreaming(new Response(body, { headers: { "content-type": "application/wasm" } })));
-  const [buffer, compiled] = await Promise.all([data, wasm]);
+  }
+  return { buffer: await fetchPackage(assets, false), roms: false };
+}
+
+/**
+ * Gives mod its compiled wasm and guest package, and runs the package's file packager output on it (the files are
+ * mounted at /pack once the runtime starts). The loader is imported as an ES module (guest-load-module.sh) rather
+ * than eval'd, so the CSP needs no 'unsafe-eval'.
+ */
+async function install(assets, mod, compiled, buffer, roms) {
   mod.instantiateWasm = (imports, receive) => {
     WebAssembly.instantiate(compiled, imports).then((instance) => receive(instance, compiled),
       (err) => post({ type: "error", message: `instantiate: ${err?.message ?? err}` }));
     return {};
   };
   mod.getPreloadedPackage = () => buffer;
-  await loadGuestPackage(assets, mod);
+  const { default: load } = await import(roms ? assets.romsDataLoaderModule : assets.dataLoaderModule);
+  load(mod);
 }
 
 /** The current wasm memory buffer (a new SharedArrayBuffer object after growth). */
 const memoryBuffer = () => module.wasmMemory?.buffer ?? module.HEAPU8.buffer;
 
 /**
- * Initialises the engine runtime ahead of boot: compiles and instantiates the wasm, loads the
- * guest package and starts the pthread pool, without running QEMU's main. boot then only calls
- * main with the QEMU arguments.
+ * Initialises the engine runtime ahead of boot: compiles and instantiates the wasm, loads the guest package and starts
+ * the pthread pool, without running QEMU's main; boot then only calls main with the QEMU arguments. With
+ * `guest: "later"` (the host may resume a snapshot: its boot message decides) and an engine dist with the ROM
+ * package, it compiles the wasm and fetches the ROMs only: an incoming boot then instantiates with them, any other
+ * one with the whole package, which it fetches then. Resolves to { later, start(incoming) -> { mod, roms } }.
  */
 function prepare(assets, sizing) {
   prepared ??= (async () => {
@@ -267,11 +302,25 @@ function prepare(assets, sizing) {
     mod.noInitialRun = true;
     // prepare may carry the pod's memory / tbSize; boot grows the memory if it needs more.
     mod.INITIAL_MEMORY = initialMemory(sizing ?? {});
-    await loadAssets(assets, mod, null);
-    const { default: factory } = await import(assets.js);
-    await factory(mod);
-    if (typeof mod.callMain !== "function") throw new Error("engine build does not export callMain");
-    return mod;
+    loadScripts(assets);
+    const compiled = fetchWasm(assets, null);
+    const ahead = guestPackage(assets, sizing?.guest === "later" && hasRoms(assets));
+    const run = async (roms) => {
+      const pkg = await ahead;
+      const { buffer } = roms === pkg.roms ? pkg : await guestPackage(assets, false);
+      await install(assets, mod, await compiled, buffer, roms);
+      const { default: factory } = await import(assets.js);
+      await factory(mod);
+      if (typeof mod.callMain !== "function") throw new Error("engine build does not export callMain");
+      return { mod, roms };
+    };
+    const [, pkg] = await Promise.all([compiled, ahead]);
+    if (!pkg.roms) {
+      const up = await run(false);
+      return { later: false, start: () => up };
+    }
+    let up = null;
+    return { later: true, start: (incoming) => (up ??= run(incoming)) };
   })();
   return prepared;
 }
@@ -325,9 +374,22 @@ function readStats(memory, offset) {
 }
 
 async function boot(m) {
-  const { args, chardevs, skipped } = buildArgs(m);
   const assets = m.assets ?? {};
   checkAssets(assets);
+  // An incoming boot of an engine dist with the ROM package runs without the kernel and initramfs (a resume needs
+  // none: its RAM and device state come from the snapshot), unless prepare loaded the whole package already.
+  const early = prepared ? await prepared : null;
+  // (without prepare: the downloads now, the ROMs for an incoming boot)
+  let compiling = null, fetching = null;
+  if (!early) {
+    loadScripts(assets);
+    compiling = fetchWasm(assets, m.wasmModule instanceof WebAssembly.Module ? m.wasmModule : null);
+    compiling.catch(() => {}); // (awaited below)
+    fetching = guestPackage(assets, m.incoming === true && hasRoms(assets));
+  }
+  const roms = early ? m.incoming === true && early.later : (await fetching).roms;
+  if (roms) post({ type: "log", level: "info", text: "guest package: the ROMs only (an incoming boot runs no kernel)" });
+  const { args, chardevs, skipped } = buildArgs({ ...m, resumeOnly: roms });
   const announced = new Map();
   const ram = [];
   let channelsSent = false;
@@ -413,9 +475,9 @@ async function boot(m) {
     if (jitMaxModules !== undefined) env.WEBPOD_JIT_MAX_MODULES = String(Number(jitMaxModules));
     if (m.tbRegions !== undefined) env.WEBPOD_TB_REGIONS = String(Number(m.tbRegions));
   };
-  if (prepared) {
-    // Runtime already up (prepare): set the environment and run main.
-    module = await prepared;
+  if (early) {
+    // Runtime up (prepare; or now, with the package this boot needs): set the environment and run main.
+    module = (await early.start(roms)).mod;
     // Grow to this pod's size before main, so that RAM offsets fit the `channels` buffer.
     const need = initialMemory(m) - module.wasmMemory.buffer.byteLength;
     if (need > 0) module.wasmMemory.grow(need / 65536);
@@ -431,7 +493,8 @@ async function boot(m) {
     // Right before main (emscripten's doRun).
     module.onRuntimeInitialized = () => post({ type: "phase", name: "main" });
     // A module compiled elsewhere (cloned by the host): not fetched, not compiled.
-    await loadAssets(assets, module, m.wasmModule instanceof WebAssembly.Module ? m.wasmModule : null);
+    const [compiled, { buffer }] = await Promise.all([compiling, fetching]);
+    await install(assets, module, compiled, buffer, roms);
     const { default: factory } = await import(assets.js);
     await factory(module);
   }
