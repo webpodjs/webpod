@@ -51,6 +51,49 @@ fn manifest_hash(m: &Manifest) -> Hash {
 /// checking every chunk against it. `level` is the deflate level (0..=10).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn pack<R: std::io::Read>(image: &mut R, manifest: &Manifest, level: u8) -> Result<Vec<u8>> {
+    pack_chunks(manifest, level, 0..manifest.chunk_count(), |i, buf| {
+        image
+            .read_exact(buf)
+            .map_err(|e| Error::Io(format!("image chunk {i}: {e}")))
+    })
+}
+
+/// [`pack`] with the stored bytes of the chunks in `first` first, in that order (a boot
+/// snapshot's RAM in the order a resume touched it: an import reads the pack in its order), then
+/// the others'. The format is the same: only where each chunk's bytes are differs.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pack_in_order<R: std::io::Read + std::io::Seek>(
+    image: &mut R,
+    manifest: &Manifest,
+    level: u8,
+    first: &[usize],
+) -> Result<Vec<u8>> {
+    let n = manifest.chunk_count();
+    let mut seen = vec![false; n];
+    let mut order: Vec<usize> = first
+        .iter()
+        .copied()
+        .filter(|&i| i < n && !std::mem::replace(&mut seen[i], true))
+        .collect();
+    order.extend((0..n).filter(|&i| !seen[i]));
+    let cs = u64::from(manifest.chunk_size());
+    pack_chunks(manifest, level, order.into_iter(), |i, buf| {
+        image
+            .seek(std::io::SeekFrom::Start(i as u64 * cs))
+            .and_then(|_| image.read_exact(buf))
+            .map_err(|e| Error::Io(format!("image chunk {i}: {e}")))
+    })
+}
+
+/// The pack of `manifest`'s chunks, each read with `read` in the order of `order` (every index
+/// once), its stored bytes appended as it comes.
+#[cfg(not(target_arch = "wasm32"))]
+fn pack_chunks(
+    manifest: &Manifest,
+    level: u8,
+    order: impl Iterator<Item = usize>,
+    mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
     let n = manifest.chunk_count();
     let mut out = vec![0u8; pack_index_len(n)];
     out[..4].copy_from_slice(MAGIC);
@@ -59,11 +102,9 @@ pub fn pack<R: std::io::Read>(image: &mut R, manifest: &Manifest, level: u8) -> 
     out[16..48].copy_from_slice(&manifest_hash(manifest));
     let mut first = std::collections::HashMap::new();
     let mut chunk = vec![0u8; manifest.chunk_size() as usize];
-    for i in 0..n {
+    for i in order {
         let buf = &mut chunk[..manifest.chunk_len(i)];
-        image
-            .read_exact(buf)
-            .map_err(|e| Error::Io(format!("image chunk {i}: {e}")))?;
+        read(i, buf)?;
         let h = *manifest.hash(i);
         if super::hash_chunk(buf) != h {
             return Err(Error::Io(format!(
@@ -394,6 +435,27 @@ mod tests {
             );
         }
         assert!(block_on(f.fetch(100, 4096)).is_err(), "unaligned");
+    }
+
+    #[test]
+    fn a_pack_in_order_has_those_chunks_first_and_reads_back_the_same() {
+        let img = image();
+        let m = Manifest::build(&img, 4096).unwrap();
+        let pack =
+            pack_in_order(&mut std::io::Cursor::new(&img), &m, 6, &[10, 7, 99, 7, 2]).unwrap();
+        assert_eq!(pack.len(), super::pack(&mut &img[..], &m, 6).unwrap().len());
+        let mut f = block_on(PackedFetcher::open(Blob(pack, vec![]), &m)).unwrap();
+        assert_eq!(block_on(f.fetch(0, img.len())).unwrap(), img);
+        // 10, 7, 2 back to back from the index on, then 0 (5 repeats it): an import's one span, in that order.
+        let e = f.entries().unwrap();
+        assert_eq!(e[10].offset, pack_index_len(11) as u64);
+        assert!(
+            e[10].offset < e[7].offset && e[7].offset < e[2].offset && e[2].offset < e[0].offset
+        );
+        assert_eq!(e[5].offset, e[0].offset);
+        let spans = f.spans(&[0, 2, 7, 10], 1 << 20).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].chunks, vec![10, 7, 2, 0]);
     }
 
     #[test]

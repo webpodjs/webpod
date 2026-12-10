@@ -1397,11 +1397,13 @@ version = "0.0.0"
 name = "webpod-build"
 version = "0.0.0"
 dependencies = [
+ "cc",
  "flate2",
  "serde_json",
  "sha2",
  "tar",
  "ureq",
+ "webpod-agent-proto",
  "webpod-fs",
 ]
 
