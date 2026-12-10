@@ -6,11 +6,12 @@ A Linux pod in a Vite app: boot it, run commands, show a terminal and a web serv
 
 ## 1. Get the pieces (once)
 
-From a release (`docs/deploy.md`, "Release assets"): the engine, the node image and the npm packages, all prebuilt for each other (up to 0.3.2 the images are in the same release; from the next release on they are webpodjs/webpod-images' release of the same version).
+From a release (`docs/deploy.md`, "Release assets"): the engine, the node image and the npm packages, all prebuilt for each other (the images are webpodjs/webpod-images' release of the same version; up to 0.3.2 they were in webpodjs/webpod's own).
 
 ```sh
-v=0.3.2; base=https://github.com/webpodjs/webpod/releases/download/v$v
-images=$base   # up to 0.3.2; later releases: https://github.com/webpodjs/webpod-images/releases/download/v$v
+v=X.Y.Z   # a release's version: https://github.com/webpodjs/webpod/releases
+base=https://github.com/webpodjs/webpod/releases/download/v$v
+images=https://github.com/webpodjs/webpod-images/releases/download/v$v   # up to 0.3.2: images=$base
 mkdir -p webpod/engine webpod/images/node && cd webpod
 curl -L "$base/webpod-engine-qemu-wasm-$v.tar.zst" | tar --zstd -x -C engine
 curl -L "$images/webpod-image-node-$v.tar.zst" | tar --zstd -x -C images/node
@@ -37,7 +38,7 @@ The engine (QEMU-Wasm, GPL-2.0, distributed separately from the Apache-2.0 packa
 
 ```sh
 npm create vite@latest my-pod -- --template react && cd my-pod
-npm install /path/to/webpod/webpodjs-*-0.3.2.tgz @xterm/xterm   # or the packages you built
+npm install /path/to/webpod/webpodjs-*-$v.tgz @xterm/xterm   # $v as in step 1, or the packages you built
 ```
 
 ```js

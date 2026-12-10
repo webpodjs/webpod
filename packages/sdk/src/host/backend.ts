@@ -98,8 +98,10 @@ export interface EngineOptions {
   onConsole?: (bytes: Uint8Array) => void;
   /**
    * Milliseconds until the engine reports its channels. Default 60000. This and the other boot and
-   * command timeouts count visible time only: a hidden page pauses them (browsers throttle hidden
-   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile. They count
+   * command timeouts count only visible time with the page's main thread free: a hidden page pauses
+   * them (browsers throttle hidden pages, Safari freezes them), and so does a long task on its main
+   * thread (it holds back the answers they wait for); their errors say when the page was hidden or
+   * busy meanwhile. They count
    * from the end of the engine's download (its wasm and guest package), which has a watch of its own:
    * downloadStallMs.
    */
