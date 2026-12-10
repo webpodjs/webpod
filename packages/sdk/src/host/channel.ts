@@ -93,9 +93,17 @@ export class PumpChannels {
   }
 
   open(id: string, memory: SharedArrayBuffer, toEngine: number, fromEngine: number): RingByteChannel {
-    const worker = this.#worker;
-    worker.postMessage({ type: "open", id, ...(memory === this.#memory ? {} : { memory }), toEngine, fromEngine });
+    this.#worker.postMessage({ type: "open", id, ...(memory === this.#memory ? {} : { memory }), toEngine, fromEngine });
     this.#memory = memory;
+    return this.#channel(id);
+  }
+
+  /**
+   * The streams of an opened ring pair. Not made in open: their closures would keep its scope, the engine's memory with
+   * it (JavaScriptCore keeps its arguments), as long as the streams live, which can be longer than the engine.
+   */
+  #channel(id: string): RingByteChannel {
+    const worker = this.#worker;
     let closed = false;
     let error: Error | undefined;
     let onData: ((chunks: ArrayBuffer[] | null) => void) | undefined;
@@ -176,11 +184,16 @@ export class PumpChannels {
    */
   terminate(): void {
     if (this.#stopped) return;
+    // (Its channels' streams can outlive it, and keep it: not the engine's memory with it.)
+    this.#memory = undefined;
     const timer = setTimeout(() => this.#stopped?.(), 500);
     this.#stopped = () => {
       clearTimeout(timer);
       this.#stopped = () => {};
       this.#worker.terminate();
+      // (WebKit kept a terminated Worker with its handler, which would keep this)
+      this.#worker.onmessage = null;
+      this.#handlers.clear();
     };
     this.#worker.postMessage({ type: "stop" });
   }

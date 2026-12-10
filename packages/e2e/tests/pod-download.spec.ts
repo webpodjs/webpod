@@ -81,6 +81,8 @@ async function bootSnapshotData(request: import('@playwright/test').APIRequestCo
 
 const ready = (page: import('@playwright/test').Page) => page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);
 const podLog = (page: import('@playwright/test').Page) => page.evaluate(() => (window as any).__log() as string);
+/** The pod's boot timeline, its events' names. */
+const timeline = (page: import('@playwright/test').Page) => page.evaluate(() => ((window as any).__pod.backend.timeline as BootEvent[]).map((e) => e.event));
 /** "boot snapshot <url>: 9.5 MB fetched" of the engine's log. */
 const fetchedMb = (log: string) => Number(/boot snapshot \S+: ([\d.]+) MB fetched/.exec(log)?.[1]);
 /** The MB a first import of the staged boot snapshot fetches: its packs and its device state (boot.json's). */
@@ -104,11 +106,19 @@ test('a boot snapshot imported on a slow network takes longer than a request has
   expect(r.error, r.log).toBeUndefined();
   const log = await podLog(page);
   const mb = await bootSnapshotMb(request);
-  console.log(browserName, `ready after ${Date.now() - t0} ms from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched of ${mb.toFixed(1)} MB`);
+  // With lazy RAM (0.5's engine and FS Worker: "ram restored (lazily: <n> chunks, <MB> MB to load)" on the timeline)
+  // the import fetches the data disk and the device state before the resume, the RAM after it, what the guest touches
+  // first ahead of the rest; without, all of it before.
+  const lazy = Number(/ram restored \(lazily: \d+ chunks, ([\d.]+) MB to load\)/.exec((await timeline(page)).join('\n'))?.[1] ?? 0);
+  console.log(browserName, `ready after ${Date.now() - t0} ms from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched before the resume, ${lazy} MB after, of ${mb.toFixed(1)} MB`);
   expect(r.bootedFrom, log).toBe('snapshot');
   expect(Date.now() - t0).toBeGreaterThan(30_000);
-  // All of it (v0.2.6's is 8.4 MB, its rc.0's was 9.5 MB: not the 9 MB this asked for before)
-  expect(fetchedMb(log)).toBeGreaterThan(0.9 * mb);
+  // All of it, before the resume and after (v0.2.6's is 8.4 MB, its rc.0's was 9.5 MB: not the 9 MB this asked for before)
+  expect(fetchedMb(log) + lazy).toBeGreaterThan(0.9 * mb);
+  if (lazy > 0) {
+    expect(fetchedMb(log)).toBeLessThan(0.9 * mb);
+    await expect.poll(async () => (await timeline(page)).some((e) => e.startsWith('ram loaded')), { timeout: 180_000, message: 'the rest of the RAM did not come in ("ram loaded" on the timeline)' }).toBe(true);
+  }
   expect(await page.evaluate(() => (window as any).__sh('echo resumed') as Promise<string>)).toBe('resumed');
   await page.evaluate(() => (window as any).__pod.dispose());
 });
@@ -117,21 +127,35 @@ test('a boot snapshot import cut short leaves what it stored to the next one', a
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   const data = await bootSnapshotData(request);
   test.skip(data === null, 'no boot snapshot staged under images/base/boot/');
-  test.setTimeout(300_000);
+  test.setTimeout(420_000);
   const pod = `e2e-resume-boot-${Date.now()}`;
-  // The first visit leaves after 50 s: the RAM's first eight ranges are in (each 1 MiB, 21 s at 50 kB/s, four at a
-  // time), stored once the import has taken 5 s.
+  const mb = await bootSnapshotMb(request);
+  // The first visit leaves after 50 s, its import cut short: what came in is stored as it came.
   await page.goto(`/pod-live/index.html?pod=${pod}&boot=${SLOW_BOOT}&data=${data}&net=1`);
   await page.waitForTimeout(50_000);
   await page.goto('about:blank');
+  // The second: a later boot of the pod, whose store lacks the complete snapshot, boots cold, and the FS Worker fetches
+  // the rest of it in the background for the next boot: what the first visit did not store.
   await page.goto(`/pod-live/index.html?pod=${pod}&boot=/images/base/boot/&data=${data}&net=1`);
-  const r = await ready(page);
+  let r = await ready(page);
+  expect(r.error, r.log).toBeUndefined();
+  expect(r.bootedFrom, await podLog(page)).toBe('cold');
+  expect(await podLog(page)).toContain("not in this pod's store yet; cold boot, and the snapshot fetched for the next one");
+  const next = /fetched for the next boot \(([\d.]+) MB\)/;
+  await expect.poll(async () => next.test(await podLog(page)), { timeout: 120_000, message: 'no "fetched for the next boot" in the log: the background fetch did not end' }).toBe(true);
+  const rest = Number(next.exec(await podLog(page))![1]);
+  console.log(browserName, `second visit cold, ${rest} MB fetched for the next boot, of ${mb.toFixed(1)} MB`);
+  expect(rest).toBeGreaterThan(0);
+  expect(rest).toBeLessThan(mb);
+  await page.evaluate(() => (window as any).__pod.dispose());
+  // The third: from the store, nothing imported.
+  await page.goto(`/pod-live/index.html?pod=${pod}&boot=/images/base/boot/&data=${data}&net=1`);
+  r = await ready(page);
   expect(r.error, r.log).toBeUndefined();
   const log = await podLog(page);
-  console.log(browserName, `second visit from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched`);
   expect(r.bootedFrom, log).toBe('snapshot');
-  // Of 8 to 10 MB: not what the first visit stored (8 MiB of the RAM's pack).
-  expect(fetchedMb(log)).toBeLessThan(5);
+  expect(await timeline(page)).toContain('boot snapshot in the store');
+  expect(fetchedMb(log) || 0).toBeLessThan(0.5);
   expect(await page.evaluate(() => (window as any).__sh('echo resumed') as Promise<string>)).toBe('resumed');
   await page.evaluate(() => (window as any).__pod.dispose());
 });

@@ -326,7 +326,7 @@ describe("execution origin", () => {
     assert.equal(frame.headers.get("cross-origin-embedder-policy"), "require-corp");
     assert.equal(frame.headers.get("cross-origin-resource-policy"), "cross-origin");
     const hosts = [`http://localhost:${app.port}`, `http://127.0.0.1:${app.port}`];
-    assert.equal(frame.headers.get("content-security-policy"), `frame-ancestors ${hosts.join(" ")}; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`);
+    assert.equal(frame.headers.get("content-security-policy"), `frame-ancestors ${hosts.join(" ")}; default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'`);
     assert.match(await frame.text(), /exec\/frame\.js/);
     assert.equal((await fetch(origin + E + "sdk/exec/frame.js")).status, 200);
     assert.deepEqual(await (await fetch(origin + E + "sdk/webpod-exec.json")).json(), { hosts });
@@ -463,7 +463,7 @@ describe("host processes", () => {
   });
 
   test("headers of a shared execution origin (any app): the frame may load the apps' own images", () => {
-    assert.equal(executionHeaders("/webpod/v1.2.3/sdk/exec-frame.html", ["*"])["Content-Security-Policy"], "frame-ancestors *; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self' https:");
+    assert.equal(executionHeaders("/webpod/v1.2.3/sdk/exec-frame.html", ["*"])["Content-Security-Policy"], "frame-ancestors *; default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:");
     assert.match(executionHeaders("/sdk/exec-frame.html", ["https://app.example.test"])["Content-Security-Policy"], /connect-src 'self'$/);
     assert.equal(executionHeaders("/webpod/v1.2.3/host-exec/worker.js", ["*"])["Content-Security-Policy"], HOST_EXEC_CSP);
     assert.equal(executionHeaders("/webpod/v1.2.3/net-worker/worker.js", ["*"])["Content-Security-Policy"], "script-src 'self' 'wasm-unsafe-eval'");
@@ -635,6 +635,22 @@ describe("build", () => {
     assert.ok(!existsSync(join(outDir, A, "images")));
     assert.ok(!existsSync(join(outDir, A, "net-worker")));
   });
+});
+
+// Vite before 8 bundles @webpodjs/sdk into node_modules/.vite/deps/ under vite dev, where its ring pumps' Worker has no
+// file: the plugin keeps the SDK out of the dep optimizer there, next to the app's own exclude. Vite 8 keeps that URL.
+describe("Vite's dep optimizer", () => {
+  before(fixture);
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  for (const [name, load, excluded] of [["Vite 7", () => import("vite7"), true], ["Vite 8", () => import("vite"), false]]) {
+    test(`${name}: the SDK ${excluded ? "left out" : "bundled"}, the app's own exclude kept`, async () => {
+      const vite = await load();
+      const c = await vite.resolveConfig({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin()], optimizeDeps: { exclude: ["left-pad"] } }, "serve");
+      assert.equal(c.optimizeDeps.exclude.includes("@webpodjs/sdk"), excluded, vite.version);
+      assert.ok(c.optimizeDeps.exclude.includes("left-pad"), vite.version);
+    });
+  }
 });
 
 test("parseRange", () => {

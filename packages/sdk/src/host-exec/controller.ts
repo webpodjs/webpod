@@ -1165,6 +1165,13 @@ export class HostExecController implements HostExecSide {
     const warm = [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)];
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
+    // What the trees and assets hold (hostExec.tree's: npm's 17 MB) goes too: a process's streams can outlive the pod,
+    // and keep this controller.
+    this.#baseTrees = undefined;
+    this.#baseLoaded = null;
+    this.#added.length = 0;
+    this.#treesInGuest.clear();
+    this.#assets.clear();
     return warm;
   }
 
@@ -1832,6 +1839,7 @@ export class HostExecController implements HostExecSide {
 
   /** Every tree, hostExec.tree's (loaded once, each on a SharedArrayBuffer: one copy for every Worker) and then addTree's. */
   async #loadTrees(): Promise<SharedArrayBuffer[]> {
+    if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
     this.#baseTrees ??= this.#loadBaseTrees().then((b) => (this.#baseLoaded = b));
     const base = await this.#baseTrees;
     return [...base, ...this.#added.map((a) => a.buf)];

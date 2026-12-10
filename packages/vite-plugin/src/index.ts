@@ -391,8 +391,9 @@ export const HOST_EXEC_CSP = "default-src 'self'; script-src 'self' blob: 'unsaf
  * Headers of an execution origin's files (docs/deploy.md, "Execution origin"): embedded by the
  * app's isolated page (COEP and CORP), or isolated by its own Document-Isolation-Policy where the
  * browser has it (Chromium: under a page isolated by DIP rather than COOP / COEP too); the frame's
- * page loads and connects to this origin only and evaluates nothing (a shared one, hosts ["*"],
- * also connects to https: for the apps' own images); Workers compile wasm; the engine's Worker
+ * page loads and connects to this origin only and evaluates no script (a shared one, hosts ["*"],
+ * also connects to https: for the apps' own images), but takes the wasm modules host process Workers
+ * compiled, to hand them to the others (Firefox deserializes one only where wasm may run); Workers compile wasm; the engine's Worker
  * also evaluates its file packager's loader; host process Workers send no requests
  * (HOST_EXEC_CSP).
  */
@@ -406,7 +407,9 @@ export function executionHeaders(path: string, hosts: string[]): Record<string, 
     // A shared execution origin (any app) loads the apps' own images and boot snapshots (with
     // CORS and CORP cross-origin) from their hosts.
     const connect = hosts.includes("*") ? "'self' https:" : "'self'";
-    h["Content-Security-Policy"] = `frame-ancestors ${hosts.length ? hosts.join(" ") : "'none'"}; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src ${connect}`;
+    // 'wasm-unsafe-eval': host-exec's Workers share their compiled wasm modules through the frame, and Firefox refuses
+    // to deserialize a WebAssembly.Module in a page whose CSP does not allow wasm (messageerror).
+    h["Content-Security-Policy"] = `frame-ancestors ${hosts.length ? hosts.join(" ") : "'none'"}; default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src ${connect}`;
   } else if (/(^|\/)host-exec\//.test(path)) {
     h["Content-Security-Policy"] = HOST_EXEC_CSP;
   } else if (/\.m?js$/.test(path)) {
@@ -851,8 +854,13 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
   return {
     name: "webpod",
     config() {
-      if (options.isolation === false) return;
-      return { server: { headers: ISOLATION_HEADERS }, preview: { headers: ISOLATION_HEADERS } };
+      // Vite before 8 bundles the SDK into node_modules/.vite/deps/ under vite dev, where its ring pumps' Worker (`new
+      // URL("./pump-worker.js", import.meta.url)`) has no file: a pod in the page never had its engine's channels
+      // pumped. Vite merges this with the app's own exclude. (Vite 5 and 6 give no version here.)
+      const major = Number(this?.meta?.viteVersion?.split(".")[0] ?? 0);
+      const deps = major < 8 ? { optimizeDeps: { exclude: ["@webpodjs/sdk"] } } : {};
+      if (options.isolation === false) return deps;
+      return { ...deps, server: { headers: ISOLATION_HEADERS }, preview: { headers: ISOLATION_HEADERS } };
     },
     configResolved(c) {
       config = c;

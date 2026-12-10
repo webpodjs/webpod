@@ -96,6 +96,8 @@ export interface EngineOptions {
   /** See PodHostOptions.pumps / createPumpWorker. */
   pumps?: "worker" | "main";
   createPumpWorker?: () => import("./channel.js").PumpWorker;
+  /** @internal PodHostOptions.startStallMs (tests). */
+  engineStartStallMs?: number;
   /** Guest console output from the first byte, e.g. to show boot messages (pod.console still gets everything). */
   onConsole?: (bytes: Uint8Array) => void;
   /**
@@ -633,6 +635,8 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   const mounts: Record<string, PodFs | null> = { ...options.mounts };
   const workspace = fs?.workspaceMount;
   let workspaceFs: Partial<WorkspaceFs> | undefined;
+  /** The page's ends of the FS Worker's ports (the workspace, the host shares), closed at dispose. */
+  const pagePorts: Partial<WorkspaceFs>[] = [];
   let earlyChanges: FsEvent[] | null = [];
   if (workspace) {
     const { port1, port2 } = new MessageChannel();
@@ -646,12 +650,15 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       unwatched: () => agent?.unwatched?.() ?? false,
     });
     mounts[workspace] = workspaceFs as PodFs;
+    pagePorts.push(workspaceFs);
   }
   // The host shares in the page's view too, when the FS Worker serves them there.
   for (const h of fs?.openSharePort ? fs.hostShares : []) {
     const { port1, port2 } = new MessageChannel();
     fs!.openSharePort!(h.id, port2);
-    mounts[h.mountPoint] = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, { onPageChanges: () => {} });
+    const share = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, { onPageChanges: noPageChanges });
+    mounts[h.mountPoint] = share;
+    pagePorts.push(share as Partial<WorkspaceFs>);
   }
   // Local paths live on the guest's data disk (bind mounts over the share): the agent serves them.
   for (const s of fs?.shares ?? []) {
@@ -675,8 +682,10 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   const consoleOut = new TransformStream<Uint8Array, Uint8Array>();
   const consoleIn = new TransformStream<Uint8Array, Uint8Array>();
   const consoleTo: { writable: WritableStream<Uint8Array> | null } = { writable: null };
+  // (cancelled at dispose: a read that waits would keep this pod, with its engine, as long as the page lives)
+  const consoleReader = consoleIn.readable.getReader();
   void (async () => {
-    const reader = consoleIn.readable.getReader();
+    const reader = consoleReader;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
@@ -1041,6 +1050,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       // The engine stage, if it is still going, ends at its next step (an engine starting is stopped once it has).
       await engine?.stop().catch(() => {});
       await Promise.all([fs ? (fs.release?.() ?? fs.worker.stop()) : null, options.net?.release?.()].map((p) => p?.catch(() => {})));
+      // An open port's handler would keep this pod, with its engine's memory, for as long as the page lives.
+      for (const p of pagePorts) p.close?.();
+      void consoleReader.cancel().catch(() => {});
     },
   } satisfies StagedEngineBackend & PodBackend;
 }
@@ -1057,6 +1069,9 @@ function hostSessionsOf(fs: FsWorkerAttachment, hostShares: { id: string; mountP
     onHeld: (listener: () => void) => fs.onWorkspaceHeld?.(listener) ?? (() => {}),
   };
 }
+
+/** A host share's page view replays nothing in the guest (a function of its own: a closure would keep the boot's scope). */
+const noPageChanges = () => {};
 
 /** How long a boot waits for the FS Worker's boot-snapshot-ready (an older one does not answer it): then it imports. */
 const BOOT_READY_MS = 2000;
@@ -1310,6 +1325,7 @@ async function bootEngine(
     constrained: constrainedDevice(),
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
+    ...(options.engineStartStallMs !== undefined ? { startStallMs: options.engineStartStallMs } : {}),
     beforeAttach: imported && stall.race(imported),
     timeline: devices.timeline,
   }).catch((e: unknown) => {
