@@ -25,6 +25,14 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.tool).toEqual({ runner: 'host', stdout: 'a|b c\n', code: 0 });
   expect(r.toolPwd).toBe('/tmp\n');
   expect(r.toolEnv).toBe('/workspace\n');
+  // WEBPOD_HOST_STATS: the FS Worker's time on a process's requests by mount and type ([count, ms]), a WASI program's
+  // calls by name.
+  const counted = (o: Record<string, [number, number]> | undefined) => !!o && Object.keys(o).length > 0 && Object.values(o).every(([n, ms]) => n > 0 && ms >= 0);
+  // (node -e's: busyMs, no argv after node's options)
+  const node = r.stats.find((s: { busyMs?: number }) => s.busyMs !== undefined), probe = r.stats.find((s: { argv: string }) => s.argv === 'probe cat /workspace/s.txt');
+  expect(counted(node?.server['/workspace']) && counted(node?.server['/root']), JSON.stringify(r.stats)).toBe(true);
+  expect(node.p9.types.Twalk).toBeGreaterThan(0);
+  expect(counted(probe?.server['/workspace']) && counted(probe?.calls) && probe.calls.fd_read[0] > 0, JSON.stringify(r.stats)).toBe(true);
   expect(r.pty).toBe("node-pty: a terminal's program runs in the guest, and this pod has none (guest: false)");
   expect(r.etc).toBe('ENOENT');
   expect(r.home).toBe('h');

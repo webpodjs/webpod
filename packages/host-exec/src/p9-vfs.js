@@ -71,6 +71,31 @@ export class P9Escape { constructor(path) { this.path = path; } }
  */
 export const CLIENT_SPIN_US = 50;
 
+// (9P's message names by type, Twalk for 110: WEBPOD_HOST_STATS's counts; a type T has no name for keeps its number)
+const T_NAMES = Object.fromEntries(Object.entries(T).map(([k, v]) => [v, "T" + k.toLowerCase()]));
+/** counts by 9P message type (their numbers) by their names. */
+export const byTypeName = (counts) => Object.fromEntries(Object.entries(counts).map(([t, n]) => [T_NAMES[t] ?? t, n]));
+
+/**
+ * WEBPOD_HOST_STATS: the FS Worker's time on a session's requests. The session's prof is the byte offset of an Int32
+ * the process sets while it profiles, and 8 bytes on of [count, ms] by 9P message type (256 Float64 pairs), which the
+ * FS Worker adds each of the session's requests to while the word is set. start() empties them and sets it; take() stops it and
+ * gives { Twalk: [count, ms], ... } of the types it served. null for a session without prof (an FS Worker before it).
+ */
+export function serverProfile(s) {
+  if (typeof s.prof !== "number") return null;
+  const on = new Int32Array(s.memory, s.prof, 1), tab = new Float64Array(s.memory, s.prof + 8, 512);
+  return {
+    start() { tab.fill(0); Atomics.store(on, 0, 1); },
+    take() {
+      Atomics.store(on, 0, 0);
+      const out = {};
+      for (let t = 0; t < 256; t++) if (tab[2 * t]) out[T_NAMES[t] ?? t] = [tab[2 * t], Math.round(tab[2 * t + 1] * 10) / 10];
+      return out;
+    },
+  };
+}
+
 /**
  * A 9P session's transport over its two rings (worker.js's mounts): call(Tmsg) -> Rmsg blocking, post(Tmsg, cb)
  * without waiting, drain() (every posted reply taken), whenDrained(cb) (once the replies up to now are in, without

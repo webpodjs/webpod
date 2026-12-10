@@ -765,13 +765,16 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       const eventSeq = gen + 4;
       // An Int32 the process sets while nothing on it watches: the FS Worker posts no events messages then.
       const quiet = gen + 8;
-      const memory = new SharedArrayBuffer(gen + 64);
+      // WEBPOD_HOST_STATS: an Int32 the process sets while it profiles, and 8 bytes on the FS Worker's account of the
+      // session's requests meanwhile ([count, ms] by 9P message type: 256 Float64 pairs).
+      const prof = gen + 64;
+      const memory = new SharedArrayBuffer(prof + 8 + 256 * 16);
       initRing(memory, req, HOST_RING);
       initRing(memory, rep, HOST_RING);
       // The session's change events (fs.watch in host processes): one end to the FS Worker, the other to the process.
       const events = new MessageChannel();
       await worker.request(
-        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, ...(groups ? { groups } : {}), events: events.port2, eventSeq, quiet },
+        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, ...(groups ? { groups } : {}), events: events.port2, eventSeq, quiet, prof },
         (m) => m.type === "ready" && m.client === client,
         [events.port2],
       );
@@ -784,6 +787,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         gen,
         eventSeq,
         quiet,
+        prof,
         // This FS Worker's P9Server places the writes of fids opened with O_APPEND at the end itself.
         append: true,
         events: events.port1,

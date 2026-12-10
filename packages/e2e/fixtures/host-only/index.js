@@ -59,6 +59,11 @@ async function run() {
     out.toolPwd = (await pod.exec("probe", ["pwd"], { cwd: "/tmp" })).stdout;
     // (PWD: the WASI runner's plan sets it; the launcher as a node script would not)
     out.toolEnv = (await pod.exec("probe", ["env", "PWD"])).stdout;
+    // WEBPOD_HOST_STATS: a node process's and a WASI program's stats traces, with the FS Worker's time on their requests.
+    const from = logs.length, env = { WEBPOD_HOST_STATS: "1" };
+    await pod.exec("node", ["-e", "const fs = require('fs'); fs.writeFileSync('/workspace/s.txt', 'x'); fs.readFileSync('/workspace/s.txt'); fs.writeFileSync('/root/.s', 'y')"], { env });
+    await pod.exec("probe", ["cat", "/workspace/s.txt"], { env });
+    out.stats = logs.slice(from).filter((l) => l.includes(" stats {")).map((l) => JSON.parse(l.slice(l.indexOf(" stats {") + 7)));
     // node-pty's binding (host-exec's impl-node-pty.js): a terminal's program runs in the guest, and there is none.
     await pod.fs.mkdir("/workspace/node_modules/node-pty/build/Release", { recursive: true });
     await pod.fs.writeFile("/workspace/node_modules/node-pty/build/Release/pty.node", "");

@@ -26,6 +26,11 @@ export interface HostSessionRef {
    * the server does not post them then. 0: posted.
    */
   quiet?: number;
+  /**
+   * Byte offset of an Int32 the process sets while it profiles (WEBPOD_HOST_STATS), and 8 bytes on of 256 [count, ms]
+   * Float64 pairs, by 9P message type, that the server adds each of the session's requests to meanwhile.
+   */
+  prof?: number;
   /** The server writes at the end of a file opened with O_APPEND, whatever the offset (the FS Worker since). */
   append?: boolean;
 }
