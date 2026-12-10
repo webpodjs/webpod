@@ -308,9 +308,12 @@ for (const [tool, cmd, want] of [
 //: a script's loop of git commands, a host process each. Each one's session with the FS Worker took its rings with
 // it, but a wait on them left pending kept them, and Chromium had no room for an ArrayBuffer at about the 900th: that
 // git ran in the guest, which has none.
-test('git: 1000 git rev-parse in a shell loop, a host process each', async ({ page }) => {
+test('git: 1000 git rev-parse in a shell loop, a host process each', async ({ page, browserName }) => {
   skipUnless('git');
-  test.setTimeout(900_000);
+  // A host process each: about 0.35 s in Chromium and WebKit and 0.5 s in Firefox on an idle Linux box (the guest's
+  // fork and exec under TCG, the route and the launcher about 0.27 s, the WASI runner 0.1 s), 6 to 9 minutes in all.
+  // WebKit's took more than 15 on a loaded one where the others did not: twice as long there.
+  test.setTimeout(browserName === 'webkit' ? 1_800_000 : 900_000);
   const { sh, install } = await bootPod(page);
   await install('git');
   const r = await sh('mkdir r && cd r && git init -q && ok=0 && for i in $(seq 1 1000); do git rev-parse --git-dir > /dev/null 2> /tmp/err && ok=$((ok+1)) || { echo "fail at $i: $(head -c 300 /tmp/err)"; break; }; done; echo ok=$ok');

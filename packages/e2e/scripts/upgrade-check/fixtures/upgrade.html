@@ -26,8 +26,9 @@
         manifestUrl: `/${rel}/images/${image}/root.erofs.wpim`,
         dataSize: q.has("data") ? Number(q.get("data")) : 2 ** 31,
         workspace: { mountPoint: "/workspace", ...(host ? { localPaths: [] } : {}), ...(q.has("packs") ? { packs: q.get("packs") === "1" } : {}) },
-        // The host shares: host processes' $HOME and /tmp (node-fast's boot snapshot has them).
-        ...(host || image === "node-fast" ? { shares: ["webpod-home", "webpod-tmp"] } : {}),
+        // The host shares: host processes' $HOME and /tmp; node-fast's, as its build.json has them (its boot snapshot's
+        // devices: 0.5's has webpod-trees too).
+        ...(image === "node-fast" ? { shares: (await (await fetch(`/${rel}/images/${image}/build.json`)).json()).shares ?? ["webpod-home", "webpod-tmp"] } : host ? { shares: ["webpod-home", "webpod-tmp"] } : {}),
         ...(q.get("restore") ? { restore: q.get("restore") } : {}),
         ...(q.get("conflict") ? { onConflict: q.get("conflict") } : {}),
       };
