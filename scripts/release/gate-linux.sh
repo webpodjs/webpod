@@ -36,13 +36,17 @@
 # loop tools-pod.spec's 1000 git rev-parse in a guest shell's loop
 #   bsnap        the published boot snapshot case: base's snapshot made again with --data 256 (webpod-build snapshot,
 #                native qemu-system-x86_64), pod-boot.spec's case in Chromium and Firefox
+#   resume       packages/e2e/scripts/resume-loop: one pod resumes the base image's boot snapshot 10 times, in Chromium
+#                and in the stock Firefox (moz-firefox, WebDriver BiDi: GATE_FIREFOX, else firefox on PATH), which
+#                Playwright's own Firefox is not: Firefox 161 and later stop up to one engine start in two (the SDK
+#                starts a fresh engine; before, the boot waited 60 s and booted cold)
 #   upgrade      packages/e2e/scripts/upgrade-check: GATE_OLD's release (its assets), then this one, then GATE_OLD's
 # p9 packages/e2e/scripts/p9-timing.mjs: a base pod of GATE_OLD's release and one of this one, the guest's
 # metadata steps on /workspace, in the browsers: this one's at most 0.85 of GATE_OLD's in each
 #   sandbox      preview-sandbox.spec: webpodjs/webpod-sandbox (WEBPOD_SANDBOX) built with its versions and this one, served by wrangler
 #                dev; each version's relay with its SDK, and a vite dev server's HMR through this one
 #   smoke        scripts/release/smoke.sh, the quick start (SMOKE_PREVIEW=app: the preview on the app's origin)
-# Env: GATE_BROWSERS (default "chromium firefox webkit"), GATE_OLD, GATE_TOOLS, GATE_TOOLBUILD, GATE_SKIP_BUILD,
+# Env: GATE_BROWSERS (default "chromium firefox webkit"), GATE_OLD, GATE_TOOLS, GATE_TOOLBUILD, GATE_SKIP_BUILD, GATE_FIREFOX,
 # GATE_KEEP_TMP (each item's TMPDIR, <out>/tmp/<item>, is removed after it: browsers leave profiles and files there),
 # WEBPOD_TOOLS (a checkout of https://github.com/webpodjs/webpod-tools, the tool packages' recipes: toolbuild's and
 # tools-local's list of tools; default ../webpod-tools beside this checkout), WEBPOD_SANDBOX and WEBPOD_EXEC (checkouts of
@@ -64,7 +68,7 @@ assets=$(cd "${1:?usage: gate-linux.sh <assets dir> <out dir> [item...]}" && pwd
 mkdir -p "${2:?usage: gate-linux.sh <assets dir> <out dir> [item...]}"
 out=$(cd "$2" && pwd)
 shift 2
-items=${*:-sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade p9 sandbox smoke}
+items=${*:-sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap resume upgrade p9 sandbox smoke}
 browsers=${GATE_BROWSERS:-chromium firefox webkit}
 version=$(node -p "require('$assets/release.json').version")
 target=${CARGO_TARGET_DIR:-$here/target}
@@ -485,6 +489,19 @@ item_upgrade() {
     || record upgrade fail "$(head -1 "$l/run.log" | sed 's#.*: same#same#'); $(tail -1 "$l/run.log")" "$l"
 }
 
+item_resume() {
+  [ -f "$e2e/scripts/resume-loop/run.mjs" ] || { record resume skip "the tree has no resume-loop" ""; return; }
+  stage_assets || { record resume fail "staging failed" "$out/stage.log"; return; }
+  l=$out/resume; mkdir -p "$l"
+  b=$(busy 4174)
+  [ -z "$b" ] || { record resume fail "port 4174 in use" ""; return; }
+  ff=${GATE_FIREFOX:-$(command -v firefox || true)}
+  (cd "$e2e" && node scripts/resume-loop/run.mjs --rel "$stage" --browsers "chromium${ff:+,moz-firefox}" ${ff:+--firefox "$ff"} --out "$l/results.json") > "$l/run.log" 2>&1
+  rc=$?
+  d="$(grep -E '^[a-z-]+: [0-9]+ boots' "$l/run.log" | tr '\n' ';' | sed 's/;$//; s/;/; /g')${ff:-; no stock Firefox (GATE_FIREFOX)}"
+  [ $rc -eq 0 ] && record resume pass "$d" "$l" || record resume fail "$d" "$l"
+}
+
 item_p9() {
   [ -n "${GATE_OLD:-}" ] || { record p9 skip "GATE_OLD (the release before: its assets) not set" ""; return; }
   [ -f "$e2e/scripts/p9-timing.mjs" ] || { record p9 skip "the tree has no p9-timing.mjs" ""; return; }
@@ -533,7 +550,7 @@ for i in $items; do
   export TMPDIR="$out/tmp/$i"
   rm -rf "$TMPDIR" && mkdir -p "$TMPDIR"
   case $i in
-    sums|versions|tree|harness|fsw|e2e|nodefast|toolbuild|loop|bsnap|upgrade|p9|sandbox|smoke) "item_$i" ;;
+    sums|versions|tree|harness|fsw|e2e|nodefast|toolbuild|loop|bsnap|resume|upgrade|p9|sandbox|smoke) "item_$i" ;;
     tools-local) item_tools_local ;;
     tools-npm) item_tools_npm ;;
     *) echo "unknown item $i" >&2 ;;
@@ -547,7 +564,7 @@ use_checkout_host_exec
   echo "| Item | Result | | Log |"
   echo "|---|---|---|---|"
   # in the order of the items' list
-  for i in sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap upgrade p9 sandbox smoke; do
+  for i in sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap resume upgrade p9 sandbox smoke; do
     grep "^$i	" "$status" | while IFS='	' read -r item res detail lg; do printf '| %s | **%s** | %s | %s |\n' "$item" "$res" "$detail" "${lg:+\`$lg\`}"; done
   done
 } > "$out/summary.md"
