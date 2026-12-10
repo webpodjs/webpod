@@ -727,8 +727,13 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
   return {
     name: "webpod",
     config() {
-      if (options.isolation === false) return;
-      return { server: { headers: ISOLATION_HEADERS }, preview: { headers: ISOLATION_HEADERS } };
+      // Vite before 8 bundles the SDK into node_modules/.vite/deps/ under vite dev, where its ring pumps' Worker (`new
+      // URL("./pump-worker.js", import.meta.url)`) has no file: a pod in the page never had its engine's channels
+      // pumped. Vite merges this with the app's own exclude. (Vite 5 and 6 give no version here.)
+      const major = Number(this?.meta?.viteVersion?.split(".")[0] ?? 0);
+      const deps = major < 8 ? { optimizeDeps: { exclude: ["@webpodjs/sdk"] } } : {};
+      if (options.isolation === false) return deps;
+      return { ...deps, server: { headers: ISOLATION_HEADERS }, preview: { headers: ISOLATION_HEADERS } };
     },
     configResolved(c) {
       config = c;

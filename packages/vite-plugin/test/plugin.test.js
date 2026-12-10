@@ -527,6 +527,22 @@ describe("build", () => {
   });
 });
 
+// Vite before 8 bundles @webpodjs/sdk into node_modules/.vite/deps/ under vite dev, where its ring pumps' Worker has no
+// file: the plugin keeps the SDK out of the dep optimizer there, next to the app's own exclude. Vite 8 keeps that URL.
+describe("Vite's dep optimizer", () => {
+  before(fixture);
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  for (const [name, load, excluded] of [["Vite 7", () => import("vite7"), true], ["Vite 8", () => import("vite"), false]]) {
+    test(`${name}: the SDK ${excluded ? "left out" : "bundled"}, the app's own exclude kept`, async () => {
+      const vite = await load();
+      const c = await vite.resolveConfig({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin()], optimizeDeps: { exclude: ["left-pad"] } }, "serve");
+      assert.equal(c.optimizeDeps.exclude.includes("@webpodjs/sdk"), excluded, vite.version);
+      assert.ok(c.optimizeDeps.exclude.includes("left-pad"), vite.version);
+    });
+  }
+});
+
 test("parseRange", () => {
   assert.deepEqual(parseRange("bytes=0-9", 100), [0, 9]);
   assert.deepEqual(parseRange("bytes=90-", 100), [90, 99]);
