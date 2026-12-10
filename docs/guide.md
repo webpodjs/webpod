@@ -341,6 +341,8 @@ Host processes' ports are always reported. The guest's need an agent that watche
 
 By default, previews run on an isolated preview origin, one per preview, so guest-served pages cannot access your app's DOM, cookies, or OPFS storage, and client-side routers see the paths the guest serves (see [docs/deploy.md](deploy.md), "Previews and isolation").
 
+In Firefox, each reload of a preview whose page has a streamed response open logs `Failed to load ''. A ServiceWorker intercepted the request and encountered an unexpected error.` in the console. A dev server's live reload is such a response (an `EventSource`). Firefox logs this whenever a page leaves a service worker's streamed response, and nothing fails.
+
 ---
 
 ## 7. Fast Node.js (`hostExec`) & Wasm CLI Tools (`wpm`)
