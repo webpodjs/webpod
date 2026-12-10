@@ -350,7 +350,7 @@ async function qmpUntil(host: PodHost, command: string, done: (r: { status?: str
   const cancel = visibleTimeout(timeoutMs, (hidden, busy) => (expired = hiddenNote(hidden, busy)));
   try {
     for (;;) {
-      const r = await host.qmp!.execute<{ status?: string }>(command);
+      const r = await host.qmp!.execute<{ status?: string }>(command, undefined, timeoutMs);
       if (done(r)) return r;
       if (r.status === "failed") throw new WebPodError("EIO", `${command}: ${JSON.stringify(r)}`);
       if (expired !== undefined) throw new WebPodError("EIO", `${command} timed out (${r.status})${expired}`);
@@ -385,6 +385,16 @@ function storageStall(fs: FsWorkerAttachment | undefined) {
 /** A boot's error, with where the boot got to. */
 function withLastStep(e: unknown, host: PodHost): unknown {
   return e instanceof WebPodError ? new WebPodError(e.code, `${e.message.slice(e.code.length + 2)}${lastStep(host.timeline)}`) : e;
+}
+
+/**
+ * A boot's error once its engine has ended (what waited on it saw only its channels close): why it ended, a resumed
+ * guest's RAM that did not all come in (`ramFailed`, the FS Worker's why) or the engine's own error; else `e`.
+ */
+async function bootError(e: unknown, host: PodHost, ramFailed: string | undefined): Promise<unknown> {
+  const exit = ramFailed === undefined ? await Promise.race([host.exited, undefined]) : undefined;
+  const why = ramFailed ?? (exit?.reason === "error" ? exit.message : undefined);
+  return why ? new WebPodError("ENGINE_UNAVAILABLE", why) : e;
 }
 
 /** Options of one boot: EngineOptions plus what a boot snapshot fixes. */
@@ -737,6 +747,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
           if (disposed) throw e;
           const why = (e as Error).message;
           options.onLog?.("warn", `boot snapshot not resumed (${why}); cold boot`);
+          mark(`boot snapshot not resumed (${why}), cold boot`);
           // Fetched again for the next boot (a pre-root snapshot resumes then), unless it does not match this machine.
           fetchLater = published.preRoot && !/does not match this machine/.test(why);
           void prepared?.then((p) => p.terminate(), () => {});
@@ -753,6 +764,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       } catch (e) {
         if (disposed || options.snapshotFallback === false || typeof options.fs !== "function") throw e;
         options.onLog?.("warn", `snapshot ${options.snapshot} not resumed (${(e as Error).message}); cold boot`);
+        mark(`snapshot ${options.snapshot} not resumed (${(e as Error).message}), cold boot`);
         return bootEngine(config, options, devices, undefined, prepare(), tbSize);
       }
     }
@@ -1355,6 +1367,11 @@ async function bootEngine(
   })().catch(() => {});
   // The FS Worker restored the guest's 9P session with the snapshot: its mounts stay valid.
   let workspaceSession = false;
+  // A resumed guest's RAM that cannot all come in (lazy-ram) ends its engine: until this boot is done that is the
+  // boot's error (the engine stage then boots cold: nothing of the pod's ran in the guest yet), after it the pod's.
+  let ramFailed: string | undefined;
+  let offLazyRam: (() => void) | undefined;
+  let booted = false;
   if (snapshot !== undefined) {
     void prefetch?.then((m) => host.mark(`ram prefetched (${Math.round(Number(m.bytes ?? 0) / 1e6)} MB)`), () => {});
     try {
@@ -1370,14 +1387,16 @@ async function bootEngine(
       );
       const lazy = restored.lazy as { missing: number; bytes?: number } | undefined;
       if (lazy && lazy.missing > 0) {
-        // The guest runs as the rest of its RAM comes in; if it cannot all come in, the pod ends saying why.
+        // The guest runs as the rest of its RAM comes in; if it cannot all come in, its engine ends saying why.
         host.mark(`ram restored (lazily: ${lazy.missing} chunks, ${Math.round(Number(lazy.bytes ?? 0) / 1e5) / 10} MB to load)`);
-        const off = fsAttachment.onLazyRam?.((m) => {
+        offLazyRam = fsAttachment.onLazyRam?.((m) => {
           if (m.name !== snapshot) return;
-          off?.();
+          offLazyRam?.();
           if (m.type === "ram-loaded") host.mark(`ram loaded (${Math.round(Number(m.ms ?? 0))} ms, ${Number(m.waits ?? 0)} waits, ${Math.round(Number(m.waitMs ?? 0) / 100) / 10} s waited)`);
           else {
-            options.onLog?.("warn", String(m.message));
+            // (during the boot, the boot's error says it)
+            if (booted) options.onLog?.("warn", String(m.message));
+            else ramFailed = String(m.message);
             host.fail(String(m.message));
           }
         });
@@ -1388,15 +1407,19 @@ async function bootEngine(
       await host.qmp.execute("migrate-set-capabilities", { capabilities: [{ capability: "x-ignore-shared", state: true }] });
       await host.qmp.execute("migrate-incoming", { uri: `file:${STATE_FILE}` });
       host.mark("migrate-incoming");
+      // A lazy restore's device state loads as the RAM it touches comes in: until that RAM's own wait gives up (30 s
+      // without progress), which ends the engine saying so.
       await qmpUntil(host, "query-status", (r) => {
         if (r.status === "paused" || r.status === "postmigrate") void host.qmp!.execute("cont").catch(() => {});
         return r.status === "running";
-      });
+      }, lazy && lazy.missing > 0 ? 60000 : undefined);
       host.mark("resumed");
     } catch (e) {
       stall.off();
+      offLazyRam?.();
+      const failed = await bootError(e, host, ramFailed);
       await host.stop();
-      throw e;
+      throw failed;
     }
   }
   let agent: AgentBackend | undefined;
@@ -1449,7 +1472,8 @@ async function bootEngine(
     caInstalled = ca ? ca.then(() => {}) : null;
     caInstalled?.catch(() => {});
   } catch (e) {
-    const failed = withLastStep(e, host);
+    offLazyRam?.();
+    const failed = withLastStep(await bootError(e, host, ramFailed), host);
     await host.stop();
     throw failed;
   } finally {
@@ -1457,5 +1481,6 @@ async function bootEngine(
     stall.off();
   }
   host.mark("agent hello");
+  booted = true;
   return { host, agent: agent!, bootedFrom: snapshot !== undefined ? "snapshot" : "cold", caSettled, caInstalled, workspaceSession };
 }

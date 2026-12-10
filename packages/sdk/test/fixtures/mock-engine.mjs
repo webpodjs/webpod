@@ -102,7 +102,14 @@ parentPort.on("message", async (msg) => {
         };
         const toAgent = (m) => new Promise((r) => (agentProc.stdin.write(m) ? r() : agentProc.stdin.once("drain", r)));
         if (workerData?.hold) holdForGo(msg.incoming === true, rx, consoleTx, startAgent, toAgent);
-        else {
+        else if (msg.incoming && workerData?.agentMs) {
+          // workerData.agentMs: a resumed guest's agent starts that late (its RAM not in yet).
+          setTimeout(() => {
+            if (stopped) return;
+            startAgent();
+            pump(rx, toAgent);
+          }, workerData.agentMs);
+        } else {
           startAgent();
           pump(rx, toAgent);
         }
@@ -141,6 +148,9 @@ parentPort.on("message", async (msg) => {
       }
     }
     post({ type: "started" });
+    // workerData.ramFatalMs: a resumed guest's RAM chunk that did not come in ends the engine that long after the boot
+    // message, as QEMU-Wasm's (src/system/webpod-ram.c).
+    if (msg.incoming && workerData?.ramFatalMs) setTimeout(() => post({ type: "error", message: "qemu: guest RAM chunk 3 was not loaded within 30 s" }), workerData.ramFatalMs);
   } else if (msg.type === "fs") {
     try {
       if (msg.op === "read") {
