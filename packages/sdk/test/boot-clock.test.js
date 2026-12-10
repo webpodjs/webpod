@@ -76,3 +76,22 @@ test("the deadline's error says where the boot got to", async () => {
   await assert.rejects(start(fakeEngine(() => []), { bootTimeoutMs: 100 }),
     (e) => /^ENGINE_UNAVAILABLE: engine did not report its channels \(its last step: worker, at 0\.\d s\)$/.test(e.message));
 });
+
+test("the deadline waits on while the boot's other downloads progress (a boot snapshot's import), not past their stall", async () => {
+  const listeners = new Set();
+  const downloads = { onDownload: (l) => (listeners.add(l), () => listeners.delete(l)) };
+  // 500 ms of the FS Worker's progress, every 50 ms (bootTimeoutMs 100): the boot fails 200 ms after its last
+  const timer = setInterval(() => { for (const l of listeners) l(); }, 50);
+  setTimeout(() => clearInterval(timer), 500);
+  const t0 = performance.now();
+  await assert.rejects(start(fakeEngine(() => [[0, progress(2e6, 2e6, true)]]), { bootTimeoutMs: 100, downloadStallMs: 200, downloads }),
+    (e) => /^ENGINE_UNAVAILABLE: engine did not report its channels/.test(e.message));
+  const ms = performance.now() - t0;
+  assert.ok(ms >= 650 && ms < 1500, `${Math.round(ms)} ms`);
+  assert.equal(listeners.size, 0, "unsubscribed");
+  // none: the deadline as before
+  const t1 = performance.now();
+  await assert.rejects(start(fakeEngine(() => [[0, progress(2e6, 2e6, true)]]), { bootTimeoutMs: 100, downloadStallMs: 200, downloads }),
+    (e) => /^ENGINE_UNAVAILABLE: engine did not report its channels/.test(e.message));
+  assert.ok(performance.now() - t1 < 450);
+});
