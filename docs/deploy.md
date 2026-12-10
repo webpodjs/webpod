@@ -227,7 +227,7 @@ const pod = await Pod.boot({
 });
 ```
 
-With `node-fast`, add its host shares to `init` (`shares: ["webpod-home", "webpod-tmp"]`, its build.json's): host processes then have a writable `$HOME` and `/tmp`, which the guest mounts too (packages/fs-worker/README.md "Host shares"), and its boot snapshot resumes.
+With `node-fast`, the FS Worker serves the host shares its build.json declares (0.5's: `webpod-home`, `webpod-tmp` and `webpod-trees`), whatever `init.shares` names: host processes then have a writable `$HOME` and `/tmp`, which the guest mounts too (packages/fs-worker/README.md "Host shares"), and its boot snapshot, whose devices they are, resumes.
 
 - The controller runs in the frame, next to the FS and net Workers: the host Workers and their pool, node's lib (`node-lib.json` and its chunks, fetched once by the frame's page and shared, as the Workers may not fetch), the compiled wasm Modules, and the npm wasm cache in the workspace. `pod.hostExec` in the app is its proxy: `status` comes with the boot, `enabled` and the `fallback` events go over the control channel, `PodProcess.runner` is known at the spawn.
 - `hostExec` crosses as data: `workerUrl`, `tree` (a URL or an `ArrayBuffer`, not a `SharedArrayBuffer`) and `sources` are resolved by the frame's page; `onLog` stays in the app; `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`). The Worker defaults to the execution origin's `host-exec/worker.js`, npm's tree to its `host-exec/tree.bin` (the release's `webpod-npm-tree-<version>.bin`; without one, node runs there and npm does not).

@@ -108,6 +108,16 @@ else makeBoot(join(fixture, "boot-stop"), 2);
   symlinkSync(lazy, join(fixture, "lazy-fail"));
 }
 const lazyDelay = Number(process.env.LAZY_DELAY_MS ?? 1000);
+// An image that declares host shares (build.json's "shares", as webpod-images' node-fast): shares/ is the fixture's
+// image with one; shares-slow/ serves it after SHARES_DELAY_MS, longer than the FS Worker waits for it.
+{
+  const dir = join(fixture, "shares");
+  mkdirSync(dir);
+  for (const f of ["root.img", "root.img.wpim", "root.img.wpz"]) symlinkSync(join(fixture, f), join(dir, f));
+  writeFileSync(join(dir, "build.json"), JSON.stringify({ shares: ["webpod-home", "webpod-tmp", "webpod-trees"] }));
+  symlinkSync(dir, join(fixture, "shares-slow"));
+}
+const sharesDelay = Number(process.env.SHARES_DELAY_MS ?? 5000);
 
 // WebKit's temporary directory (TMPDIR), where each createWritable stream leaves a copy of its file:
 // page.js's bigQuota checks count them (/tmp-copies), and they go with it at the end.
@@ -133,6 +143,7 @@ const server = createServer(async (req, res) => {
     if (url.startsWith("/fixture/lazy-fail/")) return res.writeHead(500, headers).end();
     late = true;
   }
+  if (url === "/fixture/shares-slow/build.json") await new Promise((r) => setTimeout(r, sharesDelay));
   if (url === "/tmp-copies") return res.writeHead(200, { ...headers, "content-type": "application/json" }).end(JSON.stringify({ n: copiesLeft() }));
   if (!base) return res.writeHead(404, headers).end();
   const file = join(roots[base], url.slice(base.length));

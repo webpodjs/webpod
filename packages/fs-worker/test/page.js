@@ -1685,6 +1685,7 @@ async function run() {
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
   await hostShares(image, wsPersistent);
+  await imageShares();
   await hostOnly(wsPersistent);
   await fullShare(wsPersistent);
   await fullLog(wsPersistent);
@@ -1881,6 +1882,33 @@ async function bigQuota(image, opfs) {
   check("WebKit with a large quota (Safari, iOS): the workspace's new files, the chunk cache's and a snapshot's through sync access handles, no copy left",
     big.ok && big.bad === -1 && big.writable === 0 && big.syncCreated >= N && big.chunks >= 4 && big.copies === 0 && /^WebKit's quota 8192 MiB \(\d+ ms after start\): new files through sync access handles$/.test(big.said), big);
   timings.bigQuota = { small, big };
+}
+
+// The image's declared shares (its build.json's, next to init.imageUrl): first, in their order, the app's others after
+// them; an app's 0.4 list for node-fast (webpod-home, webpod-tmp) gets webpod-trees, none all three. A build.json that
+// does not come within the FS Worker's wait (1.5 s past the volumes) leaves the app's list as it is.
+async function imageShares() {
+  const nines = (vol) => (vol.devices ?? []).filter((d) => d.class === "9p").map((d) => `${d.id}:${d.mountPoint ?? (d.trees ? "trees" : "")}`).join();
+  const all = "webpod-ws:,webpod-home:/root,webpod-tmp:/tmp,webpod-trees:trees";
+  const one = async (pod, at, shares) => {
+    const wk = startWorker();
+    const t = performance.now();
+    const vol = await wk.request({ type: "init", podId: pod, imageUrl: `/fixture/${at}/root.img`, dataSize: 64 << 20, workspace: { msize: 65536 }, ...(shares ? { shares } : {}) }, (m) => m.type === "volumes" || m.type === "error");
+    const ms = performance.now() - t;
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+    return { vol, ms, logs: wk.logs.map((l) => l.text ?? l.message).filter((x) => /shares|build\.json/.test(x ?? "")) };
+  };
+  let r = await one("e2e-is1", "shares", ["webpod-home", "webpod-tmp"]);
+  check("image shares: an app's webpod-home and webpod-tmp get the image's webpod-trees after them, saying so", r.vol.type === "volumes" && nines(r.vol) === all && r.logs.some((l) => /webpod-trees added, as the image's build\.json declares/.test(l)), { ids: nines(r.vol), logs: r.logs });
+  r = await one("e2e-is2", "shares", undefined);
+  check("image shares: an app that passes none gets the image's (/root, /tmp and the trees)", r.vol.type === "volumes" && nines(r.vol) === all && r.logs.some((l) => /webpod-home, webpod-tmp, webpod-trees added/.test(l)), { ids: nines(r.vol), logs: r.logs });
+  r = await one("e2e-is3", "shares", ["webpod-tmp", "webpod-home"]);
+  check("image shares: in the image's order, which its boot snapshot's devices have", r.vol.type === "volumes" && nines(r.vol) === all, { ids: nines(r.vol) });
+  r = await one("e2e-is4", "shares-slow", ["webpod-home", "webpod-tmp"]);
+  check("image shares: a build.json that does not come in time leaves the app's list, saying so, without holding init up long", r.vol.type === "volumes" && nines(r.vol) === "webpod-ws:,webpod-home:/root,webpod-tmp:/tmp" && r.ms < 4000 && r.logs.some((l) => /did not answer within 1\.5 s/.test(l)), { ids: nines(r.vol), ms: Math.round(r.ms), logs: r.logs });
+  r = await one("e2e-is5", ".", ["webpod-home"]);
+  check("image shares: an image without a build.json: the app's list", r.vol.type === "volumes" && nines(r.vol) === "webpod-ws:,webpod-home:/root", { ids: nines(r.vol), logs: r.logs });
 }
 
 // Host shares (init.shares, e4-integration.md §2.3): webpod-home (OPFS, opened at first use) and webpod-tmp
