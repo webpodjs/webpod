@@ -35,6 +35,7 @@ This page covers what an app built on 0.4.x needs to change, or should know, whe
 
 - **One you deploy yourself** (a copy of `dist-exec/`, a host of your own) must be 0.5's, as for any release. One from before 0.5 refuses `waitFor: "workspace"` (`UNSUPPORTED`, its message starting `UNSUPPORTED: waitFor "workspace":`) and answers `Pod.listStorage({ executionOrigin })` and `Pod.deleteStorage(id, { executionOrigin })` with `UNSUPPORTED`.
 - **Send `Document-Isolation-Policy: isolate-and-require-corp`** with every file, next to COEP and CORP (`dist-exec/_headers` and `vite dev`/`vite preview` do). Without it, Chromium does not isolate the frame under a page isolated with DIP instead of COOP/COEP, or not isolated, and host processes do not run there ([Deploying](deploy.md), "Execution origin").
+- **webpodexec.top serves the 0.4 and 0.5 lines only**: from 0.5.0 on, it serves the latest minor line and the one before it ([webpod-exec's README](https://github.com/webpodjs/webpod-exec#versions-served), "Versions served"), so 0.6.0 drops 0.4.x. An app still on SDK 0.3.4 or older whose pods use the default execution origin (`hostExec.node` and no `executionOrigin`) stops booting there (`ENGINE_UNAVAILABLE`: the frame does not answer). It can upgrade, host an execution origin of its own, or run its pods in its own page with `executionOrigin: false`, for code it trusts.
 
 ## Storage
 
