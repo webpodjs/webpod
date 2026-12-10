@@ -28,7 +28,7 @@
 //!   ArrayBuffer body to its network service on the calling thread (the net Worker stalled about
 //!   1 s per 32 MiB), a Blob off it.
 //! - Firefox resolves `fetch()` only when the first body byte arrives, so the guest sees the
-//! status line no earlier than that.
+//!   status line no earlier than that.
 //! - On an https page, `http://` and `ws://` targets are upgraded (mixed content would be
 //!   blocked anyway), except localhost.
 //! - Browsers allow six HTTP/1.1 connections per origin: a request that starts while six others
