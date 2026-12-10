@@ -38,8 +38,8 @@
 #                native qemu-system-x86_64), pod-boot.spec's case in Chromium and Firefox
 #   resume       packages/e2e/scripts/resume-loop: one pod resumes the base image's boot snapshot 10 times, in Chromium
 #                and in the stock Firefox (moz-firefox, WebDriver BiDi: GATE_FIREFOX, else firefox on PATH), which
-#                Playwright's own Firefox is not: Firefox 161 and later stop up to one engine start in two (the SDK
-#                starts a fresh engine; before, the boot waited 60 s and booted cold)
+#                Playwright's own Firefox is not: with its Remote Agent attached Firefox stops up to one engine start
+#                in two (a Worker's new Worker() blocks; the SDK starts a fresh engine), which such boots must survive
 #   upgrade      packages/e2e/scripts/upgrade-check: GATE_OLD's release (its assets), then this one, then GATE_OLD's
 # p9 packages/e2e/scripts/p9-timing.mjs: a base pod of GATE_OLD's release and one of this one, the guest's
 # metadata steps on /workspace, in the browsers: this one's at most 0.85 of GATE_OLD's in each

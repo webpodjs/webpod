@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Resume loop: one pod booted from its image's boot snapshot again and again (a pre-root snapshot resumes on every
 // boot), in a browser's persistent profile: each boot's time, how it booted, and whether its engine had to be started
-// again. Firefox 161 and later leave about one engine start in two stuck while the FS Worker restores the snapshot
-// (the SDK then starts a fresh engine): stock Firefox (moz-firefox, WebDriver BiDi) shows it, Playwright's own
-// Firefox does not. README.md says how to stage a release (the upgrade check's stage.sh).
+// again. Firefox with its Remote Agent attached (moz-firefox, WebDriver BiDi) leaves up to one engine start in two stuck,
+// a Worker's new Worker() blocking (the SDK then starts a fresh engine); without automation, and in Playwright's own
+// Firefox (Juggler), it does not. README.md says how to stage a release (the upgrade check's stage.sh).
 //   node run.mjs --rel <staged dir> [--boots 10] [--browsers chromium,moz-firefox] [--firefox <firefox binary>]
 //                [--image base] [--strict] [--out <file.json>]
 import { chromium, firefox, webkit } from "@playwright/test";

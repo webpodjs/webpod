@@ -311,8 +311,9 @@ const DETACH_TIMEOUT_MS = 5000;
 
 /**
  * An incoming boot whose engine is ready (`prepared`) and reports no channels for this long (visible time) is started
- * again, once, in a fresh Worker: in Firefox 161 and later about one such start in two stops in the engine's runtime
- * start or QEMU's machine init, while the FS Worker restores the snapshot, and a fresh engine started then comes up.
+ * again, once, in a fresh Worker: in Firefox driven over WebDriver BiDi (its Remote Agent attached: Puppeteer,
+ * Playwright's moz-firefox) up to one such start in two stops in the engine's runtime start or QEMU's machine init, a
+ * Worker's new Worker() blocking there, and a fresh engine started then comes up.
  */
 const START_STALL_MS = 8000;
 
