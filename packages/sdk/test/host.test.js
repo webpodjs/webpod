@@ -856,10 +856,12 @@ test("a boot snapshot's RAM restored lazily by an engine with lazy-ram: its end 
   const bootSnapshot = `http://127.0.0.1:${server.address().port}/img/boot`;
   const lazyEngine = (fs) => engine({ fs, bootSnapshot, onLog, loadManifest: async () => ({ ...manifest, features: ["lazy-ram"] }), createWorker: nodeWorker({ lazyRam: true }) });
   try {
-    // Asked for at the import, given the engine's lazy state at the restore; its end in the timeline.
+    // Asked for at the import, given the engine's lazy state at the restore; its end in the timeline. (A boot that may
+    // resume: the engine prepared with the guest package left to its boot message.)
     let pod = await Pod.boot({ engine: lazyEngine(fsFactory({ dataFresh: true, bootFrom: "published", lazyRam: { ms: 150 } })) });
     assert.equal(pod.backend.bootedFrom, "snapshot");
     assert.ok(logs.includes("fs fetch-boot-snapshot lazy") && logs.includes("fs restore-memory lazyOffset=64"), JSON.stringify(logs));
+    assert.ok(logs.some((l) => l.startsWith("mock engine prepared:") && l.endsWith(" guest=later")), JSON.stringify(logs));
     const events = () => pod.backend.timeline.map((e) => e.event);
     assert.ok(events().includes("ram restored (lazily: 5 chunks, 1.3 MB to load)"), JSON.stringify(events()));
     for (let i = 0; i < 100 && !events().some((e) => e.startsWith("ram loaded")); i++) await new Promise((r) => setTimeout(r, 20));
@@ -879,6 +881,12 @@ test("a boot snapshot's RAM restored lazily by an engine with lazy-ram: its end 
     assert.equal(pod.backend.bootedFrom, "snapshot");
     assert.ok(!logs.includes("fs fetch-boot-snapshot lazy") && !logs.some((l) => l.startsWith("fs restore-memory lazyOffset")), JSON.stringify(logs));
     assert.ok(pod.backend.timeline.some((e) => e.event === "ram restored"));
+    await pod.dispose();
+    // No boot snapshot: a cold boot, its engine prepared with the whole guest package at once.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true }), onLog }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => l.startsWith("mock engine prepared:")) && !logs.some((l) => l.includes(" guest=")), JSON.stringify(logs));
     await pod.dispose();
   } finally {
     server.close();
