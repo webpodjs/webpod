@@ -11,7 +11,7 @@
  * Announced with the RAM block, Module.onWebpodChannel({ kind: "ram", id, offset, size, lazy }), `lazy` the
  * offset of this struct in the wasm memory. Layout (little-endian u32 words):
  *    0 magic        0x524c5057 ("WPLR")
- *    4 chunk_shift  log2 of the chunk size (18: 256 KiB, the snapshot store's chunks)
+ *    4 chunk_shift  log2 of the chunk size (16: 64 KiB, a boot snapshot's RAM chunks)
  *    8 chunks       chunks of the RAM block
  *   12 armed        set by the host while chunks are missing; 0 (the default): accesses go on at once
  *   16 demand       bumped by the engine for every chunk it waits for; the host waits on it (Atomics)

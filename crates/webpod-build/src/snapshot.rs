@@ -45,6 +45,7 @@ pub struct SnapshotOptions {
     /// root disk), whose page cache it keeps: what it read is in the snapshot's RAM instead of fetched on first use
     /// after a resume.
     pub warmup: Option<String>,
+    /// The data disk's chunks; the RAM's are the engine's lazy RAM chunks (`ram_chunk_size`).
     pub chunk_size: u32,
     pub timeout: Duration,
 }
@@ -576,6 +577,30 @@ impl Console {
         }
         Err(format!("console: no answer to {line:?}"))
     }
+
+    /// Runs `line` once, the shell answering already (`run` came first), and waits up to `timeout` for its end.
+    fn run_once(&mut self, line: &str, timeout: Duration) -> Result<String> {
+        let n = line.len() % 900 + 100;
+        let expect = format!("WPDONE{n}Z");
+        let cmd = format!("{line}; echo WPDONE$(({} + 1))Z\n", n - 1);
+        self.0
+            .write_all(cmd.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let mut out = Vec::new();
+        while t.elapsed() < timeout {
+            let mut buf = [0u8; 4096];
+            match self.0.read(&mut buf) {
+                Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
+                _ => {}
+            }
+            let text = String::from_utf8_lossy(&out);
+            if text.contains(&expect) {
+                return Ok(text.into_owned());
+            }
+        }
+        Err(format!("console: {line:?} did not end within {timeout:?}"))
+    }
 }
 
 /// The agent's port. Stays connected until QEMU exits: the guest must see the host side open
@@ -782,9 +807,23 @@ impl Touch {
         Ok(None)
     }
 
-    /// The chunks of `chunk_size` bytes in the order of their first touch, or why there is none: touch.c's
-    /// `#unavailable` (no userfaultfd: it needs root or vm.unprivileged_userfaultfd=1) or `#error` lines.
-    fn chunks(&self, chunk_size: u32) -> std::result::Result<Vec<usize>, String> {
+    /// How many pages the log has so far (touch.c writes each as it comes).
+    fn pages(&self) -> usize {
+        fs::read_to_string(&self.log).map_or(0, |log| {
+            log.lines()
+                .filter(|l| l.trim().parse::<u64>().is_ok())
+                .count()
+        })
+    }
+
+    /// The chunks of `chunk_size` bytes in the order of their first touch, and how many of them the first `hot` pages
+    /// touched (all of them without), or why there is none: touch.c's `#unavailable` (no userfaultfd: it needs root or
+    /// vm.unprivileged_userfaultfd=1) or `#error` lines.
+    fn chunks(
+        &self,
+        chunk_size: u32,
+        hot: Option<usize>,
+    ) -> std::result::Result<(Vec<usize>, usize), String> {
         let log =
             fs::read_to_string(&self.log).map_err(|e| format!("{}: {e}", self.log.display()))?;
         if let Some(why) = log.lines().find(|l| l.starts_with('#')) {
@@ -792,16 +831,26 @@ impl Touch {
         }
         let per = (u64::from(chunk_size) / 4096).max(1);
         let mut seen = std::collections::HashSet::new();
-        let order: Vec<usize> = log
+        let mut order = Vec::new();
+        let mut hot_chunks = None;
+        for (i, page) in log
             .lines()
             .filter_map(|l| l.trim().parse::<u64>().ok())
-            .map(|page| (page / per) as usize)
-            .filter(|c| seen.insert(*c))
-            .collect();
+            .enumerate()
+        {
+            if hot == Some(i) {
+                hot_chunks = Some(order.len());
+            }
+            let c = (page / per) as usize;
+            if seen.insert(c) {
+                order.push(c);
+            }
+        }
         if order.is_empty() {
             return Err("the resume touched no page".into());
         }
-        Ok(order)
+        let hot_chunks = hot_chunks.filter(|&h| h > 0).unwrap_or(order.len());
+        Ok((order, hot_chunks))
     }
 }
 
@@ -842,6 +891,21 @@ fn qemu_version(qemu: &str) -> String {
     format!("qemu-{v}")
 }
 
+/// The RAM manifest's chunk size: the engine's lazy RAM chunk (engine-manifest.json's `lazyRamChunk`; QEMU-Wasm's from
+/// 0.5.1: 64 KiB), as the FS Worker restores a RAM lazily only where the engine's lazy state has a bit per chunk of its
+/// manifest; `default` for an engine that does not say (0.5.0's: 256 KiB, the data disk's).
+fn ram_chunk_size(manifest: &Value, default: u32) -> Result<u32> {
+    match &manifest["lazyRamChunk"] {
+        Value::Null => Ok(default),
+        v => match v.as_u64() {
+            Some(c) if c.is_power_of_two() && (4096..=1 << 24).contains(&c) => Ok(c as u32),
+            _ => Err(format!(
+                "engine manifest: lazyRamChunk {v} is not a power of two from 4096 to 16 MiB"
+            )),
+        },
+    }
+}
+
 /// Boots to the initramfs' hold, warms up, saves, self-checks; writes `<image>/boot/`.
 pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let boot = o.image.join("boot");
@@ -859,6 +923,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             o.engine.display()
         ));
     }
+    let ram_chunk = ram_chunk_size(&engine.manifest, o.chunk_size)?;
     let root = o.image.join("root.erofs");
     let root_size = fs::metadata(&root)
         .map_err(|e| format!("{}: {e}", root.display()))?
@@ -960,14 +1025,17 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     // the RAM's pack; a check that fails so is run again without it (the order is worth no failed image build).
     let t1 = Instant::now();
     let data_check = work.join("data-check.img");
-    let check = |touch: Option<&Touch>| -> Result<u64> {
+    // With touch.c it runs the warmup once more after its look at the root, so that what that run touches comes next in
+    // the RAM's pack (node's first run after a resume needs most of node-fast's RAM: it then comes in the order node
+    // reads it); it resolves to its time and then how many pages the resume had touched before that run.
+    let check = |touch: Option<&Touch>| -> Result<(u64, Option<usize>)> {
         if touch.is_none() {
             sparse_copy(&ram, &ram_b)?;
         }
         sparse_copy(&data, &data_check)?;
         let env = touch.map_or(&[][..], |t| &t.env);
         let (mut qb, socks) = m.start(&ram_b, &data_check, true, env)?;
-        let r = (|| -> Result<u64> {
+        let r = (|| -> Result<(u64, Option<usize>)> {
             let mut qmp = Qmp::connect(&socks["qmp"])?;
             // Connected before the guest runs, as PodHost's ring is.
             let mut agent = Agent::connect(&socks["agent"])?;
@@ -1006,8 +1074,16 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             if !out.contains("\n1") {
                 return Err("resumed guest does not see its overlay root".into());
             }
+            let hot = match (touch, &o.warmup) {
+                (Some(t), Some(w)) => {
+                    let pages = t.pages();
+                    con.run_once(&format!("{w} >/dev/null 2>&1"), o.timeout)?;
+                    Some(pages)
+                }
+                _ => None,
+            };
             let _ = qmp.cmd("quit", json!({}));
-            Ok(t1.elapsed().as_millis() as u64)
+            Ok((t1.elapsed().as_millis() as u64, hot))
         })();
         let _ = qb.kill();
         let _ = qb.wait();
@@ -1015,12 +1091,14 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         r
     };
     let touch = Touch::new(&work, &ram_b, &ram)?;
-    let mut hot = Vec::new();
+    // The RAM pack's order (what the resume touched, then what the warmup's run did), and how many of its chunks are
+    // the resume's (boot.json's ram.hot; ram.warm the others).
+    let (mut order, mut hot) = (Vec::new(), 0);
     let resume_ms = match &touch {
         Some(t) => match check(Some(t)) {
-            Ok(ms) => {
-                match t.chunks(o.chunk_size) {
-                    Ok(order) => hot = order,
+            Ok((ms, pages)) => {
+                match t.chunks(ram_chunk, pages) {
+                    Ok(o) => (order, hot) = o,
                     Err(why) => eprintln!(
                         "webpod-build: no RAM touch order ({why}): the RAM pack is in chunk order"
                     ),
@@ -1031,15 +1109,16 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
                 eprintln!(
                     "webpod-build: the self-check with the RAM touch order failed ({e}): checking without it, the RAM pack in chunk order"
                 );
-                check(None)?
+                check(None)?.0
             }
         },
-        None => check(None)?,
+        None => check(None)?.0,
     };
 
-    let ram_m = crate::build::write_manifest(&ram, o.chunk_size)?;
+    let ram_m = crate::build::write_manifest(&ram, ram_chunk)?;
     let data_m = crate::build::write_manifest(&data, o.chunk_size)?;
-    let (ram_z, hot_bytes) = crate::build::write_pack(&ram, &ram_m, &hot)?;
+    let (ram_z, order_bytes) = crate::build::write_pack(&ram, &ram_m, &order)?;
+    let hot_bytes = crate::build::pack_bytes(&ram, &ram_m, &order[..hot])?;
     let (data_z, _) = crate::build::write_pack(&data, &data_m, &[])?;
     let root_m =
         Manifest::decode(&fs::read(o.image.join("root.erofs.wpim")).map_err(|e| e.to_string())?)
@@ -1059,7 +1138,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         "boot": boot_msg,
         "layout": layout,
         "native": qemu_version(&o.qemu),
-        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z, "hot": { "chunks": hot.len(), "packedBytes": hot_bytes } },
+        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z, "hot": { "chunks": hot, "packedBytes": hot_bytes }, "warm": { "chunks": order.len() - hot, "packedBytes": order_bytes - hot_bytes } },
         "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes(), "packed": "data.img.wpz", "packedBytes": data_z },
         "devstate": { "file": "devstate.bin", "sha256": hex(&Sha256::digest(&dev_bytes)), "size": dev_bytes.len() },
         "warmup": o.warmup,
@@ -1077,6 +1156,23 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ram_chunks_are_the_engines_lazy_ram_chunks() {
+        let m = json!({ "features": ["lazy-ram", "hold"], "lazyRamChunk": 65536 });
+        assert_eq!(ram_chunk_size(&m, 262144).unwrap(), 65536);
+        // 0.5.0's engine says none: the data disk's
+        assert_eq!(
+            ram_chunk_size(&json!({ "features": ["lazy-ram", "hold"] }), 262144).unwrap(),
+            262144
+        );
+        for bad in [json!(65535), json!(2048), json!("64k"), json!(-1)] {
+            assert!(
+                ram_chunk_size(&json!({ "lazyRamChunk": bad }), 262144).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     fn wasm_args() -> Vec<String> {
         // engine buildArgs (41bb831 layout, slots as in device_table) for device_table(8138752, 64 MiB).
@@ -1275,24 +1371,32 @@ mod tests {
             env: vec![],
             log: log.clone(),
         };
-        assert_eq!(t.chunks(262144).unwrap(), vec![2, 0, 1, 62]);
-        assert_eq!(t.chunks(4096).unwrap(), vec![130, 0, 129, 63, 64, 4000]);
+        assert_eq!(t.chunks(262144, None).unwrap(), (vec![2, 0, 1, 62], 4));
+        assert_eq!(
+            t.chunks(4096, None).unwrap(),
+            (vec![130, 0, 129, 63, 64, 4000], 6)
+        );
+        assert_eq!(t.pages(), 6);
+        // the resume's first 3 pages: 2 of the chunks (the warmup's run touched the others)
+        assert_eq!(t.chunks(262144, Some(3)).unwrap(), (vec![2, 0, 1, 62], 2));
+        assert_eq!(t.chunks(262144, Some(6)).unwrap(), (vec![2, 0, 1, 62], 4));
         // touch.c's reasons: no order
         fs::write(&log, "#unavailable userfaultfd: Operation not permitted\n").unwrap();
         assert_eq!(
-            t.chunks(262144).unwrap_err(),
+            t.chunks(262144, None).unwrap_err(),
             "unavailable userfaultfd: Operation not permitted"
         );
         fs::write(&log, "130\n#error UFFDIO_COPY: Bad address\n").unwrap();
         assert!(
-            t.chunks(262144)
+            t.chunks(262144, None)
                 .unwrap_err()
                 .starts_with("error UFFDIO_COPY")
         );
         fs::write(&log, "").unwrap();
-        assert!(t.chunks(262144).is_err());
+        assert!(t.chunks(262144, None).is_err());
         fs::remove_file(&log).unwrap();
-        assert!(t.chunks(262144).is_err(), "no log: no order");
+        assert!(t.chunks(262144, None).is_err(), "no log: no order");
+        assert_eq!(t.pages(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
