@@ -10,6 +10,8 @@ const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR =
 // Prefetched stats: the first batch, the most in one (a directory of node_modules/.pnpm may have tens of thousands
 // of entries), the misses in a row in a directory not listed that list it; the bytes a read-ahead reads with an open.
 const PREFETCH_FIRST = 32, PREFETCH = 256, PREFETCH_STREAK = 4, AHEAD = 65536;
+// Opens sent ahead (openAheadFrom): the first batch and the most in one, the opens in readdir order in a row that start it.
+const OPENS_FIRST = 8, OPENS = 32, OPENS_STREAK = 2;
 // Read-ahead: the window a sequential read gets next, and what the windows of a client's fds hold at most.
 const AHEAD_NEXT = 256 << 10, AHEAD_BUDGET = 8 << 20;
 const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
@@ -50,7 +52,8 @@ class Dec {
   u8() { return this.v.getUint8(this.n++); }
   u16() { const x = this.v.getUint16(this.n, true); this.n += 2; return x; }
   u32() { const x = this.v.getUint32(this.n, true); this.n += 4; return x; }
-  u64() { const x = this.v.getBigUint64(this.n, true); this.n += 8; return Number(x); }
+  // (as Number(getBigUint64), without a BigInt: 15 of them in each Rgetattr)
+  u64() { const lo = this.v.getUint32(this.n, true), hi = this.v.getUint32(this.n + 4, true); this.n += 8; return hi * 4294967296 + lo; }
   str() { const k = this.u16(); const s = td9.decode(this.m.subarray(this.n, this.n + k)); this.n += k; return s; }
   qid() { const type = this.u8(); this.n += 4; return { type, path: this.u64() }; }
   bytes(k) { const b = this.m.subarray(this.n, this.n + k); this.n += k; return b; }
@@ -220,6 +223,9 @@ export class P9Vfs {
     this.listings = new Map(); this.dirMut = new Map(); this.mutTree = 0; this.streak = { dir: null, n: 0 };
     // The keys a prefetch asked for, until their replies are taken: a stat of one waits for them rather than asks again.
     this.inflight = new Set();
+    // Read-only opens sent ahead of the program's, by key (openAheadFrom): a program that opens a directory's files in
+    // readdir order (rg, grep -r) finds the next ones open, their attributes and first bytes there.
+    this.opens = new Map();
     // The keys of the stats, listings and dirs entries by their directory's key, the directories' up to the root:
     // what a tree's change drops (touched(path, true): a rename, a directory removed, each of rm -rf's), without a look
     // at every entry. Names whose entries went otherwise stay until then, or flush().
@@ -366,7 +372,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.dropOpens(null, 0); this.inflight.clear(); this.below.clear(); this.dirKeys.clear(); this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); this.listings.clear(); this.dirMut.clear(); this.streak = { dir: null, n: 0 }; this.mutTree++; for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.dropDir(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /** A fid the directory cache lets go: clunked, or once no call holds it. */
   dropDir(fid) { if (this.holds.has(fid)) this.dropped.add(fid); else this.clunk(fid); }
   hold(fid) { this.holds.set(fid, (this.holds.get(fid) ?? 0) + 1); }
@@ -612,7 +618,8 @@ export class P9Vfs {
     const st = this.attrs(new Dec(attr));
     if ((st.mode & S_IFMT) !== S_IFREG) return;
     const d = new Dec(data), n = d.u32();
-    f.ahead = { fd, st, am, off: 0, bytes: d.bytes(n).slice(), eof: n < want, g, ino: f.ino, m: this.inoMut.get(f.ino) ?? 0, next: null };
+    // (a view of the reply: each is a copy of its own, the ring's tryPop's)
+    f.ahead = { fd, st, am, off: 0, bytes: d.bytes(n), eof: n < want, g, ino: f.ino, m: this.inoMut.get(f.ino) ?? 0, next: null };
     this.aheadAdd(fd, f, n);
   }
   aheadAdd(fd, f, n) {
@@ -643,6 +650,85 @@ export class P9Vfs {
   }
   /** WASI's path_open for reading: open(), which reads ahead for every read-only open now. */
   openAhead(path, flags) { return this.open(path, flags); }
+  /**
+   * A read-only open of key in a directory the program listed (readdir): when it follows the last one there in readdir's
+   * order (an entry or a few after it), OPENS_STREAK times in a row, the next files' opens go out in the same round trip
+   * (openAheadFrom), OPENS_FIRST of them, more as the opens go on. The ones before it it did not open are let go.
+   */
+  noteOpen(key) {
+    const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), L = this.listings.get(dir);
+    if (!L?.types) { if (this.opens.size) this.dropOpens(null, 0); return; }
+    L.index ??= new Map(L.names.map((n, k) => [n, k]));
+    const j = L.index.get(key.slice(i + 1));
+    if (j === undefined) return;
+    const seq = L.lastOpen !== undefined && j > L.lastOpen && j - L.lastOpen <= 4;
+    L.lastOpen = j;
+    // (this client changed something in the directory, or a tree, since the last ones went: they go again)
+    if (L.openM !== undefined && (L.openM !== (this.dirMut.get(dir) ?? 0) || L.openT !== this.mutTree)) { this.dropOpens(null, 0); L.openNext = j + 1; L.openM = undefined; }
+    if (this.opens.size) this.dropOpens(dir, j);
+    if (!seq) { L.openStreak = 0; return; }
+    L.openStreak = (L.openStreak ?? 0) + 1;
+    if (L.openStreak < OPENS_STREAK) return;
+    L.openNext = Math.max(L.openNext ?? 0, j + 1);
+    L.openBatch ??= OPENS_FIRST;
+    if (L.openNext < L.names.length && L.openNext - j <= L.openBatch / 2) this.openAheadFrom(dir, L);
+  }
+  /** The next files of the listing from L.openNext on: Twalk, Tlopen, Tgetattr and a first Tread each, not waited for. */
+  openAheadFrom(dir, L) {
+    const dfid = dir === "" ? this.root : this.dirs.get(dir)?.fid;
+    if (dfid === undefined) return;
+    const g = this.seenGen, t = this.mutTree, m = this.dirMut.get(dir) ?? 0, want = Math.min(this.msize - IOHDR, AHEAD);
+    let k = L.openNext, n = 0;
+    for (; k < L.names.length && n < L.openBatch; k++) {
+      const name = L.names[k], key = dir ? dir + "/" + name : name;
+      if (L.types[k] !== "file" || this.opens.has(key)) continue;
+      n++;
+      const fid = this.fid(), o = { fid, dir, index: k, g, t, m, want, walk: null, lopen: null, attr: null, data: null };
+      this.opens.set(key, o);
+      // (its attributes are its stat's too: the program's stat of it before the open waits for them)
+      this.inflight.add(key);
+      this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(name).done(), (r) => { o.walk = r; });
+      this.post(new Enc(T.LOPEN).u32(fid).u32(O.RDONLY).done(), (r) => { o.lopen = r; });
+      this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { o.attr = r; this.prefetched(key, o.walk, r, g, t, dir, m); });
+      this.post(new Enc(T.READ).u32(fid).u64(0).u32(want).done(), (r) => { o.data = r; });
+    }
+    L.openNext = k;
+    L.openBatch = Math.min(OPENS, L.openBatch * 2);
+    L.openM = m;
+    L.openT = t;
+    this.cstats.opensAhead = (this.cstats.opensAhead ?? 0) + n;
+  }
+  /**
+   * key's open sent ahead, taken (its replies waited for if not in yet): a finish() giving the fd, with the attributes
+   * and first bytes as its read-ahead (keepAhead), or null (none, or not usable: the tree changed since, anyone's
+   * change or this client's in its directory; not a regular file of one link; an error): open's own way then.
+   */
+  opened(key, path) {
+    const o = this.opens.get(key);
+    if (!o) return null;
+    this.opens.delete(key);
+    if (o.data === null) this.drain?.();
+    const fresh = o.g === this.seenGen && Atomics.load(this.gen, 0) === o.g && o.t === this.mutTree && (this.dirMut.get(o.dir) ?? 0) === o.m;
+    const w = this.lerror(o.walk) ? null : new Dec(o.walk);
+    if (!w || w.u16() !== 1) { this.freeFids.push(o.fid); return null; }
+    const qid = w.qid(), st = fresh && !this.lerror(o.lopen) && !this.lerror(o.attr) ? this.attrs(new Dec(o.attr)) : null;
+    if (!st || qid.type & (QTSYMLINK | QTDIR) || (st.mode & S_IFMT) !== S_IFREG || st.nlink !== 1) { this.clunk(o.fid); return null; }
+    this.cstats.opened = (this.cstats.opened ?? 0) + 1;
+    return cached(() => {
+      const fd = this.nextFd++, f = { fid: o.fid, pos: 0, append: false, acc: O.RDONLY, dir: false, path, ino: qid.path };
+      this.fds.set(fd, f);
+      this.keepAhead(fd, f, { attr: o.attr, data: o.data, want: o.want, g: o.g, c: this.contentMut, am: this.attrMut });
+      return fd;
+    });
+  }
+  /** Lets go of the opens sent ahead but those of dir from index `from` on (dir null: all). */
+  dropOpens(dir, from) {
+    for (const [key, o] of this.opens) {
+      if (o.dir === dir && o.index >= from) continue;
+      this.opens.delete(key);
+      if (o.walk && this.lerror(o.walk)) this.freeFids.push(o.fid); else this.clunk(o.fid);
+    }
+  }
   /** An fd's read-ahead while it is current: nobody else changed the tree since, nor this client the file. */
   aheadOf(f) {
     const a = f.ahead;
@@ -685,7 +771,7 @@ export class P9Vfs {
       nx.done = true;
       if (this.lerror(r) || a.next !== nx || f.ahead !== a) return;
       const d = new Dec(r), n = d.u32();
-      nx.bytes = d.bytes(n).slice();
+      nx.bytes = d.bytes(n);
       nx.eof = n < want;
       this.aheadBytes += n;
     });
@@ -742,7 +828,7 @@ export class P9Vfs {
     let j = from, n = 0;
     for (; j < L.names.length && n < L.batch; j++) {
       const name = L.names[j], key = dir ? dir + "/" + name : name;
-      if (name === skip || this.stats.has(key + "\0" + 0)) continue;
+      if (name === skip || this.stats.has(key + "\0" + 0) || this.inflight.has(key)) continue;
       n++;
       const fid = this.fid();
       let walk;
@@ -817,7 +903,11 @@ export class P9Vfs {
     const bits = st.uid === uid ? (st.mode >> 6) & 7 : st.gid === gid ? (st.mode >> 3) & 7 : st.mode & 7;
     if ((bits & mode) !== mode) throw this.err(13);
   }
-  open(path, flags, mode = 0o666) { const finish = this.openBegin(path, flags, mode); this.drain?.(); return finish(); }
+  open(path, flags, mode = 0o666) {
+    const finish = this.openBegin(path, flags, mode);
+    if (finish.cached && this.poll) this.poll(); else this.drain?.();
+    return finish();
+  }
   /**
    * A file's bytes, as open() then readAll(), in one round trip for one of up to msize - IOHDR bytes (a module's
    * load was three, open, getattr and read): its Tgetattr and first Tread go with open's walk and Tlopen, on its fid.
@@ -857,6 +947,12 @@ export class P9Vfs {
     // and the reads within them (keepAhead, read, fstat).
     let ahead = null;
     if (!after && this.post && this.gen && !(flags & (O.ACCMODE | O.CREAT | O.TRUNC | O.DIRECTORY)) && !this.knownNotFile(path)) {
+      const key = this.keyOf(path);
+      if (key) {
+        const pre = this.opened(key, path);
+        this.noteOpen(key);
+        if (pre) return pre;
+      }
       ahead = { want: Math.min(this.msize - IOHDR, AHEAD), attr: null, data: null, g: this.seenGen, c: this.contentMut, am: this.attrMut };
       after = { send: (fid) => {
         this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { ahead.attr = r; });
@@ -1169,7 +1265,7 @@ export class P9Vfs {
           d = this.rpc(new Enc(T.READDIR).u32(fid).u64(offset).u32(count).done());
         }
         this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
-        if (!plain && fresh && this.seenGen === g) { this.listings.set(key, { names: out.map((x) => x[0]), index: null, last: undefined, next: 0, batch: PREFETCH_FIRST }); this.noteKey(key); }
+        if (!plain && fresh && this.seenGen === g) { this.listings.set(key, { names: out.map((x) => x[0]), types: out.map((x) => x[1]), index: null, last: undefined, next: 0, batch: PREFETCH_FIRST }); this.noteKey(key); }
         return out;
       } finally { this.clunk(fid); }
     };
