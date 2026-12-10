@@ -42,6 +42,7 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
 | `webpod-chunks/<hh>/<sha256>` | base image chunks, shared by all images and pods |
 | `webpod-snapshots/<pod_id>/` | the pod's snapshots: `index`, `manifests/<id>` (and `chunks/<sha256>` of pods from before) |
 | `webpod-snapshot-chunks/<hh>/<sha256>` | snapshot chunks (data disk, workspace, RAM, device state), shared by all pods |
+| `webpod-pods/<pod_id>/boot-snapshot.key` | the key (the published `boot.json`) of the boot snapshot complete in the pod's snapshot store; `boot-snapshot.hot`: of the one whose hot set is (0.5.1, [snapshot.md](snapshot.md)). Where OPFS cannot hold them, in the snapshot store's `values/` |
 | `webpod-ws/<pod_id>/` (`webpod-home/<pod_id>/`: a host share) | the workspace: its metadata log `meta.a`, `meta.b`, and `blobs/<ino>`, one object per file past the inline limit; with packs (`workspace.packs`, [workspace-packs.md](workspace-packs.md)) the log in `meta2.a`, `meta2.b`, the guard in `meta.*` and small files in `packs/<n>` |
 
 The image chunk cache only saves downloads, and gives way to the pods' files: an `ENOSPC` anywhere in the FS Worker stops new chunks for five minutes (another one starts it again) and removes cached ones, least recently cached first, other images' (an older release's) before the current one's, never the 128 the FS Worker read last nor its image's boot profile (an offline boot needs them), and the write that hit it (the data disk's, a workspace object's or the metadata log's) is tried again once. Where `estimate()` tells what the disk holds (Chromium, Firefox, WebKit with a small quota and `createWritable`) no chunk is cached while less than a tenth of the quota (32 to 256 MiB) is free. One tab removes at a time (Web Lock `webpod:chunks:evict`), another tab's write waiting for it (10 s at most) before it tries again; a chunk removed is downloaded again when next read, so not offline.
@@ -125,7 +126,7 @@ Host both files on any static server or CDN with Range support and CORS. A first
 
 ### Snapshots
 
-`webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`) with the chunks in `webpod-snapshot-chunks/<hh>/<sha256>`, or IndexedDB database `webpod-snapshots-<pod>` (`index`, `manifests/<id>`, `chunks/<sha256>`) where OPFS does not work:
+`webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`) with the chunks in `webpod-snapshot-chunks/<hh>/<sha256>`, or IndexedDB database `webpod-snapshots-<pod>` (`index`, `manifests/<id>`, `chunks/<sha256>`, and the boot snapshot's keys in `values/`, 0.5.1) where OPFS does not work:
 
 - **data**: the data disk, cut into 256 KiB chunks (the WPIM manifest format of base images). The FS Worker wraps the disk in `Tracked`, so a snapshot rereads only the chunks written since the previous snapshot or restore; chunks already stored are shared between snapshots.
 - **workspace**: a dump of the `/workspace` inode store (metadata record + file contents), chunked the same way.

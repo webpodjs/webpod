@@ -1080,7 +1080,9 @@ async function memoryMismatches(name, meta) {
  * The boot snapshot complete in this pod's snapshot store (its RAM and data disk stored, verified by an import that
  * downloaded nothing or stored by persistRam): the key the host gave its import (the published boot.json), in
  * webpod-pods/<pod>/boot-snapshot.key. A later boot of the same key skips the import (boot-snapshot-ready). Cleared
- * when an import starts and when a restore of the snapshot fails.
+ * when an import starts and when a restore of the snapshot fails. Where the origin's OPFS cannot hold it (Safari's
+ * private browsing, WebKit's temporary profiles, whose snapshot store is IndexedDB's), in the pod's snapshot store
+ * (`values/`), deleted with it.
  */
 const BOOT_KEY_FILE = "boot-snapshot.key";
 /**
@@ -1100,7 +1102,13 @@ async function readBootKey(file = BOOT_KEY_FILE) {
   // (an ephemeral pod's snapshots are in memory: none complete from before)
   if (ephemeral) return null;
   try {
-    return await (await (await (await bootKeyDir()).getFileHandle(file)).getFile()).text();
+    const key = await (await (await (await bootKeyDir()).getFileHandle(file)).getFile()).text();
+    if (key) return key;
+  } catch {
+    // (none in OPFS, or empty: a write it refused. The snapshot store's then, where OPFS could not hold it)
+  }
+  try {
+    return (await snapshots?.getValue(file)) ?? null;
   } catch {
     return null;
   }
@@ -1125,7 +1133,11 @@ async function writeBootKey(key, file = BOOT_KEY_FILE) {
       }
     }
   } catch (e) {
-    log("warn", `boot snapshot: its key not kept (${e?.message ?? e}): the next boot imports it again`);
+    try {
+      await snapshots.putValue(file, key);
+    } catch (e2) {
+      log("warn", `boot snapshot: its key not kept (${e?.message ?? e}; in the snapshot store: ${e2?.message ?? e2}): the next boot imports it again`);
+    }
   }
 }
 async function clearBootKey() {
@@ -1136,6 +1148,7 @@ async function clearBootKey() {
     } catch {
       // none
     }
+    await snapshots?.deleteValue(file).catch(() => {});
   }
 }
 /** Once the imported RAM is stored: the snapshot is complete. */
