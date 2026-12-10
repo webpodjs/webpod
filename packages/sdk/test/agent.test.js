@@ -796,3 +796,46 @@ test("the pod goes on with the agent's next session after the agent is killed", 
   child.kill();
   rmSync(state, { recursive: true, force: true });
 });
+
+test("fs-watched: the agent's answer that nothing watches holds for a second, the page's changes still sent; an older agent's does not count", async () => {
+  for (const features of ["rejoin fs-replay fs-watched", "rejoin fs-replay"]) {
+    const a = fakeAgent(features);
+    a.push(a.hello("00000000000000a1"));
+    const backend = await createAgentBackend({ transport: a.transport, onLog: () => {} });
+    const result = (req, message) => {
+      const m = new TextEncoder().encode(message);
+      const b = new Uint8Array(13 + m.length);
+      const v = new DataView(b.buffer);
+      v.setUint8(0, 0x8c);
+      v.setUint32(1, req, true);
+      v.setInt32(5, 0, true);
+      v.setUint32(9, m.length, true);
+      b.set(m, 13);
+      return a.frame(b);
+    };
+    const replays = () => a.sent.filter((b) => b[0] === 0x10);
+    const answer = async (n, message) => {
+      await a.until(() => replays().length === n);
+      a.push(result(a.u32(replays()[n - 1], 1), message));
+    };
+    const known = features.includes("fs-watched");
+    const first = backend.notifyChanges([{ type: "create", path: "/workspace/a" }]);
+    await answer(1, "unwatched");
+    assert.equal(await first, true);
+    assert.equal(backend.unwatched(), known, features);
+    // Sent all the same: a watcher that started since gets it.
+    const second = backend.notifyChanges([{ type: "create", path: "/workspace/b" }]);
+    await answer(2, "");
+    assert.equal(await second, true);
+    assert.equal(backend.unwatched(), false, "an ordinary answer: something watches");
+    if (known) {
+      const third = backend.notifyChanges([{ type: "create", path: "/workspace/c" }]);
+      await answer(3, "unwatched");
+      await third;
+      assert.equal(backend.unwatched(), true);
+      await new Promise((r) => setTimeout(r, 1100));
+      assert.equal(backend.unwatched(), false, "a second later: unknown again");
+    }
+    await backend.dispose();
+  }
+});

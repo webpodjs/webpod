@@ -116,6 +116,12 @@ export interface AgentBackend extends PodBackend {
    * to an older agent.
    */
   notifyChanges(changes: FsEvent[]): Promise<boolean>;
+  /**
+   * The agent's last answer to a replay, less than a second ago, said that nothing in the guest watches the workspace's
+   * file system with inotify (agents with `fs-watched`): a recursive mkdir then makes its levels at once. Unknown (an
+   * older agent, no answer yet) is false.
+   */
+  unwatched?(): boolean;
   /** Every guest file system to disk (`sync`; agents with `fs-sync`, else nothing). */
   sync(): Promise<void>;
   /** sync + FIFREEZE of each mount point; the agent thaws by itself after `timeoutMs`. */
@@ -133,6 +139,12 @@ export interface AgentBackend extends PodBackend {
   /** kill(2) in the guest with user `uid`'s permission (agents with `kill`): 0 or the errno; else null. */
   readonly killPid: ((pid: number, signal: number, uid: number) => Promise<number>) | null;
 }
+
+/**
+ * How long the agent's answer that nothing in the guest watches the workspace's file system holds (fs-watched), for
+ * the page's recursive mkdirs; the next replay's answer replaces it.
+ */
+const UNWATCHED_MS = 1000;
 
 /** The bytes of FsReplay / FsNotify parts: well within a frame (MAX_FRAME), a few round trips for a big batch. */
 const REPLAY_PART_BYTES = 256 * 1024;
@@ -367,7 +379,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const procs = new Map<number, AgentProcess>();
   const fsRequests = new Map<number, Deferred<FsReply>>();
   const caRequests = new Map<number, { installed: Deferred<CaInstallResult>; settled: Deferred<string[]> }>();
-  const opRequests = new Map<number, Deferred<void>>();
+  const opRequests = new Map<number, Deferred<string>>();
   const listenRequests = new Map<number, Deferred<{ req: number; port: number } | { errno: number }>>();
   const connectRequests = new Map<number, Deferred<{ port: number } | { errno: number }>>();
   const killRequests = new Map<number, Deferred<number>>();
@@ -689,7 +701,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     if (msg.type === "result") {
       const pending = opRequests.get(msg.req);
       opRequests.delete(msg.req);
-      if (msg.errno === 0) pending?.resolve();
+      if (msg.errno === 0) pending?.resolve(msg.message);
       else pending?.reject(errnoError(msg.errno, msg.message || `errno ${msg.errno}`));
       return;
     }
@@ -890,10 +902,14 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
   const replayAcks = /(^|\s)fs-replay(\s|$)/.test(agent);
-  // Freeze/Thaw/Reseed/Mount answer quickly; an agent that does not know the message never does.
-  const op = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<void> => {
+  const watchedAnswers = /(^|\s)fs-watched(\s|$)/.test(agent);
+  // Until when nothing in the guest watches the workspace's file system, by the agent's last answer (fs-watched).
+  let unwatchedUntil = 0;
+  // Freeze/Thaw/Reseed/Mount answer quickly; an agent that does not know the message never does. Resolves to the
+  // answer's message.
+  const request = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<string> => {
     const req = nextReq++;
-    const pending = new Deferred<void>();
+    const pending = new Deferred<string>();
     opRequests.set(req, pending);
     const cancel = visibleTimeout(timeoutMs, (hidden, busy) => {
       if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)${hiddenNote(hidden, busy)}`));
@@ -905,12 +921,13 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     });
     return pending.promise;
   };
+  const op = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<void> => request(build, timeoutMs).then(() => {});
   // A part of the page's changes whose replay the agent's restart cut off goes to its next session: a replay can be
-  // done again, and settle() waits for it.
-  const replay = async (changes: FsEventMsg[]): Promise<void> => {
+  // done again, and settle() waits for it. Resolves to the agent's answer ("unwatched": nothing watches).
+  const replay = async (changes: FsEventMsg[]): Promise<string> => {
     for (;;) {
       try {
-        return await op((req) => ({ type: "fsReplay", req, changes }), 600000);
+        return await request((req) => ({ type: "fsReplay", req, changes }), 600000);
       } catch (e) {
         if (!(e instanceof WebPodError && e.code === "AGENT_RESTARTED" && closed === undefined)) throw e;
       }
@@ -1082,8 +1099,14 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       const parts = replayParts(changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })));
       if (!replayAcks) return parts.reduce((p, part) => p.then(() => send({ type: "fsNotify", changes: part })), Promise.resolve()).then(() => false);
       // Each answered once its part is replayed: behind a backlog of earlier ones, so no 30 s limit.
-      return parts.reduce((p, part) => p.then(() => replay(part)), Promise.resolve()).then(() => true);
+      return parts
+        .reduce((p, part) => p.then(async (none) => (await replay(part)) === "unwatched" && none), Promise.resolve(true))
+        .then((none) => {
+          unwatchedUntil = watchedAnswers && none ? performance.now() + UNWATCHED_MS : 0;
+          return true;
+        });
     },
+    unwatched: () => unwatchedUntil > performance.now(),
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
       const id = nextId++;
