@@ -64,7 +64,7 @@ await bootPod({
 });
 ```
 
-Files are content-addressed through the manifest: cache them forever and publish a new image under a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) go next to the image in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img` as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the engine build: make them again with each new engine, and pass their URL with the image's (`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`). Variants of another guest RAM go next to it (`boot-384m/`, `webpod-build snapshot --ram 384`): pass them all (`boot: [".../boot/", ".../boot-384m/"]`) and the SDK takes the one of `memory`, else on a phone or tablet the one of the least memory. An image whose `build.json` has `shares` (`node-fast`: `["webpod-home", "webpod-tmp"]`, host processes' `$HOME` and `/tmp`) took its boot snapshot with those 9P devices: give them to its FS Worker (`init.shares`; `bootPod` does it), or the snapshot does not resume (the SDK says so in the log) and the pod boots cold.
+Files are content-addressed through the manifest: cache them forever and publish a new image under a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) go next to the image in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img` as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the engine build: make them again with each new engine, and pass their URL with the image's (`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`). Variants of another guest RAM go next to it (`boot-384m/`: `webpod-build snapshot --ram 384` writes `boot/`, which is then moved there, as webpod-images' `build.sh` does for an image's `boot-variants`): pass them all (`boot: [".../boot/", ".../boot-384m/"]`) and the SDK takes the one of `memory`, else on a phone or tablet the one of the least memory. An image whose `build.json` has `shares` (`node-fast`: `["webpod-home", "webpod-tmp"]`, host processes' `$HOME` and `/tmp`) took its boot snapshot with those 9P devices: give them to its FS Worker (`init.shares`; `bootPod` does it), or the snapshot does not resume (the SDK says so in the log) and the pod boots cold.
 
 ## Release assets
 
@@ -81,8 +81,9 @@ Each release carries everything prebuilt, made for each other, in two GitHub rel
 | `images.json`, `SHA256SUMS` | webpod-images | the index (the engine build, the images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
 
 ```sh
-v=0.3.2; base=https://github.com/webpodjs/webpod/releases/download/v$v
-images=$base   # up to 0.3.2; later releases: https://github.com/webpodjs/webpod-images/releases/download/v$v
+v=X.Y.Z   # a release's version: https://github.com/webpodjs/webpod/releases
+base=https://github.com/webpodjs/webpod/releases/download/v$v
+images=https://github.com/webpodjs/webpod-images/releases/download/v$v   # up to 0.3.2: images=$base
 curl -LO "$base/webpod-engine-qemu-wasm-$v.tar.zst" && curl -L "$base/SHA256SUMS" | sha256sum --ignore-missing -c
 curl -LO "$images/webpod-image-node-$v.tar.zst" && curl -L "$images/SHA256SUMS" | sha256sum --ignore-missing -c
 mkdir -p webpod/engine webpod/images/node

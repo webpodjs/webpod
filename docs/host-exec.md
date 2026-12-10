@@ -65,7 +65,7 @@ export default {
     engine: "./webpod/engine",
     images: { "node-fast": "./webpod/images/node-fast" },
     // npm's tree; the Worker is the installed @webpodjs/host-exec's (or dir: its dist/)
-    hostExec: { tree: "./webpod/webpod-npm-tree-0.3.2.bin" },
+    hostExec: { tree: "./webpod/webpod-npm-tree-X.Y.Z.bin" },
     // vite build: where dist-exec/ will be hosted (another site than the app's), and the app's origins
     // executionOrigin: { url: "https://exec.example-sandbox.net/", hosts: ["https://app.example.com"] },
   })],

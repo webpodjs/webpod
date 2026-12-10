@@ -24,7 +24,7 @@
 
 ## 启动
 
-- **`waitFor: "workspace"`** 是新增的（`docs/guide.zh-CN.md` 的“guest 就绪之前”），不使用它时没有任何变化。类型为此有两处放宽：
+- **`waitFor: "workspace"`** 是新增的（`docs/guide.zh-CN.md` 的“客户机就绪之前”），不使用它时没有任何变化。类型为此有两处放宽：
   - `HostExecStatus.node` 可能为 `"starting"`，但仅在使用它时出现。由 TypeScript 检查穷尽性的、针对 `node` 的 `switch` 需要加上这一分支。
   - `pod.ready` 新增了 `workspace`。
 - **自定义的 net Worker**（使用其他脚本的 `netWorker(url)`）：SDK 发送 `start` 的时间可能晚于启动开始时。0.5 的 net Worker 在收到第一条这类消息时才获取其 wasm，而不是在加载时获取。

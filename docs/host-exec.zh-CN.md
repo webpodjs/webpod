@@ -65,7 +65,7 @@ export default {
     engine: "./webpod/engine",
     images: { "node-fast": "./webpod/images/node-fast" },
     // npm's tree; the Worker is the installed @webpodjs/host-exec's (or dir: its dist/)
-    hostExec: { tree: "./webpod/webpod-npm-tree-0.3.2.bin" },
+    hostExec: { tree: "./webpod/webpod-npm-tree-X.Y.Z.bin" },
     // vite build: where dist-exec/ will be hosted (another site than the app's), and the app's origins
     // executionOrigin: { url: "https://exec.example-sandbox.net/", hosts: ["https://app.example.com"] },
   })],
@@ -171,7 +171,7 @@ const server = pod.spawn("node", ["/opt/webcode/out/server-main.js"]);
 
 ### 客户机就绪之前
 
-使用 `Pod.boot({ waitFor: "host" })`（`docs/guide.zh-CN.md` 的“guest 就绪之前”）时，宿主进程可以在客户机启动完成之前就开始运行：`Pod.boot` 返回时 `status.node` 已经是 `"on"`，`pod.spawn` 的 `node`、`npm` 和 `npx` 立即在宿主上运行，可以使用工作区、宿主共享、net Worker 和端口。使用 `waitFor: "workspace"` 时，它们晚一个阶段才可用：在 `pod.ready.host` 之前 `status.node` 为 `"starting"`，在此期间调用的 `pod.spawn` 会在宿主阶段完成后才开始运行。在客户机就绪之前：
+使用 `Pod.boot({ waitFor: "host" })`（`docs/guide.zh-CN.md` 的“客户机就绪之前”）时，宿主进程可以在客户机启动完成之前就开始运行：`Pod.boot` 返回时 `status.node` 已经是 `"on"`，`pod.spawn` 的 `node`、`npm` 和 `npx` 立即在宿主上运行，可以使用工作区、宿主共享、net Worker 和端口。使用 `waitFor: "workspace"` 时，它们晚一个阶段才可用：在 `pod.ready.host` 之前 `status.node` 为 `"starting"`，在此期间调用的 `pod.spawn` 会在宿主阶段完成后才开始运行。在客户机就绪之前：
 
 - 它们在客户机中运行的子进程（shell 脚本、`git`、原生程序），以及回退到客户机的进程，会等待客户机就绪后在其中运行；
 - 它们只按内置规则决定 node 子进程的去向：回退表（镜像的 `/etc/webpod/host-exec.json`，以及 `$HOME` 中学到的那张）要等客户机就绪后才从客户机读取，并作用于此后启动的进程。镜像回退表本应送往客户机的子进程会先在宿主上启动，如果它做了宿主模式无法完成的事，会自行回退；
