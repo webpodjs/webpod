@@ -1,7 +1,9 @@
 //! The \`node\` shim (host mode): \`/usr/local/bin/node\` is this binary. It checks whether the
 //! process can run on the host; if so it hands itself to the
 //! agent (src/hostexec.rs) and waits, forwarding signals, then exits as the host process did. Anything
-//! else, or a Fallback from the host, runs the guest's node (\`execv\`, argv and env untouched).
+//! else, or a Fallback from the host, runs the guest's node (\`execve\`, argv untouched, the env with
+//! \`WEBPOD_GUEST_REASON\`: why it runs there, which a tool launcher says when the guest has no program
+//! of its own).
 
 use std::ffi::CString;
 use std::io::{self, Write};
@@ -373,8 +375,20 @@ fn exec_guest(argv: &[String], why: &str) -> ! {
     let args: Vec<CString> = argv.iter().map(|a| c(a)).collect();
     let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
     ptrs.push(std::ptr::null());
-    // SAFETY: path and ptrs are NUL-terminated and outlive the call.
-    unsafe { libc::execv(path.as_ptr(), ptrs.as_ptr()) };
+    let mut env: Vec<CString> = std::env::vars_os()
+        .filter(|(k, _)| k != "WEBPOD_GUEST_REASON")
+        .filter_map(|(k, v)| {
+            let mut kv = k.into_encoded_bytes();
+            kv.push(b'=');
+            kv.extend(v.into_encoded_bytes());
+            CString::new(kv).ok()
+        })
+        .collect();
+    env.push(c(&format!("WEBPOD_GUEST_REASON={why}")));
+    let mut envp: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).collect();
+    envp.push(std::ptr::null());
+    // SAFETY: path, ptrs and envp are NUL-terminated and outlive the call.
+    unsafe { libc::execve(path.as_ptr(), ptrs.as_ptr(), envp.as_ptr()) };
     eprintln!("webpod: cannot run {node}: {}", io::Error::last_os_error());
     std::process::exit(127);
 }
