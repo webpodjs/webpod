@@ -29,7 +29,7 @@
   - `pod.ready` 新增了 `workspace`。
 - **自定义的 net Worker**（使用其他脚本的 `netWorker(url)`）：SDK 发送 `start` 的时间可能晚于启动开始时。0.5 的 net Worker 在收到第一条这类消息时才获取其 wasm，而不是在加载时获取。
 - **pod 之后的启动也会从镜像的启动快照恢复**，使用 pod 自己的数据盘，而不再冷启动：0.5 的快照在挂载数据盘之前拍摄。pod 在 0.5 上的第一次启动仍是冷启动（使用已缓存的镜像），并在后台获取新快照；之后的启动都会从快照恢复。它们要求数据盘与快照的大小相同：`dataSize` 不是 2 GiB（`bootPod` 的默认值，即 `webpod-build snapshot` 的 `--data`）时，pod 冷启动（首次启动也是如此），日志会说明原因。请将 0.5 的 SDK 与 0.5 的引擎一起使用：旧版 SDK 不会发送其 initramfs 等待的 go，因此每次启动都会多花 3 秒，之后的启动也仍是冷启动。
-- **首次启动的客户机在其 RAM 全部到达之前就开始运行**（0.5 的引擎、FS Worker 和镜像）：RAM 在它运行时陆续到达。如果在其余部分到达之前网络中断 30 s，客户机的引擎会以说明原因的错误结束（`guest RAM: ...`，Pod 的客户机失败）；而 0.4 会先导入整个快照，导入失败时冷启动。RAM 全部到达之后（`pod.backend.timeline` 中的 `ram loaded`），它就不再依赖网络。
+- **首次启动的客户机在其 RAM 全部到达之前就开始运行**（0.5 的引擎、FS Worker 和镜像）：RAM 在它运行时陆续到达。如果在其余部分到达之前网络中断 30 s，该引擎会以说明原因的错误结束（`guest RAM: ...`）。客户机尚未就绪时（`pod.backend.timeline` 中的 `guest ready`，紧接着就是 `pod.ready.guest`），Pod 随后会冷启动，与 0.4 导入整个快照失败时相同：警告和时间线会说明原因（`boot snapshot not resumed (... guest RAM: ...), cold boot`），`pod.backend.bootedFrom` 为 `"cold"`。客户机已经就绪时，Pod 的客户机则以该错误失败，而 0.4 在恢复之前就已拿到全部 RAM。RAM 全部到达之后（时间线中的 `ram loaded`），它就不再依赖网络。
 
 ## 执行源
 
