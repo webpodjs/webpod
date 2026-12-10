@@ -102,7 +102,7 @@ const pod = await Pod.boot({
         manifestUrl: "../images/node-fast/root.erofs.wpim",
         dataSize: 2 ** 31, // bootPod's, as the boot snapshot's
         workspace: { localPaths: [] },
-        shares: ["webpod-home", "webpod-tmp"],
+        shares: ["webpod-home", "webpod-tmp", "webpod-trees"], // 即其 build.json 中的值，FS Worker 也会自行补上
       },
     },
     net: { url: "../net-worker/worker.js" },
