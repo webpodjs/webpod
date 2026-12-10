@@ -1726,6 +1726,9 @@ struct LazyRam {
     url: String,
     pack_url: Option<String>,
     pack: Option<PackedFetcher<HttpRangeFetcher>>,
+    /// The stored bytes of the pack's hot set (`boot.json`'s `ram.hot.packedBytes`): what a resume touches first,
+    /// at the head of the pack's data.
+    hot_bytes: u64,
 }
 
 type Unpersisted = Rc<RefCell<Vec<(crate::image::Hash, Rc<[u8]>)>>>;
@@ -2057,16 +2060,21 @@ impl SnapshotStore {
     /// tasks in between (call it once the pod has resumed). Anything that reads RAM chunks from
     /// the store stores them first anyway. `gate`: called before each few, the promise it returns
     /// awaited (the FS Worker waits for its devices to be quiet: an npm install's 9P requests
-    /// first).
+    /// first). `limit`: at most that many, the first ones kept (a lazy load's hot set first).
+    /// Resolves to how many it stored.
     #[wasm_bindgen(js_name = persistRam)]
-    pub fn persist_ram(&self, gate: Option<Function>) -> Promise {
+    pub fn persist_ram(&self, gate: Option<Function>, limit: Option<u32>) -> Promise {
         let (snaps, fifo, pending) = (
             self.snaps.clone(),
             self.fifo.clone(),
             self.unpersisted.clone(),
         );
         future_to_promise(async move {
+            let mut stored = 0u32;
             loop {
+                if limit.is_some_and(|l| stored >= l) {
+                    return Ok(JsValue::from(stored));
+                }
                 if let Some(g) = &gate
                     && !pending.borrow().is_empty()
                     && let Ok(p) = g.call0(&JsValue::NULL)
@@ -2080,12 +2088,14 @@ impl SnapshotStore {
                     let _t = fifo.ticket().await;
                     let batch: Vec<_> = {
                         let mut p = pending.borrow_mut();
-                        let n = p.len().min(4);
+                        let left = limit.map_or(4, |l| (l - stored) as usize);
+                        let n = p.len().min(4).min(left);
                         p.drain(..n).collect()
                     };
                     if batch.is_empty() {
-                        return Ok(JsValue::UNDEFINED);
+                        return Ok(JsValue::from(stored));
                     }
+                    stored += batch.len() as u32;
                     let mut s = snaps
                         .borrow_mut()
                         .take()
@@ -2377,6 +2387,9 @@ impl SnapshotStore {
             let hot = json_str(&hdr, &["ram", "hot", "chunks"])
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(0.0);
+            let hot_bytes = json_str(&hdr, &["ram", "hot", "packedBytes"])
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0) as u64;
             let defer = lazy && !background && hot > 0.0 && packed.is_some();
             *lazy_ram.borrow_mut() = None;
             let mut known = HashMap::new();
@@ -2542,6 +2555,7 @@ impl SnapshotStore {
                         url: url.clone(),
                         pack_url: packed.clone(),
                         pack: None,
+                        hot_bytes,
                     });
                 }
             }
@@ -2577,19 +2591,20 @@ impl SnapshotStore {
     /// `zero`: the zero chunks (the guest's memory is zero there already); `local`: the first index of each distinct
     /// chunk the store has (`lazyRamRead`); `order`: the first index of each of the others, in the pack's order (what a
     /// resume touches first), stored at `offsets` in the pack (`url`), `lens` bytes (`lazyRamDecode` takes any run of
-    /// them back to back); `copies`: `[first, Uint32Array]` pairs, the other indices of a chunk that repeats. Loads the
+    /// them back to back); `copies`: `[first, Uint32Array]` pairs, the other indices of a chunk that repeats; `hotEnd`:
+    /// where the pack's hot set ends (the chunks at offsets below it are what a resume touches first). Loads the
     /// pack's index.
     #[wasm_bindgen(js_name = lazyRamPlan)]
     pub fn lazy_ram_plan(&self, name: String) -> Promise {
         let lazy = self.lazy.clone();
         with_snaps!(self, |s| async {
-            let (m, pack_url) = {
+            let (m, pack_url, hot_bytes) = {
                 let l = lazy.borrow();
                 let l = l
                     .as_ref()
                     .filter(|l| l.name == name)
                     .ok_or_else(|| JsValue::from_str(&format!("no lazy RAM for {name}")))?;
-                (l.manifest.clone(), l.pack_url.clone())
+                (l.manifest.clone(), l.pack_url.clone(), l.hot_bytes)
             };
             let pack_url = pack_url.ok_or_else(|| JsValue::from_str("lazy RAM without a pack"))?;
             let missing = crate::snapshot::missing_chunks(&m, s.store())
@@ -2642,6 +2657,9 @@ impl SnapshotStore {
                 &js_sys::Float64Array::from(&offsets[..]),
             );
             let _ = Reflect::set(&o, &"lens".into(), &js_sys::Uint32Array::from(&lens[..]));
+            // (the hot set's end in the pack: its data starts after the index)
+            let hot_end = crate::image::pack_index_len(m.chunk_count()) as u64 + hot_bytes;
+            let _ = Reflect::set(&o, &"hotEnd".into(), &JsValue::from(hot_end as f64));
             let c = Array::new();
             for (f, others) in &copies {
                 let pair = Array::new();

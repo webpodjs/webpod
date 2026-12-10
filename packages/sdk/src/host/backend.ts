@@ -718,8 +718,14 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       const bootFs = fs;
       // Complete in the pod's store already (a later boot): no import, which would read its whole RAM back before the
       // devices attach; prefetch-memory reads it while they do.
-      const inStore = !fs.dataFresh && (await bootSnapshotReady(bootFs, published.key));
-      if (ownDisk && !inStore) {
+      const stored = fs.dataFresh ? null : await bootSnapshotReady(bootFs, published.key);
+      const inStore = stored === "complete";
+      // Its hot set in the store but not all of its RAM (a first boot's page gone as the RAM came in): a later boot
+      // resumes it all the same, the rest of the RAM coming in as the guest runs, as a first boot's does (from the
+      // network, which the guest then depends on until all of it is in). An import that fails (boot.json's manifests
+      // or the device state not fetched) boots cold, as without it.
+      const hot = ownDisk && stored === "hot";
+      if (ownDisk && !inStore && !hot) {
         // A later boot resumes the snapshot only from the pod's store: its import would download it all (28 MB for
         // node-fast, about 25 s at 10 Mbit/s) where a cold boot reads the image the pod has cached (about 6 s). It
         // boots cold, and fetches the snapshot for the next boot.
@@ -731,6 +737,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
         const imported = (async () => {
           if (inStore) mark("boot snapshot in the store");
           else {
+            if (hot) mark("boot snapshot's hot set in the store");
             // An engine that runs a resumed guest as its RAM comes in: the RAM left for then (an image whose pack has
             // what a resume touches first; restore-memory's lazyOffset).
             const lazy = (await prepared?.catch(() => undefined))?.manifest.features?.includes("lazy-ram") === true;
@@ -1087,12 +1094,15 @@ const noPageChanges = () => {};
 /** How long a boot waits for the FS Worker's boot-snapshot-ready (an older one does not answer it): then it imports. */
 const BOOT_READY_MS = 2000;
 
-/** Whether the boot snapshot of `key` is complete in the FS Worker's store (it said so after an import of it). */
-async function bootSnapshotReady(fs: FsWorkerAttachment, key: string): Promise<boolean> {
+/**
+ * How much of the boot snapshot of `key` the FS Worker's store has: all of it (`complete`: it said so after an import of
+ * it), its hot set (`hot`: a page gone as its RAM came in), or neither (null).
+ */
+async function bootSnapshotReady(fs: FsWorkerAttachment, key: string): Promise<"complete" | "hot" | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), BOOT_READY_MS)));
+  const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), BOOT_READY_MS)));
   try {
-    const asked = fs.worker.request({ type: "boot-snapshot-ready", name: BOOT_SNAPSHOT, key }, (m) => m.type === "boot-snapshot-ready").then((m) => m.ready === true, () => false);
+    const asked = fs.worker.request({ type: "boot-snapshot-ready", name: BOOT_SNAPSHOT, key }, (m) => m.type === "boot-snapshot-ready").then((m) => (m.ready === true ? "complete" : m.hot === true ? "hot" : null), () => null);
     return await Promise.race([asked, late]);
   } finally {
     clearTimeout(timer);

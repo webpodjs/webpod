@@ -186,14 +186,14 @@ const QUIET_MAX_MS = 10000;
  */
 const IDLE_GC_MS = 30000;
 let gcLitter = null;
-/** Resolves once no device had a request for QUIET_MS, or after QUIET_MAX_MS. */
-function quiet() {
+/** Resolves once no device had a request for `ms` (QUIET_MS), or after `max` (QUIET_MAX_MS). */
+function quiet(ms = QUIET_MS, max = QUIET_MAX_MS) {
   const t0 = performance.now();
   return new Promise((resolve) => {
     const check = () => {
       const now = performance.now();
-      if (now - lastActive >= QUIET_MS || now - t0 >= QUIET_MAX_MS) resolve();
-      else setTimeout(check, QUIET_MS - (now - lastActive));
+      if (now - lastActive >= ms || now - t0 >= max) resolve();
+      else setTimeout(check, ms - (now - lastActive));
     };
     check();
   });
@@ -815,6 +815,7 @@ async function onInit(m) {
   // addressed: a later pod of the image downloads less), unless cache is false: then nothing to the origin's storage.
   ephemeral = m.ephemeral === true || (typeof m.ephemeral === "object" && m.ephemeral !== null) ? { maxBytes: Number(m.ephemeral?.maxBytes) || 0, cache: m.ephemeral?.cache !== false } : null;
   lazyPoison = m.lazyRamPoison === true;
+  lazyStoreMs = typeof m.lazyRamStoreMs === "number" ? m.lazyRamStoreMs : LAZY_STORE_MS;
   const dataBackend = ephemeral ? "memory" : (m.dataBackend ?? "auto");
   volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close()).catch(async (e) => {
     // Held after the wait for a page that is going: one that answers is open, one that does not is frozen.
@@ -1082,25 +1083,32 @@ async function memoryMismatches(name, meta) {
  * when an import starts and when a restore of the snapshot fails.
  */
 const BOOT_KEY_FILE = "boot-snapshot.key";
+/**
+ * The boot snapshot's hot set (what a resume touches first) stored in this pod's store while the rest of its RAM is not
+ * yet (a first boot's page gone as its RAM came in): the import's key, in webpod-pods/<pod>/boot-snapshot.hot. A later
+ * boot of the same key resumes the snapshot, the rest of the RAM coming in as a first boot's does (boot-snapshot-ready's
+ * `hot`). Cleared with the key.
+ */
+const BOOT_HOT_FILE = "boot-snapshot.hot";
 /** The key of the import in progress or done in this Worker, written once its snapshot is complete. */
 let bootKey = null;
 async function bootKeyDir() {
   const root = await navigator.storage.getDirectory();
   return (await root.getDirectoryHandle("webpod-pods", { create: true })).getDirectoryHandle(podId, { create: true });
 }
-async function readBootKey() {
+async function readBootKey(file = BOOT_KEY_FILE) {
   // (an ephemeral pod's snapshots are in memory: none complete from before)
   if (ephemeral) return null;
   try {
-    return await (await (await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE)).getFile()).text();
+    return await (await (await (await bootKeyDir()).getFileHandle(file)).getFile()).text();
   } catch {
     return null;
   }
 }
-async function writeBootKey(key) {
+async function writeBootKey(key, file = BOOT_KEY_FILE) {
   if (typeof key !== "string" || !podId || ephemeral) return;
   try {
-    const h = await (await bootKeyDir()).getFileHandle(BOOT_KEY_FILE, { create: true });
+    const h = await (await bootKeyDir()).getFileHandle(file, { create: true });
     if (typeof h.createWritable === "function") {
       const w = await h.createWritable();
       await w.write(key);
@@ -1122,10 +1130,12 @@ async function writeBootKey(key) {
 }
 async function clearBootKey() {
   if (ephemeral) return;
-  try {
-    await (await bootKeyDir()).removeEntry(BOOT_KEY_FILE);
-  } catch {
-    // none
+  for (const file of [BOOT_KEY_FILE, BOOT_HOT_FILE]) {
+    try {
+      await (await bootKeyDir()).removeEntry(file);
+    } catch {
+      // none
+    }
   }
 }
 /** Once the imported RAM is stored: the snapshot is complete. */
@@ -1186,9 +1196,23 @@ const LAZY_URGENT = 4;
 const LAZY_AHEAD = 256 * 1024;
 /** A lazy RAM that makes no progress this long fails (the engine then ends, saying so): as long as the engine waits. */
 const LAZY_STALL_MS = 30000;
+/** A lazy load still going after this long (a slow network: its writes wait for nothing) stores its chunks as they come. */
+const LAZY_STORE_MS = 5000;
+/** Chunks a lazy load's write-through stores per persistRam (then the marker of its hot set, if they make it). */
+const LAZY_STORE_BATCH = 32;
+/**
+ * The write-through's few chunks at a time go in the devices' gaps: once they had no request for LAZY_STORE_QUIET_MS, or
+ * after LAZY_STORE_QUIET_MAX_MS. Each few blocks this Worker for some ms of OPFS writes: stored from the load's 5 s on,
+ * not in the gaps nor after the hot set, a first boot's guest was up 1 s later at 10 Mbit/s.
+ */
+const LAZY_STORE_QUIET_MS = 200;
+const LAZY_STORE_QUIET_MAX_MS = 1000;
+const storeGate = () => quiet(LAZY_STORE_QUIET_MS, LAZY_STORE_QUIET_MAX_MS);
 /** init.lazyRamPoison (tests): the chunks not in yet hold this pattern, checked as each comes in (docs/design/snapshot.md). */
 const LAZY_POISON = 0x9b5a3c71;
 let lazyPoison = false;
+/** LAZY_STORE_MS, or init.lazyRamStoreMs (tests). */
+let lazyStoreMs = LAZY_STORE_MS;
 /** The boot snapshot's RAM coming in for a lazy restore (startLazyRam), until all of it is in. */
 let lazyRam = null;
 
@@ -1252,21 +1276,58 @@ const concatBytes = (pieces, n) => {
  */
 function startLazyRam(name) {
   stopLazyRam();
-  const lr = { name, t0: performance.now(), ctl: new AbortController(), kept: new Map(), target: null, kick: null, error: null };
+  const lr = { name, t0: performance.now(), ctl: new AbortController(), kept: new Map(), target: null, kick: null, error: null, decoded: 0, persisted: 0 };
   lr.planned = snapshots.lazyRamPlan(name);
   lr.done = lr.planned.then((plan) => loadLazyRam(lr, plan));
   lr.done.catch((e) => {
     lr.error = e;
     lr.ctl.abort();
   });
+  // A load still going after LAZY_STORE_MS (a slow network) stores its chunks as they come in from then on, once its hot
+  // set is in (before, the guest's resume needs this Worker).
+  if (!ephemeral) lr.storeTimer = setTimeout(() => ((lr.through = true), lr.hotAt !== undefined && storeLazyRam(lr)), lazyStoreMs);
   lazyRam = lr;
   return lr;
 }
 
 /** Stops a lazy RAM load that no restore takes (a full restore instead, another import). */
 function stopLazyRam() {
+  clearTimeout(lazyRam?.storeTimer);
   lazyRam?.ctl.abort();
   lazyRam = null;
+}
+
+/**
+ * A lazy load's write-through: the chunks in so far stored, LAZY_STORE_BATCH at a time with the Worker's other tasks in
+ * between, until none is left (one that comes in meanwhile asks again). A page gone before all of the RAM is in then
+ * leaves what came in to the next boot, and its hot set (markHot).
+ */
+async function storeLazyRam(lr) {
+  if (lr.storing) return void (lr.again = true);
+  lr.storing = true;
+  try {
+    for (;;) {
+      lr.again = false;
+      const n = Number(await snapshots.persistRam(storeGate, LAZY_STORE_BATCH)) || 0;
+      lr.persisted += n;
+      await markHot(lr);
+      if (n < LAZY_STORE_BATCH && !lr.again) return;
+    }
+  } catch (e) {
+    log("warn", `persist RAM: ${e?.message ?? e}`);
+  } finally {
+    lr.storing = false;
+  }
+}
+
+/**
+ * Once a lazy load's hot set is stored (all of its chunks in, and as many stored as came in up to its last), the marker
+ * of it with the import's key (BOOT_HOT_FILE): the next boot resumes the snapshot even if the rest is not stored.
+ */
+function markHot(lr) {
+  if (lr.hotMarked || lr.hotAt === undefined || lr.persisted < lr.hotAt || bootKey === null) return;
+  lr.hotMarked = true;
+  return writeBootKey(bootKey, BOOT_HOT_FILE);
 }
 
 /**
@@ -1287,13 +1348,25 @@ async function loadLazyRam(lr, plan) {
   const state = new Uint8Array(n); // 0: not asked for, 1: asked for, 2: in
   let left = n, next = 0, background = 0, urgentNow = 0, urgent = 0, rate = 0, progress = performance.now();
   const inflight = new Set();
+  // The hot set's chunks still to come (the pack's head, below plan.hotEnd); none: it is all in the store already.
+  const hotEnd = plan.hotEnd ?? 0;
+  let hotLeft = 0;
+  for (let k = 0; k < n; k++) if (plan.offsets[k] < hotEnd) hotLeft++;
+  if (hotLeft === 0) {
+    lr.hotAt = 0;
+    await markHot(lr);
+  }
   const got = (k, bytes, offset) => {
     if (state[k] === 2) return;
     const [data] = snapshots.lazyRamDecode(lr.name, offset, bytes, Uint32Array.of(plan.order[k]));
     state[k] = 2;
     left--;
+    // (decoded chunks are stored in the order they came in: the hot set once that many are)
+    lr.decoded++;
+    if (plan.offsets[k] < hotEnd && --hotLeft === 0) lr.hotAt = lr.decoded;
     if (lr.target) lr.target.put(plan.order[k], data);
     else lr.kept.set(plan.order[k], data);
+    if (lr.through && lr.hotAt !== undefined) void storeLazyRam(lr);
   };
   // The chunks not asked for yet from position `from` on, back to back in the pack, up to `max` bytes.
   const run = (from, max) => {
@@ -1423,9 +1496,16 @@ async function restoreMemoryLazy(m) {
       lazyRamMissing = false;
       snapshots.lazyRamDone(m.name);
       if (missing > 0) post({ type: "ram-loaded", name: m.name, ms: Math.round(performance.now() - lr.t0), waits: Atomics.load(lz, LZ.waits), waitMs: Atomics.load(lz, LZ.waitMs), ...r, ...(lazyPoison ? { poisonViolations: violations } : {}) });
-      // (as a full restore's: stored once the pod is quiet, then its pack)
+      clearTimeout(lr.storeTimer);
+      // (as a full restore's: stored once the pod is quiet, then its pack; a load done before its write-through, a fast
+      // network's: its hot set first in the devices' gaps, then its marker: at once, the guest was up 0.4 s later
+      // unthrottled; once quiet, it was not stored within 5 s of the guest being up)
       if (ephemeral) snapshots.discardUnpersisted();
-      else snapshots.persistRam(quiet).then(bootKeyAfterPersist).then(() => snapshots.packRam(quiet)).catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`));
+      else {
+        const hot = lr.hotMarked || lr.hotAt === undefined ? 0 : Math.max(0, lr.hotAt - lr.persisted);
+        (hot > 0 ? snapshots.persistRam(storeGate, hot).then((n) => ((lr.persisted += Number(n) || 0), markHot(lr))) : Promise.resolve())
+          .then(() => snapshots.persistRam(quiet)).then(bootKeyAfterPersist).then(() => snapshots.packRam(quiet)).catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`));
+      }
     },
     (e) => {
       if (lazyRam === lr) lazyRam = null;
@@ -1760,6 +1840,7 @@ async function stop(quick, settled = () => {}) {
   // A RAM not all in (a lazy restore still loading, or one whose load failed): what came in is stored, but the boot
   // snapshot is not complete in the store.
   const ramIncomplete = lazyRamMissing;
+  const lr = lazyRam;
   stopLazyRam();
   // The ring waits have no timeout: wake the pumps now, and settle every wait before the host
   // terminates this Worker.
@@ -1787,7 +1868,8 @@ async function stop(quick, settled = () => {}) {
       cut();
       return new Promise(() => {});
     };
-    const persisted = snapshots.persistRam(gate).then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
+    // (a RAM not all in: its hot set marked once stored, for the next boot to resume)
+    const persisted = snapshots.persistRam(gate).then(ramIncomplete ? (n) => lr && ((lr.persisted += Number(n) || 0), markHot(lr)) : bootKeyAfterPersist, () => {});
     if (!(await Promise.race([persisted.then(() => true), wanted.then(() => false)]))) {
       snapshots.discardUnpersisted();
       log("info", "boot snapshot: its RAM not all stored at stop (another boot of the pod waits for its storage): that boot is cold");
@@ -1924,10 +2006,13 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "boot-snapshot", ...r });
       }
       case "boot-snapshot-ready": {
-        // The boot snapshot of this key is complete in the store: the host may restore it without importing it.
-        const ready = !!snapshots && typeof m.key === "string" && (await readBootKey()) === m.key && (await snapshots.list()).some((s) => s.name === m.name);
+        // The boot snapshot of this key is complete in the store: the host may restore it without importing it. `hot`:
+        // its hot set is (its RAM not all): the host may resume it, the rest of the RAM coming in as it runs.
+        const has = !!snapshots && typeof m.key === "string" && (await snapshots.list()).some((s) => s.name === m.name);
+        const ready = has && (await readBootKey()) === m.key;
+        const hot = has && !ready && (await readBootKey(BOOT_HOT_FILE)) === m.key;
         if (ready) bootKey = m.key;
-        return post({ type: "boot-snapshot-ready", ready });
+        return post({ type: "boot-snapshot-ready", ready, hot });
       }
       case "snapshots":
         return post({ type: "snapshots", list: snapshots ? await snapshots.list() : [] });

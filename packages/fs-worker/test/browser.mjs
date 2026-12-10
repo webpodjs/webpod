@@ -76,13 +76,14 @@ if (process.env.STOP_BOOT_DIR) execFileSync("cp", ["-r", process.env.STOP_BOOT_D
 else makeBoot(join(fixture, "boot-stop"), 2);
 // A boot snapshot for a lazy RAM restore (boot.json's ram.hot): 4 MiB of RAM in 64 chunks of 64 KiB, some zero, one
 // repeated. lazy-slow/ serves its RAM pack's ranges after LAZY_DELAY_MS, lazy-fail/ fails them (all but its index).
-{
-  const lazy = join(fixture, "lazy");
+// lazy2/ (lazy2-slow/) is another such snapshot, its chunks none of lazy/'s (the origin's store has those).
+for (const [name, seed] of [["lazy", 0x9e3779b9], ["lazy2", 0x7f4a7c15]]) {
+  const lazy = join(fixture, name);
   mkdirSync(lazy);
   const ram = Buffer.alloc(4 << 20);
   const cs = 65536;
   // (xorshift32: bytes that do not deflate, so that the pack takes several requests)
-  let x = 0x9e3779b9;
+  let x = seed;
   const rnd = () => ((x ^= x << 13), (x ^= x >>> 17), (x ^= x << 5), x >>> 24);
   for (let i = 0; i < 32 * cs; i++) ram[i] = rnd();
   for (let i = 40 * cs; i < 48 * cs; i++) ram[i] = text[i % text.length];
@@ -104,8 +105,8 @@ else makeBoot(join(fixture, "boot-stop"), 2);
   writeFileSync(join(lazy, "devstate.bin"), devstate);
   hdr.devstate = { file: "devstate.bin", sha256: createHash("sha256").update(devstate).digest("hex"), size: devstate.length };
   writeFileSync(join(lazy, "boot.json"), JSON.stringify(hdr));
-  symlinkSync(lazy, join(fixture, "lazy-slow"));
-  symlinkSync(lazy, join(fixture, "lazy-fail"));
+  symlinkSync(lazy, join(fixture, `${name}-slow`));
+  symlinkSync(lazy, join(fixture, `${name}-fail`));
 }
 const lazyDelay = Number(process.env.LAZY_DELAY_MS ?? 1000);
 // An image that declares host shares (build.json's "shares", as webpod-images' node-fast): shares/ is the fixture's
@@ -139,7 +140,7 @@ const server = createServer(async (req, res) => {
   const headers = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "accept-ranges": "bytes" };
   // (the body late, not the headers: the browser's cache holds a URL's other requests until a response's headers)
   let late = false;
-  if (/^\/fixture\/lazy-(slow|fail)\/ram\.img\.wpz$/.test(url) && !/^bytes=0-/.test(req.headers.range ?? "")) {
+  if (/^\/fixture\/lazy2?-(slow|fail)\/ram\.img\.wpz$/.test(url) && !/^bytes=0-/.test(req.headers.range ?? "")) {
     if (url.startsWith("/fixture/lazy-fail/")) return res.writeHead(500, headers).end();
     late = true;
   }
