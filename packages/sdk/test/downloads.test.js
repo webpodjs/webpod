@@ -1,5 +1,6 @@
 // Waits on downloads: the FS Worker's download messages keep a boot snapshot's import (a DeviceWorker request
-// with downloadStallMs) and the agent's hello open while they make progress; they fail once they make none.
+// with downloadStallMs; the engine's too, which it waits behind) and the agent's hello open while they make progress;
+// they fail once they make none.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DeviceWorker, createAgentBackend } from "../dist/index.js";
@@ -62,6 +63,21 @@ test("DeviceWorker: a download request waits while the Worker's downloads make p
   fake.onmessage({ data: { type: "boot-snapshot", fetchedBytes: 1 } });
   assert.equal((await ok).fetchedBytes, 1);
   await assert.rejects(dw.request({ type: "ping" }, (m) => m.type === "pong"), /no reply to ping$/);
+});
+
+test("DeviceWorker: a download request waits on while other downloads it waits behind make progress (the engine's)", async () => {
+  const { dw, download } = fakeWorker();
+  const others = downloadsOf();
+  const t0 = performance.now();
+  const req = dw.request({ type: "fetch-boot-snapshot" }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: 100, downloads: others.worker });
+  for (let i = 0; i < 6; i++) {
+    await sleep(50);
+    others.tick(1e6);
+  }
+  download(2e5);
+  await assert.rejects(req, (e) => /its download made no progress for \d+ s \(0\.2 MB downloaded\)$/.test(e.message));
+  assert.ok(performance.now() - t0 >= 380, "past the others' last progress");
+  assert.equal(others.listeners.size, 0, "unsubscribed");
 });
 
 function silentTransport() {

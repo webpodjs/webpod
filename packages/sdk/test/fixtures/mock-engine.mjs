@@ -60,7 +60,8 @@ parentPort.on("message", async (msg) => {
       return { ...d, toEngine, fromEngine };
     });
     // "Guest RAM" after the rings; a fresh boot writes a recognisable pattern into it.
-    ram = { id: "pc.ram", offset: off, size: RAM_SIZE };
+    // workerData.lazyRam: the RAM's lazy restore state (its offset: the mock keeps none)
+    ram = { id: "pc.ram", offset: off, size: RAM_SIZE, ...(workerData?.lazyRam ? { lazy: 64 } : {}) };
     off += RAM_SIZE;
     const statsOffset = off;
     off += 144;

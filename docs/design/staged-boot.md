@@ -37,6 +37,16 @@ Measured with `packages/e2e/tests/staged-boot.spec.ts` (headless Chromium 159 on
 
 The guest is up no sooner: it needs the whole RAM first (snapshot.md), and the link carries the same bytes.
 
+**Lazy RAM, and a cold boot on a slow link** (0.5). With lazy RAM (snapshot.md, "Lazy RAM restore") the guest resumes once the data disk and the device state are in, and its RAM comes in while it runs, in the order in which the snapshot's resume touched it. Measured as above, with the harness's TCP receive buffers at most 256 KB (with Linux's default of 32 MB, the throttling proxy's socket held megabytes ahead of any request of a higher priority, which no real link holds), `hostExec` and `waitFor: "workspace"`; `pod.ready.guest` / the first `pod.exec` from the page's load:
+
+| | unthrottled | 10 Mbit/s | 2 Mbit/s |
+|---|---|---|---|
+| resumed, its RAM restored whole first | 4.2 / 5.0 s | 35.4 / 36.2 s | 168.5 / 169.3 s |
+| resumed, its RAM restored lazily | 4.0 / 4.8 s | 22.8–27.4 / 28.6 s | 121.7 / 130.6 s |
+| booted cold (no boot snapshot) | 8.3 / 9.0 s | 16.6 / 17.7 s | 58.6 / 62.3 s |
+
+At 10 Mbit/s and below, a cold first boot is up sooner than a resume. Before its guest is up, a resume downloads the engine (8.3 MB, 5.8 MB of it the guest package: the kernel and the initramfs, which a resume does not run), the data disk and the device state (0.8 MB), and the part of the RAM the guest touches until then: the hot set (8.2 MB) and what the SDK's work after the agent's hello touches. A cold boot has read a few MB of the image by then, and boots in about 6 s of TCG. What would change that: a resume without the guest package's kernel and initramfs (the RAM has them), a hot set that holds the SDK's work after the hello, and a first boot that goes cold on a slow link (the engine's download rate says so) while the boot snapshot comes in at low priority for the next boots, which resume from the store.
+
 **Node's lib in parts** (0.5). host-exec's `node-lib.json` was all of Node's lib, 8.6 MB (2.4 MB gzipped), and every node Worker waits for it before it boots. Now it holds what processes commonly compile. Everything a first `node -e 0`, `npm --version` and `npm install`, and a Vite dev server (a React app and its first transforms) compiled in host mode is in it: 223 modules, 3.8 MB of sources. With the rest of node's lib that is not in a chunk, that makes 4.5 MB (1.0 MB gzipped). TypeScript's type stripping (amaro, 3.4 MB), acorn, the REPL, the test runner and QUIC are chunks of their own (`node-lib-<name>.json`, 1.4 MB gzipped together). The controller fetches a chunk when a process first compiles one of its modules, and fetches all of them once the page is idle (packages/host-exec/README.md, "Node's lib in chunks"). Measured through a proxy that gzips JSON, JavaScript and wasm as a CDN does, on one link: a host-only pod with npm's tree (its gzip copy), Chromium, a cold profile each run, two or three runs per variant.
 
 | | before | after |

@@ -770,6 +770,7 @@ async function onInit(m) {
   // of the pod's, no other tabs. Its image's and boot snapshot's chunks go to the origin's shared caches (content
   // addressed: a later pod of the image downloads less), unless cache is false: then nothing to the origin's storage.
   ephemeral = m.ephemeral === true || (typeof m.ephemeral === "object" && m.ephemeral !== null) ? { maxBytes: Number(m.ephemeral?.maxBytes) || 0, cache: m.ephemeral?.cache !== false } : null;
+  lazyPoison = m.lazyRamPoison === true;
   const dataBackend = ephemeral ? "memory" : (m.dataBackend ?? "auto");
   volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close()).catch(async (e) => {
     // Held after the wait for a page that is going: one that answers is open, one that does not is frozen.
@@ -1103,12 +1104,291 @@ async function restoreMemory(m) {
 let prefetchedState = null;
 async function prefetchMemory(name) {
   needSnapshots();
+  // (a RAM left for a lazy restore: nothing in the store to read ahead)
+  if (snapshots.lazyRamPending?.(name)) return { name, bytes: 0, lazy: true };
   const ram = await snapshots.manifest(name, "ram");
   if (!ram) throw new Error(`no memory snapshot ${name}`);
   const bytes = await snapshots.prefetchRam(ram);
   const packed = snapshots.prefetchedFromPack;
   prefetchedState = { name, deviceState: await snapshots.readBytes(await snapshots.manifest(name, "devstate")) };
   return { name, bytes, packed };
+}
+
+// Lazy RAM restore (docs/design/snapshot.md, "Lazy RAM restore"): the guest of a boot snapshot whose RAM importBoot left
+// for later (`lazy`) runs while it comes in. The engine announces its RAM's lazy state with the RAM
+// (src/include/qemu/webpod-lazy-ram.h): one resident bit per chunk, which this Worker sets once the chunk is written
+// in place, and the chunks the engine waits for, which go ahead of the rest. That state's u32 words:
+const LZ = { magic: 0, shift: 1, chunks: 2, armed: 3, demand: 4, failed: 5, waits: 6, waitMs: 7, bits: 8 };
+const LAZY_MAGIC = 0x524c5057;
+/**
+ * The pack's order comes in one request at a time, read as it comes (each chunk handed on once it is in), of about
+ * LAZY_SPAN_S of the rate the last one came at (LAZY_SPAN_MIN..LAZY_SPAN_MAX bytes; LAZY_SPAN_FIRST at first): requests
+ * side by side share the link, and the one holding what the guest touches next came in last.
+ */
+const LAZY_SPAN_S = 1;
+const LAZY_SPAN_FIRST = 1 << 20;
+const LAZY_SPAN_MIN = 256 * 1024;
+const LAZY_SPAN_MAX = 8 << 20;
+/**
+ * A chunk the engine waits for that no request holds yet is asked for at high priority, with the chunks after it in the
+ * pack up to LAZY_AHEAD bytes (the guest's next touches are often there): this many requests at once. One that the
+ * order's request holds waits for it (asked for again too, it took 20% more bytes at 10 Mbit/s, the guest up no sooner).
+ */
+const LAZY_URGENT = 4;
+const LAZY_AHEAD = 256 * 1024;
+/** A lazy RAM that makes no progress this long fails (the engine then ends, saying so): as long as the engine waits. */
+const LAZY_STALL_MS = 30000;
+/** init.lazyRamPoison (tests): the chunks not in yet hold this pattern, checked as each comes in (docs/design/snapshot.md). */
+const LAZY_POISON = 0x9b5a3c71;
+let lazyPoison = false;
+/** The boot snapshot's RAM coming in for a lazy restore (startLazyRam), until all of it is in. */
+let lazyRam = null;
+
+/**
+ * Reads the pack's range holding chunks `ks` (positions in `plan.order`, back to back in the pack) as it comes,
+ * handing each one to `got(k, bytes, offset)` once all of its bytes are in; `onBytes(n)` as they come. `priority`
+ * high for a chunk the engine waits for. A failed read goes again from the first chunk not handed on, 3 times without
+ * progress at most.
+ */
+async function readChunks(plan, ks, urgent, signal, got, onBytes) {
+  let from = 0, tries = 0;
+  for (;;) {
+    const start = from;
+    const offset = plan.offsets[ks[from]], last = ks[ks.length - 1];
+    const len = plan.offsets[last] + plan.lens[last] - offset;
+    try {
+      const res = await fetch(plan.url, { headers: { Range: `bytes=${offset}-${offset + len - 1}` }, priority: urgent ? "high" : "low", signal });
+      if (res.status !== 206 && res.status !== 200) throw new Error(`HTTP ${res.status}`);
+      const reader = res.body.getReader();
+      // (a server without ranges: the whole pack)
+      let at = res.status === 206 ? offset : 0, have = 0, pieces = [];
+      while (from < ks.length) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error(`${plan.offsets[ks[from]] - offset} of ${len} bytes`);
+        pieces.push(value);
+        have += value.length;
+        onBytes(value.length);
+        for (let k = ks[from]; from < ks.length && have >= plan.offsets[k] + plan.lens[k] - at; k = ks[from]) {
+          const all = pieces.length === 1 ? pieces[0] : concatBytes(pieces, have);
+          const end = plan.offsets[k] + plan.lens[k] - at;
+          got(k, all.subarray(plan.offsets[k] - at, end), plan.offsets[k]);
+          pieces = [all.subarray(end)];
+          have -= end;
+          at += end;
+          from++;
+        }
+      }
+      if (res.status === 200) reader.cancel().catch(() => {});
+      return;
+    } catch (e) {
+      if (signal.aborted) throw e;
+      tries = from > start ? 1 : tries + 1;
+      if (tries >= 3) throw new Error(`${plan.url} bytes ${offset}+${len}: ${e?.message ?? e}`);
+      await new Promise((r) => setTimeout(r, 500 * tries));
+    }
+  }
+}
+
+const concatBytes = (pieces, n) => {
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of pieces) out.set(p, (o += p.length) - p.length);
+  return out;
+};
+
+/**
+ * Starts loading snapshot `name`'s RAM, which importBoot left for a lazy restore: its chunks come in in the pack's
+ * order (what a resume touches first) from its data disk's restore on, while the engine starts, and are kept until
+ * restore-memory gives their place in the guest's memory (restoreMemoryLazy); from then on each is written there as
+ * it comes in, the chunks the engine waits for first. `done` resolves once all of them are in.
+ */
+function startLazyRam(name) {
+  stopLazyRam();
+  const lr = { name, t0: performance.now(), ctl: new AbortController(), kept: new Map(), target: null, kick: null, error: null };
+  lr.planned = snapshots.lazyRamPlan(name);
+  lr.done = lr.planned.then((plan) => loadLazyRam(lr, plan));
+  lr.done.catch((e) => {
+    lr.error = e;
+    lr.ctl.abort();
+  });
+  lazyRam = lr;
+  return lr;
+}
+
+/** Stops a lazy RAM load that no restore takes (a full restore instead, another import). */
+function stopLazyRam() {
+  lazyRam?.ctl.abort();
+  lazyRam = null;
+}
+
+/**
+ * Loads `plan`'s chunks (lazyRamPlan): in the pack's order, a request at a time at low priority (readChunks); once a
+ * restore took the load (`lr.target`), each chunk the engine waits for (its `wanted` bits) that no request holds yet
+ * ahead, at high priority. Each chunk is verified (lazyRamDecode) as it comes in, and written once. Fails once nothing
+ * has come in for LAZY_STALL_MS, or a request failed 3 times.
+ */
+async function loadLazyRam(lr, plan) {
+  const n = plan.order.length;
+  // A chunk's place in the order, by any of its indices (a chunk that repeats is loaded once).
+  const at = new Map();
+  plan.order.forEach((f, k) => at.set(f, k));
+  for (const [f, others] of plan.copies) {
+    const k = at.get(f);
+    if (k !== undefined) for (const o of others) at.set(o, k);
+  }
+  const state = new Uint8Array(n); // 0: not asked for, 1: asked for, 2: in
+  let left = n, next = 0, background = 0, urgentNow = 0, urgent = 0, rate = 0, progress = performance.now();
+  const inflight = new Set();
+  const got = (k, bytes, offset) => {
+    if (state[k] === 2) return;
+    const [data] = snapshots.lazyRamDecode(lr.name, offset, bytes, Uint32Array.of(plan.order[k]));
+    state[k] = 2;
+    left--;
+    if (lr.target) lr.target.put(plan.order[k], data);
+    else lr.kept.set(plan.order[k], data);
+  };
+  // The chunks not asked for yet from position `from` on, back to back in the pack, up to `max` bytes.
+  const run = (from, max) => {
+    const ks = [from];
+    let len = plan.lens[from];
+    for (let k = from + 1; k < n && state[k] === 0 && plan.offsets[k] === plan.offsets[k - 1] + plan.lens[k - 1] && len + plan.lens[k] <= max; k++) {
+      ks.push(k);
+      len += plan.lens[k];
+    }
+    return ks;
+  };
+  const ask = (ks, now) => {
+    for (const k of ks) state[k] = 1;
+    if (now) urgent++, urgentNow++;
+    else background++;
+    const t0 = performance.now();
+    let bytes = 0;
+    const entry = readChunks(plan, ks, now, lr.ctl.signal, got, (b) => ((bytes += b), (progress = performance.now())))
+      .finally(() => {
+        inflight.delete(entry);
+        if (now) urgentNow--;
+        else {
+          background--;
+          const s = (performance.now() - t0) / 1000;
+          if (s > 0.05) rate = bytes / s;
+        }
+      });
+    entry.catch(() => {}); // (the loop sees it fail)
+    inflight.add(entry);
+  };
+  // The chunks the engine waits for (wanted, not resident) that no request holds.
+  const waitedFor = (t) => {
+    const out = [];
+    for (let w = 0; w < t.words; w++) {
+      let v = Atomics.load(t.lz, LZ.bits + t.words + w) & ~Atomics.load(t.lz, LZ.bits + w);
+      while (v) {
+        const b = 31 - Math.clz32(v & -v);
+        v &= v - 1;
+        const k = at.get(w * 32 + b);
+        if (k !== undefined && state[k] === 0) out.push(k);
+      }
+    }
+    return out;
+  };
+  while (left > 0) {
+    const t = lr.target;
+    // (read before the wanted bits: a demand made after them wakes the wait below at once)
+    const demand = t ? Atomics.load(t.lz, LZ.demand) : 0;
+    if (t) {
+      for (const k of waitedFor(t)) {
+        if (urgentNow >= LAZY_URGENT) break;
+        if (state[k] === 0) ask(run(k, plan.lens[k] + LAZY_AHEAD), true);
+      }
+    }
+    while (next < n && state[next] !== 0) next++;
+    if (background === 0 && next < n) ask(run(next, rate ? Math.min(LAZY_SPAN_MAX, Math.max(LAZY_SPAN_MIN, rate * LAZY_SPAN_S)) : LAZY_SPAN_FIRST), false);
+    if (inflight.size === 0) throw new Error(`${left} chunks not asked for`);
+    const w = t && typeof Atomics.waitAsync === "function" ? Atomics.waitAsync(t.lz, LZ.demand, demand, 1000) : null;
+    const wake = w ? (w.async ? w.value : Promise.resolve()) : new Promise((r) => ((lr.kick = r), setTimeout(r, t ? 20 : 1000)));
+    await Promise.race([...inflight, wake]);
+    if (performance.now() - progress > LAZY_STALL_MS) throw new Error(`no progress for ${LAZY_STALL_MS / 1000} s`);
+  }
+  return { chunks: n, bytes: plan.lens.reduce((s, l) => s + l, 0), urgent };
+}
+
+/**
+ * Restores memory snapshot `m.name` lazily into the engine's RAM (`m.lazyOffset`, its lazy state): the zero chunks,
+ * those in the store and those in already at once, the rest as they come in, the guest running (startLazyRam).
+ * Resolves to what restoreMemory resolves to, with `lazy: { missing, bytes }`, or to null where the engine's lazy
+ * state does not fit the snapshot (a full restore then).
+ */
+async function restoreMemoryLazy(m) {
+  const mismatches = await memoryMismatches(m.name, m.meta ?? {});
+  if (mismatches.length && !m.force) throw new Error(`snapshot ${m.name} does not match this machine: ${mismatches.join("; ")}`);
+  const memory = engineMemoryOf(m);
+  const head = new Int32Array(memory, m.lazyOffset, LZ.bits);
+  const lr = lazyRam?.name === m.name ? lazyRam : startLazyRam(m.name);
+  const plan = await lr.planned;
+  if ((Atomics.load(head, LZ.magic) >>> 0) !== LAZY_MAGIC || 2 ** Atomics.load(head, LZ.shift) !== plan.chunkSize || Atomics.load(head, LZ.chunks) !== plan.chunks) return null;
+  const words = Math.ceil(plan.chunks / 32);
+  const lz = new Int32Array(memory, m.lazyOffset, LZ.bits + 2 * words);
+  const ram = new Uint8Array(memory, m.ramOffset, m.ramSize);
+  const cs = plan.chunkSize;
+  const copies = new Map(plan.copies.map(([first, others]) => [first, others]));
+  const all = (first) => [first, ...(copies.get(first) ?? [])];
+  const resident = (i) => (Atomics.load(lz, LZ.bits + (i >> 5)) & (1 << (i & 31))) !== 0;
+  const poison = (i) => new Uint32Array(memory, m.ramOffset + i * cs, Math.min(cs, m.ramSize - i * cs) / 4);
+  let violations = 0, poisoned = false;
+  const put = (first, data) => {
+    for (const i of all(first)) {
+      // (once in, the guest's: never written again)
+      if (resident(i)) continue;
+      if (poisoned && poison(i).some((x) => x !== LAZY_POISON)) {
+        violations++;
+        log("warn", `lazy RAM: chunk ${i} was written before it was in`);
+      }
+      ram.set(data, i * cs);
+      Atomics.or(lz, LZ.bits + (i >> 5), 1 << (i & 31));
+      Atomics.notify(lz, LZ.bits + (i >> 5));
+    }
+  };
+  for (const i of plan.zero) Atomics.or(lz, LZ.bits + (i >> 5), 1 << (i & 31));
+  const local = Array.from(plan.local);
+  for (let k = 0; k < local.length; k += 32) {
+    const got = await snapshots.lazyRamRead(m.name, local.slice(k, k + 32));
+    got.forEach((d, j) => put(local[k + j], d));
+  }
+  const deviceState = await snapshots.readBytes(await snapshots.manifest(m.name, "devstate"));
+  if (lr.error) throw lr.error;
+  if (lazyPoison) {
+    for (const f of plan.order) for (const i of all(f)) poison(i).fill(LAZY_POISON);
+    poisoned = true;
+  }
+  // From here on what comes in goes into place (no await until the engine's waits are armed).
+  lr.target = { lz, words, put };
+  for (const [f, d] of lr.kept) put(f, d);
+  lr.kept.clear();
+  const missing = plan.order.reduce((s, f) => s + all(f).filter((i) => !resident(i)).length, 0);
+  const bytes = plan.order.reduce((s, f, k) => s + (resident(f) ? 0 : plan.lens[k]), 0);
+  if (missing > 0) Atomics.store(lz, LZ.armed, 1);
+  lr.kick?.();
+  lr.done.then(
+    (r) => {
+      Atomics.store(lz, LZ.armed, 0);
+      if (lazyRam === lr) lazyRam = null;
+      snapshots.lazyRamDone(m.name);
+      if (missing > 0) post({ type: "ram-loaded", name: m.name, ms: Math.round(performance.now() - lr.t0), waits: Atomics.load(lz, LZ.waits), waitMs: Atomics.load(lz, LZ.waitMs), ...r, ...(lazyPoison ? { poisonViolations: violations } : {}) });
+      // (as a full restore's: stored once the pod is quiet, then its pack)
+      if (ephemeral) snapshots.discardUnpersisted();
+      else snapshots.persistRam(quiet).then(bootKeyAfterPersist).then(() => snapshots.packRam(quiet)).catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`));
+    },
+    (e) => {
+      if (lazyRam === lr) lazyRam = null;
+      // The engine's waits end with it (src/system/webpod-ram.c): the pod with an error, not stuck.
+      Atomics.store(lz, LZ.failed, 5);
+      for (let w = 0; w < words; w++) Atomics.notify(lz, LZ.bits + w);
+      if (stopping) return;
+      const message = `guest RAM: ${e?.message ?? e}`;
+      log("warn", message);
+      post({ type: "ram-failed", name: m.name, message });
+    },
+  );
+  return { name: m.name, bytes: 0, deviceState, workspaceSession: restoredSession === m.name, lazy: { missing, bytes } };
 }
 
 /** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
@@ -1428,6 +1708,9 @@ async function onStop({ quick = false, done } = {}) {
 async function stop(quick, settled = () => {}) {
   stopping = true;
   clearTimeout(sweepTimer);
+  // A RAM not all in yet (a lazy restore): what came in is stored, but the boot snapshot is not complete in the store.
+  const ramIncomplete = lazyRam !== null;
+  stopLazyRam();
   // The ring waits have no timeout: wake the pumps now, and settle every wait before the host
   // terminates this Worker.
   await settleWaits();
@@ -1435,7 +1718,7 @@ async function stop(quick, settled = () => {}) {
   settled();
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
   // follows; the next import downloads what the store lacks).
-  if (ramResumed && !quick) await snapshots?.persistRam().then(bootKeyAfterPersist, () => {});
+  if (ramResumed && !quick) await snapshots?.persistRam().then(ramIncomplete ? undefined : bootKeyAfterPersist, () => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
   for (const h of hosts.values()) h?.events?.close();
@@ -1496,12 +1779,19 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.(), wasmBytes: wasmMemory?.buffer.byteLength ?? null, migrated: { ...migrated } });
       case "snapshot":
         return post({ type: "snapshot", info: await addingChunks(() => takeSnapshot(m.name, m.meta)) });
-      case "restore":
-        return post({ type: "restored", info: await restoreSnapshot(m.name, m.force === true).catch(async (e) => {
+      case "restore": {
+        const info = await restoreSnapshot(m.name, m.force === true).catch(async (e) => {
           if (m.name === "boot") await clearBootKey();
           throw e;
-        }) });
+        });
+        // A RAM left for a lazy restore comes in from now on, while the engine starts (after the data disk: the
+        // chunks' checks would hold up its restore).
+        if (snapshots?.lazyRamPending?.(m.name) && lazyRam?.name !== m.name) startLazyRam(m.name);
+        return post({ type: "restored", info });
+      }
       case "snapshot-memory":
+        // (a guest still loading its RAM lazily: all of it first)
+        if (lazyRam?.target) await lazyRam.done;
         return post({ type: "snapshot-memory", info: await addingChunks(() => takeMemorySnapshot(m)) });
       case "memory-snapshot-check": {
         const mismatches = await memoryMismatches(m.name, m.meta ?? {});
@@ -1510,11 +1800,26 @@ self.onmessage = async ({ data: m }) => {
       case "prefetch-memory":
         return post({ type: "memory-prefetched", ...(await prefetchMemory(m.name)) });
       case "restore-memory": {
-        const r = await restoreMemory(m).catch(async (e) => {
+        const pending = !!snapshots?.lazyRamPending?.(m.name);
+        const r = await (async () => {
+          // A lazy RAM the engine can load as it runs (its lazy state); else all of it now, then a full restore.
+          const lazy = pending && Number.isInteger(m.lazyOffset) && m.lazyOffset > 0 ? await restoreMemoryLazy(m) : null;
+          if (lazy) return lazy;
+          if (pending) {
+            stopLazyRam();
+            await addingChunks(() => snapshots.lazyRamImport(m.name));
+          }
+          return restoreMemory(m);
+        })().catch(async (e) => {
           if (m.name === "boot") await clearBootKey();
           throw e;
         });
         post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
+        // (a lazy restore's RAM is stored once all of it is in: restoreMemoryLazy)
+        if (r.lazy) {
+          ramResumed = !ephemeral;
+          return;
+        }
         // A boot snapshot's RAM is stored once the pod is up (import kept it in memory), a few chunks at a time when
         // the devices are quiet (an npm install right after the boot first); then its pack, one file of its chunks
         // that the next warm boot reads in one (a RAM read chunk by chunk gets one too).
@@ -1533,9 +1838,10 @@ self.onmessage = async ({ data: m }) => {
         // Until it is complete again, no later boot skips the import.
         await clearBootKey();
         bootKey = typeof m.key === "string" ? m.key : null;
-        const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name));
-        // Nothing downloaded: every chunk was in the store, and verified.
-        if (Number(r.fetchedBytes ?? 0) === 0) await writeBootKey(bootKey);
+        stopLazyRam();
+        const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name, m.lazy === true));
+        // Nothing downloaded: every chunk was in the store, and verified (a lazy RAM's are not yet).
+        if (Number(r.fetchedBytes ?? 0) === 0 && !r.lazy) await writeBootKey(bootKey);
         return post({ type: "boot-snapshot", ...r });
       }
       case "boot-snapshot-ready": {

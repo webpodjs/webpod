@@ -21,6 +21,11 @@ export interface EngineManifest {
   build?: Record<string, unknown> | string;
   /** Guest kernel identity (QEMU-Wasm: { vmlinux, initramfs } sha256, or a string); part of snapshot bindings. */
   kernel?: Record<string, unknown> | string;
+  /**
+   * What the engine does beyond the protocol. `lazy-ram`: a guest resumed from a memory snapshot may run before all
+   * of its RAM is in (its RAM announced with `lazy`, docs/design/snapshot.md "Lazy RAM restore").
+   */
+  features?: string[];
 }
 
 /** The boot message PodHost sent the engine (docs/design/host-engine.md), without its assets. */
@@ -165,6 +170,8 @@ export interface PodHostOptions {
    * engine's channels waits on past its end while they make progress (downloadStallMs).
    */
   downloads?: { onDownload(listener: () => void): () => void };
+  /** The engine's download made progress (`progress`): other downloads of the boot that wait behind it go on waiting. */
+  onDownload?: () => void;
   /** Start paused, waiting for an incoming migration (memory snapshot restore). */
   incoming?: boolean;
   /** TCG translation buffer in MiB (QEMU-Wasm: committed whole, part of the engine's memory). Engine default when unset. */
@@ -198,6 +205,8 @@ export interface RamBlock {
   id: string;
   offset: number;
   size: number;
+  /** Where its lazy restore state is in the engine's memory (engines with `lazy-ram`). */
+  lazy?: number;
 }
 
 const CAPACITY: Record<DeviceClass, number> = {
@@ -545,6 +554,7 @@ export class PodHost {
             return mark(`engine ${msg.name}`);
           case "progress":
             if (msg.done) mark("downloaded");
+            options.onDownload?.();
             return clock.progress(msg);
           case "stats":
             statsOffset = msg.offset;
@@ -682,6 +692,12 @@ export class PodHost {
     this.#worker.terminate();
     this.#finish({ reason: "terminated" });
   }
+
+  /** Ends the engine with an error: what the guest cannot go on without failed (`exited` says why). */
+  fail(message: string): void {
+    this.#finish({ reason: "error", message });
+    this.terminate();
+  }
 }
 
 type PreparedEvent = { message: { data: unknown } } | { error: { message?: string } };
@@ -781,6 +797,7 @@ function normalizeManifest(m: EngineManifest | Record<string, unknown>): EngineM
       assets,
       build: typeof flat.build === "string" ? flat.build : object(flat.build),
       kernel: typeof flat.kernel === "string" ? flat.kernel : object(flat.kernel),
+      ...(Array.isArray(flat.features) ? { features: flat.features.filter((f): f is string => typeof f === "string") } : {}),
     };
   }
   throw new WebPodError("ENGINE_UNAVAILABLE", "unrecognised engine manifest");

@@ -6,7 +6,10 @@
 // checks that the guest switched to the overlay pod root, that writes land in the data disk's
 // upper dir, and that the agent runs there. With --net (and ?net=1) pings the gateway answered by
 // net-echo.js through the webpod netdev. With --snapshot (and ?qmp=1) writes a marker in the
-// guest, snapshots, restores into a fresh engine and checks the guest continues where it was.
+// guest, snapshots, restores into a fresh engine and checks the guest continues where it was. With
+// --lazy too, restores it once more with its RAM coming in as the guest runs, the chunks not in yet
+// poisoned (main.js restoreLazily): the guest's files in RAM check out, its accesses waited for the
+// chunks they touched, and none wrote a chunk before it was in.
 import * as playwright from "playwright";
 
 const url = process.argv[2] ?? "http://localhost:8088/";
@@ -111,7 +114,9 @@ if (process.argv.includes("--workspace")) {
   }
 }
 if (process.argv.includes("--snapshot")) {
-  const ok1 = await run("echo marker-$((1000+234)) > /tmp/marker; echo snap=ready", "snap=ready");
+  // (8 MB of the guest's RAM, as files in its tmpfs, checked after each restore)
+  const ok1 = await run("echo marker-$((1000+234)) > /tmp/marker; dd if=/dev/urandom of=/tmp/big bs=64k count=128 2>/dev/null; " +
+    "md5sum /tmp/big > /tmp/big.md5; echo snap=ready", "snap=ready");
   const snap = await page.evaluate(async () => {
     const s = await window.__snapshot();
     window.__snap = s;
@@ -132,6 +137,25 @@ if (process.argv.includes("--snapshot")) {
   if (!ok1 || !ok2 || !/^marker-1234$/m.test(await screen())) {
     console.log("FAIL: snapshot");
     process.exit(1);
+  }
+  if (process.argv.includes("--lazy")) {
+    const lazy = await page.evaluate(async () => {
+      const r = await window.__restore(window.__snap, { lazy: { everyMs: 20 } });
+      return { ...r, chunks: window.__lazy.chunks };
+    });
+    console.log("lazy restore:", JSON.stringify(lazy));
+    const ok3 = await run("cat /tmp/marker; md5sum -c /tmp/big.md5; echo lazy=$((40+2))", "lazy=42", 120);
+    const st3 = await page.evaluate(async () => {
+      await window.__lazy.promise;
+      const { promise, ...s } = window.__lazy;
+      return s;
+    });
+    console.log("lazy RAM:", JSON.stringify(st3));
+    console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-6).join("\n"));
+    if (!ok3 || !/\/tmp\/big: OK/.test(await screen()) || !st3.done || st3.violations !== 0 || !(st3.waits > 0)) {
+      console.log("FAIL: lazy restore");
+      process.exit(1);
+    }
   }
 }
 if (process.argv.includes("--disk")) {

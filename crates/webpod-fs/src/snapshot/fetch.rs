@@ -8,7 +8,10 @@ use crate::error::{Error, Result};
 use crate::image::{Manifest, PackedFetcher, RangeFetcher, ZERO_HASH, hash_chunk};
 
 /// The distinct non-zero chunks of `manifest` that `store` lacks, by first index.
-async fn missing_chunks<S: BlobStore>(manifest: &Manifest, store: &mut S) -> Result<Vec<usize>> {
+pub(crate) async fn missing_chunks<S: BlobStore>(
+    manifest: &Manifest,
+    store: &mut S,
+) -> Result<Vec<usize>> {
     let mut missing = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for i in 0..manifest.chunk_count() {

@@ -26,7 +26,7 @@ Published next to the engine build; URLs relative to the manifest:
   "assets": { "wasm": "qemu-system-x86_64.wasm", "kernel": "bzImage", "initrd": "initramfs.cpio.zst" } }
 ```
 
-The host resolves `assets` to absolute URLs and passes them through untouched. Optional `build` and `kernel` objects identify the engine build and guest kernel; memory snapshots are bound to them. The QEMU-Wasm build emits a flat asset map instead (`{ js, wasm, worker, data, dataLoader, qemuArgs, build, kernel }`), which the host normalizes to the form above with `engine-worker.js` as the Worker. `qemuArgs` names a module exporting `buildArgs(boot)`, which turns the boot message into QEMU arguments.
+The host resolves `assets` to absolute URLs and passes them through untouched. Optional `build` and `kernel` objects identify the engine build and guest kernel; memory snapshots are bound to them. Optional `features` lists what the engine does beyond this protocol: `lazy-ram`, a guest resumed from a memory snapshot runs before all of its RAM is in ([snapshot.md](snapshot.md), "Lazy RAM restore"; QEMU-Wasm's from 0.5). The QEMU-Wasm build emits a flat asset map instead (`{ js, wasm, worker, data, dataLoader, qemuArgs, build, kernel }`), which the host normalizes to the form above with `engine-worker.js` as the Worker. `qemuArgs` names a module exporting `buildArgs(boot)`, which turns the boot message into QEMU arguments.
 
 ## 3. Messages
 
@@ -83,9 +83,11 @@ Engine -> host:
   devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[],
   skipped?: number[], // slots the engine cannot provide (their device Workers are released)
   ram: { id, offset, size }[] } // guest RAM in `memory`; may be empty, see "ram"
-{ type: "ram", memory: SharedArrayBuffer, ram: { id, offset, size }[] }
+{ type: "ram", memory: SharedArrayBuffer, ram: { id, offset, size, lazy? }[] }
                                         // RAM announced after channels (machine init); memory is
-                                        // the current buffer (differs only if the memory grew)
+                                        // the current buffer (differs only if the memory grew);
+                                        // lazy (engines with lazy-ram): the offset in memory of the
+                                        // block's lazy restore state (snapshot.md, "Lazy RAM restore")
 { type: "prepared" } // after prepare (before any boot output)
 { type: "progress", loaded: number, total: number, done: boolean }
                                         // optional: the download of the engine's assets (wasm and guest
@@ -97,7 +99,8 @@ Engine -> host:
                                         // (QEMU-Wasm: src/include/qemu/webpod-stats.h)
 { type: "started" } // guest running
 { type: "exit", code: number }
-{ type: "error", message: string }
+{ type: "error", message: string } // also: a chunk of a lazily restored RAM that did not come in
+                                        // (the engine stopped meanwhile)
 { type: "log", level: string, text: string } // optional (QEMU stdout/stderr)
 { type: "fs-result", id, data?, error? } // answer to "fs"
 ```
@@ -108,7 +111,7 @@ Engine -> host:
 
 Guest RAM is a shared block in the engine's memory and migration runs with `x-ignore-shared`, so the QEMU migration stream carries device/CPU state only. `EngineBackend.snapshotMemory(name)`: drop the guest's page cache (agent) → QMP `migrate-set-capabilities` x-ignore-shared, `stop`, `migrate file:/tmp/webpod-snapshot.state`, poll `query-migrate` → engine `fs` read of the state file → FS Worker `snapshot-memory` (RAM straight from `memory` + device state + disks + binding) → `cont`.
 
-`Pod.boot({ engine: { snapshot: name, fs: () => fsWorker(url, {...spec, restore: name }) } })`: `boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place, checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image) → engine `fs` write of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's agent drops the old session and says hello again; the host skips bytes up to that hello) → `Reseed` (clock, RNG). Any failure stops that engine and cold boots with a fresh FS Worker from the factory (unless `snapshotFallback: false`). The boot timeline gets `ram`, `ram restored`, `device state written`, `migrate-incoming`, `resumed`.
+`Pod.boot({ engine: { snapshot: name, fs: () => fsWorker(url, {...spec, restore: name }) } })`: `boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place, checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image; with the block's `lazy`, a boot snapshot's RAM may come in as the guest runs, [snapshot.md](snapshot.md) "Lazy RAM restore") → engine `fs` write of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's agent drops the old session and says hello again; the host skips bytes up to that hello) → `Reseed` (clock, RNG). Any failure stops that engine and cold boots with a fresh FS Worker from the factory (unless `snapshotFallback: false`). The boot timeline gets `ram`, `ram restored` (`ram restored (lazily: <chunks> chunks, <MB> MB to load)`, then `ram loaded (<ms> ms, <n> waits, <s> s waited)` once it is all in), `device state written`, `migrate-incoming`, `resumed`.
 
 ## 4. Device Workers
 

@@ -26,9 +26,10 @@
 //                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`; may be
 //                     empty). Sent as soon as the device rings exist, before machine init
 //                     completes: block servers must attach now.
-//                   { type: "ram", memory, ram: [{ id, offset, size }] }   (RAM announced after
+//                   { type: "ram", memory, ram: [{ id, offset, size, lazy? }] }   (RAM announced after
 //                     channels; after machine init, before the guest runs; `memory` is the
-//                     current buffer, should the wasm memory have grown since `channels`)
+//                     current buffer, should the wasm memory have grown since `channels`; `lazy`:
+//                     the offset of the block's lazy restore state, src/include/qemu/webpod-lazy-ram.h)
 //                   { type: "fs-result", id, data?, error? }
 //                   { type: "stats", offset }   (engine statistics in `memory`, layout in
 //                     src/include/qemu/webpod-stats.h; also sent as { type: "jit" } for older hosts)
@@ -39,7 +40,8 @@
 //                   { type: "progress", loaded, total, done }   (the wasm's and the guest package's download,
 //                     fetched here: bytes so far and in all, total 0 while a size is unknown; at most every
 // 250 ms, and done once both are in. The host times the boot by it)
-//                   { type: "started" } | { type: "exit", code } | { type: "error", message }
+//                   { type: "started" } | { type: "exit", code } | { type: "error", message }   (error: also a
+//                     guest RAM chunk a lazy restore did not bring in, the engine stopped meanwhile)
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
 //                   consoles are not visible to the page in every browser)
 //
@@ -372,8 +374,14 @@ async function boot(m) {
         }
         return;
       }
+      if (info.kind === "fatal") {
+        // (src/system/webpod-ram.c: a guest RAM chunk that did not come in): the boot or the guest ends with it
+        state = "failed";
+        post({ type: "error", message: `qemu: ${info.message}` });
+        return;
+      }
       if (info.kind === "ram") {
-        ram.push({ id: info.id, offset: info.offset, size: info.size });
+        ram.push({ id: info.id, offset: info.offset, size: info.size, ...(info.lazy ? { lazy: info.lazy } : {}) });
         if (channelsSent) post({ type: "ram", memory: memoryBuffer(), ram: [...ram] });
       } else if (chardevs.has(info.id)) {
         announced.set(info.id, info);

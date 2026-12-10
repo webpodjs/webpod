@@ -22,17 +22,19 @@ pub use device::{DirtyMap, Tracked, restore_volume, snapshot_volume};
 pub use export::{export_snapshot, import_snapshot};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use fetch::join_all;
+#[cfg(all(target_arch = "wasm32", feature = "bindings"))]
+pub(crate) use fetch::missing_chunks;
 pub use fetch::{import_packed, import_volume};
 pub use index::{SnapshotInfo, Snapshots, valid_name};
 pub use memory::{
     BINDING_KEYS, LoadedRam, RamSink, RamSource, check_binding, restore_ram, snapshot_ram,
 };
-#[cfg(all(target_arch = "wasm32", feature = "bindings"))]
-pub(crate) use store::put_chunk;
 pub use store::{
     BlobStore, MemoryBlobStore, ReadRange, WithSharedChunks, decode_chunk, discard_corrupt,
     encode_chunk, referenced_chunks, sweep_shared,
 };
+#[cfg(all(target_arch = "wasm32", feature = "bindings"))]
+pub(crate) use store::{get_chunks, put_chunk};
 pub use stream::{ChunkSink, ChunkSource};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use {
