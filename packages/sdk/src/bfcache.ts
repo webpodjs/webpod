@@ -28,14 +28,22 @@ let reloadOnRestore = true;
 
 /** Holds `holder` until the page goes into the back/forward cache; returns the unsubscribe (a pod disposed). */
 export function holdUntilPageCached(holder: PageHolder): () => void {
-  const g = globalThis as { addEventListener?: (type: string, listener: (e: Event) => void) => void };
-  if (!installed && typeof g.addEventListener === "function") {
-    installed = true;
-    g.addEventListener("pagehide", (e) => (e as PageTransitionEvent).persisted && onCached());
-    g.addEventListener("pageshow", (e) => (e as PageTransitionEvent).persisted && onRestored());
-  }
+  install();
   holders.add(holder);
   return () => void holders.delete(holder);
+}
+
+/**
+ * The page's pagehide and pageshow listeners, once. They are made here, not in holdUntilPageCached: a closure keeps
+ * the scope it was made in, and theirs would keep that call's `holder` (the page's first pod, with its engine's
+ * memory) for as long as the page lives.
+ */
+function install(): void {
+  const g = globalThis as { addEventListener?: (type: string, listener: (e: Event) => void) => void };
+  if (installed || typeof g.addEventListener !== "function") return;
+  installed = true;
+  g.addEventListener("pagehide", (e) => (e as PageTransitionEvent).persisted && onCached());
+  g.addEventListener("pageshow", (e) => (e as PageTransitionEvent).persisted && onRestored());
 }
 
 /** The execution origin's frame: its app's page decides whether to reload (its own pageshow). */

@@ -325,6 +325,7 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
       pending.clear();
       watchers.clear();
       port.close();
+      port.onmessage = null;
     },
   };
   return fs;

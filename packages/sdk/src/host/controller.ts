@@ -321,7 +321,7 @@ export class PodHost {
   /** The devices detached once the engine exited (the FS Worker stopped: flushed). */
   #detached: Promise<void> = Promise.resolve();
   readonly devices: (DeviceSpec & ChannelInfo)[];
-  readonly memory: SharedArrayBuffer;
+  #memory: SharedArrayBuffer;
   /** Guest agent byte stream (org.webpod.agent). */
   readonly agent: ByteChannel;
   /** Guest console byte stream. */
@@ -343,18 +343,20 @@ export class PodHost {
   #nextFsId = 1;
   #stopped = false;
 
+  // (The engine's memory is not an argument: the closures made here keep this scope, and JavaScriptCore keeps its
+  // arguments with it, as long as the host lives. `start` sets #memory and opens the channels outside it.)
   private constructor(
     t0: number,
     timeline: BootEvent[],
     manifest: EngineManifest,
     worker: EngineWorker,
-    memory: SharedArrayBuffer,
     devices: (DeviceSpec & ChannelInfo)[],
     started: Promise<void>,
     exited: Promise<EngineExit>,
     finish: (e: EngineExit) => void,
     ram: RamBlock[],
     pumps: PumpChannels | null,
+    channels: { agent: RingByteChannel; console: RingByteChannel; qmp: RingByteChannel | null },
   ) {
     this.ram = [...ram];
     this.ramReady = new Promise((r) => (this.#ramAnnounced = r));
@@ -363,23 +365,14 @@ export class PodHost {
     this.timeline = timeline;
     this.manifest = manifest;
     this.#worker = worker;
-    this.memory = memory;
+    this.#memory = noMemory();
     this.devices = devices;
     this.started = started;
     this.exited = exited;
-    const channel = (cls: DeviceClass) => {
-      const d = devices.find((x) => x.class === cls)!;
-      return pumps
-        ? pumps.open(`${d.slot}`, memory, d.toEngine, d.fromEngine)
-        : ringByteChannel({ buffer: memory, byteOffset: d.toEngine }, { buffer: memory, byteOffset: d.fromEngine });
-    };
-    const channels: RingByteChannel[] = [channel("agent"), channel("console")];
-    [this.agent, this.console] = channels;
-    if (devices.some((d) => d.class === "qmp")) {
-      const q = channel("qmp");
-      channels.push(q);
-      this.qmp = new QmpClient(q);
-    } else this.qmp = null;
+    this.agent = channels.agent;
+    this.console = channels.console;
+    this.qmp = channels.qmp ? new QmpClient(channels.qmp) : null;
+    const all = [channels.agent, channels.console, ...(channels.qmp ? [channels.qmp] : [])];
     this.#finish = (e) => {
       if (this.#stopped) return;
       this.#stopped = true;
@@ -387,9 +380,18 @@ export class PodHost {
     };
     void exited.then(() => {
       this.#stopped = true;
-      for (const c of channels) c.close();
+      for (const c of all) c.close();
       pumps?.terminate();
+      this.#memory = noMemory();
     });
+  }
+
+  /**
+   * The engine's memory: its rings, the guest's RAM. Empty once the engine has exited, so that a host something still
+   * refers to no longer holds it (a page that boots pod after pod ran out of memory on iOS at its third).
+   */
+  get memory(): SharedArrayBuffer {
+    return this.#memory;
   }
 
   /** Reads, writes or removes a file in the engine's own (emscripten) file system: snapshot device state. */
@@ -437,7 +439,7 @@ export class PodHost {
    * undefined when the engine does not say. A memory snapshot waits for none.
    */
   p9Inflight(): number | undefined {
-    if (this.#statsOffset === undefined) return undefined;
+    if (this.#statsOffset === undefined || this.#stopped) return undefined;
     const v = new DataView(this.memory, this.#statsOffset, 144);
     return v.getUint32(12, true) >= 4 ? v.getUint32(136, true) : undefined;
   }
@@ -490,7 +492,7 @@ export class PodHost {
       mark("manifest");
       checkManifest(manifest, options);
     } catch (e) {
-      prepared?.worker.terminate();
+      if (prepared) endWorker(prepared.worker);
       throw e;
     }
 
@@ -591,7 +593,7 @@ export class PodHost {
     try {
       ch = await Promise.race([channels, clock.promise, ...(options.beforeAttach ? [options.beforeAttach.then(() => new Promise<never>(() => {}))] : [])]);
     } catch (e) {
-      worker.terminate();
+      endWorker(worker);
       pumps?.terminate();
       finish({ reason: "terminated" });
       await detachAll();
@@ -617,14 +619,15 @@ export class PodHost {
         throw new WebPodError("ENGINE_UNAVAILABLE", "engine provided no console or agent channel");
       }
     } catch (e) {
-      worker.terminate();
+      endWorker(worker);
       pumps?.terminate();
       finish({ reason: "terminated" });
       await detachAll();
       throw e;
     }
     const attached = attach.filter(([spec]) => !skipped.has(spec.slot));
-    const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish, ch.ram ?? [], pumps);
+    const host = new PodHost(t0, timeline, manifest, worker, devices, started, exited, finish, ch.ram ?? [], pumps, openChannels(pumps, ch.memory, devices));
+    host.#memory = ch.memory;
     host.#onLog = options.onLog;
     host.#statsOffset = statsOffset;
     host.#boot = boot;
@@ -690,7 +693,7 @@ export class PodHost {
 
   /** Hard stop: the engine Worker (and its pthread Workers) is terminated. */
   terminate(): void {
-    this.#worker.terminate();
+    endWorker(this.#worker);
     this.#finish({ reason: "terminated" });
   }
 
@@ -763,9 +766,35 @@ export class PreparedEngine {
   terminate(): void {
     if (this.#taken) return;
     this.#taken = true;
-    this.#worker.terminate();
+    endWorker(this.#worker);
   }
 }
+
+/**
+ * Terminates an engine Worker and drops its handlers: WebKit kept a terminated Worker, with its handlers and what they
+ * refer to (the host, the engine's memory), as long as the page lived (iOS 26).
+ */
+function endWorker(worker: EngineWorker): void {
+  worker.terminate();
+  worker.onmessage = null;
+  worker.onerror = null;
+}
+
+/** A pod's channels (agent, console, QMP when there is one) over their rings in `memory`: through the pump Worker, or on this thread. */
+function openChannels(pumps: PumpChannels | null, memory: SharedArrayBuffer, devices: (DeviceSpec & ChannelInfo)[]) {
+  const open = (cls: DeviceClass): RingByteChannel | null => {
+    const d = devices.find((x) => x.class === cls);
+    if (!d) return null;
+    return pumps
+      ? pumps.open(`${d.slot}`, memory, d.toEngine, d.fromEngine)
+      : ringByteChannel({ buffer: memory, byteOffset: d.toEngine }, { buffer: memory, byteOffset: d.fromEngine });
+  };
+  return { agent: open("agent")!, console: open("console")!, qmp: open("qmp") };
+}
+
+let emptyMemory: SharedArrayBuffer | undefined;
+/** `PodHost.memory` once its engine has exited (made on first use: a page without cross-origin isolation has no SharedArrayBuffer). */
+const noMemory = () => (emptyMemory ??= new SharedArrayBuffer(0));
 
 function checkManifest(manifest: EngineManifest, options: { cpus: number; memoryBytes: number }): void {
   if (manifest.abi !== 1) throw new WebPodError("UNSUPPORTED", `engine ABI ${manifest.abi}, host speaks 1`);

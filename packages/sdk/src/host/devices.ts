@@ -204,12 +204,24 @@ export class DeviceWorker {
     };
     if (!spin(0, performance.now() + ms)) return false;
     spin(1, performance.now() + graceMs);
-    this.#worker.terminate();
+    this.#terminate();
     this.#error = new WebPodError("DISPOSED", `device worker ${this.url} stopped: the page went into the back/forward cache`);
     this.#stopping = Promise.resolve();
     for (const w of this.#waiters) w.reject(this.#error);
     this.#waiters.clear();
     return true;
+  }
+
+  /**
+   * Terminates the Worker and lets go of what this object holds: WebKit kept a terminated Worker with its handlers as
+   * long as the page lived (iOS 26), and theirs keep this, with the engine's memory it had.
+   */
+  #terminate(): void {
+    this.#worker.terminate();
+    this.#worker.onmessage = null;
+    this.#worker.onerror = null;
+    this.#memory = undefined;
+    this.#downloads.clear();
   }
 
   async #stop(graceMs: number): Promise<void> {
@@ -221,7 +233,7 @@ export class DeviceWorker {
       ]);
       clearTimeout(timer);
     }
-    this.#worker.terminate();
+    this.#terminate();
     // What it had not answered fails now, not at its timeout.
     this.#error ??= new WebPodError("DISPOSED", `device worker ${this.url} stopped`);
     for (const w of this.#waiters) w.reject(this.#error);
