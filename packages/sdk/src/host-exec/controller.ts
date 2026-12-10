@@ -1880,9 +1880,9 @@ export class HostExecController implements HostExecSide {
     // Every pod of the page shares one copy.
     let p = SOURCES.get(url);
     if (!p) {
-      p = fetchShared(url, "sources").then((json) => {
+      p = fetchShared(url, "sources").then(async (json) => {
         const chunks = new Set<string>();
-        return { sab: indexSources(json, chunks), chunks: [...chunks] };
+        return { sab: await indexSourcesInSteps(json, chunks), chunks: [...chunks] };
       });
       SOURCES.set(url, p);
       p.catch(() => SOURCES.delete(url));
@@ -1912,7 +1912,7 @@ export class HostExecController implements HostExecSide {
     }
     let p = LIB_CHUNKS.get(url);
     if (!p) {
-      p = fetchShared(url, "sources", { priority }).then((json) => indexSources(json));
+      p = fetchShared(url, "sources", { priority }).then((json) => indexSourcesInSteps(json));
       LIB_CHUNKS.set(url, p);
       p.catch(() => LIB_CHUNKS.delete(url));
     }
@@ -3012,6 +3012,183 @@ export function indexSources(json: SharedArrayBuffer, chunks?: Set<string>): Sha
     u8.set(p, at);
     at += p.length;
   });
+  return sab;
+}
+
+/** Yields to the page: its input and rendering go before what follows (scheduler.yield where it has one, else a task). */
+function yieldToPage(): Promise<void> {
+  const s = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  if (typeof s?.yield === "function") return s.yield();
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(0);
+  });
+}
+
+/** A JSON text that indexSourcesInSteps does not read as it is: indexSources reads it. */
+class NotPlain extends Error {}
+
+/**
+ * indexSources' index, the same bytes, read from the JSON's bytes in steps of about `stepMs` that yield to the page
+ * between them: each string is unescaped into the index as it is met, without a JSON.parse of the whole file and the
+ * copies around it (node-lib.json's indexing kept the page busy 26–53 ms, its TypeScript chunk's 14–25 ms, then their
+ * garbage). A file it does not read so is indexSources': a module id that is an array index or repeated (JSON.parse's
+ * object would change their order or value), or another shape than modules' strings and chunks.
+ */
+export async function indexSourcesInSteps(json: SharedArrayBuffer, chunks?: Set<string>, stepMs = 8): Promise<SharedArrayBuffer> {
+  try {
+    return await scanSources(new Uint8Array(json), chunks, stepMs);
+  } catch (e) {
+    if (!(e instanceof NotPlain)) throw e;
+    return indexSources(json, chunks);
+  }
+}
+
+async function scanSources(src: Uint8Array, chunks: Set<string> | undefined, stepMs: number): Promise<SharedArrayBuffer> {
+  // (unescaped bytes take no more room than their escapes)
+  const data = new Uint8Array(src.length);
+  // Each part's start and end in data: a module's id, then its source (or its chunk's file).
+  const parts: number[] = [];
+  const inChunk = new Set<number>();
+  const ids = new Set<string>();
+  const found = new Set<string>();
+  const td = new TextDecoder();
+  let i = 0;
+  let o = 0;
+  let check = 0;
+  let step = performance.now();
+  const ws = () => {
+    while (src[i] === 0x20 || src[i] === 0x0a || src[i] === 0x0d || src[i] === 0x09) i++;
+  };
+  const expect = (b: number) => {
+    ws();
+    if (src[i] !== b) throw new NotPlain();
+    i++;
+  };
+  const hex4 = (at: number): number => {
+    let v = 0;
+    for (let k = at; k < at + 4; k++) {
+      const c = src[k];
+      const d = c >= 0x30 && c <= 0x39 ? c - 0x30 : c >= 0x61 && c <= 0x66 ? c - 0x57 : c >= 0x41 && c <= 0x46 ? c - 0x37 : -1;
+      if (d < 0) throw new NotPlain();
+      v = v * 16 + d;
+    }
+    return v;
+  };
+  const put = (cp: number) => {
+    if (cp < 0x80) data[o++] = cp;
+    else if (cp < 0x800) {
+      data[o++] = 0xc0 | (cp >> 6);
+      data[o++] = 0x80 | (cp & 0x3f);
+    } else if (cp < 0x10000) {
+      data[o++] = 0xe0 | (cp >> 12);
+      data[o++] = 0x80 | ((cp >> 6) & 0x3f);
+      data[o++] = 0x80 | (cp & 0x3f);
+    } else {
+      data[o++] = 0xf0 | (cp >> 18);
+      data[o++] = 0x80 | ((cp >> 12) & 0x3f);
+      data[o++] = 0x80 | ((cp >> 6) & 0x3f);
+      data[o++] = 0x80 | (cp & 0x3f);
+    }
+  };
+  // The JSON string at i, unescaped into data: TextEncoder's bytes of JSON.parse's string (a lone surrogate U+FFFD).
+  const string = async (): Promise<[number, number]> => {
+    ws();
+    if (src[i] !== 0x22) throw new NotPlain();
+    i++;
+    const start = o;
+    for (;;) {
+      if (i >= check) {
+        check = i + 65536;
+        if (performance.now() - step > stepMs) {
+          await yieldToPage();
+          step = performance.now();
+        }
+      }
+      const b = src[i];
+      if (b === 0x22) {
+        i++;
+        return [start, o];
+      }
+      if (b === undefined || b < 0x20) throw new NotPlain();
+      if (b !== 0x5c) {
+        data[o++] = b;
+        i++;
+        continue;
+      }
+      const e = src[i + 1];
+      i += 2;
+      if (e === 0x22 || e === 0x5c || e === 0x2f) data[o++] = e;
+      else if (e === 0x6e) data[o++] = 0x0a;
+      else if (e === 0x74) data[o++] = 0x09;
+      else if (e === 0x72) data[o++] = 0x0d;
+      else if (e === 0x62) data[o++] = 0x08;
+      else if (e === 0x66) data[o++] = 0x0c;
+      else if (e === 0x75) {
+        const u = hex4(i);
+        i += 4;
+        if (u >= 0xd800 && u <= 0xdbff && src[i] === 0x5c && src[i + 1] === 0x75) {
+          const lo = hex4(i + 2);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            i += 6;
+            put(0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00));
+            continue;
+          }
+        }
+        put(u >= 0xd800 && u <= 0xdfff ? 0xfffd : u);
+      } else throw new NotPlain();
+    }
+  };
+  expect(0x7b);
+  ws();
+  if (src[i] === 0x7d) i++;
+  else
+    for (;;) {
+      const key = await string();
+      const id = td.decode(data.subarray(key[0], key[1]));
+      if (/^(0|[1-9][0-9]*)$/.test(id) || ids.has(id)) throw new NotPlain();
+      ids.add(id);
+      parts.push(key[0], key[1]);
+      expect(0x3a);
+      ws();
+      if (src[i] === 0x7b) {
+        // { "chunk": "node-lib-<name>.json" }
+        i++;
+        const k = await string();
+        if (td.decode(data.subarray(k[0], k[1])) !== "chunk") throw new NotPlain();
+        o = k[0];
+        expect(0x3a);
+        const v = await string();
+        found.add(td.decode(data.subarray(v[0], v[1])));
+        expect(0x7d);
+        inChunk.add(parts.length);
+        parts.push(v[0], v[1]);
+      } else parts.push(...(await string()));
+      ws();
+      if (src[i] !== 0x2c) break;
+      i++;
+    }
+  if (parts.length > 0) expect(0x7d);
+  ws();
+  if (i !== src.length) throw new NotPlain();
+  for (const c of found) chunks?.add(c);
+  const n = parts.length / 2;
+  const head = 8 + n * 8;
+  const sab = new SharedArrayBuffer(head + o);
+  const u8 = new Uint8Array(sab);
+  const dv = new DataView(sab);
+  u8.set(te.encode("WPNL"));
+  dv.setUint32(4, n / 2, true);
+  for (let p = 0; p < n; p++) {
+    const s = parts[2 * p];
+    dv.setUint32(8 + p * 8, head + s, true);
+    dv.setUint32(12 + p * 8, (inChunk.has(2 * p) ? 0x80000000 : 0) + (parts[2 * p + 1] - s), true);
+  }
+  u8.set(data.subarray(0, o), head);
   return sab;
 }
 

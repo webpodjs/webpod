@@ -268,6 +268,30 @@ test("settle waits for the ops sent before it (one held by a replay) before sett
   }
 });
 
+test("while nothing in the guest watches, mkdir -p makes its levels in one request", async () => {
+  let unwatched = true;
+  const { ws, fs, close } = setup({ onPageChanges: () => {}, unwatched: () => unwatched }, async () => {});
+  const made = [];
+  ws.mkdir = async (p, recursive) => {
+    made.push([p, recursive]);
+  };
+  try {
+    await fs.mkdir("/workspace/a/b/c", { recursive: true });
+    assert.deepEqual(made, [["/workspace/a/b/c", true]]);
+    // Something watches again: a level at a time.
+    unwatched = false;
+    made.length = 0;
+    ws.stat = async (p) => {
+      if (p === "/workspace") return { type: "dir", size: 0, mode: 0o40755, mtime: 1 };
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT", errno: 2 });
+    };
+    await fs.mkdir("/workspace/x/y", { recursive: true });
+    assert.deepEqual(made.map(([p, r]) => [p, !!r]), [["/workspace/x", false], ["/workspace/x/y", false]]);
+  } finally {
+    close();
+  }
+});
+
 test("with a replay consumer, mkdir -p makes one level at a time (each replayed while empty)", async () => {
   const { ws, fs, close } = setup({ onPageChanges: () => {} }, async () => {});
   const made = [];

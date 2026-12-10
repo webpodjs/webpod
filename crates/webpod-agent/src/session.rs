@@ -249,7 +249,7 @@ fn skip_to_rejoin<R: Read>(reader: &mut R, session: u64, out: &Out) -> io::Resul
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/design/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin listen-watch host-unix";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin listen-watch host-unix fs-watched";
 
 /// The session's Hello: `session=<hex>` for the host's Rejoin; `resumed` when it answers a Resume.
 fn hello(session: u64, resumed: bool) -> GuestMsg {

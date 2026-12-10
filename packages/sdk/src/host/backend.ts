@@ -79,7 +79,7 @@ export interface EngineOptions {
    * `createWorkspaceFs`; mounted at `fs.workspaceMount`, `onPageChanges` is wired to the guest's
    * inotify replay.
    */
-  createWorkspaceFs?: (port: MessagePort, options: { onPageChanges: (events: FsEvent[]) => void }) => PodFs;
+  createWorkspaceFs?: (port: MessagePort, options: { onPageChanges: (events: FsEvent[]) => void; unwatched?: () => boolean }) => PodFs;
   /** File systems frozen around a disk snapshot (the ext4 data disk under the overlay). Default ["/data"]. */
   freezePaths?: string[];
   /** Extra block devices (or a function producing them before the engine boots). */
@@ -605,6 +605,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
         if (earlyChanges && earlyChanges.length + events.length <= EARLY_CHANGES) earlyChanges.push(...events);
         else earlyChanges = null;
       },
+      unwatched: () => agent?.unwatched?.() ?? false,
     });
     mounts[workspace] = workspaceFs as PodFs;
   }
@@ -887,6 +888,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     },
     installCa: async (pem) => (await withGuest()).installCa(pem),
     notifyChanges: async (changes) => (agent ? agent.notifyChanges(changes) : false),
+    unwatched: () => agent?.unwatched?.() ?? false,
     // Before the guest there is nothing of it to sync.
     sync: async () => {
       if (agent) await agent.sync();
