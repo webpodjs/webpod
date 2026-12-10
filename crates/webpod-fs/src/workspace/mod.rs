@@ -16,6 +16,7 @@ mod fs;
 pub mod log;
 mod node;
 mod pack;
+pub mod pack_tail;
 #[cfg(test)]
 mod pack_tests;
 mod path;
