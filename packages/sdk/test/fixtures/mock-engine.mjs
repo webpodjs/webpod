@@ -47,6 +47,8 @@ parentPort.on("message", async (msg) => {
   }
   if (msg.type === "boot") {
     if (workerData?.failBoot) return post({ type: "error", message: "mock boot refused" });
+    // workerData.stallBoot: the boot goes nowhere (no channels), as an engine start stuck in Firefox 161+.
+    if (workerData?.stallBoot) return;
     const { devices } = msg;
     if (preparedWith) post({ type: "log", level: "info", text: `mock engine prepared: memory=${preparedWith.memory} tbSize=${preparedWith.tbSize} assets=${Object.keys(preparedWith.assets ?? {}).length}` });
     post({ type: "log", level: "info", text: `mock engine: ${devices.map((d) => `${d.class}:${d.id}`).join(",")} memory=${msg.memory} cpus=${msg.cpus} tbSize=${msg.tbSize}${msg.constrained ? " constrained" : ""} cmdline=${msg.kernelCmdline}` });

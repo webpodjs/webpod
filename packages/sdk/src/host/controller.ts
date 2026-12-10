@@ -160,6 +160,8 @@ export interface PodHostOptions {
   downloadStallMs?: number;
   /** Start paused, waiting for an incoming migration (memory snapshot restore). */
   incoming?: boolean;
+  /** @internal START_STALL_MS (tests). */
+  startStallMs?: number;
   /** TCG translation buffer in MiB (QEMU-Wasm: committed whole, part of the engine's memory). Engine default when unset. */
   tbSize?: number;
   /**
@@ -277,6 +279,13 @@ function bootClock(bootMs: number, stallMs: number, step: () => string) {
 
 /** PodHost.stop() waits at most this long for the devices to detach after the engine stopped. */
 const DETACH_TIMEOUT_MS = 5000;
+
+/**
+ * An incoming boot whose engine is ready (`prepared`) and reports no channels for this long (visible time) is started
+ * again, once, in a fresh Worker: in Firefox 161 and later about one such start in two stops in the engine's runtime
+ * start or QEMU's machine init, while the FS Worker restores the snapshot, and a fresh engine started then comes up.
+ */
+const START_STALL_MS = 8000;
 
 /** Starts an engine Worker and attaches the host ends of its device rings (docs/design/host-engine.md). */
 export class PodHost {
@@ -493,7 +502,8 @@ export class PodHost {
 
     const base = new URL(options.manifestUrl, globalThis.location?.href);
     const assets = prepared?.assets ?? resolveAssets(manifest, base);
-    const worker = prepared?.worker ?? (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
+    const newWorker = () => (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
+    let worker = prepared?.worker ?? newWorker();
     mark("worker");
 
     let statsOffset: number | undefined;
@@ -502,21 +512,50 @@ export class PodHost {
     let markStarted!: () => void;
     const started = new Promise<void>((r) => (markStarted = r));
     const clock = bootClock(options.bootTimeoutMs ?? 60000, options.downloadStallMs ?? 30000, () => lastStep(timeline));
+    // (START_STALL_MS: from the boot message on, once the engine is ready)
+    let ready = false;
+    let booted = false;
+    let gotChannels = false;
+    let restarted = false;
+    let stopStallWatch: (() => void) | null = null;
+    const unwatch = () => stopStallWatch?.();
+    let onMessage!: (event: { data: unknown }) => void;
+    let onError!: (event: { message?: string }) => void;
+    const watchStart = () => {
+      if (!options.incoming || !ready || !booted || gotChannels || restarted || stopStallWatch) return;
+      const ms = options.startStallMs ?? START_STALL_MS;
+      stopStallWatch = visibleTimeout(ms, () => {
+        restarted = true;
+        options.onLog?.("warn", `the engine reported no channels ${ms / 1000} s after it was ready${lastStep(timeline)}: starting a fresh one`);
+        mark("engine started again");
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.terminate();
+        worker = newWorker();
+        worker.onmessage = onMessage;
+        worker.onerror = onError;
+        worker.postMessage({ type: "boot", ...boot, assets });
+      });
+    };
     const channels = new Promise<Extract<EngineMsg, { type: "channels" }>>((resolve, reject) => {
       const fail = (exit: EngineExit) => {
         reject(new WebPodError("ENGINE_UNAVAILABLE", `engine stopped during boot: ${exit.message ?? `exit code ${exit.code}`}`));
         finish(exit);
       };
-      worker.onmessage = ({ data }) => {
+      onMessage = ({ data }) => {
         const msg = data as EngineMsg;
         switch (msg.type) {
           case "channels":
+            gotChannels = true;
+            unwatch();
             mark("channels");
             return resolve(msg);
           case "started":
             mark("started");
             return markStarted();
           case "prepared":
+            ready = true;
+            watchStart();
             return mark("prepared");
           case "phase":
             return mark(`engine ${msg.name}`);
@@ -534,7 +573,9 @@ export class PodHost {
             return fail({ reason: "error", message: msg.message ?? "engine error" });
         }
       };
-      worker.onerror = (e) => fail({ reason: "error", message: e.message ?? "engine worker error" });
+      onError = (e) => fail({ reason: "error", message: e.message ?? "engine worker error" });
+      worker.onmessage = onMessage;
+      worker.onerror = onError;
     });
     // What a prepared engine said before this host took it over (prepared, logs, a failure).
     for (const e of prepared?.events ?? []) {
@@ -552,6 +593,8 @@ export class PodHost {
       ...(options.constrained ? { constrained: true as const } : {}),
     };
     worker.postMessage({ type: "boot", ...boot, assets });
+    booted = true;
+    watchStart();
     clock.arm();
     let ch: Extract<EngineMsg, { type: "channels" }>;
     try {
@@ -563,6 +606,7 @@ export class PodHost {
       throw e;
     } finally {
       clock.cancel();
+      unwatch();
     }
 
     // Devices the engine cannot provide yet are reported in `skipped`: their Workers are released.
