@@ -25,6 +25,7 @@ const adapt = (w, name) => {
 };
 const deviceWorker = (file, workerData) => () => adapt(new Worker(new URL(`./fixtures/${file}`, import.meta.url), { workerData }), file);
 const hostNode = () => adapt(new Worker(new URL("./fixtures/mock-host-node.mjs", import.meta.url)), "host");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const js = (...actions) => ["-e", JSON.stringify(actions)];
 
 async function bootHostOnly(fsData) {
@@ -111,4 +112,38 @@ test("DeviceWorker.stopNow: terminated once its ring waits are settled; not when
   assert.equal(made.at(-1).terminated, true);
   await assert.rejects(quick.request({ type: "snapshots" }, () => true), (e) => e.code === "DISPOSED");
   await quick.stop();
+});
+
+test("a dispose that waits for the FS Worker's store: the page going into the back/forward cache terminates it at once, and the dispose ends; no released, no reload", async () => {
+  made.length = 0;
+  reloads = 0;
+  const { pod } = await bootHostOnly({ storeMs: 60_000 });
+  const seen = [];
+  pod.on("released", () => seen.push("released"));
+  let ended = false;
+  const disposing = pod.dispose().then(() => (ended = true));
+  const fs = made.find((w) => w.name === "mock-fs-worker.mjs");
+  for (let i = 0; i < 100 && !fs.sent.some((m) => m.type === "stop"); i++) await sleep(20);
+  // (its storing in: the dispose waits for it, past the 2 s grace)
+  await sleep(2500);
+  assert.equal(fs.terminated, false);
+  assert.equal(ended, false);
+  transition("pagehide", true);
+  assert.equal(fs.terminated, true);
+  assert.deepEqual(fs.sent.filter((m) => m.type === "stop").map((m) => m.quick === true), [false]);
+  await disposing;
+  transition("pageshow", true);
+  assert.deepEqual(seen, []);
+  assert.equal(reloads, 0);
+});
+
+test("dispose({ deleteStorage: true }) does not store what the FS Worker keeps for the pod's next boot: a quick stop", async () => {
+  made.length = 0;
+  const { pod } = await bootHostOnly({ storeMs: 60_000 });
+  const t0 = performance.now();
+  // (the delete that follows needs Web Locks, which node lacks)
+  await assert.rejects(pod.dispose({ deleteStorage: true }), (e) => e.code === "UNSUPPORTED" && /Web Locks/.test(e.message));
+  assert.ok(performance.now() - t0 < 1500, `${Math.round(performance.now() - t0)} ms`);
+  const fs = made.find((w) => w.name === "mock-fs-worker.mjs");
+  assert.deepEqual(fs.sent.filter((m) => m.type === "stop").map((m) => m.quick === true), [true]);
 });

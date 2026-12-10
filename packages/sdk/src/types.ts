@@ -225,7 +225,10 @@ export interface PodBackend {
    * execution origin's backend, all of the pod's. The host processes' of this page come from its hostExec.
    */
   readonly listens?: PodListens | null;
-  /** `deleteStorage`: an execution origin's backend deletes the pod's storage there once it is disposed. */
+  /**
+   * `deleteStorage`: the pod's storage is deleted once it is disposed. An execution origin's backend deletes it there;
+   * a local one does not store what it keeps for the pod's next boot (a boot snapshot's RAM), and `Pod.dispose` deletes it.
+   */
   dispose(options?: { deleteStorage?: boolean }): Promise<void>;
 }
 

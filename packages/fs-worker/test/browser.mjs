@@ -2,7 +2,8 @@
 //   node test/browser.mjs [chromium|firefox|webkit]      (ONLY=packs: the packs part alone; ONLY=lastpack
 // LASTPACK=<a>,<b>: with a and b files of 40000 bytes; ONLY=prefetchram: the warm read back of a boot snapshot's
 // RAM, timed, with BOOT_DIR a published one and PROFILE=1; PACK=0: without its RAM pack, chunk by chunk; ONLY=crashnpm
-// ROUNDS=<n>: a page gone in npm's work n times, with objects and with packs)
+// ROUNDS=<n>: a page gone in npm's work n times, with objects and with packs; STOP_BOOT_DIR=<a published boot
+// snapshot>: the check of a RAM stored at stop with it, which takes longer to store)
 // Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -69,6 +70,10 @@ function makeBoot(boot, seed) {
 if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
 else makeBoot(join(fixture, "boot"), 0);
 makeBoot(join(fixture, "boot-bg"), 1);
+// One for the store of a RAM at stop (boot-stop: nothing of it in the store before it either; STOP_BOOT_DIR: a published
+// one, whose RAM takes longer to store).
+if (process.env.STOP_BOOT_DIR) execFileSync("cp", ["-r", process.env.STOP_BOOT_DIR, join(fixture, "boot-stop")]);
+else makeBoot(join(fixture, "boot-stop"), 2);
 // A boot snapshot for a lazy RAM restore (boot.json's ram.hot): 4 MiB of RAM in 64 chunks of 64 KiB, some zero, one
 // repeated. lazy-slow/ serves its RAM pack's ranges after LAZY_DELAY_MS, lazy-fail/ fails them (all but its index).
 {

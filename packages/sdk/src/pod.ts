@@ -748,7 +748,9 @@ export class Pod {
   /**
    * Stops the pod. `deleteStorage`: then deletes what it keeps in the origin's storage (`Pod.deleteStorage` of its FS
    * Worker's pod id, where it ran: in its execution origin's frame there), so that the next boot of the id is a first
-   * one; `EBUSY` if another tab has the pod (its storage stays). An ephemeral pod keeps nothing.
+   * one; `EBUSY` if another tab has the pod (its storage stays). An ephemeral pod keeps nothing. Soon after a first boot
+   * from the image's boot snapshot it waits for the FS Worker to store the snapshot's RAM (up to 20 s), for the next boot
+   * to resume; not with `deleteStorage`, and 1 s more at most once another boot of the pod waits for its storage.
    */
   async dispose(options: { deleteStorage?: boolean } = {}): Promise<void> {
     const del = options.deleteStorage === true && !this.config.ephemeral;
@@ -762,7 +764,7 @@ export class Pod {
     this.#listens.dispose();
     await this.#hostExec.dispose();
     const remote = typeof (this.#backend as Partial<RemoteBackend>).executionOrigin === "string";
-    await this.#backend.dispose(remote && del ? { deleteStorage: true } : undefined);
+    await this.#backend.dispose(del ? { deleteStorage: true } : undefined);
     if (remote && del) {
       this.#storageDeleted = true;
       if (this.#stored) forgetStorage(this.#stored.origin, [this.#stored.name]);

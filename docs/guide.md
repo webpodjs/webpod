@@ -135,6 +135,8 @@ If the host stage fails (the net Worker does not start), `pod.ready.host` reject
 
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
+Soon after a pod's first boot from its image's boot snapshot, a dispose can take up to about 20 s. It stores the snapshot's RAM so that the pod's next boot resumes instead of booting cold. The pod also stores it by itself once it is quiet, 10–20 s after the boot, and a dispose after that is quick. If you don't want to wait, leave the dispose to finish in the background (`void pod.dispose()`). A boot of the same pod meanwhile, in the page or another tab, doesn't wait for the store: the dispose stops storing within a second and lets go of the pod, and that boot may be cold. `pod.dispose({ deleteStorage: true })` doesn't store it.
+
 ---
 
 ## 4. Running Processes & Terminals

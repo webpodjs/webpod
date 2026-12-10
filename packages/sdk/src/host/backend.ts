@@ -1042,15 +1042,25 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
         }
       : null,
     hostStage,
-    async dispose() {
+    async dispose({ deleteStorage = false } = {}) {
       if (disposed) return;
       disposed = true;
       unlisten();
-      rejectGuest(new WebPodError("DISPOSED", "pod has been disposed"));
-      if (agent) await agent.dispose().catch(() => {});
-      // The engine stage, if it is still going, ends at its next step (an engine starting is stopped once it has).
-      await engine?.stop().catch(() => {});
-      await Promise.all([fs ? (fs.release?.() ?? fs.worker.stop()) : null, options.net?.release?.()].map((p) => p?.catch(() => {})));
+      // The page going into the back/forward cache meanwhile (the FS Worker may store for seconds at stop): it is
+      // terminated there, what it stores cut, not frozen with the pod's storage (bfcache.ts).
+      const cached = (e: Event) => void ((e as PageTransitionEvent).persisted && fs?.worker.stopNow());
+      globalThis.addEventListener?.("pagehide", cached);
+      try {
+        rejectGuest(new WebPodError("DISPOSED", "pod has been disposed"));
+        if (agent) await agent.dispose().catch(() => {});
+        // The engine stage, if it is still going, ends at its next step (an engine starting is stopped once it has).
+        await engine?.stop().catch(() => {});
+        // (deleteStorage: the pod's storage is deleted next, nothing to store for its next boot)
+        const store = !deleteStorage;
+        await Promise.all([fs ? (fs.release?.({ store }) ?? fs.worker.stop(undefined, { quick: !store })) : null, options.net?.release?.()].map((p) => p?.catch(() => {})));
+      } finally {
+        globalThis.removeEventListener?.("pagehide", cached);
+      }
       // An open port's handler would keep this pod, with its engine's memory, for as long as the page lives.
       for (const p of pagePorts) p.close?.();
       void consoleReader.cancel().catch(() => {});
