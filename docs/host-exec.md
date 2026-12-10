@@ -639,6 +639,8 @@ A read-only open in a directory the process listed, right after the one before i
 
 A lookup (a stat, a read-only open) whose walk stops at a missing directory of its path counts a miss in the directory it got to; at the fourth there, that directory is listed (one round trip), and lookups under the names it does not have get ENOENT without a request, until another process changes the tree. git looks each blob up as a loose object first (`.git/objects/<xx>/<rest>`) before it reads the pack, an lstat and an open of a path whose directory is not there: a `git clone --depth 1` of TypeScript checked out 69,831 files in 14.8 s instead of 16.7 s.
 
+A write to a file its fd made or truncated (`O_CREAT`, `O_TRUNC`) has the file's attributes sent for with its last chunk, in the same round trip, and the fd's next `fstat` takes them while nothing has changed the file since: git's checkout writes each file and then fstats it for the index. In that clone, git's 69,847 `fstat`s took 88 ms instead of 1,071 ms, and its blocking 9P requests went from 148,308 to 929 with the lookups above.
+
 ### Memory
 
 What host processes hold in the browser, for setting a pod's limits on phones and tablets. On iOS and iPadOS the app's page, the execution origin's frame and every Worker (the engine's, the FS and net Workers, host processes) share one WebContent process, and with it the tab's memory limit; desktop Chromium runs the execution origin, another site, in a renderer process of its own.

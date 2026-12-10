@@ -321,3 +321,37 @@ test("lookups under a directory whose next directory is missing: it is listed at
   assert.equal(read(a, d + "/aa/obj"), "other");
   assert.equal(a.stat(d + "/aa/obj", false).size, 5);
 });
+
+test("a write to a file its fd made brings the attributes for the fstat after it; a change since sends the fstat", { skip }, () => {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const serves = [0, 1].map((i) => session(() => Atomics.add(gens[1 - i], 0, 1), () => {}));
+  const getattrs = { n: 0 };
+  const count = (msg) => { if (msg[4] === 24) getattrs.n++; return serves[0](msg.slice()).slice(); };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  const opts = { prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), msize: 65536 };
+  const a = new P9Vfs({ ...opts, call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, gen: gens[0] });
+  const b = new P9Vfs({ ...opts, call: (msg) => serves[1](msg.slice()).slice(), gen: gens[1] });
+  const d = "/workspace/wrote-stat";
+  a.mkdir(d);
+  // a checkout's file: open, write, fstat, close
+  const fd = a.open(d + "/f", O.WRONLY | O.CREAT, 0o644);
+  a.write(fd, te.encode("hello"), 0, 5, -1);
+  const g0 = getattrs.n, st = a.fstat(fd);
+  assert.equal(getattrs.n, g0, "a getattr of its own");
+  assert.equal(st.size, 5);
+  assert.deepEqual(st, b.stat(d + "/f", false));
+  // written again: the new size; another client's change of it: asked again
+  a.write(fd, te.encode("!!"), 0, 2, -1);
+  assert.equal(a.fstat(fd).size, 7);
+  const g1 = getattrs.n;
+  write(b, d + "/f", "other", O.WRONLY | O.CREAT | 0o1000);
+  assert.equal(a.fstat(fd).size, 5);
+  assert.equal(getattrs.n, g1 + 1);
+  a.close(fd);
+  // a file opened to read and write, not made: no getattr with its writes
+  const fd2 = a.open(d + "/f", 2, 0);
+  const g2 = getattrs.n;
+  a.write(fd2, te.encode("x"), 0, 1, 0);
+  assert.equal(getattrs.n, g2);
+  a.close(fd2);
+});

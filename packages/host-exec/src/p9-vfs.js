@@ -569,9 +569,9 @@ export class P9Vfs {
   fstatBegin(fd) {
     const f = this.fd(fd);
     if (!this.post) return () => this.getattr(f.fid);
-    // (the open's: openBegin's read-ahead)
-    const st = this.aheadStat(f);
-    if (st) return () => st;
+    // (the open's: openBegin's read-ahead; the last write's)
+    const st = this.aheadStat(f) ?? this.wroteStat(f);
+    if (st) return cached(() => st);
     let r;
     this.post(new Enc(T.GETATTR).u32(f.fid).u64(0x3fff).done(), (x) => { r = x; });
     return () => { const e = this.lerror(r); if (e) throw e; return this.attrs(new Dec(r)); };
@@ -611,7 +611,15 @@ export class P9Vfs {
     this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
     return this.attrs(new Dec(attr));
   }
-  fstat(fd) { const f = this.fd(fd), st = this.aheadStat(f); return st ?? this.getattr(f.fid); }
+  fstat(fd) { const f = this.fd(fd), st = this.aheadStat(f) ?? this.wroteStat(f); return st ?? this.getattr(f.fid); }
+  /** The attributes the fd's last write brought (write), while they hold: nothing changed the file or the tree since. */
+  wroteStat(f) {
+    const w = f.wst;
+    if (!w) return null;
+    if (w.g === this.seenGen && Atomics.load(this.gen, 0) === w.g && (this.inoMut.get(f.ino) ?? 0) === w.m && w.am === this.attrMut) { this.cstats.wroteStats = (this.cstats.wroteStats ?? 0) + 1; return w.st; }
+    f.wst = null;
+    return null;
+  }
   /** The attributes the fd's open read ahead (keepAhead), while they hold: the file unchanged, nor its names here. */
   aheadStat(f) { const a = f.ahead && this.aheadOf(f); return a && a.am === this.attrMut ? a.st : null; }
   /** This client changed the contents of inode ino (written, truncated): the read-ahead windows on it are dropped. */
@@ -994,7 +1002,7 @@ export class P9Vfs {
       // after (readFile): whether what it sent went with the fid the open took.
       if (after) after.took = !!got;
       const { fid, qid } = got || this.openSlow(path, flags, mode);
-      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), acc: flags & O.ACCMODE, dir: !!(qid.type & QTDIR), path, ino: qid.path };
+      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), acc: flags & O.ACCMODE, dir: !!(qid.type & QTDIR), path, ino: qid.path, made: !!(flags & (O.CREAT | O.TRUNC)) };
       this.fds.set(fd, f);
       if (flags & O.TRUNC && !f.dir) this.inoChanged(f.ino);
       if (ahead && after.took && !f.dir) this.keepAhead(fd, f, ahead);
@@ -1210,9 +1218,23 @@ export class P9Vfs {
     const placed = f.append && this.serverAppend;
     let at = placed ? 0 : f.append ? this.getattr(f.fid).size : pos < 0 ? f.pos : pos, done = 0;
     const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    // A file this fd made or truncated (a checkout's, an extract's): the last chunk's Tgetattr goes with it, for the
+    // fstat that comes next (git's of each file it checks out, a round trip of its own: wroteStat).
+    const stat = f.made && this.post && this.gen && !placed;
     while (done < len) {
       const chunk = src.subarray(off + done, off + Math.min(len, done + this.msize - IOHDR));
-      const k = this.rpc(new Enc(T.WRITE).u32(f.fid).u64(at + done).u32(chunk.length).raw(chunk).done()).u32();
+      const msg = new Enc(T.WRITE).u32(f.fid).u64(at + done).u32(chunk.length).raw(chunk).done();
+      let k;
+      if (stat && done + chunk.length >= len) {
+        let w, a;
+        this.post(msg, (r) => { w = r; });
+        this.post(new Enc(T.GETATTR).u32(f.fid).u64(0x3fff).done(), (r) => { a = r; });
+        this.drain();
+        const e = this.lerror(w);
+        if (e) throw e;
+        k = new Dec(w).u32();
+        f.wst = !this.lerror(a) && k === chunk.length ? { st: this.attrs(new Dec(a)), g: this.seenGen, m: this.inoMut.get(f.ino) ?? 0, am: this.attrMut } : null;
+      } else k = this.rpc(msg).u32();
       done += k;
       if (k < chunk.length) break;
     }
