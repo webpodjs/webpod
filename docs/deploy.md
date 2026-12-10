@@ -242,7 +242,7 @@ A static host on **another site** than the app (another registrable domain: not 
 | Path | Headers |
 |---|---|
 | everything | `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: cross-origin`, `Document-Isolation-Policy: isolate-and-require-corp` |
-| `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'` (a shared one: `connect-src 'self' https:`, below) |
+| `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'` (a shared one: `connect-src 'self' https:`, below; `'wasm-unsafe-eval'`: the frame hands host processes' compiled wasm modules on, which Firefox refuses without it) |
 | `fs-worker/*`, `net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
 | `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
