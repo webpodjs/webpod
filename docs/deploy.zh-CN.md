@@ -72,7 +72,7 @@ await bootPod({
 
 | 资产 | 发布 | 内容 |
 |---|---|---|
-| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | 引擎 dist（`engine-manifest.json` 及其列出的文件；自 0.5 起包括客户机包的 gzip 副本 `webpod-guest.data.gz`）。QEMU-Wasm 采用 GPL-2.0 许可，与 Apache-2.0 许可的各个包分开分发 |
+| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | 引擎 dist（`engine-manifest.json` 及其列出的文件；自 0.5 起包括客户机包的 gzip 副本 `webpod-guest.data.gz`，以及恢复时改为加载的 ROM 包 `webpod-guest-roms.data` 及其 gzip 副本和加载器）。QEMU-Wasm 采用 GPL-2.0 许可，与 Apache-2.0 许可的各个包分开分发 |
 | `webpodjs-<package>-X.Y.Z.tgz` | webpod | npm 包：`@webpodjs/sdk`、`react`、`vite-plugin`、`fs-worker`、`net-worker`、`abi` |
 | `webpodjs-host-exec-X.Y.Z.tgz` | webpod | `@webpodjs/host-exec`（自 0.2.0 起）：宿主进程的 node Worker，只打包，不发布到 npm |
 | `release.json`、`SHA256SUMS` | webpod | 索引（引擎构建 id、各个包）和校验和 |

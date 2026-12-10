@@ -528,14 +528,16 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     if (options.cmdline === undefined && published.kernelCmdline !== undefined) options = { ...options, kernelCmdline: published.kernelCmdline };
   }
   const tbSize = options.tbSize ?? (constrainedDevice() ? 128 : 256);
-  const prepare = (): Promise<PreparedEngine> | undefined => {
+  // `later`: the boot may resume (a boot snapshot was chosen, or a memory snapshot given), so the engine may leave the
+  // guest package to its boot message (an incoming boot needs only its ROMs); a cold boot's engine fetches it at once.
+  const prepare = (later = false): Promise<PreparedEngine> | undefined => {
     if (options.prepare === false || noGuest) return undefined;
-    const p = PodHost.prepare({ manifestUrl: options.manifestUrl!, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest });
+    const p = PodHost.prepare({ manifestUrl: options.manifestUrl!, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest, ...(later ? { guest: "later" as const } : {}) });
     p.catch(() => {}); // reported by the boot that awaits it
     return p;
   };
   // The engine starts while the FS Worker opens (or restores) its volumes.
-  const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
+  const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare(!!published || !!options.snapshot);
   let fs: FsWorkerAttachment | undefined;
   try {
     fs = typeof options.fs === "function" ? await opening : options.fs;

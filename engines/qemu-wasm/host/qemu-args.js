@@ -10,7 +10,9 @@
 //   node qemu-args.js boot.json [--native DIR]         // prints { args } as JSON
 //
 // `boot` is the boot message of docs/design/host-engine.md ({ memory, cpus, kernelCmdline, devices,
-// incoming }). Frontends get ids dev-wp<slot> and fixed PCI addresses on pci.0 in this order:
+// incoming }), with `resumeOnly` where the engine Worker has no kernel or initramfs to give (an incoming boot that
+// loaded the ROM package): the machine then has the same RAM blocks without them (the PVH option ROM given as such),
+// which a resume needs, since its RAM and device state come from the snapshot. Frontends get ids dev-wp<slot> and fixed PCI addresses on pci.0 in this order:
 // virtio-rng 03, virtio-serial 04 (when a console or agent exists), then the remaining PCI devices
 // in device-table order with blk last, from 05. In native mode chardevs become UNIX sockets
 // DIR/<device id>.sock (server, nowait), disks are files (disks[serial] or DIR/<serial>.img), net
@@ -100,9 +102,15 @@ export function buildArgs(m, { native = null } = {}) {
     "-L", native?.bios ?? "/pack/", "-bios", "qboot.rom",
     // Entropy for the guest (QEMU's builtin backend: crypto.getRandomValues under emscripten).
     "-device", `virtio-rng-pci,id=dev-rng,bus=pci.0,addr=${hex(3)}`,
-    "-kernel", native?.kernel ?? (native ? `${dir}/vmlinux` : "/pack/vmlinux"),
-    "-initrd", native?.initrd ?? (native ? `${dir}/initramfs.cpio` : "/pack/initramfs.cpio"),
-    "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
+    ...(m.incoming && m.resumeOnly
+      ? // (an incoming boot loads no ROM blob into RAM: only the RAM block set must match, and the PVH path's option
+        // ROM is in it, found in -L as -bios is)
+        ["-option-rom", "pvh.bin,bootindex=0"]
+      : [
+        "-kernel", native?.kernel ?? (native ? `${dir}/vmlinux` : "/pack/vmlinux"),
+        "-initrd", native?.initrd ?? (native ? `${dir}/initramfs.cpio` : "/pack/initramfs.cpio"),
+        "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
+      ]),
   ];
   if (m.incoming) args.push("-incoming", "defer");
   const chardevs = new Map();

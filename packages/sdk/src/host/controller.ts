@@ -469,7 +469,7 @@ export class PodHost {
     const assets = resolveAssets(manifest, base);
     const worker = (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
     const prepared = new PreparedEngine(manifest, assets, worker);
-    worker.postMessage({ type: "prepare", assets, memory: memoryArg(options.memoryBytes), ...(options.tbSize ? { tbSize: options.tbSize } : {}) });
+    worker.postMessage({ type: "prepare", assets, memory: memoryArg(options.memoryBytes), ...(options.tbSize ? { tbSize: options.tbSize } : {}), ...(options.guest ? { guest: options.guest } : {}) });
     return prepared;
   }
 
@@ -707,6 +707,11 @@ export interface PrepareOptions {
   manifestUrl: string;
   memoryBytes: number;
   tbSize?: number;
+  /**
+   * "later": the boot may resume a snapshot (its message says whether: `incoming`), so an engine that can leave the
+   * guest package to it does (QEMU-Wasm: an incoming boot needs only its ROMs; any other one fetches the package then).
+   */
+  guest?: "later";
   createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
   loadManifest?: (url: string) => Promise<EngineManifest>;
 }

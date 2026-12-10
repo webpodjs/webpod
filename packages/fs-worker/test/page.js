@@ -1675,7 +1675,7 @@ async function lazyRam() {
   const resume = async (podId, dir, e, extra = {}) => {
     const wk = startWorker();
     const vol = await wk.request({ type: "init", podId, imageUrl: "/fixture/root.img", dataSize: hdr.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 }, sweepChunksMs: 1e9, ...extra }, (m) => m.type === "volumes" || m.type === "error");
-    const imp = await wk.request({ type: "fetch-boot-snapshot", url: dir, name: "boot", lazy: true }, (m) => m.type === "boot-snapshot" || m.type === "error");
+    const imp = await wk.request({ type: "fetch-boot-snapshot", url: dir, name: "boot", key: `k-${podId}`, lazy: true }, (m) => m.type === "boot-snapshot" || m.type === "error");
     const rst = await wk.request({ type: "restore", name: "boot", force: true }, (m) => m.type === "restored" || m.type === "error");
     const r = rings();
     for (const [n, d] of [[0, { serial: "webpod-root" }], [1, { serial: "webpod-data" }], [2, { id: "webpod-ws" }]]) {
@@ -1722,11 +1722,18 @@ async function lazyRam() {
     loaded !== null && es.same() && Atomics.load(es.lz, 3) === 0 && loaded.poisonViolations === 1 && loaded.chunks > 0,
     { loaded, same: es.same(), armed: Atomics.load(es.lz, 3), said: ps.wk.logs.filter((l) => /before it was in/.test(l.text)).map((l) => l.text) });
   timings.lazyRam = { lastMs, loadedMs: loaded?.ms };
+  // (stored, its key written once all of it is: the next pod finds its chunks in the store)
+  for (let i = 0; i < 100; i++) {
+    const ready = await ps.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy" }, (m) => m.type === "boot-snapshot-ready");
+    if (ready.ready) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
   await end(ps);
 
-  // Its chunks in the store (stored at the end of the load): restored at once, nothing armed.
+  // Its chunks in the store (stored at the end of the load; the same pod's, which an origin without OPFS keeps too):
+  // restored at once, nothing armed.
   const el = engine();
-  const pl = await resume("e2e-lazy-local", "/fixture/lazy/", el);
+  const pl = await resume("e2e-lazy", "/fixture/lazy/", el);
   check("lazy RAM: from the store, all in at the restore", pl.imp.lazy === true && pl.rm?.lazy?.missing === 0 && el.same() && Atomics.load(el.lz, 3) === 0,
     { imp: err(pl.imp) ?? pl.imp.lazy, rm: err(pl.rm) ?? pl.rm?.lazy, same: el.same() });
   await end(pl);

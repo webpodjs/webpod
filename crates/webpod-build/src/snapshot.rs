@@ -386,6 +386,9 @@ struct Machine<'a> {
     engine: &'a Engine,
     table: Value,
     wasm_args: Vec<String>,
+    /// The engine's arguments for the check's resume: incoming, and `resumeOnly` (no kernel or initramfs, as the
+    /// engine Worker resumes with its ROM package) where the engine's qemu-args.js has it.
+    resume_args: Vec<String>,
     work: PathBuf,
 }
 
@@ -400,7 +403,11 @@ impl Machine<'_> {
         let root = self.o.image.join("root.erofs");
         fs::create_dir_all(self.work.join(EMPTY_EXPORT)).map_err(|e| e.to_string())?;
         let (args, sockets) = native_args(
-            &self.wasm_args,
+            if incoming {
+                &self.resume_args
+            } else {
+                &self.wasm_args
+            },
             &self.table,
             &Run {
                 ram: ram_file,
@@ -416,7 +423,7 @@ impl Machine<'_> {
         let mut cmd = Command::new(&self.o.qemu);
         cmd.args(&args);
         cmd.envs(env.iter().map(|(k, v)| (k, v)));
-        if incoming {
+        if incoming && !args.iter().any(|a| a == "-incoming") {
             cmd.args(["-incoming", "defer"]);
         }
         let child = cmd
@@ -865,11 +872,15 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         "devices": table,
     });
     let wasm_args = engine.args(&o.node, &boot_msg)?;
+    let mut resume_msg = boot_msg.clone();
+    resume_msg["incoming"] = json!(true);
+    resume_msg["resumeOnly"] = json!(true);
     let m = Machine {
         o,
         engine: &engine,
         table: table.clone(),
         wasm_args: wasm_args.clone(),
+        resume_args: engine.args(&o.node, &resume_msg)?,
         work: work.clone(),
     };
     let shm = if Path::new("/dev/shm").is_dir() {

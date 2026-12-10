@@ -72,7 +72,7 @@ Each release carries everything prebuilt, made for each other, in two GitHub rel
 
 | Asset | Release | What |
 |---|---|---|
-| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | the engine dist (`engine-manifest.json` and the files it names; from 0.5 with the guest package's gzip copy, `webpod-guest.data.gz`). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
+| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | webpod | the engine dist (`engine-manifest.json` and the files it names; from 0.5 with the guest package's gzip copy, `webpod-guest.data.gz`, and the ROM package a resume loads instead, `webpod-guest-roms.data` with its gzip copy and loaders). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
 | `webpodjs-<package>-X.Y.Z.tgz` | webpod | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
 | `webpodjs-host-exec-X.Y.Z.tgz` | webpod | `@webpodjs/host-exec` (from 0.2.0): the host processes' node Worker, packed only, not on npm |
 | `release.json`, `SHA256SUMS` | webpod | the index (engine build id, packages) and checksums |
