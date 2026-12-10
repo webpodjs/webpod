@@ -684,17 +684,26 @@ impl Touch {
         Ok(None)
     }
 
-    /// The chunks of `chunk_size` bytes in the order of their first touch (none when userfaultfd was not available).
-    fn chunks(&self, chunk_size: u32) -> Vec<usize> {
+    /// The chunks of `chunk_size` bytes in the order of their first touch, or why there is none: touch.c's
+    /// `#unavailable` (no userfaultfd: it needs root or vm.unprivileged_userfaultfd=1) or `#error` lines.
+    fn chunks(&self, chunk_size: u32) -> std::result::Result<Vec<usize>, String> {
+        let log =
+            fs::read_to_string(&self.log).map_err(|e| format!("{}: {e}", self.log.display()))?;
+        if let Some(why) = log.lines().find(|l| l.starts_with('#')) {
+            return Err(why.trim_start_matches('#').to_string());
+        }
         let per = (u64::from(chunk_size) / 4096).max(1);
         let mut seen = std::collections::HashSet::new();
-        fs::read_to_string(&self.log)
-            .unwrap_or_default()
+        let order: Vec<usize> = log
             .lines()
             .filter_map(|l| l.trim().parse::<u64>().ok())
             .map(|page| (page / per) as usize)
             .filter(|c| seen.insert(*c))
-            .collect()
+            .collect();
+        if order.is_empty() {
+            return Err("the resume touched no page".into());
+        }
+        Ok(order)
     }
 }
 
@@ -833,64 +842,83 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
 
     // Self-check: resume from the artefacts in a fresh QEMU, on copies of the RAM and data disk, as PodHost does
     // after a resume: the agent's Resume, the shares mounted; then the guest's own look at its root. Where touch.c
-    // runs (Linux), the RAM's pages come in as the resumed guest first touches them, which orders the RAM's pack.
+    // runs (Linux), the RAM's pages come in as the resumed guest first touches them, which orders the RAM's pack; a
+    // check that fails so is run again without it (the order is worth no failed image build).
     let t1 = Instant::now();
-    let touch = Touch::new(&work, &ram_b, &ram)?;
-    if touch.is_none() {
-        sparse_copy(&ram, &ram_b)?;
-    }
     let data_check = work.join("data-check.img");
-    sparse_copy(&data, &data_check)?;
-    let (mut qb, socks) = m.start(
-        &ram_b,
-        &data_check,
-        true,
-        touch.as_ref().map_or(&[][..], |t| &t.env),
-    )?;
-    let check = (|| -> Result<u64> {
-        let mut qmp = Qmp::connect(&socks["qmp"])?;
-        // Connected before the guest runs, as PodHost's ring is.
-        let mut agent = Agent::connect(&socks["agent"])?;
-        qmp.cmd(
-            "migrate-set-capabilities",
-            json!({ "capabilities": [{ "capability": "x-ignore-shared", "state": true }] }),
-        )?;
-        let dev = boot.join("devstate.bin");
-        qmp.cmd(
-            "migrate-incoming",
-            json!({ "uri": format!("file:{}", dev.display()) }),
-        )?;
-        qmp.wait_status(
-            "query-status",
-            "status",
-            &["paused", "running"],
-            Duration::from_secs(30),
-        )?;
-        qmp.cmd("cont", json!({}))?;
-        agent
-            .resume(Duration::from_secs(30))
-            .map_err(|e| format!("resumed guest: {e}"))?;
-        for (req, (share, at, msize)) in share_mounts(&table).into_iter().enumerate() {
+    let check = |touch: Option<&Touch>| -> Result<u64> {
+        if touch.is_none() {
+            sparse_copy(&ram, &ram_b)?;
+        }
+        sparse_copy(&data, &data_check)?;
+        let env = touch.map_or(&[][..], |t| &t.env);
+        let (mut qb, socks) = m.start(&ram_b, &data_check, true, env)?;
+        let r = (|| -> Result<u64> {
+            let mut qmp = Qmp::connect(&socks["qmp"])?;
+            // Connected before the guest runs, as PodHost's ring is.
+            let mut agent = Agent::connect(&socks["agent"])?;
+            qmp.cmd(
+                "migrate-set-capabilities",
+                json!({ "capabilities": [{ "capability": "x-ignore-shared", "state": true }] }),
+            )?;
+            let dev = boot.join("devstate.bin");
+            qmp.cmd(
+                "migrate-incoming",
+                json!({ "uri": format!("file:{}", dev.display()) }),
+            )?;
+            qmp.wait_status(
+                "query-status",
+                "status",
+                &["paused", "running"],
+                Duration::from_secs(30),
+            )?;
+            qmp.cmd("cont", json!({}))?;
             agent
-                .mount(req as u32 + 1, &share, at, msize, Duration::from_secs(30))
-                .map_err(|e| format!("resumed guest: mount {share} on {at}: {e}"))?;
-        }
-        let mut con = Console::connect(&socks["console"])?;
-        let out = con.run(
-            "cat /etc/webpod/image.json >/dev/null && mount | grep -c ' on / type overlay'",
-            Duration::from_secs(30),
-        )?;
-        if !out.contains("\n1") {
-            return Err("resumed guest does not see its overlay root".into());
-        }
-        let _ = qmp.cmd("quit", json!({}));
-        Ok(t1.elapsed().as_millis() as u64)
-    })();
-    let _ = qb.kill();
-    let _ = qb.wait();
-    let _ = fs::remove_file(&ram_b);
-    let resume_ms = check?;
-    let hot = touch.map(|t| t.chunks(o.chunk_size)).unwrap_or_default();
+                .resume(Duration::from_secs(30))
+                .map_err(|e| format!("resumed guest: {e}"))?;
+            for (req, (share, at, msize)) in share_mounts(&table).into_iter().enumerate() {
+                agent
+                    .mount(req as u32 + 1, &share, at, msize, Duration::from_secs(30))
+                    .map_err(|e| format!("resumed guest: mount {share} on {at}: {e}"))?;
+            }
+            let mut con = Console::connect(&socks["console"])?;
+            let out = con.run(
+                "cat /etc/webpod/image.json >/dev/null && mount | grep -c ' on / type overlay'",
+                Duration::from_secs(30),
+            )?;
+            if !out.contains("\n1") {
+                return Err("resumed guest does not see its overlay root".into());
+            }
+            let _ = qmp.cmd("quit", json!({}));
+            Ok(t1.elapsed().as_millis() as u64)
+        })();
+        let _ = qb.kill();
+        let _ = qb.wait();
+        let _ = fs::remove_file(&ram_b);
+        r
+    };
+    let touch = Touch::new(&work, &ram_b, &ram)?;
+    let mut hot = Vec::new();
+    let resume_ms = match &touch {
+        Some(t) => match check(Some(t)) {
+            Ok(ms) => {
+                match t.chunks(o.chunk_size) {
+                    Ok(order) => hot = order,
+                    Err(why) => eprintln!(
+                        "webpod-build: no RAM touch order ({why}): the RAM pack is in chunk order"
+                    ),
+                }
+                ms
+            }
+            Err(e) => {
+                eprintln!(
+                    "webpod-build: the self-check with the RAM touch order failed ({e}): checking without it, the RAM pack in chunk order"
+                );
+                check(None)?
+            }
+        },
+        None => check(None)?,
+    };
 
     let ram_m = crate::build::write_manifest(&ram, o.chunk_size)?;
     let data_m = crate::build::write_manifest(&data, o.chunk_size)?;
@@ -1127,10 +1155,24 @@ mod tests {
             env: vec![],
             log: log.clone(),
         };
-        assert_eq!(t.chunks(262144), vec![2, 0, 1, 62]);
-        assert_eq!(t.chunks(4096), vec![130, 0, 129, 63, 64, 4000]);
+        assert_eq!(t.chunks(262144).unwrap(), vec![2, 0, 1, 62]);
+        assert_eq!(t.chunks(4096).unwrap(), vec![130, 0, 129, 63, 64, 4000]);
+        // touch.c's reasons: no order
+        fs::write(&log, "#unavailable userfaultfd: Operation not permitted\n").unwrap();
+        assert_eq!(
+            t.chunks(262144).unwrap_err(),
+            "unavailable userfaultfd: Operation not permitted"
+        );
+        fs::write(&log, "130\n#error UFFDIO_COPY: Bad address\n").unwrap();
+        assert!(
+            t.chunks(262144)
+                .unwrap_err()
+                .starts_with("error UFFDIO_COPY")
+        );
+        fs::write(&log, "").unwrap();
+        assert!(t.chunks(262144).is_err());
         fs::remove_file(&log).unwrap();
-        assert!(t.chunks(262144).is_empty(), "no log: no order");
+        assert!(t.chunks(262144).is_err(), "no log: no order");
         fs::remove_dir_all(&dir).unwrap();
     }
 
