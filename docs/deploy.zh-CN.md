@@ -242,7 +242,7 @@ const pod = await Pod.boot({
 | 路径 | 响应头 |
 |---|---|
 | 全部 | `Cross-Origin-Embedder-Policy: require-corp`、`Cross-Origin-Resource-Policy: cross-origin`、`Document-Isolation-Policy: isolate-and-require-corp` |
-| `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`（共享的执行源：`connect-src 'self' https:`，见下文） |
+| `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'`（共享的执行源：`connect-src 'self' https:`，见下文；`'wasm-unsafe-eval'`：iframe 会把宿主进程编译好的 wasm 模块转交出去，没有它 Firefox 会拒绝） |
 | `fs-worker/*`、`net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
 | `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
