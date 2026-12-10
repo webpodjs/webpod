@@ -19,6 +19,7 @@ mod pack;
 #[cfg(test)]
 mod pack_tests;
 mod path;
+pub mod read_cache;
 #[cfg(test)]
 mod tests;
 
