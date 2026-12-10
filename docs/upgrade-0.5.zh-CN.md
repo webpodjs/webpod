@@ -35,6 +35,7 @@
 
 - **自己部署的执行源**（`dist-exec/` 的副本、自己的主机）必须换成 0.5 的，与每个版本相同。0.5 之前的执行源会拒绝 `waitFor: "workspace"`（`UNSUPPORTED`，消息以 `UNSUPPORTED: waitFor "workspace":` 开头），并以 `UNSUPPORTED` 回答 `Pod.listStorage({ executionOrigin })` 和 `Pod.deleteStorage(id, { executionOrigin })`。
 - **为每个文件发送 `Document-Isolation-Policy: isolate-and-require-corp`**，与 COEP 和 CORP 放在一起（`dist-exec/_headers` 以及 `vite dev`/`vite preview` 已经如此）。没有它时，如果上层页面是用 DIP 而非 COOP/COEP 隔离的，或者没有隔离，Chromium 不会隔离该 iframe，宿主进程也无法在其中运行（[部署](deploy.zh-CN.md)，“执行源”）。
+- **webpodexec.top 只提供 0.4 和 0.5 两条版本线**：从 0.5.0 起，它只提供最新的次版本线和它之前的一条（见 [webpod-exec 的 README](https://github.com/webpodjs/webpod-exec#versions-served) 的“Versions served”），因此 0.6.0 会移除 0.4.x。仍在使用 0.3.4 或更早版本 SDK、其 pod 使用默认执行源（使用 `hostExec.node` 且未设置 `executionOrigin`）的应用将无法在那里启动（`ENGINE_UNAVAILABLE`：iframe 没有响应）。这些应用可以升级、自己部署执行源，或用 `executionOrigin: false` 让 pod 在自己的页面中运行（仅限可信代码）。
 
 ## 存储
 
