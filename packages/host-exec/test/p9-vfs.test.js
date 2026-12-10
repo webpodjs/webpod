@@ -288,3 +288,36 @@ test("opens of a directory's files in readdir order: the next ones go ahead, eac
   // (but the directories' it caches)
   assert.equal(held.size, a.dirs.size, "fids left held");
 });
+
+test("lookups under a directory whose next directory is missing: it is listed at the fourth, the next ones answered here; another client's change is seen", { skip }, () => {
+  const gens = [0, 1].map(() => new Int32Array(new SharedArrayBuffer(4)));
+  const serves = [0, 1].map((i) => session(() => Atomics.add(gens[1 - i], 0, 1), () => {}));
+  let requests = 0;
+  const count = (msg) => { requests++; return serves[0](msg.slice()).slice(); };
+  const queue = [], flush = () => { while (queue.length) { const [msg, cb] = queue.shift(); const r = count(msg); cb?.(r); } };
+  const opts = { prefix: "/workspace", errname: (e) => ERR[e], creds: () => ({ uid: 0, gid: 0, umask: 0o22 }), msize: 65536 };
+  const a = new P9Vfs({ ...opts, call: (msg) => { msg = msg.slice(); flush(); return count(msg); }, post: (msg, cb) => queue.push([msg.slice(), cb]), drain: flush, poll: () => {}, gen: gens[0] });
+  const b = new P9Vfs({ ...opts, call: (msg) => serves[1](msg.slice()).slice(), gen: gens[1] });
+  // git's loose objects of a clone whose objects are in a pack: <gitdir>/objects/<xx>/<rest>, no <xx> there
+  const d = "/workspace/absent-dirs/objects";
+  b.mkdir("/workspace/absent-dirs");
+  b.mkdir(d);
+  b.mkdir(d + "/pack");
+  let before = 0;
+  for (let i = 0; i < 16; i++) {
+    const p = d + "/" + (10 + i).toString(16) + "/" + "0".repeat(38);
+    if (i === 4) before = requests;
+    assert.throws(() => a.stat(p, false), { code: "ENOENT" });
+    assert.throws(() => a.open(p, 0), { code: "ENOENT" });
+  }
+  assert.equal(requests - before, 0, "requests once the directory was listed");
+  // its own directory made there: there, and found
+  a.mkdir(d + "/ff");
+  write(a, d + "/ff/obj", "own");
+  assert.equal(read(a, d + "/ff/obj"), "own");
+  // another client's: seen (its change drops what this one knows)
+  b.mkdir(d + "/aa");
+  write(b, d + "/aa/obj", "other");
+  assert.equal(read(a, d + "/aa/obj"), "other");
+  assert.equal(a.stat(d + "/aa/obj", false).size, 5);
+});
