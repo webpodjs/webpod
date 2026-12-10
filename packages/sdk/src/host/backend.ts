@@ -1114,6 +1114,7 @@ async function bootEngine(
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
     downloadStallMs: options.downloadStallMs,
+    downloads: fsAttachment?.worker,
     tbSize,
     constrained: constrainedDevice(),
     pumps: options.pumps,
