@@ -222,7 +222,7 @@ fn pack_cmd(args: &[String]) -> Result<(), String> {
     let wpim = format!("{image}.wpim");
     let manifest = Manifest::decode(&std::fs::read(&wpim).map_err(|e| format!("{wpim}: {e}"))?)
         .map_err(|e| e.to_string())?;
-    let packed = build::write_pack(std::path::Path::new(image), &manifest)?;
+    let (packed, _) = build::write_pack(std::path::Path::new(image), &manifest, &[])?;
     println!(
         "{}",
         serde_json::json!({ "pack": format!("{image}.wpz"), "packedBytes": packed, "uniqueBytes": manifest.unique_bytes() })
