@@ -96,6 +96,8 @@ export interface EngineOptions {
   /** See PodHostOptions.pumps / createPumpWorker. */
   pumps?: "worker" | "main";
   createPumpWorker?: () => import("./channel.js").PumpWorker;
+  /** @internal PodHostOptions.startStallMs (tests). */
+  engineStartStallMs?: number;
   /** Guest console output from the first byte, e.g. to show boot messages (pod.console still gets everything). */
   onConsole?: (bytes: Uint8Array) => void;
   /**
@@ -1323,6 +1325,7 @@ async function bootEngine(
     constrained: constrainedDevice(),
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
+    ...(options.engineStartStallMs !== undefined ? { startStallMs: options.engineStartStallMs } : {}),
     beforeAttach: imported && stall.race(imported),
     timeline: devices.timeline,
   }).catch((e: unknown) => {
