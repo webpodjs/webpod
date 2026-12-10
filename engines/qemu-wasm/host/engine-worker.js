@@ -177,6 +177,12 @@ async function gunzipped(body) {
  * is in mod.
  */
 async function loadAssets(assets, mod, wasmModule) {
+  // The runtime's small scripts (the guest package's loader, emscripten's module, the pthreads' script), asked for
+  // with the downloads rather than once they are in: a Worker's module imports go at a lower priority than a boot
+  // snapshot's range requests, and on a slow network waited behind the whole RAM (2 Mbit/s: the loader 28 s, and the
+  // boot missed its deadline). Their imports below find them loaded; the pthreads' script is in the HTTP cache.
+  const scripts = Promise.all([import(assets.dataLoaderModule), import(assets.js), fetch(assets.worker, { credentials: "same-origin" }).then((r) => r.arrayBuffer())]);
+  scripts.catch(() => {}); // the imports that need them fail with it
   const parts = [];
   const expected = wasmModule ? 1 : 2;
   let last = 0, timer = null;
