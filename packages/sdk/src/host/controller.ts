@@ -316,6 +316,12 @@ const DETACH_TIMEOUT_MS = 5000;
  * Worker's new Worker() blocking there, and a fresh engine started then comes up.
  */
 const START_STALL_MS = 8000;
+/**
+ * A cold boot's, from the end of its engine's downloads (its runtime starts after them: an engine prepared at once
+ * stops before `prepared`, its last step `downloaded`). Longer: the wasm may still be compiling then, and the runtime
+ * makes its thread pool after it.
+ */
+const COLD_START_STALL_MS = 15000;
 
 /** Starts an engine Worker and attaches the host ends of its device rings (docs/design/host-engine.md). */
 export class PodHost {
@@ -548,21 +554,30 @@ export class PodHost {
     let markStarted!: () => void;
     const started = new Promise<void>((r) => (markStarted = r));
     const clock = bootClock(options.bootTimeoutMs ?? 60000, options.downloadStallMs ?? 30000, () => lastStep(timeline), options.downloads);
-    // (START_STALL_MS: from the boot message on, once the engine is ready)
+    // (START_STALL_MS: from the boot message on, once the engine is ready; COLD_START_STALL_MS: once its downloads are
+    // done, an engine that reports none counting as done)
     let ready = false;
+    let downloaded = true;
     let booted = false;
     let gotChannels = false;
     let restarted = false;
     let stopStallWatch: (() => void) | null = null;
-    const unwatch = () => stopStallWatch?.();
+    const unwatch = () => {
+      stopStallWatch?.();
+      stopStallWatch = null;
+    };
     let onMessage!: (event: { data: unknown }) => void;
     let onError!: (event: { message?: string }) => void;
     const watchStart = () => {
-      if (!options.incoming || !ready || !booted || gotChannels || restarted || stopStallWatch) return;
-      const ms = options.startStallMs ?? START_STALL_MS;
+      // A cold boot's engine prepared with the ROMs only fetches its guest package after the boot message: the watch
+      // stops while it downloads, and starts over once it is in.
+      if (!(options.incoming ? ready : downloaded) || !booted || gotChannels || restarted) return unwatch();
+      if (stopStallWatch) return;
+      const ms = options.startStallMs ?? (options.incoming ? START_STALL_MS : COLD_START_STALL_MS);
       stopStallWatch = visibleTimeout(ms, () => {
         restarted = true;
-        options.onLog?.("warn", `the engine reported no channels ${ms / 1000} s after it was ready${lastStep(timeline)}: starting a fresh one`);
+        stopStallWatch = null;
+        options.onLog?.("warn", `the engine reported no channels ${ms / 1000} s after it was ${options.incoming ? "ready" : "downloaded"}${lastStep(timeline)}: starting a fresh one`);
         mark("engine started again");
         endWorker(worker);
         worker = newWorker();
@@ -596,6 +611,8 @@ export class PodHost {
           case "progress":
             if (msg.done) mark("downloaded");
             options.onDownload?.();
+            downloaded = msg.done === true;
+            watchStart();
             return clock.progress(msg);
           case "stats":
             statsOffset = msg.offset;
