@@ -341,6 +341,8 @@ const open = await pod.net.listening(); // [{ port: 5173, address: "::", runner:
 
 默认情况下每个预览运行在各自独立的预览源（Preview Origin）上：容器内页面无法访问宿主应用的 DOM、Cookie 或 OPFS 存储，客户端路由看到的也是容器服务的原始路径（详见 [docs/deploy.md](deploy.md) 的“Previews and isolation”一节）。
 
+在 Firefox 中，如果预览页面上有尚未结束的流式响应，预览每次重新加载时控制台都会输出 `Failed to load ''. A ServiceWorker intercepted the request and encountered an unexpected error.`。开发服务器的实时重载就是这样的响应（`EventSource`）。只要页面离开由 Service Worker 提供的流式响应，Firefox 就会输出这条信息，并没有出错。
+
 ---
 
 ## 7. 高速 Node.js（`hostExec`）与 Wasm 工具（`wpm`）
