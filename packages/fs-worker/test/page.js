@@ -22,7 +22,12 @@ function startWorker(url = "/dist/worker.js") {
     waiters.push({ match, resolve: (m) => { clearTimeout(t); resolve(m); } });
     w.postMessage(msg, transfer);
   });
-  return { w, request, logs };
+  // A message the Worker posts by itself (null after `ms`).
+  const wait = (match, ms = 20000) => new Promise((resolve) => {
+    const t = setTimeout(() => resolve(null), ms);
+    waiters.push({ match, resolve: (m) => { clearTimeout(t); resolve(m); } });
+  });
+  return { w, request, wait, logs };
 }
 
 const CAP = 256 * 1024;
@@ -104,6 +109,10 @@ async function run() {
   const only = new URLSearchParams(location.search).get("only");
   if (only === "packs") {
     await packs(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
+  if (only === "lazyram") {
+    await lazyRam();
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
   if (only === "prefetchram") {
@@ -1570,6 +1579,7 @@ async function run() {
   await fullShare(wsPersistent);
   await fullLog(wsPersistent);
   await storageStalls(image, wsPersistent);
+  await lazyRam();
   await packs(wsPersistent);
   await lastPack(wsPersistent);
   await lostLog(wsPersistent);
@@ -1584,6 +1594,113 @@ async function run() {
   await renamedTree(wsPersistent);
   await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
+}
+
+// Lazy RAM restore (an engine with lazy-ram, docs/design/snapshot.md "Lazy RAM restore"): the page plays the engine,
+// its lazy state (src/include/qemu/webpod-lazy-ram.h) next to its RAM. A boot snapshot whose pack has what a resume
+// touches first (ram.hot) is imported without its RAM, which comes in from the data disk's restore on: once
+// restore-memory gave its place, into the RAM, a chunk the guest waits for ahead of the rest, never one written over
+// once in; the pod's end when it cannot come in; a full restore where the engine's lazy state does not fit, or the
+// image has no such pack.
+async function lazyRam() {
+  const hdr = await (await fetch("/fixture/lazy/boot.json")).json();
+  const published = new Uint8Array(await (await fetch("/fixture/lazy/ram.img")).arrayBuffer());
+  const cs = hdr.ram.chunkSize, chunks = hdr.ram.size / cs, words = Math.ceil(chunks / 32);
+  const LZ_OFF = 4096, RAM_OFF = 1 << 16, POISON = 0x9b5a3c71;
+  const meta = { ...hdr.binding };
+  delete meta.image;
+  const engine = (lazy = true) => {
+    const memory = new SharedArrayBuffer(RAM_OFF + hdr.ram.size);
+    const lz = new Int32Array(memory, LZ_OFF, 8 + 2 * words);
+    if (lazy) lz.set([0x524c5057, Math.log2(cs), chunks]);
+    const ram = new Uint8Array(memory, RAM_OFF, hdr.ram.size);
+    const resident = (c) => (Atomics.load(lz, 8 + (c >> 5)) & (1 << (c & 31))) !== 0;
+    // The guest needs chunk c: wanted, the demand bumped (as webpod-ram.c's waits), until it is resident.
+    const need = async (c, ms = 10000) => {
+      Atomics.or(lz, 8 + words + (c >> 5), 1 << (c & 31));
+      Atomics.add(lz, 4, 1);
+      Atomics.notify(lz, 4);
+      for (const t = performance.now(); !resident(c) && performance.now() - t < ms; ) await new Promise((r) => setTimeout(r, 5));
+      return resident(c);
+    };
+    const same = () => ram.every((b, i) => b === published[i]);
+    const poisoned = (c) => new Uint32Array(memory, RAM_OFF + c * cs, cs / 4).every((x) => x === POISON);
+    return { memory, lz, ram, resident, need, same, poisoned };
+  };
+  // A pod resuming as the SDK does: its import, its data disk's restore, its devices, then its RAM.
+  const resume = async (podId, dir, e, extra = {}) => {
+    const wk = startWorker();
+    const vol = await wk.request({ type: "init", podId, imageUrl: "/fixture/root.img", dataSize: hdr.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 }, sweepChunksMs: 1e9, ...extra }, (m) => m.type === "volumes" || m.type === "error");
+    const imp = await wk.request({ type: "fetch-boot-snapshot", url: dir, name: "boot", lazy: true }, (m) => m.type === "boot-snapshot" || m.type === "error");
+    const rst = await wk.request({ type: "restore", name: "boot", force: true }, (m) => m.type === "restored" || m.type === "error");
+    const r = rings();
+    for (const [n, d] of [[0, { serial: "webpod-root" }], [1, { serial: "webpod-data" }], [2, { id: "webpod-ws" }]]) {
+      const { memory, ...at } = r.dev(n);
+      await wk.request({ type: "attach", ...d, ...at, ...(n === 0 ? { memory } : {}) }, (m) => m.type === "ready" || m.type === "error");
+    }
+    const rm = e ? await wk.request({ type: "restore-memory", name: "boot", memory: e.memory, ramOffset: RAM_OFF, ramSize: hdr.ram.size, meta, force: true, lazyOffset: LZ_OFF }, (m) => m.type === "memory-restored" || m.type === "error") : null;
+    return { wk, vol, imp, rst, rm };
+  };
+  const end = async (p) => {
+    await p.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    p.wk.w.terminate();
+  };
+  const err = (m) => (m?.type === "error" ? m.message : undefined);
+
+  // Its RAM's ranges fail (but the index): the pod ends, saying why; the engine's waits end (failed).
+  const ef = engine();
+  const pf = await resume("e2e-lazy-fail", "/fixture/lazy-fail/", ef);
+  const failed = await pf.wk.wait((m) => m.type === "ram-failed", 15000);
+  check("lazy RAM: its ranges failing end the pod with why (ram-failed), the engine's waits too",
+    pf.imp.lazy === true && pf.rst.type === "restored" && pf.rm?.lazy?.missing > 0 && /guest RAM: .*HTTP 500/.test(failed?.message) && Atomics.load(ef.lz, 5) === 5,
+    { imp: err(pf.imp) ?? pf.imp.lazy, rm: err(pf.rm) ?? pf.rm?.lazy, failed, state: Array.from(ef.lz.subarray(0, 8)) });
+  await end(pf);
+
+  // Slowly (each range LAZY_DELAY_MS), with poison: the chunks not in yet hold its pattern; the last chunk, asked for,
+  // comes in before the second half of the pack; a write to a chunk not in yet is said, and the chunk is the
+  // snapshot's in the end; the whole RAM is the snapshot's once ram-loaded, the waits disarmed.
+  const es = engine();
+  const ps = await resume("e2e-lazy", "/fixture/lazy-slow/", es, { lazyRamPoison: true });
+  const t0 = performance.now();
+  const zeroIn = [32, 33, 39].every((c) => es.resident(c)) && es.ram.subarray(32 * cs, 40 * cs).every((b) => b === 0);
+  const poisonAt50 = !es.resident(50) && es.poisoned(50);
+  const armed = Atomics.load(es.lz, 3);
+  const lastIn = await es.need(63);
+  const lastMs = Math.round(performance.now() - t0);
+  const secondHalfOut = !es.resident(48) && !es.resident(55);
+  if (!es.resident(50)) new Uint32Array(es.memory, RAM_OFF + 50 * cs, 1)[0] = 7;
+  const loaded = await ps.wk.wait((m) => m.type === "ram-loaded", 20000);
+  check("lazy RAM: restored before its RAM is in, zero chunks resident, the others poisoned, the waits armed",
+    ps.imp.lazy === true && ps.rm?.lazy?.missing > 0 && zeroIn && poisonAt50 && armed === 1, { imp: err(ps.imp) ?? ps.imp.lazy, rm: err(ps.rm) ?? ps.rm?.lazy, zeroIn, poisonAt50, armed });
+  check("lazy RAM: a chunk the guest waits for comes in ahead of the pack's order",
+    lastIn && secondHalfOut && loaded?.urgent >= 1, { lastIn, lastMs, secondHalfOut, urgent: loaded?.urgent });
+  check("lazy RAM: all of it the snapshot's once loaded, the waits disarmed; a write before a chunk was in is said",
+    loaded !== null && es.same() && Atomics.load(es.lz, 3) === 0 && loaded.poisonViolations === 1 && loaded.chunks > 0,
+    { loaded, same: es.same(), armed: Atomics.load(es.lz, 3), said: ps.wk.logs.filter((l) => /before it was in/.test(l.text)).map((l) => l.text) });
+  timings.lazyRam = { lastMs, loadedMs: loaded?.ms };
+  await end(ps);
+
+  // Its chunks in the store (stored at the end of the load): restored at once, nothing armed.
+  const el = engine();
+  const pl = await resume("e2e-lazy-local", "/fixture/lazy/", el);
+  check("lazy RAM: from the store, all in at the restore", pl.imp.lazy === true && pl.rm?.lazy?.missing === 0 && el.same() && Atomics.load(el.lz, 3) === 0,
+    { imp: err(pl.imp) ?? pl.imp.lazy, rm: err(pl.rm) ?? pl.rm?.lazy, same: el.same() });
+  await end(pl);
+
+  // An engine whose lazy state does not fit (no magic): the full restore.
+  const eo = engine(false);
+  const po = await resume("e2e-lazy-full", "/fixture/lazy/", eo);
+  check("lazy RAM: an engine's lazy state that does not fit gets the full restore", po.imp.lazy === true && po.rm?.type === "memory-restored" && !po.rm.lazy && eo.same(),
+    { imp: err(po.imp) ?? po.imp.lazy, rm: err(po.rm) ?? po.rm?.lazy, same: eo.same() });
+  await end(po);
+
+  // An image whose pack is in chunk order (no ram.hot): imported whole, as before.
+  const oh = await (await fetch("/fixture/boot/boot.json")).json();
+  const pi = { wk: startWorker() };
+  await pi.wk.request({ type: "init", podId: "e2e-lazy-old", imageUrl: "/fixture/root.img", dataSize: oh.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 } }, (m) => m.type === "volumes" || m.type === "error");
+  const oi = await pi.wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot", lazy: true }, (m) => m.type === "boot-snapshot" || m.type === "error");
+  check("lazy RAM: a boot snapshot without ram.hot is imported whole", oi.type === "boot-snapshot" && oi.lazy === false, { imp: err(oi) ?? oi.lazy });
+  await end(pi);
 }
 
 // WebKit's quota: with Playwright's (1000 MiB) new files go through createWritable, each stream leaving a copy of

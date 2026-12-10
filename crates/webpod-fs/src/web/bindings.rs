@@ -1712,6 +1712,20 @@ pub struct SnapshotStore {
     /// A RAM whose pack (`webpod_fs::snapshot`'s RAM packs) is worth writing, `packRam`'s: one
     /// `prefetchRam` read without one, or `importBoot` stored.
     pack_wanted: Rc<RefCell<Option<Manifest>>>,
+    /// A boot snapshot whose RAM `importBoot` left for later (`lazy`): loaded into the running guest
+    /// (`lazyRamPlan`, `lazyRamRead`, `lazyRamDecode`), or all at once before a full restore
+    /// (`lazyRamImport`).
+    lazy: Rc<RefCell<Option<LazyRam>>>,
+}
+
+/// Where a boot snapshot's RAM comes from when the resumed guest loads it as it runs (docs/design/snapshot.md,
+/// "Lazy RAM restore"): its manifest, its blob and pack, and the pack's index once `lazyRamPlan` read it.
+struct LazyRam {
+    name: String,
+    manifest: Manifest,
+    url: String,
+    pack_url: Option<String>,
+    pack: Option<PackedFetcher<HttpRangeFetcher>>,
 }
 
 type Unpersisted = Rc<RefCell<Vec<(crate::image::Hash, Rc<[u8]>)>>>;
@@ -1778,6 +1792,7 @@ impl SnapshotStore {
             prefetched: Rc::new(RefCell::new(None)),
             unpersisted: Rc::default(),
             pack_wanted: Rc::default(),
+            lazy: Rc::default(),
         }
     }
 }
@@ -2318,13 +2333,16 @@ impl SnapshotStore {
     /// Imports a published boot snapshot (`webpod-build snapshot` output under `base_url`,
     /// ending in `/`) as snapshot `name`: downloads the RAM and data disk chunks this store lacks
     /// over range requests and the device state, verifies everything, and records the binding
-    /// metadata. Resolves to `{ info, fetchedBytes }`; a second import of the same snapshot
-    /// downloads nothing but `boot.json` and the manifests.
+    /// metadata. Resolves to `{ info, fetchedBytes, lazy }`; a second import of the same snapshot
+    /// downloads nothing but `boot.json` and the manifests. With `lazy`, for a snapshot whose pack
+    /// is in the order a resume touches its RAM (`boot.json` `ram.hot`), its RAM's chunks are left
+    /// for the guest to load as it runs (`lazy: true` then; `lazyRamPlan` on).
     #[wasm_bindgen(js_name = importBoot)]
-    pub fn import_boot(&self, base_url: String, name: String) -> Promise {
+    pub fn import_boot(&self, base_url: String, name: String, lazy: bool) -> Promise {
         let prefetched = self.prefetched.clone();
         let unpersisted = self.unpersisted.clone();
         let pack_wanted = self.pack_wanted.clone();
+        let lazy_ram = self.lazy.clone();
         with_snaps!(self, |s| async {
             drain(&unpersisted, s.store()).await.map_err(err_js)?;
             let hdr = super::fetch_bytes(&format!("{base_url}boot.json"))
@@ -2344,29 +2362,47 @@ impl SnapshotStore {
             // stored as it arrives, so that an import cut short (the page closed, a stalled
             // download) leaves it to the next one.
             let (url, packed, ram_m) = published_volume(&base_url, &hdr, "ram").await?;
+            // Lazily: none of the RAM now, the guest loads it as it runs (lazyRamPlan); only from a pack
+            // in the order a resume touches it (webpod-build's `ram.hot`), whose head is what it needs first.
+            let hot = json_str(&hdr, &["ram", "hot", "chunks"])
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let defer = lazy && hot > 0.0 && packed.is_some();
+            *lazy_ram.borrow_mut() = None;
             let mut known = HashMap::new();
             let mut kept = HashSet::new();
             let t0 = js_sys::Date::now();
-            let mut fetched = import_published(
-                &url,
-                packed.as_deref(),
-                &ram_m,
-                s.store(),
-                || js_sys::Date::now() - t0 >= SLOW_IMPORT_MS,
-                |i, d, stored| {
-                    let h = *ram_m.hash(i);
-                    if stored {
-                        kept.insert(h);
-                    }
-                    known.insert(h, Rc::<[u8]>::from(d));
-                },
-            )
-            .await
-            .map_err(err_js)?;
+            let mut fetched = if defer {
+                0
+            } else {
+                import_published(
+                    &url,
+                    packed.as_deref(),
+                    &ram_m,
+                    s.store(),
+                    || js_sys::Date::now() - t0 >= SLOW_IMPORT_MS,
+                    |i, d, stored| {
+                        let h = *ram_m.hash(i);
+                        if stored {
+                            kept.insert(h);
+                        }
+                        known.insert(h, Rc::<[u8]>::from(d));
+                    },
+                )
+                .await
+                .map_err(err_js)?
+            };
             // What the store had (another pod of the origin imported it) is read back while
             // the data disk and the device state are imported.
             let mut reader = s.store().clone();
-            let ram = LoadedRam::assemble(&ram_m, &known, &mut reader);
+            let ram = async {
+                if defer {
+                    return Ok(None);
+                }
+                LoadedRam::assemble(&ram_m, &known, &mut reader)
+                    .await
+                    .map(Some)
+            };
             let rest = async {
                 let (url, packed, m) = published_volume(&base_url, &hdr, "data").await?;
                 let mut fresh = HashSet::new();
@@ -2445,17 +2481,32 @@ impl SnapshotStore {
                     )
                     .await
                     .map_err(err_js)?;
-                    LoadedRam::assemble(&ram_m, &known, s.store())
-                        .await
-                        .map_err(err_js)?
+                    Some(
+                        LoadedRam::assemble(&ram_m, &known, s.store())
+                            .await
+                            .map_err(err_js)?,
+                    )
                 }
             };
-            *prefetched.borrow_mut() = Some(loaded);
-            unpersisted
-                .borrow_mut()
-                .extend(known.into_iter().filter(|(h, _)| !kept.contains(h)));
-            // (once persistRam stored its chunks: the next warm boot reads it in one)
-            *pack_wanted.borrow_mut() = Some(ram_m.clone());
+            match loaded {
+                Some(loaded) => {
+                    *prefetched.borrow_mut() = Some(loaded);
+                    unpersisted
+                        .borrow_mut()
+                        .extend(known.into_iter().filter(|(h, _)| !kept.contains(h)));
+                    // (once persistRam stored its chunks: the next warm boot reads it in one)
+                    *pack_wanted.borrow_mut() = Some(ram_m.clone());
+                }
+                None => {
+                    *lazy_ram.borrow_mut() = Some(LazyRam {
+                        name: name.clone(),
+                        manifest: ram_m.clone(),
+                        url: url.clone(),
+                        pack_url: packed.clone(),
+                        pack: None,
+                    });
+                }
+            }
             let vols = [("ram", ram_m), ("data", data_m), ("devstate", dev_m)];
             let info = SnapshotInfo {
                 name,
@@ -2468,7 +2519,217 @@ impl SnapshotStore {
             let o = Object::new();
             let _ = Reflect::set(&o, &"info".into(), &info_js(&info));
             let _ = Reflect::set(&o, &"fetchedBytes".into(), &JsValue::from(fetched as f64));
+            let _ = Reflect::set(&o, &"lazy".into(), &JsValue::from(defer));
             Ok(o.into())
+        })
+    }
+}
+
+/// Lazy RAM restore (docs/design/snapshot.md): the FS Worker loads a boot snapshot's RAM into the running guest,
+/// chunk by chunk, with these (worker.js `restoreMemoryLazy`).
+#[wasm_bindgen]
+impl SnapshotStore {
+    /// Whether `importBoot` left snapshot `name`'s RAM for later (`lazy`).
+    #[wasm_bindgen(js_name = lazyRamPending)]
+    pub fn lazy_ram_pending(&self, name: String) -> bool {
+        self.lazy.borrow().as_ref().is_some_and(|l| l.name == name)
+    }
+
+    /// What loading `name`'s RAM takes: `{ chunkSize, chunks, url, zero, local, order, offsets, lens, copies }`.
+    /// `zero`: the zero chunks (the guest's memory is zero there already); `local`: the first index of each distinct
+    /// chunk the store has (`lazyRamRead`); `order`: the first index of each of the others, in the pack's order (what a
+    /// resume touches first), stored at `offsets` in the pack (`url`), `lens` bytes (`lazyRamDecode` takes any run of
+    /// them back to back); `copies`: `[first, Uint32Array]` pairs, the other indices of a chunk that repeats. Loads the
+    /// pack's index.
+    #[wasm_bindgen(js_name = lazyRamPlan)]
+    pub fn lazy_ram_plan(&self, name: String) -> Promise {
+        let lazy = self.lazy.clone();
+        with_snaps!(self, |s| async {
+            let (m, pack_url) = {
+                let l = lazy.borrow();
+                let l = l
+                    .as_ref()
+                    .filter(|l| l.name == name)
+                    .ok_or_else(|| JsValue::from_str(&format!("no lazy RAM for {name}")))?;
+                (l.manifest.clone(), l.pack_url.clone())
+            };
+            let pack_url = pack_url.ok_or_else(|| JsValue::from_str("lazy RAM without a pack"))?;
+            let missing = crate::snapshot::missing_chunks(&m, s.store())
+                .await
+                .map_err(err_js)?;
+            let mut zero = Vec::new();
+            let mut firsts: HashMap<crate::image::Hash, u32> = HashMap::new();
+            let mut copies: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+            for i in 0..m.chunk_count() {
+                let h = *m.hash(i);
+                if h == crate::image::ZERO_HASH {
+                    zero.push(i as u32);
+                } else if let Some(&f) = firsts.get(&h) {
+                    copies.entry(f).or_default().push(i as u32);
+                } else {
+                    firsts.insert(h, i as u32);
+                }
+            }
+            let absent: HashSet<u32> = missing.iter().map(|&i| i as u32).collect();
+            let mut local: Vec<u32> = firsts
+                .values()
+                .copied()
+                .filter(|f| !absent.contains(f))
+                .collect();
+            local.sort_unstable();
+            let mut pf = PackedFetcher::new(HttpRangeFetcher::new(&pack_url), &m);
+            let (mut order, mut offsets, mut lens) = (Vec::new(), Vec::new(), Vec::new());
+            if !missing.is_empty() {
+                pf.load().await.map_err(err_js)?;
+                // (a span per chunk: max 0; in the pack's order, a chunk that repeats once)
+                for sp in pf.spans(&missing, 0).map_err(err_js)? {
+                    order.push(sp.chunks[0] as u32);
+                    offsets.push(sp.offset as f64);
+                    lens.push(sp.len as u32);
+                }
+            }
+            if let Some(l) = lazy.borrow_mut().as_mut().filter(|l| l.name == name) {
+                l.pack = Some(pf);
+            }
+            let o = Object::new();
+            let _ = Reflect::set(&o, &"chunkSize".into(), &JsValue::from(m.chunk_size()));
+            let _ = Reflect::set(&o, &"chunks".into(), &JsValue::from(m.chunk_count() as u32));
+            let _ = Reflect::set(&o, &"url".into(), &JsValue::from_str(&pack_url));
+            let _ = Reflect::set(&o, &"zero".into(), &js_sys::Uint32Array::from(&zero[..]));
+            let _ = Reflect::set(&o, &"local".into(), &js_sys::Uint32Array::from(&local[..]));
+            let _ = Reflect::set(&o, &"order".into(), &js_sys::Uint32Array::from(&order[..]));
+            let _ = Reflect::set(
+                &o,
+                &"offsets".into(),
+                &js_sys::Float64Array::from(&offsets[..]),
+            );
+            let _ = Reflect::set(&o, &"lens".into(), &js_sys::Uint32Array::from(&lens[..]));
+            let c = Array::new();
+            for (f, others) in &copies {
+                let pair = Array::new();
+                pair.push(&JsValue::from(*f));
+                pair.push(&js_sys::Uint32Array::from(&others[..]));
+                c.push(&pair);
+            }
+            let _ = Reflect::set(&o, &"copies".into(), &c);
+            Ok(o.into())
+        })
+    }
+
+    /// The chunks `firsts` (first indices) of `name`'s RAM that the store has, each verified.
+    #[wasm_bindgen(js_name = lazyRamRead)]
+    pub fn lazy_ram_read(&self, name: String, firsts: Vec<u32>) -> Promise {
+        let lazy = self.lazy.clone();
+        with_snaps!(self, |s| async {
+            let m = lazy
+                .borrow()
+                .as_ref()
+                .filter(|l| l.name == name)
+                .map(|l| l.manifest.clone())
+                .ok_or_else(|| JsValue::from_str(&format!("no lazy RAM for {name}")))?;
+            let want: Vec<_> = firsts
+                .iter()
+                .map(|&i| (*m.hash(i as usize), m.chunk_len(i as usize)))
+                .collect();
+            let got = crate::snapshot::get_chunks(s.store(), &want)
+                .await
+                .map_err(err_js)?;
+            let out = Array::new();
+            for (k, d) in got.into_iter().enumerate() {
+                let d = d.ok_or_else(|| {
+                    JsValue::from_str(&format!("RAM chunk {} is not in the store", firsts[k]))
+                })?;
+                out.push(&Uint8Array::from(&d[..]));
+            }
+            Ok(out.into())
+        })
+    }
+
+    /// The chunks `firsts` (`lazyRamPlan`'s `order`) in `bytes`, the pack's from `span_offset` on, each verified
+    /// against the manifest, kept for `persistRam`.
+    #[wasm_bindgen(js_name = lazyRamDecode)]
+    pub fn lazy_ram_decode(
+        &self,
+        name: String,
+        span_offset: f64,
+        bytes: Uint8Array,
+        firsts: Vec<u32>,
+    ) -> Result<Array, JsValue> {
+        let l = self.lazy.borrow();
+        let l = l
+            .as_ref()
+            .filter(|l| l.name == name)
+            .ok_or_else(|| JsValue::from_str(&format!("no lazy RAM for {name}")))?;
+        let pack = l
+            .pack
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("lazyRamDecode before lazyRamPlan"))?;
+        let data = bytes.to_vec();
+        let out = Array::new();
+        for &i in &firsts {
+            let i = i as usize;
+            let chunk = pack.decode(i, span_offset as u64, &data).map_err(err_js)?;
+            let h = *l.manifest.hash(i);
+            if crate::image::hash_chunk(&chunk) != h {
+                return Err(JsValue::from_str(&format!("RAM chunk {i}: hash mismatch")));
+            }
+            out.push(&Uint8Array::from(&chunk[..]));
+            self.unpersisted.borrow_mut().push((h, Rc::from(chunk)));
+        }
+        Ok(out)
+    }
+
+    /// `name`'s RAM is all in the guest: its chunks are `persistRam`'s to store, its pack `packRam`'s to write.
+    #[wasm_bindgen(js_name = lazyRamDone)]
+    pub fn lazy_ram_done(&self, name: String) {
+        let mut l = self.lazy.borrow_mut();
+        if let Some(done) = l.take_if(|l| l.name == name) {
+            *self.pack_wanted.borrow_mut() = Some(done.manifest);
+        }
+    }
+
+    /// `name`'s RAM imported now, all of it, for a full restore (an engine or a host that does not load it lazily):
+    /// as `importBoot` imports it otherwise. Resolves to the bytes downloaded.
+    #[wasm_bindgen(js_name = lazyRamImport)]
+    pub fn lazy_ram_import(&self, name: String) -> Promise {
+        let lazy = self.lazy.clone();
+        let prefetched = self.prefetched.clone();
+        let unpersisted = self.unpersisted.clone();
+        let pack_wanted = self.pack_wanted.clone();
+        with_snaps!(self, |s| async {
+            let Some(l) = lazy.borrow_mut().take_if(|l| l.name == name) else {
+                return Ok(JsValue::from(0));
+            };
+            // (what came in for a lazy restore meanwhile is not downloaded again)
+            drain(&unpersisted, s.store()).await.map_err(err_js)?;
+            let mut known = HashMap::new();
+            let mut kept = HashSet::new();
+            let t0 = js_sys::Date::now();
+            let fetched = import_published(
+                &l.url,
+                l.pack_url.as_deref(),
+                &l.manifest,
+                s.store(),
+                || js_sys::Date::now() - t0 >= SLOW_IMPORT_MS,
+                |i, d, stored| {
+                    let h = *l.manifest.hash(i);
+                    if stored {
+                        kept.insert(h);
+                    }
+                    known.insert(h, Rc::<[u8]>::from(d));
+                },
+            )
+            .await
+            .map_err(err_js)?;
+            let loaded = LoadedRam::assemble(&l.manifest, &known, s.store())
+                .await
+                .map_err(err_js)?;
+            *prefetched.borrow_mut() = Some(loaded);
+            unpersisted
+                .borrow_mut()
+                .extend(known.into_iter().filter(|(h, _)| !kept.contains(h)));
+            *pack_wanted.borrow_mut() = Some(l.manifest.clone());
+            Ok(JsValue::from(fetched as f64))
         })
     }
 }
