@@ -7,17 +7,26 @@ use super::store::{BlobStore, chunk_key, put_chunk};
 use crate::error::{Error, Result};
 use crate::image::{Manifest, PackedFetcher, RangeFetcher, ZERO_HASH, hash_chunk};
 
-/// The distinct non-zero chunks of `manifest` that `store` lacks, by first index.
+/// Chunk lookups [`missing_chunks`] asks of the store at once.
+const CONTAINS_BATCH: usize = 256;
+
+/// The distinct non-zero chunks of `manifest` that `store` lacks, by first index: looked up a batch at a time (an
+/// OPFS store looks a batch up at once: one at a time, a first boot's 1,470 RAM chunks of 64 KiB took 0.45 s).
 pub(crate) async fn missing_chunks<S: BlobStore>(
     manifest: &Manifest,
     store: &mut S,
 ) -> Result<Vec<usize>> {
-    let mut missing = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for i in 0..manifest.chunk_count() {
-        let h = manifest.hash(i);
-        if *h != ZERO_HASH && seen.insert(*h) && !store.contains(&chunk_key(h)).await? {
-            missing.push(i);
+    let firsts: Vec<usize> = (0..manifest.chunk_count())
+        .filter(|&i| *manifest.hash(i) != ZERO_HASH && seen.insert(*manifest.hash(i)))
+        .collect();
+    let mut missing = Vec::new();
+    for batch in firsts.chunks(CONTAINS_BATCH) {
+        let keys: Vec<String> = batch.iter().map(|&i| chunk_key(manifest.hash(i))).collect();
+        for (&i, has) in batch.iter().zip(store.contains_many(&keys).await?) {
+            if !has {
+                missing.push(i);
+            }
         }
     }
     Ok(missing)

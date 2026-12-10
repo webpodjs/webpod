@@ -26,6 +26,14 @@ pub trait BlobStore {
         }
         Ok(out)
     }
+    /// [`BlobStore::contains`] of several keys, in order; a store that can look them up at once does.
+    async fn contains_many(&mut self, keys: &[String]) -> Result<Vec<bool>> {
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            out.push(self.contains(k).await?);
+        }
+        Ok(out)
+    }
     /// [`BlobStore::get_many`] as the blobs come: `f(i, blob)` once for each key `keys[i]`, in any
     /// order. A store that reads ahead (OPFS: the browser's I/O) keeps reading while `f` works on
     /// the ones before; by default, [`BlobStore::get_many`] of a few at a time.
@@ -169,6 +177,21 @@ impl<P: BlobStore, S: BlobStore> BlobStore for WithSharedChunks<P, S> {
     }
     async fn contains(&mut self, key: &str) -> Result<bool> {
         Ok(is_chunk(key) && self.shared.contains(key).await? || self.pod.contains(key).await?)
+    }
+    async fn contains_many(&mut self, keys: &[String]) -> Result<Vec<bool>> {
+        let at: Vec<usize> = (0..keys.len()).filter(|&i| is_chunk(&keys[i])).collect();
+        let chunks: Vec<String> = at.iter().map(|&i| keys[i].clone()).collect();
+        let mut out = vec![false; keys.len()];
+        for (&i, has) in at.iter().zip(self.shared.contains_many(&chunks).await?) {
+            out[i] = has;
+        }
+        // (the others in the pod's own store: its own keys, and chunks of pods from before the shared store)
+        let rest: Vec<usize> = (0..keys.len()).filter(|&i| !out[i]).collect();
+        let rest_keys: Vec<String> = rest.iter().map(|&i| keys[i].clone()).collect();
+        for (&i, has) in rest.iter().zip(self.pod.contains_many(&rest_keys).await?) {
+            out[i] = has;
+        }
+        Ok(out)
     }
     async fn delete(&mut self, key: &str) -> Result<()> {
         self.pod.delete(key).await
