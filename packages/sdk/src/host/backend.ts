@@ -21,8 +21,10 @@ export interface EngineOptions {
   /**
    * false: a host-only pod (docs/design/host-only.md): the devices stage only, no engine and no guest; what needs the
    * guest fails at once with UNSUPPORTED. The FS Worker then serves no disks (its init without an image).
+   * "on-demand" (docs/design/attach-guest.md): the same until the backend's attachGuest(), which runs the engine stage;
+   * the FS Worker's init with volumes "later" then (its openVolumes).
    */
-  guest?: false;
+  guest?: false | "on-demand";
   cmdline?: string;
   /** E.g. `netWorker(url)`; when it can take page connections (`openPort`), `backend.net` exposes it. */
   net?: NetAttachment & Partial<NetPortSink> & {
@@ -463,6 +465,8 @@ export type GuestState = "booting" | "ready" | "failed" | "none";
 
 /** What a host-only pod's calls that need the guest fail with. */
 export const NO_GUEST = "this pod has no guest (guest: false)";
+/** The same in an on-demand pod before its attach. */
+export const NO_GUEST_YET = 'this pod has no guest yet (guest "on-demand": pod.attachGuest() boots one)';
 
 /**
  * An engine backend handed out after its devices stage (docs/design/staged-boot.md): the FS Worker, the net Worker,
@@ -476,6 +480,10 @@ export interface StagedEngineBackend extends Omit<EngineBackend, "bootedFrom" | 
   readonly guestState: GuestState;
   /** Called once the guest is up, before `guest` resolves (which waits for what it returns). Returns the unsubscribe. */
   onGuest(listener: () => unknown): () => void;
+  /** Called at each change of guestState (an on-demand pod's attach: "booting"). Returns the unsubscribe. */
+  onGuestState(listener: (state: GuestState) => void): () => void;
+  /** An on-demand pod's (docs/design/attach-guest.md): boots its guest; resolves once it is up. */
+  attachGuest?(): Promise<void>;
   /** The pod CA certificate of the net Worker, before the guest has it installed ("" without one). */
   readonly podCa: Promise<string>;
   /** The host stage: the net Worker started (resolved already unless the boot asked for the workspace first). */
@@ -509,8 +517,11 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   if (options.bootSnapshotResume !== undefined && options.bootSnapshotResume !== "first" && options.bootSnapshotResume !== "always") {
     throw new WebPodError("EINVAL", `engine.bootSnapshotResume: "first" or "always", not ${String(options.bootSnapshotResume)}`);
   }
-  const noGuest = options.guest === false;
-  if (!noGuest && !options.manifestUrl) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine.manifestUrl");
+  // "on-demand" (docs/design/attach-guest.md): a host-only pod until attachGuest(), which runs the engine stage then.
+  const onDemand = options.guest === "on-demand";
+  let noGuest = options.guest === false || onDemand;
+  const noGuestWhy = onDemand ? NO_GUEST_YET : NO_GUEST;
+  if (options.guest !== false && !options.manifestUrl) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine.manifestUrl");
   const timeline = { t0: performance.now(), events: [] as BootEvent[] };
   const mark = (event: string) => {
     timeline.events.push({ at: Math.round(performance.now() - timeline.t0), event });
@@ -519,7 +530,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
   // Several boot snapshots of the image (its variants: another guest RAM): one is chosen by its boot.json.
-  const bootUrls = noGuest || options.snapshot ? [] : (Array.isArray(options.bootSnapshot) ? options.bootSnapshot : options.bootSnapshot ? [options.bootSnapshot] : []).map((u) => (u.endsWith("/") ? u : `${u}/`));
+  const bootUrls = options.guest === false || options.snapshot ? [] : (Array.isArray(options.bootSnapshot) ? options.bootSnapshot : options.bootSnapshot ? [options.bootSnapshot] : []).map((u) => (u.endsWith("/") ? u : `${u}/`));
   // The FS Worker opens its volumes while boot.json loads; the engine waits for it (its machine).
   const opening = typeof options.fs === "function" ? options.fs() : undefined;
   opening?.catch(() => {}); // reported below
@@ -530,15 +541,22 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   const netStarted = net?.start ? new Promise<void>((resolve, reject) => (startNet = () => net.start!(noGuest ? { guest: false } : undefined).then(resolve, reject))) : undefined;
   netStarted?.catch(() => {}); // reported below
   if (!stages.workspaceFirst) startNet?.();
-  const chosen = bootUrls.length ? await chooseBootSnapshot(bootUrls, config, options.onLog) : undefined;
-  const bootUrl = chosen?.url;
-  const published = chosen?.boot;
-  if (published) {
-    // Every boot of the pod: the machine stays the snapshot's, which its binding requires.
-    if (config.defaults?.memory && published.memoryBytes) config = { ...config, memoryBytes: published.memoryBytes };
-    if (config.defaults?.cpus && published.cpus) config = { ...config, cpus: published.cpus };
-    if (options.cmdline === undefined && published.kernelCmdline !== undefined) options = { ...options, kernelCmdline: published.kernelCmdline };
-  }
+  let bootUrl: string | undefined;
+  let published: PublishedBoot | undefined;
+  /** The boot snapshot (and the machine it says), then the engine prepared: at boot, or at an on-demand attach. */
+  const planEngine = async () => {
+    const chosen = bootUrls.length ? await chooseBootSnapshot(bootUrls, config, options.onLog) : undefined;
+    bootUrl = chosen?.url;
+    published = chosen?.boot;
+    if (published) {
+      // Every boot of the pod: the machine stays the snapshot's, which its binding requires.
+      if (config.defaults?.memory && published.memoryBytes) config = { ...config, memoryBytes: published.memoryBytes };
+      if (config.defaults?.cpus && published.cpus) config = { ...config, cpus: published.cpus };
+      if (options.cmdline === undefined && published.kernelCmdline !== undefined) options = { ...options, kernelCmdline: published.kernelCmdline };
+    }
+    // The engine starts while the FS Worker opens (or restores) its volumes.
+    prepared = options.prepared ? Promise.resolve(options.prepared) : prepare(!!published || !!options.snapshot);
+  };
   const tbSize = options.tbSize ?? (constrainedDevice() ? 128 : 256);
   // `later`: the boot may resume (a boot snapshot was chosen, or a memory snapshot given), so the engine may leave the
   // guest package to its boot message (an incoming boot needs only its ROMs); a cold boot's engine fetches it at once.
@@ -548,8 +566,8 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     p.catch(() => {}); // reported by the boot that awaits it
     return p;
   };
-  // The engine starts while the FS Worker opens (or restores) its volumes.
-  const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare(!!published || !!options.snapshot);
+  let prepared: Promise<PreparedEngine> | undefined;
+  if (!onDemand) await planEngine();
   let fs: FsWorkerAttachment | undefined;
   try {
     fs = typeof options.fs === "function" ? await opening : options.fs;
@@ -562,30 +580,35 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   }
   // The pod's from now on: an engine's end takes only its rings, the pod's dispose the Workers.
   fs?.hold?.();
-  // A pod that resumes on every boot takes the snapshot's data disk again: what is on it now goes.
-  const always = options.bootSnapshotResume === "always" && !!published && !!fs && !fs.dataFresh;
-  const local = always ? fs!.shares.filter((s) => !s.host).flatMap((s) => (s.localPaths ?? []).map((p) => `${s.mountPoint}/${p}`)) : [];
-  const again = always && local.length === 0;
-  // A snapshot taken before the data disk (pre-root) resumes with the pod's own disk too, which it keeps.
-  const ownDisk = !!published?.preRoot && !!fs && !fs.dataFresh && !again;
-  if (local.length) options.onLog?.("warn", `bootSnapshotResume "always" needs a workspace without localPaths (${local.join(", ")} live on the data disk): ${ownDisk ? "resuming the boot snapshot with the data disk as it is" : "booting cold"}`);
-  let resume = !!fs?.dataFresh || again || ownDisk;
-  if (again) options.onLog?.("info", "boot snapshot: resuming it again (bootSnapshotResume \"always\"): the data disk becomes the snapshot's");
-  // A pre-root snapshot's guest knows its data disk's size (not what is on it): a disk of another size boots cold.
-  const dataDisk = fs?.blocks.find((b) => b.serial === "webpod-data");
-  if (resume && published?.preRoot && published.dataBytes !== undefined && dataDisk && dataDisk.sizeBytes !== published.dataBytes) {
-    options.onLog?.("warn", `boot snapshot: the pod's data disk has ${dataDisk.sizeBytes} bytes, the snapshot's ${published.dataBytes} (webpod-build snapshot --data): booting cold`);
-    mark("boot snapshot: another data disk size, cold boot");
-    resume = false;
-  }
-  if (published?.hostShares && resume) {
-    // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
-    const served = fs!.shares.filter((s) => s.host || s.trees).map((s) => s.id);
-    const missing = published.hostShares.filter((id) => !served.includes(id));
-    const extra = served.filter((id) => !published.hostShares!.includes(id));
-    if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
-    if (extra.length) options.onLog?.("warn", `the FS Worker serves host shares ${extra.join(", ")} that this image's boot snapshot does not have (webpod-build build --share): the pod boots cold`);
-  }
+  let again = false, ownDisk = false, resume = false;
+  /** Whether the guest may resume the boot snapshot, with the data disk the FS Worker has (at boot, or at the attach). */
+  const planResume = () => {
+    // A pod that resumes on every boot takes the snapshot's data disk again: what is on it now goes.
+    const always = options.bootSnapshotResume === "always" && !!published && !!fs && !fs.dataFresh;
+    const local = always ? fs!.shares.filter((s) => !s.host).flatMap((s) => (s.localPaths ?? []).map((p) => `${s.mountPoint}/${p}`)) : [];
+    again = always && local.length === 0;
+    // A snapshot taken before the data disk (pre-root) resumes with the pod's own disk too, which it keeps.
+    ownDisk = !!published?.preRoot && !!fs && !fs.dataFresh && !again;
+    if (local.length) options.onLog?.("warn", `bootSnapshotResume "always" needs a workspace without localPaths (${local.join(", ")} live on the data disk): ${ownDisk ? "resuming the boot snapshot with the data disk as it is" : "booting cold"}`);
+    resume = !!fs?.dataFresh || again || ownDisk;
+    if (again) options.onLog?.("info", "boot snapshot: resuming it again (bootSnapshotResume \"always\"): the data disk becomes the snapshot's");
+    // A pre-root snapshot's guest knows its data disk's size (not what is on it): a disk of another size boots cold.
+    const dataDisk = fs?.blocks.find((b) => b.serial === "webpod-data");
+    if (resume && published?.preRoot && published.dataBytes !== undefined && dataDisk && dataDisk.sizeBytes !== published.dataBytes) {
+      options.onLog?.("warn", `boot snapshot: the pod's data disk has ${dataDisk.sizeBytes} bytes, the snapshot's ${published.dataBytes} (webpod-build snapshot --data): booting cold`);
+      mark("boot snapshot: another data disk size, cold boot");
+      resume = false;
+    }
+    if (published?.hostShares && resume) {
+      // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
+      const served = fs!.shares.filter((s) => s.host || s.trees).map((s) => s.id);
+      const missing = published.hostShares.filter((id) => !served.includes(id));
+      const extra = served.filter((id) => !published!.hostShares!.includes(id));
+      if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
+      if (extra.length) options.onLog?.("warn", `the FS Worker serves host shares ${extra.join(", ")} that this image's boot snapshot does not have (webpod-build build --share): the pod boots cold`);
+    }
+  };
+  if (!onDemand) planResume();
 
   // The image's boot snapshot is fetched for the pod's next boot once this one is up, cold (below).
   let fetchLater = false;
@@ -603,13 +626,24 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   const restartListeners = new Set<(event: AgentRestart) => void>();
   let resolveGuest!: (a: AgentBackend) => void;
   let rejectGuest!: (e: unknown) => void;
-  const agentReady = new Promise<AgentBackend>((res, rej) => ((resolveGuest = res), (rejectGuest = rej)));
-  agentReady.catch(() => {});
+  const nextAgent = () => {
+    const p = new Promise<AgentBackend>((res, rej) => ((resolveGuest = res), (rejectGuest = rej)));
+    p.catch(() => {});
+    return p;
+  };
+  // (a new one for each engine stage of an on-demand pod's: an attach after one failed)
+  let agentReady = nextAgent();
+  const stateListeners = new Set<(state: GuestState) => void>();
+  const setState = (s: GuestState) => {
+    if (guestState === s) return;
+    guestState = s;
+    for (const l of [...stateListeners]) l(s);
+  };
   /** The agent, once the guest is up; rejects with why it is not (and at once once the pod is disposed). */
   const withGuest = async (): Promise<AgentBackend> => {
     if (agent) return agent;
     if (disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
-    if (noGuest) throw new WebPodError("UNSUPPORTED", NO_GUEST);
+    if (noGuest) throw new WebPodError("UNSUPPORTED", noGuestWhy);
     return agentReady;
   };
   // The guest's listening ports (pod.net.on("listen")): its agent's (with listen-watch), once it is up; none before.
@@ -655,7 +689,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   // The host shares the guest mounts (hostExec: host processes' $HOME and /tmp) in the page's view too, when the FS
   // Worker serves them there; without hostExec the guest's /root and /tmp are its own, which the agent serves.
   const hostShares = options.hostShares === true ? (fs?.hostShares ?? []) : [];
-  for (const h of fs?.openSharePort ? hostShares : []) {
+  for (const h of fs?.openSharePort ? hostShares.filter((s) => s.page !== false) : []) {
     const { port1, port2 } = new MessageChannel();
     fs!.openSharePort!(h.id, port2);
     const share = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, { onPageChanges: noPageChanges });
@@ -666,7 +700,10 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   for (const s of fs?.shares ?? []) {
     for (const p of s.mountPoint ? (s.localPaths ?? []) : []) mounts[`${s.mountPoint}/${p}`] = null;
   }
-  const podFs = createFsRouter(noGuest ? noGuestRoot(Object.keys(mounts)) : deferredFs(() => withGuest().then((a) => a.fs)), mounts);
+  const hostRoot = noGuest ? noGuestRoot(Object.keys(mounts), noGuestWhy) : null;
+  const guestRoot = options.guest === false ? null : deferredFs(() => withGuest().then((a) => a.fs));
+  // (an on-demand pod's root: the host-only one's until the attach, the agent's from then on)
+  const podFs = createFsRouter(onDemand ? switchedFs(() => (noGuest ? hostRoot! : guestRoot!)) : (hostRoot ?? guestRoot!), mounts);
   mark("workspace ready");
   // The host stage: the net Worker's (at once, unless the workspace came first).
   if (stages.workspaceFirst) startNet?.();
@@ -705,9 +742,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     void channel.readable.pipeTo(consoleOut.writable, { preventClose: true, preventAbort: true, preventCancel: true }).catch(() => {});
   };
 
-  // The engine stage, in the background (none in a host-only pod).
-  const engineStage = (async (): Promise<GuestUp> => {
-    if (noGuest) throw new WebPodError("UNSUPPORTED", NO_GUEST);
+  // The engine stage, in the background (none in a host-only pod; an on-demand pod's at its attach).
+  const engineStage = async (): Promise<GuestUp> => {
+    if (noGuest) throw new WebPodError("UNSUPPORTED", noGuestWhy);
     // The engine's download, which a boot snapshot's import (at a lower priority) may wait behind.
     const engineDownloads = new Set<() => void>();
     const devices: StageDevices = { fs, mounts: {}, workspaceFs, onEngine, onEngineDownload: () => engineDownloads.forEach((l) => l()), timeline, isDisposed: () => disposed };
@@ -786,9 +823,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       }
     }
     return bootEngine(config, options, devices, undefined, prepared, tbSize);
-  })();
+  };
 
-  const guest = engineStage.then(
+  const guestUp = (stage: Promise<GuestUp>) => stage.then(
     async (g) => {
       if (disposed) {
         await g.agent.dispose().catch(() => {});
@@ -813,9 +850,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       earlyChanges = null;
       if (g.workspaceSession && early?.length) void g.agent.notifyChanges(early).catch(() => false);
       else if (g.workspaceSession && early === null) options.onLog?.("warn", `page changes made before the guest agent were too many to replay (${EARLY_CHANGES}): watchers in the resumed guest missed some`);
-      guestState = "ready";
+      setState("ready");
       void g.host.exited.then((exit) => {
-        if (!disposed) guestState = "failed";
+        if (!disposed) setState("failed");
         resolveExit(exit);
       });
       resolveGuest(g.agent);
@@ -830,12 +867,42 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
       rejectGuest(error);
       // A host-only pod: no engine ever ran, none exits.
       if (noGuest) throw error;
-      guestState = "failed";
+      setState("failed");
       resolveExit({ reason: "error", message: (e as Error)?.message ?? String(e) });
       throw error;
     },
   );
+  // An on-demand pod's: pending until its attach, then that engine stage's (the next one's after a failed one).
+  let resolveAttached: (() => void) | null = null;
+  let rejectAttached: ((e: unknown) => void) | null = null;
+  let guest: Promise<void> = onDemand ? new Promise<void>((res, rej) => ((resolveAttached = res), (rejectAttached = rej))) : guestUp(engineStage());
   guest.catch(() => {});
+  let attaching: Promise<void> | null = null;
+  /** An on-demand pod's attach (docs/design/attach-guest.md): the image's volumes, then the engine stage. */
+  const attachGuest = (): Promise<void> => {
+    if (disposed) return Promise.reject(new WebPodError("DISPOSED", "pod has been disposed"));
+    if (guestState === "ready") return Promise.resolve();
+    if (attaching) return attaching;
+    if (!fs?.openVolumes) return Promise.reject(new WebPodError("EINVAL", 'guest "on-demand": the FS Worker\'s init needs volumes: "later" and an imageUrl (engine.fs as data does it)'));
+    const again = guestState === "failed";
+    if (again) agentReady = nextAgent();
+    noGuest = false;
+    setState("booting");
+    mark("guest attached");
+    const run = (async () => {
+      await fs!.openVolumes!();
+      mark("volumes opened");
+      await planEngine();
+      planResume();
+      return engineStage();
+    })();
+    const up = guestUp(run);
+    if (again || !resolveAttached) guest = up;
+    else void up.then(resolveAttached, rejectAttached);
+    attaching = up.finally(() => (attaching = null));
+    attaching.catch(() => {});
+    return attaching;
+  };
 
   // The page going away (pagehide, or hidden: mobile browsers may end it without pagehide): the
   // guest's dirty pages to its disks, then the FS Worker's to storage. pagehide cannot wait, so the
@@ -902,10 +969,17 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     return engine;
   };
   return {
-    guest,
+    get guest() {
+      return guest;
+    },
     get guestState() {
       return guestState;
     },
+    onGuestState(listener) {
+      stateListeners.add(listener);
+      return () => stateListeners.delete(listener);
+    },
+    ...(onDemand ? { attachGuest } : {}),
     onGuest(listener) {
       guestListeners.add(listener);
       return () => guestListeners.delete(listener);
@@ -925,7 +999,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
         restartListeners.delete(listener);
       };
     },
-    listens: noGuest ? null : guestListens,
+    listens: options.guest === false ? null : guestListens,
     get caSettled() {
       return caSettled;
     },
@@ -936,7 +1010,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     spawn: (req) =>
       agent
         ? agent.spawn(req)
-        : deferredProcess(noGuest ? Promise.reject(new WebPodError("UNSUPPORTED", `${req.command}${req.pty ? " with a pty" : ""} needs the guest; ${NO_GUEST}`)) : withGuest().then((a) => a.spawn(req))),
+        : deferredProcess(noGuest ? Promise.reject(new WebPodError("UNSUPPORTED", `${req.command}${req.pty ? " with a pty" : ""} needs the guest; ${noGuestWhy}`)) : withGuest().then((a) => a.spawn(req))),
     hostSessions: fs?.workspaceMount
       ? hostSessionsOf(fs, hostShares)
       : null,
@@ -1030,7 +1104,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     get host() {
       return engineNow();
     },
-    ...(noGuest ? {} : { console: { readable: consoleOut.readable, writable: consoleIn.writable } }),
+    ...(options.guest === false ? {} : { console: { readable: consoleOut.readable, writable: consoleIn.writable } }),
     exited,
     get timeline() {
       return timeline.events;
@@ -1151,10 +1225,10 @@ interface GuestUp {
  * A host-only pod's file system outside its mounts: nothing there (ENOENT), nothing can be made (EROFS); `/` lists
  * the mount points' first components.
  */
-function noGuestRoot(mountPoints: string[]): PodFs {
+function noGuestRoot(mountPoints: string[], why: string): PodFs {
   const tops = [...new Set(mountPoints.map((m) => m.split("/")[1]).filter((n): n is string => !!n))].sort();
-  const absent = (path: string) => new WebPodError("ENOENT", `${path}: no such file or directory (${NO_GUEST}: only ${mountPoints.join(", ")})`);
-  const readOnly = (path: string) => new WebPodError("EROFS", `${path}: read-only file system (${NO_GUEST}: only ${mountPoints.join(", ")})`);
+  const absent = (path: string) => new WebPodError("ENOENT", `${path}: no such file or directory (${why}: only ${mountPoints.join(", ")})`);
+  const readOnly = (path: string) => new WebPodError("EROFS", `${path}: read-only file system (${why}: only ${mountPoints.join(", ")})`);
   const isRoot = (path: string) => path.replace(/\/+$/, "") === "";
   const rootStat = { type: "dir" as const, size: 0, mode: 0o40755, mtime: 0 };
   return {
@@ -1210,6 +1284,18 @@ function noGuestRoot(mountPoints: string[]): PodFs {
 }
 
 /** A PodFs whose calls wait for `get` (the agent's, once the guest is up), and reject with what it rejects with. */
+/** A PodFs whose calls go to what `current()` is at each (an on-demand pod's root: before its attach, and after). */
+function switchedFs(current: () => PodFs): PodFs {
+  return new Proxy({} as PodFs, {
+    get: (_, k) => {
+      const fs = current() as unknown as Record<PropertyKey, unknown>;
+      const v = fs[k];
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(fs) : v;
+    },
+    has: (_, k) => k in current(),
+  });
+}
+
 function deferredFs(get: () => Promise<PodFs>): PodFs {
   const call =
     <K extends keyof PodFs>(name: K) =>
@@ -1428,6 +1514,16 @@ async function bootEngine(
         host.mark(`ram restored (lazily: ${lazy.missing} chunks, ${Math.round(Number(lazy.bytes ?? 0) / 1e5) / 10} MB to load)`);
         offLazyRam = fsAttachment.onLazyRam?.((m) => {
           if (m.name !== snapshot) return;
+          // The network gone while the RAM comes in: the guest waits for it (where its RAM is not in), not ended.
+          if (m.type === "ram-offline") {
+            host.mark("ram waits for the network");
+            options.onLog?.("warn", "guest RAM: the network is gone; the guest waits for the rest of its RAM until it is back");
+            return;
+          }
+          if (m.type === "ram-online") {
+            host.mark(`ram network back (${Math.round(Number(m.ms ?? 0))} ms)`);
+            return;
+          }
           offLazyRam?.();
           if (m.type === "ram-loaded") host.mark(`ram loaded (${Math.round(Number(m.ms ?? 0))} ms, ${Number(m.waits ?? 0)} waits, ${Math.round(Number(m.waitMs ?? 0) / 100) / 10} s waited)`);
           else {

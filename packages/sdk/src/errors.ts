@@ -20,6 +20,7 @@ export type WebPodErrorCode =
   | "PROTOCOL"
   | "ENGINE_UNAVAILABLE"
   | "UNSUPPORTED"
+  | "NOT_ISOLATED"
   | "DISPOSED"
   | "AGENT_RESTARTED";
 

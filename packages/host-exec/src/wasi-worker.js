@@ -56,7 +56,7 @@ const WASIX_TID = 1, W_SEQ = 0, W_SIG = 1, W_OUT = 3, WORD_BYTES = 32;
 // the timer's); at most MAX_THREADS threads at once (wasi-threads' tid of a thread past them: EAGAIN in pthread_create).
 const CHAN_SLOTS = 8, MAX_THREADS = 64, E_AGAIN = 6, E_INTR = 27;
 const THREAD_P1 = new Set(["args_get", "args_sizes_get", "environ_get", "environ_sizes_get", "clock_res_get", "clock_time_get", "proc_exit", "proc_raise", "random_get", "sched_yield"]);
-const PROCESS_WASIX = new Set(["fd_dup", "fd_dup2", "fd_fdflags_get", "fd_fdflags_set", "fd_pipe", "tty_get", "tty_set", "getcwd", "chdir", "proc_spawn", "proc_spawn2", "proc_spawn3", "proc_join", "proc_parent", "proc_raise_interval", "resolve"]);
+const PROCESS_WASIX = new Set(["fd_dup", "fd_dup2", "fd_fdflags_get", "fd_fdflags_set", "fd_pipe", "fd_event", "epoll_create", "epoll_ctl", "epoll_wait", "tty_get", "tty_set", "getcwd", "chdir", "proc_spawn", "proc_spawn2", "proc_spawn3", "proc_join", "proc_parent", "proc_raise_interval", "resolve"]);
 /** The signals a WASIX program with a callback takes (its owner sends them): all but SIGKILL and SIGSTOP. */
 const CATCHABLE = Array.from({ length: 31 }, (_, i) => i + 1).filter((n) => n !== 9 && n !== 19);
 // Linux errnos (the 9P server's Rlerror) -> their names, for the errors of the VFS (wasi-preview1.js maps the names).
@@ -85,8 +85,8 @@ self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Sto
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }, { fifoVfs }, { procVfs }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js", "./fifo.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -98,7 +98,13 @@ async function boot(m) {
   // Its stop (see the top), looked at in each wait (its slices shorter with one) and at each of the program's calls.
   const stopWord = m.stop ? new Int32Array(m.stop) : null, slice = (ms) => (stopWord ? Math.min(ms, 100) : ms);
   const stopped = () => !!stopWord && Atomics.load(stopWord, 0) !== 0;
-  const checkStop = () => { if (stopped()) throw new Stopped(); };
+  // Its pause (start's stopWord, a run's pause: SIGSTOP, SIGTSTP): [0] 1 while it is stopped, waited out at the same
+  // places, its stop looked at meanwhile.
+  let pauseWord = null;
+  const checkStop = () => {
+    if (stopped()) throw new Stopped();
+    while (pauseWord && Atomics.load(pauseWord, 0) === 1) { waitGC(pauseWord, 0, 1, 100); if (stopped()) throw new Stopped(); }
+  };
   // (wasm-stop.js's import: the stop, which the program's polled loops then end with a trap)
   const webpod = { poll: () => (stopped() ? 1 : 0) };
   // A message the controller answers in ctl while this process waits (worker.js's ctlCall): a reserve.
@@ -207,7 +213,16 @@ async function boot(m) {
   // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
   const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
   for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
-  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }]);
+  // /proc, as a node process's (proc-vfs.js): this program's own entry from its start's, the others' from the controller
+  const procFs = procVfs({
+    self: () => ({ pid: proc.pid ?? 0, ppid: proc.ppid ?? 0, uid: proc.uid, gid: proc.gid, umask: proc.umask, argv: proc.argv ?? [], env: proc.env ?? {}, cwd: proc.cwd ?? "/", start: proc.start }),
+    query: m.proc ? (msg) => ctlCall(msg) : null,
+    os: () => ({ cpus: m.cpus, ...(m.boot ? { boot: m.boot } : {}) }),
+    mounts: () => vfs.mounts.map((x) => x.prefix).sort((a, b) => (a === "/" ? -1 : b === "/" ? 1 : a < b ? -1 : 1)),
+    fds: () => vfs.openFiles(),
+  });
+  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: procFs }, { prefix: "/", vfs: root }]);
+  if (m.fifos) vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall, post: hostPost });
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "fchmod", "fchown", "futimes", "ftruncate"]) {
@@ -296,6 +311,7 @@ async function boot(m) {
   // clocks, random, its signals (its word: the main thread's has the process's), futexes, thread_*. ----
   const runThreaded = (r) => {
     Object.assign(proc, { pid: r.pid, ppid: r.ppid ?? 0, uid: r.uid ?? proc.uid, gid: r.gid ?? proc.gid, umask: r.umask ?? proc.umask });
+    pauseWord = r.pause ? new Int32Array(r.pause) : null;
     for (let i = 0; i < 3; i++) proc.tty[i] = !!r.tty?.[i];
     const memory = r.memory, tid = r.tid, main = tid === WASIX_TID, word = new Int32Array(r.word), chan = new Int32Array(r.chan);
     // (the process's monotonic clock: the process side's performance.now())
@@ -387,7 +403,14 @@ async function boot(m) {
       w.setInstance(instance);
       // (its pthread_create returns now: the thread runs)
       sink({ type: "thread-started", tid });
-      try { instance.exports.wasi_thread_start(tid, r.startArg); } catch (e) { return ended(e); }
+      // (a thread_exit that libwebpod-wasix's pthread_exit made, its frames unwound: wasi_thread_start again, whose start
+      // routine returns pthread_exit's value at once, and wasi-libc ends the thread as at its return: its keys'
+      // destructors, its joiner woken, its stack freed)
+      const exiting = (e) => e instanceof ThreadExit && instance.exports.__webpod_thread_exiting?.() === 1;
+      try { instance.exports.wasi_thread_start(tid, r.startArg); } catch (e) {
+        if (!exiting(e)) return ended(e);
+        try { instance.exports.wasi_thread_start(tid, r.startArg); } catch (e2) { return ended(e2); }
+      }
       return sink({ type: "thread-done", tid });
     }
     try { code = w.start(instance); } catch (e) { return ended(e); }
@@ -398,6 +421,7 @@ async function boot(m) {
   // Worker's mounts; its output, its end and what its owner should know go back on the port. ----
   const runThread = (r) => {
     Object.assign(proc, { pid: r.pid, ppid: r.ppid ?? 0, uid: r.uid ?? proc.uid, gid: r.gid ?? proc.gid, umask: r.umask ?? proc.umask });
+    pauseWord = r.pause ? new Int32Array(r.pause) : null;
     for (let i = 0; i < 3; i++) proc.tty[i] = !!r.tty?.[i];
     proc.stdin = r.stdin ? new PipeReader(r.stdin) : null;
     const word = new Int32Array(r.word);
@@ -477,6 +501,7 @@ async function boot(m) {
       imports: sockets.imports,
     });
     Object.assign(hooks, wx.hooks, sockets.hooks);
+    hooks.kinds = { ...wx.hooks.kinds, ...sockets.hooks.kinds };
     setWaitHook(wx.hooks.interrupt);
     // (WEBPOD_HOST_STATS: its memory at its end and its profile, for the process side's stats trace)
     if (r.env?.WEBPOD_HOST_STATS) profileOn();
@@ -513,7 +538,8 @@ async function boot(m) {
       s.port.onmessage = ({ data: r }) => { if (r?.type === "run") void (r.threaded ? runThreaded(r) : held(r.pid, () => runThread(r))); };
       return;
     }
-    Object.assign(proc, { pid: s.pid, ppid: s.ppid ?? 0 });
+    Object.assign(proc, { pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv ?? [], env: s.env ?? {}, cwd: s.cwd ?? "/", start: Date.now() });
+    pauseWord = s.stopWord ? new Int32Array(s.stopWord) : null;
     if (s.uid !== undefined) proc.uid = s.uid;
     if (s.gid !== undefined) proc.gid = s.gid;
     if (s.umask !== undefined) proc.umask = s.umask;
@@ -736,15 +762,18 @@ async function boot(m) {
         timers.set(sig, { repeat, h: repeat ? setInterval(() => raiseMain(sig), ms) : setTimeout(() => { timers.delete(sig); raiseMain(sig); }, ms) });
       };
       const wx = wasixLite(w.core, { pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, env, signals: Array.isArray(s.signals) ? s.signals : [], tty: () => ({ cols: s.size?.cols ?? 80, rows: s.size?.rows ?? 24 }), setRaw: (raw) => sink({ type: "tty", fd: 0, raw }), timer: setTimer, imports: socks.imports });
+      // (its epolls and eventfds: wasix-lite's, the sockets' wasix-sock's)
+      hooks.kinds = { ...wx.hooks.kinds, ...hooks.kinds };
       const gens = { ...w.core.gens, ...wx.gens, ...socks.gens };
       const plain = { ...w.imports.wasi_snapshot_preview1, ...wx.imports };
       let nextChild = 0;
       const kids = wasixProcess({
-        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer: router, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
+        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer: router, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, noGuest: m.guest === false, execPath: "/usr/local/bin/node",
         stopped: (pid) => procStopped(procLock(session, pid)),
         stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
         raise: (sig) => raiseMain(sig), onEvent: soon,
+        bell: (sid) => { sockets.message({ type: "sock-bell", sid }); kick(); },
       });
       const warn = (why) => { try { sink({ type: "out", fd: 2, data: te.encode("webpod: " + why + "\n") }); } catch {} };
       const net = m.net ? netClient(m.net, { warn, listen: (address, port) => { proc.effects = true; return ctlCall({ type: "listen", address, port, uid: proc.uid }); }, unlisten: (req) => hostPost({ type: "unlisten", req }) }) : null;
@@ -849,7 +878,7 @@ async function boot(m) {
         threadsMax = Math.max(threadsMax, threads.size);
         ch.port1.onmessage = ({ data: x }) => fromThread(t, x);
         hostPost({ type: "wasix-thread", tid, port: ch.port2 }, [ch.port2]);
-        ch.port1.postMessage({ type: "run", threaded: true, module: mod, memory, tid, startArg, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, chan, word, base: performance.timeOrigin, callback, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
+        ch.port1.postMessage({ type: "run", threaded: true, module: mod, memory, tid, startArg, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, chan, word, base: performance.timeOrigin, callback, ...(s.stopWord ? { pause: s.stopWord } : {}), ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
         return t;
       };
       // ---- the process's events: its owner's signals and pipes, its children's ends ----
@@ -890,11 +919,12 @@ async function boot(m) {
       };
       let nextChild = 0;
       const kids = wasixProcess({
-        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
+        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, noGuest: m.guest === false, execPath: "/usr/local/bin/node",
         stopped: (pid) => procStopped(procLock(session, pid)),
         stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
         raise: (sig) => take({ type: "signal", signal: sig }),
+        bell: (sid) => sockets.message({ type: "sock-bell", sid }),
       });
       control = (x) => (x?.type === "child-exit" ? kids.childExit(x.pid, x.signal) : take(x));
       if (s.port) s.port.onmessage = ({ data: x }) => take(x);
@@ -925,7 +955,7 @@ async function boot(m) {
         else sink(x);
       };
       hostPost({ type: "wasix-thread", tid: WASIX_TID, port: ch.port2 }, [ch.port2]);
-      ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer, chan, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
+      ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer, chan, ...(s.stopWord ? { pause: s.stopWord } : {}), ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
     };
     let instance;
     try {

@@ -11,6 +11,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { SHELL_EVAL, SHELL_RUNNER, shellCommands, shellPlan } from "../src/host-sh.js";
+import { WSH_EVAL } from "../src/wsh.js";
 import { route } from "../src/spawn-route.js";
 
 const ENV = { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root" };
@@ -68,15 +69,19 @@ test("spawn-route.js: sh -c of the subset is its runner, a host node process", (
   assert.equal(r("rm -rf dist && vite build").kind, "node"); // one in the guest, one on the host
   assert.equal(r("rm -rf dist && mkdir dist").kind, "guest"); // more in the guest: its sh
   assert.equal(r("rm -rf dist").kind, "guest");
-  // without a guest: the runner, however many of its commands are no host programs
-  assert.equal(r("rm -rf dist && mkdir dist", { noGuest: true }).kind, "node");
-  assert.equal(r("tsc | vite build", { noGuest: true }).kind, "guest"); // (not the subset: the caller says it needs the guest)
+  // without a guest: the host shell (wsh.js), whatever the script and however many of its commands are no host programs
+  assert.deepEqual(r("rm -rf dist && mkdir dist", { noGuest: true }).argv, [execPath, "-e", WSH_EVAL, "--", "-c", "rm -rf dist && mkdir dist"]);
+  assert.equal(r("tsc | vite build", { noGuest: true }).kind, "node");
+  assert.deepEqual(route({ file: "sh", args: ["sh", "/w/build.sh", "a"], env, cwd: "/w" }, { fs, execPath, wasm: { has: () => false }, shell: true, noGuest: true }).argv, [execPath, "-e", WSH_EVAL, "--", "/w/build.sh", "a"]);
   assert.deepEqual(r("vite build").argv, [execPath, "/w/node_modules/.bin/vite", "build"]); // one simple command: itself
   assert.equal(r("tsc && vite build", { shell: false }).kind, "guest"); // (a child with an IPC channel, fds above 2)
   assert.equal(r("tsc && vite build", {}, env, "/bin/bash").kind, "guest");
   assert.equal(r("tsc && vite build", {}, { ...env, WEBPOD_HOST_SH: "0" }).kind, "guest");
   assert.equal(r("tsc && vite build", {}, { ...env, WEBPOD_NODE: "guest" }).kind, "guest");
   assert.equal(r("tsc | vite build").kind, "guest");
+  // VS Code's port scan: host mode's /proc, with a guest or without
+  for (const o of [{}, { noGuest: true }]) assert.equal(r("ls -l /proc/[0-9]*/fd/[0-9]* | grep socket:", o).via, "VS Code's port scan, of host mode's /proc");
+  assert.equal(r("ls -l /proc/[0-9]*/fd/[0-9]* | grep socket:", {}, { ...env, WEBPOD_COMPAT: "0" }).kind, "guest");
 });
 
 // [script or { s, env, unset, guest, busybox, pod }, [status, signal, stdout, stderr]] (pod: why the pod's runs differ:

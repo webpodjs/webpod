@@ -20,7 +20,7 @@ test("boot resolves config and mode", async () => {
   assert.deepEqual(pod.config, { image: "webpod/node", memoryBytes: 1024 ** 3, cpus: 1, persist: null, mode: "noiso", defaults: { memory: false, cpus: true } });
   assert.equal(pod.mode, "noiso");
   await assert.rejects(boot({ cpus: 2 }), (e) => e.code === "UNSUPPORTED");
-  await assert.rejects(boot({ isolation: "require" }), (e) => e.code === "UNSUPPORTED");
+  await assert.rejects(boot({ isolation: "require" }), (e) => e.code === "NOT_ISOLATED");
 });
 
 test("backend factory receives the config", async () => {

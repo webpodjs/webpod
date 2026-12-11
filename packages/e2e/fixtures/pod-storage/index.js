@@ -93,5 +93,6 @@ window.__stores = async (id) => {
   if (typeof indexedDB.databases === "function") out.push(...(await indexedDB.databases()).map((d) => d.name).filter((n) => n === `webpod-pod-${id}`));
   return out;
 };
+window.__shared = () => Pod.listSharedStorage({ executionOrigin: exec, sizes: true }).catch(err);
 window.__frames = () => document.querySelectorAll("iframe").length;
 window.__logs = () => logs.join("\n");

@@ -53,7 +53,7 @@ The net Worker's `NetPod` is created at `attach`, which today also starts the fr
 - **Inbound** (`pod.fetch`, `pod.net.connect`, `pod.net.expose`'s previews): a port a host process listens on is joined to it, as now (`inbound_connect` already checks `host_listeners` first). Any other port is refused at once (`Reset`: `ECONNREFUSED` in `pod.net.connect`, a 502 in a preview), instead of a SYN to a guest that never answers.
 - **Host processes' sockets**: egress through the routes, deny rules, CORS proxy and relay, unchanged. `localhost:<port>` reaches another host process's listener; without one it is `ECONNREFUSED` at once (the net Worker does not ask the page for the guest's localhost after a `start` with `guest: false`). Listening takes the net Worker's port only (no guest side: `hostListen` is absent, which the controller already handles).
 - **Interfaces**: host processes report the net Worker's `guestInterface()` (`eth0`, `192.168.127.2/24`) besides loopback, as in a full pod, so that a tool's "am I online" check (yarn 1's) sees one.
-- **TLS**: host processes do no TLS (their HTTPS is the browser's `fetch()`), so the pod CA is not needed; the net Worker still makes one when asked (`caKey`), for host-only pods that a full pod later reopens.
+- **TLS**: node's HTTPS is the browser's `fetch()`, but a wasm program does its own TLS (CPython's `ssl`, curl, git), which the net Worker intercepts: host processes start with the net Worker's certificate at `/etc/webpod/pod-ca.pem` and `SSL_CERT_FILE`/`CURL_CA_BUNDLE` pointing there, as before a staged boot's guest is up. The net Worker keeps it under `caKey`, so a full pod that later reopens the storage trusts the same CA.
 - **LAN**: `network.lan` is refused (`EINVAL`) with `guest: false` for now: a LAN links guests' NICs.
 
 ## 6. Processes that need the guest
@@ -117,8 +117,8 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 ## 9. Open questions
 
 - **wpm tools**: tool launchers and `wpm` itself are in the images (`/usr/local/lib/node_modules/@webpodjs/wpm`), not in npm's tree, so `pod.tools` and `BootOptions.tools` are `UNSUPPORTED` in a host-only pod until wpm is added to the tree. A wasm program written into the workspace runs.
-- **Attaching a guest later**: the devices step leaves the FS and net Workers ready for an engine; booting one on demand into a running host-only pod (`pod.attachGuest()`) is a natural follow-up of the boot path split, not part of this work.
-- **noiso**: host processes need `SharedArrayBuffer`, so a host-only pod needs cross-origin isolation like any pod with host processes.
+- **Attaching a guest later**: the devices step leaves the FS and net Workers ready for an engine; booting one on demand into a running host-only pod (`pod.attachGuest()`) is a natural follow-up of the boot path split, not part of this work (design: [attach-guest.md](attach-guest.md)).
+- **noiso**: host processes need `SharedArrayBuffer`, so a host-only pod needs cross-origin isolation like any pod with host processes (what it would take: [noiso.md](noiso.md), section 6).
 
 ## 10. Implementation and tests
 

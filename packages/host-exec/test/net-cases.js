@@ -4,6 +4,7 @@
 import { sockprobe } from "./fixtures/sockprobe/sockprobe.js";
 import { wxprobe } from "./fixtures/wxprobe/wxprobe.js";
 import { wxprobeThreads } from "./fixtures/wxprobe/wxprobe-threads.js";
+import { inspectorCases } from "./inspector-cases.js";
 
 export const NETWORK = { routes: [{ host: "denied.test", via: "deny" }] };
 const lines = (...l) => l.join("\n") + "\n";
@@ -33,7 +34,14 @@ export const netCases = (origin) => threadsToo([
   // select, getaddrinfo, getnameinfo on wasix-lite): every one prints what its native build prints and ends as it does
   // (sock-sigpipe by SIGPIPE: 128 + 13); sock-child and sock-bulk talk to a child of its own (4 MiB each way, through
   // the rings' backpressure).
-  { name: "wasix-wxprobe-sock", hostOnly: true, files: { "wxprobe.wasm": wxprobe, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os'), path = require('path');\nfs.chmodSync('wxprobe.wasm', 0o755);\nfor (const s of ['sock-tcp','sock-nonblock','sock-refused','sock-udp','sock-resolve','sock-opts','sock-errors','sock-child','sock-bulk','sock-unix','sock-sigpipe']) {\n  const r = spawnSync('./wxprobe.wasm', [s], { encoding: 'utf8', env: { ...process.env, WXPROBE_SELF: path.resolve('wxprobe.wasm') } });\n  process.stdout.write('=== ' + s + '\\n' + r.stdout + r.stderr + '[status ' + (r.status ?? 128 + os.constants.signals[r.signal]) + ']\\n');\n}\n" }, args: ["main.js"], stdout: lines(
+  // A thread waits in a recv of a connected socket while another shuts it down (SHUT_RDWR): the recv returns 0 at once,
+  // as natively (each thread had its own idea of the socket's shutdown: the recv waited on).
+  { name: "wasix-threads-sock-shutdown", hostOnly: true, files: { "wxprobe-threads.wasm": wxprobeThreads, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os');\nfs.chmodSync('wxprobe-threads.wasm', 0o755);\nconst r = spawnSync('./wxprobe-threads.wasm', ['thread-sock-shutdown'], { encoding: 'utf8', timeout: 20000 });\nprocess.stdout.write(r.stdout + r.stderr + '[status ' + (r.status ?? 128 + os.constants.signals[r.signal]) + ']\\n');\n" }, args: ["main.js"], stdout: lines(
+    "shutdown SHUT_RDWR: 0 ",
+    "the other thread's recv: 0, after 100 ms or more 1, before 1 s 1",
+    "[status 0]",
+  ) },
+  { name: "wasix-wxprobe-sock", hostOnly: true, files: { "wxprobe.wasm": wxprobe, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os'), path = require('path');\nfs.chmodSync('wxprobe.wasm', 0o755);\nfor (const s of ['sock-tcp','sock-nonblock','sock-refused','sock-udp','sock-resolve','sock-opts','sock-errors','sock-child','sock-bulk','sock-unix','sock-sigpipe','sock-stdio']) {\n  const r = spawnSync('./wxprobe.wasm', [s], { encoding: 'utf8', env: { ...process.env, WXPROBE_SELF: path.resolve('wxprobe.wasm') } });\n  process.stdout.write('=== ' + s + '\\n' + r.stdout + r.stderr + '[status ' + (r.status ?? 128 + os.constants.signals[r.signal]) + ']\\n');\n}\n" }, args: ["main.js"], stdout: lines(
     "=== sock-tcp",
     "listening: AF_INET 127.0.0.1, a port: 1",
     "connect: 0 ",
@@ -186,6 +194,12 @@ export const netCases = (origin) => threadsToo([
     "=== sock-sigpipe",
     "MSG_NOSIGNAL: EPIPE",
     "[status 141]",
+    // (a connected socket as a child's stdin and stdout)
+    "=== sock-stdio",
+    "connected 0 accepted 1",
+    "child: exit 0",
+    "back: through a socket",
+    "[status 0]",
   ) },
   // A listener and a connection to it in one process (the pod's localhost: the net Worker's): accept, poll, the bytes both
   // ways, MSG_PEEK, MSG_WAITALL, half-close, a recv timeout, the peer's close
@@ -314,6 +328,8 @@ export const netCases = (origin) => threadsToo([
   { name: "net-dns-routes-deny", network: "relay-routes-deny", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "require('dns').resolveTxt('denied.t200.test', (e) => console.log(e.code))"], stdout: "ENODATA\n", stderr: /^webpod: queryTxt denied\.t200\.test: ENODATA, the routes deny 127\.0\.0\.1:\d+\n$/ },
   // The relay refuses the upstream (its token's allow list): ESERVFAIL at once, and why.
   { name: "net-dns-refused", network: "relay-refused", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "const t0 = Date.now(); require('dns').resolveTxt('t200.test', (e) => require('dns').resolveMx('t200.test', (e2) => console.log(e.code, e2.code, Date.now() - t0 < 4000)))"], stdout: "ESERVFAIL ESERVFAIL true\n", stderr: /^webpod: queryTxt t200\.test: ESERVFAIL, the relay refused 127\.0\.0\.1:\d+: relay: denied/ },
+  // The host inspector (test/inspector-cases.js)
+  ...inspectorCases,
 ]);
 
 const script = (f) => "(" + f.toString() + ")()";

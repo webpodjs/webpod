@@ -53,7 +53,8 @@ function join(dir, p) {
  * @param {Record<string,string>} o.env
  * @param {string} o.cwd guest cwd (absolute)
  * @param {object} o.fs sync backend: stat, open, fstat, read, write, ftruncate, fsync, close, readdir,
- *   mkdir, rmdir, unlink, rename, symlink, readlink, link, utimes, futimes. Errors carry .code (ENOENT ...).
+ *   mkdir, rmdir, unlink, rename, symlink, readlink, link, utimes, futimes; optional fsyncDir(path), a directory's
+ *   fsync. Errors carry .code (ENOENT ...).
  * @param {object} o.stdio { read(u8, nonblock) -> n (0 at EOF, -1 would block), wait(ms) -> stdin readable,
  *   write(fd, u8), tty: [fds 0-2 are terminals], pipe: the file type of the others, or one for each, fstat(fd): the stat
  *   of one that is a file (as o.fs.fstat's; null: none) }. wait is optional (stdin then always counts as readable); pipe
@@ -226,6 +227,19 @@ export function createWasi(o) {
     return [fst & 2 ? now : fst & 1 ? a : null, fst & 8 ? now : fst & 4 ? m : null];
   }
 
+  // What a subscription waits for, or null once it is ready: stdin (any fd of its description) and a pipe's ends
+  // can be "not ready"; files, directories and output always are.
+  // (quiet: stdin looked at without asking its owner for more, the process side's checks after the first)
+  const waiter = (x, quiet) => {
+    if (x.tag === 0) return null;
+    const f = get(x.fd);
+    if (kindOf(f)) return kindOf(f).waiter(f, x.tag);
+    if (f?.kind === "stdio" && f.n === 0 && x.tag === 1) return o.stdio.wait && !(quiet ? o.stdio.readable() : o.stdio.wait(0)) ? (ms) => o.stdio.wait(ms) : null;
+    if (f?.kind === "pipe" && x.tag === 1 && f.r && !(f.r.available() > 0 || f.r.closed())) return (ms) => f.r.wait(ms);
+    if (f?.kind === "pipe" && x.tag === 2 && f.w && !(f.w.free() > 0 || f.w.readerClosed())) return (ms) => f.w.waitRoom(ms);
+    return null;
+  };
+
   // poll_oneoff (a generator: rw's).
   function* poll(inp, outp, nsubs, neventsPtr) {
     const d = dv();
@@ -241,18 +255,21 @@ export function createWasi(o) {
         if (minTimeout === null || t < minTimeout) minTimeout = t;
       } else subs.push({ ud, tag, fd: d.getUint32(s + 16, true) });
     }
-    // What a subscription waits for, or null once it is ready: stdin (any fd of its description) and a pipe's ends
-    // can be "not ready"; files, directories and output always are.
-    // (quiet: stdin looked at without asking its owner for more, the process side's checks after the first)
-    const waiter = (x, quiet) => {
-      if (x.tag === 0) return null;
-      const f = get(x.fd);
-      if (kindOf(f)) return kindOf(f).waiter(f, x.tag);
-      if (f?.kind === "stdio" && f.n === 0 && x.tag === 1) return o.stdio.wait && !(quiet ? o.stdio.readable() : o.stdio.wait(0)) ? (ms) => o.stdio.wait(ms) : null;
-      if (f?.kind === "pipe" && x.tag === 1 && f.r && !(f.r.available() > 0 || f.r.closed())) return (ms) => f.r.wait(ms);
-      if (f?.kind === "pipe" && x.tag === 2 && f.w && !(f.w.free() > 0 || f.w.readerClosed())) return (ms) => f.w.waitRoom(ms);
-      return null;
-    };
+    const fired = yield* pollSubs(subs, minTimeout);
+    let events = 0;
+    for (const { x, error, n, hangup } of fired) {
+      const e = outp + events++ * 32;
+      d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, error, true); d.setUint8(e + 10, x.tag);
+      d.setBigUint64(e + 16, BigInt(n), true); d.setUint16(e + 24, hangup ? 1 : 0, true);
+    }
+    d.setUint32(neventsPtr, events, true);
+  }
+  /**
+   * The readiness of subscriptions (poll_oneoff's, wasix-lite.js's epoll_wait): subs [{ tag: 0 (a clock), t } | { tag:
+   * 1 (read) | 2 (write), fd }], minTimeout ns (a BigInt) or null (none: no end); waits (yields, async) until one is
+   * ready or the time is up. What fired: [{ x (its sub), error (an errno), n (bytes there, room), hangup }].
+   */
+  function* pollSubs(subs, minTimeout) {
     const readyNow = (quiet) => subs.filter((x) => x.tag !== 0 && !waiter(x, quiet));
     let fired = readyNow();
     if (fired.length === 0 && async) {
@@ -274,27 +291,19 @@ export function createWasi(o) {
       fired = readyNow();
       if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
     }
-    let events = 0;
-    for (const x of fired) {
-      const e = outp + events++ * 32, f = x.tag === 0 ? null : get(x.fd);
+    return fired.map((x) => {
+      const f = x.tag === 0 ? null : get(x.fd);
+      if (x.tag === 0) return { x, error: 0, n: 0, hangup: false };
       // (another kind's: its own; a socket's error, a failed connect's, one that was reset)
-      if (kindOf(f)) {
-        const ev = kindOf(f).event(f, x.tag);
-        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, ev.error ?? 0, true); d.setUint8(e + 10, x.tag);
-        d.setBigUint64(e + 16, BigInt(ev.n ?? 0), true); d.setUint16(e + 24, ev.hangup ? 1 : 0, true);
-        continue;
-      }
+      if (kindOf(f)) { const ev = kindOf(f).event(f, x.tag); return { x, error: ev.error ?? 0, n: ev.n ?? 0, hangup: !!ev.hangup }; }
       const stdin = f?.kind === "stdio" && f.n === 0 && x.tag === 1, pipe = f?.kind === "pipe";
       const n = stdin && o.stdio.available ? o.stdio.available() : pipe && x.tag === 1 && f.r ? f.r.available() : pipe && x.tag === 2 && f.w ? f.w.free() : 1;
       const hangup = stdin ? !!o.stdio.closed?.() : pipe ? (x.tag === 1 ? !!f.r?.closed() : !!f.w?.readerClosed()) : false;
       // A pipe's end the other one left, with nothing to read: EPIPE (Linux's POLLHUP; for a write end its POLLOUT and
       // POLLERR, which libwebpod-wasix's poll makes of it, wasi-libc's a POLLHUP). With bytes left: those, and hang-up.
       const broken = pipe && hangup && (x.tag === 2 || f.r.available() === 0);
-      d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, !f && x.tag !== 0 ? E.BADF : broken ? E.PIPE : 0, true); d.setUint8(e + 10, x.tag);
-      d.setBigUint64(e + 16, x.tag === 0 ? 0n : BigInt(n), true);
-      d.setUint16(e + 24, hangup ? 1 : 0, true);
-    }
-    d.setUint32(neventsPtr, events, true);
+      return { x, error: !f ? E.BADF : broken ? E.PIPE : 0, n, hangup };
+    });
   }
 
   const imp = {
@@ -311,8 +320,10 @@ export function createWasi(o) {
     fd_advise: () => {}, fd_allocate: () => E.NOTSUP,
     // A preopen stays (wasi-libc resolves paths through it); fds 0 to 2 close as any other.
     fd_close: wrap((fd) => { const e = fds.get(fd); if (!e) return E.BADF; if (!e.pre) drop(fd); }),
-    fd_datasync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
-    fd_sync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
+    // A directory's too (its entries made durable: a file renamed into place, then its directory synced), where the
+    // backend has fsyncDir.
+    fd_datasync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); else if (f?.kind === "dir") o.fs.fsyncDir?.(f.path); }),
+    fd_sync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); else if (f?.kind === "dir") o.fs.fsyncDir?.(f.path); }),
     fd_fdstat_get: wrap((fd, p) => {
       const f = get(fd); if (!f) return E.BADF;
       const d = dv();
@@ -382,7 +393,9 @@ export function createWasi(o) {
       }
       if (wantDir) return E.NOENT;
       const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0; // fd_write right, creat/trunc
-      const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow });
+      // (a FIFO's open waits for its other end: read-only, write-only, as the rights say; O_NONBLOCK)
+      const fifo = st?.type === "fifo" ? { readable: (rights & 0x2n) !== 0n, nonblock: !!(fdflags & 4) } : null;
+      const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow, fifo });
       const nfd = install(alloc(), { kind: "file", h, pos: 0, append: !!(fdflags & 1), nonblock: !!(fdflags & 4), rights: BigInt.asUintN(64, rights), path, char: st?.type === "char", tty: st?.type === "char" && path === "/dev/tty" });
       dv().setUint32(out, nfd, true);
     }),
@@ -440,6 +453,9 @@ export function createWasi(o) {
         fd_write: wrapGen((fd, iov, n, np) => rw(fd, iov, n, np, undefined, true)),
         poll_oneoff: wrapGen(poll),
       },
+      pollSubs,
+      /** Whether fd is ready for tag (1 read, 2 write) now, without waiting. */
+      readyNow: (fd, tag) => !waiter({ tag, fd }, true),
       closeAll,
       fds, get, install, drop, lowest,
       instance: () => instance,

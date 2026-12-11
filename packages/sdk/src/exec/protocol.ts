@@ -4,5 +4,8 @@ export const EXEC_PROTOCOL = 2;
 /** A frame that boots with `waitFor: "workspace"` (0.5 on): one of its ready message's features. */
 export const WORKSPACE_FIRST = "waitFor:workspace";
 
+/** A frame that boots with `guest: "on-demand"` and answers attachGuest (0.6 on). */
+export const ATTACH_GUEST = "attachGuest";
+
 /** What a frame of this SDK does beyond the protocol's version (its ready message's features). */
-export const FEATURES = [WORKSPACE_FIRST];
+export const FEATURES = [WORKSPACE_FIRST, ATTACH_GUEST];

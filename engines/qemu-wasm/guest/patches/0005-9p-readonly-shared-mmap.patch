@@ -1,0 +1,30 @@
+9p: a shared mapping without PROT_WRITE of a file open for writing (webpod)
+
+Without a writeback cache (cache=none, webpod's shares), v9fs maps files with
+generic_file_readonly_mmap(), which refuses a shared mapping that may become
+writable: one of a file opened for writing, even with PROT_READ alone. Python's
+mmap.ACCESS_READ is that (MAP_SHARED, PROT_READ), and pip's HTTP cache maps the
+temporary file it downloaded a response into ("r+b") so: each download of a
+pip with its cache on failed at its end with "Connection broken: OSError(22,
+'Invalid argument')". Such a mapping is now one of a read-only file: VM_MAYWRITE
+cleared, so an mprotect() to PROT_WRITE fails (EACCES) and there is nothing to
+write back. A shared writable mapping is still EINVAL.
+
+--- a/fs/9p/vfs_file.c
++++ b/fs/9p/vfs_file.c
+@@ -511,6 +511,15 @@ v9fs_file_mmap(struct file *filp, struct vm_area_struct *vma)
+ 
+ 	if (!(v9ses->cache & CACHE_WRITEBACK)) {
+ 		p9_debug(P9_DEBUG_CACHE, "(read-only mmap mode)");
++		/*
++		 * webpod: a shared mapping without PROT_WRITE of a file open
++		 * for writing too (Python's mmap ACCESS_READ of a file opened
++		 * "r+b") is one of a read-only file: it can never be made
++		 * writable (mprotect: EACCES), so there is nothing to write
++		 * back. generic_file_readonly_mmap() refused it (EINVAL).
++		 */
++		if ((vma->vm_flags & VM_SHARED) && !(vma->vm_flags & VM_WRITE))
++			vm_flags_clear(vma, VM_MAYWRITE);
+ 		return generic_file_readonly_mmap(filp, vma);
+ 	}
+ 

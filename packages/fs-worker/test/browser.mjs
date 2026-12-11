@@ -77,7 +77,8 @@ else makeBoot(join(fixture, "boot-stop"), 2);
 // A boot snapshot for a lazy RAM restore (boot.json's ram.hot): 4 MiB of RAM in 64 chunks of 64 KiB, some zero, one
 // repeated. lazy-slow/ serves its RAM pack's ranges after LAZY_DELAY_MS, lazy-fail/ fails them (all but its index).
 // lazy2/ (lazy2-slow/) is another such snapshot, its chunks none of lazy/'s (the origin's store has those).
-for (const [name, seed] of [["lazy", 0x9e3779b9], ["lazy2", 0x7f4a7c15]]) {
+// lazy3/ (lazy3-down/) another, for the network gone (page.js: its chunks must come from the server).
+for (const [name, seed] of [["lazy", 0x9e3779b9], ["lazy2", 0x7f4a7c15], ["lazy3", 0x2545f491]]) {
   const lazy = join(fixture, name);
   mkdirSync(lazy);
   const ram = Buffer.alloc(4 << 20);
@@ -107,8 +108,13 @@ for (const [name, seed] of [["lazy", 0x9e3779b9], ["lazy2", 0x7f4a7c15]]) {
   writeFileSync(join(lazy, "boot.json"), JSON.stringify(hdr));
   symlinkSync(lazy, join(fixture, `${name}-slow`));
   symlinkSync(lazy, join(fixture, `${name}-fail`));
+  symlinkSync(lazy, join(fixture, `${name}-down`));
 }
 const lazyDelay = Number(process.env.LAZY_DELAY_MS ?? 1000);
+// lazy-down/: its RAM's ranges (but the index) get their connection cut, as a network that is gone, for LAZY_DOWN_MS
+// from the first one on (longer than the FS Worker's 30 s of no progress), then come as lazy/'s.
+const lazyDownMs = Number(process.env.LAZY_DOWN_MS ?? 35000);
+let lazyDownFrom = 0;
 // An image that declares host shares (build.json's "shares", as webpod-images' node-fast): shares/ is the fixture's
 // image with one; shares-slow/ serves it after SHARES_DELAY_MS, longer than the FS Worker waits for it.
 {
@@ -140,6 +146,10 @@ const server = createServer(async (req, res) => {
   const headers = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "accept-ranges": "bytes" };
   // (the body late, not the headers: the browser's cache holds a URL's other requests until a response's headers)
   let late = false;
+  if (/^\/fixture\/lazy[23]?-down\/ram\.img\.wpz$/.test(url) && !/^bytes=0-/.test(req.headers.range ?? "")) {
+    lazyDownFrom ||= Date.now();
+    if (Date.now() - lazyDownFrom < lazyDownMs) return req.socket.destroy();
+  }
   if (/^\/fixture\/lazy2?-(slow|fail)\/ram\.img\.wpz$/.test(url) && !/^bytes=0-/.test(req.headers.range ?? "")) {
     if (url.startsWith("/fixture/lazy-fail/")) return res.writeHead(500, headers).end();
     late = true;

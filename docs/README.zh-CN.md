@@ -13,11 +13,12 @@
 | [部署与安全隔离](deploy.zh-CN.md) | [English](deploy.md) |
 | [宿主进程（快速 Node.js）](host-exec.zh-CN.md) | [English](host-exec.md) |
 | [WebAssembly 命令行工具（`wpm`）](tools.zh-CN.md) | [English](tools.md) |
+| [升级到 0.6](upgrade-0.6.zh-CN.md) | [English](upgrade-0.6.md) |
 | [升级到 0.5](upgrade-0.5.zh-CN.md) | [English](upgrade-0.5.md) |
 | [升级到 0.4](upgrade-0.4.zh-CN.md) | [English](upgrade-0.4.md) |
 | [升级到 0.3](upgrade-0.3.zh-CN.md) | [English](upgrade-0.3.md) |
 
-发布说明：[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
+发布说明：[0.6.0](release-notes/0.6.0.zh-CN.md)、[0.5.1](release-notes/0.5.1.zh-CN.md)、[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
 
 ## 参与贡献
 
@@ -43,7 +44,10 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [间接块请求](design/blk-indirect.md)
 - [内存与启动快照](design/snapshot.md)
 - [纯宿主 pod：没有客户机的宿主进程](design/host-only.md)
+- [宿主 inspector：就地调试宿主进程](design/host-inspector.md)
+- [noiso：没有 SharedArrayBuffer 的 pod（第 0 阶段；其余搁置）](design/noiso.md)
 - [纯宿主 pod 的宿主终端与宿主 shell](design/host-terminal.md)
+- [工具存储：wpm 的包在每个源只存一份](design/tool-store.md)
 - [L4 中继协议](design/relay-protocol.md)
 - [CORS 代理协议](design/cors-proxy-protocol.md)
 - [wasix-lite：WASI 程序的进程、管道、套接字与线程](design/wasix-lite.md)

@@ -2,7 +2,7 @@ import type { BackendSpawnRequest } from "../types.js";
 
 /**
  * The node options host mode runs with: the shim's allowlist (crates/webpod-agent/src/shim.rs plan()), as
- * host-exec's spawn-route.js has it for a host process's children. Any other option (--inspect, --check, ...)
+ * host-exec's spawn-route.js has it for a host process's children, and the inspector's (below). Any other option (--check, ...)
  * runs the process in the guest instead of being ignored on the host. With a value (`--opt v` or
  * `--opt=v`), without, or `--opt=v` only.
  */
@@ -12,6 +12,12 @@ const WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", 
 const FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug",
   "--test", "--test-only", "--test-force-exit", "--test-update-snapshots", "--experimental-test-coverage", "--experimental-test-snapshots", "--experimental-test-module-mocks", "--watch", "--watch-preserve-output"]);
 const WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
+/**
+ * The inspector's options, which host mode runs with too (the host inspector, docs/design/host-inspector.md) unless
+ * WEBPOD_INSPECT=guest: flags or --opt=v, and options with a value. As host-exec's spawn-route.js has them.
+ */
+const INSPECT_FLAGS = new Set(["--inspect", "--inspect-brk", "--inspect-wait", "--experimental-network-inspection"]);
+const INSPECT_WITH_VALUE = new Set(["--inspect-port", "--debug-port", "--inspect-publish-uid"]);
 /** Options that print and exit (host-exec's boot prints them as node does), on the command line only (not NODE_OPTIONS). */
 const INFO = new Set(["-v", "--version", "-h", "--help", "--completion-bash"]);
 
@@ -43,7 +49,7 @@ function nodeOptionsWords(text: string): string[] {
  * argv a word that is no option is the script. In NODE_OPTIONS node stops at one and ignores the rest; this passes over
  * it and checks the rest, so that in doubt the process runs in the guest.
  */
-function guestNodeOption(args: string[], nodeOptions: string | undefined): string | null {
+function guestNodeOption(args: string[], nodeOptions: string | undefined, inspect = true): string | null {
   const check = (opts: string[], inEnv: boolean): string | null => {
     for (let i = 0; i < opts.length; i++) {
       const a = opts[i]!;
@@ -52,10 +58,11 @@ function guestNodeOption(args: string[], nodeOptions: string | undefined): strin
       const eq = a.indexOf("=");
       let name = eq > 0 ? a.slice(0, eq) : a;
       if (name === "-pe") name = "-e";
-      if (WITH_VALUE.has(name)) {
+      if (WITH_VALUE.has(name) || (inspect && INSPECT_WITH_VALUE.has(name))) {
         if (eq < 0) i++;
         continue;
       }
+      if (inspect && INSPECT_FLAGS.has(name)) continue;
       if (eq < 0 ? FLAGS.has(name) || (!inEnv && INFO.has(name)) : WITH_EQUALS.has(name)) continue;
       return `node option ${name}${inEnv ? " (NODE_OPTIONS)" : ""}`;
     }
@@ -180,12 +187,13 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   const guest = (reason: string): TopRoute => ({ runner: "guest", reason });
   const mode = req.env?.WEBPOD_NODE;
   if (mode === "guest") return guest("WEBPOD_NODE=guest");
-  if (req.pty) return guest("pty");
+  // (a host-only pod's terminals are the host's: docs/design/host-terminal.md)
+  if (req.pty && !ctx.noGuest) return guest("pty");
   if (req.user !== undefined) return guest("user");
   const cwd = req.cwd ?? ctx.workspace;
   if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return guest(`cwd outside ${ctx.workspace}`);
   // node's own options come before the script (or -e / -p); npm's argv has none of node's, NODE_OPTIONS may.
-  const option = guestNodeOption(name === "node" ? req.args : [], req.env?.NODE_OPTIONS);
+  const option = guestNodeOption(name === "node" ? req.args : [], req.env?.NODE_OPTIONS, req.env?.WEBPOD_INSPECT !== "guest");
   if (option) return guest(option);
   // (a launcher is a node script: what the guest's node shim would run on the host)
   if (tool) return { runner: "host", argv: [ctx.execPath, tool, ...req.args], cwd, tool };
@@ -195,26 +203,26 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
 }
 
 /**
- * What a host-only pod's host processes evaluate for `sh -c` (host-exec's host-sh.js, SHELL_EVAL there): the runner's
- * source its Worker has. The script is its last argument.
+ * What a host-only pod's host processes evaluate for `sh` (host-exec's wsh.js, WSH_EVAL there): the host shell's source
+ * its Worker has. sh's arguments come after `--`.
  */
-export const SHELL_RUNNER_EVAL = 'eval(globalThis[Symbol.for("webpod.host")].shell)';
+export const WSH_EVAL = 'eval(globalThis[Symbol.for("webpod.host")].wsh)';
 
-const SHELLS = new Set(["sh", "/bin/sh", "/usr/bin/sh", "ash", "/bin/ash"]);
+const SHELLS = new Set(["sh", "/bin/sh", "/usr/bin/sh", "ash", "/bin/ash", "bash", "/bin/bash", "/usr/bin/bash", "dash", "/bin/dash"]);
 
 /**
- * `sh -c <script>` in a host-only pod (no guest's sh): the host shell's runner, a host node process, whose commands
- * that are no host programs are not found (127) and which says so of a script outside its subset; null when it is not
- * `sh -c`; a reason when it cannot run on the host at all (a pty, a user, a cwd outside the mounts).
+ * `sh` in a host-only pod (no guest's sh): the host shell (docs/design/host-terminal.md, section 4), a host node
+ * process, with sh's arguments (`-c`, a script, none: interactive on a terminal, `pty`), whose commands that are no host
+ * programs are not found (127); null when it is no shell; a reason when it cannot run on the host at all (a user, a cwd
+ * outside the mounts).
  */
 export function hostShellRoute(req: BackendSpawnRequest, ctx: Omit<RouteContext, "commands">): { argv: string[]; cwd: string; env: Record<string, string> } | { reason: string } | null {
-  if (!SHELLS.has(req.command) || req.args[0] !== "-c" || req.args.length < 2) return null;
-  if (req.pty) return { reason: "a pty" };
+  if (!SHELLS.has(req.command)) return null;
   if (req.user !== undefined) return { reason: "a user" };
   const cwd = req.cwd ?? ctx.workspace;
   if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return { reason: `a cwd outside ${ctx.workspace}` };
-  // node's own variables are not the runner's: its commands get them back (host-sh.js).
+  // node's own variables are not the shell's: its commands get them back (wsh.js).
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(req.env ?? {})) env[k.startsWith("NODE_") ? `WEBPOD_SH_${k}` : k] = v;
-  return { argv: [ctx.execPath, "-e", SHELL_RUNNER_EVAL, "--", req.args[1]!], cwd, env };
+  return { argv: [ctx.execPath, "-e", WSH_EVAL, "--", ...req.args], cwd, env };
 }

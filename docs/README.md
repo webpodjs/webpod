@@ -13,11 +13,12 @@ For app authors embedding webpod.
 | [Deployment & Isolation](deploy.md) | [简体中文](deploy.zh-CN.md) |
 | [Host Processes (Fast Node.js)](host-exec.md) | [简体中文](host-exec.zh-CN.md) |
 | [WebAssembly CLI Tools (`wpm`)](tools.md) | [简体中文](tools.zh-CN.md) |
+| [Upgrading to 0.6](upgrade-0.6.md) | [简体中文](upgrade-0.6.zh-CN.md) |
 | [Upgrading to 0.5](upgrade-0.5.md) | [简体中文](upgrade-0.5.zh-CN.md) |
 | [Upgrading to 0.4](upgrade-0.4.md) | [简体中文](upgrade-0.4.zh-CN.md) |
 | [Upgrading to 0.3](upgrade-0.3.md) | [简体中文](upgrade-0.3.zh-CN.md) |
 
-Release notes: [0.5.0](release-notes/0.5.0.md), [0.4.4](release-notes/0.4.4.md), [0.4.3](release-notes/0.4.3.md), [0.4.2](release-notes/0.4.2.md), [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
+Release notes: [0.6.0](release-notes/0.6.0.md), [0.5.1](release-notes/0.5.1.md), [0.5.0](release-notes/0.5.0.md), [0.4.4](release-notes/0.4.4.md), [0.4.3](release-notes/0.4.3.md), [0.4.2](release-notes/0.4.2.md), [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
 
 ## Contributing
 
@@ -43,7 +44,10 @@ How webpod works inside, and the protocols between its parts. English only.
 - [Indirect block requests](design/blk-indirect.md)
 - [Memory and boot snapshots](design/snapshot.md)
 - [Host-only pods: host processes without a guest](design/host-only.md)
+- [Host inspector: debugging host processes in place](design/host-inspector.md)
+- [noiso: pods without SharedArrayBuffer (phase 0; the rest on hold)](design/noiso.md)
 - [Host terminals and a host shell for host-only pods](design/host-terminal.md)
+- [The tool store: wpm's packages once per origin](design/tool-store.md)
 - [L4 relay protocol](design/relay-protocol.md)
 - [CORS proxy protocol](design/cors-proxy-protocol.md)
 - [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)

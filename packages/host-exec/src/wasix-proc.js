@@ -34,10 +34,13 @@ const changed = async (i, index) => {
 /**
  * @param o.vfs the process side's VFS (MountVfs), o.post its messages to the controller, o.ctlCall its synchronous ones,
  *   o.sink the owner's (its output), o.raise(sig) a signal to the thread, o.answer(id, reply) a call's answer,
- *   o.newPid(), o.pid, o.env, o.stdin (the process's stdin pipe), o.guest (the fallback tables' patterns), o.execPath,
+ *   o.newPid(), o.pid, o.env, o.stdin (the process's stdin pipe), o.guest (the fallback tables' patterns), o.noGuest (a
+ *   pod without a guest: its shell is the host shell, spawn-route.js), o.execPath,
  * o.onEvent() after what a child did here (its output into a pipe, its end: waits look again),
  * o.stopped(pid) -> a promise of a killed wasm child's Workers no longer running it (proc-lock.js), o.stdinDemand
- * (the process's stdin comes on demand: a child that inherits it asks for it too, its stdin-want to the owner)
+ * (the process's stdin comes on demand: a child that inherits it asks for it too, its stdin-want to the owner),
+ * o.bell(sid) a socket's doorbell (wasix-net.js's: what is in its tx goes out, what it held for rx comes in), for a
+ * child's stdio of a socket
  */
 export function wasixProcess(o) {
   const routeFs = vfsRouteFs(o.vfs);
@@ -68,7 +71,7 @@ export function wasixProcess(o) {
     for (let off = 0; off < data.length; ) {
       const n = w.writeSync(data.subarray(off), true);
       if (n === -2) return readerGone(c, fd);
-      if (n > 0) { off += n; o.onEvent?.(); }
+      if (n > 0) { off += n; o.onEvent?.(); if (spec.socket !== undefined) o.bell?.(spec.socket); }
       else await changed(w.i, 1);
     }
   };
@@ -152,6 +155,9 @@ export function wasixProcess(o) {
       ...(o.stdinDemand && stdin && stdin === o.stdin ? { stdinDemand: true } : {}),
     }, [ch.port2]);
     if (c.guest) guestStdin(c, s0);
+    // A socket's rx as its stdin: the socket's doorbell as the child takes from it (the process side holds what rx had
+    // no room for until then)
+    if (s0?.kind === "read" && s0.socket !== undefined) void (async () => { const i = new Int32Array(s0.sab, 0, 4); while (!c.exited) { await changed(i, 1); o.bell?.(s0.socket); } })();
   };
   const closedPipe = () => { const sab = PipeWriter.create(16); new PipeWriter(sab).close(); return sab; };
   const finish = (c, code, signal) => {
@@ -202,10 +208,12 @@ export function wasixProcess(o) {
     const file = x.search || x.file.includes("/") ? x.file : "./" + x.file;
     const env = x.env ?? o.env ?? {}, routeEnv = x.search ? { ...env, PATH: x.path } : env;
     let r;
-    try { r = route({ file, args: x.args, env: routeEnv, cwd: x.cwd }, { fs: routeFs, execPath: o.execPath, wasm: { has: () => false }, wasi: true, listed, shell: !x.fds?.length }); }
+    try { r = route({ file, args: x.args, env: routeEnv, cwd: x.cwd }, { fs: routeFs, execPath: o.execPath, wasm: { has: () => false }, wasi: true, listed, shell: !x.fds?.length, noGuest: o.noGuest }); }
     catch (e) { return { errno: ERRNO_OF[e?.code] ?? E.IO }; }
     // (and a guest child the route did not look for, sh -c's shell as named: of a path neither the host nor the guest
     // has, ENOENT, as execve's; CPython's subprocess tries PATH's directories in turn)
+    // (a pod without a guest: ENOENT, the page told of it)
+    if (o.noGuest && r.kind === "guest") { o.post({ type: "needs-guest", argv: x.args?.length ? [...x.args] : [file], reason: r.reason ?? "" }); return { errno: E.NOENT }; }
     const unseen = r.reason === "not found on the host" || (file.includes("/") && routeFs.kind(abs(file, x.cwd)) === null);
     if (r.kind === "guest" && unseen && !inGuest(file, routeEnv, x.cwd)) return { errno: E.NOENT };
     // its environment its own (the route's adds PWD, a launcher's own variables), its PATH as given

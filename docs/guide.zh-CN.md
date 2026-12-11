@@ -17,7 +17,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-使用 `@webpodjs/vite-plugin` 时，插件会在 `vite dev` 和 `vite preview` 阶段自动注入上述响应头。生产环境的 CDN、反向代理与静态托管配置请参阅 [docs/deploy.md](deploy.md)。
+使用 `@webpodjs/vite-plugin` 时，插件会在 `vite dev` 和 `vite preview` 阶段自动注入上述响应头。生产环境的 CDN、反向代理与静态托管配置请参阅 [docs/deploy.md](deploy.md)。没有隔离时，`Pod.boot` 以代码 `NOT_ISOLATED` reject，并说明怎样能让页面隔离；嵌入在未隔离的其他站点页面中的应用，可以用 `openIsolated()` 在独立窗口中打开自己（Firefox 和 Safari：[docs/deploy.zh-CN.md](deploy.zh-CN.md)“没有跨源隔离时”）。
 
 ### 浏览器兼容性
 
@@ -240,6 +240,13 @@ await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspac
 ```
 
 `pod.dispose({ deleteStorage: true })` 一次完成这两步：先 dispose 该 pod，再在它运行的地方删除它的存储。
+
+源中各 pod 共享的内容不属于任何一个 pod，`Pod.deleteStorage` 不会删除它们：镜像和快照的缓存，以及为所有 pod 只保存一份的 wpm 工具包（[tools.zh-CN.md](tools.zh-CN.md)“文件与 PATH”）。`Pod.listSharedStorage` 列出这些工具包（`{ name, version, integrity, bytes, lastUsed, inUse }`），传入 `sizes: true` 时还给出缓存的字节数；`Pod.deleteSharedStorage` 删除工具包（`tools: true`，或它们的 integrity），此刻有标签页在用的除外。包被删除的 pod 会在下次运行其命令时重新下载它。两者都像上面一样接受 `executionOrigin`：
+
+```ts
+const shared = await Pod.listSharedStorage({ sizes: true }); // { tools: [{ name: "@webpodjs/tool-cpython", bytes: 22300000, inUse: false, ... }], imageChunks, snapshotChunks }
+await Pod.deleteSharedStorage({ tools: true }); // { removed: ["sha512-..."], inUse: [] }
+```
 
 ### 浏览器清除的存储
 

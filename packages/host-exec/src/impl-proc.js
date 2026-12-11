@@ -290,13 +290,19 @@ Object.assign(impls, {
         const pipes = (options.stdio ?? []).map((s) => (s.type === "pipe" && !s.ipc ? s.handle : null));
         const ipc = (options.stdio ?? []).find((s) => s.ipc)?.handle ?? null;
         if (stdio.includes(null)) throw ctx.unsupported?.("child process stdio of this kind (a stream or fd that is not this process's stdio, a file or /dev/null)") ?? new Error("unsupported child stdio");
-        const child = host().spawn({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env: env(options.envPairs), stdio, detached: !!options.detached }, {
+        // (webpod's own option: its process group on a host terminal, the host shell's jobs' setpgid; 0, one of its own)
+        const pgroup = options[Symbol.for("webpod.pgroup")];
+        const child = host().spawn({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env: env(options.envPairs), stdio, detached: !!options.detached, ...(pgroup !== undefined ? { pgroup } : {}) }, {
           // (took: what the child is told this process took, once the program has it)
           ondata: (fd, bytes, took) => ctx.loop.callback(() => (pipes[fd] ? pipes[fd].deliver(bytes, took) : took?.(bytes.length))),
           onend: (fd) => ctx.loop.callback(() => pipes[fd]?.deliver(-4095)),
           // The child closed its end of a pipe at fd 3 and up: this side's writes fail with EPIPE.
           onclosed: (fd) => ctx.loop.callback(() => { if (pipes[fd]) pipes[fd].peerClosed = true; }),
           onexit: (code, signal) => ctx.loop.callback(() => { this.running = false; this.live(); this.onexit?.(code ?? 0, signal ?? null); }),
+          // Its stop by a signal and its continuation (waitpid's WUNTRACED, WCONTINUED), which node does not tell: the
+          // handle's own callbacks, for the host shell.
+          onstop: (signal) => ctx.loop.callback(() => this.onwebpodstop?.(signal)),
+          oncont: () => ctx.loop.callback(() => this.onwebpodcont?.()),
         });
         if (child.error) {
           // A spawn that failed (ENOENT): its output pipes end at once, as libuv's that never opened.

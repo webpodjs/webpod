@@ -920,6 +920,15 @@ test("a boot snapshot's RAM restored lazily by an engine with lazy-ram: its end 
     assert.ok(events().includes("ram loaded (150 ms, 2 waits, 0.3 s waited)"), JSON.stringify(events()));
     assert.equal((await pod.exec("echo", ["lazily"])).stdout, "lazily\n");
     await pod.dispose();
+    // The network gone while it comes in: said (the timeline, a warning), the guest on, its RAM loaded once it is back.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: lazyEngine(fsFactory({ dataFresh: true, bootFrom: "published", lazyRam: { ms: 400, offline: true } })) });
+    for (let i = 0; i < 100 && !events().some((e) => e.startsWith("ram loaded")); i++) await new Promise((r) => setTimeout(r, 20));
+    const ev = events();
+    assert.ok(ev.indexOf("ram waits for the network") > 0 && ev.indexOf("ram waits for the network") < ev.indexOf("ram network back (200 ms)") && ev.indexOf("ram network back (200 ms)") < ev.findIndex((e) => e.startsWith("ram loaded")), JSON.stringify(ev));
+    assert.ok(logs.some((l) => l.startsWith("guest RAM: the network is gone")), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["on"])).stdout, "on\n");
+    await pod.dispose();
     // Its RAM cannot all come in: the engine ends, saying why.
     logs.length = 0;
     pod = await Pod.boot({ engine: lazyEngine(fsFactory({ dataFresh: true, bootFrom: "published", lazyRam: { ms: 1500, fail: true } })) });

@@ -95,6 +95,7 @@ let chain = Promise.resolve(), nextClient = 0;
   if (!indexed) new Uint8Array(sources).set(lib);
   // network: a net Worker without a guest (its NIC rings stay empty); every host process gets a host socket.
   let netw = null;
+  const caWaiters = [];
   if (network) {
     netw = new Worker(netWorkerUrl, { type: "module" });
     const memory = new SharedArrayBuffer(2 * (256 + 65536));
@@ -105,6 +106,7 @@ let chain = Promise.resolve(), nextClient = 0;
       netw.addEventListener("error", (e) => reject(new Error("net Worker " + netWorkerUrl + ": " + (e.message || "it did not load") + " (sh packages/net-worker/build.sh)")));
       netw.addEventListener("message", ({ data }) => {
         if (data.type === "ready") resolve();
+        else if (data.type === "ca") caWaiters.splice(0).forEach((w) => w(String(data.pem ?? "")));
         else if (data.type === "error") reject(new Error(data.message));
         else if (data.type === "log" && data.level !== "debug" && data.level !== "trace") console.log("[net " + data.level + "] " + data.text);
         // No guest here: its localhost refuses.
@@ -185,6 +187,7 @@ let chain = Promise.resolve(), nextClient = 0;
       workers.delete(w);
       if (stopWord) { Atomics.store(stopWord, 0, 1); Atomics.notify(stopWord, 0); }
       detach(); closeNet(); udp.gone(w); unreserve(w); terminate(); w.onmessage = w.onerror = null;
+      for (const stop of w.inspectorStops ?? []) stop();
       for (const t of threads.values()) t.then((x) => x.terminate());
       if (spec.thread) return;
       if (kids.get(spec.pid) === w) kids.delete(spec.pid);
@@ -200,6 +203,18 @@ let chain = Promise.resolve(), nextClient = 0;
     const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
     const ctl = newCtl();
     if (!spec.thread) { kids.set(spec.pid, w); parents.set(spec.pid, spec.ppid); }
+    // Its stop and continuation (SIGSTOP, SIGTSTP...; SIGCONT), on its stop word, as the SDK's controller has them: its
+    // parent told (child-stop, child-cont).
+    w.pause = new Int32Array(new SharedArrayBuffer(4));
+    w.stopCont = (signum) => {
+      const parent = kids.get(parents.get(spec.pid));
+      if (signum === 18) { if (Atomics.load(w.pause, 0) === 1) { Atomics.store(w.pause, 0, 0); Atomics.notify(w.pause, 0); parent?.postMessage({ type: "child-cont", pid: spec.pid }); } if (w.handled?.has(18)) w.postMessage({ type: "signal", signal: 18 }); return; }
+      if (signum !== 19 && w.handled?.has(signum)) return void w.postMessage({ type: "signal", signal: signum });
+      if (Atomics.load(w.pause, 0) === 1) return;
+      Atomics.store(w.pause, 0, 1);
+      w.postMessage({ type: "stop" });
+      parent?.postMessage({ type: "child-stop", pid: spec.pid, signal: ["SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU"][signum - 19] });
+    };
     w.onmessage = ({ data: m }) => {
       // (the signals it has handlers for: another process's kill-pid reaches them, as the SDK's controller has it)
       if (m.type === "signals") w.handled = new Set(m.signals);
@@ -207,6 +222,7 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
       else if (m.type === "spawn") spawn({ ...m, parentWant: w.stdinWant, ttyUp: w.ttyUp }, m.port);
       else if (m.type === "spawnSync") spawnSync({ ...m, parentWant: w.stdinWant, ttyUp: w.ttyUp }, ctl);
+      else if (m.type === "kill" && /^SIG(CONT|STOP|TSTP|TTIN|TTOU)$/.test(m.signal ?? "")) kids.get(m.pid)?.stopCont({ SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22 }[m.signal]);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
       // A detached child's end (as the SDK's controller has it): its Worker goes with it once its parent is gone.
       else if (m.type === "detached-exit") { w.detachedExit = true; if (parents.get(spec.pid) === 1) { stop(w); kids.delete(spec.pid); parents.delete(spec.pid); } }
@@ -216,7 +232,8 @@ let chain = Promise.resolve(), nextClient = 0;
       // none (no guest here).
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
-        if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
+        if (k && m.signal && m.signum >= 18 && m.signum <= 22) k.stopCont(m.signum);
+        else if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
         // (node ignores SIGPIPE: a node process without a handler for it goes on)
         else if (k && m.signal && m.signum === 13 && k.spec?.runner !== "wasi") {}
         // (a spawnSync's child: its end the spawnSync's result, its parent blocked in it)
@@ -228,6 +245,9 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "reserve") reserve(w, ctl, m);
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(netId, m, ctl, w);
+      // The inspector (src/inspector/process.js): its io Worker, on a host socket of its own, as the SDK's controller has it.
+      else if (m.type === "inspector-open") inspectorOpen(netId, m, ctl, w);
+      else if (m.type === "inspector-close") { const l = listens.get(m.req); listens.delete(m.req); if (l) { netw?.postMessage({ type: "host-unlisten", id: l.netId, port: l.port }); l.io?.terminate(); } }
       // /proc (src/proc-vfs.js), as the SDK's controller answers it
       else if (m.type === "proc-info") { const { type, ...x } = m; w.proc = { ...w.proc, ...x }; }
       else if (m.type === "proc") answerCtl(ctl, procQuery(m));
@@ -324,7 +344,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, proc: true, boot: hostBoot, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), ...(addedTrees.length && !topLevel ? { trees: [...addedTrees] } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...(addedTrees.length && topLevel ? { trees: [...addedTrees] } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.thread ? {} : { stopWord: w.pause.buffer }), ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...(addedTrees.length && topLevel ? { trees: [...addedTrees] } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
@@ -405,6 +425,25 @@ let chain = Promise.resolve(), nextClient = 0;
     };
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  const inspectorOpen = (netId, m, ctl, w) => {
+    if (!netw) return answerCtl(ctl, { error: -95 });
+    const io = new Worker(new URL("../dist/inspector-worker.js", import.meta.url));
+    const ioId = netId + "/inspector", ch = new MessageChannel(), req = ++nextListen;
+    netw.postMessage({ type: "host-socket", id: ioId, port: ch.port1 }, [ch.port1]);
+    let stopped = false;
+    const stop = () => { if (stopped) return; stopped = true; io.terminate(); netw.postMessage({ type: "host-socket-close", id: ioId }); };
+    (w.inspectorStops ??= []).push(stop);
+    const h = ({ data }) => {
+      if (data.type !== "host-listen" || data.req !== req) return;
+      netw.removeEventListener("message", h);
+      if (data.error) { stop(); return answerCtl(ctl, { error: -98 }); }
+      listens.set(req, { port: data.port, address: m.address, w, netId: ioId, io });
+      io.onmessage = ({ data: d }) => { if (d.type === "started") answerCtl(ctl, { port: data.port, req }); else { stop(); answerCtl(ctl, { error: -95 }); } };
+      io.postMessage({ type: "start", net: ch.port2, debuggee: m.channel, mailbox: m.mailbox, uuid: m.uuid, address: m.address, port: data.port, req, target: m.target, version: m.version }, [ch.port2, m.channel]);
+    };
+    netw.addEventListener("message", h);
+    netw.postMessage({ type: "host-listen", req, id: ioId, port: m.port });
   };
   // A read of /proc: the processes that reported their proc-info (not threads), one of them, the listening sockets.
   const procQuery = (m) => {
@@ -627,5 +666,5 @@ let chain = Promise.resolve(), nextClient = 0;
   const requests = () => { const r = reply("requests"); fsw.postMessage({ type: "requests" }); return r.then((x) => x.n); };
   // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
   const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
-  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; }, addTree: (buf) => { const s = new SharedArrayBuffer(buf.byteLength); new Uint8Array(s).set(new Uint8Array(buf)); addedTrees.push(s); } };
+  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; }, podCa: () => (netw ? new Promise((resolve) => (caWaiters.push(resolve), netw.postMessage({ type: "ca" }))) : Promise.resolve("")), addTree: (buf) => { const s = new SharedArrayBuffer(buf.byteLength); new Uint8Array(s).set(new Uint8Array(buf)); addedTrees.push(s); } };
 }

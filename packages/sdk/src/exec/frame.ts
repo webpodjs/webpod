@@ -13,7 +13,7 @@
 // (logs, console bytes, engine exit) and asks for relay tokens (the app's getToken).
 import { Pod } from "../pod.js";
 import { WebPodError } from "../errors.js";
-import { deleteLocalStorage, listLocalStorage } from "../storage.js";
+import { deleteLocalSharedStorage, deleteLocalStorage, listLocalSharedStorage, listLocalStorage } from "../storage.js";
 import { registryOff } from "../storage-registry.js";
 import { keepPageOnRestore } from "../bfcache.js";
 import type { BackendProcess, BootOptions, FsWatchOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
@@ -107,6 +107,9 @@ function serve(port: MessagePort, appOrigin: string): void {
         cancel?.close();
       }
     },
+    // Pod.listSharedStorage and Pod.deleteSharedStorage with this execution origin: what its pods share in its storage.
+    "storage.listShared": ([options]) => listLocalSharedStorage({ sizes: (options as { sizes?: unknown } | undefined)?.sizes === true }),
+    "storage.deleteShared": ([options]) => deleteLocalSharedStorage({ tools: (options as { tools: true | string[] } | undefined)?.tools as true | string[] }),
     async boot([key, spec, callbacks]) {
       const k = String(key);
       if (pods.has(k)) throw new WebPodError("EINVAL", `pod ${k} exists`);
@@ -116,6 +119,7 @@ function serve(port: MessagePort, appOrigin: string): void {
       pods.set(k, p);
       const hx = p.hostExec as HostExecController;
       hx.on("fallback", (event) => rpc.emit("fallback", { key: k, event }));
+      hx.on("needsguest", (event) => rpc.emit("needsguest", { key: k, event }));
       // Its status changes once this tab takes over the workspace another tab held.
       hx._onStatus(() => rpc.emit("hostExecState", { key: k, state: hostExecState(p) }));
       p.on("agent-restart", (event) => rpc.emit("agentRestart", { key: k, event }));
@@ -145,6 +149,21 @@ function serve(port: MessagePort, appOrigin: string): void {
         guestState: p.guestState,
         ...guestInfo(p),
       };
+    },
+    // An on-demand pod's guest (pod.attachGuest()): what it brings comes with the guest event, before the answer.
+    async attachGuest([key]) {
+      const k = String(key), p = pod(k), b = p.backend as Partial<EngineBackend>;
+      // (the app's routes of its spawns: a pod with a guest's from now on)
+      const off = p.on("guest-state", (s) => s === "booting" && rpc.emit("hostExecState", { key: k, state: hostExecState(p) }));
+      try {
+        await p.attachGuest();
+      } catch (e) {
+        off();
+        rpc.emit("guest", { key: k, state: "failed", error: toWireError(e), timeline: b.timeline ?? [] });
+        throw e;
+      }
+      off();
+      rpc.emit("guest", { key: k, state: "ready", ...guestInfo(p) });
     },
     // The app watches the pod's listening ports (pod.net.on("listen" | "close")): this frame's Pod merges the host
     // processes' and the guest's, and its events go to the app as netListen.
@@ -281,8 +300,9 @@ function serve(port: MessagePort, appOrigin: string): void {
     const deny: NetworkRoute = { host: app.hostname.replace(/^\[|\]$/g, ""), ports: Number(app.port || (app.protocol === "https:" ? 443 : 80)), via: "deny" };
     const network: NetworkOptions = { ...spec.network, routes: [...(spec.network?.routes ?? []), deny] };
     if (spec.network?.relay && has.has("network.relay.getToken")) network.relay = { ...spec.network.relay, getToken: () => rpc.call<string>("getToken", [key]) };
-    // (an ephemeral pod: its FS Worker's init says so)
-    const fsInit = spec.ephemeral ? { ephemeral: spec.ephemeral } : undefined;
+    // (an ephemeral pod: its FS Worker's init says so; an on-demand pod's opens the image's volumes at its attach)
+    const extra = { ...(spec.ephemeral ? { ephemeral: spec.ephemeral } : {}), ...(spec.guest === "on-demand" ? { volumes: "later" } : {}) };
+    const fsInit = Object.keys(extra).length ? extra : undefined;
     return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object, fsInit) };
   }
 }

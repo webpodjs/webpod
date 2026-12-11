@@ -1,6 +1,6 @@
 # Host terminals and a host shell for host-only pods
 
-Status: **accepted**; built in steps (section 10). Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
+Status: **accepted**; built in steps (section 10): steps 1 (the host terminal), 2 (wpm in host-only pods: the SDK's tree, not npm's), 3 (the host shell, `packages/host-exec/src/wsh.js`, its builtins' programs in `/usr/bin`) and the default tools of 5 (coreutils; busybox's package not yet) are built, and job control (3.5). Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
 
 ## 1. Goal
 
@@ -12,7 +12,7 @@ This design adds what a WebContainers-style environment has, on the host only:
 2. **A host shell**: an interactive POSIX-like shell that runs as a host process (prompt, history, completion, pipes, redirections, globs, `$( )`, `if`/`for`/`while`, functions, background jobs), the pod's `sh` when there is no guest.
 3. **Common commands**: the shell's builtins, and coreutils-like programs as tool packages (wasm on the light WASI Worker), installed by wpm, which host-only pods get too.
 
-Non-goals: a Linux userland (native binaries, `apk`, `/proc` of the guest's), job stopping (`Ctrl-Z`, `fg` of a stopped job), `setuid`/users, a full bash. A full pod keeps its guest's terminals and busybox ash; nothing here changes it (section 8 says what it could take later).
+Non-goals: a Linux userland (native binaries, `apk`, `/proc` of the guest's), `setuid`/users, a full bash. Job control (`Ctrl-Z`, `fg` and `bg` of a stopped job) came later (3.5). A full pod keeps its guest's terminals and busybox ash; nothing here changes it (section 8 says what it could take later).
 
 ## 2. What exists and what is missing
 
@@ -43,7 +43,7 @@ A subset of Linux's `n_tty`, with termios state per terminal (`termios` below: w
 |---|---|---|
 | Input | buffered per line; `ICRNL` (`\r` to `\n`); erase (`DEL`, `^H`), `^U` kill line, `^W` erase word, `^V` literal next; `^D` at the start of a line is EOF (a read of 0), elsewhere ends the read with what is there | each byte as it comes, no echo |
 | Echo | `ECHO`, `ECHOE` (erase as `\b \b`), `ECHOCTL` (`^C` shown as `^C`) | none |
-| Signals (`ISIG`) | `^C` SIGINT, `^\\` SIGQUIT to the foreground process group (3.3), and the line is flushed; `^Z` SIGTSTP (which host processes ignore: 1.) | none: the bytes reach the program (node's raw mode clears `ISIG`, as its libuv does) |
+| Signals (`ISIG`) | `^C` SIGINT, `^\\` SIGQUIT to the foreground process group (3.3), and the line is flushed; `^Z` SIGTSTP, which stops it (3.5) | none: the bytes reach the program (node's raw mode clears `ISIG`, as its libuv does) |
 | Output | `OPOST`/`ONLCR`: `\n` to `\r\n` | the same (node's raw mode keeps `OPOST`, as libuv's) |
 | Flow control | `^S`/`^Q` (`IXON`) off by default; output waits for the app's reader (`outputBuffer`), as a guest pty's | the same |
 | Size | `resize` sets it and sends `SIGWINCH` to the foreground group | the same |
@@ -58,13 +58,23 @@ Host processes have pids but no sessions or groups. The terminal needs to know w
 - A host process may start a child in a new group (`spawn`'s `detached: true`, as node's `setsid`; or the shell's job, below) and set the terminal's foreground group (`tcsetpgrp`): a host-only call, `globalThis[Symbol.for("webpod.host")].tty.setForeground(pgid)` for node programs (the shell), `tcsetpgrp` in libwebpod-wasix later for wasm ones. A group is a pid and the processes started in it (the controller knows each process's parent; a child inherits its parent's group unless started in a new one).
 - `^C`, `^\\`, `SIGWINCH`: to every process of the foreground group. `kill(-pgid, sig)` (`process.kill(-pgid)`) reaches a group too.
 - When the session leader exits the terminal hangs up: `SIGHUP` to the session's processes, then the `PodProcess` ends with the leader's status, as a guest pty's.
-- A background group that reads the terminal gets EOF (no `SIGTTIN`: nothing stops on the host); one that writes, writes (`TOSTOP` off, as by default on Linux).
+- A background group that reads the terminal is not stopped (no `SIGTTIN` from the terminal): its read competes with the foreground's; one that writes, writes (`TOSTOP` off, as by default on Linux).
 
 ### 3.4 What starts on a host terminal
 
 `pod.spawn(command, args, { pty })` in a host-only pod, routed as without `pty` (`routeTopLevel`): `node`, `npm`, `npx`, a tool's command (a wasm program then gets the terminal through wasix-lite's `tty_*`), `sh` and `/bin/sh` (the host shell, section 4). Anything else is `UNSUPPORTED` as before. In a full pod `pty` keeps starting the process in the guest: nothing changes there.
 
 node-pty's binding (`impl-node-pty.js`) gets a host terminal in a host-only pod, where it threw: its `fork` starts its program as `pod.spawn` with `pty` would (the extension terminals and tasks of an IDE's extension host, which load node-pty from the server's folder), its master fd reads and writes the `HostTerminal`.
+
+### 3.5 Job control
+
+As built (0.6.0): host processes stop and continue, and the host shell has jobs.
+
+- **A stop** is SIGSTOP, or SIGTSTP, SIGTTIN or SIGTTOU without a handler, from the terminal (`^Z` in cooked mode), a process (`kill`, `process.kill(pid | -pgid)`) or a parent (`child.kill`); SIGCONT continues the process, then its handler runs if it has one. The controller keeps each process's state; a stopped process waits on its stop word (StartMessage's `stopWord`): a node process at its Worker's next turn, where everything of it waits (timers, I/O, its handlers), and in its waits for stdin, so that it reads nothing typed meanwhile; a wasm one at its next call and in its waits (a WASIX program's threads too). A computation that makes no call stops at its next one, as a signal reaches it. Signals other than SIGKILL wait for its continuation, but a default action that ends it, which ends it at once.
+- **Orphaned groups** do not stop by SIGTSTP, SIGTTIN or SIGTTOU (POSIX's rule): a group none of whose processes has a parent in another group of its session, such as the terminal's own process (`pod.spawn`'s `node` REPL): nobody would continue it. SIGSTOP stops any host process.
+- **A parent** hears its child's stop and continuation (waitpid's `WUNTRACED`, `WCONTINUED`: the controller's `child-stop` and `child-cont`), which node's `child_process` does not tell: the host's child handle calls its `onwebpodstop(signal)` and `onwebpodcont()` (the host shell's). A spawn's own option `[Symbol.for("webpod.pgroup")]` starts a child in a process group (0: one of its own, as `setpgid(0, 0)`; else that group of its session), and `globalThis[Symbol.for("webpod.host")].tty.setForeground(pgid)` is `tcsetpgrp` (0: the caller's own group): the terminal's `^C`, `^\\`, `^Z` and resizes go to the foreground group.
+- **The host shell** (interactive, on a terminal) runs each foreground pipeline as a job: its programs in a group of their own (the first one's pid), the terminal's foreground until the job ends or stops. On `^Z` the shell takes the terminal back, prints `[n]+  Stopped  <command>` and goes on with status 148 (128 + SIGTSTP), as bash does for the rest of a list; `jobs` lists the job as Stopped, `fg [%n]` makes it the foreground and continues it, `bg [%n]` continues it in the background, `kill %n` signals its group. A background job (`&`) can be stopped (`kill -STOP %n`) and brought to the foreground too. A builtin or a function runs in the shell's process and does not stop; nor does a guest child.
+- node's REPL and readline programs in raw mode: their `^Z` is readline's `process.kill(process.pid, "SIGTSTP")`, which stops the process there; their SIGCONT handler sets raw mode again.
 
 ## 4. The host shell
 
@@ -94,7 +104,7 @@ POSIX `sh` (XCU 2), as busybox ash runs it, which is what the guest's `sh` is, s
 
 ### 4.3 Interactive mode
 
-With a terminal at fd 0 (or `-i`): `$HOME/.profile` for a login shell (`-l`), then `$ENV` (as ash); `PS1` (default `\w \$ `, with ash's escapes), `PS2`; line editing on node's `readline` in raw mode (emacs keys, `^R` history search, `^A`/`^E`, `^L`), history in `$HISTFILE` (default `$HOME/.ash_history`, ash's), completion of commands (builtins, functions, aliases, `PATH`), paths and variables; `^C` at the prompt discards the line; `^D` on an empty line exits (`IGNOREEOF` not supported); `jobs`, `wait`, `kill %n`, `fg %n` of a running background job (brought to the foreground: no stopping, so no `bg`); `alias`. The prompt's cwd is the shell's `PWD`.
+With a terminal at fd 0 (or `-i`): `$HOME/.profile` for a login shell (`-l`), then `$ENV` (as ash); `PS1` (default `\w \$ `, with ash's escapes), `PS2`; line editing on node's `readline` in raw mode (emacs keys, `^R` history search, `^A`/`^E`, `^L`), history in `$HISTFILE` (default `$HOME/.ash_history`, ash's), completion of commands (builtins, functions, aliases, `PATH`), paths and variables; `^C` at the prompt discards the line; `^D` on an empty line exits (`IGNOREEOF` not supported); `jobs`, `wait`, `kill %n`, `fg %n` and `bg %n`, `^Z` (job control, 3.5); `alias`. The prompt's cwd is the shell's `PWD`.
 
 Shell integration for IDE terminals (OSC 633 / 133 sequences, current directory OSC 7) is the shell's to print: built in behind `WEBPOD_SHELL_INTEGRATION=1` (VS Code's own scripts for bash and zsh do not apply to this shell), so that an IDE can show command boundaries and exit codes without injecting a script.
 
@@ -108,7 +118,7 @@ The shell runs these in its own process (no Worker, no start cost; in a pipeline
 - files, where a program would cost more than the work (5.3): `cat`, `head`, `tail`, `wc`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `ln`;
 - file system, where wasm cannot do it (WASI has no modes): `chmod`, `ln -s` (WASI's symlinks are relative to a preopen; fs's are not), `touch -d`, `stat` (busybox's format), `du`, `df` (the FS Worker's quota).
 
-Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/libexec/webpod/bin/<name>` in the read-only tree, a link to the shell with `argv[0]` its name (busybox's multi-call way), on `PATH` after the tools (`PATH` in 5.5). A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead.
+Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/bin/<name>` in the read-only tree (the SDK's tree of a host-only pod), a script `#!/bin/sh` that runs the builtin, on `PATH` before the tools in `bin-low`, as the images' busybox programs are; a builtin that defers to a program for an option it has not got skips these. A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead.
 
 ## 5. Commands
 
@@ -170,7 +180,7 @@ busybox is GPL-2.0: a package of its own with its complete source in its release
 
 ### 5.5 Environment
 
-A host terminal's process gets, under the spawn's `env`: `TERM=xterm-256color` (unless given), `HOME=/root`, `USER=root`, `SHELL=/bin/sh`, `LANG=C.UTF-8`, `PATH=/root/.webpod/bin:/usr/local/bin:/usr/libexec/webpod/bin:/root/.webpod/bin-low` (wpm's commands, npm's, the builtins' programs). `/bin/sh` and `/usr/bin/env` are paths in the read-only tree (links to the shell's program), so that shebangs (`#!/bin/sh`, `#!/usr/bin/env node`) resolve.
+A host terminal's process gets, under the spawn's `env`: `TERM=xterm-256color` (unless given), `HOME=/root`, `USER=root`, `SHELL=/bin/sh`, `LANG=C.UTF-8`, `PATH` the host processes' default (`/root/.webpod/bin`, `/usr/local/bin`, `/usr/bin` with the builtins' programs, `/root/.webpod/bin-low`). `/bin/sh` is a file in the read-only tree, and `#!/bin/sh` and `#!/usr/bin/env sh` scripts run in the host shell (by their interpreter's name), so that shebangs resolve.
 
 ## 6. API
 

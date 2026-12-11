@@ -3,15 +3,17 @@
 // forwards over the frame's control port. One frame per executionOrigin URL, shared by the pods
 // booted with it, removed with the last one.
 import { WebPodError } from "../errors.js";
+import { notIsolated } from "../isolation.js";
 import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, DirEntry, FsEvent, FsWatcher, PodBackend, PodConfig, PodFs, PodListen, PodListenChange, PodListens, Stat } from "../types.js";
 import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
 import type { PodSnapshots } from "../host/backend.js";
-import type { PodStorageInfo } from "../storage.js";
+import type { PodStorageInfo, SharedStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
-import { EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
-import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
+import { ATTACH_GUEST, EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
+import type { HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
+import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "../host-exec/events.js";
 import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
 
@@ -58,11 +60,11 @@ interface RemoteHostExecState {
 /**
  * pod.hostExec for a pod in an execution origin: the controller runs there (host Workers, their
  * sessions, the shared node lib and wasm Modules); this side mirrors its status, sets `enabled`
- * over the control port and relays its fallback events. The backend's spawn runs a request there,
+ * over the control port and relays its events (fallback, needsguest). The backend's spawn runs a request there,
  * where the controller routes it; `runnerOf` tells the same route here for PodProcess.runner.
  */
 class RemoteHostExec implements HostExecSide {
-  readonly #listeners = new Set<(e: HostExecFallback) => void>();
+  readonly #listeners = new HostExecListeners();
   #state: RemoteHostExecState;
   readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
   readonly #memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>;
@@ -111,10 +113,8 @@ class RemoteHostExec implements HostExecSide {
     void this.#setEnabled(on).then((s) => (this.#state = s), () => {});
   }
 
-  on(event: "fallback", listener: (event: HostExecFallback) => void): () => void {
-    if (event !== "fallback") throw new WebPodError("EINVAL", `unknown hostExec event: ${String(event)}`);
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+  on<E extends HostExecEvent>(event: E, listener: (event: HostExecEvents[E]) => void): () => void {
+    return this.#listeners.add(event, listener);
   }
 
   /** @internal The execution origin's controller changed its status (this tab took the workspace over). */
@@ -122,15 +122,9 @@ class RemoteHostExec implements HostExecSide {
     this.#state = s;
   }
 
-  /** @internal A fallback event of the execution origin's controller. */
-  _fallback(e: HostExecFallback): void {
-    for (const l of this.#listeners) {
-      try {
-        l(e);
-      } catch {
-        // a listener's error is its own
-      }
-    }
+  /** @internal An event of the execution origin's controller. */
+  _event<E extends HostExecEvent>(event: E, e: HostExecEvents[E]): void {
+    this.#listeners.emit(event, e);
   }
 
   spawn(): null {
@@ -167,7 +161,7 @@ interface Frame {
 interface PodLink {
   callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>>;
   exited: (exit: EngineExit) => void;
-  fallback?: (e: HostExecFallback) => void;
+  hostExecEvent?: <E extends HostExecEvent>(event: E, e: HostExecEvents[E]) => void;
   hostExecState?: (s: RemoteHostExecState) => void;
   agentRestart?: (e: AgentRestart) => void;
   guest?: (e: { state: "ready" | "failed"; error?: WireError } & Partial<GuestInfo>) => void;
@@ -315,7 +309,7 @@ async function openFrame(url: string): Promise<Frame> {
           cb?.(String(event.level), String(event.text));
         } else if (event.ev === "console") (link.callbacks["engine.onConsole"] as ((b: Uint8Array) => void) | undefined)?.(event.bytes as Uint8Array);
         else if (event.ev === "exited") link.exited(event.exit as EngineExit);
-        else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
+        else if (event.ev === "fallback" || event.ev === "needsguest") link.hostExecEvent?.(event.ev, event.event as HostExecEvents[typeof event.ev]);
         else if (event.ev === "hostExecState" || event.ev === "host") {
           // (before the boot's reply: kept for its handlers)
           if (event.ev === "hostExecState" && link.hostExecState) link.hostExecState(event.state as RemoteHostExecState);
@@ -374,6 +368,11 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   const url = options.executionOrigin;
   const { spec, callbacks } = splitBootOptions(options, new URL(url, location.href).origin);
   const frame = await attachFrame(url);
+  // Every pod of an execution origin needs SharedArrayBuffer there (its engine or its host processes).
+  if (!frame.crossOriginIsolated) throw notIsolated(url);
+  if (options.guest === "on-demand" && !frame.features.has(ATTACH_GUEST)) {
+    throw new WebPodError("UNSUPPORTED", `guest "on-demand": the execution origin ${url} is of an SDK before 0.6, which cannot attach a guest later`);
+  }
   if (options.waitFor === "workspace" && !frame.features.has(WORKSPACE_FIRST)) {
     throw new WebPodError("UNSUPPORTED", `waitFor "workspace": the execution origin ${url} is of an SDK before 0.5, which boots to "host" at the earliest`);
   }
@@ -393,7 +392,7 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   const link = frame.pods.get(key)!;
   link.netListen = (c) => listenWatchers.forEach((l) => l(c));
   const backend = remoteBackend(frame, key, reply, exitedP, restartListeners, listenWatchers, link);
-  link.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
+  link.hostExecEvent = (event, e) => (backend.hostExec as RemoteHostExec)._event(event, e);
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
   for (const e of link.early?.splice(0) ?? []) {
@@ -426,6 +425,16 @@ async function frameCall<T>(url: string, op: string, args: unknown[], transfer: 
 /** Pod.listStorage of the pods that ran in execution origin `url`. */
 export function listRemoteStorage(url: string, options: { sizes?: boolean }): Promise<PodStorageInfo[]> {
   return frameCall(url, "storage.list", [{ sizes: options.sizes === true }]);
+}
+
+/** Pod.listSharedStorage of execution origin `url`. */
+export function listRemoteSharedStorage(url: string, options: { sizes?: boolean }): Promise<SharedStorageInfo> {
+  return frameCall(url, "storage.listShared", [{ sizes: options.sizes === true }]);
+}
+
+/** Pod.deleteSharedStorage of execution origin `url`: the frame deletes them (its storage partition). */
+export function deleteRemoteSharedStorage(url: string, options: { tools: true | string[] }): Promise<{ removed: string[]; inUse: string[] }> {
+  return frameCall(url, "storage.deleteShared", [{ tools: options.tools }]);
 }
 
 /** Pod.deleteStorage of a pod that ran in execution origin `url`: the frame deletes it (its storage partition). */
@@ -480,23 +489,55 @@ function remoteBackend(
   // What the guest brings: in the reply, or with the guest event (waitFor "host").
   const info: GuestInfo = { agent: reply.agent, bootedFrom: reply.bootedFrom, timeline: reply.timeline, host: reply.host };
   let guestState = reply.guestState ?? "ready";
+  // An on-demand pod's (its config's guest): no guest until its attach, which the frame's guest event then settles.
+  const onDemand = reply.config.guest === "on-demand";
+  const stateListeners = new Set<(s: "booting" | "ready" | "failed" | "none") => void>();
+  const setState = (s: "booting" | "ready" | "failed" | "none") => {
+    guestState = s;
+    for (const l of [...stateListeners]) l(s);
+  };
   let settleGuest!: (e?: Error) => void;
-  const guest = new Promise<void>((resolve, reject) => (settleGuest = (e) => (e ? reject(e) : resolve())));
-  guest.catch(() => {});
+  const nextGuest = () => {
+    const p = new Promise<void>((resolve, reject) => (settleGuest = (e) => (e ? reject(e) : resolve())));
+    p.catch(() => {});
+    return p;
+  };
+  let guest = nextGuest();
   if (guestState === "ready") settleGuest();
-  else if (guestState === "none") settleGuest(new WebPodError("UNSUPPORTED", "this pod has no guest"));
+  else if (guestState === "none" && !onDemand) settleGuest(new WebPodError("UNSUPPORTED", "this pod has no guest"));
   else if (guestState === "failed") settleGuest(new WebPodError("ENGINE_UNAVAILABLE", "the guest did not come up"));
   link.guest = (e) => {
     if (guestState !== "booting") return;
     if (e.timeline) info.timeline = e.timeline;
     if (e.state === "ready") {
       Object.assign(info, { agent: e.agent ?? null, bootedFrom: e.bootedFrom ?? null, host: e.host ?? null });
-      guestState = "ready";
+      setState("ready");
       settleGuest();
     } else {
-      guestState = "failed";
+      setState("failed");
       settleGuest(e.error ? fromWireError(e.error) : new WebPodError("ENGINE_UNAVAILABLE", "the guest did not come up"));
     }
+  };
+  let attaching: Promise<void> | null = null;
+  const attachGuest = (): Promise<void> => {
+    if (guestState === "ready") return Promise.resolve();
+    if (attaching) return attaching;
+    if (guestState === "failed") guest = nextGuest();
+    setState("booting");
+    const g = guest;
+    attaching = frame.rpc
+      .call("attachGuest", [key])
+      .then(() => g, (e) => {
+        // (the frame's guest event came first, unless the call itself failed)
+        if (guestState === "booting") {
+          setState("failed");
+          settleGuest(e as Error);
+        }
+        return g;
+      })
+      .finally(() => (attaching = null));
+    attaching.catch(() => {});
+    return attaching;
   };
   // The host stage (waitFor "workspace"): done in the reply, or with the host event.
   let settleHost!: (e?: Error) => void;
@@ -611,7 +652,14 @@ function remoteBackend(
     get guestState() {
       return guestState;
     },
-    guest,
+    get guest() {
+      return guest;
+    },
+    onGuestState(listener) {
+      stateListeners.add(listener);
+      return () => stateListeners.delete(listener);
+    },
+    ...(onDemand ? { attachGuest } : {}),
     hostStage,
     exited,
     fs,

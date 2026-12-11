@@ -2,7 +2,7 @@
 // interface createWasi() takes, over the node-style VFS of impl-fs.js, so a wasm executable sees the same
 // workspace as host node and the guest.
 export function wasiFs(vfs) {
-  const O = { RDONLY: 0, RDWR: 2, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, NOFOLLOW: 0o400000 };
+  const O = { RDONLY: 0, WRONLY: 1, RDWR: 2, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, NONBLOCK: 0o4000, NOFOLLOW: 0o400000 };
   const TYPE = { 0o100000: "file", 0o040000: "dir", 0o120000: "symlink", 0o020000: "char", 0o060000: "block", 0o010000: "fifo", 0o140000: "socket" };
   const ns = (ms) => BigInt(Math.round((ms ?? 0) * 1e6));
   const st = (s) => ({ type: TYPE[s.mode & 0o170000] ?? "unknown", mode: s.mode, dev: s.dev, ino: s.ino, nlink: s.nlink, size: Number(s.size), atimeNs: ns(s.atimeMs), mtimeNs: ns(s.mtimeMs), ctimeNs: ns(s.ctimeMs) });
@@ -14,13 +14,15 @@ export function wasiFs(vfs) {
     fstat: (h) => st(vfs.fstat(h)),
     // For reading, its first bytes and attributes with the open where the mount can.
     open: (p, f) => {
-      const flags = (f.write ? O.RDWR : O.RDONLY) | (f.create ? O.CREAT : 0) | (f.excl ? O.EXCL : 0) | (f.trunc ? O.TRUNC : 0) | (f.follow ? 0 : O.NOFOLLOW);
+      const acc = f.fifo && f.write && !f.fifo.readable ? O.WRONLY : f.write ? O.RDWR : O.RDONLY;
+      const flags = acc | (f.create ? O.CREAT : 0) | (f.excl ? O.EXCL : 0) | (f.trunc ? O.TRUNC : 0) | (f.follow ? 0 : O.NOFOLLOW) | (f.fifo?.nonblock ? O.NONBLOCK : 0);
       return !f.write && !f.create && !f.trunc && vfs.openAhead ? vfs.openAhead(p, flags) : vfs.open(p, flags, 0o666);
     },
     read: (h, buf, pos) => vfs.read(h, buf, 0, buf.length, pos),
     write: (h, buf, pos) => vfs.write(h, buf, 0, buf.length, pos),
     ftruncate: (h, n) => vfs.ftruncate(h, Number(n)),
     fsync: (h) => vfs.fsync(h),
+    fsyncDir: (p) => { const h = vfs.open(p, O.RDONLY, 0); try { vfs.fsync(h); } finally { vfs.close(h); } },
     close: (h) => vfs.close(h),
     readdir: (p) => vfs.readdir(p).map(([name, type]) => ({ name, type: type === "dir" || type === "file" || type === "symlink" ? type : "unknown" })),
     mkdir: (p, m) => vfs.mkdir(p, m ?? 0o777),
