@@ -82,6 +82,6 @@ for (const m of ["log", "info", "debug", "warn", "error", "dir", "trace"]) {
   const f = console[m];
   console[m] = function (...args) { agent.console(m, args); return f.apply(this, args); };
 }
-process.on("exit", () => { agent.atExit(); });
+process.on("exit", () => { agent.atExit(); io.postMessage({ t: "bye" }); });
 if (mode === "wait" || mode === "brk") agent.waitForDebugger();
 if (mode === "brk") agent.callAndPauseOnStart(() => {}, undefined);

@@ -185,6 +185,7 @@ let chain = Promise.resolve(), nextClient = 0;
       workers.delete(w);
       if (stopWord) { Atomics.store(stopWord, 0, 1); Atomics.notify(stopWord, 0); }
       detach(); closeNet(); udp.gone(w); unreserve(w); terminate(); w.onmessage = w.onerror = null;
+      for (const stop of w.inspectorStops ?? []) stop();
       for (const t of threads.values()) t.then((x) => x.terminate());
       if (spec.thread) return;
       if (kids.get(spec.pid) === w) kids.delete(spec.pid);
@@ -414,8 +415,9 @@ let chain = Promise.resolve(), nextClient = 0;
     const io = new Worker(new URL("../dist/inspector-worker.js", import.meta.url));
     const ioId = netId + "/inspector", ch = new MessageChannel(), req = ++nextListen;
     netw.postMessage({ type: "host-socket", id: ioId, port: ch.port1 }, [ch.port1]);
-    const stop = () => { io.terminate(); netw.postMessage({ type: "host-socket-close", id: ioId }); };
-    w.addEventListener("message", ({ data }) => { if (data?.type === "exit") stop(); });
+    let stopped = false;
+    const stop = () => { if (stopped) return; stopped = true; io.terminate(); netw.postMessage({ type: "host-socket-close", id: ioId }); };
+    (w.inspectorStops ??= []).push(stop);
     const h = ({ data }) => {
       if (data.type !== "host-listen" || data.req !== req) return;
       netw.removeEventListener("message", h);

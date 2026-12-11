@@ -16,7 +16,7 @@ const WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-co
  * The inspector's options, which host mode runs with too (the host inspector, docs/design/host-inspector.md) unless
  * WEBPOD_INSPECT=guest: flags or --opt=v, and options with a value. As host-exec's spawn-route.js has them.
  */
-const INSPECT_FLAGS = new Set(["--inspect", "--inspect-brk", "--inspect-wait"]);
+const INSPECT_FLAGS = new Set(["--inspect", "--inspect-brk", "--inspect-wait", "--experimental-network-inspection"]);
 const INSPECT_WITH_VALUE = new Set(["--inspect-port", "--debug-port", "--inspect-publish-uid"]);
 /** Options that print and exit (host-exec's boot prints them as node does), on the command line only (not NODE_OPTIONS). */
 const INFO = new Set(["-v", "--version", "-h", "--help", "--completion-bash"]);

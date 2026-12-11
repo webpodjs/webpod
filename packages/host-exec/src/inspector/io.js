@@ -58,6 +58,7 @@ const hostAllowed = (h) => {
 export function inspectorServer({ uuid, address, target, version, mailbox, poke }) {
   const writer = mailboxWriter(mailbox);
   const sessions = new Map(); // id -> send(text)
+  const connections = new Set(); // their end()s
   const queue = [];
   let nextSession = 1;
   const toDebuggee = (m) => {
@@ -85,7 +86,8 @@ export function inspectorServer({ uuid, address, target, version, mailbox, poke 
   return {
     connection(write, close) {
       let buf = new Uint8Array(0), ws = null, closed = false;
-      const end = () => { if (closed) return; closed = true; if (ws) { sessions.delete(ws.id); toDebuggee({ t: "disconnect", s: ws.id }); } close(); };
+      const end = () => { if (closed) return; closed = true; connections.delete(end); if (ws) { sessions.delete(ws.id); toDebuggee({ t: "disconnect", s: ws.id }); } close(); };
+      connections.add(end);
       const request = (head) => {
         const lines = head.split("\r\n"), [method, path] = lines[0].split(" ");
         const headers = {};
@@ -100,7 +102,7 @@ export function inspectorServer({ uuid, address, target, version, mailbox, poke 
           write(enc.encode("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey(headers["sec-websocket-key"]) + "\r\n\r\n"));
           const id = nextSession++;
           ws = { id, parts: [], opcode: 0 };
-          sessions.set(id, (text) => { if (!closed) write(frame(1, enc.encode(text))); });
+          sessions.set(id, (text) => { if (!closed) write(text === null ? frame(8, new Uint8Array([0x03, 0xe8])) : frame(1, enc.encode(text))); });
           toDebuggee({ t: "connect", s: id });
           return;
         }
@@ -160,6 +162,8 @@ export function inspectorServer({ uuid, address, target, version, mailbox, poke 
     },
     fromDebuggee(m) {
       if (m.t === "drained") return flush();
+      // The process ends: its sessions' connections close (a WebSocket close frame, then FIN), as its sockets would.
+      if (m.t === "bye") { for (const [, send] of sessions) send(null); for (const end of [...connections]) end(); writer.closed(); return; }
       if (m.t === "msg") sessions.get(m.s)?.(m.m);
     },
     get sessions() { return sessions.size; },

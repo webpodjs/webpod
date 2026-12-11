@@ -49,7 +49,7 @@ export function createAgent(host) {
       this.instrumentation = new Map(); // id -> kind
       this.waitDisconnect = false;
     }
-    send(m) { host.post({ t: "msg", s: this.id, m: JSON.stringify(m) }); }
+    send(m) { if (host.trace) host.trace("> " + (m.method ?? "#" + m.id + (m.error ? " error " + m.error.message : ""))); host.post({ t: "msg", s: this.id, m: JSON.stringify(m) }); }
     event(method, params) { this.send({ method, params }); }
   }
   const debuggers = () => [...sessions.values()].filter((s) => s.debugger);
@@ -62,6 +62,7 @@ export function createAgent(host) {
     if (ms.length) host.post({ t: "drained" });
     for (const raw of ms) {
       const m = JSON.parse(raw);
+      if (host.trace) host.trace("mailbox " + m.t + " " + m.s);
       if (m.t === "connect") { sessions.set(m.s, new Session(m.s)); if (sessions.size === 1) host.stderr?.("Debugger attached.\n"); continue; }
       if (m.t === "disconnect") { disconnect(m.s); continue; }
       const s = sessions.get(m.s);
@@ -74,6 +75,7 @@ export function createAgent(host) {
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
     const { id, method, params = {} } = msg;
+    if (host.trace) host.trace("< #" + id + " " + method);
     const handler = METHODS[method];
     if (!handler) return s.send({ id, error: { code: -32601, message: "'" + method + "' wasn't found" } });
     let result;
@@ -231,7 +233,7 @@ export function createAgent(host) {
   };
   const fnToString = Function.prototype.toString;
   const safe = (f, d) => { try { return f(); } catch { return d; } };
-  const className = (v) => safe(() => { const c = Object.getPrototypeOf(v)?.constructor; return typeof c === "function" && c.name ? c.name : "Object"; }, "Object");
+  const className = (v) => v === globalThis ? "global" : safe(() => { const c = Object.getPrototypeOf(v)?.constructor; return typeof c === "function" && c.name ? c.name : "Object"; }, "Object");
   const subtype = (v) => {
     if (v === null) return "null";
     if (Array.isArray(v)) return "array";
@@ -881,7 +883,12 @@ export function createAgent(host) {
     atExit() {
       if (!sessions.size) return false;
       host.stderr?.("Waiting for the debugger to disconnect...\n");
-      for (const ses of sessions.values()) if (ses.waitDisconnect) ses.event("NodeRuntime.waitingForDisconnect", {});
+      if (host.trace) host.trace("waiting for " + sessions.size + " sessions to disconnect");
+      // As node's Agent::WaitForDisconnect: the sessions that asked are told so, else the context is destroyed (a
+      // debugger takes that for the end of its target).
+      const told = [...sessions.values()].filter((ses) => ses.waitDisconnect);
+      for (const ses of told) ses.event("NodeRuntime.waitingForDisconnect", {});
+      if (!told.length) for (const ses of sessions.values()) if (ses.runtime) ses.event("Runtime.executionContextDestroyed", { executionContextId: contextId, executionContextUniqueId: uniqueContextId });
       loop(() => sessions.size === 0);
       return true;
     },

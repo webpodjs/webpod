@@ -9,6 +9,19 @@ import { createRuntime } from "./runtime.js";
 import { createMailbox, mailboxReader } from "./mailbox.js";
 import { createAgent } from "./agent.js";
 
+const traceTo = (host) => {
+  const t = host.env?.WEBPOD_INSPECT_TRACE;
+  if (!t) return null;
+  if (t === "1") return (text) => host.write(2, "inspector " + text + "\n");
+  const enc = new TextEncoder();
+  return (text) => {
+    try {
+      const fd = host.vfs.open(t, 0o2101, 0o644), b = enc.encode(host.pid + " " + text + "\n");
+      try { host.vfs.write(fd, b, 0, b.length, -1); } finally { host.vfs.close(fd); }
+    } catch {}
+  };
+};
+
 export function inspectorProcess(ctx) {
   const host = ctx.host;
   let state = null;
@@ -70,9 +83,11 @@ export function inspectorProcess(ctx) {
         onPoke: (f) => { channel.onmessage = () => ctx.loop.callback(f); },
         callSites, parse, types: ctx.requireBuiltin("internal/util/types"), pid: host.pid,
         stderr: (t) => host.write(2, t), require: undefined,
+        // WEBPOD_INSPECT_TRACE=1: the protocol's messages on stderr; =<file>: appended to that file
+        trace: traceTo(host),
       });
       state = { rt, agent, url, port: r.port, req: r.req, address };
-      host.inspectorAtExit = () => agent.atExit();
+      host.inspectorAtExit = () => { agent.atExit(); channel.postMessage({ t: "bye" }); mailboxReader(mailbox).waitClosed(1000); };
       ctx.process.debugPort = r.port;
       host.write(2, "Debugger listening on " + url + "\nFor help, see: https://nodejs.org/en/docs/inspector\n");
       return url;

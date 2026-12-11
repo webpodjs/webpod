@@ -63,7 +63,8 @@ export function nodeOptionsWords(text) {
 
 // The inspector's options, which host mode runs with too (the host inspector: docs/design/host-inspector.md) unless
 // WEBPOD_INSPECT=guest: a flag or --opt=v (--inspect[=[host:]port], --inspect-brk, --inspect-wait), or with a value.
-export const NODE_INSPECT_FLAGS = new Set(["--inspect", "--inspect-brk", "--inspect-wait"]);
+// (--experimental-network-inspection: js-debug's launch adds it; the host inspector has no Network domain)
+export const NODE_INSPECT_FLAGS = new Set(["--inspect", "--inspect-brk", "--inspect-wait", "--experimental-network-inspection"]);
 export const NODE_INSPECT_WITH_VALUE = new Set(["--inspect-port", "--debug-port", "--inspect-publish-uid"]);
 
 /** The node option of argv (after node, up to the script) or of NODE_OPTIONS that host mode does not run with, as the

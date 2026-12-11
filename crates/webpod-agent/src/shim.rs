@@ -33,7 +33,13 @@ const FORWARDED: [libc::c_int; 8] = [
 
 /// The inspector's options, which host mode runs with too (the host inspector), when the host announces the runner
 /// `node --inspect` (runners_needed): flags or `--opt=v`, and options with a value (`--opt v` or `--opt=v`).
-const INSPECT_FLAGS: &[&str] = &["--inspect", "--inspect-brk", "--inspect-wait"];
+/// (`--experimental-network-inspection`: js-debug's launch adds it; the host inspector has no Network domain)
+const INSPECT_FLAGS: &[&str] = &[
+    "--inspect",
+    "--inspect-brk",
+    "--inspect-wait",
+    "--experimental-network-inspection",
+];
 const INSPECT_WITH_VALUE: &[&str] = &["--inspect-port", "--debug-port", "--inspect-publish-uid"];
 
 /// Options host mode runs with; with a value (\`--opt v\` or \`--opt=v\`) or without.
