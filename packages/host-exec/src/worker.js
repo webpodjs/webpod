@@ -323,10 +323,10 @@ async function boot(m) {
   // blocks until the controller answered (libuv's listen is synchronous: vite tries the next port on EADDRINUSE).
   // A message the controller answers in ctl, while this process waits; with bytes, the answer's bytes after its JSON
   // (an asset's, { size }) as its bytes.
-  const ctlCall = (msg, bytes) => {
+  const ctlCall = (msg, bytes, transfer) => {
     const ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
-    hostPost(msg);
+    hostPost(msg, transfer ?? []);
     for (let n = 0; Atomics.load(ctl, 0) === 0; n++) if (waitGC(ctl, 0, 0, 5000) === "timed-out") diag("waiting in " + msg.type + " " + (n + 1) * 5 + " s");
     const n = new DataView(m.ctl).getUint32(8, true);
     const res = JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
@@ -343,6 +343,18 @@ async function boot(m) {
     return r;
   };
   const unlisten = (req) => hostPost({ type: "unlisten", req });
+  // The inspector (src/inspector/process.js): the controller starts its io Worker, which listens on address:port in
+  // the pod's port space ({ port, req } | { error: errno }); the io and this process talk on the channel's other end
+  // and through the mailbox. The program's end waits for the inspector's sessions to go (host.exit).
+  host.inspectorOpen = ({ address, port, mailbox, uuid, target, version }) => {
+    if (!m.net) return { error: -95, message: "no network for host processes" };
+    const ch = new HostMessageChannel();
+    host.listened = true;
+    const r = ctlCall({ type: "inspector-open", address, port, uid: host.uid, mailbox, uuid, target, version, channel: ch.port1 }, false, [ch.port1]);
+    if (r.error) { ch.port2.close(); return r; }
+    return { ...r, channel: ch.port2 };
+  };
+  host.inspectorClose = (req) => hostPost({ type: "inspector-close", req });
   if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n"), listen, unlisten });
   host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
   host.clearTimeout = (t) => hostClearTimeout(t);
@@ -1313,6 +1325,8 @@ async function boot(m) {
   host.webkit = isWebKit;
 
   host.exit = (code) => {
+    // (node's "Waiting for the debugger to disconnect...", while the inspector has sessions)
+    try { host.inspectorAtExit?.(); } catch {}
     drainAll(); // posted writes and clunks answered before the process is gone
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profileEnd(profileTitle());
     reportStats(code);

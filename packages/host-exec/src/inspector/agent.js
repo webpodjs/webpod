@@ -17,13 +17,13 @@
 //   stderr(text)  the process's stderr (node's "Debugger attached.")
 // }
 import { LOC, LOC_DEBUGGER, LOC_END, LOC_RETURN, strip } from "./instrument.js";
+import { mailboxReader } from "./mailbox.js";
 
 const BP = 1, STEP = 2, INSTR = 4, DBG = 8;
 const SCOPE = Symbol("scope");
 
 export function createAgent(host) {
   const rt = host.runtime, types = host.types;
-  const { mailboxReader } = host.mailboxModule;
   const reader = mailboxReader(host.mailbox);
   rt.setPauseWord(reader.header);
   const P = reader.header;

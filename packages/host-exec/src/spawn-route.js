@@ -61,11 +61,16 @@ export function nodeOptionsWords(text) {
   return words;
 }
 
+// The inspector's options, which host mode runs with too (the host inspector: docs/design/host-inspector.md) unless
+// WEBPOD_INSPECT=guest: a flag or --opt=v (--inspect[=[host:]port], --inspect-brk, --inspect-wait), or with a value.
+export const NODE_INSPECT_FLAGS = new Set(["--inspect", "--inspect-brk", "--inspect-wait"]);
+export const NODE_INSPECT_WITH_VALUE = new Set(["--inspect-port", "--debug-port", "--inspect-publish-uid"]);
+
 /** The node option of argv (after node, up to the script) or of NODE_OPTIONS that host mode does not run with, as the
  * reason the process runs in the guest; null when there is none. In argv a word that is no option is the script. In
  * NODE_OPTIONS node stops at one and ignores the rest; this passes over it and checks the rest, so that in doubt the
- * process runs in the guest. */
-export function guestNodeOption(args, nodeOptions) {
+ * process runs in the guest. inspect: false, the inspector's options are such options too (WEBPOD_INSPECT=guest). */
+export function guestNodeOption(args, nodeOptions, inspect = true) {
   const check = (opts, inEnv) => {
     for (let i = 0; i < opts.length; i++) {
       const a = opts[i];
@@ -74,7 +79,8 @@ export function guestNodeOption(args, nodeOptions) {
       const eq = a.indexOf("=");
       let name = eq > 0 ? a.slice(0, eq) : a;
       if (name === "-pe") name = "-e";
-      if (NODE_OPTIONS_WITH_VALUE.has(name)) { if (eq < 0) i++; continue; }
+      if (NODE_OPTIONS_WITH_VALUE.has(name) || (inspect && NODE_INSPECT_WITH_VALUE.has(name))) { if (eq < 0) i++; continue; }
+      if (inspect && NODE_INSPECT_FLAGS.has(name)) continue;
       if (eq < 0 ? NODE_OPTIONS_FLAGS.has(name) || (!inEnv && NODE_INFO_OPTIONS.has(name)) : NODE_OPTIONS_WITH_EQUALS.has(name)) continue;
       return "node option " + name + (inEnv ? " (NODE_OPTIONS)" : "");
     }
@@ -216,7 +222,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
   const node = (argv) => {
     // As the shim and pod.spawn (the SDK's route.ts): WEBPOD_NODE=guest in the child's environment.
     if (env.WEBPOD_NODE === "guest") return guest("WEBPOD_NODE=guest");
-    const option = guestNodeOption(argv.slice(1), env.NODE_OPTIONS);
+    const option = guestNodeOption(argv.slice(1), env.NODE_OPTIONS, env.WEBPOD_INSPECT !== "guest");
     if (option) return guest(option);
     const script = listed && scriptOf(argv);
     const hit = script && listed(fs.realpath(abs(script, cwd)) ?? abs(script, cwd));

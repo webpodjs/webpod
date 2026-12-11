@@ -57,7 +57,7 @@ const callSites = () => {
   });
 };
 const agent = createAgent({
-  runtime: rt, mailbox, mailboxModule, post: (m) => io.postMessage(m), onPoke: (f) => { onPoke = f; },
+  runtime: rt, mailbox, post: (m) => io.postMessage(m), onPoke: (f) => { onPoke = f; },
   callSites, parse: acorn.parse, types, pid: process.pid, stderr: (t) => process.stderr.write(t), require,
 });
 let sid = 0;

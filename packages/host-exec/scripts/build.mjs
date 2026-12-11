@@ -202,11 +202,22 @@ const fingerprinted = (text) => {
 // host-node.js's scope), which returns what it exports; evaluated in the global scope, it sees nothing else of
 // host-node.js. host-node.js calls lazy(name) for their exports: nothing there imports a chunk's file.
 const acornMod = await import(join(src, "deps/acorn/acorn/dist/acorn.mjs"));
+// A chunk of several files (the inspector's: src/inspector/): their texts one after the other, their imports of each
+// other dropped (their names are the chunk's own), the others host-node.js's.
 const moduleOf = (file) => {
+  if (Array.isArray(file)) {
+    const own = new Set(file), parts = file.map((f) => moduleOf1(f, own));
+    return { text: parts.map((p) => p.text).join("\n"), imports: [...new Set(parts.flatMap((p) => p.imports))], exports: parts.flatMap((p) => p.exports) };
+  }
+  return moduleOf1(file, new Set([file]));
+};
+const moduleOf1 = (file, own) => {
   const text = readFileSync(join(here, "src", file), "utf8"), imports = [], exports = [];
   for (const n of acornMod.parse(text, { ecmaVersion: "latest", sourceType: "module" }).body) {
     if (n.type === "ImportDeclaration") {
-      if (CHUNK_FILES.has(n.source.value.slice(2))) throw new Error("src/" + file + " imports " + n.source.value + ", another chunk: not done (lazy() it in host-node.js)");
+      const from = join(file, "..", n.source.value).replace(/^\.\//, "");
+      if (own.has(from)) continue;
+      if (CHUNK_FILES.has(from)) throw new Error("src/" + file + " imports " + n.source.value + ", another chunk: not done (lazy() it in host-node.js)");
       for (const s of n.specifiers) {
         if (s.type !== "ImportSpecifier" || s.imported.name !== s.local.name) throw new Error("src/" + file + ": a chunk's imports are { name } only");
         imports.push(s.local.name);
@@ -222,8 +233,10 @@ const CHUNKS = [
   ["better-sqlite3", "impl-better-sqlite3.js"], ["node-sqlite3", "impl-node-sqlite3.js"], ["lmdb", "impl-lmdb.js"],
   ["parcel", "impl-parcel.js"], ["sharp", "impl-sharp.js"], ["password-hash", "impl-password-hash.js"],
   ["extract-zip", "impl-extract-zip.js"], ["node-pty", "impl-node-pty.js"], ["prisma-engine", "prisma-engine.js"], ["coverage", "coverage.js"],
+  // the host inspector (docs/design/host-inspector.md): loaded when a process opens it
+  ["inspector", ["inspector/instrument.js", "inspector/runtime.js", "inspector/mailbox.js", "inspector/agent.js", "inspector/process.js"]],
 ];
-const CHUNK_FILES = new Set(CHUNKS.map(([, f]) => f));
+const CHUNK_FILES = new Set(CHUNKS.flatMap(([, f]) => f));
 const chunks = [["pako", { text: pakoChunk, imports: [], exports: null }], ...CHUNKS.map(([name, f]) => [name, moduleOf(f)])];
 const chunkText = ({ text, imports, exports }) => "(function (imports) {\n'use strict';\n" + (imports.length ? "const { " + imports.join(", ") + " } = imports;\n" : "") + text + (exports ? "\nreturn { " + exports.join(", ") + " };\n" : "") + "})\n";
 const chunkImports = "{ " + chunks.map(([name, c]) => JSON.stringify(name) + ": () => ({ " + c.imports.join(", ") + " })").join(", ") + " }";
@@ -270,6 +283,12 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
 for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "wasix-proc.js", "wasix-sock.js", "wasix-net.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "host-sh.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "wasm-stop.js", "dev-vfs.js", "proc-vfs.js", "mem-report.js", "proc-lock.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+// The inspector's io Worker (src/inspector-worker.js): a classic script of it and what it imports.
+{
+  const files = ["net-client.js", "inspector/mailbox.js", "inspector/io.js", "inspector-worker.js"];
+  const body = files.map((f) => "// src/" + f + "\n" + strip(readFileSync(join(here, "src", f), "utf8"))).join("\n");
+  writeFileSync(join(dist, "inspector-worker.js"), "\"use strict\";\n(() => {\n" + body + "\n})();\n");
+}
 // tools/resolve.js as well: spawn-route.js reads a tool launcher's plan with it (resolveTool).
 mkdirSync(join(dist, "tools"), { recursive: true });
 copyFileSync(join(here, "src", "tools", "resolve.js"), join(dist, "tools", "resolve.js"));
