@@ -655,7 +655,7 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
   // The host shares the guest mounts (hostExec: host processes' $HOME and /tmp) in the page's view too, when the FS
   // Worker serves them there; without hostExec the guest's /root and /tmp are its own, which the agent serves.
   const hostShares = options.hostShares === true ? (fs?.hostShares ?? []) : [];
-  for (const h of fs?.openSharePort ? hostShares : []) {
+  for (const h of fs?.openSharePort ? hostShares.filter((s) => s.page !== false) : []) {
     const { port1, port2 } = new MessageChannel();
     fs!.openSharePort!(h.id, port2);
     const share = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, { onPageChanges: noPageChanges });

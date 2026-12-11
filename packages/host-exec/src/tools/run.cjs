@@ -74,13 +74,19 @@ function nativeOf(command, bin) {
 
 // A package the lock (or a lazy install, wpm install --lazy) names but which is not there yet: installed now when its
 // integrity is known, as wpm install would; anything else is the user's to install.
+// A package of the origin's tool store whose entry the store gave back (its link there leads nowhere: the store made
+// room, or the browser cleared it) is downloaded again into the store as it was installed (wpm repair).
 function installMissing(plan, command, home) {
-  let integrity = plan.missing.integrity;
-  if (!integrity) {
-    try { integrity = JSON.parse(fs.readFileSync(path.join(home, "state.json"), "utf8")).packages?.[plan.missing.name + "@" + plan.missing.version]?.lazy; } catch {}
-  }
+  const key = plan.missing.name + "@" + plan.missing.version;
+  let integrity = plan.missing.integrity, stored = false;
+  try {
+    const p = JSON.parse(fs.readFileSync(path.join(home, "state.json"), "utf8")).packages?.[key];
+    stored = !!p?.store && !p.lazy;
+    integrity ??= p?.lazy ?? (stored ? p.integrity : undefined);
+  } catch {}
   if (!integrity) die(127, plan.error.message);
-  const r = require("child_process").spawnSync(process.execPath, [WPM, "install", "--quiet", "--integrity", integrity, plan.missing.name + "@" + plan.missing.version], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
+  const argv = stored ? [WPM, "repair", "--quiet", key] : [WPM, "install", "--quiet", "--integrity", integrity, key];
+  const r = require("child_process").spawnSync(process.execPath, argv, { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
   if (r.status !== 0) die(69, command + ": " + plan.missing.name + "@" + plan.missing.version + " is not downloaded yet, and downloading it failed (it needs the network): " + (String(r.stderr ?? "").trim().replace(/^wpm: /, "") || "exit " + r.status));
 }
 

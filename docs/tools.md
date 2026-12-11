@@ -139,7 +139,7 @@ const pod = await bootPod({
 
 | Path | |
 |---|---|
-| `$HOME/.webpod/pkgs/<name>@<version>/` | an installed package |
+| `$HOME/.webpod/pkgs/<name>@<version>/` | an installed package (with the origin's tool store, below: a link to its entry there) |
 | `$HOME/.webpod/pkgs/<name>@<version>/.wpm-files.json` | its files as installed, each one's size and sha512 ("wpm", above) |
 | `$HOME/.webpod/bin/<command>` | its commands' launchers |
 | `$HOME/.webpod/bin-low/<command>` | the launchers of commands that come after the image's programs (coreutils') |
@@ -148,7 +148,8 @@ const pod = await bootPod({
 - `PATH` in the `node` and `node-fast` images, and host processes' default: `/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low`. An installed `git` or `sqlite3` is the one that runs, not the image's; coreutils' `ls` or `sort` is not, the image's (busybox's) is, unless coreutils was installed with `--shadow`.
 - A login shell (`sh -l`: webpod.top's terminal, `<PodTerminal command="sh" args={["-l"]} />`) reads `/etc/profile`, which sets `PATH` anew; the images' `/etc/profile.d/webpod.sh` puts the two directories back, as above. On 0.3.0 such a shell had neither, and no `HOME` either: `export HOME=/root PATH="/root/.webpod/bin:$PATH:/root/.webpod/bin-low"` in it, or, for an app's terminal, `<PodTerminal command="sh" env={{ HOME: "/root" }} />` (no login shell: the image's `PATH`).
 - `WPM_HOME` replaces `$HOME/.webpod`.
-- With `node-fast` and `hostExec`, `$HOME` is a host share kept in OPFS for each pod: the guest and host processes see the same tools, they stay with the pod across reloads, and each pod downloads its own. The same pod booted without `hostExec` has another `/root` (its data disk), and other tools.
+- With `node-fast` and `hostExec`, `$HOME` is a host share kept in OPFS for each pod: the guest and host processes see the same tools, and they stay with the pod across reloads. The same pod booted without `hostExec` has another `/root` (its data disk), and other tools.
+- **The origin's tool store** (from 0.6's `node-fast`, and host-only pods): a package is kept once in the origin, for every pod, at `/run/webpod/tools/<hex>/` (the hex of its tarball's sha512), and a pod's `$HOME/.webpod/pkgs/<name>@<version>` is a link there. The first pod downloads it; the next pods' installs of the same version download it again only to check it (the store does not keep tarballs), and their `$HOME` holds none of its files. The store takes the packages that need nothing of wpm's own (a webpod manifest of their own, no dependencies: all of webpod-tools'); others, and pods of images without the store, go into `$HOME/.webpod/pkgs/` as before. When the origin's storage is nearly full the store gives back the packages no tab uses, least recently used first, and a pod whose package went installs it again on its next run (exit 69 without the network). `wpm remove` removes the link, not the store's copy. `Pod.listSharedStorage` lists the store's packages and `Pod.deleteSharedStorage` deletes them ([User Guide](guide.md), "Listing and Deleting Pods"); `Pod.deleteStorage` leaves them. An ephemeral pod with `cache: false` has no store. Design: [design/tool-store.md](design/tool-store.md).
 - Removing `$HOME/.webpod` removes them all.
 
 ## From the app: pod.tools
