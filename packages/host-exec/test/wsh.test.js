@@ -1,6 +1,6 @@
 // The host shell (src/wsh.js, docs/design/host-terminal.md section 4) in node: each case's output and exit status as
-// busybox ash gave them (fixtures/wsh-cases.json, made with busybox 1.36's ash -c). With busybox on PATH
-// (WSH_ASH=1), each case runs in its ash too.
+// busybox ash gave them (fixtures/wsh-cases.json, made with busybox 1.36's ash -c, each case in an empty directory of
+// its own, as here). With busybox on PATH (WSH_ASH=1), each case runs in its ash too.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -16,12 +16,17 @@ const wsh = (args, opts = {}) => spawnSync(process.execPath, ["-e", WSH_SOURCE, 
 test("wsh: sh -c as busybox ash runs it", () => {
   const failed = [];
   for (const c of cases) {
-    // (the cases write under /tmp, as when they were made)
-    const r = wsh(["-c", c.sh], { cwd: "/tmp" });
-    if (r.stdout !== c.out || r.status !== c.code || (r.stderr !== "") !== c.err) failed.push({ sh: c.sh, want: { out: c.out, code: c.code, err: c.err }, got: { out: r.stdout, code: r.status, err: r.stderr } });
-    if (process.env.WSH_ASH === "1") {
-      const a = spawnSync("busybox", ["ash", "-c", c.sh], { encoding: "utf8", env, cwd: "/tmp" });
-      assert.equal(a.stdout, c.out, "ash: " + c.sh);
+    // (an empty directory: a glob of the cwd finds nothing; some cases write under /tmp, as when they were made)
+    const dir = mkdtempSync(join(tmpdir(), "wsh-case-"));
+    try {
+      const r = wsh(["-c", c.sh], { cwd: dir });
+      if (r.stdout !== c.out || r.status !== c.code || (r.stderr !== "") !== c.err) failed.push({ sh: c.sh, want: { out: c.out, code: c.code, err: c.err }, got: { out: r.stdout, code: r.status, err: r.stderr } });
+      if (process.env.WSH_ASH === "1") {
+        const a = spawnSync("busybox", ["ash", "-c", c.sh], { encoding: "utf8", env, cwd: dir });
+        assert.equal(a.stdout, c.out, "ash: " + c.sh);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }
   assert.deepEqual(failed, []);
