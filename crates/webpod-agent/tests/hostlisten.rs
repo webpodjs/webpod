@@ -495,3 +495,115 @@ fn watch_listen_reports_listeners_but_the_agents_own() {
             .all(|m| !matches!(m, GuestMsg::Listening { .. }))
     );
 }
+
+/// With the guest kernel's listen events (/proc/net/webpod_listen: engines/qemu-wasm/guest/patches/
+/// 0004-listen-events.patch), a listener is reported as it starts and as it ends, one that comes and goes at once
+/// too, however long the interval. Without them (another kernel) this test has nothing to look at.
+#[test]
+fn kernel_listen_events_report_a_listener_that_comes_and_goes_at_once() {
+    if !std::path::Path::new("/proc/net/webpod_listen").exists() {
+        eprintln!("no /proc/net/webpod_listen: skipped");
+        return;
+    }
+    let mut a = Agent::start();
+    a.send(HostMsg::WatchListen {
+        req: 7,
+        interval_ms: 60_000,
+    });
+    let until = Instant::now() + TIMEOUT;
+    while !matches!(
+        a.rx.recv_timeout(TIMEOUT),
+        Ok(GuestMsg::Listening { req: 7, .. })
+    ) {
+        assert!(Instant::now() < until, "no Listening 7");
+    }
+    let t0 = Instant::now();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let (mut opened, mut closed, mut first) = (false, false, None);
+    let until = Instant::now() + TIMEOUT;
+    while !(opened && closed) && Instant::now() < until {
+        if let Ok(GuestMsg::Listening {
+            req: 0, sockets, ..
+        }) = a.rx.recv_timeout(TIMEOUT)
+        {
+            for e in sockets.iter().filter(|e| e.port == port) {
+                first.get_or_insert(t0.elapsed());
+                if e.open {
+                    opened = true;
+                } else {
+                    assert!(opened, "its close before its open");
+                    closed = true;
+                }
+            }
+        }
+    }
+    assert!(opened && closed, "opened {opened}, closed {closed}");
+    eprintln!("reported after {:?}", first.unwrap());
+    assert!(first.unwrap() < Duration::from_secs(2));
+}
+
+/// The agent's own one-time listeners (HostConnect's offers), which the kernel's events name as any other, are not
+/// reported: neither while they wait nor once they are gone.
+#[test]
+fn kernel_listen_events_leave_out_the_agents_offers() {
+    if !std::path::Path::new("/proc/net/webpod_listen").exists() {
+        eprintln!("no /proc/net/webpod_listen: skipped");
+        return;
+    }
+    let mut a = Agent::start();
+    a.send(HostMsg::WatchListen {
+        req: 8,
+        interval_ms: 60_000,
+    });
+    let until = Instant::now() + TIMEOUT;
+    while !matches!(
+        a.rx.recv_timeout(TIMEOUT),
+        Ok(GuestMsg::Listening { req: 8, .. })
+    ) {
+        assert!(Instant::now() < until, "no Listening 8");
+    }
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    a.send(HostMsg::HostConnect { req: 9, port });
+    let mut via = None;
+    let until = Instant::now() + TIMEOUT;
+    while via.is_none() && Instant::now() < until {
+        if let Ok(GuestMsg::HostConnected {
+            req: 9,
+            errno: 0,
+            port,
+        }) = a.rx.recv_timeout(TIMEOUT)
+        {
+            via = Some(port);
+        }
+    }
+    let via = via.expect("no HostConnected");
+    let (_inside, _) = server.accept().unwrap();
+    let gw = TcpStream::connect(("127.0.0.1", via)).unwrap();
+    refused_on(via);
+    drop(gw);
+    // (the test's own listener, for a mark: what came before it has been read)
+    let mark = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mark_port = mark.local_addr().unwrap().port();
+    let mut seen = Vec::new();
+    let until = Instant::now() + TIMEOUT;
+    while !seen
+        .iter()
+        .any(|e: &webpod_agent_proto::ListenEntry| e.port == mark_port)
+        && Instant::now() < until
+    {
+        if let Ok(GuestMsg::Listening {
+            req: 0, sockets, ..
+        }) = a.rx.recv_timeout(TIMEOUT)
+        {
+            seen.extend(sockets);
+        }
+    }
+    assert!(seen.iter().any(|e| e.port == mark_port), "{seen:?}");
+    assert!(
+        !seen.iter().any(|e| e.port == via),
+        "the offer was reported: {seen:?}"
+    );
+}
