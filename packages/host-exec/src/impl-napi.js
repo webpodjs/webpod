@@ -635,7 +635,8 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
     const w = new WASI(options), initialize = w.initialize;
     w.initialize = function (instance) {
       const r = initialize.call(this, instance);
-      if (addon && cwd?.set(addon, instance, ctx.host.cwd)) ctx.host.trace?.("wasi-cwd", path + ": " + ctx.host.cwd);
+      // (not found for sure: nothing changes, the addon starts in "/" as before)
+      if (cwd?.set(addon, instance, ctx.host.cwd)) ctx.host.trace?.("wasi-cwd", path + ": " + ctx.host.cwd);
       return r;
     };
     return w;

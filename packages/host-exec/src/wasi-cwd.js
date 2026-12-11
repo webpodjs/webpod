@@ -7,7 +7,9 @@
 // function that also has wasi's ERANGE (68), getcwd's error for a buffer too small; in a custom section CWD_MARK of the
 // bytes, so that a Module shared by the page's processes carries them. After the instance's _initialize, setCwd takes
 // the one candidate whose word points at the C string "/" (none or more than one: nothing changes) and points it at a
-// copy of the process's directory, malloc'd by the instance (its malloc export).
+// copy of the process's directory, malloc'd by the instance (its malloc export). A module that exports chdir, or
+// __wasilibc_cwd (its address, a global), is set through that instead. Whatever is not found for sure (no candidate,
+// two, no malloc) changes nothing: the program starts in "/", as before.
 import { leb, skip, skipLeb, uleb } from "./wasm-gc.js";
 
 export const CWD_MARK = "webpod.wasi-cwd";
@@ -72,32 +74,52 @@ export function withCwdCandidates(bytes) {
  * _initialize ran; whether it did.
  */
 export function setCwd(module, instance, cwd) {
-  if (!(module instanceof WebAssembly.Module) || typeof cwd !== "string" || !cwd.startsWith("/") || cwd === "/") return false;
-  const marks = WebAssembly.Module.customSections(module, CWD_MARK);
-  const memory = instance?.exports?.memory, malloc = instance?.exports?.malloc;
-  if (!marks.length || !(memory instanceof WebAssembly.Memory) || typeof malloc !== "function") return false;
-  const m = new Uint8Array(marks[0]);
-  let [n, p] = leb(m, 0);
-  let u8 = new Uint8Array(memory.buffer), at = -1;
-  const dv = new DataView(memory.buffer);
-  for (let i = 0; i < n; i++) {
-    let x;
-    [x, p] = leb(m, p);
-    if (x + 4 > u8.length) continue;
-    const v = dv.getUint32(x, true);
-    if (v + 1 < u8.length && u8[v] === 0x2f && u8[v + 1] === 0) {
+  if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd === "/") return false;
+  const { memory, malloc, free, chdir, __wasilibc_cwd: exported } = instance?.exports ?? {};
+  if (!(memory instanceof WebAssembly.Memory) || typeof malloc !== "function") return false;
+  const path = new TextEncoder().encode(cwd);
+  const copy = () => {
+    const ptr = malloc(path.length + 1) >>> 0;
+    if (!ptr) return 0;
+    const u8 = new Uint8Array(memory.buffer);
+    u8.set(path, ptr);
+    u8[ptr + path.length] = 0;
+    return ptr;
+  };
+  // wasi-libc's own chdir, when the module exports it (it checks the directory and copies the path).
+  if (typeof chdir === "function") {
+    const ptr = copy();
+    if (!ptr) return false;
+    try { return chdir(ptr) === 0; } finally { if (typeof free === "function") free(ptr); }
+  }
+  const isSlash = (x) => {
+    const u8 = new Uint8Array(memory.buffer);
+    if (x + 4 > u8.length) return false;
+    const v = new DataView(memory.buffer).getUint32(x, true);
+    return v + 1 < u8.length && u8[v] === 0x2f && u8[v + 1] === 0;
+  };
+  let at = -1;
+  if (exported instanceof WebAssembly.Global) {
+    // its address, exported: still "/" (the program has not moved), else as it is
+    if (!isSlash(exported.value >>> 0)) return false;
+    at = exported.value >>> 0;
+  } else {
+    const marks = module instanceof WebAssembly.Module ? WebAssembly.Module.customSections(module, CWD_MARK) : [];
+    if (!marks.length) return false;
+    const m = new Uint8Array(marks[0]);
+    let [n, p] = leb(m, 0);
+    for (let i = 0; i < n; i++) {
+      let x;
+      [x, p] = leb(m, p);
+      if (!isSlash(x)) continue;
       // two pointers to "/": not knowing which, none
       if (at >= 0) return false;
       at = x;
     }
+    if (at < 0) return false;
   }
-  if (at < 0) return false;
-  const path = new TextEncoder().encode(cwd);
-  const ptr = malloc(path.length + 1) >>> 0;
+  const ptr = copy();
   if (!ptr) return false;
-  u8 = new Uint8Array(memory.buffer);
-  u8.set(path, ptr);
-  u8[ptr + path.length] = 0;
   new DataView(memory.buffer).setUint32(at, ptr, true);
   return true;
 }
