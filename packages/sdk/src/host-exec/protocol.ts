@@ -310,6 +310,12 @@ export type WorkerToPage =
   /** guestArgv: the child's own command line (argv before the route expanded a shebang), for a rerun in the guest. */
   | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string; guestArgv?: string[] } & ChildSpec)
   | { type: "reap"; pid: number }
+  /**
+   * A FIFO's open (host-exec's src/fifo.js): key its mount and inode, acc its O_ACCMODE; blocks on ctl for a FifoResult.
+   * fifo-close: its end's close.
+   */
+  | { type: "fifo-open"; key: string; acc: 0 | 1 | 2; nonblock: boolean }
+  | { type: "fifo-close"; id: number }
   /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
   | { type: "detached-exit" }
   | { type: "kill"; pid: number; signal?: string }
@@ -530,6 +536,15 @@ export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: 
 
 /** A reserve's answer: granted (over: alone above the budget), or why not. */
 export type ReserveResult = { granted: true; over?: boolean } | { error: string };
+
+/**
+ * The pod's FIFOs' pipes (boot's fifos, host-exec's src/fifo.js): FIFO_SLOTS slots of FIFO_SLOT bytes, each FIFO_WORDS
+ * Int32s (the locks, the opens so far, the readers and writers now) then a pipe (pipe.js) of 64 KiB, Linux's pipe size.
+ */
+export const FIFO_SLOTS = 32, FIFO_WORDS = 8, FIFO_SLOT = FIFO_WORDS * 4 + 16 + (1 << 16);
+
+/** A fifo-open's answer: its end, its pipe's slot, and what an open that waits waits for (the word, its value). */
+export type FifoResult = { id: number; slot: number; wait?: number; seen?: number } | { errno: number };
 
 export interface SyncResult {
   pid: number;
