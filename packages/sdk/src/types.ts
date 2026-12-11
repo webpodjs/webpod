@@ -213,6 +213,10 @@ export interface PodBackend {
   readonly guestState?: "booting" | "ready" | "failed" | "none";
   onGuest?(listener: () => unknown): () => void;
   readonly guest?: Promise<void>;
+  /** Each change of guestState (`pod.on("guest-state")`). */
+  onGuestState?(listener: (state: "booting" | "ready" | "failed" | "none") => void): () => void;
+  /** A backend of a pod booted with `guest: "on-demand"`: boots its guest (`pod.attachGuest()`). */
+  attachGuest?(): Promise<void>;
   /**
    * A backend handed out before its host stage is done (`waitFor: "workspace"`): resolves once the net Worker has
    * started (host processes and `pod.net` wait for it), rejects with why it did not. Absent: done.
@@ -243,6 +247,8 @@ export interface PodListen {
   pid: number | null;
   /** Its command line, space-separated, when known (best effort). */
   command?: string;
+  /** A host process's inspector port (node --inspect): a debugger's, which pod.net.expose refuses. */
+  inspector?: true;
 }
 
 /** A listener that came (`listen`) or went (`close`): a close carries the fields of its listen. */
@@ -353,8 +359,10 @@ export interface BootOptions {
    * `sh -c` of the host shell's subset, wasm programs) on the FS Worker's workspace and host shares and the net Worker.
    * Needs `hostExec.node` and `engine.fs` (with a workspace, its init without an image); `engine.net` for networking.
    * What needs the guest fails at once with `UNSUPPORTED`. Default true.
+   * `"on-demand"` (docs/design/attach-guest.md): a host-only pod until `pod.attachGuest()` boots its guest into it (the
+   * host processes running on); it takes a full pod's options (`engine.manifestUrl`, `image`, `bootSnapshot`, ...).
    */
-  guest?: boolean;
+  guest?: boolean | "on-demand";
 }
 
 export interface PodConfig {
@@ -365,8 +373,8 @@ export interface PodConfig {
   mode: IsolationMode;
   /** Values the caller left to their defaults (an engine boot snapshot may supply them). */
   defaults?: { memory?: boolean; cpus?: boolean };
-  /** false: a host-only pod (BootOptions.guest). */
-  guest?: false;
+  /** false: a host-only pod; "on-demand": one until `pod.attachGuest()` (BootOptions.guest). */
+  guest?: false | "on-demand";
   /** An ephemeral pod (BootOptions.ephemeral): nothing of it kept. */
   ephemeral?: true;
 }

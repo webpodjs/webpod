@@ -310,6 +310,12 @@ export type WorkerToPage =
   /** guestArgv: the child's own command line (argv before the route expanded a shebang), for a rerun in the guest. */
   | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string; guestArgv?: string[] } & ChildSpec)
   | { type: "reap"; pid: number }
+  /**
+   * A FIFO's open (host-exec's src/fifo.js): key its mount and inode, acc its O_ACCMODE; blocks on ctl for a FifoResult.
+   * fifo-close: its end's close.
+   */
+  | { type: "fifo-open"; key: string; acc: 0 | 1 | 2; nonblock: boolean }
+  | { type: "fifo-close"; id: number }
   /** A pod without a guest: a child it would have run (argv), and why (spawn-route's reason); the spawn got ENOENT. */
   | { type: "needs-guest"; argv: string[]; reason: string }
   /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
@@ -340,7 +346,7 @@ export type WorkerToPage =
    * A read of /proc, blocking on ctl for a ProcResult: the host processes' pids, one of them (`pid`), or the listening
    * sockets (`tcp`). Only when the boot said `proc`.
    */
-  | { type: "proc"; op: "pids" | "get" | "tcp"; pid?: number }
+  | { type: "proc"; op: "pids" | "get" | "tcp" | "fds"; pid?: number }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -363,6 +369,14 @@ export type WorkerToPage =
   | { type: "listen"; address: string; port: number; uid: number }
   /** Ends the listen `req` of a ListenResult. */
   | { type: "unlisten"; req: number }
+  /**
+   * The process opens its inspector (host-exec's src/inspector/process.js, docs/design/host-inspector.md): the
+   * controller starts its io Worker (host-exec's inspector-worker.js, next to worker.js) on `channel`'s other end and
+   * the mailbox, and listens on address:port for it, as for a listen; the process blocks on ctl for a ListenResult.
+   */
+  | { type: "inspector-open"; address: string; port: number; uid: number; mailbox: SharedArrayBuffer; uuid: string; target: { title: string; url: string }; version: string; channel: MessagePort }
+  /** Closes the inspector of ListenResult `req`. */
+  | { type: "inspector-close"; req: number }
   /**
    * Unix sockets between host processes (host-exec's src/unix-socket.js): a listener by key (its socket file's
    * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult (umask: the process's, for its socket
@@ -421,7 +435,7 @@ export type WorkerToPage =
  * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
  * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
  */
-export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-prisma-engine.js", "host-node-coverage.js"];
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-prisma-engine.js", "host-node-coverage.js", "host-node-inspector.js"];
 
 /** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
 export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
@@ -528,10 +542,19 @@ export interface ProcEntry {
 }
 
 /** proc's answer: `pids`; `get`: the process, none when it is not a host process; `tcp`: the listening sockets. */
-export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] };
+export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] } | { fds: { fd: number; target: string }[] };
 
 /** A reserve's answer: granted (over: alone above the budget), or why not. */
 export type ReserveResult = { granted: true; over?: boolean } | { error: string };
+
+/**
+ * The pod's FIFOs' pipes (boot's fifos, host-exec's src/fifo.js): FIFO_SLOTS slots of FIFO_SLOT bytes, each FIFO_WORDS
+ * Int32s (the locks, the opens so far, the readers and writers now) then a pipe (pipe.js) of 64 KiB, Linux's pipe size.
+ */
+export const FIFO_SLOTS = 32, FIFO_WORDS = 8, FIFO_SLOT = FIFO_WORDS * 4 + 16 + (1 << 16);
+
+/** A fifo-open's answer: its end, its pipe's slot, and what an open that waits waits for (the word, its value). */
+export type FifoResult = { id: number; slot: number; wait?: number; seen?: number } | { errno: number };
 
 export interface SyncResult {
   pid: number;

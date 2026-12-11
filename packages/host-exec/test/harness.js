@@ -95,6 +95,7 @@ let chain = Promise.resolve(), nextClient = 0;
   if (!indexed) new Uint8Array(sources).set(lib);
   // network: a net Worker without a guest (its NIC rings stay empty); every host process gets a host socket.
   let netw = null;
+  const caWaiters = [];
   if (network) {
     netw = new Worker(netWorkerUrl, { type: "module" });
     const memory = new SharedArrayBuffer(2 * (256 + 65536));
@@ -105,6 +106,7 @@ let chain = Promise.resolve(), nextClient = 0;
       netw.addEventListener("error", (e) => reject(new Error("net Worker " + netWorkerUrl + ": " + (e.message || "it did not load") + " (sh packages/net-worker/build.sh)")));
       netw.addEventListener("message", ({ data }) => {
         if (data.type === "ready") resolve();
+        else if (data.type === "ca") caWaiters.splice(0).forEach((w) => w(String(data.pem ?? "")));
         else if (data.type === "error") reject(new Error(data.message));
         else if (data.type === "log" && data.level !== "debug" && data.level !== "trace") console.log("[net " + data.level + "] " + data.text);
         // No guest here: its localhost refuses.
@@ -185,6 +187,7 @@ let chain = Promise.resolve(), nextClient = 0;
       workers.delete(w);
       if (stopWord) { Atomics.store(stopWord, 0, 1); Atomics.notify(stopWord, 0); }
       detach(); closeNet(); udp.gone(w); unreserve(w); terminate(); w.onmessage = w.onerror = null;
+      for (const stop of w.inspectorStops ?? []) stop();
       for (const t of threads.values()) t.then((x) => x.terminate());
       if (spec.thread) return;
       if (kids.get(spec.pid) === w) kids.delete(spec.pid);
@@ -228,6 +231,9 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "reserve") reserve(w, ctl, m);
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(netId, m, ctl, w);
+      // The inspector (src/inspector/process.js): its io Worker, on a host socket of its own, as the SDK's controller has it.
+      else if (m.type === "inspector-open") inspectorOpen(netId, m, ctl, w);
+      else if (m.type === "inspector-close") { const l = listens.get(m.req); listens.delete(m.req); if (l) { netw?.postMessage({ type: "host-unlisten", id: l.netId, port: l.port }); l.io?.terminate(); } }
       // /proc (src/proc-vfs.js), as the SDK's controller answers it
       else if (m.type === "proc-info") { const { type, ...x } = m; w.proc = { ...w.proc, ...x }; }
       else if (m.type === "proc") answerCtl(ctl, procQuery(m));
@@ -405,6 +411,25 @@ let chain = Promise.resolve(), nextClient = 0;
     };
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  const inspectorOpen = (netId, m, ctl, w) => {
+    if (!netw) return answerCtl(ctl, { error: -95 });
+    const io = new Worker(new URL("../dist/inspector-worker.js", import.meta.url));
+    const ioId = netId + "/inspector", ch = new MessageChannel(), req = ++nextListen;
+    netw.postMessage({ type: "host-socket", id: ioId, port: ch.port1 }, [ch.port1]);
+    let stopped = false;
+    const stop = () => { if (stopped) return; stopped = true; io.terminate(); netw.postMessage({ type: "host-socket-close", id: ioId }); };
+    (w.inspectorStops ??= []).push(stop);
+    const h = ({ data }) => {
+      if (data.type !== "host-listen" || data.req !== req) return;
+      netw.removeEventListener("message", h);
+      if (data.error) { stop(); return answerCtl(ctl, { error: -98 }); }
+      listens.set(req, { port: data.port, address: m.address, w, netId: ioId, io });
+      io.onmessage = ({ data: d }) => { if (d.type === "started") answerCtl(ctl, { port: data.port, req }); else { stop(); answerCtl(ctl, { error: -95 }); } };
+      io.postMessage({ type: "start", net: ch.port2, debuggee: m.channel, mailbox: m.mailbox, uuid: m.uuid, address: m.address, port: data.port, req, target: m.target, version: m.version }, [ch.port2, m.channel]);
+    };
+    netw.addEventListener("message", h);
+    netw.postMessage({ type: "host-listen", req, id: ioId, port: m.port });
   };
   // A read of /proc: the processes that reported their proc-info (not threads), one of them, the listening sockets.
   const procQuery = (m) => {
@@ -627,5 +652,5 @@ let chain = Promise.resolve(), nextClient = 0;
   const requests = () => { const r = reply("requests"); fsw.postMessage({ type: "requests" }); return r.then((x) => x.n); };
   // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
   const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
-  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; }, addTree: (buf) => { const s = new SharedArrayBuffer(buf.byteLength); new Uint8Array(s).set(new Uint8Array(buf)); addedTrees.push(s); } };
+  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; }, podCa: () => (netw ? new Promise((resolve) => (caWaiters.push(resolve), netw.postMessage({ type: "ca" }))) : Promise.resolve("")), addTree: (buf) => { const s = new SharedArrayBuffer(buf.byteLength); new Uint8Array(s).set(new Uint8Array(buf)); addedTrees.push(s); } };
 }

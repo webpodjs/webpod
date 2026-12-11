@@ -30,6 +30,9 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                     // memory (and onConflict's ephemeral): sparse, memory for what is written
                                     // imageUrl null: no disks (a host-only pod): the workspace and the shares only;
                                     // manifestUrl, dataSize, dataBackend, packedUrl and prefetch are not used
+  volumes?: "later",                // with an imageUrl: the image's volumes open at open-volumes, not now (a pod
+                                    // whose guest is attached later, docs/design/attach-guest.md): the reply lists
+                                    // the 9P devices only (in the layout the image's build.json says); not with restore
   ephemeral?: true | { maxBytes?, cache? }, // an ephemeral pod: data disk, workspace, shares and snapshots'
                                     // index in memory, no lock, no tabs; chunks in the shared caches unless cache:
                                     // false (docs/design/storage.md "Ephemeral pods"); ephemeral.pod in the reply
@@ -68,6 +71,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // the ops before it are done and the guest replayed
                                          // the creates and deletes so far
 { type: "fs-port", port: MessagePort, share: id } // a share's page side (pod.fs on its mount point): the same RPC, no replays
+{ type: "open-volumes" } // init's volumes "later": opens the image's volumes (its prefetch then) -> volumes again,
+                         // the disks first as init would have listed them; again once open: the same reply
 { type: "tree-add", req, share: "webpod-trees", tree: SharedArrayBuffer } // -> { type: "tree-added", req, error? }:
                                          // a tree (host-exec's format) for the guest, over the ones before
 { type: "stats" } // -> { type: "stats", root: { fetchedBytes, transferredBytes,

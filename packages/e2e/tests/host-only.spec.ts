@@ -17,6 +17,9 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.hello).toEqual({ code: 0, stdout: 'hello v22.23.5 linux\n', stderr: '' });
   expect(r.fetch).toBe('from host /x');
   expect(r.refused).toBe('ECONNREFUSED');
+  expect(r.portOwner).toBe(true);
+  expect(r.scan).toMatch(/^lrwx------ 1 root root 64 .* \/proc\/\d+\/fd\/3 -> socket:\[\d+\]$/m);
+  expect(r.selfFds).toEqual(expect.arrayContaining([expect.stringMatching(/^0 pipe:\[\d+\]$/), expect.stringMatching(/^1 pipe:\[\d+\]$/)]));
   expect(r.sh).toEqual({ code: 0, stdout: 'a\n2\n/tmp\n' });
   expect(r.missing.code).toBe(127);
   expect(r.missing.stderr).toMatch(/nosuchprogram: not found/);

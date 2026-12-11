@@ -499,7 +499,8 @@ async function pump() {
 
 /**
  * The stack, without a NIC: host processes' sockets, the page's connections to their ports. `guest: false`: no guest
- * will attach (host-only pods), the stack is told so. Once only; a later attach gives it the engine's rings.
+ * will attach (host-only pods), the stack is told so, until an attach (a guest attached later). Once only; a later
+ * attach gives it the engine's rings.
  */
 let starting = null;
 function onStart(m) {
@@ -522,6 +523,8 @@ function onStart(m) {
 
 async function onAttach(m) {
   await onStart(m);
+  // (after a start without a guest: one joins now, a host-only pod's attached later)
+  if (noGuest) { noGuest = false; pod.set_guest(true); }
   rings = { rx: new RingConsumer(m.memory, m.fromEngine), tx: new RingProducer(m.memory, m.toEngine) };
   wake?.();
   post({ type: "ready", version: VERSION });

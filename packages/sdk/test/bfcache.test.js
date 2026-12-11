@@ -141,8 +141,11 @@ test("dispose({ deleteStorage: true }) does not store what the FS Worker keeps f
   made.length = 0;
   const { pod } = await bootHostOnly({ storeMs: 60_000 });
   const t0 = performance.now();
-  // (the delete that follows needs Web Locks, which node lacks)
-  await assert.rejects(pod.dispose({ deleteStorage: true }), (e) => e.code === "UNSUPPORTED" && /Web Locks/.test(e.message));
+  // (the delete that follows needs Web Locks: node 22 lacks them, and it fails; node 24 has navigator.locks, and it
+  // deletes what there is, nothing here)
+  const disposed = pod.dispose({ deleteStorage: true });
+  if (globalThis.navigator?.locks) await disposed;
+  else await assert.rejects(disposed, (e) => e.code === "UNSUPPORTED" && /Web Locks/.test(e.message));
   assert.ok(performance.now() - t0 < 1500, `${Math.round(performance.now() - t0)} ms`);
   const fs = made.find((w) => w.name === "mock-fs-worker.mjs");
   assert.deepEqual(fs.sent.filter((m) => m.type === "stop").map((m) => m.quick === true), [true]);

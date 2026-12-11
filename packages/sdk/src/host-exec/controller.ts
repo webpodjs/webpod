@@ -10,7 +10,7 @@ import { PipeWriter, createPipe } from "./pipe.js";
 import { EOF, LineDiscipline, SIGWINCH } from "./terminal.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
@@ -368,7 +368,7 @@ const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL
 const SIGPIPE = 13;
 const SIGKILL = 9;
 /** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
-const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
+const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mkfifo", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
 /** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
 function treeOf(files: { path: string; mode: number; data: string }[]): SharedArrayBuffer {
   const enc = new TextEncoder();
@@ -405,7 +405,7 @@ export interface HostWorker {
    * Its listens: req -> port on the net Worker, the agent's req (null: none, or not yet: the guest is not up), the
    * address (/proc/net's) and the uid to hold it in the guest as.
    */
-  listens?: Map<number, { port: number; guest: number | null; address: string; uid: number }>;
+  listens?: Map<number, { port: number; guest: number | null; address: string; uid: number; inspector?: { io: HostWorkerLike; netId: string } }>;
   /** How many of the controller's trees it has (its boot's, its starts'): a start gives it the rest. */
   trees?: number;
   /** What its process's /proc/<pid> shows (its proc-info): a process's, not a thread's. */
@@ -458,6 +458,22 @@ export interface HostWorker {
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
   mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
+}
+
+/** A FIFO with an end open (host-exec's src/fifo.js): its pipe's slot in the pool, its ends. */
+interface Fifo {
+  key: string;
+  slot: number;
+  ends: Set<FifoEnd>;
+}
+
+/** An open end of a FIFO: its process (a thread's: the process's), reading, writing. */
+interface FifoEnd {
+  id: number;
+  fifo: Fifo;
+  rec: HostWorker;
+  r: boolean;
+  w: boolean;
 }
 
 /** A host process's unix listener: its process's identity and umask, and its bind in the guest (`host-unix`). */
@@ -565,6 +581,11 @@ export class HostExecController implements HostExecSide {
    * no SharedArrayBuffer (host mode is unavailable there).
    */
   readonly #pids = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(8) : null;
+  /** The pod's FIFOs' pipes, every host Worker's (boot's fifos): a FIFO's slot while an end of it is open, by its key. */
+  readonly #fifoPool = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(FIFO_SLOTS * FIFO_SLOT) : null;
+  readonly #fifos = new Map<string, Fifo>();
+  readonly #fifoEnds = new Map<number, FifoEnd>();
+  #fifoIds = 0;
   readonly #table = new Map<number, Entry>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
@@ -666,6 +687,7 @@ export class HostExecController implements HostExecSide {
   #offHeld: (() => void) | null = null;
   /** Waiting for the backend's guest (a staged boot; its unsubscribe). */
   #offGuest: (() => void) | null = null;
+  #offAttach: (() => void) | null = null;
   /** Why the Workers are not this SDK's (#incompatible), once one said. */
   #incompatibleReason: string | null = null;
   /** Told when `status` changes (an execution origin's mirror of it), and the tool index. */
@@ -750,6 +772,7 @@ export class HostExecController implements HostExecSide {
     }
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
     c.#watchGuest();
+    c.#watchAttach();
     await c.#start();
     return c;
   }
@@ -782,6 +805,27 @@ export class HostExecController implements HostExecSide {
 
   #guestBooting(): boolean {
     return this.#backend.guestState === "booting";
+  }
+
+  /**
+   * An on-demand pod's attach (docs/design/attach-guest.md): the idle Workers, booted for a pod without a guest, go and
+   * the next ones boot with it; what comes from it is taken once it is up. Running processes keep the mode they began in.
+   */
+  #watchAttach(): void {
+    if (!this.#backend.onGuestState || !this._noGuest()) return;
+    this.#offAttach = this.#backend.onGuestState((state) => {
+      if (state !== "booting" || this.#disposed) return;
+      this.#offAttach?.();
+      this.#offAttach = null;
+      for (const p of [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)])
+        void p.then(
+          (w) => this.#retire(w),
+          () => {},
+        );
+      this.#fill();
+      this.#fillWasi();
+      this.#watchGuest();
+    });
   }
 
   /** What host processes take from the guest, once it is up (at once when it is). */
@@ -865,10 +909,12 @@ export class HostExecController implements HostExecSide {
     }
     if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
     // The fallback tables and the pod CA are the guest's: before it is up (a staged boot), host processes start with
-    // none and the net Worker's CA, and get them once it is (#onGuest).
+    // none and the net Worker's CA, and get them once it is (#onGuest). A host-only pod has the net Worker's CA alone.
     if (this.#guestBooting()) {
       this.#prefetchBootFiles();
       void this.#loadEarlyCa();
+    } else if (this._noGuest()) {
+      await Promise.all([this._reloadTables(), this.#loadEarlyCa()]);
     } else {
       await this._reloadTables();
       this.#watchCa();
@@ -914,12 +960,13 @@ export class HostExecController implements HostExecSide {
   }
 
   /**
-   * Before the guest has the pod CA installed: the net Worker's certificate alone, at the file the guest will have it
-   * at, for host processes' own TLS (a WASIX program's: what they reach through the net Worker's interception).
+   * Before the guest has the pod CA installed, or in a host-only pod: the net Worker's certificate alone, at the file
+   * the guest has it at, for host processes' own TLS (a WASIX program's: what they reach through the net Worker's
+   * interception).
    */
   async #loadEarlyCa(): Promise<void> {
     const pem = await this.#backend.podCa?.catch(() => "");
-    if (!pem || this.#ca || !this.#guestBooting()) return;
+    if (!pem || this.#ca || !(this.#guestBooting() || this._noGuest())) return;
     const data = new Uint8Array(new SharedArrayBuffer(te.encode(pem).length));
     data.set(te.encode(pem));
     this.#ca = { files: [{ path: POD_CA_FILE, mode: 0o100644, data }], env: { SSL_CERT_FILE: POD_CA_FILE, CURL_CA_BUNDLE: POD_CA_FILE }, key: "early" };
@@ -943,7 +990,7 @@ export class HostExecController implements HostExecSide {
     const s = this.#sessions!;
     const roots = trees.flatMap((t) => this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath));
     const sorted = [...new Set(roots)].sort();
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", "node --inspect", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   async addTree(tree: HostTree | HostTree[], options: { roots?: string[] } = {}): Promise<void> {
@@ -1197,6 +1244,7 @@ export class HostExecController implements HostExecSide {
     this.#unhold();
     this.#offHeld?.();
     this.#offGuest?.();
+    this.#offAttach?.();
     this.#statusListeners.clear();
     for (const q of this.#queue.splice(0)) q();
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
@@ -1563,8 +1611,13 @@ export class HostExecController implements HostExecSide {
       // Its listens end now, as a process's death closes its sockets: the port is free for the next process (nodemon's
       // restart), where the net Worker would keep them for its second's grace (closeHostSocketSoon) without the
       // process's bye, which a killed Worker never sends. Its connections get that second for what it sent last.
-      for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(w.netId, l.port);
+      for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(l.inspector?.netId ?? w.netId, l.port);
       this.#backend.hostNet?.close(w.netId);
+    }
+    for (const l of w.listens?.values() ?? []) {
+      if (!l.inspector) continue;
+      this.#backend.hostNet?.close(l.inspector.netId);
+      l.inspector.io.terminate();
     }
     for (const l of w.listens?.values() ?? []) {
       if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
@@ -1572,6 +1625,7 @@ export class HostExecController implements HostExecSide {
     }
     w.listens?.clear();
     this.#unixGone(w);
+    for (const e of [...this.#fifoEnds.values()]) if (e.rec === w) this.#fifoClose(e.id, true);
     this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
@@ -1799,6 +1853,7 @@ export class HostExecController implements HostExecSide {
       wasmModules: { ...this.#wasmModules },
         ctl: rec.ctl,
         pids: this.#pids,
+        ...(this.#fifoPool ? { fifos: { sab: this.#fifoPool, slot: FIFO_SLOT } } : {}),
         cpus: this.#cpus,
         // It answers reserve, and proc.
         memory: true,
@@ -2039,6 +2094,10 @@ export class HostExecController implements HostExecSide {
       }
       case "kill-pid":
         return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
+      case "fifo-open":
+        return void writeCtl(rec.ctl, this.#fifoOpen(rec, m));
+      case "fifo-close":
+        return this.#fifoClose(m.id, false);
       case "needs-guest":
         return this.#listeners.emit("needsguest", { pid: rec.pid ?? null, argv: m.argv, reason: m.reason });
       case "guest-which":
@@ -2074,6 +2133,16 @@ export class HostExecController implements HostExecSide {
           },
         );
       case "unlisten":
+        return this.#unlisten(rec, m.req);
+      case "inspector-open":
+        return void this.#inspectorOpen(rec, m).then(
+          (r) => writeCtl(rec.ctl, r),
+          (e) => {
+            this.#log("warn", `host-exec: the inspector on ${m.address}:${m.port}: ${(e as Error).message}`);
+            writeCtl(rec.ctl, { error: -ENOTSUP });
+          },
+        );
+      case "inspector-close":
         return this.#unlisten(rec, m.req);
       case "unix-listen":
         return void this.#unixListen(rec, m.key, m.umask ?? 0o22).then((r) => writeCtl(rec.ctl, r));
@@ -2160,10 +2229,10 @@ export class HostExecController implements HostExecSide {
    * (and forwards the guest's). A fixed port is registered on the net Worker first, so the guest's first
    * connection is not reset; port 0 needs the guest's pick first.
    */
-  async #listen(rec: HostWorker, m: Extract<WorkerToPage, { type: "listen" }>): Promise<ListenResult> {
+  async #listen(rec: HostWorker, m: { address: string; port: number; uid: number }, netId = rec.netId, inspector?: { io: HostWorkerLike; netId: string }): Promise<ListenResult> {
     const net = this.#backend.hostNet;
-    if (!net?.listen || !net.unlisten || !rec.netId) return { error: -ENOTSUP };
-    const id = rec.netId;
+    if (!net?.listen || !net.unlisten || !netId) return { error: -ENOTSUP };
+    const id = netId;
     const guest = this.#backend.hostListen ?? null;
     const onNet = async (port: number): Promise<number | null> => {
       try {
@@ -2203,10 +2272,48 @@ export class HostExecController implements HostExecSide {
       return { error: -ENOTSUP };
     }
     const req = ++this.#listenReqs;
-    const l = { port, guest: held, address: m.address, uid: m.uid };
+    const l = { port, guest: held, address: m.address, uid: m.uid, ...(inspector ? { inspector } : {}) };
     (rec.listens ??= new Map()).set(req, l);
     this.#listenChange("listen", rec, l);
     return { port, req };
+  }
+
+  /**
+   * A process opens its inspector (docs/design/host-inspector.md): its io Worker (host-exec's inspector-worker.js) gets
+   * a host socket of its own on the net Worker, and the port is held for it as a listen of the process's (the net
+   * Worker's and the guest's), `inspector` in pod.net.on("listen") (pod.net.expose refuses it). It ends with the process,
+   * or its inspector-close.
+   */
+  async #inspectorOpen(rec: HostWorker, m: Extract<WorkerToPage, { type: "inspector-open" }>): Promise<ListenResult> {
+    const hostNet = this.#backend.hostNet;
+    if (!hostNet || !rec.netId) return { error: -ENOTSUP };
+    const io = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(inspectorWorkerUrl(this.#o.workerUrl!));
+    const netId = `${rec.netId}/inspector`;
+    const ch = new MessageChannel();
+    hostNet.open(netId, ch.port1);
+    const r = await this.#listen(rec, m, netId, { io, netId });
+    if ("error" in r || rec.dead) {
+      hostNet.close(netId);
+      io.terminate();
+      if (!("error" in r)) this.#unlisten(rec, r.req);
+      return "error" in r ? r : { error: -ENOTSUP };
+    }
+    const started = new Promise<void>((resolve, reject) => {
+      io.onmessage = ({ data }) => {
+        const d = data as { type: string; message?: string };
+        if (d.type === "started") resolve();
+        else if (d.type === "error") reject(new Error(d.message));
+      };
+      io.onerror = (e) => reject(new Error(e.message ?? "the inspector's io Worker did not start"));
+    });
+    io.postMessage({ type: "start", net: ch.port2, debuggee: m.channel, mailbox: m.mailbox, uuid: m.uuid, address: m.address, port: r.port, req: r.req, target: m.target, version: m.version }, [ch.port2, m.channel]);
+    try {
+      await started;
+    } catch (e) {
+      this.#unlisten(rec, r.req);
+      throw e;
+    }
+    return r;
   }
 
   /**
@@ -2233,9 +2340,9 @@ export class HostExecController implements HostExecSide {
     return out;
   }
 
-  #listenEntry(w: HostWorker, l: { port: number; address: string }): PodListen {
+  #listenEntry(w: HostWorker, l: { port: number; address: string; inspector?: unknown }): PodListen {
     const pid = w.pid ?? w.root?.pid ?? null, argv = (w.proc ?? w.root?.proc)?.argv;
-    return { port: l.port, address: l.address, runner: "host", pid, ...(argv?.length ? { command: argv.join(" ").slice(0, 512) } : {}) };
+    return { port: l.port, address: l.address, runner: "host", pid, ...(argv?.length ? { command: argv.join(" ").slice(0, 512) } : {}), ...(l.inspector ? { inspector: true } : {}) };
   }
 
   #listenChange(type: "listen" | "close", w: HostWorker, l: { port: number; address: string }): void {
@@ -2264,6 +2371,17 @@ export class HostExecController implements HostExecSide {
       const p = w.proc!, o = this.#o;
       const proc: ProcEntry = { pid: w.pid!, ppid: w.ppid ?? 1, uid: w.identity?.uid ?? o.uid ?? 0, gid: w.identity?.gid ?? o.gid ?? 0, argv: p.argv ?? [], env: p.env ?? {}, cwd: p.cwd ?? "/", ...(p.start !== undefined ? { start: p.start } : {}) };
       return { proc };
+    }
+    if (m.op === "fds") {
+      // What the controller knows of a process's fds (its /proc/<pid>/fd): its stdio as pipes, and its listening
+      // sockets (its threads' too) as /proc/net/tcp has them, socket:[inode] (VS Code maps a port to its process so).
+      if (!procs.some((w) => w.pid === m.pid)) return { fds: [] };
+      const fds = [0, 1, 2].map((fd) => ({ fd, target: `pipe:[${0x200000 + m.pid! * 4 + fd}]` }));
+      for (const w of this.#workers) {
+        if (w.dead || !w.listens || (w.pid ?? w.root?.pid) !== m.pid) continue;
+        for (const req of w.listens.keys()) fds.push({ fd: fds.length, target: `socket:[${0x100000 + req}]` });
+      }
+      return { fds };
     }
     const sockets = [];
     for (const w of this.#workers) {
@@ -2434,6 +2552,81 @@ export class HostExecController implements HostExecSide {
    * A process's Worker is gone: its listeners with it, the other ends of its connections are told (a guest program's
    * once what the process sent before has come).
    */
+  // ---- FIFOs (host-exec's src/fifo.js): an open meets the others' here, one pipe for a FIFO while any end is open ----
+  /** A FIFO's words (FIFO_WORDS) and its pipe's (pipe.js: [2] no writer, EOF; [3] no reader, EPIPE). */
+  #fifoWords(f: Fifo): [Int32Array, Int32Array] {
+    const at = f.slot * FIFO_SLOT;
+    return [new Int32Array(this.#fifoPool!, at, FIFO_WORDS), new Int32Array(this.#fifoPool!, at + FIFO_WORDS * 4, 4)];
+  }
+
+  /**
+   * An end of the FIFO key, as Linux's open(2) of one: the other side's opens it waits for (read-only: a writer's,
+   * write-only: a reader's; neither with O_NONBLOCK or read-write), ENXIO for write-only with O_NONBLOCK and no reader.
+   */
+  #fifoOpen(rec: HostWorker, m: { key: string; acc: 0 | 1 | 2; nonblock: boolean }): FifoResult {
+    if (!this.#fifoPool) return { errno: 95 }; // EOPNOTSUPP
+    const r = m.acc !== 1, w = m.acc !== 0;
+    let f = this.#fifos.get(m.key);
+    if (m.nonblock && m.acc === 1 && (!f || Atomics.load(this.#fifoWords(f)[0], 4) === 0)) return { errno: 6 }; // ENXIO
+    if (!f) {
+      const used = new Set([...this.#fifos.values()].map((x) => x.slot));
+      let slot = 0;
+      while (used.has(slot)) slot++;
+      if (slot >= FIFO_SLOTS) return { errno: 23 }; // ENFILE
+      f = { key: m.key, slot, ends: new Set() };
+      this.#fifos.set(m.key, f);
+      // (empty, no end yet: EOF for a reader, EPIPE for a writer)
+      new Uint8Array(this.#fifoPool, slot * FIFO_SLOT, FIFO_WORDS * 4 + 16).fill(0);
+      const [, p] = this.#fifoWords(f);
+      Atomics.store(p, 2, 1);
+      Atomics.store(p, 3, 1);
+    }
+    const [words, p] = this.#fifoWords(f);
+    const e: FifoEnd = { id: ++this.#fifoIds, fifo: f, rec: rec.root ?? rec, r, w };
+    f.ends.add(e);
+    this.#fifoEnds.set(e.id, e);
+    if (r) {
+      if (Atomics.add(words, 4, 1) === 0) Atomics.store(p, 3, 0);
+      Atomics.add(words, 2, 1);
+      Atomics.notify(words, 2);
+    }
+    if (w) {
+      if (Atomics.add(words, 5, 1) === 0) Atomics.store(p, 2, 0);
+      Atomics.add(words, 3, 1);
+      Atomics.notify(words, 3);
+    }
+    const wait = m.nonblock || m.acc === 2 ? null : m.acc === 0 ? (Atomics.load(words, 5) > 0 ? null : 3) : Atomics.load(words, 4) > 0 ? null : 2;
+    return { id: e.id, slot: f.slot, ...(wait !== null ? { wait, seen: Atomics.load(words, wait) } : {}) };
+  }
+
+  /**
+   * An end let go: closed (its process counted it out, fifo.js), or its process went (counted here: the last writer's
+   * is the readers' EOF, the last reader's EPIPE).
+   */
+  #fifoClose(id: number, count: boolean): void {
+    const e = this.#fifoEnds.get(id);
+    if (!e) return;
+    this.#fifoEnds.delete(id);
+    const f = e.fifo, [words, p] = this.#fifoWords(f);
+    f.ends.delete(e);
+    // (a lock it held when its process went)
+    for (const k of [0, 1]) if (Atomics.compareExchange(words, k, id, 0) === id) Atomics.notify(words, k);
+    if (!count) {
+      if (!f.ends.size) this.#fifos.delete(f.key);
+      return;
+    }
+    if (e.r && Atomics.sub(words, 4, 1) === 1) {
+      Atomics.store(p, 3, 1);
+      Atomics.notify(p, 1);
+    }
+    if (e.w && Atomics.sub(words, 5, 1) === 1) {
+      Atomics.store(p, 2, 1);
+      Atomics.notify(p, 0);
+    }
+    // (none open: what was in it is gone, as Linux's)
+    if (!f.ends.size) this.#fifos.delete(f.key);
+  }
+
   #unixGone(w: HostWorker): void {
     for (const [key, l] of this.#unixListeners) {
       if (l.rec !== w) continue;
@@ -2458,8 +2651,13 @@ export class HostExecController implements HostExecSide {
     if (!l) return;
     rec.listens!.delete(req);
     this.#listenChange("close", rec, l);
-    if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
+    const netId = l.inspector?.netId ?? rec.netId;
+    if (netId) this.#backend.hostNet?.unlisten?.(netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+    if (l.inspector) {
+      this.#backend.hostNet?.close(l.inspector.netId);
+      l.inspector.io.terminate();
+    }
   }
 
   /**
@@ -3068,6 +3266,15 @@ const inside = (path: string, dir: string) => path === dir || path.startsWith(di
 /** What host-exec's WASI runner gives a tool's program, by its abi (host-exec's spawn-route.js RUNNER_NEEDS). */
 const RUNNER_NEEDS: Record<string, Set<string>> = { wasip1: new Set(["stdin"]), "wasix-lite": new Set(["stdin", "spawn", "net", "threads"]) };
 
+/** host-exec's inspector-worker.js, next to its worker.js (workerUrl). */
+function inspectorWorkerUrl(workerUrl: string): string {
+  try {
+    return new URL("inspector-worker.js", new URL(workerUrl, globalThis.location?.href)).href;
+  } catch {
+    return workerUrl.replace(/[^/]*$/, "inspector-worker.js");
+  }
+}
+
 /** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
 function wasiWorkerUrl(workerUrl: string): string {
   try {
@@ -3404,7 +3611,7 @@ function ctlRoom(ctl: SharedArrayBuffer, bytes: number): boolean {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult | ProcResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult | ProcResult | FifoResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (!ctlRoom(ctl, 4 + json.length)) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);

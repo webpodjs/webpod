@@ -18,7 +18,7 @@ const js = (...actions) => ["-e", JSON.stringify(actions)];
 const ok = async () => null;
 const hostExec = { node: true, workerUrl: "mock", createWorker: hostNode, preflight: ok, pool: 0 };
 
-async function bootHostOnly(extra = {}) {
+async function bootHostOnly(extra = {}, netData = undefined) {
   const logs = [];
   const onLog = (_l, text) => logs.push(text);
   const pod = await Pod.boot({
@@ -26,7 +26,7 @@ async function bootHostOnly(extra = {}) {
     executionOrigin: false,
     engine: {
       fs: () => fsWorker("mock-fs-worker.mjs", { podId: "ho", imageUrl: null, workspace: { localPaths: [] } }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog }),
-      net: netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), onLog }),
+      net: netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", netData), onLog }),
       onLog,
     },
     hostExec,
@@ -44,7 +44,10 @@ test("guest: false: options a host-only pod has no use for are refused", async (
   await refused({ memory: "1GiB", cpus: 2 }, /memory, cpus not allowed/);
   await refused({ network: { lan: "l" } }, /network\.lan/);
   await refused({ backend: createMemoryBackend() }, /custom backend/);
-  await assert.rejects(Pod.boot({ guest: "no", backend: createMemoryBackend() }), /guest: true or false/);
+  await assert.rejects(Pod.boot({ guest: "no", backend: createMemoryBackend() }), /guest: true, false or "on-demand"/);
+  // "on-demand": a full pod's options, a host-only pod's needs until its guest
+  await assert.rejects(Pod.boot({ guest: "on-demand", executionOrigin: false, engine: { fs } }), (e) => e.code === "EINVAL" && /on-demand.*needs hostExec/.test(e.message));
+  await assert.rejects(Pod.boot({ guest: "on-demand", executionOrigin: false, hostExec, engine: { fs }, backend: createMemoryBackend() }), /custom backend/);
 });
 
 test("guest: false: no engine; host processes run; what needs the guest fails at once, saying why", async () => {
@@ -66,9 +69,13 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     pod.hostExec.on("needsguest", (e) => needs.push(e));
     assert.throws(() => pod.hostExec.on("nosuchevent", () => {}), (e) => e.code === "EINVAL");
     // Routed to the guest at its start: refused, with the reason.
-    await assert.rejects(pod.exec("node", ["--inspect", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --inspect needs the guest/.test(e.message));
+    await assert.rejects(pod.exec("node", ["--cpu-prof", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --cpu-prof needs the guest/.test(e.message));
     // (a pty is a host terminal: host-terminal.test.js)
     assert.equal((await pod.exec("node", js(["exit", 0]), { pty: true })).code, 0);
+    // The inspector's options run on the host (the host inspector), in a pod without a guest too.
+    const inspected = pod.spawn("node", ["--inspect=0", ...js(["exit", 0])]);
+    assert.equal(inspected.runner, "host");
+    await inspected.exit;
     // Any other program: the guest's.
     await assert.rejects(pod.exec("git", ["status"]), (e) => e.code === "UNSUPPORTED" && /^UNSUPPORTED: git needs the guest/.test(e.message));
     // A fallback while it runs: no rerun, exit 70.
@@ -77,7 +84,7 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.match(f.stderr, /an addon without a wasm build; this program needs regular node, in the guest, which this pod does not have/);
     // Each told to needsguest listeners: the page's starts (pid null), the host process that needed regular node.
     assert.deepEqual(needs.slice(0, 3), [
-      { pid: null, argv: ["node", "--inspect", "x.js"], reason: "node option --inspect" },
+      { pid: null, argv: ["node", "--cpu-prof", "x.js"], reason: "node option --cpu-prof" },
       { pid: null, argv: ["git", "status"], reason: "not a host program" },
       { pid: needs[2]?.pid, argv: needs[2]?.argv, reason: "an addon without a wasm build" },
     ]);
@@ -91,6 +98,19 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.throws(() => (pod.hostExec.enabled = false), /host-only pod/);
     // Listening ports: the host processes' only, no guest to watch.
     assert.deepEqual(await pod.net.listening(), []);
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("guest: false: host processes trust the net Worker's CA (a wasm program's TLS through its interception)", async () => {
+  const pem = "-----BEGIN CERTIFICATE-----\nPOD\n-----END CERTIFICATE-----\n";
+  const { pod } = await bootHostOnly({}, { pem });
+  try {
+    const roots = JSON.parse((await pod.exec("node", js(["rootFiles"]))).stdout);
+    assert.deepEqual(roots.files, [["/etc/webpod/pod-ca.pem", "100644", pem, true]]);
+    assert.equal(roots.SSL_CERT_FILE, "/etc/webpod/pod-ca.pem");
+    assert.equal(roots.CURL_CA_BUNDLE, "/etc/webpod/pod-ca.pem");
   } finally {
     await pod.dispose();
   }

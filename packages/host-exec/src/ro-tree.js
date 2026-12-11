@@ -85,6 +85,7 @@ export function roTree(buf, { execPath, onWrite }) {
       return fd;
     },
     close: (fd) => void fds.delete(fd),
+    pathOf: (fd) => fds.get(fd)?.path ?? null,
     read: (fd, buf, off, len, pos) => {
       const h = fds.get(fd);
       if (dirs.has(h.path)) E("EISDIR", -21);

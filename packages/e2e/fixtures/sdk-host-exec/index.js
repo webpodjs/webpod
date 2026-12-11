@@ -142,7 +142,7 @@ async function main() {
     warm.push(await timeOne(pod));
   }
   const npm = await pod.exec("npm", ["--version"]);
-  const routed = pod.spawn("node", ["--inspect", "-e", "0"]).runner;
+  const routed = pod.spawn("node", ["--cpu-prof", "-e", "0"]).runner;
   await pod.dispose();
   const coldPod = await boot(server, { pool: 0 });
   const cold = [];
