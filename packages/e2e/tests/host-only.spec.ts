@@ -27,6 +27,7 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
     { host: true, argv: ['git', 'status'], reason: 'not found on the host' },
     { host: false, argv: ['git', 'status'], reason: 'not a host program' },
   ]);
+  expect(r.childOption).toEqual({ code: 0, stdout: 'ENOENT\nENOENT\nalive\n', stderr: '', needs: ['node option --cpu-prof', 'node option --cpu-prof'] });
   expect(r.tool).toEqual({ runner: 'host', stdout: 'a|b c\n', code: 0 });
   expect(r.toolPwd).toBe('/tmp\n');
   expect(r.toolEnv).toBe('/workspace\n');
