@@ -3,6 +3,7 @@
 // forwards over the frame's control port. One frame per executionOrigin URL, shared by the pods
 // booted with it, removed with the last one.
 import { WebPodError } from "../errors.js";
+import { notIsolated } from "../isolation.js";
 import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, DirEntry, FsEvent, FsWatcher, PodBackend, PodConfig, PodFs, PodListen, PodListenChange, PodListens, Stat } from "../types.js";
 import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
@@ -367,6 +368,8 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   const url = options.executionOrigin;
   const { spec, callbacks } = splitBootOptions(options, new URL(url, location.href).origin);
   const frame = await attachFrame(url);
+  // Every pod of an execution origin needs SharedArrayBuffer there (its engine or its host processes).
+  if (!frame.crossOriginIsolated) throw notIsolated(url);
   if (options.guest === "on-demand" && !frame.features.has(ATTACH_GUEST)) {
     throw new WebPodError("UNSUPPORTED", `guest "on-demand": the execution origin ${url} is of an SDK before 0.6, which cannot attach a guest later`);
   }

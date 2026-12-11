@@ -1,5 +1,6 @@
 import { withAsyncIterator } from "./streams.js";
 import { WebPodError } from "./errors.js";
+import { notIsolated } from "./isolation.js";
 import { excluder } from "./fs/glob.js";
 import { ProcessOutput } from "./output.js";
 import type {
@@ -205,7 +206,7 @@ function checkHostOnly(options: BootOptions): void {
 function resolveConfig(options: BootOptions): PodConfig {
   const isolated = globalThis.crossOriginIsolated === true;
   if (options.isolation === "require" && !isolated) {
-    throw new WebPodError("UNSUPPORTED", "cross-origin isolation required (serve COOP/COEP or use ensureCrossOriginIsolation)");
+    throw notIsolated();
   }
   const mode: IsolationMode = isolated ? "iso" : "noiso";
   const cpus = options.cpus ?? 1;
@@ -612,6 +613,8 @@ export class Pod {
     try {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
       else if (options.engine) {
+        // Before any download: the engine, the FS Worker's rings and host processes need SharedArrayBuffer.
+        if (typeof SharedArrayBuffer !== "function") throw notIsolated();
         // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
         // (an on-demand pod's FS Worker opens the image's volumes at its attach)
         const fsInit = { ...(ephemeral ? { ephemeral } : {}), ...(options.guest === "on-demand" ? { volumes: "later" } : {}) };

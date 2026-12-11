@@ -43,7 +43,7 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [间接块请求](design/blk-indirect.md)
 - [内存与启动快照](design/snapshot.md)
 - [纯宿主 pod：没有客户机的宿主进程](design/host-only.md)
-- [noiso：没有 SharedArrayBuffer 的 pod（草稿）](design/noiso.md)
+- [noiso：没有 SharedArrayBuffer 的 pod（第 0 阶段；其余搁置）](design/noiso.md)
 - [纯宿主 pod 的宿主终端与宿主 shell](design/host-terminal.md)
 - [工具存储：wpm 的包在每个源只存一份](design/tool-store.md)
 - [L4 中继协议](design/relay-protocol.md)
