@@ -989,7 +989,11 @@ impl P9Server {
             }
             TFSYNC => {
                 let (ino, _) = self.node(need(d.u32())?)?;
-                ws.fsync(ino).await?;
+                if need(d.u32())? & FSYNC_SYNCFS != 0 {
+                    ws.sync().await?;
+                } else {
+                    ws.fsync(ino).await?;
+                }
             }
             TLOCK => {
                 self.node(need(d.u32())?)?;

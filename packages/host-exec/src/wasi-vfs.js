@@ -21,6 +21,7 @@ export function wasiFs(vfs) {
     write: (h, buf, pos) => vfs.write(h, buf, 0, buf.length, pos),
     ftruncate: (h, n) => vfs.ftruncate(h, Number(n)),
     fsync: (h) => vfs.fsync(h),
+    fsyncDir: (p) => { const h = vfs.open(p, O.RDONLY, 0); try { vfs.fsync(h); } finally { vfs.close(h); } },
     close: (h) => vfs.close(h),
     readdir: (p) => vfs.readdir(p).map(([name, type]) => ({ name, type: type === "dir" || type === "file" || type === "symlink" ? type : "unknown" })),
     mkdir: (p, m) => vfs.mkdir(p, m ?? 0o777),
