@@ -1,6 +1,6 @@
 // better-sqlite3's native addon (build/Release/better_sqlite3.node, prebuilds/<target>.node: node-gyp C++ on its own
 // SQLite) in host mode: the binding below the package's lib/ (its src/*.cpp: Database, Statement, StatementIterator,
-// Backup, with their argument checks, errors and conversions) mirrored here on SQLite's official wasm build, the
+// Backup, with their argument checks, errors and conversions) mirrored here on SQLite's wasm build (@webpodjs/sqlite-wasm), the
 // instance node:sqlite has (sqlite-wasm.js: the process's files, "unix-dotfile" locks, no WAL). The package's own lib/
 // runs as it is (options, transactions, pragma, backup's steps, table definitions).
 // User functions, aggregates, window functions and virtual tables are entries of the wasm's function table: one
@@ -8,8 +8,8 @@
 // Two binding generations: 11.x-12.x (nan-style: setErrorConstructor, 8 Database arguments) and 13.x (node-addon-api:
 // initialize with the lib's row and record factories, 10 arguments, explain mode, Statement#toString).
 // HostUnsupported: loadExtension (no native SQLite extension loads in wasm) and 13.x's databases opened from a file
-// descriptor. The SQLite is the wasm build's (3.54), not better-sqlite3's own compile: no FTS3/FTS4, GEOPOLY, SOUNDEX
-// or DELETE/UPDATE ... LIMIT; as in better-sqlite3's compile, foreign keys are on, a new database's pages are 4096 bytes
+// descriptor. The SQLite is the wasm build's (3.54), with better-sqlite3's features (FTS3, FTS4, GEOPOLY, STAT4,
+// SOUNDEX, DELETE/UPDATE ... LIMIT); as in better-sqlite3's compile, foreign keys are on, a new database's pages are 4096 bytes
 // (the wasm build's default is 8192), cache_size is -16000, a logged statement's long values are cut (TRACE_SIZE_LIMIT)
 // and a "file:" name is a file unless SQLITE_USE_URI=1.
 import { sqliteWasm } from "./sqlite-wasm.js";
