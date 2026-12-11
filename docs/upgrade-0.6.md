@@ -11,6 +11,24 @@ This page covers what an app built on 0.5.x needs to change, or should know, whe
 - **An execution origin from before 0.6** refuses `guest: "on-demand"` before booting (`UNSUPPORTED`: its frame lists no `attachGuest` in its features), and answers `Pod.listSharedStorage` and `Pod.deleteSharedStorage` with `UNSUPPORTED`.
 - **webpodexec.top serves the 0.5 and 0.6 lines only**: 0.6.0 drops 0.4.x ([webpod-exec's README](https://github.com/webpodjs/webpod-exec#versions-served), "Versions served"). An app on SDK 0.4.x whose pods use the default execution origin (`hostExec.node` and no `executionOrigin`) stops booting there (`ENGINE_UNAVAILABLE`): upgrade it, give it an execution origin of its own, or set `executionOrigin: false`.
 
+## Without cross-origin isolation
+
+- **`NOT_ISOLATED` replaces `UNSUPPORTED`** for a pod that needs cross-origin isolation where there is none: `Pod.boot` of an engine or host-only pod in a page without `SharedArrayBuffer`, a pod in an execution origin whose frame is not isolated, and `isolation: "require"`. It comes at once, before anything is downloaded; a pod in a non-isolated execution origin used to fail later, in the frame. Code that matched `UNSUPPORTED` for this matches `NOT_ISOLATED` now. The message says what would isolate the page in this browser: COOP and COEP (or `ensureCrossOriginIsolation()`) for a top-level page, `Document-Isolation-Policy` in Chromium for a page in a frame, or a window of its own.
+- **`isolationStatus()`** says it before booting: `{ isolated, engine, version, embedded, frameIsolation, reason }`, `reason` being that message (null when isolated). **`openIsolated(url?)`**, called from a click, opens the app in a window of its own, for an app embedded in a page that is not isolated, where Firefox and Safari cannot isolate it whatever it sends; it returns false when the browser blocked the window. That window's storage is not the frame's (browsers partition a frame's by the top-level site), so a pod there does not see the frame's files ([Deploying](deploy.md), "Without cross-origin isolation").
+
+```js
+import { Pod, isolationStatus, openIsolated } from "@webpodjs/sdk";
+
+const s = isolationStatus();
+if (!s.isolated && s.embedded) offerButton("Open in a new window", () => openIsolated());
+try {
+  await Pod.boot(options);
+} catch (e) {
+  if (e.code === "NOT_ISOLATED") explain(e.message);
+  else throw e;
+}
+```
+
 ## Images
 
 - **The images are rebuilt with 0.6's engine**, and their boot snapshots made again with 0.6's `webpod-build`: a snapshot is bound to the engine's build, and one of 0.5's boots cold on 0.6's engine. 0.6's images have them.

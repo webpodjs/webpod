@@ -11,6 +11,24 @@
 - **0.6 之前的执行源**会在启动前拒绝 `guest: "on-demand"`（`UNSUPPORTED`：它的 frame 在 features 中没有 `attachGuest`），并对 `Pod.listSharedStorage` 和 `Pod.deleteSharedStorage` 回答 `UNSUPPORTED`。
 - **webpodexec.top 只提供 0.5 和 0.6 两条版本线**：0.6.0 去掉了 0.4.x（[webpod-exec 的 README](https://github.com/webpodjs/webpod-exec#versions-served)，“Versions served”）。使用 SDK 0.4.x、且 Pod 使用默认执行源（`hostExec.node` 且没有 `executionOrigin`）的应用会在那里无法启动（`ENGINE_UNAVAILABLE`）：请升级它、给它一个自己的执行源，或者设置 `executionOrigin: false`。
 
+## 没有跨源隔离时
+
+- **`NOT_ISOLATED` 取代 `UNSUPPORTED`**，用于需要跨源隔离而没有隔离的 pod：在没有 `SharedArrayBuffer` 的页面中 `Pod.boot` 引擎 pod 或纯宿主 pod、在 iframe 未被隔离的执行源中启动 pod，以及 `isolation: "require"`。它立即报告，在下载任何内容之前；未隔离执行源中的 pod 以前要到 iframe 中才失败。为此匹配 `UNSUPPORTED` 的代码现在应匹配 `NOT_ISOLATED`。消息会说明在当前浏览器中怎样能让页面隔离：顶层页面用 COOP 和 COEP（或 `ensureCrossOriginIsolation()`），iframe 中的页面在 Chromium 中用 `Document-Isolation-Policy`，或者打开独立窗口。
+- **`isolationStatus()`** 在启动前就能给出这些信息：`{ isolated, engine, version, embedded, frameIsolation, reason }`，其中 `reason` 就是那条消息（已隔离时为 null）。**`openIsolated(url?)`** 需在点击时调用，它在独立窗口中打开应用，适用于嵌入在未隔离页面中的应用：在那里，无论应用发送什么，Firefox 和 Safari 都无法隔离它；浏览器拦截了窗口时返回 false。该窗口的存储与 iframe 的不同（浏览器按顶层站点划分 iframe 的存储），因此那里的 pod 看不到 iframe 中的文件（[部署](deploy.zh-CN.md)“没有跨源隔离时”）。
+
+```js
+import { Pod, isolationStatus, openIsolated } from "@webpodjs/sdk";
+
+const s = isolationStatus();
+if (!s.isolated && s.embedded) offerButton("在新窗口中打开", () => openIsolated());
+try {
+  await Pod.boot(options);
+} catch (e) {
+  if (e.code === "NOT_ISOLATED") explain(e.message);
+  else throw e;
+}
+```
+
 ## 镜像
 
 - **镜像用 0.6 的引擎重新构建**，启动快照用 0.6 的 `webpod-build` 重新制作：快照绑定到引擎的构建，0.5 的快照在 0.6 的引擎上会冷启动。0.6 的镜像已带有新快照。
