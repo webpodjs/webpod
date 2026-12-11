@@ -34,7 +34,8 @@ const changed = async (i, index) => {
 /**
  * @param o.vfs the process side's VFS (MountVfs), o.post its messages to the controller, o.ctlCall its synchronous ones,
  *   o.sink the owner's (its output), o.raise(sig) a signal to the thread, o.answer(id, reply) a call's answer,
- *   o.newPid(), o.pid, o.env, o.stdin (the process's stdin pipe), o.guest (the fallback tables' patterns), o.execPath,
+ *   o.newPid(), o.pid, o.env, o.stdin (the process's stdin pipe), o.guest (the fallback tables' patterns), o.noGuest (a
+ *   pod without a guest: its shell is the host shell, spawn-route.js), o.execPath,
  * o.onEvent() after what a child did here (its output into a pipe, its end: waits look again),
  * o.stopped(pid) -> a promise of a killed wasm child's Workers no longer running it (proc-lock.js), o.stdinDemand
  * (the process's stdin comes on demand: a child that inherits it asks for it too, its stdin-want to the owner)
@@ -202,7 +203,7 @@ export function wasixProcess(o) {
     const file = x.search || x.file.includes("/") ? x.file : "./" + x.file;
     const env = x.env ?? o.env ?? {}, routeEnv = x.search ? { ...env, PATH: x.path } : env;
     let r;
-    try { r = route({ file, args: x.args, env: routeEnv, cwd: x.cwd }, { fs: routeFs, execPath: o.execPath, wasm: { has: () => false }, wasi: true, listed, shell: !x.fds?.length }); }
+    try { r = route({ file, args: x.args, env: routeEnv, cwd: x.cwd }, { fs: routeFs, execPath: o.execPath, wasm: { has: () => false }, wasi: true, listed, shell: !x.fds?.length, noGuest: o.noGuest }); }
     catch (e) { return { errno: ERRNO_OF[e?.code] ?? E.IO }; }
     // (and a guest child the route did not look for, sh -c's shell as named: of a path neither the host nor the guest
     // has, ENOENT, as execve's; CPython's subprocess tries PATH's directories in turn)

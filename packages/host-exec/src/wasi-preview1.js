@@ -53,7 +53,8 @@ function join(dir, p) {
  * @param {Record<string,string>} o.env
  * @param {string} o.cwd guest cwd (absolute)
  * @param {object} o.fs sync backend: stat, open, fstat, read, write, ftruncate, fsync, close, readdir,
- *   mkdir, rmdir, unlink, rename, symlink, readlink, link, utimes, futimes. Errors carry .code (ENOENT ...).
+ *   mkdir, rmdir, unlink, rename, symlink, readlink, link, utimes, futimes; optional fsyncDir(path), a directory's
+ *   fsync. Errors carry .code (ENOENT ...).
  * @param {object} o.stdio { read(u8, nonblock) -> n (0 at EOF, -1 would block), wait(ms) -> stdin readable,
  *   write(fd, u8), tty: [fds 0-2 are terminals], pipe: the file type of the others, or one for each, fstat(fd): the stat
  *   of one that is a file (as o.fs.fstat's; null: none) }. wait is optional (stdin then always counts as readable); pipe
@@ -311,8 +312,10 @@ export function createWasi(o) {
     fd_advise: () => {}, fd_allocate: () => E.NOTSUP,
     // A preopen stays (wasi-libc resolves paths through it); fds 0 to 2 close as any other.
     fd_close: wrap((fd) => { const e = fds.get(fd); if (!e) return E.BADF; if (!e.pre) drop(fd); }),
-    fd_datasync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
-    fd_sync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
+    // A directory's too (its entries made durable: a file renamed into place, then its directory synced), where the
+    // backend has fsyncDir.
+    fd_datasync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); else if (f?.kind === "dir") o.fs.fsyncDir?.(f.path); }),
+    fd_sync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); else if (f?.kind === "dir") o.fs.fsyncDir?.(f.path); }),
     fd_fdstat_get: wrap((fd, p) => {
       const f = get(fd); if (!f) return E.BADF;
       const d = dv();

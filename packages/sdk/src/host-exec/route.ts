@@ -187,7 +187,8 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   const guest = (reason: string): TopRoute => ({ runner: "guest", reason });
   const mode = req.env?.WEBPOD_NODE;
   if (mode === "guest") return guest("WEBPOD_NODE=guest");
-  if (req.pty) return guest("pty");
+  // (a host-only pod's terminals are the host's: docs/design/host-terminal.md)
+  if (req.pty && !ctx.noGuest) return guest("pty");
   if (req.user !== undefined) return guest("user");
   const cwd = req.cwd ?? ctx.workspace;
   if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return guest(`cwd outside ${ctx.workspace}`);
@@ -202,26 +203,26 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
 }
 
 /**
- * What a host-only pod's host processes evaluate for `sh -c` (host-exec's host-sh.js, SHELL_EVAL there): the runner's
- * source its Worker has. The script is its last argument.
+ * What a host-only pod's host processes evaluate for `sh` (host-exec's wsh.js, WSH_EVAL there): the host shell's source
+ * its Worker has. sh's arguments come after `--`.
  */
-export const SHELL_RUNNER_EVAL = 'eval(globalThis[Symbol.for("webpod.host")].shell)';
+export const WSH_EVAL = 'eval(globalThis[Symbol.for("webpod.host")].wsh)';
 
-const SHELLS = new Set(["sh", "/bin/sh", "/usr/bin/sh", "ash", "/bin/ash"]);
+const SHELLS = new Set(["sh", "/bin/sh", "/usr/bin/sh", "ash", "/bin/ash", "bash", "/bin/bash", "/usr/bin/bash", "dash", "/bin/dash"]);
 
 /**
- * `sh -c <script>` in a host-only pod (no guest's sh): the host shell's runner, a host node process, whose commands
- * that are no host programs are not found (127) and which says so of a script outside its subset; null when it is not
- * `sh -c`; a reason when it cannot run on the host at all (a pty, a user, a cwd outside the mounts).
+ * `sh` in a host-only pod (no guest's sh): the host shell (docs/design/host-terminal.md, section 4), a host node
+ * process, with sh's arguments (`-c`, a script, none: interactive on a terminal, `pty`), whose commands that are no host
+ * programs are not found (127); null when it is no shell; a reason when it cannot run on the host at all (a user, a cwd
+ * outside the mounts).
  */
 export function hostShellRoute(req: BackendSpawnRequest, ctx: Omit<RouteContext, "commands">): { argv: string[]; cwd: string; env: Record<string, string> } | { reason: string } | null {
-  if (!SHELLS.has(req.command) || req.args[0] !== "-c" || req.args.length < 2) return null;
-  if (req.pty) return { reason: "a pty" };
+  if (!SHELLS.has(req.command)) return null;
   if (req.user !== undefined) return { reason: "a user" };
   const cwd = req.cwd ?? ctx.workspace;
   if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return { reason: `a cwd outside ${ctx.workspace}` };
-  // node's own variables are not the runner's: its commands get them back (host-sh.js).
+  // node's own variables are not the shell's: its commands get them back (wsh.js).
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(req.env ?? {})) env[k.startsWith("NODE_") ? `WEBPOD_SH_${k}` : k] = v;
-  return { argv: [ctx.execPath, "-e", SHELL_RUNNER_EVAL, "--", req.args[1]!], cwd, env };
+  return { argv: [ctx.execPath, "-e", WSH_EVAL, "--", ...req.args], cwd, env };
 }

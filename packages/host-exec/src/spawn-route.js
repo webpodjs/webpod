@@ -20,6 +20,7 @@
 //   listed: (script) -> reason | null: a node script of the fallback tables ({ "guest": [pattern] }, listedIn) runs in
 //         the guest, as the shim does for the processes the guest starts (docs/design/agent-protocol.md "Host mode")
 import { SHELL_EVAL, shellCommands, shellPlan } from "./host-sh.js";
+import { WSH_EVAL } from "./wsh.js";
 import { dropEnv, execSubstitute } from "./substitutes.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";
 
@@ -31,7 +32,7 @@ export const WASI_TABLE = [
 ];
 
 export const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
-const SHELLS = new Set(["sh", "bash", "dash"]);
+const SHELLS = new Set(["sh", "bash", "dash", "ash"]);
 // The node options host mode runs with, the shim's (crates/webpod-agent/src/shim.rs plan(), and the SDK's route.ts for
 // pod.spawn): an allowlist. Any other option (--inspect, -i, --check, ...) runs the process in the
 // guest, correct if slower, instead of being ignored on the host. With a value (`--opt v` or `--opt=v`), without, or
@@ -217,6 +218,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
     // (a builtin as well: echo, cd, ...)
     return hostShell(file, args[2], env, cwd, o, depth) ?? guest(r ? r.reason : "shell script");
   }
+  // A pod without a guest: any other sh is the host shell (a script, sh -s, an interactive one).
+  if (noGuest && shell && SHELLS.has(base(file))) return wshRoute(execPath, args.slice(1), env, "sh on the host");
   const path = which(file, env, cwd, fs);
   if (!path) return guest("not found on the host");
   const real = fs.realpath(path) ?? path;
@@ -242,6 +245,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
       const r = route({ file: words[0], args: [...words, ...args.slice(1)], env, cwd }, { fs, execPath, wasm, wasi, substitute, listed, shell }, depth + 1);
       return r.kind === "guest" ? guest(r.reason) : { ...r, via: "exec wrapper" };
     }
+    if (noGuest && shell && SHELLS.has(base(sb[0]))) return wshRoute(execPath, [...sb.slice(1), path, ...args.slice(1)], env, "a shell script on the host");
+    if (noGuest && shell && base(sb[0]) === "env" && SHELLS.has(base(sb[1] ?? ""))) return wshRoute(execPath, [...sb.slice(2), path, ...args.slice(1)], env, "a shell script on the host");
     if (base(sb[0]) !== "node") return guest("interpreter " + sb[0]);
     const n = node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
     // A tool launcher's program, where node would run the launcher on the host (not WEBPOD_NODE=guest, a fallback
@@ -286,10 +291,12 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
 // sh, which starts those there, costs less then (a guest process for each from the host, against one for the script
 // and a round trip to the host for each node command); an estimate, with this environment and directory (not what the
 // script's export or cd make of them: each command is routed as it runs). Not with WEBPOD_HOST_SH=0 or WEBPOD_NODE=guest
-// in its environment. In a pod without a guest (noGuest) always the runner, whose commands that are no host programs
-// are not found there. The runner's argv is the script (its source is its Worker's, host-sh.js's SHELL_EVAL), its
+// in its environment. In a pod without a guest (noGuest) always the host shell (wsh.js), whose commands that are no
+// host programs are not found there. The runner's argv is the script (its source is its Worker's, host-sh.js's SHELL_EVAL), its
 // environment the script's but for node's own variables, NODE_<x> as WEBPOD_SH_NODE_<x> (its commands get them back).
 function hostShell(file, script, env, cwd, o, depth) {
+  // (no guest: the host shell, whose language is all of sh's)
+  if (o.noGuest && o.shell) return wshRoute(o.execPath, ["-c", script], env, "sh -c on the host");
   if (!o.shell || base(file) !== "sh" || env.WEBPOD_HOST_SH === "0" || env.WEBPOD_NODE === "guest") return null;
   const plan = shellPlan(script, env, cwd);
   if (!plan) return null;
@@ -300,6 +307,14 @@ function hostShell(file, script, env, cwd, o, depth) {
   const own = {};
   for (const [k, v] of Object.entries(env)) own[k.startsWith("NODE_") ? "WEBPOD_SH_" + k : k] = v;
   return { kind: "node", file: o.execPath, argv: [o.execPath, "-e", SHELL_EVAL, "--", script], env: own, via: "sh -c on the host" };
+}
+
+// The host shell (wsh.js) with sh's arguments: a host node process, node's own variables WEBPOD_SH_NODE_<x> for it (its
+// commands get them back).
+function wshRoute(execPath, shArgs, env, via) {
+  const own = {};
+  for (const [k, v] of Object.entries(env)) own[k.startsWith("NODE_") ? "WEBPOD_SH_" + k : k] = v;
+  return { kind: "node", file: execPath, argv: [execPath, "-e", WSH_EVAL, "--", ...shArgs], env: own, via };
 }
 
 // npm's default install script of a node-gyp package (@npmcli/run-script: a binding.gyp, no install or preinstall

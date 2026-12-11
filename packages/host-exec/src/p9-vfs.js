@@ -5,6 +5,9 @@
 // Paths are resolved here, component by component as the kernel's v9fs does: one Twalk for the
 // whole path, and on a symlink (qid type QTSYMLINK) a Treadlink and a restart. A target leaving
 // this mount (absolute, or ".." above its root) is handed back to the mount table as P9Escape.
+
+// Tfsync's datasync word with this bit: a sync of the server's whole store (webpod-fs p9::wire::FSYNC_SYNCFS).
+const FSYNC_SYNCFS = 0x2;
 const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, MKNOD: 18, RENAME: 20, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
 const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR = 24;
 // Prefetched stats: the first batch, the most in one (a directory of node_modules/.pnpm may have tens of thousands
@@ -1600,6 +1603,12 @@ export class P9Vfs {
     this.touched(path);
   }
   fsync(fd) { const f = this.fd(fd); this.rpc(new Enc(T.FSYNC).u32(f.fid).u32(0).done()); if (f.err) throw f.err; }
+  /**
+   * syncfs(2) of this mount: the server makes its whole store durable, as for the guest's sync (a Tfsync on the root
+   * with FSYNC_SYNCFS in its datasync word: docs/design/workspace-fs.md). The writes posted before it go first (the
+   * server answers in order). A server that does not know the bit fsyncs the root directory.
+   */
+  syncfs() { this.rpc(new Enc(T.FSYNC).u32(this.root).u32(FSYNC_SYNCFS).done()); }
   copyFile(from, to, mode) {
     const src = this.open(from, 0);
     try {
@@ -1774,6 +1783,14 @@ export class MountVfs {
   futimes(fd, a, m) { const f = this.fd(fd); return f.v.futimes(f.inner, a, m); }
   ftruncate(fd, l) { const f = this.fd(fd); return f.v.ftruncate(f.inner, l); }
   fsync(fd) { const f = this.fd(fd); return f.v.fsync(f.inner); }
+  /** syncfs(2) of the mount p is on (its realpath's): a 9P mount's store made durable (P9Vfs.syncfs); the others hold nothing to sync. */
+  syncfs(p) { p = this.realpath(p); const v = this.find(p).vfs; v.syncfs?.(); }
+  /** sync(2): every 9P mount's store made durable, each tried; the first error is thrown once all were. */
+  sync() {
+    let err = null;
+    for (const m of this.mounts) { try { m.vfs.syncfs?.(); } catch (e) { err ??= e; } }
+    if (err) throw err;
+  }
   readdir(p) { const t = trail(clean(p)); if (t) { this.dirOf(t); p = t.base; } return this.on(p, (v, p) => this.withMounts(p, v.readdir(p))); }
   // A listing of p with the mount points directly below it ("/" was the read-only tree's usr alone, and a program
   // that walks the root, php-wasm's, found no workspace, tmp or dev).
