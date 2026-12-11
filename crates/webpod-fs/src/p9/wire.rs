@@ -17,6 +17,9 @@ pub const TXATTRWALK: u8 = 30;
 pub const TXATTRCREATE: u8 = 32;
 pub const TREADDIR: u8 = 40;
 pub const TFSYNC: u8 = 50;
+/// `Tfsync`'s datasync word with this bit: a sync of the whole store, the guest's `sync(2)` or
+/// `syncfs(2)` (its kernel's v9fs `sync_fs`; Linux sends 0 or 1 there). On any fid of the session.
+pub const FSYNC_SYNCFS: u32 = 0x2;
 pub const TLOCK: u8 = 52;
 pub const TGETLOCK: u8 = 54;
 pub const TLINK: u8 = 70;

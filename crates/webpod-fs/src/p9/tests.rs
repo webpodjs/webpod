@@ -493,6 +493,75 @@ fn unlinked_open_file_stays_readable() {
     assert!(c.ws.content_mut().objects.is_empty());
 }
 
+/// The store as a crash leaves it: what its log had flushed.
+fn crashed(c: &mut Client) -> Ws {
+    let logs = std::mem::take(c.ws.log_files_mut()).map(|f| MemoryLogFile {
+        data: f.durable.clone(),
+        durable: f.durable,
+    });
+    let content = std::mem::take(c.ws.content_mut());
+    block_on(Workspace::open(content, logs, WorkspaceOptions::default())).unwrap()
+}
+
+fn contents(ws: &mut Ws, path: &[u8]) -> Option<Vec<u8>> {
+    let ino = ws.resolve(path, false).ok()?;
+    let mut buf = vec![0; ws.getattr(ino).unwrap().size as usize];
+    let n = block_on(ws.read(ino, 0, &mut buf)).unwrap();
+    buf.truncate(n);
+    Some(buf)
+}
+
+/// New files not logged yet: one in the root, closed; two in a directory, one closed and one still
+/// open (fid 3).
+fn new_files(c: &mut Client) {
+    mkdir(c, b"d");
+    c.create(0, 1, b"top", b"top");
+    c.clunk(1);
+    c.walk(0, 2, &[b"d"]).ok(TWALK);
+    c.create(2, 3, b"open", b"open");
+    c.create(2, 4, b"closed", b"closed");
+    c.clunk(4);
+}
+
+/// A `Tfsync` with `FSYNC_SYNCFS` in its datasync word (the guest's `sync(2)`, `syncfs(2)`) makes
+/// the whole store durable, the files still open too; without it, the root's fid is a directory's
+/// `fsync` (what a server that does not know the bit does), which makes the root's own entries
+/// durable and nothing below.
+#[test]
+fn syncfs_makes_the_whole_store_durable() {
+    let mut c = Client::new();
+    new_files(&mut c);
+    c.call(TFSYNC, &body![u32b(0), u32b(0)]).ok(TFSYNC);
+    let mut ws = crashed(&mut c);
+    assert_eq!(
+        contents(&mut ws, b"/workspace/top").as_deref(),
+        Some(&b"top"[..])
+    );
+    assert_eq!(contents(&mut ws, b"/workspace/d/closed"), None);
+    assert_eq!(contents(&mut ws, b"/workspace/d/open"), None);
+
+    let mut c = Client::new();
+    new_files(&mut c);
+    c.call(TFSYNC, &body![u32b(0), u32b(FSYNC_SYNCFS)])
+        .ok(TFSYNC);
+    // The open file's later writes are its own (not durable before its fsync or the next sync).
+    c.call(TWRITE, &body![u32b(3), u64b(4), u32b(1), b"!"])
+        .ok(TWRITE);
+    let mut ws = crashed(&mut c);
+    assert_eq!(
+        contents(&mut ws, b"/workspace/top").as_deref(),
+        Some(&b"top"[..])
+    );
+    assert_eq!(
+        contents(&mut ws, b"/workspace/d/closed").as_deref(),
+        Some(&b"closed"[..])
+    );
+    assert_eq!(
+        contents(&mut ws, b"/workspace/d/open").as_deref(),
+        Some(&b"open"[..])
+    );
+}
+
 /// A memory snapshot: the workspace dump and the 9P session, restored together, and the guest
 /// goes on with the fids it had.
 #[test]
