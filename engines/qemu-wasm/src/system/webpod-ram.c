@@ -29,7 +29,12 @@ WebpodLazyRam *webpod_lazy_ram;
 static uintptr_t lazy_base;
 static size_t lazy_size;
 
-#define LAZY_CHUNK_SHIFT 18
+/*
+ * 64 KiB chunks (engine-manifest.json's lazyRamChunk: a boot snapshot's RAM manifest has chunks of this size, for the
+ * host to restore it lazily). Each chunk the guest touches brings what is around it: node-fast's pre-root resume
+ * touches 8.4 MB of its RAM pack in 64 KiB chunks, 15.8 MB in 256 KiB ones.
+ */
+#define LAZY_CHUNK_SHIFT 16
 /* A wait re-posts its demand this often, and gives up after LAZY_GIVE_UP_US. */
 #define LAZY_REPOST_US (1000 * 1000)
 #define LAZY_GIVE_UP_US (30 * 1000 * 1000)

@@ -147,8 +147,37 @@ impl BlobStore for OpfsBlobStore {
         };
         // An empty file is a write cut short (the page closed between creating it and writing):
         // not there, so an import downloads it again. Blobs are never empty.
-        let f = await_promise(fh.get_file()).await?;
-        Ok(get(&f, "size")?.as_f64().unwrap_or(0.0) > 0.0)
+        nonempty(&fh).await
+    }
+
+    /// The lookups at once, each directory looked up once (a pod's own `chunks/`, absent in a pod of 0.3 on).
+    async fn contains_many(&mut self, keys: &[String]) -> Result<Vec<bool>> {
+        let split_keys = keys.iter().map(|k| split(k)).collect::<Result<Vec<_>>>()?;
+        let parents: Vec<&[&str]> = split_keys
+            .iter()
+            .map(|(p, _)| &p[..])
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let found = join_all(parents.iter().map(|p| self.dir(p, false)).collect()).await;
+        let mut dirs = std::collections::BTreeMap::new();
+        for (p, d) in parents.into_iter().zip(found) {
+            dirs.insert(p, d?);
+        }
+        let dirs = &dirs;
+        let looks = split_keys
+            .iter()
+            .map(|(parts, name)| async move {
+                match &dirs[&parts[..]] {
+                    Some(d) => match file(d, name, false).await? {
+                        Some(fh) => nonempty(&fh).await,
+                        None => Ok(false),
+                    },
+                    None => Ok(false),
+                }
+            })
+            .collect();
+        join_all(looks).await.into_iter().collect()
     }
 
     async fn delete(&mut self, key: &str) -> Result<()> {
@@ -322,6 +351,12 @@ async fn read_nonempty_js(fh: &web_sys::FileSystemFileHandle) -> Result<Option<J
     let ab: js_sys::Function = get(&f, "arrayBuffer")?.unchecked_into();
     let p: Promise = ab.call0(&f).map_err(js_err)?.unchecked_into();
     Ok(Some(await_promise(p).await?))
+}
+
+/// Whether a file has bytes: an empty one is a write cut short (the page closed between creating it and writing).
+async fn nonempty(fh: &web_sys::FileSystemFileHandle) -> Result<bool> {
+    let f = await_promise(fh.get_file()).await?;
+    Ok(get(&f, "size")?.as_f64().unwrap_or(0.0) > 0.0)
 }
 
 /// Chunk reads [`OpfsSharedChunks::get_each`] keeps going ahead of the one it hands on.
@@ -503,8 +538,48 @@ impl BlobStore for OpfsSharedChunks {
         let Some(fh) = self.handle(key, false).await? else {
             return Ok(false);
         };
-        let f = await_promise(fh.get_file()).await?;
-        Ok(get(&f, "size")?.as_f64().unwrap_or(0.0) > 0.0)
+        nonempty(&fh).await
+    }
+
+    /// The lookups at once, each shard's directory looked up once (a boot snapshot's RAM is hundreds of chunks, more
+    /// than a thousand of 64 KiB: one at a time, a first boot's 1,470 took 0.45 s).
+    async fn contains_many(&mut self, keys: &[String]) -> Result<Vec<bool>> {
+        let shards: Vec<&str> = keys
+            .iter()
+            .filter_map(|k| Self::names(k).ok().map(|(s, _)| s))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let found = join_all(
+            shards
+                .iter()
+                .map(|s| subdir(&self.root, s, false))
+                .collect(),
+        )
+        .await;
+        let mut dirs = std::collections::BTreeMap::new();
+        for (s, d) in shards.into_iter().zip(found) {
+            dirs.insert(s, d?);
+        }
+        let (this, dirs) = (&*self, &dirs);
+        let looks = keys
+            .iter()
+            .map(|k| async move {
+                let fh = match Self::names(k) {
+                    Ok((shard, name)) => match &dirs[shard] {
+                        Some(d) => file(d, name, false).await?,
+                        None => None,
+                    },
+                    // (a RAM pack's key)
+                    Err(_) => this.handle(k, false).await?,
+                };
+                match fh {
+                    Some(fh) => nonempty(&fh).await,
+                    None => Ok(false),
+                }
+            })
+            .collect();
+        join_all(looks).await.into_iter().collect()
     }
 
     async fn delete(&mut self, key: &str) -> Result<()> {
@@ -772,6 +847,9 @@ impl BlobStore for AnyBlobStore {
     }
     async fn contains(&mut self, key: &str) -> Result<bool> {
         any!(self, s => s.contains(key).await)
+    }
+    async fn contains_many(&mut self, keys: &[String]) -> Result<Vec<bool>> {
+        any!(self, s => s.contains_many(keys).await)
     }
     async fn delete(&mut self, key: &str) -> Result<()> {
         any!(self, s => s.delete(key).await)

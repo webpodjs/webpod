@@ -44,6 +44,10 @@ const USAGE: &str = "usage:
       guest held by the initramfs before the pod's data disk, so that every pod resumes it.
       Writes <image dir>/boot/ (ram.img, data.img: the data disk formatted, devstate.bin,
       their manifests, boot.json with the binding header) after resuming it once as a check.
+      The RAM's manifest has the engine's lazy RAM chunks (engine-manifest.json lazyRamChunk:
+      64 KiB from 0.5.1; else 256 KiB, the data disk's). On Linux, with userfaultfd, the RAM's
+      pack holds what the check's resume touches first (boot.json ram.hot), then what a run
+      of --warmup's CMD after it touches (ram.warm).
       --cmdline is appended to the engine's kernel command line (default init_on_free=1).
       Defaults (--ram 1024, --data 2048, a NIC) are bootPod's, so its pods match the
       snapshot's binding (a pod's own data disk must be --data's size); --no-net for pods

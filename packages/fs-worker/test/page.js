@@ -1450,12 +1450,12 @@ async function run() {
       let same = nr.type === "memory-restored";
       for (let i = 0; same && i < want.length; i++) if (nRam[i] !== want[i]) same = false;
       // Without OPFS (Playwright's WebKit in its default, ephemeral context: getDirectory fails, as in Safari's Private
-      // Browsing) the snapshot goes to the IndexedDB fallback, and the next Worker restores its RAM from there, but its
-      // key, a file in OPFS, cannot be kept: no boot finds it complete.
+      // Browsing) the snapshot goes to the IndexedDB fallback, the next Worker restores its RAM from there, and its key,
+      // which OPFS cannot hold, is in that store: the next boot finds it complete.
       const noOpfs = bv.ephemeral?.workspace === "no-opfs";
-      check(noOpfs ? "a background fetch for the next boot, without OPFS: stored (IndexedDB), the next boot's RAM from the store; its key not kept, so not complete"
+      check(noOpfs ? "a background fetch for the next boot, without OPFS: stored (IndexedDB), complete (its key in the store too), the next boot's RAM from the store"
           : "a background fetch for the next boot: stored as it comes, complete, its RAM's pack written, the next boot's RAM from the store",
-        bv.type === "volumes" && bi.type === "boot-snapshot" && bi.fetchedBytes > 0 && same && (noOpfs ? !bready.ready && !nready.ready : bready.ready && nready.ready && (!wsPersistent || bpacks.includes(bgHdr.ram.manifest))),
+        bv.type === "volumes" && bi.type === "boot-snapshot" && bi.fetchedBytes > 0 && same && bready.ready && nready.ready && (noOpfs || !wsPersistent || bpacks.includes(bgHdr.ram.manifest)),
         { bi: bi.type === "error" ? bi : bi.fetchedBytes, bready, nready, bpacks, nr: nr.type === "error" ? nr : same, ephemeral: bv.ephemeral });
       await nw.request({ type: "stop" }, (m) => m.type === "stopped");
       nw.w.terminate();
@@ -1810,6 +1810,54 @@ async function lazyRam() {
   check("lazy RAM: from the store, all in at the restore", pl.imp.lazy === true && pl.rm?.lazy?.missing === 0 && el.same() && Atomics.load(el.lz, 3) === 0,
     { imp: err(pl.imp) ?? pl.imp.lazy, rm: err(pl.rm) ?? pl.rm?.lazy, same: el.same() });
   await end(pl);
+
+  // A page gone as its RAM comes in (its Worker ended, no stop): a load past init.lazyRamStoreMs stores what comes in as
+  // it comes, and once its hot set is stored, the next boot of the same key may resume it (boot-snapshot-ready's hot),
+  // the rest of its RAM coming in as it runs; another key's (an image updated meanwhile) may not. Where OPFS cannot hold
+  // the pod's keys (Playwright's WebKit: its snapshot store is IndexedDB's), they are in the snapshot store.
+  const hdr2 = await (await fetch("/fixture/lazy2/boot.json")).json();
+  const published2 = new Uint8Array(await (await fetch("/fixture/lazy2/ram.img")).arrayBuffer());
+  const same2 = (e) => e.ram.every((b, i) => b === published2[i]);
+  const eh = engine();
+  const ph = await resume("e2e-lazy-hot", "/fixture/lazy2-slow/", eh, { lazyRamStoreMs: 300 });
+  let hotSeen = null;
+  for (let i = 0; i < 100 && !hotSeen?.hot; i++) {
+    hotSeen = await ph.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot" }, (m) => m.type === "boot-snapshot-ready");
+    if (!hotSeen.hot) await new Promise((r) => setTimeout(r, 100));
+  }
+  const notAllIn = Atomics.load(eh.lz, 3) === 1;
+  ph.wk.w.terminate();
+  const pg = { wk: startWorker() };
+  await pg.wk.request({ type: "init", podId: "e2e-lazy-hot", imageUrl: "/fixture/root.img", dataSize: hdr2.data.size, workspace: { uid: 1000, gid: 1000, msize: 65536 }, sweepChunksMs: 1e9 }, (m) => m.type === "volumes" || m.type === "error");
+  const later = await pg.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot" }, (m) => m.type === "boot-snapshot-ready");
+  const updated = await pg.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot-2" }, (m) => m.type === "boot-snapshot-ready");
+  check("lazy RAM: a page gone as its RAM came in leaves its hot set stored, for a next boot of its key (hot), not another's",
+    hotSeen?.hot === true && hotSeen.ready === false && notAllIn && later.hot === true && later.ready === false && updated.hot === false && updated.ready === false,
+    { hotSeen, notAllIn, later, updated, opfs: ph.vol.ephemeral?.workspace === "" });
+  await end(pg);
+  // That next boot: resumed with the chunks its store has in place, the rest as it runs; complete once all of it is in.
+  const er = engine();
+  const pr = await resume("e2e-lazy-hot", "/fixture/lazy2-slow/", er, { lazyRamStoreMs: 300 });
+  const reloaded = await pr.wk.wait((m) => m.type === "ram-loaded", 20000);
+  let complete = null;
+  for (let i = 0; i < 100 && !complete?.ready; i++) {
+    complete = await pr.wk.request({ type: "boot-snapshot-ready", name: "boot", key: "k-e2e-lazy-hot" }, (m) => m.type === "boot-snapshot-ready");
+    if (!complete.ready) await new Promise((r) => setTimeout(r, 100));
+  }
+  // (the key in OPFS where OPFS holds it, as before)
+  const opfs = ph.vol.ephemeral?.workspace === "";
+  const opfsKey = await (async () => {
+    try {
+      const pods = await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-pods");
+      return await (await (await (await pods.getDirectoryHandle("e2e-lazy-hot")).getFileHandle("boot-snapshot.key")).getFile()).text();
+    } catch {
+      return null;
+    }
+  })();
+  check("lazy RAM: that next boot resumes with the stored chunks in place, the rest as it runs, and completes the store",
+    ph.rm?.lazy?.missing > 0 && pr.rm?.lazy?.missing > 0 && pr.rm.lazy.missing < ph.rm.lazy.missing && reloaded !== null && same2(er) && complete?.ready === true && (!opfs || opfsKey === "k-e2e-lazy-hot"),
+    { first: err(ph.rm) ?? ph.rm?.lazy, next: err(pr.rm) ?? pr.rm?.lazy, reloaded: reloaded !== null, same: same2(er), complete, opfs, opfsKey });
+  await end(pr);
 
   // An engine whose lazy state does not fit (no magic): the full restore.
   const eo = engine(false);

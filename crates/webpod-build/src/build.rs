@@ -1,7 +1,7 @@
 //! `webpod-build build`: OCI image -> EROFS root disk + chunk manifest + image config.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -432,18 +432,32 @@ pub(crate) fn write_pack(image: &Path, manifest: &Manifest, first: &[usize]) -> 
     .map_err(|e| e.to_string())?;
     let out = PathBuf::from(format!("{}.wpz", image.display()));
     fs::write(&out, &pack).map_err(err(&out))?;
-    // (the pack's index: 16 bytes a chunk after a 48-byte header, its offset and stored length first)
+    Ok((pack.len() as u64, index_bytes(&pack, manifest, first)))
+}
+
+/// The stored bytes of `chunks` (indexes, each distinct one counted once) in `<image>.wpz`, which `write_pack` wrote.
+pub(crate) fn pack_bytes(image: &Path, manifest: &Manifest, chunks: &[usize]) -> Result<u64> {
+    let path = PathBuf::from(format!("{}.wpz", image.display()));
+    let mut index = vec![0u8; 48 + 16 * manifest.chunk_count()];
+    File::open(&path)
+        .and_then(|mut f| f.read_exact(&mut index))
+        .map_err(err(&path))?;
+    Ok(index_bytes(&index, manifest, chunks))
+}
+
+/// From a pack's index (16 bytes a chunk after a 48-byte header, its offset and stored length first).
+fn index_bytes(pack: &[u8], manifest: &Manifest, chunks: &[usize]) -> u64 {
     let mut offsets = std::collections::HashSet::new();
-    let mut first_bytes = 0u64;
-    for &i in first.iter().filter(|&&i| i < manifest.chunk_count()) {
+    let mut bytes = 0u64;
+    for &i in chunks.iter().filter(|&&i| i < manifest.chunk_count()) {
         let at = 48 + 16 * i;
         let offset = u64::from_le_bytes(pack[at..at + 8].try_into().expect("8 bytes"));
         let len = u32::from_le_bytes(pack[at + 8..at + 12].try_into().expect("4 bytes"));
         if len > 0 && offsets.insert(offset) {
-            first_bytes += u64::from(len);
+            bytes += u64::from(len);
         }
     }
-    Ok((pack.len() as u64, first_bytes))
+    bytes
 }
 
 fn err(p: &Path) -> impl FnOnce(io::Error) -> String + '_ {

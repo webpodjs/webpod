@@ -169,6 +169,39 @@ test("an engine without prepare boots as before", { skip }, async () => {
   }
 });
 
+test("a cold boot's engine reporting no channels once its downloads are done is started again, once, in a fresh Worker; not while it downloads", { skip }, async () => {
+  const logs = [];
+  const onLog = (l, t) => logs.push(t);
+  const made = [];
+  const stuckFirst = (url, type) => {
+    made.push(made.length === 0 ? "stalled" : "fresh");
+    return nodeWorker(made.length === 1 ? { stallBoot: true } : {})(url, type);
+  };
+  let pod = await Pod.boot({ memory: "256MiB", engine: engine({ onLog, createWorker: stuckFirst, engineStartStallMs: 300 }) });
+  try {
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.deepEqual(made, ["stalled", "fresh"]);
+    assert.ok(logs.some((l) => /^the engine reported no channels 0\.3 s after it was downloaded \(its last step: .*\): starting a fresh one$/.test(l)), JSON.stringify(logs));
+    const events = pod.backend.timeline.map((e) => e.event);
+    assert.ok(events.indexOf("engine started again") >= 0 && events.indexOf("engine started again") < events.indexOf("channels"), JSON.stringify(events));
+    assert.equal((await pod.exec("echo", ["again"])).stdout, "again\n");
+  } finally {
+    await pod.dispose();
+  }
+  // Its guest package still coming in after the boot message (an engine prepared with the ROMs only): no restart.
+  made.length = 0;
+  logs.length = 0;
+  const slow = (url, type) => (made.push("slow"), nodeWorker({ downloadMs: 900 })(url, type));
+  pod = await Pod.boot({ memory: "256MiB", engine: engine({ onLog, createWorker: slow, engineStartStallMs: 300 }) });
+  try {
+    assert.deepEqual(made, ["slow"]);
+    assert.ok(!logs.some((l) => /starting a fresh one/.test(l)), JSON.stringify(logs));
+    assert.ok(pod.backend.timeline.some((e) => e.event === "downloaded"), JSON.stringify(pod.backend.timeline));
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("device table, net attachment and lifecycle", { skip }, async () => {
   let netRings;
   const host = await PodHost.start({
@@ -648,8 +681,8 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   } finally {
     await resumed.dispose();
   }
-  // Its engine ready but reporting no channels (Firefox 161+, while the FS Worker restores): started again, once, in a
-  // fresh Worker, which resumes the snapshot.
+  // Its engine ready but reporting no channels (Firefox under WebDriver BiDi, while the FS Worker restores): started
+  // again, once, in a fresh Worker, which resumes the snapshot.
   const made = [];
   const stuckFirst = (url, type) => {
     made.push(made.length === 0 ? "stalled" : "fresh");
@@ -980,6 +1013,26 @@ test("a pre-root boot snapshot (taken at the initramfs' hold): later boots resum
     assert.ok(logs.includes(`fs fetch-boot-snapshot ${bootSnapshot}/ as boot background`) && logs.includes(`boot snapshot ${bootSnapshot}/: fetched for the next boot (1.2 MB)`), JSON.stringify(logs));
     assert.ok(!logs.includes("fs restore boot"), JSON.stringify(logs));
     await pod.dispose();
+    // A later boot whose store has the snapshot's hot set, not all of its RAM (a first boot's page gone as the RAM came
+    // in): resumed all the same, imported (the rest of its RAM comes in as the guest runs), its own data disk kept.
+    // (its key, which the background fetch kept, gone meanwhile: back for the boot after these)
+    const { readFileSync: readKey, writeFileSync: writeKey, rmSync: rmKey } = await import("node:fs");
+    const keptKey = readKey(`${snapDir}/boot.key`, "utf8");
+    rmKey(`${snapDir}/boot.key`);
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false, bootFrom: "published", bootHot: true }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.ok(pod.backend.timeline.some((e) => e.event === "boot snapshot's hot set in the store"), JSON.stringify(pod.backend.timeline));
+    assert.ok(logs.includes(`fs fetch-boot-snapshot ${bootSnapshot}/ as boot`) && !logs.includes("fs restore boot"), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["hot"])).stdout, "hot\n");
+    await pod.dispose();
+    // Its import failing (boot.json's manifests or the device state not fetched): cold, as without the hot set.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false, bootFrom: "gone", bootHot: true }), bootSnapshot }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /^boot snapshot not resumed \(.*HTTP 404.*\); cold boot$/.test(l)), JSON.stringify(logs));
+    await pod.dispose();
+    writeKey(`${snapDir}/boot.key`, keptKey);
     // The next one resumes it from the store, with its own data disk: no import, no restore.
     logs.length = 0;
     pod = await Pod.boot({ engine: held({ fs: fsFactory({ dataFresh: false }), bootSnapshot }) });

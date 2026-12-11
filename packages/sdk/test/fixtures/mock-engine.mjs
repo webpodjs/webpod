@@ -47,8 +47,15 @@ parentPort.on("message", async (msg) => {
   }
   if (msg.type === "boot") {
     if (workerData?.failBoot) return post({ type: "error", message: "mock boot refused" });
-    // workerData.stallBoot: the boot goes nowhere (no channels), as an engine start stuck in Firefox 161+.
+    // workerData.stallBoot: the boot goes nowhere (no channels), as an engine start stuck in Firefox under WebDriver BiDi.
     if (workerData?.stallBoot) return;
+    // workerData.downloadMs: its guest package comes in that long after the boot message (an engine prepared with the
+    // ROMs only), as `progress`.
+    if (workerData?.downloadMs) {
+      post({ type: "progress", loaded: 0, total: 0, done: false });
+      await new Promise((r) => setTimeout(r, workerData.downloadMs));
+      post({ type: "progress", loaded: 1, total: 1, done: true });
+    }
     const { devices } = msg;
     if (preparedWith) post({ type: "log", level: "info", text: `mock engine prepared: memory=${preparedWith.memory} tbSize=${preparedWith.tbSize} assets=${Object.keys(preparedWith.assets ?? {}).length}${preparedWith.guest ? ` guest=${preparedWith.guest}` : ""}` });
     post({ type: "log", level: "info", text: `mock engine: ${devices.map((d) => `${d.class}:${d.id}`).join(",")} memory=${msg.memory} cpus=${msg.cpus} tbSize=${msg.tbSize}${msg.constrained ? " constrained" : ""} cmdline=${msg.kernelCmdline}` });

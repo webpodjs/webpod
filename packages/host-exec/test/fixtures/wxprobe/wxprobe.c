@@ -447,13 +447,11 @@ static int t_sigmask(void) {
 
 static volatile int alarms;
 static void on_alarm(int sig) { (void)sig; alarms++; }
-static int sleep_until(volatile int *flag, int want, int max_ms) {
-  int interrupted = 0;
+static void sleep_until(volatile int *flag, int want, int max_ms) {
   for (int i = 0; i < max_ms / 20 && *flag < want; i++) {
     struct timespec t = {0, 20 * 1000000};
-    if (nanosleep(&t, NULL) < 0 && errno == EINTR) interrupted++;
+    nanosleep(&t, NULL);
   }
-  return interrupted;
 }
 
 static int t_alarm(void) {
@@ -466,8 +464,10 @@ static int t_alarm(void) {
   a.sa_handler = on_alarm;
   sigaction(SIGALRM, &a, NULL);
   alarm(1);
-  int interrupted = sleep_until(&alarms, 1, 3000);
-  SAY("fired: %d, it interrupted a sleep (EINTR): %d\n", alarms, interrupted > 0);
+  /* one long sleep for the alarm to land in (between two short ones, its handler runs and no sleep is interrupted) */
+  struct timespec t = {3, 0};
+  int interrupted = nanosleep(&t, NULL) < 0 && errno == EINTR;
+  SAY("fired: %d, it interrupted a sleep (EINTR): %d\n", alarms, interrupted);
   return 0;
 }
 
