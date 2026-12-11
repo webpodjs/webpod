@@ -951,12 +951,12 @@ async function boot(m) {
   host.spawn = (o, ev) => {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     // o.pty ({ cols, rows }: node-pty's substitute, impl-node-pty.js): the program on a terminal of the guest's, which
-    // says itself what it makes of the name.
+    // says itself what it makes of the name; in a host-only pod on a host terminal, the controller's.
     if (o.pty) o.cwd = absDir(o.cwd ?? host.cwd);
     const r = o.pty ? { kind: "guest", argv: [o.file, ...o.args], reason: "a terminal (node-pty)" } : routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
-    if (o.pty ? noGuest : nowhere(o, r)) return { error: -2 }; // UV_ENOENT
+    if (!o.pty && nowhere(o, r)) return { error: -2 }; // UV_ENOENT
     let guest = r.kind === "guest";
     const ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no

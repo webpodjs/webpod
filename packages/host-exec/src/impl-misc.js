@@ -188,7 +188,8 @@ Object.assign(impls, {
         Object.defineProperty(sandbox, kContext, { value: INTERNAL });
         return sandbox;
       },
-      startSigintWatchdog: () => {}, stopSigintWatchdog: () => false, watchdogHasPendingSigint: () => false,
+      // (no watchdog can stop a running script: started, as the REPL asks before each line, and never had a SIGINT)
+      startSigintWatchdog: () => true, stopSigintWatchdog: () => false, watchdogHasPendingSigint: () => false,
     };
   },
 });

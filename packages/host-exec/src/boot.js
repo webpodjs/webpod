@@ -121,7 +121,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
       }
       ctx.host.mark?.("run");
       // As node's SelectLoadMode: then --test (the test runner) and --watch (watch mode), before the main module.
-      run(thread ? "internal/main/worker_thread" : cli.options["--help"] ? "internal/main/print_help" : cli.main ?? (options["--test"] ? "internal/main/test_runner" : options["--watch"] ? "internal/main/watch_mode" : mainId));
+      // Without a script (none, or -): the REPL with -i or on a terminal, else the code from stdin (eval_stdin).
+      const noScript = !thread && mainId === "internal/main/run_main_module" && (cli.argv.length < 2 || cli.argv[1] === "-");
+      const bare = noScript ? (options["--interactive"] || ctx.host.tty?.[0] ? "internal/main/repl" : "internal/main/eval_stdin") : mainId;
+      run(thread ? "internal/main/worker_thread" : cli.options["--help"] ? "internal/main/print_help" : cli.main ?? (options["--test"] ? "internal/main/test_runner" : options["--watch"] ? "internal/main/watch_mode" : bare));
     });
   };
   return { ctx, start };
