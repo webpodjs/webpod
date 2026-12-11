@@ -1691,6 +1691,7 @@ async function run() {
   await hostShares(image, wsPersistent);
   await imageShares();
   await hostOnly(wsPersistent);
+  await volumesLater();
   await fullShare(wsPersistent);
   await fullLog(wsPersistent);
   await storageStalls(image, wsPersistent);
@@ -2083,6 +2084,36 @@ async function hostShares(image, opfs) {
   check("shares: past webpod-tmp's maxBytes a write is ENOSPC; statfs reports its size", codes.join() === "ok,ok,ok,ok,28" && blocks === 64, { codes, blocks });
   await lw.request({ type: "stop" }, (m) => m.type === "stopped");
   lw.w.terminate();
+}
+
+// A pod whose guest is attached later (docs/design/attach-guest.md): init with volumes "later" serves the 9P devices
+// only; open-volumes opens the image's then, in the device layout a full pod's init has.
+async function volumesLater() {
+  const ids = (v) => v.devices.map((d) => d.id ?? d.serial).join();
+  const init = { type: "init", podId: "e2e-later", imageUrl: "/fixture/root.img", dataSize: 64 << 20, volumes: "later", workspace: { msize: 65536, localPaths: [] }, shares: ["webpod-home", "webpod-tmp"], prefetch: false };
+  const refused = startWorker();
+  const restore = await refused.request({ ...init, restore: "s1" }, (m) => m.type === "volumes" || m.type === "error");
+  check("volumes later: not with a restore at init", restore.type === "error" && /restore needs/.test(restore.message), restore);
+  refused.w.terminate();
+  const wk = startWorker();
+  const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
+  check("volumes later: init lists the 9P devices only", vol.type === "volumes" && ids(vol) === "webpod-ws,webpod-home,webpod-tmp" && vol.dataFresh === false, vol);
+  const r = rings();
+  const before = await wk.request({ type: "attach", serial: "webpod-data", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+  check("volumes later: no disk before open-volumes", before.type === "error" && /no disks/.test(before.message), before);
+  const opened = await wk.request({ type: "open-volumes" }, (m) => m.type === "volumes" || m.type === "error");
+  check("volumes later: open-volumes lists the disks, then the 9P devices", opened.type === "volumes" && ids(opened) === "webpod-root,webpod-data,webpod-ws,webpod-home,webpod-tmp" && typeof opened.dataFresh === "boolean", opened);
+  const disk = await wk.request({ type: "attach", serial: "webpod-data", ...r.dev(0) }, (m) => (m.type === "ready" && m.serial === "webpod-data") || m.type === "error");
+  check("volumes later: a disk attaches once open", disk.type === "ready", disk);
+  const again = await wk.request({ type: "open-volumes" }, (m) => m.type === "volumes" || m.type === "error");
+  check("volumes later: open-volumes again answers the same", again.type === "volumes" && ids(again) === ids(opened), again);
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  const none = startWorker();
+  await none.request({ type: "init", podId: "e2e-later-none", imageUrl: null, workspace: { msize: 65536, localPaths: [] } }, (m) => m.type === "volumes" || m.type === "error");
+  const nothing = await none.request({ type: "open-volumes" }, (m) => m.type === "volumes" || m.type === "error");
+  check("volumes later: open-volumes without an image is refused", nothing.type === "error" && /no image to open/.test(nothing.message), nothing);
+  none.w.terminate();
 }
 
 // A host-only pod (docs/design/host-only.md): init without an image serves the workspace and the shares only, with

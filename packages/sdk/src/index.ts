@@ -2,7 +2,7 @@
 export { DEFAULT_EXECUTION_ORIGIN, Pod } from "./pod.js";
 export type { PodNet } from "./pod.js";
 export type { PodReleased } from "./bfcache.js";
-export type { DeleteStorageOptions, ListStorageOptions, PodStorageInfo } from "./storage.js";
+export type { DeleteSharedStorageOptions, DeleteStorageOptions, ListSharedStorageOptions, ListStorageOptions, PodStorageInfo, SharedStorageInfo, SharedToolInfo } from "./storage.js";
 export type { PodSocket } from "./net/client.js";
 export type { ExposeOptions } from "./net/preview.js";
 export { DEFAULT_PREVIEW_RELAY } from "./net/preview.js";
@@ -27,7 +27,7 @@ export type { WorkspaceFs, WorkspaceFsOptions } from "./fs/workspace.js";
 export { createEngineBackend, startEngineBackend } from "./host/backend.js";
 export type { RemoteBackend } from "./exec/client.js";
 export type { ExecutionEngineOptions, FsWorkerSpec, NetWorkerSpec } from "./exec/options.js";
-export type { HostExecFallback, HostExecOptions, HostMemReport, HostMemSum, HostNet, HostExecStatus, HostRunner, HostSessions, HostWorkerLike, PodHostExec } from "./host-exec/controller.js";
+export type { HostExecEvent, HostExecEvents, HostExecFallback, HostExecNeedsGuest, HostExecOptions, HostMemReport, HostMemSum, HostNet, HostExecStatus, HostRunner, HostSessions, HostWorkerLike, PodHostExec } from "./host-exec/controller.js";
 export type { HostSession, HostSessionRef } from "./host-exec/protocol.js";
 export type { EngineBackend, EngineOptions, GuestState, PodSnapshots, StagedEngineBackend } from "./host/backend.js";
 export { PodHost, PreparedEngine } from "./host/controller.js";

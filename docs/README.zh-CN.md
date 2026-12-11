@@ -44,6 +44,7 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [内存与启动快照](design/snapshot.md)
 - [纯宿主 pod：没有客户机的宿主进程](design/host-only.md)
 - [纯宿主 pod 的宿主终端与宿主 shell](design/host-terminal.md)
+- [工具存储：wpm 的包在每个源只存一份](design/tool-store.md)
 - [L4 中继协议](design/relay-protocol.md)
 - [CORS 代理协议](design/cors-proxy-protocol.md)
 - [wasix-lite：WASI 程序的进程、管道、套接字与线程](design/wasix-lite.md)

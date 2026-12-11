@@ -138,8 +138,8 @@ import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js"
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
-import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
+import { type RemoteBackend, bootRemote, deleteRemoteSharedStorage, deleteRemoteStorage, listRemoteSharedStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
+import { type DeleteSharedStorageOptions, type DeleteStorageOptions, type ListSharedStorageOptions, type ListStorageOptions, type PodStorageInfo, type SharedStorageInfo, deleteLocalSharedStorage, deleteLocalStorage, listLocalSharedStorage, listLocalStorage } from "./storage.js";
 import { forgetStorage, noteStorage, originOf } from "./storage-registry.js";
 import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
@@ -182,7 +182,15 @@ const ENGINE_ONLY = ["manifestUrl", "cmdline", "kernelCmdline", "bootSnapshot", 
 /** A host-only pod's options (docs/design/host-only.md), checked before it boots anywhere. */
 function checkHostOnly(options: BootOptions): void {
   if (options.guest === undefined || options.guest === true) return;
-  if (options.guest !== false) throw new WebPodError("EINVAL", `guest: true or false, not ${String(options.guest)}`);
+  if (options.guest === "on-demand") {
+    // A full pod's options (its guest comes at pod.attachGuest()), and a host-only pod's needs until then.
+    const why = (what: string) => new WebPodError("EINVAL", `guest: "on-demand": ${what}`);
+    if (options.backend !== undefined) throw why("a custom backend says itself what it runs (no backend option)");
+    if (options.hostExec?.node !== true) throw why("host processes are what such a pod runs until its guest: needs hostExec: { node: true }");
+    if (!options.engine?.fs) throw why("needs engine.fs (its FS Worker)");
+    return;
+  }
+  if (options.guest !== false) throw new WebPodError("EINVAL", `guest: true, false or "on-demand", not ${String(options.guest)}`);
   const why = (what: string) => new WebPodError("EINVAL", `guest: false: ${what}`);
   if (options.backend !== undefined) throw why("a custom backend says itself what it runs (no backend option)");
   if (options.hostExec?.node !== true) throw why("host processes are all such a pod runs: needs hostExec: { node: true }");
@@ -205,6 +213,7 @@ function resolveConfig(options: BootOptions): PodConfig {
   if (cpus > 1 && mode === "noiso") throw new WebPodError("UNSUPPORTED", "cpus > 1 requires cross-origin isolation");
   const ephemeral = ephemeralOf(options) ? { ephemeral: true as const } : {};
   if (options.guest === false) return { image: "", memoryBytes: 0, cpus: 0, persist: options.persist ?? null, mode, guest: false, ...ephemeral };
+  const onDemand = options.guest === "on-demand" ? { guest: "on-demand" as const } : {};
   return {
     image: options.image ?? DEFAULT_IMAGE,
     memoryBytes: options.memory === undefined ? DEFAULT_MEMORY : parseSize(options.memory),
@@ -213,6 +222,7 @@ function resolveConfig(options: BootOptions): PodConfig {
     mode,
     defaults: { memory: options.memory === undefined, cpus: options.cpus === undefined },
     ...ephemeral,
+    ...onDemand,
   };
 }
 
@@ -456,7 +466,9 @@ export class Pod {
     guest.catch(() => {});
     const host = Promise.all([backend.hostStage, hostExec instanceof PendingHostExec ? hostExec.up : null]).then(() => {});
     host.catch(() => {});
-    this.ready = { workspace: Promise.resolve(), host, guest };
+    // (an on-demand pod's: its attach's engine stage, the latest one's after a failed one)
+    const b = backend;
+    this.ready = b.attachGuest ? { workspace: Promise.resolve(), host, get guest() { return b.guest ?? guest; } } : { workspace: Promise.resolve(), host, guest };
     this.#listens = new ListenTable(() => [this.#hostExec.listens, this.#backend.listens].filter((s): s is PodListens => !!s));
     // (its host processes and its FS Worker let go themselves: their controller's and backend's holds)
     this.#unhold = holdUntilPageCached({
@@ -524,6 +536,26 @@ export class Pod {
     return done;
   }
 
+  /**
+   * What the pods of this origin (or, with `executionOrigin`, of that one's frame) share in its storage, which
+   * `listStorage` does not count: wpm's tool packages, kept once for every pod (docs/design/tool-store.md), and with
+   * `sizes` the bytes of the image and snapshot caches.
+   */
+  static async listSharedStorage(options: ListSharedStorageOptions = {}): Promise<SharedStorageInfo> {
+    const { executionOrigin, ...rest } = options;
+    return typeof executionOrigin === "string" ? listRemoteSharedStorage(executionOrigin, rest) : listLocalSharedStorage(rest);
+  }
+
+  /**
+   * Deletes tool packages from the origin's store (`tools: true`, or their integrities), but those an FS Worker uses
+   * now: `{ removed, inUse }`, by integrity. A pod whose package went downloads it again at its command's next run.
+   * `deleteStorage` leaves the store, as it leaves the image cache.
+   */
+  static async deleteSharedStorage(options: DeleteSharedStorageOptions): Promise<{ removed: string[]; inUse: string[] }> {
+    const { executionOrigin, ...rest } = options ?? ({} as DeleteSharedStorageOptions);
+    return typeof executionOrigin === "string" ? deleteRemoteSharedStorage(executionOrigin, rest) : deleteLocalSharedStorage(rest);
+  }
+
   static async boot(options: BootOptions = {}): Promise<Pod> {
     const pod = await Pod.#boot(options);
     // Launchers for the tools the app (or its image's build.json) names, downloaded on first use.
@@ -538,7 +570,7 @@ export class Pod {
     // A host-only pod's default tools (hostExec.defaultTools): what the app did not name itself, registered while the
     // pod is in use (not waited for: its boot stays quick; a spawn once it is done finds them); without a home to
     // install them in, a warning.
-    const defaults = options.guest === false && options.hostExec?.defaultTools !== false ? DEFAULT_TOOLS.filter((t) => !options.tools?.some((o) => o.name === t.name)) : [];
+    const defaults = (options.guest === false || options.guest === "on-demand") && options.hostExec?.defaultTools !== false ? DEFAULT_TOOLS.filter((t) => !options.tools?.some((o) => o.name === t.name)) : [];
     if (defaults.length) void pod.tools.register(defaults).catch((e) => (e as { code?: string }).code !== "DISPOSED" && (options.hostExec?.onLog ?? options.engine?.onLog)?.("warn", `tools: the default tools (${defaults.map((t) => t.name).join(", ")}): ${(e as Error).message}`));
     return pod;
   }
@@ -581,7 +613,9 @@ export class Pod {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
       else if (options.engine) {
         // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
-        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine, ephemeral ? { ephemeral } : undefined), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : {}) }, { workspaceFirst: options.waitFor === "workspace" });
+        // (an on-demand pod's FS Worker opens the image's volumes at its attach)
+        const fsInit = { ...(ephemeral ? { ephemeral } : {}), ...(options.guest === "on-demand" ? { volumes: "later" } : {}) };
+        backend = await startEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine, Object.keys(fsInit).length ? fsInit : undefined), ...(options.hostExec?.node === true ? { hostShares: true } : {}), ...(options.guest === false ? { guest: false as const } : options.guest === "on-demand" ? { guest: "on-demand" as const } : {}) }, { workspaceFirst: options.waitFor === "workspace" });
         // A factory or an attachment of the app's: its init has to say so.
         if (ephemeral && (backend as StagedEngineBackend).storage?.pod !== true) {
           await backend.dispose().catch(() => {});
@@ -646,7 +680,10 @@ export class Pod {
    * ran, unless one calls `event.preventDefault()` (then boot the pod again).
    */
   on(event: "released", listener: (event: PodReleased) => void): () => void;
-  on(event: "agent-restart" | "released", listener: ((event: AgentRestart) => void) | ((event: PodReleased) => void)): () => void {
+  /** `guest-state`: `guestState` changed (an on-demand pod's attach: "booting", then "ready" or "failed"). */
+  on(event: "guest-state", listener: (state: "booting" | "ready" | "failed" | "none") => void): () => void;
+  on(event: "agent-restart" | "released" | "guest-state", listener: ((event: AgentRestart) => void) | ((event: PodReleased) => void) | ((state: "booting" | "ready" | "failed" | "none") => void)): () => void {
+    if (event === "guest-state") return this.#backend.onGuestState?.(listener as (state: "booting" | "ready" | "failed" | "none") => void) ?? (() => {});
     if (event === "released") {
       const l = listener as (event: PodReleased) => void;
       this.#onReleased.add(l);
@@ -654,6 +691,19 @@ export class Pod {
     }
     if (event !== "agent-restart") throw new WebPodError("EINVAL", `unknown pod event: ${String(event)}`);
     return this.#backend.onAgentRestart?.(listener as (event: AgentRestart) => void) ?? (() => {});
+  }
+
+  /**
+   * Boots the guest of a pod booted with `guest: "on-demand"` (docs/design/attach-guest.md) into it, its host processes
+   * running on: resolves once it is up (`guestState` "booting", then "ready"), rejects with why it did not ("failed": a
+   * later call boots it again). Resolves at once when it is up; a pod booted with its guest: `pod.ready.guest`.
+   */
+  attachGuest(): Promise<void> {
+    this.#check();
+    const attach = this.#backend.attachGuest;
+    if (attach) return attach.call(this.#backend);
+    if (this.config.guest === false) return Promise.reject(new WebPodError("UNSUPPORTED", 'guest: false: boot with guest: "on-demand" to attach one later'));
+    return this.ready.guest;
   }
 
   /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */

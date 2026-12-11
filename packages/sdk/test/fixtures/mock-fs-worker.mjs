@@ -17,19 +17,29 @@ const memoryOf = (msg) => msg.memory ?? engineMemory;
 const SNAP_DIR = workerData?.snapDir ?? "/tmp/webpod-mock-snaps";
 mkdirSync(SNAP_DIR, { recursive: true });
 
+const disks = () => [
+  { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true, indirect: true },
+  { serial: "webpod-data", sizeBytes: workerData?.dataSize ?? 2 ** 31, readOnly: false },
+];
+let later = false;
+let ninep = [];
 parentPort.on("message", async (msg) => {
   if (msg.memory !== undefined && msg.client === undefined && ["attach", "snapshot-memory", "restore-memory"].includes(msg.type)) {
     engineMemory = msg.memory;
     post({ type: "log", level: "info", text: `fs engine memory ${++memories} with ${msg.type}` });
   }
-  if (msg.type === "init") {
-    const devices = [
-      { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true, indirect: true },
-      { serial: "webpod-data", sizeBytes: workerData?.dataSize ?? 2 ** 31, readOnly: false },
-    ];
+  if (msg.type === "open-volumes") {
+    // (init's volumes "later": the disks now, then the 9P devices as before)
+    later = false;
+    post({ type: "volumes", devices: [...disks(), ...ninep], ephemeral: { data: "", workspace: "no-opfs" }, dataFresh: workerData?.dataFresh === true });
+    post({ type: "log", level: "info", text: "fs open-volumes" });
+  } else if (msg.type === "init") {
+    later = msg.volumes === "later";
+    const devices = later ? [] : disks();
     if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20, ...(msg.workspace.localPaths ? { localPaths: msg.workspace.localPaths } : {}) });
     const at = { "webpod-home": "/root", "webpod-tmp": "/tmp" };
     for (const id of msg.shares ?? []) devices.push({ class: "9p", id, msize: 1 << 20, mountPoint: at[id] });
+    ninep = devices.filter((d) => d.class === "9p");
     // (fresh: whether every store it opened from storage was new, as workerData says)
     const fresh = workerData?.fresh === undefined ? {} : { fresh: workerData.fresh };
     post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs", ...fresh }, dataFresh: workerData?.dataFresh === true && !msg.restore });

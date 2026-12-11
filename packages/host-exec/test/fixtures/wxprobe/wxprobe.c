@@ -2309,6 +2309,72 @@ static void *t_signal_later(void *a) {
   pthread_mutex_unlock(&timed_mu);
   return NULL;
 }
+// One thread waits in a read of stdin (a pipe kept open, nothing written yet) while another writes stdout: each write
+// is out as soon as it is made, not once the read returns (CPython's debugpy: its reader thread on stdin, its writer
+// on stdout). ticks <n>: written by the thread that does not read.
+struct stdin_waiter { ssize_t n; };
+static void *t_stdin_read(void *a) {
+  struct stdin_waiter *w = a;
+  char b[64];
+  w->n = read(0, b, sizeof b);
+  return NULL;
+}
+static void ticks(void) {
+  for (int i = 0; i < 5; i++) {
+    char s[32];
+    int l = snprintf(s, sizeof s, "tick %d\n", i);
+    write(1, s, l);
+    msleep(100);
+  }
+}
+static void *t_ticks(void *a) { (void)a; ticks(); return NULL; }
+static int t_thread_stdin_out(void) {
+  struct stdin_waiter w = {0};
+  pthread_t t;
+  pthread_create(&t, NULL, t_stdin_read, &w);
+  ticks();
+  pthread_join(t, NULL);
+  SAY("a thread's read of stdin: %ld\n", (long)w.n);
+  return 0;
+}
+static int t_thread_stdin_main(void) {
+  struct stdin_waiter w = {0};
+  pthread_t t;
+  pthread_create(&t, NULL, t_ticks, NULL);
+  t_stdin_read(&w);
+  pthread_join(t, NULL);
+  SAY("the main thread's read of stdin: %ld\n", (long)w.n);
+  return 0;
+}
+// A thread waits in a recv of a connected socket; another shuts the socket down (SHUT_RDWR): the recv returns 0 at
+// once (debugpy's channels: one thread reads, another closes the stream with a shutdown).
+struct sock_waiter { int fd; ssize_t n; long long took; };
+static void *t_sock_recv(void *a) {
+  struct sock_waiter *w = a;
+  char b[16];
+  long long t0 = now_ms();
+  w->n = recv(w->fd, b, sizeof b, 0);
+  w->took = now_ms() - t0;
+  return NULL;
+}
+static int t_thread_sock_shutdown(void) {
+  struct sockaddr_in a;
+  int l = bound(SOCK_STREAM, &a);
+  int c = socket(AF_INET, SOCK_STREAM, 0);
+  connect(c, (struct sockaddr *)&a, sizeof a);
+  int s = accept(l, NULL, NULL);
+  struct sock_waiter w = {.fd = c};
+  pthread_t t;
+  pthread_create(&t, NULL, t_sock_recv, &w);
+  msleep(150);
+  SHOW("shutdown SHUT_RDWR", shutdown(c, SHUT_RDWR));
+  pthread_join(t, NULL);
+  SAY("the other thread's recv: %ld, after 100 ms or more %d, before 1 s %d\n", (long)w.n, w.took >= 100, w.took < 1000);
+  close(s);
+  close(c);
+  close(l);
+  return 0;
+}
 static int t_thread_wait_timed(void) {
   sem_t s;
   sem_init(&s, 0, 0);
@@ -2369,6 +2435,8 @@ int main(int argc, char **argv) {
     {"thread-return", t_thread_return}, {"thread-pipe", t_thread_pipe}, {"thread-spawn", t_thread_spawn},
     {"thread-signal", t_thread_signal}, {"thread-kill", t_thread_kill}, {"thread-wait-signal", t_thread_wait_signal},
     {"thread-wait-term", t_thread_wait_term}, {"thread-wait-kill", t_thread_wait_kill}, {"thread-wait-timed", t_thread_wait_timed},
+    {"thread-stdin-out", t_thread_stdin_out}, {"thread-stdin-main", t_thread_stdin_main},
+    {"thread-sock-shutdown", t_thread_sock_shutdown},
 #endif
   };
   setvbuf(stdout, NULL, _IOLBF, 0);

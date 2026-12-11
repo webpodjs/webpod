@@ -241,6 +241,13 @@ await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspac
 
 `pod.dispose({ deleteStorage: true })` 一次完成这两步：先 dispose 该 pod，再在它运行的地方删除它的存储。
 
+源中各 pod 共享的内容不属于任何一个 pod，`Pod.deleteStorage` 不会删除它们：镜像和快照的缓存，以及为所有 pod 只保存一份的 wpm 工具包（[tools.zh-CN.md](tools.zh-CN.md)“文件与 PATH”）。`Pod.listSharedStorage` 列出这些工具包（`{ name, version, integrity, bytes, lastUsed, inUse }`），传入 `sizes: true` 时还给出缓存的字节数；`Pod.deleteSharedStorage` 删除工具包（`tools: true`，或它们的 integrity），此刻有标签页在用的除外。包被删除的 pod 会在下次运行其命令时重新下载它。两者都像上面一样接受 `executionOrigin`：
+
+```ts
+const shared = await Pod.listSharedStorage({ sizes: true }); // { tools: [{ name: "@webpodjs/tool-cpython", bytes: 22300000, inUse: false, ... }], imageChunks, snapshotChunks }
+await Pod.deleteSharedStorage({ tools: true }); // { removed: ["sha512-..."], inUse: [] }
+```
+
 ### 浏览器清除的存储
 
 浏览器可能在应用没有要求的情况下清除 pod 的存储。Safari 的跟踪防护会删除跨站执行源的存储，其中的每个 pod，至多每小时一次（见 [docs/deploy.zh-CN.md](deploy.zh-CN.md) 的“执行源中的存储”），用户也可能清除某个站点的数据。此后 pod 会以空的状态启动，如同新的 pod。为了把这种情况与首次启动区分开，应用页面会在它自己的 localStorage 中记下它启动的每个 pod 的存储所在的位置：执行源，或者页面自己的源。

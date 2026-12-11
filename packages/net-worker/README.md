@@ -66,9 +66,10 @@ Host -> Worker (its wasm is fetched by the first of `start`, `attach` and `ca`: 
 
 ```ts
 { type: "start", network?: object /* workerNetworkConfig(NetworkOptions): no functions */, caKey?: string | null,
-  logLevel?: "error" | "warn" | "info" | "debug" | "trace" /* default warn */, guest?: false /* none will attach */ }
+  logLevel?: "error" | "warn" | "info" | "debug" | "trace" /* default warn */, guest?: false /* none attached (yet) */ }
 { type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number, mac?: string,
-  /* and start's fields, when it was not started */ }
+  /* and start's fields, when it was not started */ } // after a start with guest: false: a guest joins (a host-only
+  // pod's attached later, docs/design/attach-guest.md): the stack's other ports and localhost are its from then on
 { type: "detach" } // the engine is gone: its rings are not read again; the stack goes on
 { type: "inbound", port: MessagePort } // transferred; docs: packages/sdk/src/net/protocol.ts
 { type: "ca" }
