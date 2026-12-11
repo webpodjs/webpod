@@ -203,6 +203,10 @@ async function run() {
     await wholeOrAbsent(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
   }
+  if (only === "syncfscrash") {
+    await syncfsCrash(await navigator.storage.getDirectory().then(() => true, () => false));
+    return { ok: checks.every((x) => x.ok), checks, timings };
+  }
   if (only === "renamedtree") {
     await renamedTree(await navigator.storage.getDirectory().then(() => true, () => false));
     return { ok: checks.every((x) => x.ok), checks, timings };
@@ -1702,6 +1706,7 @@ async function run() {
   await crashNpm(wsPersistent);
   await quietCrash(wsPersistent);
   await wholeOrAbsent(wsPersistent);
+  await syncfsCrash(wsPersistent);
   await renamedTree(wsPersistent);
   await bigQuota(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
@@ -3043,6 +3048,99 @@ async function wholeOrAbsent(opfs) {
       }
     }
     check(`a page gone at once 0 and 50 ms after npm's files were written and closed, one more half written and open: each file whole or not there, none empty or partial (${packs ? "packs" : "objects"})`, bad.length === 0, { rounds, there, bad });
+  }
+}
+
+// The guest's sync(2) or syncfs(2) (a Tfsync on the root's fid with bit 0x2 in its datasync word, as the guest kernel's
+// v9fs sends it: docs/design/workspace-fs.md), the page gone at once after its reply: every file there and whole, the
+// closed ones and one still open, with objects (packs: false) and with packs. Before, a guest's sync sent nothing, and
+// such files were there only after the FS Worker's own next sync. ?only=syncfscrash&rounds=<n>: this part.
+async function syncfsCrash(opfs) {
+  if (!opfs) return;
+  const rounds = Number(new URLSearchParams(location.search).get("rounds") ?? 2);
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const ok = (rep) => rep.length > 0 && rep.every((m) => ecode(m) === 0);
+  let tag = 7000;
+  const T = () => (tag = ((tag + 1) & 0x3fff) + 7000);
+  const bytes = (name, n) => Uint8Array.from({ length: n }, (_, k) => (k * 13 + name.length * 7 + name.charCodeAt(name.length - 1)) & 255);
+  // inline, past the inline limit (an object, or a pack), past a pack's limit (an object)
+  const size = (k) => [1500 + k * 100, 20000 + k * 300, 300000][k % 3];
+  const write = async (ws, fid, data) => {
+    let done = true;
+    for (let off = 0; off < data.length; off += 60000) {
+      const chunk = data.subarray(off, Math.min(data.length, off + 60000));
+      done &&= ok(await exchange(ws, [p9(118, T(), u32(fid), u64(off), u32(chunk.length), chunk)]));
+    }
+    return done;
+  };
+  const read = async (ws, fid, n) => {
+    const out = new Uint8Array(n);
+    let off = 0;
+    while (off < n) {
+      const [rd] = await exchange(ws, [p9(116, T(), u32(fid), u64(off), u32(Math.min(65000, n - off)))]);
+      const len = rd?.[4] === 117 ? new DataView(rd.buffer, rd.byteOffset).getUint32(7, true) : 0;
+      if (!len) break;
+      out.set(rd.subarray(11, 11 + len), off);
+      off += len;
+    }
+    return out.subarray(0, off);
+  };
+  for (const packs of [false, true]) {
+    const pod = `e2e-syncfscrash-${packs ? "packs" : "objects"}-${Date.now()}`;
+    const start = async () => {
+      const wk = startWorker();
+      const vol = await wk.request({ type: "init", podId: pod, imageUrl: null, workspace: { msize: 65536, localPaths: [], packs } }, (m) => m.type === "volumes" || m.type === "error");
+      const r = rings();
+      const ready = await wk.request({ type: "attach", id: "webpod-ws", ...r.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+      const ws = r.dev(0);
+      const hello = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0))]);
+      return { wk, ws, ok: vol.type === "volumes" && ready.type === "ready" && hello.map((m) => m[4]).join() === "101,105" };
+    };
+    const bad = [], syncMs = [], idleMs = [];
+    for (let round = 0; round < rounds; round++) {
+      const dir = `r${round}`, names = Array.from({ length: 24 }, (_, k) => `f${k}.js`);
+      const open = bytes("open.log", 120000);
+      let { wk, ws, ok: s1 } = await start();
+      let steps = s1 && ok(await exchange(ws, [p9(72, T(), u32(0), dir, u32(0o755), u32(0))]));
+      for (const [k, name] of names.entries()) {
+        steps &&= ok(await exchange(ws, [p9(110, T(), u32(0), u32(41), u16(1), dir), p9(14, T(), u32(41), name, u32(0o1102), u32(0o644), u32(0))]));
+        steps &&= await write(ws, 41, bytes(name, size(k)));
+        steps &&= ok(await exchange(ws, [p9(120, T(), u32(41))]));
+      }
+      steps &&= ok(await exchange(ws, [p9(110, T(), u32(0), u32(42), u16(1), dir), p9(14, T(), u32(42), "open.log", u32(0o1102), u32(0o644), u32(0))]));
+      steps &&= await write(ws, 42, open);
+      const t0 = performance.now();
+      const synced = ok(await exchange(ws, [p9(50, T(), u32(0), u32(2))]));
+      syncMs.push(Math.round((performance.now() - t0) * 10) / 10);
+      // and one with nothing left to sync
+      const t1 = performance.now();
+      const again = ok(await exchange(ws, [p9(50, T(), u32(0), u32(2))]));
+      idleMs.push(Math.round((performance.now() - t1) * 10) / 10);
+      wk.w.terminate();
+      await sleep(50);
+      let s2;
+      ({ wk, ws, ok: s2 } = await start());
+      const wrong = [];
+      for (const [k, name] of [...names.entries(), [-1, "open.log"]]) {
+        const want = k < 0 ? open : bytes(name, size(k));
+        const [walk] = await exchange(ws, [p9(110, T(), u32(0), u32(45), u16(2), dir, name)]);
+        if (walk?.[4] !== 111 || new DataView(walk.buffer, walk.byteOffset).getUint16(7, true) !== 2) {
+          wrong.push({ name, size: "absent", want: want.length });
+          continue;
+        }
+        const [ga, lo] = await exchange(ws, [p9(24, T(), u32(45), u64(0x7ff)), p9(12, T(), u32(45), u32(0))]);
+        const n = ga?.[4] === 25 ? Number(new DataView(ga.buffer, ga.byteOffset).getBigUint64(56, true)) : -1;
+        const got = lo?.[4] === 13 && n >= 0 ? await read(ws, 45, n) : null;
+        await exchange(ws, [p9(120, T(), u32(45))]);
+        if (!got || n !== want.length || got.length !== want.length || !got.every((x, j) => x === want[j])) wrong.push({ name, size: n, want: want.length });
+      }
+      await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+      wk.w.terminate();
+      if (!steps || !synced || !again || !s2 || wrong.length) bad.push({ round, steps, synced, again, s2, wrong: wrong.length, first: wrong.slice(0, 3) });
+    }
+    timings[`syncfs ${packs ? "packs" : "objects"}`] = { syncMs, idleMs };
+    check(`a page gone at once after the guest's syncfs: every file there and whole, 24 closed and one open (${packs ? "packs" : "objects"})`, bad.length === 0, { rounds, syncMs, bad });
   }
 }
 
