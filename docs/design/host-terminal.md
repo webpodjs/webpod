@@ -1,6 +1,6 @@
 # Host terminals and a host shell for host-only pods
 
-Status: **accepted**; built in steps (section 10): steps 1 (the host terminal) and 3 (the host shell, `packages/host-exec/src/wsh.js`; the builtins' programs in `/usr/libexec/webpod/bin` not yet) are built. Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
+Status: **accepted**; built in steps (section 10): steps 1 (the host terminal), 2 (wpm in host-only pods: the SDK's tree, not npm's), 3 (the host shell, `packages/host-exec/src/wsh.js`, its builtins' programs in `/usr/bin`) and the default tools of 5 (coreutils; busybox's package not yet) are built. Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
 
 ## 1. Goal
 
@@ -108,7 +108,7 @@ The shell runs these in its own process (no Worker, no start cost; in a pipeline
 - files, where a program would cost more than the work (5.3): `cat`, `head`, `tail`, `wc`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `ln`;
 - file system, where wasm cannot do it (WASI has no modes): `chmod`, `ln -s` (WASI's symlinks are relative to a preopen; fs's are not), `touch -d`, `stat` (busybox's format), `du`, `df` (the FS Worker's quota).
 
-Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/libexec/webpod/bin/<name>` in the read-only tree, a link to the shell with `argv[0]` its name (busybox's multi-call way), on `PATH` after the tools (`PATH` in 5.5). A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead.
+Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/bin/<name>` in the read-only tree (the SDK's tree of a host-only pod), a script `#!/bin/sh` that runs the builtin, on `PATH` before the tools in `bin-low`, as the images' busybox programs are; a builtin that defers to a program for an option it has not got skips these. A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead.
 
 ## 5. Commands
 
@@ -170,7 +170,7 @@ busybox is GPL-2.0: a package of its own with its complete source in its release
 
 ### 5.5 Environment
 
-A host terminal's process gets, under the spawn's `env`: `TERM=xterm-256color` (unless given), `HOME=/root`, `USER=root`, `SHELL=/bin/sh`, `LANG=C.UTF-8`, `PATH=/root/.webpod/bin:/usr/local/bin:/usr/libexec/webpod/bin:/root/.webpod/bin-low` (wpm's commands, npm's, the builtins' programs). `/bin/sh` and `/usr/bin/env` are paths in the read-only tree (links to the shell's program), so that shebangs (`#!/bin/sh`, `#!/usr/bin/env node`) resolve.
+A host terminal's process gets, under the spawn's `env`: `TERM=xterm-256color` (unless given), `HOME=/root`, `USER=root`, `SHELL=/bin/sh`, `LANG=C.UTF-8`, `PATH` the host processes' default (`/root/.webpod/bin`, `/usr/local/bin`, `/usr/bin` with the builtins' programs, `/root/.webpod/bin-low`). `/bin/sh` is a file in the read-only tree, and `#!/bin/sh` and `#!/usr/bin/env sh` scripts run in the host shell (by their interpreter's name), so that shebangs resolve.
 
 ## 6. API
 

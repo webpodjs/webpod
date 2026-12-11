@@ -1,8 +1,17 @@
 import { WebPodError } from "./errors.js";
 import type { ExecResult, SpawnOptions } from "./types.js";
 
-/** Where the node images carry wpm. */
+/** Where the node images carry wpm (and a host-only pod's tree: the controller's). */
 export const WPM = "/usr/local/lib/node_modules/@webpodjs/wpm/bin/wpm.cjs";
+
+/**
+ * A host-only pod's default tools (HostExecOptions.defaultTools, docs/design/host-terminal.md 5.2): uutils coreutils,
+ * its commands after the others on PATH (the host shell's builtins in /usr/bin come first), as in the images.
+ */
+const COREUTILS = ["coreutils","b2sum","base32","base64","basename","basenc","cat","cksum","comm","cp","csplit","cut","date","dd","dir","dircolors","dirname","echo","expand","expr","factor","false","fmt","fold","head","join","link","ln","ls","md5sum","mkdir","mktemp","mv","nl","numfmt","od","paste","pathchk","pr","printenv","printf","ptx","pwd","readlink","realpath","rm","rmdir","seq","sha1sum","sha224sum","sha256sum","sha384sum","sha512sum","shred","shuf","sleep","sort","split","sum","tac","tail","tee","test","touch","tr","true","truncate","tsort","unexpand","uniq","unlink","vdir","wc","yes"];
+export const DEFAULT_TOOLS: ToolLock[] = [
+  { name: "@webpodjs/tool-coreutils", version: "0.13.0-wp.1", integrity: "sha512-Ja0mpblCou+Z/EhUm77DNcIYq1sJ7otrAUBwkz0tXOuWTqbWQT4ch5WhoP4ltQhNB+Jw6OsLU2DJXf9Ry8/mjA==", commands: COREUTILS, low: COREUTILS },
+];
 
 /** A tool package of a pod (`wpm list`). */
 export interface ToolPackage {

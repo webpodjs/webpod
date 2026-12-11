@@ -12,7 +12,7 @@
 - `wpm install <name>` 把它解包到 `$HOME/.webpod/pkgs/`，并为每个命令在 `$HOME/.webpod/bin/` 中写入一个启动器，镜像的 `PATH` 中该目录位于镜像自带程序之前。启动器是一个小型 node 脚本，它决定程序在哪里运行：
   - **在宿主上**（宿主模式，`hostExec: { node: true }`）：WebAssembly 程序运行在页面的轻量 WASI Worker 上（约 4 MB，启动需 25 至 50 ms，编译后的模块由页面中的进程共享），node 程序则作为宿主 node 进程运行。两者都能访问 Pod 的文件、网络与端口。
   - **在容器（guest）中**（未启用宿主模式，或宿主无法提供它所需的能力）：如果镜像自带同名程序（`apk add git`），则运行它；否则按包的清单处理：由容器的 node 运行同一个 wasm，或者命令以 127 或 126 退出（见“命令在哪里运行”）。
-- 工具需要 0.3.0 的 `node` 或 `node-fast` 镜像（`/usr/local/bin/wpm`）。`base` 与 `python` 没有 wpm，0.2.x 的镜像也没有。
+- 工具需要 0.3.0 的 `node` 或 `node-fast` 镜像（`/usr/local/bin/wpm`），或带 home 共享的纯宿主 pod（`guest: false`，0.6.0 起）。`base` 与 `python` 没有 wpm，0.2.x 的镜像也没有。
 
 工具在哪里运行，取决于由谁启动它：
 

@@ -133,6 +133,12 @@ export interface HostExecOptions {
    */
   workerUrl?: string;
   /**
+   * A host-only pod's default tool packages (docs/design/host-terminal.md, 5.2): coreutils' commands registered at boot,
+   * each package downloaded on the first use of one of its commands. Default true in a pod without a guest (its
+   * registration needs the home share: without it, a warning), ignored otherwise; false: none.
+   */
+  defaultTools?: boolean;
+  /**
    * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from; several, each one's
    * entries over the ones before (npm's, then an app's: no need to join them in the page). Default: tree.bin next to
    * `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node runs and npm
@@ -364,6 +370,26 @@ const te = new TextEncoder();
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
 const SIGPIPE = 13;
 const SIGKILL = 9;
+/** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
+const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
+/** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
+function treeOf(files: { path: string; mode: number; data: string }[]): SharedArrayBuffer {
+  const enc = new TextEncoder();
+  const parts = files.map((f) => [enc.encode(f.path), enc.encode(f.data), f.mode] as const);
+  const sab = new SharedArrayBuffer(parts.reduce((n, [p, d]) => n + 12 + p.length + d.length, 0));
+  const dv = new DataView(sab), u8 = new Uint8Array(sab);
+  let o = 0;
+  for (const [p, d, mode] of parts) {
+    dv.setUint32(o, p.length, true);
+    u8.set(p, o + 4);
+    o += 4 + p.length;
+    dv.setUint32(o, mode, true);
+    dv.setUint32(o + 4, d.length, true);
+    u8.set(d, o + 8);
+    o += 8 + d.length;
+  }
+  return sab;
+}
 const SIGNAL_NAMES = new Map(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
 /** Signals whose default action does not end a host process: SIGCHLD, SIGCONT, SIGURG, SIGWINCH; SIGSTOP's kin (it does not stop). */
 const NO_DEFAULT_END = new Set([17, 18, 23, 28, 19, 20, 21, 22]);
@@ -1877,6 +1903,37 @@ export class HostExecController implements HostExecSide {
   }
 
   #loadBaseTrees(): Promise<SharedArrayBuffer[]> {
+    // (a pod without a guest: the host shell's files and wpm first, under npm's tree)
+    if (this._noGuest()) return Promise.all([this.#hostOnlyTree(), this.#loadNpmTrees()]).then(([own, npm]) => [own, ...npm]);
+    return this.#loadNpmTrees();
+  }
+
+  /**
+   * What a pod without a guest has instead of an image's files (docs/design/host-terminal.md, 4.4 and 5.1): /bin/sh, the
+   * host shell's builtins as programs in /usr/bin (a script each that runs the builtin: a node program's spawn("cat")
+   * finds one), and wpm at the images' path (its files from wpm-files.json next to the Worker; none without it).
+   */
+  async #hostOnlyTree(): Promise<SharedArrayBuffer> {
+    const files: { path: string; mode: number; data: string }[] = [{ path: "/bin/sh", mode: 0o100755, data: "#!/bin/sh\n# webpod: the host shell\n" }];
+    for (const name of BUILTIN_PROGRAMS) files.push({ path: `/usr/bin/${name}`, mode: 0o100755, data: `#!/bin/sh\n# webpod: the host shell's builtin\n${name} "$@"\n` });
+    let wpm: Record<string, string> | null = null;
+    try {
+      const url = new URL("wpm-files.json", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+      const res = await fetch(url);
+      if (res.ok) wpm = (await res.json()) as Record<string, string>;
+      else this.#log("warn", `host-exec: no wpm (${url}: HTTP ${res.status}): tool packages need it`);
+    } catch (e) {
+      this.#log("warn", `host-exec: no wpm (${(e as Error).message}): tool packages need it`);
+    }
+    if (wpm) {
+      const dir = "/usr/local/lib/node_modules/@webpodjs/wpm";
+      for (const [f, text] of Object.entries(wpm)) files.push({ path: `${dir}/${f}`, mode: f.startsWith("bin/") ? 0o100755 : 0o100644, data: text });
+      files.push({ path: "/usr/local/bin/wpm", mode: 0o120777, data: "../lib/node_modules/@webpodjs/wpm/bin/wpm.cjs" });
+    }
+    return treeOf(files);
+  }
+
+  #loadNpmTrees(): Promise<SharedArrayBuffer[]> {
     const t = this.#o.tree;
     if (t === undefined) {
       // The default: tree.bin next to the Worker, if there is one.
