@@ -100,6 +100,10 @@ static void webpod_chunk_wait(WebpodLazyRam *l, uint32_t c)
             webpod_lazy_fatal(msg);
         }
         now = g_get_monotonic_time();
+        /* (the host waits for the network: armed 2; no deadline meanwhile, its time counts from its end) */
+        if (qatomic_read(&l->armed) == 2) {
+            start = now;
+        }
         if (now - start > LAZY_GIVE_UP_US) {
             char *msg = g_strdup_printf("guest RAM chunk %u was not loaded within %d s",
                                         c, LAZY_GIVE_UP_US / G_USEC_PER_SEC);

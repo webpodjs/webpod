@@ -370,6 +370,14 @@ export type WorkerToPage =
   /** Ends the listen `req` of a ListenResult. */
   | { type: "unlisten"; req: number }
   /**
+   * The process opens its inspector (host-exec's src/inspector/process.js, docs/design/host-inspector.md): the
+   * controller starts its io Worker (host-exec's inspector-worker.js, next to worker.js) on `channel`'s other end and
+   * the mailbox, and listens on address:port for it, as for a listen; the process blocks on ctl for a ListenResult.
+   */
+  | { type: "inspector-open"; address: string; port: number; uid: number; mailbox: SharedArrayBuffer; uuid: string; target: { title: string; url: string }; version: string; channel: MessagePort }
+  /** Closes the inspector of ListenResult `req`. */
+  | { type: "inspector-close"; req: number }
+  /**
    * Unix sockets between host processes (host-exec's src/unix-socket.js): a listener by key (its socket file's
    * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult (umask: the process's, for its socket
    * file in the guest); a connection asked for (answered `unix-connected`, a UnixToWorker); one of the process's
@@ -427,7 +435,7 @@ export type WorkerToPage =
  * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
  * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
  */
-export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-prisma-engine.js", "host-node-coverage.js"];
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-prisma-engine.js", "host-node-coverage.js", "host-node-inspector.js"];
 
 /** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
 export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
