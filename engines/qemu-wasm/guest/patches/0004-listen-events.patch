@@ -59,7 +59,7 @@ otherwise.
  	 * or to send active reset (abort).
 --- /dev/null
 +++ b/net/ipv4/webpod_listen.c
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,172 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * webpod: /proc/net/webpod_listen, the TCP sockets that start and stop listening, as they do.
@@ -76,7 +76,8 @@ otherwise.
 + * o: listening, c: ended; family 2 (AF_INET) or 10 (AF_INET6); the address in hex as /proc/net/tcp prints it (its
 + * bytes as the kernel holds them; IPv6: four such words); the port in decimal; the socket's owner's uid and inode. A
 + * reader that fell more than the ring behind reads "lost" once, and should take a dump. poll() is readable when there
-+ * are events to read. A read takes whole lines only; 0 when there is nothing new.
++ * are events to read. A read takes whole lines only; 0 when there is nothing new. Only the init network namespace's
++ * listeners are there (the file is in its /proc/net), and it is readable by all, as /proc/net/tcp.
 + */
 +#include <linux/init.h>
 +#include <linux/poll.h>
@@ -120,6 +121,11 @@ otherwise.
 +	};
 +	unsigned long flags;
 +
++	/* the init network namespace's listeners only: the file is in its /proc/net alone, and a sock_diag dump of
++	 * its readers (the guest agent) has those
++	 */
++	if (!net_eq(sock_net(sk), &init_net))
++		return;
 +	if (sk->sk_family == AF_INET)
 +		e.addr[0] = inet->inet_rcv_saddr;
 +#if IS_ENABLED(CONFIG_IPV6)

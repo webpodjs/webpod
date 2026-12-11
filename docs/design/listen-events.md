@@ -60,6 +60,7 @@ The guest kernel has `CONFIG_INET_DIAG=y` and `CONFIG_INET_TCP_DIAG=y`, and no I
   - The address is in hex, as `/proc/net/tcp` prints it.
 - A reader that fell behind the ring reads `lost` once.
 - `poll()` is readable when there are events to read. A read returns whole lines, and 0 when there is nothing new.
+- It has the init network namespace's listeners only, those a sock_diag dump by the agent has (the file is in that namespace's `/proc/net`), and it is readable by all, as `/proc/net/tcp` is.
 
 The agent opens the file before its first table, so a listener that starts or ends after the table is among the events. It then waits in `poll()` and reports each batch of events as one Listening:
 - A listener that started gets its process looked up, as from a poll.
