@@ -38,7 +38,9 @@ const changed = async (i, index) => {
  *   pod without a guest: its shell is the host shell, spawn-route.js), o.execPath,
  * o.onEvent() after what a child did here (its output into a pipe, its end: waits look again),
  * o.stopped(pid) -> a promise of a killed wasm child's Workers no longer running it (proc-lock.js), o.stdinDemand
- * (the process's stdin comes on demand: a child that inherits it asks for it too, its stdin-want to the owner)
+ * (the process's stdin comes on demand: a child that inherits it asks for it too, its stdin-want to the owner),
+ * o.bell(sid) a socket's doorbell (wasix-net.js's: what is in its tx goes out, what it held for rx comes in), for a
+ * child's stdio of a socket
  */
 export function wasixProcess(o) {
   const routeFs = vfsRouteFs(o.vfs);
@@ -69,7 +71,7 @@ export function wasixProcess(o) {
     for (let off = 0; off < data.length; ) {
       const n = w.writeSync(data.subarray(off), true);
       if (n === -2) return readerGone(c, fd);
-      if (n > 0) { off += n; o.onEvent?.(); }
+      if (n > 0) { off += n; o.onEvent?.(); if (spec.socket !== undefined) o.bell?.(spec.socket); }
       else await changed(w.i, 1);
     }
   };
@@ -153,6 +155,9 @@ export function wasixProcess(o) {
       ...(o.stdinDemand && stdin && stdin === o.stdin ? { stdinDemand: true } : {}),
     }, [ch.port2]);
     if (c.guest) guestStdin(c, s0);
+    // A socket's rx as its stdin: the socket's doorbell as the child takes from it (the process side holds what rx had
+    // no room for until then)
+    if (s0?.kind === "read" && s0.socket !== undefined) void (async () => { const i = new Int32Array(s0.sab, 0, 4); while (!c.exited) { await changed(i, 1); o.bell?.(s0.socket); } })();
   };
   const closedPipe = () => { const sab = PipeWriter.create(16); new PipeWriter(sab).close(); return sab; };
   const finish = (c, code, signal) => {

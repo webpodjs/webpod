@@ -29,6 +29,32 @@ Cross-Origin-Embedder-Policy: require-corp
 
 **两个大文件带有 gzip 副本**（自 0.5 起），首次打开时会改为获取它们：引擎的客户机包（`engine/webpod-guest.data.gz`：22.2 MB 中的 5.9 MB，位于引擎的 dist 中，并在其 `engine-manifest.json` 中列为 `dataGzip`），以及宿主进程使用的 npm 只读树（`host-exec/tree.bin.gz`：17.1 MB 中的 4.0 MB）。CDN 会压缩文本，但不压缩 `application/octet-stream`，因此在浏览器支持 `DecompressionStream` 时，引擎和 SDK 会获取这些副本并边下载边解码（只读树直接解码进它的 `SharedArrayBuffer`）。请按原样提供它们，使用 `application/octet-stream`（或 `application/gzip`），**不要带 `Content-Encoding`**：浏览器解码后交出的副本不会被采用，文件本身会被重新获取。没有副本时会直接获取文件本身（只读树在其副本返回 404 之后）。`vite build` 会随 `hostExec.tree` 写出只读树的副本；以其他方式提供 host-exec 时，可用 `gzip -9 -k tree.bin` 生成，或使用 vite 插件的 `gzipCopy`，后者还会把只读树的大小写进 gzip 头，页面因此无需多一次复制即可解码。在 10 Mbit/s 下（HTTP/1.1，Chromium），首次打开一个带宿主进程的 `node-fast` Pod 下载了 64.2 MB（原为 93.5 MB），第一个宿主进程在 49 s 时运行（原为 71 s），客户机在 53 s 时就绪（原为 76 s）。
 
+### 没有跨源隔离时
+
+pod 需要 `SharedArrayBuffer`（它的引擎和宿主进程），因此需要一个跨源隔离的运行位置：页面本身，或执行源的 iframe。没有这样的位置时，`Pod.boot` 会在下载任何东西之前立即 reject，错误为 `WebPodError`，代码 `NOT_ISOLATED`（0.6.0 起；此前为 `UNSUPPORTED`），其消息说明在当前浏览器中为什么不行，以及怎样能让页面隔离。`isolationStatus()` 无需启动即可给出同样的信息：`{ isolated, engine, version, embedded, frameIsolation, reason }`（`engine` 为 `"chromium"`、`"firefox"`、`"webkit"`（iOS 上的所有浏览器）或 `"unknown"`；`embedded`：页面位于 iframe 中；`frameIsolation`：在此页面下执行源的 iframe 能否被隔离）。
+
+| 应用页面 | Chromium（Chrome、Edge） | Firefox、Safari |
+|---|---|---|
+| 顶层页面，带 COOP 和 COEP（或 `ensureCrossOriginIsolation()`） | 已隔离 | 已隔离 |
+| 顶层页面，不带它们 | pod 在页面中：发送这两个头；在执行源中：由 iframe 自己的 `Document-Isolation-Policy` 隔离（137 及以后） | 发送这两个头 |
+| 位于未隔离页面的 iframe 中（嵌入在其他站点页面中的组件） | pod 在页面中：应用页面发送 `Document-Isolation-Policy: isolate-and-require-corp`；在执行源中：同上，已隔离 | **应用发送什么都无法让它隔离**：在独立窗口中打开它 |
+
+`openIsolated(url?, target?)` 在独立窗口中打开 `url`（默认：页面自身），需要在用户点击时调用（弹窗拦截），浏览器拦截时返回 `false`。该窗口是顶层页面，由它自己的 COOP 和 COEP 头隔离（请在那里发送它们）。它与原 iframe 断开（没有 opener），存储也不是原 iframe 的：浏览器按顶层站点对 iframe 的存储分区，因此那里的 pod 有自己的文件，看不到嵌入应用中的文件。
+
+```js
+import { Pod, isolationStatus, openIsolated } from "@webpodjs/sdk";
+
+try {
+  pod = await Pod.boot({ ... });
+} catch (e) {
+  if (e.code !== "NOT_ISOLATED") throw e;
+  show(e.message); // 怎样能让页面隔离
+  if (isolationStatus().embedded) button.onclick = () => openIsolated(); // “在新标签页中打开”：顶层的应用
+}
+```
+
+没有隔离的 pod（单线程引擎、不用共享内存的宿主进程）不在 WebPod 之内：[design/noiso.md](design/noiso.md) 说明了它们需要什么，在有需求之前暂且搁置。自定义 `backend`（`@webpodjs/sdk/testing` 的 `createMemoryBackend()`）在任何地方都能启动。
+
 ## `vite build` 的产物
 
 ```

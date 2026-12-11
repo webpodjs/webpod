@@ -41,7 +41,7 @@ export const netCases = (origin) => threadsToo([
     "the other thread's recv: 0, after 100 ms or more 1, before 1 s 1",
     "[status 0]",
   ) },
-  { name: "wasix-wxprobe-sock", hostOnly: true, files: { "wxprobe.wasm": wxprobe, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os'), path = require('path');\nfs.chmodSync('wxprobe.wasm', 0o755);\nfor (const s of ['sock-tcp','sock-nonblock','sock-refused','sock-udp','sock-resolve','sock-opts','sock-errors','sock-child','sock-bulk','sock-unix','sock-sigpipe']) {\n  const r = spawnSync('./wxprobe.wasm', [s], { encoding: 'utf8', env: { ...process.env, WXPROBE_SELF: path.resolve('wxprobe.wasm') } });\n  process.stdout.write('=== ' + s + '\\n' + r.stdout + r.stderr + '[status ' + (r.status ?? 128 + os.constants.signals[r.signal]) + ']\\n');\n}\n" }, args: ["main.js"], stdout: lines(
+  { name: "wasix-wxprobe-sock", hostOnly: true, files: { "wxprobe.wasm": wxprobe, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os'), path = require('path');\nfs.chmodSync('wxprobe.wasm', 0o755);\nfor (const s of ['sock-tcp','sock-nonblock','sock-refused','sock-udp','sock-resolve','sock-opts','sock-errors','sock-child','sock-bulk','sock-unix','sock-sigpipe','sock-stdio']) {\n  const r = spawnSync('./wxprobe.wasm', [s], { encoding: 'utf8', env: { ...process.env, WXPROBE_SELF: path.resolve('wxprobe.wasm') } });\n  process.stdout.write('=== ' + s + '\\n' + r.stdout + r.stderr + '[status ' + (r.status ?? 128 + os.constants.signals[r.signal]) + ']\\n');\n}\n" }, args: ["main.js"], stdout: lines(
     "=== sock-tcp",
     "listening: AF_INET 127.0.0.1, a port: 1",
     "connect: 0 ",
@@ -194,6 +194,12 @@ export const netCases = (origin) => threadsToo([
     "=== sock-sigpipe",
     "MSG_NOSIGNAL: EPIPE",
     "[status 141]",
+    // (a connected socket as a child's stdin and stdout)
+    "=== sock-stdio",
+    "connected 0 accepted 1",
+    "child: exit 0",
+    "back: through a socket",
+    "[status 0]",
   ) },
   // A listener and a connection to it in one process (the pod's localhost: the net Worker's): accept, poll, the bytes both
   // ways, MSG_PEEK, MSG_WAITALL, half-close, a recv timeout, the peer's close
