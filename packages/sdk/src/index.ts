@@ -15,6 +15,8 @@ export type { WebPodErrorCode } from "./errors.js";
 export { detectFeatures } from "./features.js";
 export type { Features } from "./features.js";
 export { ensureCrossOriginIsolation } from "./coi.js";
+export { isolationStatus, openIsolated } from "./isolation.js";
+export type { BrowserEngine, IsolationStatus } from "./isolation.js";
 export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./coi.js";
 export { parseSize } from "./units.js";
 export { iterate, withAsyncIterator } from "./streams.js";

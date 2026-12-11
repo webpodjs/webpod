@@ -29,6 +29,32 @@ Serve the assets over **HTTP/2 or HTTP/3** from a server that schedules response
 
 **Two large files have gzip copies** (from 0.5), which a first open fetches instead: the engine's guest package (`engine/webpod-guest.data.gz`: 5.9 MB of 22.2, in the engine's dist and in its `engine-manifest.json` as `dataGzip`) and npm's tree for host processes (`host-exec/tree.bin.gz`: 4.0 MB of 17.1). CDNs compress text, not `application/octet-stream`, so the engine and the SDK fetch these copies where the browser has `DecompressionStream` and decode them as they come (the tree straight into its `SharedArrayBuffer`). Serve each as it is, as `application/octet-stream` (or `application/gzip`), **without `Content-Encoding`**: a copy the browser hands over decoded is not taken, and the file itself is fetched again. Without a copy the file itself is fetched (the tree after a 404 for its copy). `vite build` writes the tree's copy with `hostExec.tree`; for a host-exec served otherwise, make it with `gzip -9 -k tree.bin`, or with the vite plugin's `gzipCopy`, which also writes the tree's size into the gzip header so that the page decodes it without one more copy. A first open of a `node-fast` pod with host processes fetched 64.2 MB instead of 93.5 at 10 Mbit/s (HTTP/1.1, Chromium), its first host process ran at 49 s instead of 71 s and the guest was up at 53 s instead of 76 s.
 
+### Without cross-origin isolation
+
+A pod needs `SharedArrayBuffer` (its engine, its host processes), so it needs a cross-origin isolated place to run: the page, or the execution origin's frame. Where there is none, `Pod.boot` rejects at once, before it downloads anything, with `WebPodError` code `NOT_ISOLATED` (from 0.6.0; `UNSUPPORTED` before), whose message says why in this browser and what would isolate the page. `isolationStatus()` tells it without booting: `{ isolated, engine, version, embedded, frameIsolation, reason }` (`engine` `"chromium"`, `"firefox"`, `"webkit"` (every browser on iOS) or `"unknown"`; `embedded`: the page is in a frame; `frameIsolation`: an execution origin's frame can be isolated under this page).
+
+| The app's page | Chromium (Chrome, Edge) | Firefox, Safari |
+|---|---|---|
+| top-level, with COOP and COEP (or `ensureCrossOriginIsolation()`) | isolated | isolated |
+| top-level, without them | a pod in the page: send the headers; in an execution origin: isolated by the frame's `Document-Isolation-Policy` (137 and later) | send the headers |
+| in a frame of a page that is not isolated (a widget in another site's page) | a pod in the page: `Document-Isolation-Policy: isolate-and-require-corp` on the app's page; in an execution origin: isolated as above | **nothing the app sends isolates it**: open it in a window of its own |
+
+`openIsolated(url?, target?)` opens `url` (default: the page itself) in a window of its own, from a user's click (popup blockers), and returns `false` when the browser blocked it. That window is a top-level page, which its own COOP and COEP headers isolate (serve them there). It is cut off from the frame (no opener), and its storage is not the frame's: browsers partition a frame's storage by the top-level site, so a pod there has its own files, not the embedded app's.
+
+```js
+import { Pod, isolationStatus, openIsolated } from "@webpodjs/sdk";
+
+try {
+  pod = await Pod.boot({ ... });
+} catch (e) {
+  if (e.code !== "NOT_ISOLATED") throw e;
+  show(e.message); // what would isolate the page
+  if (isolationStatus().embedded) button.onclick = () => openIsolated(); // "Open in a new tab": the app, top-level
+}
+```
+
+Pods without isolation (a single-threaded engine, host processes without shared memory) are not part of WebPod: [design/noiso.md](design/noiso.md) has what they would take, set aside until there is a need. A custom `backend` (`createMemoryBackend()` of `@webpodjs/sdk/testing`) boots anywhere.
+
 ## What `vite build` produces
 
 ```

@@ -51,7 +51,7 @@ await pod.fs.readdir("/"); await pod.fs.mkdir("/x", { recursive: true }); await 
 await pod.dispose(); // further calls fail with DISPOSED
 ```
 
-Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`, `ENOSPC` (storage full), `ENOBUFS` (`pod.exec` past `maxBuffer`), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`, `AGENT_RESTARTED`: the guest agent started a new session, below).
+Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`, `ENOSPC` (storage full), `ENOBUFS` (`pod.exec` past `maxBuffer`), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `NOT_ISOLATED` (no cross-origin isolation where the pod would run: `isolationStatus()`, `openIsolated()`, docs/deploy.md "Without cross-origin isolation"), `DISPOSED`, `AGENT_RESTARTED`: the guest agent started a new session, below).
 
 **The guest agent restarting.** When the agent in the guest is killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, it starts a new session. What it ran has ended: a process's `exit` rejects with `AGENT_RESTARTED` (its output streams error with it), and so do the `pod.fs` calls and the other requests that waited for it. Retry what you need: the pod goes on with the new session, which gets the pod CA, host mode and the ports host processes hold in the guest again; a `pod.fs.watch` of a guest path goes on after an `overflow` event (rescan). The shared workspace (`/workspace`, the FS Worker) is not affected.
 
