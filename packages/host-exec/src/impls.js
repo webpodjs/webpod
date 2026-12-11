@@ -212,7 +212,7 @@ export const impls = {
         for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
       },
       patchProcessObject: (p) => {
-        Object.assign(p, { title: "node", argv: [...ctx.host.argv], execArgv: [...(ctx.host.execArgv ?? [])], pid: ctx.host.pid, ppid: ctx.host.ppid, execPath: ctx.host.execPath, debugPort: 9229 });
+        Object.assign(p, { title: "node", argv: [...ctx.host.argv], execArgv: [...(ctx.host.execArgv ?? [])], pid: ctx.host.pid, ppid: ctx.host.ppid, execPath: ctx.host.execPath, debugPort: ctx.inspectorPort ?? 9229 });
       },
       setEmitWarningSync: () => {},
       uptime: () => (hostNow0() - t0) / 1000,
