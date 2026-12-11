@@ -191,7 +191,7 @@ await pod.tools.remove("rg");
 | `@webpodjs/tool-coreutils` | 0.13.0-wp.1 | `coreutils` 及 73 个工具，排在镜像程序之后 | wasm | 112 | stdin | 仅镜像自带的（否则 exit 127） | 3.7 MB (11.4) |
 | `@webpodjs/tool-git` | 2.56.1-wp.2 | `git` | wasm (wasix-lite) | 96 | stdin, spawn | 仅镜像自带的 `git`（否则 exit 127） | 1.7 MB (4.6) |
 | `@webpodjs/tool-curl` | 8.23.0-wp.1 | `curl` | wasm (wasix-lite) | 80 | stdin, net | 仅镜像自带的 `curl`（否则 exit 127） | 1.5 MB (4.3) |
-| `@webpodjs/tool-cpython` | 3.15.2-wp.5 | `python3.15`、`cpython` | wasm (wasix-lite) | 144 | stdin, threads | 仅镜像自带的 `python3.15`（否则 exit 126） | 12.4 MB (21.3) |
+| `@webpodjs/tool-cpython` | 3.15.2-wp.6 | `python3.15`、`cpython`、`pip3.15` | wasm (wasix-lite) | 144 | stdin, threads | 仅镜像自带的 `python3.15`（否则 exit 126） | 12.4 MB (21.3) |
 | `@webpodjs/tool-pyodide` | 314.0.8-wp.3 | `python`、`python3`、`python3.14`、`pip`、`pip3`、`pip3.14` | node | 220 | （JSPI，由其自行检查） | 容器的 node | 6.9 MB (14.4) |
 | `@webpodjs/tool-postgres` | 19.0.0-wp.1 | `postgres` 与 `initdb`（各 800）、`psql` 与 `pg_isready`（各 48）、`pg_dump`（208） | node | 按命令 | stdin, net | 容器的 node | 7.9 MB (19.7) |
 | `@webpodjs/tool-valkey` | 9.1.1-wp.1 | `valkey-server` 与 `redis-server`（各 144）、`valkey-cli` 与 `redis-cli`（各 48） | node | 按命令 | stdin, net | 容器的 node | 1.0 MB (2.9) |
@@ -254,21 +254,22 @@ curl 8.23.0，带 OpenSSL 3.5 与 zlib（`--compressed`），是运行在宿主�
 - 域名解析是同步的（没有线程）：`--connect-timeout` 与 `--max-time` 不限制解析时间，IPv4 与 IPv6 依次尝试。
 - `.curlrc` 与 `.netrc` 读取 `$HOME` 中的。未启用宿主模式时 curl 是镜像自带的（没有则 exit 127）。
 
-### cpython（`python3.15`、`cpython`）
+### cpython（`python3.15`、`cpython`、`pip3.15`）
 
-CPython 官方的 WASI 构建，带 zlib、bz2、lzma、sqlite3、decimal 的 C 实现与 OpenSSL 3.5，是一个 abi 为 `wasix-lite` 的程序：一个用于运行脚本的轻量解释器（启动需 0.2 秒）。`python`、`python3` 与 `pip` 属于 Pyodide（见下文）。
+CPython 官方的 WASI 构建，带 zlib、bz2、lzma、sqlite3、decimal 的 C 实现与 OpenSSL 3.5，是一个 abi 为 `wasix-lite` 的程序：一个用于运行脚本的轻量解释器（启动需 0.2 秒），自带 pip（`pip3.15`，自 3.15.2-wp.6 起）。`python`、`python3` 与 `pip` 属于 Pyodide（见下文）。
 
 - **仅限宿主模式**：在容器中运行镜像自带的 `python3.15`，否则以 126 退出。
 - **REPL**（3.15.2-wp.4，配合 0.3.2 的宿主模式，其进程的子进程拥有父进程的终端）：终端上的 `python3.15` 是 CPython 的行式 REPL（显示其 banner、`>>>`，^D 退出；不是 PyREPL，它需要 termios，而 WASI 没有）。`PYTHON_BASIC_REPL` 只为 CPython 的 main 设置（由标准库的 `sitecustomize` 设置），不出现在程序的 `os.environ` 中（其子进程的环境中有）；你的环境中已有的值会保留。使用 `-S`、`-E` 或 `-I` 时，或者你自己的 `sitecustomize` 位于 `sys.path` 前面时则不设置：此时会先出现警告。在 `>>>` 处、`input()` 中、等待中（sleep、子进程、套接字）以及计算中（`while True: pass`：求值循环每 1024 次检查进行一次系统调用，宿主模式在那里投递信号）按下 ^C 都会触发 KeyboardInterrupt。
-- **进程**：`subprocess`（其子进程通过 `posix_spawn` 启动：与 node 进程的子进程一样是 Pod 中的程序，支持管道、cwd、env、退出码与信号）、`os.system` 与 `os.popen`（容器的 `sh -c`）、`os.posix_spawn`、`os.waitpid` 与 `os.kill`。没有 fork：`pass_fds` 会抛出 `ValueError`，也没有 `os.fork` 和 `multiprocessing`。`preexec_fn` 不会执行（3.15.2-wp.5；之前会抛出 `RuntimeError`），并会发出一次 `RuntimeWarning` 说明这一点。每个进程本身已是一个独立的进程组，这正是多数 `preexec_fn` 用 `setsid` 或 `setpgrp` 要做到的；`os.killpg` 会向该组的进程发送信号（3.15.2-wp.5）。
+- **进程**：`subprocess`（其子进程通过 `posix_spawn` 启动：与 node 进程的子进程一样是 Pod 中的程序，支持管道、cwd、env、退出码与信号）、`os.system` 与 `os.popen`（容器的 `sh -c`）、`os.posix_spawn`、`os.waitpid` 与 `os.kill`。没有 fork：`pass_fds` 会抛出 `ValueError`，也没有 `os.fork` 和 `multiprocessing`。`preexec_fn` 不会执行（3.15.2-wp.6；之前会抛出 `RuntimeError`），并会发出一次 `RuntimeWarning` 说明这一点。每个进程本身已是一个独立的进程组，这正是多数 `preexec_fn` 用 `setsid` 或 `setpgrp` 要做到的；`os.killpg` 会向该组的进程发送信号（3.15.2-wp.6）。`os.umask` 会保存传给它的掩码（初始为 0o022），但创建文件时不会应用它（3.15.2-wp.6；之前为 `AttributeError`）。
 - **套接字**：TCP、UDP、IPv6 与 Unix 套接字（在宿主进程之间；代理程序支持 `host-unix` 时也可与客户机的程序相连）、`select.poll`、`socket.getaddrinfo` 以及经由 Pod 网络的 `ssl`，与 node 进程一样：`urllib` 与 `http.client` 支持 http 与 https URL，以及 `http.server` 的 `HTTPServer`。`ssl` 使用容器在 `/etc/ssl` 下的 CA 文件验证，宿主模式会把 Pod 的 CA 放在那里；`SSL_CERT_FILE` 与 `SSL_CERT_DIR` 按 OpenSSL 的方式读取。
 - **线程**（3.15.2-wp.3）：`threading`、`queue`、`concurrent.futures` 的线程池、`socketserver` 的 `ThreadingMixIn` 与 `http.server` 的 `ThreadingHTTPServer`（`python -m http.server`），线程的套接字、子进程与文件与进程共用。每个线程是运行在进程共享内存上的一个 Worker：启动需 50–80 ms，占用页面约 5 MB（Chromium；WebKit 中处于其内存波动范围内），其 8 MiB 的栈位于 1 GiB 内存之内（同时约 120 个线程；更多可用 `threading.stack_size()`）。Ctrl-C 与 `kill` 能在 100 ms 内到达正在 join、锁或队列中等待的脚本（`KeyboardInterrupt`，或 SIGTERM 导致的结束）。启用线程后，程序的每次文件调用都经过其进程的 Worker：WebKit 启动它约需 0.8 秒（不带线程为 0.65 秒），Chromium 与之前相同。不支持 `pthread_exit`、`threading.get_native_id`、`signal.pthread_kill` 或 `sigwait`；没有 `ProcessPoolExecutor` 或 `multiprocessing`（没有 fork）。没有 `compression.zstd`；没有 `pwd`、`grp` 或 `fcntl`。
-- **ctypes**（3.15.2-wp.5）没有外部函数接口：CPython 的 WASI 构建没有 `_ctypes`，因为 libffi 没有 WASI 移植。`import ctypes` 可以成功，其类型都可用（`c_int` 等、`Structure`、`POINTER`、按 wasm32 尺寸计算的 `sizeof`）。
+- **ctypes**（3.15.2-wp.6）没有外部函数接口：CPython 的 WASI 构建没有 `_ctypes`，因为 libffi 没有 WASI 移植。`import ctypes` 可以成功，其类型都可用（`c_int` 等、`Structure`、`POINTER`、按 wasm32 尺寸计算的 `sizeof`）。
   - 加载库会抛出 `OSError`，与库不存在时相同（`CDLL`、`cdll.<name>`；`ctypes.util.find_library` 什么也找不到）。
   - 需要内存或函数的调用同样如此（`addressof`、`cast`、`memmove`、`create_string_buffer`、`CFUNCTYPE` 的回调）。
   - `pythonapi` 的符号会抛出 `AttributeError`。
   - 遇到这些错误会回退的程序可以运行：debugpy 及其 pydevd（VS Code 的 Python 调试器），之前它会在启动器的 `import ctypes` 处停住。之前 `import ctypes` 本身就会失败（`ModuleNotFoundError: _ctypes`）。
-- 标准库是一个 zip，不含测试、IDLE、Tk 与 ensurepip。你自己的包放在 `PYTHONPATH` 上（或 `PYTHONUSERBASE` 的 `lib/python3.15/site-packages`）。`sys.platform` 为 `"wasi"`；本地时间为 UTC。
+- **pip**（3.15.2-wp.6）：CPython 自带的 pip（ensurepip 中的 wheel，pip 26.2.2），位于包的 `site-packages`。`pip3.15 install <name>`（或 `python3.15 -m pip`）经 Pod 的网络从 PyPI 下载，`ssl` 信任其 TLS（见上；自 0.6.0 起在纯宿主 pod 中也是如此）。包的目录是只读的，所以 pip 会安装到用户 site 目录 `~/.local/lib/python3.15/site-packages`：两个命令都把 `PYTHONUSERBASE` 设为 `~/.local`（WASI 构建没有它就没有用户 site 目录）。`--target <dir>` 与 `--user` 都可用，venv 也可以（`python3.15 -m venv .venv`，带自己的 pip：它的 `bin/python` 是指向包中 `python.wasm` 的链接）。只支持纯 Python 的包：带 C 扩展的包没有 WASI 的 wheel，从源码构建又需要编译器。
+- 标准库是一个 zip，不含测试、IDLE 与 Tk。你自己的包放在 `PYTHONPATH` 上，或放进用户 site 目录。`sys.platform` 为 `"wasi"`；本地时间为 UTC。
 
 ### pyodide（`python`、`python3`、`pip`）
 

@@ -13,11 +13,12 @@
 | [部署与安全隔离](deploy.zh-CN.md) | [English](deploy.md) |
 | [宿主进程（快速 Node.js）](host-exec.zh-CN.md) | [English](host-exec.md) |
 | [WebAssembly 命令行工具（`wpm`）](tools.zh-CN.md) | [English](tools.md) |
+| [升级到 0.6](upgrade-0.6.zh-CN.md) | [English](upgrade-0.6.md) |
 | [升级到 0.5](upgrade-0.5.zh-CN.md) | [English](upgrade-0.5.md) |
 | [升级到 0.4](upgrade-0.4.zh-CN.md) | [English](upgrade-0.4.md) |
 | [升级到 0.3](upgrade-0.3.zh-CN.md) | [English](upgrade-0.3.md) |
 
-发布说明：[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
+发布说明：[0.6.0](release-notes/0.6.0.zh-CN.md)、[0.5.1](release-notes/0.5.1.zh-CN.md)、[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
 
 ## 参与贡献
 
