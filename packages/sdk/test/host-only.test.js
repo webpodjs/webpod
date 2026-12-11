@@ -65,7 +65,8 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.deepEqual(JSON.parse((await pod.exec("node", js(["killPid", 300, 0]))).stdout), { errno: 3 });
     // Routed to the guest at its start: refused, with the reason.
     await assert.rejects(pod.exec("node", ["--inspect", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --inspect needs the guest/.test(e.message));
-    await assert.rejects(pod.spawn("node", ["x.js"], { pty: true }).exit, (e) => e.code === "UNSUPPORTED" && /pty needs the guest/.test(e.message));
+    // (a pty is a host terminal: host-terminal.test.js)
+    assert.equal((await pod.exec("node", js(["exit", 0]), { pty: true })).code, 0);
     // Any other program: the guest's.
     await assert.rejects(pod.exec("git", ["status"]), (e) => e.code === "UNSUPPORTED" && /^UNSUPPORTED: git needs the guest/.test(e.message));
     await assert.rejects(pod.exec("sh", ["-c", "echo hi"], { pty: true }), (e) => e.code === "UNSUPPORTED" && /sh: a pty needs the guest/.test(e.message));
