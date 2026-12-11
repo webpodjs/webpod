@@ -282,7 +282,7 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "wasix-proc.js", "wasix-sock.js", "wasix-net.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "host-sh.js", "wsh.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "wasm-stop.js", "dev-vfs.js", "proc-vfs.js", "mem-report.js", "proc-lock.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "wasix-proc.js", "wasix-sock.js", "wasix-net.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "host-sh.js", "wsh.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "wasm-stop.js", "dev-vfs.js", "proc-vfs.js", "mem-report.js", "proc-lock.js", "fifo.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 // The inspector's io Worker (src/inspector-worker.js): a classic script of it and what it imports.
 {
   const files = ["net-client.js", "inspector/mailbox.js", "inspector/io.js", "inspector-worker.js"];

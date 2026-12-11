@@ -44,7 +44,10 @@ test("guest: false: options a host-only pod has no use for are refused", async (
   await refused({ memory: "1GiB", cpus: 2 }, /memory, cpus not allowed/);
   await refused({ network: { lan: "l" } }, /network\.lan/);
   await refused({ backend: createMemoryBackend() }, /custom backend/);
-  await assert.rejects(Pod.boot({ guest: "no", backend: createMemoryBackend() }), /guest: true or false/);
+  await assert.rejects(Pod.boot({ guest: "no", backend: createMemoryBackend() }), /guest: true, false or "on-demand"/);
+  // "on-demand": a full pod's options, a host-only pod's needs until its guest
+  await assert.rejects(Pod.boot({ guest: "on-demand", executionOrigin: false, engine: { fs } }), (e) => e.code === "EINVAL" && /on-demand.*needs hostExec/.test(e.message));
+  await assert.rejects(Pod.boot({ guest: "on-demand", executionOrigin: false, hostExec, engine: { fs }, backend: createMemoryBackend() }), /custom backend/);
 });
 
 test("guest: false: no engine; host processes run; what needs the guest fails at once, saying why", async () => {

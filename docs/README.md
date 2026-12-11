@@ -45,6 +45,7 @@ How webpod works inside, and the protocols between its parts. English only.
 - [Host-only pods: host processes without a guest](design/host-only.md)
 - [Host inspector: debugging host processes in place](design/host-inspector.md)
 - [Host terminals and a host shell for host-only pods](design/host-terminal.md)
+- [The tool store: wpm's packages once per origin](design/tool-store.md)
 - [L4 relay protocol](design/relay-protocol.md)
 - [CORS proxy protocol](design/cors-proxy-protocol.md)
 - [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)

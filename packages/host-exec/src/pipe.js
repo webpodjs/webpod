@@ -4,14 +4,15 @@
 // Layout: Uint32 [0] bytes written, [1] bytes read (both wrap at 2^32), [2] closed by the writer (1), or one end of file
 // for the reader to take (2: a terminal's ^D, the SDK's PipeWriter.eof), [3] the reader gone (PipeReader.close); the
 // data after 16 bytes.
-// The data capacity is a power of two, so a position is (count & (capacity - 1)) across the wrap.
+// The data capacity is a power of two, so a position is (count & (capacity - 1)) across the wrap. A pipe may be a part
+// of a larger buffer (at, length: a FIFO's in the pod's pool, fifo.js).
 const HDR = 16;
 // The realm's timer, taken when the module loads (in a host node Worker, before node replaces the global).
 const realmSetTimeout = globalThis.setTimeout;
 const sleep = (ms) => new Promise((r) => realmSetTimeout(r, ms));
 
-const view = (sab) => {
-  const i = new Int32Array(sab, 0, 4), d = new Uint8Array(sab, HDR), cap = d.length;
+const view = (sab, at = 0, length = sab.byteLength - at) => {
+  const i = new Int32Array(sab, at, 4), d = new Uint8Array(sab, at + HDR, length - HDR), cap = d.length;
   if (!cap || cap & (cap - 1)) throw new RangeError("pipe capacity must be a power of two, got " + cap);
   return { i, d, cap, mask: cap - 1 };
 };
@@ -79,7 +80,7 @@ let waitHook = null;
 export const setWaitHook = (fn) => { waitHook = fn; };
 
 export class PipeReader {
-  constructor(sab) { Object.assign(this, view(sab)); }
+  constructor(sab, at, length) { Object.assign(this, view(sab, at, length)); }
   available() { return used(this.i); }
   closed() { return Atomics.load(this.i, 2) !== 0; }
   /** Waits until data or EOF, at most ms (Infinity: no limit; with a hook, one slice); true if readable now. */
@@ -132,7 +133,7 @@ export class PipeReader {
 }
 
 export class PipeWriter {
-  constructor(sab) { Object.assign(this, view(sab)); }
+  constructor(sab, at, length) { Object.assign(this, view(sab, at, length)); }
   /** A new pipe's buffer; capacity is rounded up to a power of two. */
   static create(capacity = 1 << 20) {
     let cap = 1;

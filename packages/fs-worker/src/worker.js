@@ -2,7 +2,8 @@
 // /workspace. Created by the host (fsWorker() in @webpodjs/sdk); must be a dedicated module Worker
 // (OPFS sync access handles).
 //
-// host -> worker: init, attach (blk by serial, 9p by id; webpod-ws with a client: a host
+// host -> worker: init, open-volumes (init's volumes "later": the image's, then a volumes message again),
+//                attach (blk by serial, 9p by id; webpod-ws with a client: a host
 //                session), detach (a host session), detach-engine (the engine's pumps end; the
 //                next engine attaches again), fs-port, stop
 // The engine's memory (attach's of a disk or a share, snapshot-memory's, restore-memory's) comes with the first of
@@ -58,6 +59,10 @@
 //                 docs/design/agent-protocol.md "Read-only trees in the guest"): served from the SharedArrayBuffers
 //                 tree-add hands over, each over the ones before; no host sessions, no page port, nothing in storage.
 //                 Its volume has no mountPoint (trees: true): the SDK mounts it once there is a tree for the guest.
+//   webpod-tools: wpm's tool packages, kept once in the origin for every pod (src/tools.js; docs/design/tool-store.md),
+//                 at /run/webpod/tools for host processes and the guest: read-only, but for the tarballs a process
+//                 publishes through its .incoming/. No page port (tools: true). An ephemeral pod without the origin's
+//                 caches (cache: false), or an origin without OPFS, has none: the share answers, and says so.
 // The image's declared shares (its build.json's "shares", next to init.imageUrl) come first, in their order, the app's
 // others after them: an app that passes 0.4's two for node-fast, or none, gets 0.5's three, its boot snapshot's devices.
 // A build.json that is missing or not there within IMAGE_SHARES_MS leaves init.shares as they are.
@@ -68,6 +73,7 @@ import { serveWorkspace } from "./rpc.js";
 import { STORAGE_ADVICE, stalledStorageCalls, watchStorage } from "./storage-watch.js";
 import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
 import { TreeShare } from "./trees.js";
+import { CHANNEL as TOOLS_CHANNEL, ToolStore, opfsBackend } from "./tools.js";
 
 // This Worker's calls to the origin's storage, from the start: which one does not answer.
 watchStorage();
@@ -205,6 +211,7 @@ const SHARES = {
   "webpod-home": { mountPoint: "/root", store: "webpod-home", mode: 0o700 },
   "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777, maxBytes: 512 << 20 },
   "webpod-trees": { trees: true },
+  "webpod-tools": { mountPoint: "/run/webpod/tools", tools: true },
 };
 /** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, hosts }. */
 const shares = new Map();
@@ -531,9 +538,9 @@ function warnUnpacked(name, fs) {
   if (packsMode === "unpack" && fs?.storeVersion === 2) log("warn", `${name}: packs: false could not take it back to the format releases before packs read (EIO there); it opens here as it is (docs/design/workspace-packs.md)`);
 }
 
-/** A share's WorkspaceFs, opened at first use (webpod-trees': its TreeShare, there from init on). */
+/** A share's WorkspaceFs, opened at first use (webpod-trees': its TreeShare, webpod-tools': its ToolStore, there from init on). */
 function shareFs(sh) {
-  if (sh.trees) return Promise.resolve(sh.fs);
+  if (sh.trees || sh.tools) return Promise.resolve(sh.fs);
   sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
     if (sh.store) limitBuffered(fs);
     warnUnpacked(sh.id, fs);
@@ -543,6 +550,25 @@ function shareFs(sh) {
     return fs;
   });
   return sh.opening;
+}
+
+/**
+ * The webpod-tools share's store (src/tools.js): in the origin's OPFS (webpod-tools/), unless this is an ephemeral pod
+ * without the origin's caches or OPFS does not work here (then it has none, and says so to wpm).
+ */
+async function openToolStore(msize) {
+  let backend = null;
+  if (!ephemeral || ephemeral.cache) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      backend = opfsBackend(await root.getDirectoryHandle("webpod-tools", { create: true }));
+    } catch (e) {
+      log("info", `webpod-tools: no store here (${e?.message ?? e}): tools go into each pod's $HOME`);
+    }
+  }
+  const channel = backend && typeof BroadcastChannel === "function" ? new BroadcastChannel(TOOLS_CHANNEL) : null;
+  const estimate = navigator.storage?.estimate ? () => navigator.storage.estimate() : null;
+  return new ToolStore({ backend, locks: navigator.locks ?? null, log, msize, channel, estimate });
 }
 
 /** The changes made so far to the host sessions, the other tabs and the pages; `pages`: false, to the pages at most every PAGE_MS (pageEvents). */
@@ -771,6 +797,57 @@ function watchStalls() {
   }, Math.min(5000, storageTimeoutMs / 2));
 }
 
+/** init's 9P devices (the workspace's, the shares'), after the image's block devices in a volumes message. */
+const ninep = [];
+/** init's volumes "later": what open-volumes opens; null otherwise (or once open). */
+let volumesLater = null;
+let initDataBackend = "auto";
+/** What init found of the workspace (its ephemeral reason) and whether it restored a snapshot, for volumesReply. */
+let initWorkspace = { wsEphemeral: "", restore: false };
+
+/**
+ * The volumes message (init's reply, open-volumes'): the devices (the image's block devices, then the 9P ones), why
+ * storage is not persistent, dataFresh; sharePorts: fs-port serves the shares' page sides too (share: id).
+ */
+function volumesReply() {
+  const { wsEphemeral, restore } = initWorkspace;
+  const stalled = storageStalled();
+  const dataEphemeral = !volumes?.ephemeral ? "" : initDataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
+  // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
+  // snapshot's data disk can replace it.
+  const dataFresh = volumes !== null && volumes.dataFresh && !restore;
+  // fresh: every store of the pod opened from the origin's storage here was new (its data disk never written, its
+  // workspace without a log); false when one held data or another tab held it; unset when none was (in memory). The
+  // SDK tells the pod's first boot in the origin from its storage gone since (pod.backend.storage.lost).
+  const stores = ephemeral
+    ? []
+    : [
+        volumes && (dataEphemeral === "" ? dataFresh : dataEphemeral === "locked" ? false : null),
+        workspace && (wsEphemeral === "" ? workspace.fresh : wsEphemeral === "shared" || wsEphemeral === "locked" ? false : null),
+      ].filter((s) => s === true || s === false);
+  // indirect: large reads and writes may pass their data by descriptor into the engine memory
+  // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
+  const blocks = volumes
+    ? [
+        { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true, indirect: true },
+        { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
+      ]
+    : [];
+  return { type: "volumes", devices: [...blocks, ...ninep], ephemeral: { data: dataEphemeral, workspace: wsEphemeral, ...(ephemeral ? { pod: true } : {}), ...(stores.length ? { fresh: stores.every(Boolean) } : {}) }, dataFresh, sharePorts: true };
+}
+
+/** open-volumes: init's volumes "later" opened (the pod's guest attached), then its volumes message again. */
+async function onOpenVolumes() {
+  if (!volumes) {
+    if (!volumesLater) throw new Error('open-volumes: no image to open (init without imageUrl, or not with volumes: "later")');
+    const later = volumesLater;
+    volumes = await later.open();
+    volumesLater = null;
+    if (later.prefetch !== false) prefetch(typeof later.prefetch === "string" ? later.prefetch : `${later.imageUrl}.prefetch.json`);
+  }
+  post(volumesReply());
+}
+
 /** The shares the image declares (build.json next to its imageUrl), [] for none, null when it cannot be read. */
 async function imageShares(imageUrl) {
   let url = "build.json";
@@ -817,20 +894,20 @@ async function onInit(m) {
   lazyPoison = m.lazyRamPoison === true;
   lazyStoreMs = typeof m.lazyRamStoreMs === "number" ? m.lazyRamStoreMs : LAZY_STORE_MS;
   const dataBackend = ephemeral ? "memory" : (m.dataBackend ?? "auto");
-  volumes = m.imageUrl == null ? null : await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close()).catch(async (e) => {
+  // volumes "later" (a pod whose guest is attached later: docs/design/attach-guest.md): the image's volumes open at
+  // open-volumes, not now; its build.json's shares are the device layout's already.
+  const later = m.volumes === "later" && m.imageUrl != null;
+  if (later && m.restore) throw new Error('init: restore needs the image\'s volumes (not volumes: "later")');
+  const openVolumes = () => openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, dataBackend, m.onConflict ?? "fail", packedUrl, ephemeral ? ephemeral.cache : undefined), (v) => v.close()).catch(async (e) => {
     // Held after the wait for a page that is going: one that answers is open, one that does not is frozen.
     if (!/is already open in another tab or worker/.test(String(e?.message ?? e)) || (await holderAnswers(m.podId))) throw e;
     throw new Error(`pod ${JSON.stringify(m.podId)} is already open in another tab or worker, which does not answer: ${FROZEN_HOLDER}`);
   });
+  volumes = m.imageUrl == null || later ? null : await openVolumes();
+  volumesLater = later ? { open: openVolumes, dataBackend, prefetch: m.prefetch, imageUrl: m.imageUrl } : null;
+  initDataBackend = dataBackend;
   const tVolumes = performance.now();
-  // indirect: large reads and writes may pass their data by descriptor into the engine memory
-  // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
-  const devices = volumes
-    ? [
-        { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true, indirect: true },
-        { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
-      ]
-    : [];
+  const devices = ninep;
   let wsEphemeral = "";
   let tWorkspace = tVolumes;
   podId = m.podId;
@@ -850,7 +927,8 @@ async function onInit(m) {
     const store = ephemeral ? "" : def.store;
     const max = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : ephemeral && def.store ? ephemeral.maxBytes : 0;
     const limit = store === "" && max > 0 ? { maxBytes: Math.floor(max) } : {};
-    shares.set(id, { id, ...def, store, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
+    const fs = def.trees ? new TreeShare(msize) : def.tools ? await openToolStore(msize) : null;
+    shares.set(id, { id, ...def, store, ...limit, msize, fs, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -889,7 +967,7 @@ async function onInit(m) {
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
-  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, ...(sh.trees ? { trees: true } : { mountPoint: sh.mountPoint }) });
+  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, ...(sh.trees ? { trees: true } : { mountPoint: sh.mountPoint }), ...(sh.tools ? { tools: true } : {}) });
   // Their events reach their host sessions after each request; what no session takes is dropped here.
   if (shares.size && !workspace) setInterval(() => flushEvents(), 30);
   // webpod-home's (a share kept in OPFS), as the workspace's.
@@ -912,33 +990,22 @@ async function onInit(m) {
     });
   }
   const stalled = storageStalled();
-  const dataEphemeral = !volumes?.ephemeral ? "" : dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
+  initWorkspace = { wsEphemeral, restore: !!m.restore };
+  const reply = volumesReply();
+  const dataEphemeral = reply.ephemeral.data;
   if (stalled) {
     // In memory, then: what this tab writes is gone with it.
     const what = [dataEphemeral === "stalled" && "the data disk", wsEphemeral === "stalled" && "the workspace"].filter(Boolean);
     log("warn", `storage: ${stalled}: ${what.length ? `${what.join(" and ")} in memory in this tab (not kept), ` : ""}no snapshots; ${STORAGE_ADVICE}`);
   }
   watchStalls();
-  // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
-  // snapshot's data disk can replace it.
-  const dataFresh = volumes !== null && volumes.dataFresh && !m.restore;
-  // fresh: every store of the pod opened from the origin's storage here was new (its data disk never written, its
-  // workspace without a log); false when one held data or another tab held it; unset when none was (in memory). The
-  // SDK tells the pod's first boot in the origin from its storage gone since (pod.backend.storage.lost).
-  const stores = ephemeral
-    ? []
-    : [
-        volumes && (dataEphemeral === "" ? dataFresh : dataEphemeral === "locked" ? false : null),
-        workspace && (wsEphemeral === "" ? workspace.fresh : wsEphemeral === "shared" || wsEphemeral === "locked" ? false : null),
-      ].filter((s) => s === true || s === false);
   // Where an init's time goes (iOS took 200-400 ms more in 0.1.3 than in 0.1.2), with
   // the sync access handles Safari refused and the retries' waits.
   const ms = (a, b) => Math.round(b - a);
   const [retries, waited] = syncHandleRetries();
   const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
   log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes?.openTimings ?? "none"}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}${webkit ? `; WebKit's quota ${webkit.quota === undefined ? "unknown" : `${Math.round(webkit.quota / 2 ** 20)} MiB (${Math.round(webkit.ms)} ms after start)`}: new files ${webkit.writable ? "with createWritable" : "through sync access handles"}` : ""}`);
-  // sharePorts: fs-port serves the shares' page sides too (share: id).
-  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral, ...(ephemeral ? { pod: true } : {}), ...(stores.length ? { fresh: stores.every(Boolean) } : {}) }, dataFresh, sharePorts: true });
+  post(reply);
   if (volumes && m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
   // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
   // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.
@@ -1912,6 +1979,8 @@ self.onmessage = async ({ data: m }) => {
     switch (m?.type) {
       case "init":
         return await onInit(m);
+      case "open-volumes":
+        return await onOpenVolumes();
       case "attach":
         return onAttach(m);
       case "detach-engine":
@@ -1924,7 +1993,7 @@ self.onmessage = async ({ data: m }) => {
           // guest's v9fs sees the share's files as they are, cache=none).
           const sh = shares.get(String(m.share));
           if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
-          if (sh.trees) throw new Error(`fs-port: ${sh.id} serves the guest only`);
+          if (sh.trees || sh.tools) throw new Error(`fs-port: ${sh.id} has no page side`);
           const fs = await shareFs(sh);
           sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh, false) }));
           return;
