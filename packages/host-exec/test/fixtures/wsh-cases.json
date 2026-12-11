@@ -1,0 +1,872 @@
+[
+ {
+  "sh": "echo hello world",
+  "out": "hello world\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo -n no newline; echo",
+  "out": "no newline\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo -e 'a\\tb\\nc'",
+  "out": "a\tb\nc\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf '%s|%5s|%-5s|%d|%03d|%x|%o|%c\\n' a b c 42 7 255 8 hello",
+  "out": "a|    b|c    |42|007|ff|10|h\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf '%s\\n' one two three",
+  "out": "one\ntwo\nthree\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf 'no args %s\\n'",
+  "out": "no args \n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=1; y=$x$x; echo $y",
+  "out": "11\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "a=\"1 2   3\"; set -- $a; echo $#; echo \"$1\" \"$3\"",
+  "out": "3\n1 3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "a=\"1 2   3\"; set -- \"$a\"; echo $#",
+  "out": "1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "IFS=:; a=\"a::b:\"; set -- $a; echo $#; for i; do echo \"[$i]\"; done",
+  "out": "3\n[a]\n[]\n[b]\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "IFS=': '; a=\" a : b \"; set -- $a; echo $#; for i; do echo \"[$i]\"; done",
+  "out": "2\n[a]\n[b]\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set -- a \"b c\" d; for i in \"$@\"; do echo \"<$i>\"; done; echo \"$*\"; echo $#",
+  "out": "<a>\n<b c>\n<d>\na b c d\n3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set -- a \"b c\" d; IFS=-; echo \"$*\"; echo $*",
+  "out": "a-b c-d\na b c d\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set --; for i in \"$@\"; do echo \"x$i\"; done; echo \"n=$#\"",
+  "out": "n=0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set -- one two; echo \"${1}${2}\" ${#1} \"${3:-dflt}\" \"${3-unset}\" \"${1:+alt}\" \"${3:+alt}\"",
+  "out": "onetwo 3 dflt unset alt \n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "unset v; echo \"${v=assigned}\"; echo $v",
+  "out": "assigned\nassigned\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "v=hello.tar.gz; echo ${v%.*} ${v%%.*} ${v#*.} ${v##*.} ${#v}",
+  "out": "hello.tar hello tar.gz gz 12\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "v=abcabc; echo ${v/b/X} ${v//b/X} ${v:1} ${v:1:3} ${v: -2}",
+  "out": "aXcabc aXcaXc bcabc bca bc\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo ${undefined_var:-a b c}",
+  "out": "a b c\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"$(echo nested $(echo deep))\"",
+  "out": "nested deep\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $((1+2*3)) $((10/3)) $((10%3)) $((1<<4)) $(( (1+2)*3 )) $((7&3)) $((5|2)) $((-5)) $((!0)) $((3>2)) $((3==3?10:20))",
+  "out": "7 3 1 16 9 3 7 -5 1 1 10\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "i=0; while [ $i -lt 3 ]; do echo $i; i=$((i+1)); done",
+  "out": "0\n1\n2\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "i=0; until [ $i -ge 2 ]; do echo u$i; i=$((i+1)); done",
+  "out": "u0\nu1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "for i in 1 2 3 4; do if [ $i = 3 ]; then break; fi; echo $i; done",
+  "out": "1\n2\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "for i in 1 2 3 4; do if [ $i = 2 ]; then continue; fi; echo $i; done",
+  "out": "1\n3\n4\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "for i in a b; do for j in 1 2; do [ $j = 2 ] && continue 2; echo $i$j; done; done",
+  "out": "a1\nb1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "case abc in a*c) echo yes;; *) echo no;; esac",
+  "out": "yes\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "case x in a|b) echo ab;; x|y) echo xy;; esac",
+  "out": "xy\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "case \"a b\" in \"a b\") echo quoted;; esac",
+  "out": "quoted\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "case foo in *[!a-z]*) echo bad;; *) echo good;; esac",
+  "out": "good\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "f() { local x=inner; echo $x; }; x=outer; f; echo $x",
+  "out": "inner\nouter\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "f() { echo \"$#:$*\"; shift; echo \"$#:$*\"; }; f a b c",
+  "out": "3:a b c\n2:b c\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "f() { return 7; }; f; echo $?",
+  "out": "7\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "true && echo t1 || echo f1; false && echo t2 || echo f2",
+  "out": "t1\nf2\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "! true; echo $?; ! false; echo $?",
+  "out": "1\n0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "{ echo grouped; echo two; } | cat",
+  "out": "grouped\ntwo\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "(echo sub; exit 3); echo $?",
+  "out": "sub\n3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "(cd /; pwd); pwd | grep -c /",
+  "out": "/\n1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=1; (x=2); echo $x",
+  "out": "1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo a b | { read p q; echo \"$q $p\"; }",
+  "out": "b a\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf 'l1\\nl2\\nl3\\n' | while read l; do echo \"got $l\"; done",
+  "out": "got l1\ngot l2\ngot l3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"a:b:c\" | { IFS=: read x y z; echo $z $y $x; }",
+  "out": "c b a\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo out >/tmp/wsh-t1; cat /tmp/wsh-t1; echo more >>/tmp/wsh-t1; cat /tmp/wsh-t1; rm /tmp/wsh-t1",
+  "out": "out\nout\nmore\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo err 1>&2 2>/dev/null; echo after",
+  "out": "after\n",
+  "code": 0,
+  "err": true
+ },
+ {
+  "sh": "{ echo to-stderr >&2; } 2>&1 | cat",
+  "out": "to-stderr\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "ls /nonexistent-dir 2>/dev/null || echo failed",
+  "out": "failed\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $? ; false; echo $?",
+  "out": "0\n1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=$(false); echo $?",
+  "out": "1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "nosuchcommand_xyz; echo $?",
+  "out": "127\n",
+  "code": 0,
+  "err": true
+ },
+ {
+  "sh": "test -z \"\"; echo $?; test -n \"\"; echo $?; [ a = a ]; echo $?; [ 1 -lt 2 ]; echo $?; [ ! -f /etc ]; echo $?",
+  "out": "0\n1\n0\n0\n0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "[ -d / -a -f /etc/passwd ]; echo $?; [ -f / -o -d / ]; echo $?",
+  "out": "0\n0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "eval 'echo eval $((2+3))'",
+  "out": "eval 5\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x='a b'; eval \"y=\\$x\"; echo \"$y\"",
+  "out": "a b\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set -- x y z; shift 2; echo $1 $#",
+  "out": "z 1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo ${10:-ten}",
+  "out": "ten\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "cd /tmp && mkdir -p wshglob && cd wshglob && touch b.txt a.txt c.md && echo *.txt && echo *.none && cd .. && rm -r wshglob",
+  "out": "a.txt b.txt\n*.none\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo 'single $x' \"double $((1))\" \\$escaped",
+  "out": "single $x double 1 $escaped\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo a\\ b \"c\\\"d\" 'e'\"f\"",
+  "out": "a b c\"d ef\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=5; echo $((x+=2)) $x $((x++)) $x $((--x))",
+  "out": "7 7 7 8 7\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf '%s\\n' \"$(printf 'a\\n\\n\\n')\" end",
+  "out": "a\nend\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set -e; false || true; echo still; (false); echo nope",
+  "out": "still\n",
+  "code": 1,
+  "err": false
+ },
+ {
+  "sh": "set -u; echo ${unset_var-ok}; echo $unset_var2; echo not reached",
+  "out": "ok\n",
+  "code": 2,
+  "err": true
+ },
+ {
+  "sh": "trap 'echo trapped' EXIT; echo before",
+  "out": "before\ntrapped\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=1; readonly x; x=2; echo $x",
+  "out": "",
+  "code": 2,
+  "err": true
+ },
+ {
+  "sh": "command -v echo; command -v nosuch_xyz; echo $?",
+  "out": "echo\n127\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "getopts_test() { while getopts ab:c o; do echo \"$o ${OPTARG-}\"; done; shift $((OPTIND-1)); echo \"rest $*\"; }; getopts_test -a -b val -c x y",
+  "out": "a \nb val\nc \nrest x y\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $(( 0x10 + 010 ))",
+  "out": "24\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "v=; echo ${v:-empty} ${v-set}",
+  "out": "empty\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"${#}\" \"$#\"",
+  "out": "0 0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "a=1 b=2; echo $a$b",
+  "out": "12\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $(( $(echo 3) * 4 ))",
+  "out": "12\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "basename /a/b/c.txt; basename /a/b/c.txt .txt; dirname /a/b/c.txt; dirname c; dirname /",
+  "out": "c.txt\nc\n/a/b\n.\n/\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf 'x\\ny\\nz\\n' | head -n 2; printf 'x\\ny\\nz\\n' | tail -n 1; printf 'x\\ny\\nz\\n' | wc -l",
+  "out": "x\ny\nz\n3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "f() { echo \"$@\"; }; f \"a b\" c",
+  "out": "a b c\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $((10 > 3 && 2 > 1))",
+  "out": "1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=abc; case $x in (abc) echo paren-pattern;; esac",
+  "out": "paren-pattern\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "for i in $(seq 3); do printf $i; done; echo",
+  "out": "123\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo a; exit 4; echo b",
+  "out": "a\n",
+  "code": 4,
+  "err": false
+ },
+ {
+  "sh": "x=$(echo a; exit 5); echo \"$x $?\"",
+  "out": "a 5\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo start | (read l; echo \"sub:$l\")",
+  "out": "sub:start\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "f() { echo in-f; }; f | tr a-z A-Z",
+  "out": "IN-F\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf 'b\\na\\nc\\n' | sort | head -1",
+  "out": "a\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "yes | head -n 2",
+  "out": "y\ny\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $(( 1 + ))",
+  "out": "",
+  "code": 2,
+  "err": true
+ },
+ {
+  "sh": "if true; then :; fi; echo ok",
+  "out": "ok\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"a\" > /dev/null; echo $?",
+  "out": "0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo ${x:=dflt} $x",
+  "out": "dflt dflt\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "[ \"abc\" \\< \"abd\" ]; echo $?",
+  "out": "0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $((08))",
+  "out": "",
+  "code": 2,
+  "err": true
+ },
+ {
+  "sh": "cat <<EOF\nhere $((1+1)) \\$x 'q'\nEOF",
+  "out": "here 2 $x 'q'\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "cat <<'EOF'\nliteral $x\nEOF",
+  "out": "literal $x\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "cat <<-EOF\n\ttabbed\n\tEOF",
+  "out": "tabbed\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "read -r line <<EOF\nback\\slash\nEOF\necho \"$line\"",
+  "out": "back\\slash\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=1\nif [ $x = 1 ]\nthen\n  echo multi\nfi",
+  "out": "multi\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "f() {\n  echo body\n}\nf",
+  "out": "body\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "seq 5 | grep 3",
+  "out": "3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf 'a\\nb\\nc\\n' | sort -r | head -n 2 | tr a-z A-Z",
+  "out": "C\nB\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "yes hello | head -n 3",
+  "out": "hello\nhello\nhello\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "sleep 0.1 & wait; echo waited",
+  "out": "waited\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "sleep 0.2 & p=$!; [ -n \"$p\" ] && echo has-pid; wait $p; echo $?",
+  "out": "has-pid\n0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "(exit 3) & wait $!; echo $?",
+  "out": "3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "false & wait $!; echo $?",
+  "out": "1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "exec 3>/tmp/wsh-fd3; echo three >&3; exec 3>&-; cat /tmp/wsh-fd3; rm /tmp/wsh-fd3",
+  "out": "three\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo 'echo sourced $1; return 4; echo no' > /tmp/wsh-src.sh; . /tmp/wsh-src.sh arg; echo $?; rm /tmp/wsh-src.sh",
+  "out": "sourced arg\n4\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set -x; echo traced; set +x; echo quiet",
+  "out": "traced\nquiet\n",
+  "code": 0,
+  "err": true
+ },
+ {
+  "sh": "x=\"a b\"; set -x; y=$x; echo \"$y\"; set +x",
+  "out": "a b\n",
+  "code": 0,
+  "err": true
+ },
+ {
+  "sh": "f() { g() { echo inner-g; }; g; }; f; g",
+  "out": "inner-g\ninner-g\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf '%b\\n' 'tab\\there' 'oct\\101'",
+  "out": "tab\there\noctA\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf '%5.2f|%e|%-3d|%+d\\n' 3.14159 12345.678 5 3",
+  "out": " 3.14|1.234568e+04|5  |+3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"$(case x in x) echo inside-case;; esac)\"",
+  "out": "inside-case\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"$(echo \"nested \\\"quotes\\\"\")\"",
+  "out": "nested \"quotes\"\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "v=\"pre-mid-post\"; p=\"pre-\"; echo ${v#\"$p\"} ${v#$p}",
+  "out": "mid-post mid-post\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "v='*'; echo \"$v\" $v | head -c 3; echo",
+  "out": "* F\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "unset IFS; x=\"a  b\"; set -- $x; echo $#",
+  "out": "2\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "IFS=; x=\"a  b\"; set -- $x; echo $#",
+  "out": "1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "i=0; while :; do i=$((i+1)); [ $i -gt 3 ] && break; done; echo $i",
+  "out": "4\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=0; : $((x=5)); echo $x",
+  "out": "5\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"a b c\" | { read a rest; echo \"$rest\"; }",
+  "out": "b c\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"  lead trail  \" | { read v; echo \"[$v]\"; }",
+  "out": "[lead trail]\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"x\" | read v; echo \"[$v]\"",
+  "out": "[]\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "test 2 -gt 1 -a 3 -gt 2; echo $?",
+  "out": "0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "[ -z \"$EMPTY_X\" ] && [ -n \"x\" ]; echo $?",
+  "out": "0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "[ \"$((1+1))\" -eq 2 ]; echo $?",
+  "out": "0\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo $(( -7 / 2 )) $(( -7 % 2 ))",
+  "out": "-3 -1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "cd /tmp; cd /; cd -; pwd",
+  "out": "/tmp\n/tmp\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "cd /nonexistent 2>/dev/null; echo $?",
+  "out": "2\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo ${PWD+set} ${OLDPWD+set}",
+  "out": "set\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "trap 'echo INT-trapped' INT; kill -INT $$; echo after-kill",
+  "out": "INT-trapped\nafter-kill\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "trap 'echo exit-trap $?' EXIT; exit 3",
+  "out": "exit-trap 3\n",
+  "code": 3,
+  "err": false
+ },
+ {
+  "sh": "f() { trap 'echo func-exit' EXIT; }; f; echo body",
+  "out": "body\nfunc-exit\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "sh -c 'echo child-sh $0 $1' name arg1",
+  "out": "child-sh name arg1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "x=1; export x; sh -c 'echo exported=$x'",
+  "out": "exported=1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "y=2; sh -c 'echo notexported=$y'",
+  "out": "notexported=\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "z=3 sh -c 'echo prefixed=$z'; echo after=${z-unset}",
+  "out": "prefixed=3\nafter=unset\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "command echo via-command",
+  "out": "via-command\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "kill -l 9",
+  "out": "KILL\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo a | cat - /dev/null",
+  "out": "a\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf \"%s %s\\n\" a b c",
+  "out": "a b\nc \n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "printf \"%d\\n\" \"'A\"",
+  "out": "65\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "set -- \"a b\" c; eval 'echo $#'",
+  "out": "2\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "for x in \"a b\" c; do echo $x; done",
+  "out": "a b\nc\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo \"$(seq 3 | wc -l)\"",
+  "out": "3\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": ":> /tmp/wsh-empty; [ -s /tmp/wsh-empty ]; echo $?; rm /tmp/wsh-empty",
+  "out": "1\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "mkdir -p /tmp/wsh-d/a/b && touch /tmp/wsh-d/a/b/f && rm -r /tmp/wsh-d && [ ! -e /tmp/wsh-d ] && echo removed",
+  "out": "removed\n",
+  "code": 0,
+  "err": false
+ },
+ {
+  "sh": "echo | cat; echo \"empty line above\"",
+  "out": "\nempty line above\n",
+  "code": 0,
+  "err": false
+ }
+]

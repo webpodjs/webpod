@@ -1417,6 +1417,8 @@ export class HostExecController implements HostExecSide {
       if (e.signal?.(signum)) continue;
       if (NO_DEFAULT_END.has(signum) || !name) continue;
       e.kill(name);
+      // (its parent sees it end by the signal, as #killPid tells it)
+      if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid: e.pid, signal: name });
     }
   }
 

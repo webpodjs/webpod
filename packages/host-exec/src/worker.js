@@ -200,8 +200,8 @@ async function boot(m) {
   const givenChunks = { ...m.libChunks };
   const libChunks = new Map();
   let libChunk = null;
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -1273,6 +1273,8 @@ async function boot(m) {
       useSignals: () => host.useSignals(),
       // sh -c's runner (host-sh.js): the source its route's node -e evaluates
       shell: SHELL_RUNNER,
+      // the host shell (wsh.js) of a pod without a guest: the source its route's node -e evaluates
+      wsh: WSH_SOURCE,
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
     }),
     configurable: true,

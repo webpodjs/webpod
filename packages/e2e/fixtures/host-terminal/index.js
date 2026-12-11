@@ -98,6 +98,31 @@ async function run() {
     ].join("\n"));
     const np = await pod.exec("node", ["pty.js"], { cwd: "/workspace" });
     out.nodePty = { code: np.code, stdout: np.stdout, stderr: np.stderr };
+
+    // The host shell: sh -c of a script beyond the old subset, a script file, and an interactive one on a terminal
+    const sc = await pod.exec("sh", ["-c", "for i in 1 2 3; do printf %s $i; done; echo; x=$(echo sub | tr a-z A-Z 2>/dev/null || echo SUB); echo \"[$x]\"; echo abc | node -e \"process.stdin.on('data', (d) => process.stdout.write(String(d).toUpperCase()))\"; case $HOME in /root) echo home;; esac; exit 4"]);
+    out.shC = { code: sc.code, stdout: sc.stdout, stderr: sc.stderr };
+    await pod.fs.writeFile("/workspace/run.sh", "#!/bin/sh\nset -e\necho \"script $# $1\"\nf() { echo \"in f: $*\"; }\nf a b\n", { mode: 0o755 });
+    const sf = await pod.exec("node", ["-e", "console.log(require('child_process').execSync('./run.sh one', { cwd: '/workspace' }).toString().trim())"]);
+    out.shScript = { code: sf.code, stdout: sf.stdout, stderr: sf.stderr };
+    const sh = terminal(pod, "sh", [], { env: { HOME: "/root", PS1: "\\w \\$ " } });
+    await sh.until("/workspace # ");
+    await sh.type("echo hi $((6*7))\r");
+    await sh.until("hi 42");
+    await sh.type("cd /tmp && pwd\r");
+    await sh.until("/tmp # ");
+    await sh.type("node -e \"setInterval(() => {}, 1000); console.log('ready-' + 1)\"\r");
+    await sh.until("ready-1");
+    await sh.type("\x03");
+    await sh.until(/ready-1[\s\S]*\/tmp # $/);
+    await sh.type("echo status $?\r");
+    await sh.until("status 130");
+    await sh.type("node -e \"process.stdin.once('data', (d) => { console.log('read ' + String(d).trim()); process.exit(0); })\"\r");
+    await new Promise((r) => setTimeout(r, 1500));
+    await sh.type("typed\r");
+    await sh.until("read typed");
+    await sh.type("exit 3\r");
+    out.shInteractive = { exit: await sh.p.exit, screen: sh.text };
   } finally {
     await pod.dispose();
   }

@@ -1,0 +1,55 @@
+// The host shell (src/wsh.js, docs/design/host-terminal.md section 4) in node: each case's output and exit status as
+// busybox ash gave them (fixtures/wsh-cases.json, made with busybox 1.36's ash -c). With busybox on PATH
+// (WSH_ASH=1), each case runs in its ash too.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { WSH_SOURCE } from "../src/wsh.js";
+
+const cases = JSON.parse(readFileSync(new URL("./fixtures/wsh-cases.json", import.meta.url), "utf8"));
+const env = { PATH: process.env.PATH, HOME: "/root" };
+const wsh = (args, opts = {}) => spawnSync(process.execPath, ["-e", WSH_SOURCE, "--", ...args], { encoding: "utf8", env, timeout: 20000, ...opts });
+
+test("wsh: sh -c as busybox ash runs it", () => {
+  const failed = [];
+  for (const c of cases) {
+    // (the cases write under /tmp, as when they were made)
+    const r = wsh(["-c", c.sh], { cwd: "/tmp" });
+    if (r.stdout !== c.out || r.status !== c.code || (r.stderr !== "") !== c.err) failed.push({ sh: c.sh, want: { out: c.out, code: c.code, err: c.err }, got: { out: r.stdout, code: r.status, err: r.stderr } });
+    if (process.env.WSH_ASH === "1") {
+      const a = spawnSync("busybox", ["ash", "-c", c.sh], { encoding: "utf8", env, cwd: "/tmp" });
+      assert.equal(a.stdout, c.out, "ash: " + c.sh);
+    }
+  }
+  assert.deepEqual(failed, []);
+});
+
+test("wsh: a script file, its arguments, stdin, set -e, syntax errors", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wsh-"));
+  try {
+    const f = join(dir, "s.sh");
+    require_write(f, "#!/bin/sh\necho \"$0 $# $2\"\nshift\necho \"$@\"\n");
+    const r = wsh([f, "a", "b c"]);
+    assert.equal(r.stdout, f + " 2 b c\nb c\n");
+    assert.equal(wsh([], { input: "echo from stdin; exit 6" }).status, 6);
+    assert.equal(wsh(["-s", "x", "y"], { input: "echo $1$2" }).stdout, "xy\n");
+    const e = wsh(["-e", "-c", "echo a; false; echo b"]);
+    assert.deepEqual([e.stdout, e.status], ["a\n", 1]);
+    const s = wsh(["-c", "if true; then echo x"]);
+    assert.equal(s.status, 2);
+    assert.match(s.stderr, /syntax error|expecting/);
+    assert.equal(wsh(["-c", "nosuch_cmd_x"]).status, 127);
+    // node's own variables: WEBPOD_SH_NODE_<x> for the shell, NODE_<x> for its commands
+    const n = spawnSync(process.execPath, ["-e", WSH_SOURCE, "--", "-c", "echo $NODE_ENV; node -e 'console.log(process.env.NODE_ENV)'"], { encoding: "utf8", env: { ...env, WEBPOD_SH_NODE_ENV: "production" } });
+    assert.equal(n.stdout, "production\nproduction\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function require_write(p, text) {
+  spawnSync(process.execPath, ["-e", "require('fs').writeFileSync(process.argv[1], process.argv[2], { mode: 0o755 })", p, text]);
+}

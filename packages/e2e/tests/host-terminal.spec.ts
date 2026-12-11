@@ -20,4 +20,7 @@ test('host-only pod: terminals on the host', async ({ page, browserName }) => {
   expect(r.nodePty.code, r.nodePty.stderr).toBe(0);
   expect(r.nodePty.stdout).toContain('child true 70');
   expect(r.nodePty.stdout).toMatch(/exit 0 0/);
+  expect(r.shC).toEqual({ code: 4, stdout: '123\n[SUB]\nABC\nhome\n', stderr: '' });
+  expect(r.shScript).toEqual({ code: 0, stdout: 'script 1 one\nin f: a b\n', stderr: '' });
+  expect(r.shInteractive.exit, r.shInteractive.screen).toEqual({ code: 3, signal: null });
 });
