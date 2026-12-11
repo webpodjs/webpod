@@ -206,6 +206,7 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 - **终端**（0.6.0 起）：带 `pty` 的 `pod.spawn`（`node`、`npm`、`npx` 或工具包的命令）在页面上的终端里运行它（`docs/design/host-terminal.md`）：`isTTY`、窗口大小和 `resize`（`SIGWINCH`）、raw 模式（`setRawMode`，或 WASI 程序的），以及 cooked 模式下进程读取之前在终端里编辑并回显的一行（退格、`^U`、`^W`）；`^C` 和 `^\` 作为 `SIGINT` 和 `SIGQUIT` 发给该进程及其启动的子进程，`^D` 为一次文件结束。stdout 就是屏幕（合并 stderr，`\n` 输出为 `\r\n`）。不带脚本的 `node` 在终端上是它的 REPL。node-pty 的终端（扩展打开的）也是这种终端，`pod.spawn("sh", [], { pty })` 也是：交互式的宿主 shell。
 - **网络**：`pod.fetch`、`pod.net.connect` 和预览可以访问宿主进程的服务器；没有程序监听的端口会立即被拒绝（`ECONNREFUSED`）。宿主进程的 socket 与完整 pod 一样经 net Worker 的路由、CORS 代理和 relay 出站。
 - **状态**：`pod.guestState` 为 `"none"`，`pod.ready.guest` 以 `UNSUPPORTED` reject，`pod.console` 为 `UNSUPPORTED`。
+- **之后再挂上客户机**（0.6.0 起；`docs/design/attach-guest.md`）：`Pod.boot({ guest: "on-demand", ... })` 启动一个纯宿主 pod，它接受完整 pod 的选项（`engine.manifestUrl`、`image`、`bootSnapshot`、`memory` 等；`engine.fs` 带镜像，其 FS Worker 之后才打开镜像：以数据形式给出时 SDK 会在 init 中加上 `volumes: "later"`），启动时不下载引擎和镜像。`pod.attachGuest()` 把客户机启动进这个 pod：FS Worker 打开镜像的卷，引擎阶段与分阶段启动的相同（包括启动快照），宿主进程继续运行，客户机也能访问它们的服务器。期间（`guestState` 为 `"booting"`）需要客户机的调用会等待它，与分阶段启动中客户机就绪前一样；就绪后（`"ready"`）pod 即完整 pod：`sh` 是客户机的，其他程序以及宿主进程的客户机子进程都在那里运行。挂接前已在运行的进程保持启动时的模式（宿主 shell 的终端仍是宿主 shell）。`pod.on("guest-state")` 报告每次变化；挂接失败（`"failed"`）可以重试；`pod.ready.guest` 即挂接的结果。在 e2e 测试中，base 镜像冷启动挂接约 5 秒。页面可以在收到 `needsguest` 时提供这一选项。
 
 纯宿主 pod 与完整 `node-fast` pod 首次启动的下载量对比（本版本的执行源，按实际传输的压缩大小）：
 

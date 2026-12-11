@@ -687,6 +687,7 @@ export class HostExecController implements HostExecSide {
   #offHeld: (() => void) | null = null;
   /** Waiting for the backend's guest (a staged boot; its unsubscribe). */
   #offGuest: (() => void) | null = null;
+  #offAttach: (() => void) | null = null;
   /** Why the Workers are not this SDK's (#incompatible), once one said. */
   #incompatibleReason: string | null = null;
   /** Told when `status` changes (an execution origin's mirror of it), and the tool index. */
@@ -771,6 +772,7 @@ export class HostExecController implements HostExecSide {
     }
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
     c.#watchGuest();
+    c.#watchAttach();
     await c.#start();
     return c;
   }
@@ -803,6 +805,27 @@ export class HostExecController implements HostExecSide {
 
   #guestBooting(): boolean {
     return this.#backend.guestState === "booting";
+  }
+
+  /**
+   * An on-demand pod's attach (docs/design/attach-guest.md): the idle Workers, booted for a pod without a guest, go and
+   * the next ones boot with it; what comes from it is taken once it is up. Running processes keep the mode they began in.
+   */
+  #watchAttach(): void {
+    if (!this.#backend.onGuestState || !this._noGuest()) return;
+    this.#offAttach = this.#backend.onGuestState((state) => {
+      if (state !== "booting" || this.#disposed) return;
+      this.#offAttach?.();
+      this.#offAttach = null;
+      for (const p of [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)])
+        void p.then(
+          (w) => this.#retire(w),
+          () => {},
+        );
+      this.#fill();
+      this.#fillWasi();
+      this.#watchGuest();
+    });
   }
 
   /** What host processes take from the guest, once it is up (at once when it is). */
@@ -1218,6 +1241,7 @@ export class HostExecController implements HostExecSide {
     this.#unhold();
     this.#offHeld?.();
     this.#offGuest?.();
+    this.#offAttach?.();
     this.#statusListeners.clear();
     for (const q of this.#queue.splice(0)) q();
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
