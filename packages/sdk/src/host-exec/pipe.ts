@@ -2,7 +2,7 @@
  * A one-way byte pipe in a SharedArrayBuffer (stdin of host processes): the writer is asynchronous
  * (the page's event loop), the reader a host process blocked in `Atomics.wait`. Same layout as
  * @webpodjs/host-exec's reader: Int32 [0] bytes written, [1] bytes read (both wrap at 2^32),
- * [2] closed; data after 16 bytes. The capacity is a power of two so the counters wrap cleanly.
+ * [2] closed (1), or one end of file for the reader to take (2: a terminal's ^D); data after 16 bytes. The capacity is a power of two so the counters wrap cleanly.
  */
 const HDR = 16;
 
@@ -34,7 +34,7 @@ export class PipeWriter extends PipeEnd {
   async write(data: Uint8Array): Promise<void> {
     let o = 0;
     while (o < data.length) {
-      if (this.closed()) throw Object.assign(new Error("EPIPE: pipe closed"), { code: "EPIPE" });
+      if (Atomics.load(this.i, 2) === 1) throw Object.assign(new Error("EPIPE: pipe closed"), { code: "EPIPE" });
       const w = Atomics.load(this.i, 0);
       const r = Atomics.load(this.i, 1);
       const free = this.d.length - ((w - r) >>> 0);
@@ -50,6 +50,21 @@ export class PipeWriter extends PipeEnd {
       Atomics.notify(this.i, 0);
       o += k;
     }
+  }
+
+  /**
+   * One end of file: the reader's next read that finds nothing returns 0 once, and reads on after it (a terminal's ^D).
+   * False when the pipe is closed or one is pending already.
+   */
+  eof(): boolean {
+    const ok = Atomics.compareExchange(this.i, 2, 0, 2) === 0;
+    if (ok) Atomics.notify(this.i, 0);
+    return ok;
+  }
+
+  /** An end of file the reader has not taken yet. */
+  eofPending(): boolean {
+    return Atomics.load(this.i, 2) === 2;
   }
 
   /** End of input: the reader sees EOF once it has read what is buffered. */
@@ -76,6 +91,8 @@ export class PipeReader extends PipeEnd {
       // Closed: EOF unless the writer's last bytes came in after the look above (it writes before it closes).
       if (this.closed()) {
         if (this.available() > 0) continue;
+        // (one end of file, eof(): taken)
+        Atomics.compareExchange(this.i, 2, 2, 0);
         return 0;
       }
       if (!block) return -1;

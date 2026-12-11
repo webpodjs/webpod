@@ -33,7 +33,8 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(counted(node?.server['/workspace']) && counted(node?.server['/root']), JSON.stringify(r.stats)).toBe(true);
   expect(node.p9.types.Twalk).toBeGreaterThan(0);
   expect(counted(probe?.server['/workspace']) && counted(probe?.calls) && probe.calls.fd_read[0] > 0, JSON.stringify(r.stats)).toBe(true);
-  expect(r.pty).toBe("node-pty: a terminal's program runs in the guest, and this pod has none (guest: false)");
+  // (node-pty's terminal is a host one: host-terminal.spec.ts)
+  expect(r.pty).toBe('forked');
   expect(r.etc).toBe('ENOENT');
   expect(r.home).toBe('h');
   expect(r.homeFromPage).toBe('h');

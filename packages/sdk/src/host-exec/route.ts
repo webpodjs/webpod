@@ -180,7 +180,8 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   const guest = (reason: string): TopRoute => ({ runner: "guest", reason });
   const mode = req.env?.WEBPOD_NODE;
   if (mode === "guest") return guest("WEBPOD_NODE=guest");
-  if (req.pty) return guest("pty");
+  // (a host-only pod's terminals are the host's: docs/design/host-terminal.md)
+  if (req.pty && !ctx.noGuest) return guest("pty");
   if (req.user !== undefined) return guest("user");
   const cwd = req.cwd ?? ctx.workspace;
   if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return guest(`cwd outside ${ctx.workspace}`);

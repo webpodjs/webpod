@@ -5,7 +5,8 @@
 // process.kill of the pid signals the program's process group in the guest. Its output is taken as the stream hands it
 // to the program: a paused stream (pause(), handleFlowControl's XOFF) takes none, and the controller sends no more than
 // its window ahead (out-ack), so the program waits on its writes, as on a terminal nobody reads. At the program's end
-// the stream ends once its output is read, then onexit(code, signal). No guest (a host-only pod): fork throws.
+// the stream ends once its output is read, then onexit(code, signal). No guest (a host-only pod): the program is a host
+// process on a terminal of the page's (the SDK's host terminal), started the same way.
 
 const UV_EOF = -4095, S_IFCHR = 0o020000;
 const fail = (code, errno) => { throw { code, errno }; };
@@ -31,7 +32,6 @@ export function nodePtyBinding(ctx) {
     fork(file, args, env, cwd, cols, rows, ...rest) {
       // (0.10's fork has no helperPath: the exit callback is its last argument either way)
       const onexit = rest.reverse().find((f) => typeof f === "function");
-      if (host.noGuest) throw new Error("node-pty: a terminal's program runs in the guest, and this pod has none (guest: false)");
       const m = { tty: null, queue: [], ended: false, exited: false, ttyClosed: false, cols: cols | 0 || 80, rows: rows | 0 || 24, title: String(file).split("/").pop() };
       let fd = -1;
       const child = host.spawn({ file: String(file), args: (args ?? []).map(String), cwd: cwd || host.cwd, env: envOf(env ?? {}), stdio: ["pipe", "pipe", "pipe"], pty: { cols: m.cols, rows: m.rows } }, {
