@@ -1,0 +1,234 @@
+net: /proc/net/webpod_listen, the TCP listeners as they start and end (webpod)
+
+On Linux 6.6.163. The guest agent reports the guest's listening ports to the host (listen-watch,
+docs/design/listen-events.md). It polled a sock_diag dump every second (every 250 ms for 5 s after it
+started a process): a report came up to a second late, a listener that came and went between two polls was
+never reported, and each poll woke the idle guest under TCG. Each successful listen() (inet_csk_listen_start)
+and each end of a listener (inet_csk_listen_stop: its close, a shutdown, a disconnect) is now an event in a
+ring of 256, which /proc/net/webpod_listen gives each reader from its open on, a line each:
+"<o|c> <family> <address> <port> <uid> <inode>" ("lost" for a reader that fell behind the ring, which then
+takes a dump); poll() is readable when there are events. The agent uses it where it is there and polls
+otherwise.
+
+--- a/include/net/inet_connection_sock.h
++++ b/include/net/inet_connection_sock.h
+@@ -320,6 +320,8 @@ static inline __poll_t inet_csk_listen_poll(const struct sock *sk)
+ 
+ int inet_csk_listen_start(struct sock *sk);
+ void inet_csk_listen_stop(struct sock *sk);
++/* webpod: a listener started (open) or ended, for /proc/net/webpod_listen (net/ipv4/webpod_listen.c) */
++void webpod_listen_event(struct sock *sk, bool open);
+ 
+ void inet_csk_addr2sockaddr(struct sock *sk, struct sockaddr *uaddr);
+ 
+--- a/net/ipv4/Makefile
++++ b/net/ipv4/Makefile
+@@ -3,7 +3,7 @@
+ # Makefile for the Linux TCP/IP (INET) layer.
+ #
+ 
+-obj-y     := route.o inetpeer.o protocol.o \
++obj-y     := route.o inetpeer.o protocol.o webpod_listen.o \
+ 	     ip_input.o ip_fragment.o ip_forward.o ip_options.o \
+ 	     ip_output.o ip_sockglue.o inet_hashtables.o \
+ 	     inet_timewait_sock.o inet_connection_sock.o \
+--- a/net/ipv4/inet_connection_sock.c
++++ b/net/ipv4/inet_connection_sock.c
+@@ -1321,8 +1321,11 @@ int inet_csk_listen_start(struct sock *sk)
+ 		sk_dst_reset(sk);
+ 		err = sk->sk_prot->hash(sk);
+ 
+-		if (likely(!err))
++		if (likely(!err)) {
++			/* webpod: /proc/net/webpod_listen (webpod_listen.c) */
++			webpod_listen_event(sk, true);
+ 			return 0;
++		}
+ 	}
+ 
+ 	inet_sk_set_state(sk, TCP_CLOSE);
+@@ -1435,6 +1438,9 @@ void inet_csk_listen_stop(struct sock *sk)
+ 	struct request_sock_queue *queue = &icsk->icsk_accept_queue;
+ 	struct request_sock *next, *req;
+ 
++	/* webpod: /proc/net/webpod_listen (webpod_listen.c) */
++	webpod_listen_event(sk, false);
++
+ 	/* Following specs, it would be better either to send FIN
+ 	 * (and enter FIN-WAIT-1, it is normal close)
+ 	 * or to send active reset (abort).
+--- /dev/null
++++ b/net/ipv4/webpod_listen.c
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * webpod: /proc/net/webpod_listen, the TCP sockets that start and stop listening, as they do.
++ *
++ * The guest agent reports the guest's listening ports to the host (pod.net.on("listen")). It polled a sock_diag dump
++ * every second (250 ms after it started a process): a report came up to a second late, a listener that came and went
++ * between two polls was never seen, and each poll woke the idle guest, under TCG. Here each successful listen()
++ * (inet_csk_listen_start) and each end of a listener (inet_csk_listen_stop: its close, a shutdown, a disconnect) is an
++ * event in a ring of WEBPOD_LISTEN_RING. A reader gets the events after the ones it read (from its open on), one line
++ * each:
++ *
++ *	<o|c> <family> <address> <port> <uid> <inode>
++ *
++ * o: listening, c: ended; family 2 (AF_INET) or 10 (AF_INET6); the address in hex as /proc/net/tcp prints it (its
++ * bytes as the kernel holds them; IPv6: four such words); the port in decimal; the socket's owner's uid and inode. A
++ * reader that fell more than the ring behind reads "lost" once, and should take a dump. poll() is readable when there
++ * are events to read. A read takes whole lines only; 0 when there is nothing new. Only the init network namespace's
++ * listeners are there (the file is in its /proc/net), and it is readable by all, as /proc/net/tcp.
++ */
++#include <linux/init.h>
++#include <linux/poll.h>
++#include <linux/proc_fs.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++#include <net/inet_connection_sock.h>
++#include <net/inet_sock.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++
++#define WEBPOD_LISTEN_RING 256
++
++struct webpod_listen_event {
++	u64 seq;
++	bool open;
++	u16 family;
++	u16 port;
++	__be32 addr[4];
++	u32 uid;
++	unsigned long ino;
++};
++
++static struct webpod_listen_event ring[WEBPOD_LISTEN_RING];
++static u64 next_seq;
++static DEFINE_SPINLOCK(ring_lock);
++static DECLARE_WAIT_QUEUE_HEAD(ring_wait);
++
++void webpod_listen_event(struct sock *sk, bool open)
++{
++	struct inet_sock *inet = inet_sk(sk);
++	struct webpod_listen_event e = {
++		.open = open,
++		.family = sk->sk_family,
++		.port = inet->inet_num,
++		/* (before the ring's lock: these take the socket's callback lock) */
++		.uid = from_kuid_munged(&init_user_ns, sock_i_uid(sk)),
++		.ino = sock_i_ino(sk),
++	};
++	unsigned long flags;
++
++	/* the init network namespace's listeners only: the file is in its /proc/net alone, and a sock_diag dump of
++	 * its readers (the guest agent) has those
++	 */
++	if (!net_eq(sock_net(sk), &init_net))
++		return;
++	if (sk->sk_family == AF_INET)
++		e.addr[0] = inet->inet_rcv_saddr;
++#if IS_ENABLED(CONFIG_IPV6)
++	else if (sk->sk_family == AF_INET6)
++		memcpy(e.addr, &sk->sk_v6_rcv_saddr, sizeof(e.addr));
++#endif
++	else
++		return;
++	spin_lock_irqsave(&ring_lock, flags);
++	e.seq = next_seq++;
++	ring[e.seq % WEBPOD_LISTEN_RING] = e;
++	spin_unlock_irqrestore(&ring_lock, flags);
++	wake_up_interruptible(&ring_wait);
++}
++
++/* The next event a reader takes: its file's private_data, from its open on. */
++struct webpod_listen_reader {
++	u64 seq;
++};
++
++static int listen_open(struct inode *inode, struct file *file)
++{
++	struct webpod_listen_reader *r = kmalloc(sizeof(*r), GFP_KERNEL);
++	unsigned long flags;
++
++	if (!r)
++		return -ENOMEM;
++	spin_lock_irqsave(&ring_lock, flags);
++	r->seq = next_seq;
++	spin_unlock_irqrestore(&ring_lock, flags);
++	file->private_data = r;
++	return nonseekable_open(inode, file);
++}
++
++static int listen_release(struct inode *inode, struct file *file)
++{
++	kfree(file->private_data);
++	return 0;
++}
++
++static int line(char *b, size_t n, const struct webpod_listen_event *e)
++{
++	if (e->family == AF_INET)
++		return snprintf(b, n, "%c %u %08X %u %u %lu\n", e->open ? 'o' : 'c', e->family, e->addr[0],
++				e->port, e->uid, e->ino);
++	return snprintf(b, n, "%c %u %08X%08X%08X%08X %u %u %lu\n", e->open ? 'o' : 'c', e->family, e->addr[0],
++			e->addr[1], e->addr[2], e->addr[3], e->port, e->uid, e->ino);
++}
++
++static ssize_t listen_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	struct webpod_listen_reader *r = file->private_data;
++	char *kbuf, one[96];
++	size_t len = 0;
++	unsigned long flags;
++	ssize_t ret;
++
++	kbuf = kmalloc(min_t(size_t, count, PAGE_SIZE), GFP_KERNEL);
++	if (!kbuf)
++		return -ENOMEM;
++	count = min_t(size_t, count, PAGE_SIZE);
++	spin_lock_irqsave(&ring_lock, flags);
++	if (next_seq - r->seq > WEBPOD_LISTEN_RING) {
++		if (count >= 5) {
++			memcpy(kbuf, "lost\n", 5);
++			len = 5;
++			r->seq = next_seq;
++		}
++	}
++	while (r->seq < next_seq) {
++		int n = line(one, sizeof(one), &ring[r->seq % WEBPOD_LISTEN_RING]);
++
++		if (len + n > count)
++			break;
++		memcpy(kbuf + len, one, n);
++		len += n;
++		r->seq++;
++	}
++	spin_unlock_irqrestore(&ring_lock, flags);
++	ret = copy_to_user(buf, kbuf, len) ? -EFAULT : len;
++	kfree(kbuf);
++	return ret;
++}
++
++static __poll_t listen_poll(struct file *file, poll_table *wait)
++{
++	struct webpod_listen_reader *r = file->private_data;
++
++	poll_wait(file, &ring_wait, wait);
++	return READ_ONCE(next_seq) != r->seq ? EPOLLIN | EPOLLRDNORM : 0;
++}
++
++static const struct proc_ops listen_ops = {
++	.proc_open = listen_open,
++	.proc_read = listen_read,
++	.proc_poll = listen_poll,
++	.proc_release = listen_release,
++	.proc_lseek = no_llseek,
++};
++
++static int __init webpod_listen_init(void)
++{
++	proc_create("webpod_listen", 0444, init_net.proc_net, &listen_ops);
++	return 0;
++}
++fs_initcall(webpod_listen_init);

@@ -117,7 +117,7 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 ## 9. Open questions
 
 - **wpm tools**: tool launchers and `wpm` itself are in the images (`/usr/local/lib/node_modules/@webpodjs/wpm`), not in npm's tree, so `pod.tools` and `BootOptions.tools` are `UNSUPPORTED` in a host-only pod until wpm is added to the tree. A wasm program written into the workspace runs.
-- **Attaching a guest later**: the devices step leaves the FS and net Workers ready for an engine; booting one on demand into a running host-only pod (`pod.attachGuest()`) is a natural follow-up of the boot path split, not part of this work.
+- **Attaching a guest later**: the devices step leaves the FS and net Workers ready for an engine; booting one on demand into a running host-only pod (`pod.attachGuest()`) is a natural follow-up of the boot path split, not part of this work (design: [attach-guest.md](attach-guest.md)).
 - **noiso**: host processes need `SharedArrayBuffer`, so a host-only pod needs cross-origin isolation like any pod with host processes.
 
 ## 10. Implementation and tests

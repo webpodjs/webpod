@@ -241,3 +241,95 @@ test("waitFor: workspace, disposed during the host stage: what waits rejects wit
 test("waitFor: anything else is EINVAL", async () => {
   await assert.rejects(Pod.boot({ waitFor: "soon", engine: engine() }), (e) => e.code === "EINVAL" && /waitFor/.test(e.message));
 });
+
+// An on-demand pod (docs/design/attach-guest.md): a host-only pod until attachGuest(), which boots its guest into it.
+test('guest "on-demand": a host-only pod until attachGuest(), then its guest boots into it', { skip }, async () => {
+  const mountPoint = `/tmp/webpod-ondemand-ws-${process.pid}`;
+  mkdirSync(mountPoint, { recursive: true });
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "od", imageUrl: "img", volumes: "later", workspace: { mountPoint, localPaths: [] } }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog });
+  const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), onLog });
+  const hostNode = () => {
+    const w = new Worker(new URL("./fixtures/mock-host-node.mjs", import.meta.url));
+    const adapter = { onmessage: null, onerror: null, postMessage: (m, t) => w.postMessage(m, t), terminate: () => void w.terminate() };
+    w.on("message", (data) => adapter.onmessage?.({ data }));
+    w.on("error", (e) => adapter.onerror?.({ message: e.message }));
+    return adapter;
+  };
+  await assert.rejects(Pod.boot({ guest: "on-demand", executionOrigin: false, engine: engine({ fs, net, onLog }) }), (e) => e.code === "EINVAL" && /hostExec/.test(e.message));
+  const pod = await Pod.boot({
+    guest: "on-demand",
+    executionOrigin: false,
+    engine: engine({ fs, net, onLog, createWorkspaceFs: stubWorkspaceFs, createWorker: nodeWorker() }),
+    hostExec: { node: true, workerUrl: "mock", createWorker: hostNode, preflight: async () => null, pool: 0, defaultTools: false },
+  });
+  try {
+    assert.equal(pod.guestState, "none");
+    assert.equal(pod.config.guest, "on-demand");
+    assert.ok(logs.includes("net start guest=false"), JSON.stringify(logs));
+    assert.ok(!logs.includes("fs open-volumes"));
+    // Until the attach: a host-only pod's.
+    await assert.rejects(pod.exec("echo", ["early"]), (e) => e.code === "UNSUPPORTED" && /attachGuest/.test(e.message));
+    assert.equal(await settledIn(pod.ready.guest, 50), "pending");
+    const host = await pod.exec("node", ["-e", JSON.stringify([["exit", 0]])]);
+    assert.equal(host.code, 0);
+    const states = [];
+    pod.on("guest-state", (s) => states.push(s));
+    const attached = pod.attachGuest();
+    assert.equal(pod.attachGuest(), attached);
+    assert.equal(pod.guestState, "booting");
+    await attached;
+    assert.equal(pod.guestState, "ready");
+    assert.deepEqual(states, ["booting", "ready"]);
+    assert.ok(logs.includes("fs open-volumes"), JSON.stringify(logs));
+    assert.equal(await settledIn(pod.ready.guest, 0), "resolved");
+    assert.equal((await pod.exec("echo", ["up"])).stdout, "up\n");
+    const events = pod.backend.timeline.map((e) => e.event);
+    assert.ok(events.indexOf("guest attached") < events.indexOf("volumes opened") && events.indexOf("volumes opened") < events.indexOf("guest ready"), JSON.stringify(events));
+    await pod.attachGuest();
+  } finally {
+    await pod.dispose();
+    rmSync(mountPoint, { recursive: true, force: true });
+  }
+});
+
+
+test('guest "on-demand": a failed attach leaves the host side, a later one boots the guest; dispose during an attach', { skip }, async () => {
+  const mountPoint = `/tmp/webpod-ondemand-ws2-${process.pid}`;
+  mkdirSync(mountPoint, { recursive: true });
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "od2", imageUrl: "img", volumes: "later", workspace: { mountPoint, localPaths: [] } }, { createWorker: deviceWorker("mock-fs-worker.mjs") });
+  const hostNode = () => {
+    const w = new Worker(new URL("./fixtures/mock-host-node.mjs", import.meta.url));
+    const adapter = { onmessage: null, onerror: null, postMessage: (m, t) => w.postMessage(m, t), terminate: () => void w.terminate() };
+    w.on("message", (data) => adapter.onmessage?.({ data }));
+    w.on("error", (e) => adapter.onerror?.({ message: e.message }));
+    return adapter;
+  };
+  const hostExec = { node: true, workerUrl: "mock", createWorker: hostNode, preflight: async () => null, pool: 0, defaultTools: false };
+  let engines = 0;
+  const createWorker = () => (engines++ === 0 ? nodeWorker({ failBoot: true }) : nodeWorker())();
+  const pod = await Pod.boot({ guest: "on-demand", executionOrigin: false, engine: engine({ fs, createWorkspaceFs: stubWorkspaceFs, createWorker }), hostExec });
+  try {
+    await assert.rejects(pod.attachGuest(), (e) => /mock boot refused/.test(e.message));
+    assert.equal(pod.guestState, "failed");
+    await assert.rejects(pod.ready.guest, (e) => /mock boot refused/.test(e.message));
+    assert.equal((await pod.exec("node", ["-e", JSON.stringify([["exit", 0]])])).code, 0);
+    await pod.attachGuest();
+    assert.equal(pod.guestState, "ready");
+    assert.equal(await settledIn(pod.ready.guest, 0), "resolved");
+    assert.equal((await pod.exec("echo", ["again"])).stdout, "again\n");
+  } finally {
+    await pod.dispose();
+  }
+  const slow = await Pod.boot({ guest: "on-demand", executionOrigin: false, engine: engine({ fs, createWorkspaceFs: stubWorkspaceFs, createWorker: nodeWorker({ channelsMs: 500 }) }), hostExec });
+  const attaching = slow.attachGuest();
+  attaching.catch(() => {});
+  const echo = slow.exec("echo", ["never"]);
+  echo.catch(() => {});
+  await slow.dispose();
+  await assert.rejects(attaching, (e) => e.code === "DISPOSED");
+  await assert.rejects(echo, (e) => e.code === "DISPOSED");
+  rmSync(mountPoint, { recursive: true, force: true });
+});
+

@@ -11,6 +11,10 @@
 // spec: git (@webpodjs/tool-git: the version the nearest .webpod/tools.json pins, else the latest), git@<version or
 // dist-tag>, @scope/name[@...], npm:<name>[@...], ./file.tgz.
 // The registry is npm_config_registry's; every tarball's sha512 is checked; no package script runs.
+// Where the pod has the origin's tool store (/run/webpod/tools: the FS Worker's webpod-tools share, docs/design/tool-store.md)
+// a package that needs nothing of wpm's own (a webpod manifest of its own, no dependencies) goes there once for every
+// pod: wpm publishes its tarball (.incoming/), and pkgs/<name>@<version> is a symbolic link to /run/webpod/tools/<hex>.
+// WPM_STORE: another store's directory; "" none.
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -23,6 +27,7 @@ const PKGS = path.join(HOME, "pkgs"), BIN = path.join(HOME, "bin"), LOW = path.j
 const RUNNER = path.join(__dirname, "..", "lib", "run.cjs");
 const REGISTRY = process.env.npm_config_registry || process.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
 const MAX = Number(process.env.WPM_MAX_SIZE) || 2 ** 30;
+const STORE = process.env.WPM_STORE ?? "/run/webpod/tools";
 
 class Fail extends Error {}
 const fail = (m) => { throw new Fail(m); };
@@ -86,6 +91,33 @@ const isLow = (s, key, cmd) => (s.packages[key]?.low ?? []).includes(cmd);
 const du = (d) => { let n = 0; for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); n += e.isDirectory() ? du(p) : fs.lstatSync(p).size; } return n; };
 const info = (s, key) => { const p = s.packages[key]; return { ...p, default: Object.values(s.commands).includes(key) }; };
 
+// The store's directory when the pod has one that takes packages, else null.
+function store() {
+  if (!STORE) return null;
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(STORE, ".webpod-store.json"), "utf8"));
+    return m?.version === 1 && m.writable === true ? STORE : null;
+  } catch {
+    return null;
+  }
+}
+
+// A tarball into the store: its entry's directory, or null when the store does not take it (the package needs wpm's
+// own install: a recipe, dependencies), or could not (then it goes into pkgs/ as before).
+function publish(dir, tgz) {
+  const incoming = path.join(dir, ".incoming", process.pid + "-" + Math.random().toString(36).slice(2) + ".tgz");
+  try {
+    // Its last close publishes it: once it returns, the entry is there.
+    fs.writeFileSync(incoming, tgz);
+  } catch (e) {
+    if (e.code !== "EINVAL") process.stderr.write("wpm: the tool store did not take it (" + (e.code || e.message) + "): installing it into " + PKGS + "\n");
+    return null;
+  }
+  const hex = require("crypto").createHash("sha512").update(tgz).digest("hex");
+  const entry = path.join(dir, hex);
+  return fs.existsSync(path.join(entry, "package.json")) ? entry : null;
+}
+
 // One package into pkgs/: from the registry (name, spec) or a tarball (file). Returns its state entry.
 async function fetchOne({ name, spec, file, integrity, force, commands, shadow }, npm) {
   let meta, tgz;
@@ -97,6 +129,19 @@ async function fetchOne({ name, spec, file, integrity, force, commands, shadow }
     try { meta = await npm.metadata(name, spec); } catch (e) { fail(e instanceof npm.NotFound ? name + "@" + spec + ": not in the registry (" + REGISTRY + ")" : e.message); }
   }
   fs.mkdirSync(PKGS, { recursive: true });
+  const shared = store();
+  if (shared) {
+    // The store's copy: its tarball checked here as for an install of our own, then published.
+    if (!file) {
+      if (integrity && integrity !== meta.dist?.integrity) fail(name + "@" + meta.version + ": the registry's integrity is " + meta.dist?.integrity + ", not the expected " + integrity);
+      if (!/^sha512-/.test(meta.dist?.integrity ?? "")) fail(name + "@" + meta.version + ": no tarball or sha512 integrity in the registry metadata");
+      tgz = await npm.get(meta.dist.tarball, "application/octet-stream");
+      if (npm.sha512(tgz) !== meta.dist.integrity) fail(meta.dist.tarball + ": integrity mismatch");
+    } else if (integrity && integrity !== meta.dist.integrity) fail(file + ": its integrity is " + meta.dist.integrity + ", not the expected " + integrity);
+    if (tgz.length > MAX) fail((file ?? name + "@" + meta.version) + ": its tarball is more than " + MAX + " bytes");
+    const entry = publish(shared, tgz);
+    if (entry) return linkStored(entry, meta, { name, file, commands, shadow });
+  }
   const tmp = path.join(PKGS, ".tmp-" + process.pid);
   fs.rmSync(tmp, { recursive: true, force: true });
   try {
@@ -126,6 +171,30 @@ async function fetchOne({ name, spec, file, integrity, force, commands, shadow }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+// A package of the store: pkgs/<name>@<version> a symbolic link to its entry (what was there before goes). Its state
+// entry has the entry's name (store), which the launchers' runner downloads again if the store gave it back.
+function linkStored(entry, meta, { name, file, commands, shadow }) {
+  const pj = readJson(path.join(entry, "package.json"));
+  if (!pj?.name || !pj.version) fail(meta.dist.tarball + ": its package.json has no name or version");
+  checkId(pj.name, pj.version, meta.dist.tarball);
+  if (!file && (pj.name !== name || pj.version !== meta.version)) fail(meta.dist.tarball + " is " + pj.name + "@" + pj.version + ", not " + name + "@" + meta.version);
+  const m = R.manifestOf(pj);
+  const errs = R.checkManifest(m);
+  if (errs.length) fail(pj.name + "@" + pj.version + "'s webpod manifest: " + errs.join("; "));
+  const all = Object.keys(m.commands), unknown = (commands ?? []).filter((c) => !all.includes(c));
+  if (unknown.length) fail(pj.name + "@" + pj.version + " has no command " + unknown.join(", ") + " (it has " + all.join(", ") + ")");
+  const cmds = commands ?? all, low = shadow ? [] : cmds.filter((c) => !R.shadows(m, c));
+  const key = keyOf(pj.name, pj.version), dir = dirOf(key);
+  const index = readJson(path.join(entry, ".store.json"));
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  const t = dir + ".tmp-" + process.pid;
+  fs.rmSync(t, { recursive: true, force: true });
+  fs.symlinkSync(entry, t);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.renameSync(t, dir);
+  return { name: pj.name, version: pj.version, integrity: meta.dist.integrity, abi: m.abi ?? null, commands: cmds, ...(low.length ? { low } : {}), size: Number(index?.bytes) || 0, ...(pj.license ? { license: pj.license } : {}), ...(m.source ? { source: m.source } : {}), ...(file ? { file } : {}), store: path.basename(entry), installed: new Date().toISOString() };
 }
 
 // Records an installed (or lazy) package; links its commands when asked (an explicit install) or when none does yet.
