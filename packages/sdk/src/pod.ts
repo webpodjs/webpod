@@ -138,8 +138,8 @@ import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js"
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { type RemoteBackend, bootRemote, deleteRemoteStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
-import { type DeleteStorageOptions, type ListStorageOptions, type PodStorageInfo, deleteLocalStorage, listLocalStorage } from "./storage.js";
+import { type RemoteBackend, bootRemote, deleteRemoteSharedStorage, deleteRemoteStorage, listRemoteSharedStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
+import { type DeleteSharedStorageOptions, type DeleteStorageOptions, type ListSharedStorageOptions, type ListStorageOptions, type PodStorageInfo, type SharedStorageInfo, deleteLocalSharedStorage, deleteLocalStorage, listLocalSharedStorage, listLocalStorage } from "./storage.js";
 import { forgetStorage, noteStorage, originOf } from "./storage-registry.js";
 import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
@@ -523,6 +523,26 @@ export class Pod {
     const origin = originOf(remote ? executionOrigin : undefined);
     if (origin) forgetStorage(origin, typeof rest.caKey === "string" ? [podId, rest.caKey] : [podId]);
     return done;
+  }
+
+  /**
+   * What the pods of this origin (or, with `executionOrigin`, of that one's frame) share in its storage, which
+   * `listStorage` does not count: wpm's tool packages, kept once for every pod (docs/design/tool-store.md), and with
+   * `sizes` the bytes of the image and snapshot caches.
+   */
+  static async listSharedStorage(options: ListSharedStorageOptions = {}): Promise<SharedStorageInfo> {
+    const { executionOrigin, ...rest } = options;
+    return typeof executionOrigin === "string" ? listRemoteSharedStorage(executionOrigin, rest) : listLocalSharedStorage(rest);
+  }
+
+  /**
+   * Deletes tool packages from the origin's store (`tools: true`, or their integrities), but those an FS Worker uses
+   * now: `{ removed, inUse }`, by integrity. A pod whose package went downloads it again at its command's next run.
+   * `deleteStorage` leaves the store, as it leaves the image cache.
+   */
+  static async deleteSharedStorage(options: DeleteSharedStorageOptions): Promise<{ removed: string[]; inUse: string[] }> {
+    const { executionOrigin, ...rest } = options ?? ({} as DeleteSharedStorageOptions);
+    return typeof executionOrigin === "string" ? deleteRemoteSharedStorage(executionOrigin, rest) : deleteLocalSharedStorage(rest);
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
