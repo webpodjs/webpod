@@ -1428,6 +1428,16 @@ async function bootEngine(
         host.mark(`ram restored (lazily: ${lazy.missing} chunks, ${Math.round(Number(lazy.bytes ?? 0) / 1e5) / 10} MB to load)`);
         offLazyRam = fsAttachment.onLazyRam?.((m) => {
           if (m.name !== snapshot) return;
+          // The network gone while the RAM comes in: the guest waits for it (where its RAM is not in), not ended.
+          if (m.type === "ram-offline") {
+            host.mark("ram waits for the network");
+            options.onLog?.("warn", "guest RAM: the network is gone; the guest waits for the rest of its RAM until it is back");
+            return;
+          }
+          if (m.type === "ram-online") {
+            host.mark(`ram network back (${Math.round(Number(m.ms ?? 0))} ms)`);
+            return;
+          }
           offLazyRam?.();
           if (m.type === "ram-loaded") host.mark(`ram loaded (${Math.round(Number(m.ms ?? 0))} ms, ${Number(m.waits ?? 0)} waits, ${Math.round(Number(m.waitMs ?? 0) / 100) / 10} s waited)`);
           else {

@@ -140,10 +140,15 @@ parentPort.on("message", async (msg) => {
     const mismatches = Object.keys(msg.meta).filter((k) => JSON.stringify(s.meta[k]) !== JSON.stringify(msg.meta[k]));
     if (mismatches.length) return post({ type: "error", message: `restore-memory: snapshot ${msg.name} does not match this machine: ${mismatches.join("; ")}` });
     new Uint8Array(memoryOf(msg), msg.ramOffset, msg.ramSize).set(s.ram);
-    // workerData.lazyRam { ms, fail? }: a lazy restore (the engine's lazyOffset), its end after ms.
+    // workerData.lazyRam { ms, fail?, offline? }: a lazy restore (the engine's lazyOffset), its end after ms; offline: the
+    // network gone for its first half (ram-offline, then ram-online).
     const lazy = workerData?.lazyRam && msg.lazyOffset !== undefined ? workerData.lazyRam : null;
     if (msg.lazyOffset !== undefined) post({ type: "log", level: "info", text: `fs restore-memory lazyOffset=${msg.lazyOffset}` });
     post({ type: "memory-restored", name: msg.name, bytes: s.ram.length, deviceState: s.deviceState.slice(), ...(lazy ? { lazy: { missing: 5, bytes: 1.25e6 } } : {}) });
+    if (lazy?.offline) {
+      setTimeout(() => post({ type: "ram-offline", name: msg.name }), 1);
+      setTimeout(() => post({ type: "ram-online", name: msg.name, ms: Math.round(lazy.ms / 2) }), lazy.ms / 2);
+    }
     if (lazy) {
       setTimeout(() => post(lazy.fail ? { type: "ram-failed", name: msg.name, message: "guest RAM: mock: HTTP 500" } : { type: "ram-loaded", name: msg.name, ms: lazy.ms, waits: 2, waitMs: 340, chunks: 5 }), lazy.ms);
     }

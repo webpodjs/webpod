@@ -628,10 +628,11 @@ export interface FsWorkerAttachment {
    */
   onStorageStalled?(listener: (what: string, ms: number, advice: string) => void): () => void;
   /**
-   * A lazy RAM restore's end (restore-memory's `lazy`): `ram-loaded` with its statistics, or `ram-failed` with why.
-   * Returns the unsubscribe function.
+   * A lazy RAM restore's end (restore-memory's `lazy`): `ram-loaded` with its statistics, or `ram-failed` with why;
+   * and meanwhile `ram-offline` when the network is gone (its chunks are waited for, the engine's waits without a
+   * deadline), `ram-online` when they come again (`ms`: how long it was gone). Returns the unsubscribe function.
    */
-  onLazyRam?(listener: (m: { type: "ram-loaded" | "ram-failed"; name: string; message?: string; [k: string]: unknown }) => void): () => void;
+  onLazyRam?(listener: (m: { type: "ram-loaded" | "ram-failed" | "ram-offline" | "ram-online"; name: string; message?: string; [k: string]: unknown }) => void): () => void;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
   /**
@@ -697,7 +698,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         stalled = [String(m.what), Number(m.ms), String(m.advice ?? "")];
         for (const l of [...stallListeners]) l(...stalled);
       }
-      if (m.type === "ram-loaded" || m.type === "ram-failed") {
+      if (m.type === "ram-loaded" || m.type === "ram-failed" || m.type === "ram-offline" || m.type === "ram-online") {
         for (const l of [...lazyListeners]) l(m as Parameters<typeof l>[0]);
       }
       options.onMessage?.(m);
