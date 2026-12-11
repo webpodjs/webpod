@@ -740,7 +740,7 @@ function wshMain() {
     if (!f) throw Object.assign(new Error("Bad file descriptor"), { code: "EBADF" });
     const b = typeof data === "string" ? Buffer.from(data) : Buffer.from(data);
     if (!b.length) return;
-    if (f.os !== undefined) { let o = 0; while (o < b.length) o += fs.writeSync(f.os, b, o, b.length - o); return; }
+    if (f.os !== undefined) { let o = 0; while (o < b.length) { await fifoRoom(f.os); o += fs.writeSync(f.os, b, o, b.length - o); } return; }
     if (f.w) {
       if (f.w.destroyed || f.w.writableEnded) throw Object.assign(new Error("Broken pipe"), { code: "EPIPE" });
       if (!f.w.write(b)) await new Promise((r) => { const done = () => { f.w.off("drain", done); f.w.off("close", done); r(); }; f.w.on("drain", done); f.w.on("close", done); });
@@ -748,6 +748,19 @@ function wshMain() {
     }
     throw Object.assign(new Error("Bad file descriptor"), { code: "EBADF" });
   }
+  // A FIFO (host-exec's fifo.js, on a pod's host): its open waits for the other end, its reads for bytes and its writes for
+  // room without holding the shell, whose jobs run in this process (`echo x > fifo &` then `cat fifo`). Elsewhere
+  // (plain node), and for anything else: what fs does.
+  const hostApi = () => globalThis[Symbol.for("webpod.host")];
+  const isFifo = (p) => { try { return fs.statSync(p).isFIFO(); } catch { return false; } };
+  const OPEN_FLAGS = { r: 0, w: 0o1101, a: 0o2101 };
+  async function openPath(path, flags, mode = 0o666) {
+    const v = hostApi();
+    if (!v?.openAsync || !isFifo(path)) return fs.openSync(path, flags, mode);
+    return v.openAsync(path, typeof flags === "string" ? OPEN_FLAGS[flags] : flags, mode);
+  }
+  async function fifoBytes(fd) { const w = hostApi()?.whenReadable?.(fd); if (w) await w; }
+  async function fifoRoom(fd) { const w = hostApi()?.whenWritable?.(fd); if (w) await w; }
   /** A builtin's reads: up to max bytes, null at the end. */
   async function readSome(sh, n, max = 65536) {
     const f = fdOf(sh, n);
@@ -755,7 +768,7 @@ function wshMain() {
     if (f.os !== undefined) {
       const b = Buffer.alloc(max);
       let k;
-      for (;;) { try { k = fs.readSync(f.os, b, 0, max, null); break; } catch (e) { if (e.code === "EAGAIN") { await new Promise((r) => setTimeout(r, 10)); continue; } if (e.code === "EOF") return null; throw e; } }
+      for (;;) { await fifoBytes(f.os); try { k = fs.readSync(f.os, b, 0, max, null); break; } catch (e) { if (e.code === "EAGAIN") { await new Promise((r) => setTimeout(r, 10)); continue; } if (e.code === "EOF") return null; throw e; } }
       return k > 0 ? b.subarray(0, k) : null;
     }
     if (f.r) return f.r.chunk();
@@ -769,6 +782,7 @@ function wshMain() {
       const b = Buffer.alloc(1);
       for (;;) {
         let k;
+        await fifoBytes(f.os);
         try { k = fs.readSync(f.os, b, 0, 1, null); } catch (e) { if (e.code === "EAGAIN") { await new Promise((r) => setTimeout(r, 10)); continue; } throw e; }
         if (k <= 0) return bytes.length ? Buffer.from(bytes).toString() : null;
         bytes.push(b[0]);
@@ -789,7 +803,7 @@ function wshMain() {
     throw Object.assign(new Error("Bad file descriptor"), { code: "EBADF" });
   }
   const errText = (e) => {
-    const map = { ENOENT: "No such file or directory", EACCES: "Permission denied", EEXIST: "File exists", ENOTDIR: "Not a directory", EISDIR: "Is a directory", ENOTEMPTY: "Directory not empty", EROFS: "Read-only file system", EPERM: "Operation not permitted", EBADF: "Bad file descriptor", EINVAL: "Invalid argument", EXDEV: "Invalid cross-device link", ENOSPC: "No space left on device", ELOOP: "Symbolic link loop", ENAMETOOLONG: "File name too long", EPIPE: "Broken pipe" };
+    const map = { ENOENT: "No such file or directory", EACCES: "Permission denied", EEXIST: "File exists", ENOTDIR: "Not a directory", EISDIR: "Is a directory", ENOTEMPTY: "Directory not empty", EROFS: "Read-only file system", EPERM: "Operation not permitted", EBADF: "Bad file descriptor", EINVAL: "Invalid argument", EXDEV: "Invalid cross-device link", ENOSPC: "No space left on device", ELOOP: "Symbolic link loop", ENAMETOOLONG: "File name too long", EPIPE: "Broken pipe", ENXIO: "No such device or address" };
     return map[e?.code] ?? String(e?.message ?? e);
   };
   const say = (sh, s) => write(sh, 1, s).catch(() => {});
@@ -1029,7 +1043,7 @@ function wshMain() {
         else flags = "w";
         if (op === ">" && sh.opts.C && exists(path) && !isDevice(path)) throw new ExpandErr("can't create " + target + ": File exists", 1);
         let f;
-        try { f = fs.openSync(path, flags, 0o666); }
+        try { f = await openPath(path, flags); }
         catch (e) { throw new ExpandErr("can't " + (op === "<" ? "open " : "create ") + target + ": " + errText(e), 1); }
         opened.push(f);
         keep(fd); sh.fds.set(fd, { os: f });
@@ -1927,10 +1941,10 @@ function wshMain() {
     for (const f of files) {
       if (f === "-") { for (let c; (c = await readSome(sh, 0)) !== null; ) await write(sh, 1, c).catch(() => {}); continue; }
       let fd;
-      try { fd = fs.openSync(sh.resolve(f), "r"); } catch (e) { await fileErr(sh, a, f, e); status = 1; continue; }
+      try { fd = await openPath(sh.resolve(f), "r"); } catch (e) { await fileErr(sh, a, f, e); status = 1; continue; }
       try {
         const b = Buffer.alloc(65536);
-        for (let k; (k = fs.readSync(fd, b, 0, b.length, null)) > 0; ) await write(sh, 1, b.subarray(0, k));
+        for (let k; (await fifoBytes(fd), (k = fs.readSync(fd, b, 0, b.length, null))) > 0; ) await write(sh, 1, b.subarray(0, k));
       } catch (e) { if (e.code === "EPIPE") { fs.closeSync(fd); return 1; } await fileErr(sh, a, f, e); status = 1; }
       fs.closeSync(fd);
     }
@@ -1945,6 +1959,21 @@ function wshMain() {
       catch (e) { await complain(sh, "mkdir: can't create directory '" + d + "': " + errText(e)); status = 1; }
     }
     if (!p.rest.length) return usage(sh, "mkdir", "missing operand");
+    return status;
+  });
+  B("mkfifo", async (sh, a) => {
+    const p = opts(a, "", "m");
+    const v = hostApi();
+    if (!p || !v?.mkfifo) return defer(sh, a) ?? usage(sh, "mkfifo", p ? "not supported here" : "unsupported option");
+    if (!p.rest.length) return usage(sh, "mkfifo", "usage: mkfifo [-m MODE] NAME...");
+    const mode = p.o.m === undefined ? null : /^[0-7]+$/.test(p.o.m) ? parseInt(p.o.m, 8) : NaN;
+    if (Number.isNaN(mode)) { await complain(sh, "mkfifo: invalid mode '" + p.o.m + "'"); return 1; }
+    let status = 0;
+    for (const n of p.rest) {
+      const path = sh.resolve(n);
+      try { v.mkfifo(path, mode ?? 0o666); if (mode !== null) fs.chmodSync(path, mode); }
+      catch (e) { await complain(sh, "mkfifo: can't create fifo '" + n + "': " + errText(e)); status = 1; }
+    }
     return status;
   });
   B("rmdir", async (sh, a) => {
