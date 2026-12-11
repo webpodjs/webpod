@@ -37,8 +37,8 @@ test('hostExec runs node on the host through the SDK', async ({ page, browserNam
     if (c.stderr ? !c.stderr.test(x.stderr) : (c.code ?? 0) === 0 && x.stderr !== '') failures.push(`${c.name}: stderr ${JSON.stringify(x.stderr.slice(0, 300))}`);
   }
   expect(failures).toEqual([]);
-  // the only fallback: the --inspect spawn below, routed to the guest at its start
-  expect(r.events).toEqual([{ pid: null, argv: ['node', '--inspect', '-e', '0'], reason: 'node option --inspect', rerun: false }]);
+  // the only fallback: the --cpu-prof spawn below, routed to the guest at its start
+  expect(r.events).toEqual([{ pid: null, argv: ['node', '--cpu-prof', '-e', '0'], reason: 'node option --cpu-prof', rerun: false }]);
   expect(r.npm.code).not.toBe(0); // no npm in the tree here: npm-cli.js is not found, as node reports it
   expect(r.routed).toBe('guest');
   expect(r.limit.out).toEqual(['a\n', 'b\n']);

@@ -43,6 +43,7 @@ How webpod works inside, and the protocols between its parts. English only.
 - [Indirect block requests](design/blk-indirect.md)
 - [Memory and boot snapshots](design/snapshot.md)
 - [Host-only pods: host processes without a guest](design/host-only.md)
+- [Host inspector: debugging host processes in place](design/host-inspector.md)
 - [noiso: pods without SharedArrayBuffer (phase 0; the rest on hold)](design/noiso.md)
 - [Host terminals and a host shell for host-only pods](design/host-terminal.md)
 - [The tool store: wpm's packages once per origin](design/tool-store.md)

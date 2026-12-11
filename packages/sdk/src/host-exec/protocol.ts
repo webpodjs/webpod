@@ -346,7 +346,7 @@ export type WorkerToPage =
    * A read of /proc, blocking on ctl for a ProcResult: the host processes' pids, one of them (`pid`), or the listening
    * sockets (`tcp`). Only when the boot said `proc`.
    */
-  | { type: "proc"; op: "pids" | "get" | "tcp"; pid?: number }
+  | { type: "proc"; op: "pids" | "get" | "tcp" | "fds"; pid?: number }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -369,6 +369,14 @@ export type WorkerToPage =
   | { type: "listen"; address: string; port: number; uid: number }
   /** Ends the listen `req` of a ListenResult. */
   | { type: "unlisten"; req: number }
+  /**
+   * The process opens its inspector (host-exec's src/inspector/process.js, docs/design/host-inspector.md): the
+   * controller starts its io Worker (host-exec's inspector-worker.js, next to worker.js) on `channel`'s other end and
+   * the mailbox, and listens on address:port for it, as for a listen; the process blocks on ctl for a ListenResult.
+   */
+  | { type: "inspector-open"; address: string; port: number; uid: number; mailbox: SharedArrayBuffer; uuid: string; target: { title: string; url: string }; version: string; channel: MessagePort }
+  /** Closes the inspector of ListenResult `req`. */
+  | { type: "inspector-close"; req: number }
   /**
    * Unix sockets between host processes (host-exec's src/unix-socket.js): a listener by key (its socket file's
    * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult (umask: the process's, for its socket
@@ -427,7 +435,7 @@ export type WorkerToPage =
  * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
  * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
  */
-export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-prisma-engine.js", "host-node-coverage.js"];
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-prisma-engine.js", "host-node-coverage.js", "host-node-inspector.js"];
 
 /** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
 export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
@@ -534,7 +542,7 @@ export interface ProcEntry {
 }
 
 /** proc's answer: `pids`; `get`: the process, none when it is not a host process; `tcp`: the listening sockets. */
-export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] };
+export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] } | { fds: { fd: number; target: string }[] };
 
 /** A reserve's answer: granted (over: alone above the budget), or why not. */
 export type ReserveResult = { granted: true; over?: boolean } | { error: string };

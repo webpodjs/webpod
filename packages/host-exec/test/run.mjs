@@ -121,7 +121,10 @@ if (args[0] === "--native" && args.includes("--net")) {
   const list = netCases("http://hx.test").filter((c) => c.native);
   const results = [];
   for (const c of list) {
-    const r = await new Promise((res) => execFile(process.execPath, ["-r", preload, ...c.args], { cwd: base, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env } }, (e, stdout, stderr) => res({ code: e ? e.code : 0, stdout, stderr })));
+    // (a case's files: the inspector's scenarios, test/inspector-cases.js)
+    const cwd = c.files ? join(base, c.name) : base;
+    for (const [p, text] of Object.entries(c.files ?? {})) { mkdirSync(dirname(join(cwd, p)), { recursive: true }); writeFileSync(join(cwd, p), text); }
+    const r = await new Promise((res) => execFile(process.execPath, ["-r", preload, ...c.args], { cwd, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env } }, (e, stdout, stderr) => res({ code: e ? e.code : 0, stdout, stderr })));
     results.push({ name: c.name, ...r });
   }
   dns.close();

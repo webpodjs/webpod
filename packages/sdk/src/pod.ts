@@ -496,7 +496,11 @@ export class Pod {
         return this.#listens.listening();
       },
       // (a persistent pod's preview ids are kept by its persist name: the same preview origins after a reload)
-      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }, this.config.persist ? `persist:${this.config.persist}` : this.id, !this.config.ephemeral),
+      expose: async (port, options) => {
+        // A host process's inspector port (node --inspect) is code execution in that process: not for a preview.
+        if ((await this.#listens.listening()).some((l) => l.port === port && l.inspector)) throw new WebPodError("EACCES", `port ${port} is a host process's inspector (node --inspect): it is not exposed`);
+        return exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }, this.config.persist ? `persist:${this.config.persist}` : this.id, !this.config.ephemeral);
+      },
       unexpose: (port) => unexposePort(this.id, port),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
