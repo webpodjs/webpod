@@ -1276,6 +1276,25 @@ const LAZY_URGENT = 4;
 const LAZY_AHEAD = 256 * 1024;
 /** A lazy RAM that makes no progress this long fails (the engine then ends, saying so): as long as the engine waits. */
 const LAZY_STALL_MS = 30000;
+/**
+ * A network that is gone (a request that fails as fetch does without one: a TypeError; or navigator.onLine false) is
+ * waited for, not counted: the requests try again after LAZY_OFFLINE_FIRST_MS, twice that each time up to
+ * LAZY_OFFLINE_MAX_MS, and at once at the Worker's online event. Meanwhile the engine's waits have no deadline (its
+ * lazy state's armed is 2: src/system/webpod-ram.c), the host is told (ram-offline, then ram-online) and the stall's
+ * time does not count. A server's error (an HTTP status) still fails as before.
+ */
+const LAZY_OFFLINE_FIRST_MS = 1000;
+const LAZY_OFFLINE_MAX_MS = 10000;
+/** The lazy state's armed: chunks are missing (1); and the network is gone, the engine waits with no deadline (2). */
+const ARMED = 1, ARMED_OFFLINE = 2;
+const netDown = (e) => e?.name === "TypeError" || self.navigator?.onLine === false;
+/** Resolves after ms, or at once at the Worker's online event, or when signal aborts. */
+const untilOnline = (ms, signal) => new Promise((r) => {
+  const done = () => { clearTimeout(t); self.removeEventListener?.("online", done); signal?.removeEventListener("abort", done); r(); };
+  const t = setTimeout(done, ms);
+  self.addEventListener?.("online", done);
+  signal?.addEventListener("abort", done);
+});
 /** A lazy load still going after this long (a slow network: its writes wait for nothing) stores its chunks as they come. */
 const LAZY_STORE_MS = 5000;
 /** Chunks a lazy load's write-through stores per persistRam (then the marker of its hot set, if they make it). */
@@ -1302,8 +1321,8 @@ let lazyRam = null;
  * high for a chunk the engine waits for. A failed read goes again from the first chunk not handed on, 3 times without
  * progress at most.
  */
-async function readChunks(plan, ks, urgent, signal, got, onBytes) {
-  let from = 0, tries = 0;
+async function readChunks(plan, ks, urgent, signal, got, onBytes, net = null) {
+  let from = 0, tries = 0, wait = LAZY_OFFLINE_FIRST_MS;
   for (;;) {
     const start = from;
     const offset = plan.offsets[ks[from]], last = ks[ks.length - 1];
@@ -1334,6 +1353,13 @@ async function readChunks(plan, ks, urgent, signal, got, onBytes) {
       return;
     } catch (e) {
       if (signal.aborted) throw e;
+      // (no network: waited for, not counted; net (loadLazyRam's) says it)
+      if (net && netDown(e)) {
+        net.down();
+        await untilOnline(wait, signal);
+        wait = Math.min(LAZY_OFFLINE_MAX_MS, wait * 2);
+        continue;
+      }
       tries = from > start ? 1 : tries + 1;
       if (tries >= 3) throw new Error(`${plan.url} bytes ${offset}+${len}: ${e?.message ?? e}`);
       await new Promise((r) => setTimeout(r, 500 * tries));
@@ -1356,7 +1382,7 @@ const concatBytes = (pieces, n) => {
  */
 function startLazyRam(name) {
   stopLazyRam();
-  const lr = { name, t0: performance.now(), ctl: new AbortController(), kept: new Map(), target: null, kick: null, error: null, decoded: 0, persisted: 0 };
+  const lr = { name, t0: performance.now(), ctl: new AbortController(), kept: new Map(), target: null, kick: null, error: null, decoded: 0, persisted: 0, offline: false };
   lr.planned = snapshots.lazyRamPlan(name);
   lr.done = lr.planned.then((plan) => loadLazyRam(lr, plan));
   lr.done.catch((e) => {
@@ -1427,6 +1453,27 @@ async function loadLazyRam(lr, plan) {
   }
   const state = new Uint8Array(n); // 0: not asked for, 1: asked for, 2: in
   let left = n, next = 0, background = 0, urgentNow = 0, urgent = 0, rate = 0, progress = performance.now();
+  // No network (readChunks: a request that failed for want of one): the engine's waits without a deadline, the host
+  // told, the stall not counted; the first bytes that come again end it.
+  const net = {
+    down() {
+      if (lr.offline) return;
+      lr.offline = true;
+      lr.offlineAt = performance.now();
+      if (lr.target) Atomics.store(lr.target.lz, LZ.armed, ARMED_OFFLINE);
+      log("warn", "lazy RAM: the network is gone; its chunks are waited for");
+      post({ type: "ram-offline", name: lr.name });
+    },
+    up() {
+      if (!lr.offline) return;
+      lr.offline = false;
+      if (lr.target && left > 0) Atomics.store(lr.target.lz, LZ.armed, ARMED);
+      const ms = Math.round(performance.now() - lr.offlineAt);
+      log("info", `lazy RAM: the network is back after ${ms} ms`);
+      post({ type: "ram-online", name: lr.name, ms });
+    },
+  };
+  lr.net = net;
   const inflight = new Set();
   // The hot set's chunks still to come (the pack's head, below plan.hotEnd); none: it is all in the store already.
   const hotEnd = plan.hotEnd ?? 0;
@@ -1464,7 +1511,7 @@ async function loadLazyRam(lr, plan) {
     else background++;
     const t0 = performance.now();
     let bytes = 0;
-    const entry = readChunks(plan, ks, now, lr.ctl.signal, got, (b) => ((bytes += b), (progress = performance.now())))
+    const entry = readChunks(plan, ks, now, lr.ctl.signal, got, (b) => ((bytes += b), (progress = performance.now()), net.up()), net)
       .finally(() => {
         inflight.delete(entry);
         if (now) urgentNow--;
@@ -1507,7 +1554,9 @@ async function loadLazyRam(lr, plan) {
     const w = t && typeof Atomics.waitAsync === "function" ? Atomics.waitAsync(t.lz, LZ.demand, demand, 1000) : null;
     const wake = w ? (w.async ? w.value : Promise.resolve()) : new Promise((r) => ((lr.kick = r), setTimeout(r, t ? 20 : 1000)));
     await Promise.race([...inflight, wake]);
-    if (performance.now() - progress > LAZY_STALL_MS) throw new Error(`no progress for ${LAZY_STALL_MS / 1000} s`);
+    // (no network: no stall; its time counts from its end)
+    if (lr.offline) progress = performance.now();
+    else if (performance.now() - progress > LAZY_STALL_MS) throw new Error(`no progress for ${LAZY_STALL_MS / 1000} s`);
   }
   return { chunks: n, bytes: plan.lens.reduce((s, l) => s + l, 0), urgent };
 }
@@ -1566,7 +1615,7 @@ async function restoreMemoryLazy(m) {
   lr.kept.clear();
   const missing = plan.order.reduce((s, f) => s + all(f).filter((i) => !resident(i)).length, 0);
   const bytes = plan.order.reduce((s, f, k) => s + (resident(f) ? 0 : plan.lens[k]), 0);
-  if (missing > 0) Atomics.store(lz, LZ.armed, 1);
+  if (missing > 0) Atomics.store(lz, LZ.armed, lr.offline ? ARMED_OFFLINE : ARMED);
   lazyRamMissing = missing > 0;
   lr.kick?.();
   lr.done.then(
