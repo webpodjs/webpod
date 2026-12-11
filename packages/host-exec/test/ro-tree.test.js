@@ -64,3 +64,15 @@ test("trees added over the first one: their entries over the ones before, the di
   assert.equal(read(t, "/opt/a/x.js"), "root");
 });
 
+test("the directories on the way to the mount points, as Linux has them under its mounts", () => {
+  const t = roTree(null, { execPath: "/usr/local/bin/node" });
+  assert.throws(() => t.stat("/run", false), (e) => e.code === "ENOENT");
+  t.addMountPoints(["/run/webpod/tools", "/workspace", "/"]);
+  for (const p of ["/run", "/run/webpod"]) assert.ok(t.stat(p, false).isDir, p);
+  assert.equal(t.realpath("/run/webpod"), "/run/webpod");
+  assert.deepEqual(t.readdir("/run"), [["webpod", "dir"]]);
+  assert.ok(t.readdir("/").some(([n, type]) => n === "run" && type === "dir"));
+  // the mount points themselves are their mounts'
+  assert.throws(() => t.stat("/run/webpod/tools", false), (e) => e.code === "ENOENT");
+  assert.throws(() => t.mkdir("/run/x"), (e) => e.code === "EROFS");
+});
