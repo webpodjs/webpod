@@ -316,6 +316,8 @@ export type WorkerToPage =
    */
   | { type: "fifo-open"; key: string; acc: 0 | 1 | 2; nonblock: boolean }
   | { type: "fifo-close"; id: number }
+  /** A pod without a guest: a child it would have run (argv), and why (spawn-route's reason); the spawn got ENOENT. */
+  | { type: "needs-guest"; argv: string[]; reason: string }
   /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
   | { type: "detached-exit" }
   | { type: "kill"; pid: number; signal?: string }

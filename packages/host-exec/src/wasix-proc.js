@@ -207,6 +207,8 @@ export function wasixProcess(o) {
     catch (e) { return { errno: ERRNO_OF[e?.code] ?? E.IO }; }
     // (and a guest child the route did not look for, sh -c's shell as named: of a path neither the host nor the guest
     // has, ENOENT, as execve's; CPython's subprocess tries PATH's directories in turn)
+    // (a pod without a guest: ENOENT, the page told of it)
+    if (o.noGuest && r.kind === "guest") { o.post({ type: "needs-guest", argv: x.args?.length ? [...x.args] : [file], reason: r.reason ?? "" }); return { errno: E.NOENT }; }
     const unseen = r.reason === "not found on the host" || (file.includes("/") && routeFs.kind(abs(file, x.cwd)) === null);
     if (r.kind === "guest" && unseen && !inGuest(file, routeEnv, x.cwd)) return { errno: E.NOENT };
     // its environment its own (the route's adds PWD, a launcher's own variables), its PATH as given

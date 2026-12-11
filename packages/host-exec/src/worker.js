@@ -9,6 +9,7 @@
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
+//   <- needs-guest { argv, reason } (a pod without a guest: a child only a guest would run, which got ENOENT)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <- proc-info { argv?, env?, cwd?, start? } (its /proc/<pid> for other processes), proc { op, pid? } (a read of /proc,
 //      blocks on ctl for the answer; with boot's proc, src/proc-vfs.js)
@@ -895,6 +896,7 @@ async function boot(m) {
   // `sh -c` is there: its own 127).
   const nowhere = (o, r) => {
     if (noGuest && r.kind === "guest") {
+      hostPost({ type: "needs-guest", argv: o.args?.length ? [...o.args] : [o.file], reason: r.reason ?? "" });
       if (/^node option|^WEBPOD_NODE=guest/.test(r.reason ?? "")) throw unsupported(r.reason + " (this pod has no guest to run it in)");
       host.trace("spawn-enoent", o.file + " (no guest)");
       return true;

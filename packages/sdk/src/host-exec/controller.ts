@@ -8,6 +8,7 @@ import { SIGNAL_NUMBERS } from "../types.js";
 import { fetchGzipShared } from "./gzip.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { EOF, LineDiscipline, SIGWINCH } from "./terminal.js";
+import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
@@ -247,15 +248,7 @@ export interface HostExecStatus {
   runners: "node"[];
 }
 
-/** A process that was meant for the host and runs in the guest instead. */
-export interface HostExecFallback {
-  /** The host process's pid; null when routed to the guest at its start. */
-  pid: number | null;
-  argv: string[];
-  reason: string;
-  /** Run again from the start in the guest (nothing visible had happened); false: exited with 70. */
-  rerun: boolean;
-}
+export type { HostExecEvent, HostExecEvents, HostExecFallback, HostExecNeedsGuest } from "./events.js";
 
 /** `pod.hostExec`. */
 /** A read-only tree for host processes (npm-tree.bin's format, packages/host-exec/src/ro-tree.js), or a URL to fetch it from. */
@@ -273,7 +266,11 @@ export interface PodHostExec {
    * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change.
    */
   addTree(tree: HostTree | HostTree[], options?: { roots?: string[] }): Promise<void>;
-  on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
+  /**
+   * "fallback": a process meant for the host runs in the guest instead. "needsguest": a pod without a guest was asked
+   * for a program only a guest would run (HostExecNeedsGuest).
+   */
+  on<E extends HostExecEvent>(event: E, listener: (event: HostExecEvents[E]) => void): () => void;
   /**
    * @internal A debugging aid: what each host Worker's memory is, asked of all of them (HostMemReport). Not a
    * stable API.
@@ -577,7 +574,7 @@ export class HostExecController implements HostExecSide {
   readonly #backend: PodBackend;
   readonly #sessions: HostSessions | null;
   readonly #o: HostExecOptions;
-  readonly #listeners = new Set<(e: HostExecFallback) => void>();
+  readonly #listeners = new HostExecListeners((event, e) => this.#log("warn", `hostExec ${event} listener: ${(e as Error)?.message ?? String(e)}`));
   /**
    * The pid counter host Workers share ([0]), and this controller's session ([1], a random number not 0: the owner
    * of a host process's file lock is in another session after a reload, its pids counted again); none where there is
@@ -1165,10 +1162,14 @@ export class HostExecController implements HostExecSide {
         );
   }
 
-  on(event: "fallback", listener: (event: HostExecFallback) => void): () => void {
-    if (event !== "fallback") throw new WebPodError("EINVAL", `unknown hostExec event: ${String(event)}`);
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+  on<E extends HostExecEvent>(event: E, listener: (event: HostExecEvents[E]) => void): () => void {
+    return this.#listeners.add(event, listener);
+  }
+
+  /** A start a pod without a guest cannot do: refused, told to needsguest listeners. */
+  #refuse(req: BackendSpawnRequest, reason: string): BackendProcess & { runner: HostRunner } {
+    this.#listeners.emit("needsguest", { pid: null, argv: [req.command, ...req.args], reason });
+    return refusedProcess(`${req.command}: ${reason} needs the guest; this pod has none (guest: false)`);
   }
 
   /** Starts `req` as a host process, or returns null: it runs in the guest. */
@@ -1178,15 +1179,19 @@ export class HostExecController implements HostExecSide {
     if (!route && this._noGuest()) {
       // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
       const shell = hostShellRoute(req, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
-      if (shell && "reason" in shell) return refusedProcess(`${req.command}: ${shell.reason} needs the guest; this pod has none (guest: false)`);
+      if (shell && "reason" in shell) return this.#refuse(req, shell.reason);
       if (shell) return new HostProcess(this, { ...req, env: shell.env }, shell.argv, shell.cwd);
     }
-    if (!route) return null;
+    if (!route) {
+      // (the backend's spawn refuses it: no guest)
+      if (this._noGuest()) this.#listeners.emit("needsguest", { pid: null, argv: [req.command, ...req.args], reason: "not a host program" });
+      return null;
+    }
     if (route.runner === "guest") {
-      if (this._noGuest()) return refusedProcess(`${req.command}: ${route.reason} needs the guest; this pod has none (guest: false)`);
+      if (this._noGuest()) return this.#refuse(req, route.reason);
       // (said in the log too, where an app that does not listen for fallback events sees it; WEBPOD_NODE=guest asked for it)
       this.#log(route.reason === "WEBPOD_NODE=guest" ? "info" : "warn", `host-exec: ${req.command} runs in the guest: ${route.reason}`);
-      this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
+      this.#listeners.emit("fallback", { pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }
     return new HostProcess(this, req, route.argv, route.cwd, route.tool);
@@ -1343,8 +1348,8 @@ export class HostExecController implements HostExecSide {
   }
 
   /** @internal */
-  _emit(e: HostExecFallback): void {
-    this.#emit(e);
+  _emit<E extends HostExecEvent>(event: E, e: HostExecEvents[E]): void {
+    this.#listeners.emit(event, e);
   }
 
   /** @internal */
@@ -2061,6 +2066,8 @@ export class HostExecController implements HostExecSide {
         return void writeCtl(rec.ctl, this.#fifoOpen(rec, m));
       case "fifo-close":
         return this.#fifoClose(m.id, false);
+      case "needs-guest":
+        return this.#listeners.emit("needsguest", { pid: rec.pid ?? null, argv: m.argv, reason: m.reason });
       case "guest-which":
         if (this._noGuest()) return void writeCtl(rec.ctl, { found: false });
         return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
@@ -3066,6 +3073,7 @@ export class HostExecController implements HostExecSide {
       if (!x.rerun || this._noGuest()) {
         const s2 = m.stdio[2], kind = s2 === "pipe" ? 2 : s2 === "inherit" ? -2 : typeof s2 === "object" ? -s2.fd : 0;
         if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; ${needsNode(this._noGuest())}\n`)]);
+        if (this._noGuest()) this.#listeners.emit("needsguest", { pid: m.pid, argv: m.guestArgv ?? m.argv, reason: x.reason });
         return finish(EXIT_FALLBACK, null);
       }
       runner = "guest";
@@ -3121,16 +3129,6 @@ export class HostExecController implements HostExecSide {
       error ??= ENOENT;
       finish(null, null);
     });
-  }
-
-  #emit(e: HostExecFallback): void {
-    for (const l of this.#listeners) {
-      try {
-        l(e);
-      } catch (err) {
-        this.#log("warn", `hostExec fallback listener: ${(err as Error).message}`);
-      }
-    }
   }
 
   #log(level: string, text: string): void {
@@ -3718,7 +3716,7 @@ class HostProcess implements BackendProcess {
   /** Runs the request in the guest from the start (stdin written so far replayed). */
   #toGuest(reason: string): void {
     const c = this.#c;
-    c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: true });
+    c._emit("fallback", { pid: this.#pidValue, argv: this.#argv, reason, rerun: true });
     this.#end();
     this.#state = "guest";
     let p: BackendProcess;
@@ -3758,7 +3756,8 @@ class HostProcess implements BackendProcess {
 
   /** A runtime fallback after visible effects: cannot rerun. */
   #fail(reason: string): void {
-    this.#c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
+    this.#c._emit("fallback", { pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
+    if (this.#c._noGuest()) this.#c._emit("needsguest", { pid: this.#pidValue, argv: this.#argv, reason });
     this.#out[1].push(te.encode(`webpod: ${reason}; ${needsNode(this.#c._noGuest())}\n`));
     this.#finish({ code: EXIT_FALLBACK, signal: null });
   }
