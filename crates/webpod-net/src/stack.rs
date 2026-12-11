@@ -840,6 +840,13 @@ impl NetStack {
 
     // ---- inbound: host -> guest connections --------------------------------------------
 
+    /// Whether a guest is on the link ([`NetConfig::guest`]): one that joins later (a host-only
+    /// pod's, attached: docs/design/attach-guest.md) gets the inbound connections to the ports no
+    /// host process listens on from then on.
+    pub fn set_guest(&mut self, on: bool) {
+        self.config.guest = on;
+    }
+
     /// Open a TCP connection from the gateway to `port` on the guest, or to the host process
     /// listening on `port` ([`Self::host_listen`]). Progress is reported by
     /// [`Self::inbound_events`] after the next polls. Without a guest ([`NetConfig::guest`]) a
