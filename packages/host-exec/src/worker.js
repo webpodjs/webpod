@@ -2,13 +2,16 @@
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, trees?, sources?, net?, options?, proc?, boot? }   <- { type: "booted", version, protocol } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached?, stopWord? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
+//   -> { type: "stop" } (stopped: it waits on start's stopWord until continued) | { type: "child-stop", pid, signal } |
+//      { type: "child-cont", pid } (a node child stopped or continued)
 // -> { type: "mem", id } <- { type: "mem", id, report } (what its memory is, src/mem-report.js; any time)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
+//   <- tty-fg { pgid } (tcsetpgrp of its host terminal: the host shell's jobs)
 //   <- needs-guest { argv, reason } (a pod without a guest: a child only a guest would run, which got ENOENT)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <- inspector-open { address, port, uid, mailbox, uuid, target, version, channel } (as listen; src/inspector/process.js),
@@ -82,7 +85,12 @@ const SIGNAL_SLICE_MS = 50;
 const markSignal = (word, signum) => { Atomics.store(word, 0, signum); Atomics.add(word, 1, 1); Atomics.notify(word, 1); };
 
 let booting = null;
+// Its stop word (start's stopWord): [0] 1 while it is stopped (SIGSTOP, SIGTSTP). A stop message, at this Worker's next
+// turn, holds everything of the process until it is continued; so do its waits for stdin.
+let stopWord = null;
+const waitStopped = () => { while (stopWord && Atomics.load(stopWord, 0) === 1) Atomics.wait(stopWord, 0, 1, 1000); };
 self.addEventListener("message", ({ data: m }) => {
+  if (m?.type === "stop") return waitStopped();
   if (m?.type === "boot") {
     booting = boot(m).then((start) => { hostPost({ type: "booted", version: VERSION, protocol: PROTOCOL }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
@@ -91,7 +99,7 @@ self.addEventListener("message", ({ data: m }) => {
   } else if (m?.type === "mem") {
     // (answered when the Worker's loop gets to it: a process busy in a long task, or waiting in Atomics.wait, later)
     hostPost({ type: "mem", id: m.id, report: { ...(memWho ?? { warm: true }), uptimeMs: Math.round(workerNow()), ...(memReport ? memReport() : { heap: null, memories: [] }), webWorkers: liveThreadWorkers.size } });
-  } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed" || m?.type === "child-exit") {
+  } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed" || m?.type === "child-exit" || m?.type === "child-stop" || m?.type === "child-cont") {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
@@ -563,10 +571,13 @@ async function boot(m) {
   let sigWord = null, sigSeen = 0;
   const readBlocking = (buf) => {
     if (host.stdinBlocked()) wantStdin(buf.length);
-    if (!sigWord) return stdinPipe.read(buf, false);
+    if (!sigWord && !stopWord) return stdinPipe.read(buf, false);
     for (;;) {
+      // (a stopped process reads nothing: what is typed meanwhile is the foreground's)
+      waitStopped();
       const k = stdinPipe.read(buf, true);
       if (k >= 0) return k;
+      if (!sigWord) { stdinPipe.wait(SIGNAL_SLICE_MS); continue; }
       const seen = Atomics.load(sigWord, 1);
       if (seen !== sigSeen) {
         sigSeen = seen;
@@ -872,7 +883,7 @@ async function boot(m) {
     const t = [0, 1, 2].map((k) => { const x = o.stdio[k], fd = x === "inherit" ? k : x && typeof x === "object" && x.fd <= 2 ? x.fd : -1; return fd >= 0 && !!host.tty[fd]; });
     return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
   };
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(Number.isInteger(o.pgroup) && o.pgroup >= 0 ? { pgroup: o.pgroup } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data, handle? } and { type: "ipc-end" } both
   // ways. What arrives before node binds it waits; once either side ended it, writes are dropped. A message with a
   // handle (send's sendHandle) goes once the handle is ready to go (pass(send): send(handle, transfer)), and what is
@@ -1012,6 +1023,7 @@ async function boot(m) {
       dropFiles(held);
       children.delete(pid);
       childEnds.delete(pid);
+      childStops.delete(pid);
       ttyKids.delete(pid);
       o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") endOf(fd); });
       // The channel closes with the process, after everything it sent (the same port).
@@ -1130,6 +1142,8 @@ async function boot(m) {
     // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
       const signum = typeof sig === "string" ? SIGNALS[sig] : sig;
+      // (a stop or a continuation: the controller's, which tells this process; the child goes on)
+      if (!guest && signum >= 18 && signum <= 22) return void hostPost({ type: "kill", pid, signal: sigName(sig) });
       if (!guest && handled.includes(signum)) { if (word) markSignal(word, signum); return void chan.port1.postMessage({ type: "signal", signal: signum }); }
       // (node ignores SIGPIPE: a node child without a handler for it goes on)
       if (!guest && r.kind === "node" && signum === SIGNALS.SIGPIPE) return;
@@ -1141,6 +1155,7 @@ async function boot(m) {
     // proc-lock.js), else on a turn of its own; another process's kill of it (child-exit) as well.
     const stoppedThen = (end) => (r.kind === "wasi" ? procStopped(procLock(host.session, pid)).then(end) : hostSetTimeout(end, 0));
     children.set(pid, kill);
+    childStops.set(pid, (signal) => { if (!exited) (signal ? ev.onstop : ev.oncont)?.(signal); });
     childEnds.set(pid, (code, signal) => (r.kind === "wasi" ? stoppedThen(() => finish(code, signal)) : finish(code, signal)));
     return {
       pid,
@@ -1164,8 +1179,8 @@ async function boot(m) {
       ...(ipc ? { ipc } : {}),
     };
   };
-  /** pid -> kill of this process's running children (process.kill of their pid); their ends, when another's kill. */
-  const children = new Map(), childEnds = new Map();
+  /** pid -> kill of this process's running children (process.kill of their pid); their ends, when another's kill; their stops and continuations. */
+  const children = new Map(), childEnds = new Map(), childStops = new Map();
   // The children on this process's terminal (ttyOf): pid -> their port, which a resize goes to.
   const ttyKids = new Map();
   // A child the route answers itself (kind "answer": its stdout, exit 0), on later turns as a child's events come.
@@ -1298,6 +1313,9 @@ async function boot(m) {
       // the last signal delivered to a handler of its own (the program clears it: Pyodide's interrupt buffer), [1] how
       // many were; from the call on, a read of stdin that waits ends with EINTR when one comes.
       useSignals: () => host.useSignals(),
+      // tcsetpgrp of its host terminal (docs/design/host-terminal.md, 3.5: the host shell's jobs): that process group
+      // of its session the foreground one, which the terminal's ^C, ^Z and resizes go to; 0 or none, its own group.
+      tty: Object.freeze({ setForeground: (pgid) => hostPost({ type: "tty-fg", pgid: Number(pgid) | 0 }) }),
       // sh -c's runner (host-sh.js): the source its route's node -e evaluates
       shell: SHELL_RUNNER,
       // the host shell (wsh.js) of a pod without a guest: the source its route's node -e evaluates
@@ -1419,8 +1437,15 @@ async function boot(m) {
       return r.errno ? -r.errno : 0;
     }
     if (!signum) return 0;
+    // (SIGSTOP; SIGTSTP, SIGTTIN, SIGTTOU without a handler: the controller's stop, which holds this process here at
+    // once, as the kernel stops it; readline's ^Z in raw mode)
+    if (signum === 19 || (signum >= 20 && signum <= 22 && !booted.ctx.handles?.(signum))) {
+      ctlCall({ type: "kill-pid", pid: host.pid, signal: sigName(signum), signum });
+      waitStopped();
+      return 0;
+    }
     if (booted.ctx.deliverSignal?.(signum)) { if (sigWord && !marked) markSignal(sigWord, signum); return 0; }
-    if (DEFAULT_IGNORED.has(signum)) return 0;
+    if (DEFAULT_IGNORED.has(signum) || (signum >= 18 && signum <= 22)) return 0;
     drainAll();
     host.net?.bye?.();
     host.unix.bye();
@@ -1498,9 +1523,11 @@ async function boot(m) {
     if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);
     if (s.size) host.winsize = { cols: s.size.cols | 0, rows: s.size.rows | 0 };
     stdinDemand = s.stdinDemand === true;
+    stopWord = s.stopWord ? new Int32Array(s.stopWord) : null;
     control = (c) => {
       if (c.type === "signal") booted.ctx.deliverSignal?.(c.signal);
       else if (c.type === "child-exit") childEnds.get(c.pid)?.(null, c.signal);
+      else if (c.type === "child-stop" || c.type === "child-cont") childStops.get(c.pid)?.(c.type === "child-stop" ? c.signal : null);
       else if (c.type === "out-closed") { if (c.fd === 1 || c.fd === 2) host.outClosed[c.fd] = true; }
       else if (c.type === "resize") {
         host.winsize = { cols: c.cols | 0, rows: c.rows | 0 };

@@ -388,8 +388,12 @@ function treeOf(files: { path: string; mode: number; data: string }[]): SharedAr
   return sab;
 }
 const SIGNAL_NAMES = new Map(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
-/** Signals whose default action does not end a host process: SIGCHLD, SIGCONT, SIGURG, SIGWINCH; SIGSTOP's kin (it does not stop). */
+/** Signals whose default action does not end a host process: SIGCHLD, SIGCONT, SIGURG, SIGWINCH; SIGSTOP's kin (a stop). */
 const NO_DEFAULT_END = new Set([17, 18, 23, 28, 19, 20, 21, 22]);
+/** SIGCONT; the signals whose default action stops a process: SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU. */
+const SIGCONT = 18,
+  SIGSTOP = 19;
+const STOPPING = new Set([19, 20, 21, 22]);
 
 /** A booted node Worker with its 9P sessions. */
 export interface HostWorker {
@@ -540,6 +544,17 @@ interface Entry {
    * children are in their parent's, a detached one starts its own. None: not on a host terminal's session.
    */
   pgid?: number;
+  /** Its terminal's session: the terminal's process's pid, which its children have too. */
+  sid?: number;
+  /** spawn's process group (ChildSpec.pgroup): 0 one of its own, else that group, of its session. */
+  pgroup?: number;
+  /**
+   * Its stop and continuation (SIGSTOP's, SIGTSTP's, SIGCONT's: docs/design/host-terminal.md, 3.5): a node child's, which
+   * waits on its stop word. None: it does not stop (a guest child, a wasm one, a terminal's own process).
+   */
+  stop?(): void;
+  cont?(): void;
+  stopped?: boolean;
   kill(signal: Signal): void;
 }
 
@@ -587,6 +602,8 @@ export class HostExecController implements HostExecSide {
   readonly #fifoEnds = new Map<number, FifoEnd>();
   #fifoIds = 0;
   readonly #table = new Map<number, Entry>();
+  /** A host terminal's foreground process group by its session (tcsetpgrp: tty-fg), where it is not the session's own. */
+  readonly #foreground = new Map<number, number>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
   /** The children being started (spawn received, not in the table yet): pid -> its parent's Worker. */
@@ -1476,29 +1493,102 @@ export class HostExecController implements HostExecSide {
 
   /** @internal */
   _register(e: Entry): void {
-    // (a child is in its parent's process group, unless detached: a group of its own)
+    // (a child is in its parent's process group and session, unless detached: a group of its own; or in the group its
+    // spawn's pgroup names, one of its own for 0 or one not in its session)
     if (e.pgid === undefined) {
-      const parent = this.#table.get(e.ppid)?.pgid;
-      if (parent !== undefined) e.pgid = e.detached ? e.pid : parent;
-    }
+      const parent = this.#table.get(e.ppid);
+      if (parent?.pgid !== undefined) {
+        e.sid = parent.sid;
+        const g = e.pgroup;
+        e.pgid = e.detached || g === 0 ? e.pid : g === undefined ? parent.pgid : this.#groupOf(g, e.sid) ? g : e.pid;
+      }
+    } else e.sid ??= e.pid;
     this.#table.set(e.pid, e);
   }
 
+  /** Whether process group g is one of session sid's (its leader may be starting still: a pipeline's next stage joins it). */
+  #groupOf(g: number, sid: number | undefined): boolean {
+    if (this.#starting.has(g)) return true;
+    for (const x of this.#table.values()) if (x.pgid === g && x.sid === sid) return true;
+    return false;
+  }
+
+  /** @internal A terminal's foreground process group (tcgetpgrp): the one set for its session, while it has a process; else its own process's. */
+  _foreground(sid: number): number {
+    const g = this.#foreground.get(sid);
+    if (g !== undefined && this.#groupOf(g, sid)) return g;
+    this.#foreground.delete(sid);
+    return sid;
+  }
+
+  /** tcsetpgrp of a process on a host terminal (tty-fg): a group of its session; 0, its own group. */
+  #setForeground(pid: number | undefined, pgid: number): void {
+    const e = pid === undefined ? undefined : this.#table.get(pid);
+    if (e?.sid === undefined || e.pgid === undefined) return;
+    const g = pgid > 0 ? pgid : e.pgid;
+    if (g === e.sid) this.#foreground.delete(e.sid);
+    else if (this.#groupOf(g, e.sid)) this.#foreground.set(e.sid, g);
+  }
+
   /**
-   * @internal A signal to every process of a host terminal's process group (^C, ^\, ^Z, a resize): to its
-   * handler where the process has one, else its default action: the end, but for the signals whose default does nothing
-   * (SIGWINCH, SIGCHLD, SIGCONT, SIGURG) and those that would stop it (host processes do not stop).
+   * A process group is orphaned when none of its processes has a parent in another group of its session: a stop of its
+   * terminal's (SIGTSTP, SIGTTIN, SIGTTOU) does not stop it, as POSIX has it (a terminal's own process: nobody would
+   * continue it).
    */
-  _signalGroup(pgid: number, signum: number): void {
+  #orphaned(pgid: number | undefined): boolean {
+    if (pgid === undefined) return true;
+    for (const e of this.#table.values()) {
+      if (e.pgid !== pgid) continue;
+      const p = this.#table.get(e.ppid);
+      if (p && p.pgid !== undefined && p.pgid !== pgid && p.sid === e.sid) return false;
+    }
+    return true;
+  }
+
+  /**
+   * A signal to a process of the table, as the kernel gives it: SIGCONT continues a stopped one (then its handler, if any);
+   * SIGSTOP stops it, as do SIGTSTP, SIGTTIN and SIGTTOU without a handler unless its group is orphaned; another to its
+   * handler where it has one. "default": none of these, its default action is the caller's (the end, for most).
+   */
+  #deliver(e: Entry, signum: number): "taken" | "default" {
+    if (signum === SIGCONT) {
+      if (e.stopped) {
+        e.stopped = false;
+        e.cont?.();
+        if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-cont", pid: e.pid });
+      }
+      e.signal?.(signum);
+      return "taken";
+    }
+    if (STOPPING.has(signum)) {
+      if (signum !== SIGSTOP && e.signal?.(signum)) return "taken";
+      if (!e.stop || e.stopped || (signum !== SIGSTOP && this.#orphaned(e.pgid))) return "taken";
+      e.stopped = true;
+      e.stop();
+      if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-stop", pid: e.pid, signal: SIGNAL_NAMES.get(signum) ?? "SIGSTOP" });
+      return "taken";
+    }
+    return e.signal?.(signum) ? "taken" : "default";
+  }
+
+  /**
+   * @internal A signal to every process of a host terminal's process group (^C, ^\, ^Z, a resize, a kill of -pgid): as
+   * #deliver gives it, else its default action: the end, but for the signals whose default does nothing (SIGWINCH,
+   * SIGCHLD, SIGURG). Whether the group had a process.
+   */
+  _signalGroup(pgid: number, signum: number): boolean {
     const name = SIGNAL_NAMES.get(signum);
+    let found = false;
     for (const e of [...this.#table.values()]) {
       if (e.pgid !== pgid || !this.#table.has(e.pid)) continue;
-      if (e.signal?.(signum)) continue;
+      found = true;
+      if (this.#deliver(e, signum) === "taken") continue;
       if (NO_DEFAULT_END.has(signum) || !name) continue;
       e.kill(name);
       // (its parent sees it end by the signal, as #killPid tells it)
       if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid: e.pid, signal: name });
     }
+    return found;
   }
 
   /** @internal */
@@ -2087,13 +2177,18 @@ export class HostExecController implements HostExecSide {
       case "reap":
       case "kill": {
         const e = this.#table.get(m.pid);
-        if (e) e.kill(signalName(m.type === "kill" ? m.signal : "SIGKILL"));
+        // (its owner's kill of a stop or a continuation: the controller's, the child goes on)
+        const n = m.type === "kill" ? (SIGNAL_NUMBERS[signalName(m.signal)] ?? 0) : 0;
+        if (e && (n === SIGCONT || STOPPING.has(n))) this.#deliver(e, n);
+        else if (e) e.kill(signalName(m.type === "kill" ? m.signal : "SIGKILL"));
         // A kill can overtake the child's start; a reap comes after its exit.
         else if (m.type === "kill") this.#gone.add(m.pid);
         return;
       }
       case "kill-pid":
         return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
+      case "tty-fg":
+        return this.#setForeground(rec.pid, m.pgid);
       case "fifo-open":
         return void writeCtl(rec.ctl, this.#fifoOpen(rec, m));
       case "fifo-close":
@@ -2893,7 +2988,20 @@ export class HostExecController implements HostExecSide {
       w.w.postMessage({ type: "signal", signal: signum });
       return true;
     };
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.pgroup !== undefined ? { pgroup: spec.pgroup } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
+    // A child stops on its stop word until it is continued: a node one's Worker waits on it at its next turn and in its
+    // waits for stdin, a wasm one's at its next call and in its waits (a WASIX program's threads too).
+    const stopWord = new Int32Array(new SharedArrayBuffer(4));
+    {
+      entry.stop = () => {
+        Atomics.store(stopWord, 0, 1);
+        w.w.postMessage({ type: "stop" });
+      };
+      entry.cont = () => {
+        Atomics.store(stopWord, 0, 0);
+        Atomics.notify(stopWord, 0);
+      };
+    }
     // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
     // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
@@ -2930,6 +3038,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.files ? { files: spec.files } : {}),
         ...(spec.detached ? { detached: true } : {}),
+        stopWord: stopWord.buffer,
         ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
         ...(spec.signals ? { signals: spec.signals } : {}),
         ...(spec.stdinDemand ? { stdinDemand: true } : {}),
@@ -3042,14 +3151,20 @@ export class HostExecController implements HostExecSide {
   async #killPid(m: Extract<WorkerToPage, { type: "kill-pid" }>, caller: HostWorker): Promise<number> {
     if (!Number.isInteger(m.signum) || m.signum < 0 || m.signum > 64) return EINVAL;
     if (m.pid === -1) return EPERM;
+    // (a host terminal's process group: each of its processes, as _signalGroup gives a terminal's signal)
+    if (m.pid < -1 && [...this.#table.values()].some((x) => x.pgid === -m.pid)) {
+      if (m.signal) this._signalGroup(-m.pid, m.signum);
+      return 0;
+    }
     const pid = Math.abs(m.pid);
     const e = this.#table.get(pid);
     // (a spawnSync's child, its Worker up or not: its parent waits in the spawnSync, which gets its end)
     const sync = this.#syncKills.get(pid);
     if (e || sync) {
       if (m.signal) {
-        // (a host child with a handler for it takes it there; else its default action, its end)
-        if (e?.signal?.(m.signum)) return 0;
+        // (a host child with a handler for it takes it there, a stop or a continuation its own; else its default
+        // action, its end)
+        if (e && this.#deliver(e, m.signum) === "taken") return 0;
         if (sync?.(m.signal) || !e) return 0;
         e.kill(signalName(m.signal));
         if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid, signal: m.signal });
@@ -3744,7 +3859,8 @@ class HostProcess implements BackendProcess {
       this.#size = { cols: req.pty.cols | 0 || 80, rows: req.pty.rows | 0 || 24 };
       this.#term = new LineDiscipline({
         echo: (bytes) => this.#out[0].push(bytes),
-        signal: (signum) => this.#c._signalGroup(this.#pidValue, signum),
+        // (to its foreground process group: its own unless a process of its session set another, tcsetpgrp's)
+        signal: (signum) => void this.#c._signalGroup(this.#c._foreground(this.#pidValue), signum),
         readable: () => void this.#feed(),
       });
     }
@@ -3965,7 +4081,7 @@ class HostProcess implements BackendProcess {
     if (!this.#term || this.#state === "done") return;
     this.#size = { cols: size.cols | 0, rows: size.rows | 0 };
     if (this.#state === "running") this.#worker?.w.postMessage({ type: "resize", cols: this.#size.cols, rows: this.#size.rows });
-    this.#c._signalGroup(this.#pidValue, SIGWINCH);
+    this.#c._signalGroup(this.#c._foreground(this.#pidValue), SIGWINCH);
   }
 }
 

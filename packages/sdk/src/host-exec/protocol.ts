@@ -168,6 +168,11 @@ export interface StartMessage {
   /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
   detached?: boolean;
   /**
+   * A node child's stop word: [0] is 1 while it is stopped (SIGSTOP, SIGTSTP: a stop message comes then), and its Worker
+   * waits on it, at that message and in its waits for stdin, until the controller continues it (0, notified).
+   */
+  stopWord?: SharedArrayBuffer;
+  /**
    * The bytes of its out messages (stdout, stderr, fds 3 and up) its owner took (OutCredit): its writes wait while it is
    * OUT_WINDOW ahead, as on a pipe that is full. Without it nothing waits.
    */
@@ -208,6 +213,11 @@ export type ControlMessage =
   | { type: "out-closed"; fd: 1 | 2 }
   /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
   | { type: "child-exit"; pid: number; signal: string }
+  /** The process is stopped (StartMessage.stopWord): it waits on its stop word now. */
+  | { type: "stop" }
+  /** A node child of the process stopped by that signal (waitpid's WUNTRACED), or continued (WCONTINUED). */
+  | { type: "child-stop"; pid: number; signal: string }
+  | { type: "child-cont"; pid: number }
   /** A port's message another thread of its process relayed (relay); one of its own back, no thread has its end. */
   | { type: "relay" | "relay-bounced"; msg: unknown }
   /** What the Worker's memory is: answered with a mem message of the same id, at any time (before its start too). */
@@ -259,6 +269,11 @@ export interface ChildSpec {
   pty?: { cols: number; rows: number };
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */
   detached?: boolean;
+  /**
+   * Its process group on a host terminal (setpgid's, the host shell's jobs: docs/design/host-terminal.md, 3.5): 0 one of
+   * its own, else that group of its session. None: its parent's.
+   */
+  pgroup?: number;
   /** node children: StartMessage.outCredit, which the owner (this spec's process) advances. */
   outCredit?: SharedArrayBuffer;
   /** guest children: the owner acknowledges their out messages (out-ack), and the controller sends OUT_WINDOW ahead. */
@@ -321,6 +336,8 @@ export type WorkerToPage =
   /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
   | { type: "detached-exit" }
   | { type: "kill"; pid: number; signal?: string }
+  /** tcsetpgrp of the process's host terminal (the host shell's): that process group of its session the foreground one; 0, its own. */
+  | { type: "tty-fg"; pgid: number }
   /**
    * process.kill of a pid that is not the process's own child, blocking on ctl for a KillResult: signal (a name; null
    * for 0, the check) and its number. The guest's kill(2) checks the uid the controller started the process with.

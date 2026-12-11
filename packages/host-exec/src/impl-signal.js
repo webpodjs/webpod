@@ -17,6 +17,7 @@ Object.assign(impls, {
       for (const w of hit) ctx.loop.callback(() => w.onsignal?.(signum));
       return hit.length > 0;
     };
+    ctx.handles = (signum) => [...active].some((w) => w.signum === signum);
     class Signal {
       constructor() { this.refd = true; this.counted = false; this.active = false; this.closed = false; this.signum = 0; }
       live() { const want = this.refd && this.active && !this.closed; if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); } }
