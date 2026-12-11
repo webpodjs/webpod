@@ -69,6 +69,10 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     await assert.rejects(pod.exec("node", ["--cpu-prof", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --cpu-prof needs the guest/.test(e.message));
     // (a pty is a host terminal: host-terminal.test.js)
     assert.equal((await pod.exec("node", js(["exit", 0]), { pty: true })).code, 0);
+    // The inspector's options run on the host (the host inspector), in a pod without a guest too.
+    const inspected = pod.spawn("node", ["--inspect=0", ...js(["exit", 0])]);
+    assert.equal(inspected.runner, "host");
+    await inspected.exit;
     // Any other program: the guest's.
     await assert.rejects(pod.exec("git", ["status"]), (e) => e.code === "UNSUPPORTED" && /^UNSUPPORTED: git needs the guest/.test(e.message));
     // A fallback while it runs: no rerun, exit 70.
