@@ -55,7 +55,7 @@ export function inspectorProcess(ctx) {
       if (state) return state.url;
       const mailbox = createMailbox();
       const id = uuid();
-      const main = host.argv?.[1];
+      const arg = host.argv?.[1], main = arg && !arg.startsWith("/") && host.cwd ? ctx.requireBuiltin("path").resolve(host.cwd, arg) : arg;
       const r = host.inspectorOpen?.({ address, port, mailbox, uuid: id, target: { title: main ? main.slice(main.lastIndexOf("/") + 1) : "node", url: main ? toURL(main) : "" }, version: "v" + ctx.process.versions.node });
       if (!r || r.error) {
         host.write(2, "Starting inspector on " + address + ":" + port + " failed: " + (r?.error === -98 ? "address already in use" : r?.message ?? "not supported in host mode") + "\n");

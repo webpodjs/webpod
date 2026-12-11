@@ -609,7 +609,8 @@ export function createAgent(host) {
     const v = objectOf(p.objectId), group = objects.get(p.objectId)?.group, preview = !!p.generatePreview;
     if (v?.[SCOPE]) {
       const sc = v[SCOPE], result = [];
-      sc.names.forEach((n, i) => { let x; try { x = sc.acc(i); } catch { return; } result.push({ name: n, value: remote(x, ses, { group, preview }), writable: sc.writable[i], configurable: true, enumerable: true, isOwn: true }); });
+      // (a binding in its temporal dead zone: no value, as V8 has it)
+      sc.names.forEach((n, i) => { let x; try { x = sc.acc(i); } catch { return result.push({ name: n, configurable: true, enumerable: true, isOwn: true }); } result.push({ name: n, value: remote(x, ses, { group, preview }), writable: sc.writable[i], configurable: true, enumerable: true, isOwn: true }); });
       return { result };
     }
     const result = [], internalProperties = [];

@@ -228,6 +228,9 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "reserve") reserve(w, ctl, m);
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(netId, m, ctl, w);
+      // The inspector (src/inspector/process.js): its io Worker, on a host socket of its own, as the SDK's controller has it.
+      else if (m.type === "inspector-open") inspectorOpen(netId, m, ctl, w);
+      else if (m.type === "inspector-close") { const l = listens.get(m.req); listens.delete(m.req); if (l) { netw?.postMessage({ type: "host-unlisten", id: l.netId, port: l.port }); l.io?.terminate(); } }
       // /proc (src/proc-vfs.js), as the SDK's controller answers it
       else if (m.type === "proc-info") { const { type, ...x } = m; w.proc = { ...w.proc, ...x }; }
       else if (m.type === "proc") answerCtl(ctl, procQuery(m));
@@ -405,6 +408,24 @@ let chain = Promise.resolve(), nextClient = 0;
     };
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  const inspectorOpen = (netId, m, ctl, w) => {
+    if (!netw) return answerCtl(ctl, { error: -95 });
+    const io = new Worker(new URL("../dist/inspector-worker.js", import.meta.url));
+    const ioId = netId + "/inspector", ch = new MessageChannel(), req = ++nextListen;
+    netw.postMessage({ type: "host-socket", id: ioId, port: ch.port1 }, [ch.port1]);
+    const stop = () => { io.terminate(); netw.postMessage({ type: "host-socket-close", id: ioId }); };
+    w.addEventListener("message", ({ data }) => { if (data?.type === "exit") stop(); });
+    const h = ({ data }) => {
+      if (data.type !== "host-listen" || data.req !== req) return;
+      netw.removeEventListener("message", h);
+      if (data.error) { stop(); return answerCtl(ctl, { error: -98 }); }
+      listens.set(req, { port: data.port, address: m.address, w, netId: ioId, io });
+      io.onmessage = ({ data: d }) => { if (d.type === "started") answerCtl(ctl, { port: data.port, req }); else { stop(); answerCtl(ctl, { error: -95 }); } };
+      io.postMessage({ type: "start", net: ch.port2, debuggee: m.channel, mailbox: m.mailbox, uuid: m.uuid, address: m.address, port: data.port, req, target: m.target, version: m.version }, [ch.port2, m.channel]);
+    };
+    netw.addEventListener("message", h);
+    netw.postMessage({ type: "host-listen", req, id: ioId, port: m.port });
   };
   // A read of /proc: the processes that reported their proc-info (not threads), one of them, the listening sockets.
   const procQuery = (m) => {

@@ -4,6 +4,7 @@
 import { sockprobe } from "./fixtures/sockprobe/sockprobe.js";
 import { wxprobe } from "./fixtures/wxprobe/wxprobe.js";
 import { wxprobeThreads } from "./fixtures/wxprobe/wxprobe-threads.js";
+import { inspectorCases } from "./inspector-cases.js";
 
 export const NETWORK = { routes: [{ host: "denied.test", via: "deny" }] };
 const lines = (...l) => l.join("\n") + "\n";
@@ -314,6 +315,8 @@ export const netCases = (origin) => threadsToo([
   { name: "net-dns-routes-deny", network: "relay-routes-deny", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "require('dns').resolveTxt('denied.t200.test', (e) => console.log(e.code))"], stdout: "ENODATA\n", stderr: /^webpod: queryTxt denied\.t200\.test: ENODATA, the routes deny 127\.0\.0\.1:\d+\n$/ },
   // The relay refuses the upstream (its token's allow list): ESERVFAIL at once, and why.
   { name: "net-dns-refused", network: "relay-refused", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "const t0 = Date.now(); require('dns').resolveTxt('t200.test', (e) => require('dns').resolveMx('t200.test', (e2) => console.log(e.code, e2.code, Date.now() - t0 < 4000)))"], stdout: "ESERVFAIL ESERVFAIL true\n", stderr: /^webpod: queryTxt t200\.test: ESERVFAIL, the relay refused 127\.0\.0\.1:\d+: relay: denied/ },
+  // The host inspector (test/inspector-cases.js)
+  ...inspectorCases,
 ]);
 
 const script = (f) => "(" + f.toString() + ")()";

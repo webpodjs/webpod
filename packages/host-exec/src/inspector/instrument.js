@@ -158,6 +158,13 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
     (end ? close : open)(place, depth, kind === "script" && fn.depth === 0 ? lead + "{let __wp_v=" + test + "}" : lead + test + ";");
     return k;
   };
+  // An expression's probe (a loop's test and update, where V8 breaks too): (PROBE, expression).
+  const exprProbe = (n, fn, b, depth) => {
+    if (!n) return;
+    const k = location(n.start, fn, b, 0);
+    open(n.start, depth, "(" + B + "[" + k + "]&&__wp_d.h(" + at(fn, k, b) + "),");
+    close(n.end, depth, ")");
+  };
   const enterText = (fn) => (frames ? "__wp_d.e(" + sid + "," + fn.id + "," + A(fn.depth) + ");" : "");
   const resumeArgs = (fn) => sid + "," + fn.id + "," + A(fn.depth);
 
@@ -234,7 +241,9 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
       case "IfStatement": visit(s.test, fn, b, d + 1); statement(s.consequent, fn, b, d + 1, "body"); if (s.alternate) statement(s.alternate, fn, b, d + 1, "body"); return;
       case "ForStatement": {
         const fb = s.init?.type === "VariableDeclaration" && s.init.kind !== "var" ? newBlock(lex([s.init]), b) : b;
-        visit(s.init, fn, fb, d + 1); visit(s.test, fn, fb, d + 1); visit(s.update, fn, fb, d + 1);
+        visit(s.init, fn, fb, d + 1);
+        exprProbe(s.test, fn, fb, d + 1); visit(s.test, fn, fb, d + 2);
+        exprProbe(s.update, fn, fb, d + 1); visit(s.update, fn, fb, d + 2);
         return loopBody(s.body, fn, fb, d + 1);
       }
       case "ForInStatement": case "ForOfStatement": {
@@ -254,8 +263,8 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
         visit(s.right, fn, b, d + 1);
         return loopBody(s.body, fn, fb, d + 1);
       }
-      case "WhileStatement": visit(s.test, fn, b, d + 1); return loopBody(s.body, fn, b, d + 1);
-      case "DoWhileStatement": loopBody(s.body, fn, b, d + 1); return visit(s.test, fn, b, d + 1);
+      case "WhileStatement": exprProbe(s.test, fn, b, d + 1); visit(s.test, fn, b, d + 2); return loopBody(s.body, fn, b, d + 1);
+      case "DoWhileStatement": loopBody(s.body, fn, b, d + 1); exprProbe(s.test, fn, b, d + 1); return visit(s.test, fn, b, d + 2);
       case "WithStatement": visit(s.object, fn, b, d + 1); return statement(s.body, fn, b, d + 1, "body");
       case "SwitchStatement": {
         visit(s.discriminant, fn, b, d + 1);
