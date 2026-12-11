@@ -201,8 +201,8 @@ async function boot(m) {
   const givenChunks = { ...m.libChunks };
   const libChunks = new Map();
   let libChunk = null;
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }, { fifoVfs }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js", "./fifo.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -447,13 +447,13 @@ async function boot(m) {
   // messages with that fd, and its end (a socket's shutdown, its close) is the owner's EOF (fd-end).
   const fdPipes = new Map(), fdEnded = new Set();
   // What one of this process's fds is to a child's stdio (impl-proc.js): "own" (0 to 2, a pipe its parent gave
-  // it), "null" (/dev/null's), "file" (a regular file's); else undefined.
+  // it), "null" (/dev/null's), "file" (a regular file's, a FIFO's: fifo.js); else undefined.
   host.fdKind = (fd) => {
     if ((fd >= 0 && fd <= 2) || fdPipes.has(fd)) return "own";
     if (!host.vfs.fds.has(fd)) return undefined;
     try {
       const st = host.vfs.fstat(fd), type = st.mode & 0o170000;
-      return type === 0o020000 && st.rdev === 0x103 ? "null" : type === 0o100000 ? "file" : undefined;
+      return type === 0o020000 && st.rdev === 0x103 ? "null" : type === 0o100000 || type === 0o010000 ? "file" : undefined;
     } catch { return undefined; }
   };
   // What a child wrote to one of this process's fds (its stdio's { fd }): out as this process's own, else into the file at
@@ -583,6 +583,8 @@ async function boot(m) {
     fds: () => host.vfs?.openFiles?.() ?? [],
   });
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: proc }, { prefix: "/", vfs: root }], stdio);
+  // FIFOs on the mounts: their pipes the controller's (fifo.js)
+  if (m.fifos) host.vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall, post: hostPost });
   // The controller's /proc of this process (proc-info): at its start and when its cwd changes (impls.js chdir).
   host.cwdChanged = () => { if (m.proc && !host.thread) hostPost({ type: "proc-info", cwd: host.cwd }); };
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
@@ -1050,6 +1052,10 @@ async function boot(m) {
           if (exited || n !== feeds) return;
           const b = new Uint8Array(FEED_CHUNK);
           let k = 0;
+          // (a FIFO's: its bytes once there, this process's other work going on meanwhile)
+          const ready = host.vfs.whenReadable(f.fd);
+          if (ready) await ready;
+          if (exited || n !== feeds) return;
           try { k = host.vfs.read(f.fd, b, 0, b.length, f.at); } catch {}
           if (!k) break;
           f.at += k;
@@ -1286,6 +1292,12 @@ async function boot(m) {
       // path is on (MountVfs.sync, syncfs); blocking, an error thrown as fs's ({ code, errno }).
       sync: () => host.vfs.sync(),
       syncfs: (p) => host.vfs.syncfs(absDir(String(p))),
+      // FIFOs (fifo.js) for the host shell, whose jobs run in this process: mkfifo(3), an open whose wait for the other
+      // end does not hold the thread (a promise of the fd), and promises of an end readable or writable (null: now).
+      mkfifo: (p, mode) => host.vfs.mknod(absDir(String(p)), 0o010000 | (Number(mode) & 0o7777)),
+      openAsync: (p, flags, mode) => host.vfs.openAsync(absDir(String(p)), flags, mode),
+      whenReadable: (fd) => host.vfs.whenReadable(fd),
+      whenWritable: (fd) => host.vfs.whenWritable(fd),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
     }),
     configurable: true,

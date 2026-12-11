@@ -10,7 +10,7 @@ import { PipeWriter, createPipe } from "./pipe.js";
 import { EOF, LineDiscipline, SIGWINCH } from "./terminal.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
@@ -368,7 +368,7 @@ const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL
 const SIGPIPE = 13;
 const SIGKILL = 9;
 /** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
-const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
+const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mkfifo", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
 /** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
 function treeOf(files: { path: string; mode: number; data: string }[]): SharedArrayBuffer {
   const enc = new TextEncoder();
@@ -458,6 +458,22 @@ export interface HostWorker {
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
   mem?: { last: { at: number; report: HostMemWorkerReport } | null; waiting: Map<number, (r: HostMemWorkerReport) => void> };
+}
+
+/** A FIFO with an end open (host-exec's src/fifo.js): its pipe's slot in the pool, its ends. */
+interface Fifo {
+  key: string;
+  slot: number;
+  ends: Set<FifoEnd>;
+}
+
+/** An open end of a FIFO: its process (a thread's: the process's), reading, writing. */
+interface FifoEnd {
+  id: number;
+  fifo: Fifo;
+  rec: HostWorker;
+  r: boolean;
+  w: boolean;
 }
 
 /** A host process's unix listener: its process's identity and umask, and its bind in the guest (`host-unix`). */
@@ -565,6 +581,11 @@ export class HostExecController implements HostExecSide {
    * no SharedArrayBuffer (host mode is unavailable there).
    */
   readonly #pids = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(8) : null;
+  /** The pod's FIFOs' pipes, every host Worker's (boot's fifos): a FIFO's slot while an end of it is open, by its key. */
+  readonly #fifoPool = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(FIFO_SLOTS * FIFO_SLOT) : null;
+  readonly #fifos = new Map<string, Fifo>();
+  readonly #fifoEnds = new Map<number, FifoEnd>();
+  #fifoIds = 0;
   readonly #table = new Map<number, Entry>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
@@ -666,6 +687,7 @@ export class HostExecController implements HostExecSide {
   #offHeld: (() => void) | null = null;
   /** Waiting for the backend's guest (a staged boot; its unsubscribe). */
   #offGuest: (() => void) | null = null;
+  #offAttach: (() => void) | null = null;
   /** Why the Workers are not this SDK's (#incompatible), once one said. */
   #incompatibleReason: string | null = null;
   /** Told when `status` changes (an execution origin's mirror of it), and the tool index. */
@@ -750,6 +772,7 @@ export class HostExecController implements HostExecSide {
     }
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
     c.#watchGuest();
+    c.#watchAttach();
     await c.#start();
     return c;
   }
@@ -782,6 +805,27 @@ export class HostExecController implements HostExecSide {
 
   #guestBooting(): boolean {
     return this.#backend.guestState === "booting";
+  }
+
+  /**
+   * An on-demand pod's attach (docs/design/attach-guest.md): the idle Workers, booted for a pod without a guest, go and
+   * the next ones boot with it; what comes from it is taken once it is up. Running processes keep the mode they began in.
+   */
+  #watchAttach(): void {
+    if (!this.#backend.onGuestState || !this._noGuest()) return;
+    this.#offAttach = this.#backend.onGuestState((state) => {
+      if (state !== "booting" || this.#disposed) return;
+      this.#offAttach?.();
+      this.#offAttach = null;
+      for (const p of [...this.#warm.splice(0), ...this.#wasiWarm.splice(0), ...this.#threadWarm.splice(0)])
+        void p.then(
+          (w) => this.#retire(w),
+          () => {},
+        );
+      this.#fill();
+      this.#fillWasi();
+      this.#watchGuest();
+    });
   }
 
   /** What host processes take from the guest, once it is up (at once when it is). */
@@ -1197,6 +1241,7 @@ export class HostExecController implements HostExecSide {
     this.#unhold();
     this.#offHeld?.();
     this.#offGuest?.();
+    this.#offAttach?.();
     this.#statusListeners.clear();
     for (const q of this.#queue.splice(0)) q();
     if (this.#burstTimer) clearTimeout(this.#burstTimer);
@@ -1572,6 +1617,7 @@ export class HostExecController implements HostExecSide {
     }
     w.listens?.clear();
     this.#unixGone(w);
+    for (const e of [...this.#fifoEnds.values()]) if (e.rec === w) this.#fifoClose(e.id, true);
     this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
@@ -1799,6 +1845,7 @@ export class HostExecController implements HostExecSide {
       wasmModules: { ...this.#wasmModules },
         ctl: rec.ctl,
         pids: this.#pids,
+        ...(this.#fifoPool ? { fifos: { sab: this.#fifoPool, slot: FIFO_SLOT } } : {}),
         cpus: this.#cpus,
         // It answers reserve, and proc.
         memory: true,
@@ -2039,6 +2086,10 @@ export class HostExecController implements HostExecSide {
       }
       case "kill-pid":
         return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
+      case "fifo-open":
+        return void writeCtl(rec.ctl, this.#fifoOpen(rec, m));
+      case "fifo-close":
+        return this.#fifoClose(m.id, false);
       case "needs-guest":
         return this.#listeners.emit("needsguest", { pid: rec.pid ?? null, argv: m.argv, reason: m.reason });
       case "guest-which":
@@ -2445,6 +2496,81 @@ export class HostExecController implements HostExecSide {
    * A process's Worker is gone: its listeners with it, the other ends of its connections are told (a guest program's
    * once what the process sent before has come).
    */
+  // ---- FIFOs (host-exec's src/fifo.js): an open meets the others' here, one pipe for a FIFO while any end is open ----
+  /** A FIFO's words (FIFO_WORDS) and its pipe's (pipe.js: [2] no writer, EOF; [3] no reader, EPIPE). */
+  #fifoWords(f: Fifo): [Int32Array, Int32Array] {
+    const at = f.slot * FIFO_SLOT;
+    return [new Int32Array(this.#fifoPool!, at, FIFO_WORDS), new Int32Array(this.#fifoPool!, at + FIFO_WORDS * 4, 4)];
+  }
+
+  /**
+   * An end of the FIFO key, as Linux's open(2) of one: the other side's opens it waits for (read-only: a writer's,
+   * write-only: a reader's; neither with O_NONBLOCK or read-write), ENXIO for write-only with O_NONBLOCK and no reader.
+   */
+  #fifoOpen(rec: HostWorker, m: { key: string; acc: 0 | 1 | 2; nonblock: boolean }): FifoResult {
+    if (!this.#fifoPool) return { errno: 95 }; // EOPNOTSUPP
+    const r = m.acc !== 1, w = m.acc !== 0;
+    let f = this.#fifos.get(m.key);
+    if (m.nonblock && m.acc === 1 && (!f || Atomics.load(this.#fifoWords(f)[0], 4) === 0)) return { errno: 6 }; // ENXIO
+    if (!f) {
+      const used = new Set([...this.#fifos.values()].map((x) => x.slot));
+      let slot = 0;
+      while (used.has(slot)) slot++;
+      if (slot >= FIFO_SLOTS) return { errno: 23 }; // ENFILE
+      f = { key: m.key, slot, ends: new Set() };
+      this.#fifos.set(m.key, f);
+      // (empty, no end yet: EOF for a reader, EPIPE for a writer)
+      new Uint8Array(this.#fifoPool, slot * FIFO_SLOT, FIFO_WORDS * 4 + 16).fill(0);
+      const [, p] = this.#fifoWords(f);
+      Atomics.store(p, 2, 1);
+      Atomics.store(p, 3, 1);
+    }
+    const [words, p] = this.#fifoWords(f);
+    const e: FifoEnd = { id: ++this.#fifoIds, fifo: f, rec: rec.root ?? rec, r, w };
+    f.ends.add(e);
+    this.#fifoEnds.set(e.id, e);
+    if (r) {
+      if (Atomics.add(words, 4, 1) === 0) Atomics.store(p, 3, 0);
+      Atomics.add(words, 2, 1);
+      Atomics.notify(words, 2);
+    }
+    if (w) {
+      if (Atomics.add(words, 5, 1) === 0) Atomics.store(p, 2, 0);
+      Atomics.add(words, 3, 1);
+      Atomics.notify(words, 3);
+    }
+    const wait = m.nonblock || m.acc === 2 ? null : m.acc === 0 ? (Atomics.load(words, 5) > 0 ? null : 3) : Atomics.load(words, 4) > 0 ? null : 2;
+    return { id: e.id, slot: f.slot, ...(wait !== null ? { wait, seen: Atomics.load(words, wait) } : {}) };
+  }
+
+  /**
+   * An end let go: closed (its process counted it out, fifo.js), or its process went (counted here: the last writer's
+   * is the readers' EOF, the last reader's EPIPE).
+   */
+  #fifoClose(id: number, count: boolean): void {
+    const e = this.#fifoEnds.get(id);
+    if (!e) return;
+    this.#fifoEnds.delete(id);
+    const f = e.fifo, [words, p] = this.#fifoWords(f);
+    f.ends.delete(e);
+    // (a lock it held when its process went)
+    for (const k of [0, 1]) if (Atomics.compareExchange(words, k, id, 0) === id) Atomics.notify(words, k);
+    if (!count) {
+      if (!f.ends.size) this.#fifos.delete(f.key);
+      return;
+    }
+    if (e.r && Atomics.sub(words, 4, 1) === 1) {
+      Atomics.store(p, 3, 1);
+      Atomics.notify(p, 1);
+    }
+    if (e.w && Atomics.sub(words, 5, 1) === 1) {
+      Atomics.store(p, 2, 1);
+      Atomics.notify(p, 0);
+    }
+    // (none open: what was in it is gone, as Linux's)
+    if (!f.ends.size) this.#fifos.delete(f.key);
+  }
+
   #unixGone(w: HostWorker): void {
     for (const [key, l] of this.#unixListeners) {
       if (l.rec !== w) continue;
@@ -3415,7 +3541,7 @@ function ctlRoom(ctl: SharedArrayBuffer, bytes: number): boolean {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult | ProcResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult | ProcResult | FifoResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (!ctlRoom(ctl, 4 + json.length)) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);

@@ -648,6 +648,11 @@ export interface FsWorkerAttachment {
   readonly hostShares: { id: string; mountPoint: string; page?: false }[];
   /** The data disk was never written (and no restore was asked for): this pod's first boot. */
   readonly dataFresh: boolean;
+  /**
+   * An init with volumes "later" (a pod whose guest is attached later, docs/design/attach-guest.md): opens the image's
+   * volumes, whose block devices join `blocks` (`dataFresh` and `ephemeral.data` theirs then). Absent otherwise.
+   */
+  openVolumes?(): Promise<void>;
   /** Hands the FS Worker a port for page-side file access (workspace RPC). */
   openPort(port: MessagePort): void;
   /** The same for host share `id` (an FS Worker that serves the host shares to the page). */
@@ -733,6 +738,20 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   };
   const blocks: BlockAttachment[] = [];
   const shares: ShareAttachment[] = [];
+  const blockOf = (v: Exclude<FsVolume, { class: "9p" }>): BlockAttachment => ({
+    serial: v.serial,
+    sizeBytes: v.sizeBytes,
+    readOnly: v.readOnly,
+    blockSize: v.blockSize,
+    indirect: v.indirect,
+    indirectMin: v.indirectMin,
+    async attach({ memory, toEngine, fromEngine }: DeviceRings) {
+      live.add(`blk:${v.serial}`);
+      await worker.request({ type: "attach", serial: v.serial, ...worker.engineMemory(memory), toEngine, fromEngine }, (m) => m.type === "ready" && m.serial === v.serial);
+    },
+    detach: detachVolume(`blk:${v.serial}`),
+  });
+  let dataFresh = reply.dataFresh === true;
   const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
   const hostShares: { id: string; mountPoint: string; page?: false }[] = [];
   let treesShare: FsWorkerAttachment["treesShare"] = null;
@@ -774,22 +793,9 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         },
         detach: detachVolume(`9p:${v.id}`),
       });
-    } else {
-      blocks.push({
-        serial: v.serial,
-        sizeBytes: v.sizeBytes,
-        readOnly: v.readOnly,
-        blockSize: v.blockSize,
-        indirect: v.indirect,
-        indirectMin: v.indirectMin,
-        async attach({ memory, toEngine, fromEngine }: DeviceRings) {
-          live.add(`blk:${v.serial}`);
-          await worker.request({ type: "attach", serial: v.serial, ...worker.engineMemory(memory), toEngine, fromEngine }, (m) => m.type === "ready" && m.serial === v.serial);
-        },
-        detach: detachVolume(`blk:${v.serial}`),
-      });
-    }
+    } else blocks.push(blockOf(v));
   }
+  let opening: Promise<void> | undefined;
   return {
     worker,
     podId: typeof init.podId === "string" ? init.podId : null,
@@ -809,7 +815,21 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       if (stalled) listener(...stalled);
       return () => stallListeners.delete(listener);
     },
-    dataFresh: reply.dataFresh === true,
+    get dataFresh() {
+      return dataFresh;
+    },
+    ...(init.volumes === "later"
+      ? {
+          openVolumes: () =>
+            (opening ??= (async () => {
+              const r = await worker.request({ type: "open-volumes" }, (m) => m.type === "volumes");
+              for (const v of r.devices as FsVolume[]) if (v.class !== "9p" && !blocks.some((b) => b.serial === v.serial)) blocks.push(blockOf(v));
+              dataFresh = r.dataFresh === true;
+              const data = (r.ephemeral as FsEphemeral | undefined)?.data;
+              if (ephemeral && data !== undefined) ephemeral.data = data;
+            })()),
+        }
+      : {}),
     workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,
     treesShare,
     hostShares,

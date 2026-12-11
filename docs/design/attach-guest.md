@@ -1,6 +1,6 @@
 # Attaching a guest to a host-only pod
 
-Status: **design, for review**. Builds on [host-only.md](host-only.md) (a pod without an engine) and [staged-boot.md](staged-boot.md) (the workspace, host and engine stages, the guest's members handed to the host side at its hello). Nothing here is implemented yet.
+Status: **implemented** (SDK `Pod.boot({ guest: "on-demand" })`, `pod.attachGuest()`, `pod.on("guest-state")`; FS Worker `init`'s `volumes: "later"` and `open-volumes`; net Worker `attach` after `start { guest: false }`; e2e `packages/e2e/tests/attach-guest.spec.ts`). Builds on [host-only.md](host-only.md) (a pod without an engine) and [staged-boot.md](staged-boot.md) (the workspace, host and engine stages, the guest's members handed to the host side at its hello). Decided in review: running processes keep their mode, the name `"on-demand"`, no preloading and no special handling of snapshots taken before the attach for now (section 9).
 
 ## 1. Goal
 
@@ -26,11 +26,11 @@ pod.guestState;               // "ready": a full pod
 ```
 
 - **`BootOptions.guest: "on-demand"`** boots as `guest: false` does (the workspace and host stages only: no engine, image or boot snapshot downloaded, `guestState` `"none"`), but takes and checks a full pod's options: `engine.manifestUrl`, `image`, `memory`, `cpus`, `bootSnapshot`, `snapshot`, `cmdline`, `network.lan` are validated as for a full pod and kept for the engine stage. `guest: false` stays as it is (those options refused).
-- **`pod.attachGuest(options?)`**: starts the engine stage and resolves when the guest is up (`guest ready`), rejecting with the engine stage's error as `pod.ready.guest` does. `options`: `{ signal?: AbortSignal }` (an abort stops the engine stage; the pod goes back to `"none"`). Calling it again while it runs returns the same promise; after `"ready"` it resolves at once; after `"failed"` it starts a new engine stage (as a failed resume boots cold, section 7). In a pod booted with `guest: true` it resolves with `pod.ready.guest`; with `guest: false` it rejects with `UNSUPPORTED` (`guest: false: boot with guest: "on-demand" to attach one later`).
+- **`pod.attachGuest()`**: starts the engine stage and resolves when the guest is up (`guest ready`), rejecting with the engine stage's error as `pod.ready.guest` does. Calling it again while it runs returns the same promise; after `"ready"` it resolves at once; after `"failed"` it starts a new engine stage (as a failed resume boots cold, section 7). In a pod booted with `guest: true` it resolves with `pod.ready.guest`; with `guest: false` it rejects with `UNSUPPORTED` (`guest: false: boot with guest: "on-demand" to attach one later`).
 - **`pod.guestState`**: `"none"` → `"booting"` → `"ready"` or `"failed"`. A `pod.on("guest-state", (state) => ...)` event says each change (the execution origin's mirror gets it from the frame, section 6).
 - **`pod.ready.guest`**: in an on-demand pod, a promise that settles with the current (or next) engine stage: pending while `"none"` (it does not reject with `UNSUPPORTED` as in a `guest: false` pod), then as `attachGuest()`'s.
 - **`PodConfig.guest`**: `"on-demand"`. `pod.config` does not change at the attach.
-- **Preloading** (`hostExec.prefetchGuest`? see section 9): an app that expects to attach may warm the HTTP cache with the engine's wasm and guest package at low priority once the page is idle; without it the attach downloads them.
+- **Preloading**: not done (section 9): the attach downloads the engine, its guest package and the image's chunks then.
 
 ## 3. What a pod is before, during and after the attach
 
@@ -43,7 +43,7 @@ pod.guestState;               // "ready": a full pod
 | `pod.spawn("sh", ...)` | the host shell | the guest's sh (waits) | the guest's sh |
 | A host process's guest child | `ENOENT` (and `needsguest`) | waits, as staged boot's | guest |
 | A run-time fallback | exit 70 | rerun in the guest (it waits) or 70, as a full pod's | the same |
-| `pod.console`, `pod.on("agent-restart")` | `UNSUPPORTED` / never | the console's stream from the engine's start | as a full pod |
+| `pod.console`, `pod.on("agent-restart")` | the stream, nothing on it / subscribes | the console's bytes from the engine's start | as a full pod |
 | `pod.snapshot` | the workspace and `$HOME` (`image: "none"`) | waits | a full pod's (the data disk too) |
 | `pod.net`: a port only the guest serves | refused | refused (staged boot) | the guest's |
 | A host process's listen | the net Worker | held in the guest at the hello (staged boot) | both |
@@ -79,14 +79,14 @@ A host-only pod's net Worker ran `start { guest: false }`: its stack refuses eve
 
 - `_noGuest()` is `backend.guestState === "none"` today, read at each spawn: the routing switches at the attach by itself (`routeTopLevel` with or without `noGuest`, `hostShellRoute`, `refusedProcess`), and `needsguest` stops at `"booting"`.
 - Host Workers boot with `guest: false` in a host-only pod. At the attach the pool's idle Workers (pre-warmed, booted `guest: false`) are retired and new ones boot without it; a Worker that runs a process keeps its boot's (section 3).
-- The host-only tree's guest-less parts (`#hostOnlyTree`: `/bin/sh` as the host shell, the builtins' `/usr/bin` scripts) are left out of processes started after the attach, whose `/bin` and `/usr/bin` are the image's (the read-only tree from the guest's listing). wpm stays (the images have it too).
+- The host-only tree (`#hostOnlyTree`: `/bin/sh`, the builtins' `/usr/bin` scripts, wpm) stays under npm's tree for processes started after the attach: their routes are a full pod's, so a child they find there (`/usr/bin/cat`, a `#!/bin/sh` script) runs in the guest, which has a program of its own at the same path; the read-only tree's other trees are not renumbered while Workers run.
 - At the agent's hello: staged boot's `onGuest` as it is (pid_max, the fallback tables, the pod CA, the listens' guest holds, unix listeners bound in the guest, the node shim's host mode, `hostTrees`).
 - `hostExec.defaultTools` (registered in host-only pods): stays registered; the image's own tools come with the guest's listing, as in a full pod.
 
 ### 4.5 Pod
 
 - `Pod.attachGuest()` calls the backend's `attachGuest` (a `PodBackend` member, optional: backends without it reject with `UNSUPPORTED`), updates `guestState` and `ready.guest`, and emits `guest-state`.
-- `pod.console` is created at the attach (its stream from the engine's start); `pod.on("agent-restart")` subscriptions made before it get the agent's.
+- `pod.console` is there from the boot, as a staged boot's: its bytes come from the engine's start; `pod.on("agent-restart")` subscriptions made before the attach get the agent's.
 - `pod.dispose()` during the attach stops the engine stage (as during a staged boot's); `attachGuest()` rejects with `DISPOSED`.
 
 ## 5. Tabs (`shareTabs`)
@@ -101,10 +101,11 @@ The guest runs in the tab that holds the workspace, as a full pod's. `attachGues
 
 ## 7. Errors
 
+(Not done: an abort of the attach. `pod.dispose()` during it stops the engine stage, and `attachGuest()` rejects with `DISPOSED`.)
+
 - The engine stage fails (download, engine, hello, mounts): `attachGuest()` and `pod.ready.guest` reject with its error, `guestState` is `"failed"`; the host side goes on, as a staged boot's (staged-boot.md section 8). Calls that waited for the guest reject with the same error. A later `attachGuest()` starts a new engine stage on the same FS and net Workers (the staged boot's "a failed resume boots cold": the FS Worker is held, the net Worker's rings detached).
 - The engine exits later: `"failed"`, as in a full pod; `attachGuest()` can start one again.
 - `open-volumes` fails (the image's manifest not fetched, storage): the engine stage's error.
-- An abort (`signal`): the engine stage stops, `guestState` goes back to `"none"`, the image's volumes stay open (the next attach reuses them).
 
 ## 8. What the attach costs
 
@@ -112,11 +113,11 @@ The attach downloads what a full pod's first boot does after the devices: the en
 
 ## 9. Open questions
 
-1. **Preloading**: should `guest: "on-demand"` warm the HTTP cache with the engine and guest package at idle (low priority)? It makes the attach seconds faster but costs ~8 MB for pods that never attach. Proposal: off by default, `engine.preload: "idle"` to ask for it.
-2. **Running processes**: keep their mode (proposed), or tell running Workers (`guest-attached`) so that their next spawn routes as a full pod's? The second is closer to "the pod became a full pod" but changes a running build's behaviour mid-way.
-3. **The host shell's terminals**: an open host-shell terminal after the attach stays the host shell. Should `pod.spawn("sh", [], { pty })` keep the host shell when the app asks (`hostExec.shell: "host"`) for consistency between terminals?
-4. **Naming**: `guest: "on-demand"` vs `guest: "later"` (the engine's boot message already has `guest: "later"` for a deferred guest package) vs a separate `attachable: true`.
-5. **Snapshots taken before the attach** (`image: "none"`): restore into an attached pod without touching its data disk, or refuse? Proposed: restore the workspace and `$HOME`, keep the data disk.
+1. **Preloading**: not now; a later `attachGuest({ preload })` (or an idle preload at boot) could warm the HTTP cache with the engine and guest package.
+2. **Running processes**: keep their mode (decided).
+3. **The host shell's terminals**: an open host-shell terminal after the attach stays the host shell; a new one is the guest's sh. Open: a `hostExec.shell: "host"` that keeps the host shell for new terminals too.
+4. **Naming**: `guest: "on-demand"` (decided).
+5. **Snapshots taken before the attach** (`image: "none"`): as a full pod treats them now (refused unless forced); nothing special for now.
 
 ## 10. Implementation plan and tests
 

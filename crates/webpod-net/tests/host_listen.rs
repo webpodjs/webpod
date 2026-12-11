@@ -81,6 +81,20 @@ fn without_a_guest_a_port_nobody_listens_on_is_refused_at_once() {
 }
 
 #[test]
+fn a_guest_that_joins_later_gets_the_other_ports() {
+    let cfg = NetConfig {
+        guest: false,
+        ..NetConfig::default()
+    };
+    let mut h = Harness::with_config(cfg, Router::default());
+    let id = h.stack.inbound_connect(3000);
+    assert_eq!(h.stack.inbound_events(), vec![InboundEvent::Reset(id)]);
+    h.stack.set_guest(true);
+    let id = h.stack.inbound_connect(3000);
+    assert!(!h.stack.inbound_events().contains(&InboundEvent::Reset(id)));
+}
+
+#[test]
 fn page_connections_reach_the_host_listener() {
     let mut h = Harness::new(Router::default());
     assert_eq!(h.stack.host_listen(5173), Ok(5173));
