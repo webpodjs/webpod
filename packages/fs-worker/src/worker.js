@@ -58,6 +58,10 @@
 //                 docs/design/agent-protocol.md "Read-only trees in the guest"): served from the SharedArrayBuffers
 //                 tree-add hands over, each over the ones before; no host sessions, no page port, nothing in storage.
 //                 Its volume has no mountPoint (trees: true): the SDK mounts it once there is a tree for the guest.
+//   webpod-tools: wpm's tool packages, kept once in the origin for every pod (src/tools.js; docs/design/tool-store.md),
+//                 at /run/webpod/tools for host processes and the guest: read-only, but for the tarballs a process
+//                 publishes through its .incoming/. No page port (tools: true). An ephemeral pod without the origin's
+//                 caches (cache: false), or an origin without OPFS, has none: the share answers, and says so.
 // The image's declared shares (its build.json's "shares", next to init.imageUrl) come first, in their order, the app's
 // others after them: an app that passes 0.4's two for node-fast, or none, gets 0.5's three, its boot snapshot's devices.
 // A build.json that is missing or not there within IMAGE_SHARES_MS leaves init.shares as they are.
@@ -68,6 +72,7 @@ import { serveWorkspace } from "./rpc.js";
 import { STORAGE_ADVICE, stalledStorageCalls, watchStorage } from "./storage-watch.js";
 import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
 import { TreeShare } from "./trees.js";
+import { CHANNEL as TOOLS_CHANNEL, ToolStore, opfsBackend } from "./tools.js";
 
 // This Worker's calls to the origin's storage, from the start: which one does not answer.
 watchStorage();
@@ -205,6 +210,7 @@ const SHARES = {
   "webpod-home": { mountPoint: "/root", store: "webpod-home", mode: 0o700 },
   "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777, maxBytes: 512 << 20 },
   "webpod-trees": { trees: true },
+  "webpod-tools": { mountPoint: "/run/webpod/tools", tools: true },
 };
 /** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, hosts }. */
 const shares = new Map();
@@ -531,9 +537,9 @@ function warnUnpacked(name, fs) {
   if (packsMode === "unpack" && fs?.storeVersion === 2) log("warn", `${name}: packs: false could not take it back to the format releases before packs read (EIO there); it opens here as it is (docs/design/workspace-packs.md)`);
 }
 
-/** A share's WorkspaceFs, opened at first use (webpod-trees': its TreeShare, there from init on). */
+/** A share's WorkspaceFs, opened at first use (webpod-trees': its TreeShare, webpod-tools': its ToolStore, there from init on). */
 function shareFs(sh) {
-  if (sh.trees) return Promise.resolve(sh.fs);
+  if (sh.trees || sh.tools) return Promise.resolve(sh.fs);
   sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
     if (sh.store) limitBuffered(fs);
     warnUnpacked(sh.id, fs);
@@ -543,6 +549,25 @@ function shareFs(sh) {
     return fs;
   });
   return sh.opening;
+}
+
+/**
+ * The webpod-tools share's store (src/tools.js): in the origin's OPFS (webpod-tools/), unless this is an ephemeral pod
+ * without the origin's caches or OPFS does not work here (then it has none, and says so to wpm).
+ */
+async function openToolStore(msize) {
+  let backend = null;
+  if (!ephemeral || ephemeral.cache) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      backend = opfsBackend(await root.getDirectoryHandle("webpod-tools", { create: true }));
+    } catch (e) {
+      log("info", `webpod-tools: no store here (${e?.message ?? e}): tools go into each pod's $HOME`);
+    }
+  }
+  const channel = backend && typeof BroadcastChannel === "function" ? new BroadcastChannel(TOOLS_CHANNEL) : null;
+  const estimate = navigator.storage?.estimate ? () => navigator.storage.estimate() : null;
+  return new ToolStore({ backend, locks: navigator.locks ?? null, log, msize, channel, estimate });
 }
 
 /** The changes made so far to the host sessions, the other tabs and the pages; `pages`: false, to the pages at most every PAGE_MS (pageEvents). */
@@ -850,7 +875,8 @@ async function onInit(m) {
     const store = ephemeral ? "" : def.store;
     const max = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : ephemeral && def.store ? ephemeral.maxBytes : 0;
     const limit = store === "" && max > 0 ? { maxBytes: Math.floor(max) } : {};
-    shares.set(id, { id, ...def, store, ...limit, msize, fs: def.trees ? new TreeShare(msize) : null, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
+    const fs = def.trees ? new TreeShare(msize) : def.tools ? await openToolStore(msize) : null;
+    shares.set(id, { id, ...def, store, ...limit, msize, fs, opening: null, hosts: new Map(), pages: [], later: [], postedAt: -Infinity });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -889,7 +915,7 @@ async function onInit(m) {
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
-  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, ...(sh.trees ? { trees: true } : { mountPoint: sh.mountPoint }) });
+  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, ...(sh.trees ? { trees: true } : { mountPoint: sh.mountPoint }), ...(sh.tools ? { tools: true } : {}) });
   // Their events reach their host sessions after each request; what no session takes is dropped here.
   if (shares.size && !workspace) setInterval(() => flushEvents(), 30);
   // webpod-home's (a share kept in OPFS), as the workspace's.
@@ -1924,7 +1950,7 @@ self.onmessage = async ({ data: m }) => {
           // guest's v9fs sees the share's files as they are, cache=none).
           const sh = shares.get(String(m.share));
           if (!sh) throw new Error(`fs-port: no share ${m.share} (init.shares)`);
-          if (sh.trees) throw new Error(`fs-port: ${sh.id} serves the guest only`);
+          if (sh.trees || sh.tools) throw new Error(`fs-port: ${sh.id} has no page side`);
           const fs = await shareFs(sh);
           sh.pages.push(serveWorkspace(fs, m.port, { changed: () => flushShare(sh, false) }));
           return;
