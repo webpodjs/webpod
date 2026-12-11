@@ -1,6 +1,6 @@
 # Host terminals and a host shell for host-only pods
 
-Status: **accepted**; built in steps (section 10). Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
+Status: **accepted**; built in steps (section 10): steps 1 (the host terminal) and 3 (the host shell, `packages/host-exec/src/wsh.js`; the builtins' programs in `/usr/libexec/webpod/bin` not yet) are built. Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
 
 ## 1. Goal
 
