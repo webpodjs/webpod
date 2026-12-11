@@ -19,7 +19,7 @@
 import { LOC, LOC_DEBUGGER, LOC_END, LOC_RETURN, strip } from "./instrument.js";
 import { mailboxReader } from "./mailbox.js";
 
-const BP = 1, STEP = 2, INSTR = 4, DBG = 8;
+const BP = 1, STEP = 2, INSTR = 4, DBG = 8, START = 16;
 const SCOPE = Symbol("scope");
 
 export function createAgent(host) {
@@ -32,6 +32,7 @@ export function createAgent(host) {
   let paused = null; // the pause's state: { frames, resume: null | action }
   let stepping = null; // { mode, depth, armed: [[script, k]...] | "all", reason }
   let pendingPause = null; // a reason: the next probe pauses
+  let startURL = null; // --inspect-brk's main script: the first probe of it pauses ("Break on start")
   let breakpointsActive = true, skipAll = false;
   let nextBp = 1, nextObj = 1;
   const consoleBuffer = [];
@@ -154,6 +155,7 @@ export function createAgent(host) {
   /** A script instrumented, before it runs (rt.register's record). */
   const added = (s) => {
     (urlOf.get(s.url) ?? urlOf.set(s.url, []).get(s.url)).push(s);
+    armStart(s);
     if (!debuggers().length) return;
     armDebuggerStatements(s);
     if (stepping?.armed === "all") for (let k = 0; k < s.b.length; k++) s.b[k] |= STEP;
@@ -169,6 +171,9 @@ export function createAgent(host) {
       }
     }
   };
+  // --inspect-brk's main script: all of its probes (its first is the one that runs first), until the pause.
+  const isStart = (s) => startURL !== null && (s.url === startURL || s.url.startsWith(startURL + ".") || s.url.startsWith(startURL + "/index."));
+  const armStart = (s) => { if (isStart(s)) for (let k = 0; k < s.b.length; k++) s.b[k] |= START; };
   const armDebuggerStatements = (s) => { if (s.dbgArmed) return; s.dbgArmed = true; for (let k = 0; k < s.locs.length / LOC; k++) if (s.locs[k * LOC + 5] & LOC_DEBUGGER) s.b[k] |= DBG; };
   const refreshDebuggerArming = () => {
     const on = debuggers().length > 0;
@@ -471,7 +476,7 @@ export function createAgent(host) {
   // A breakpoint's condition (in the frame of its probe).
   const conditionHolds = (bp, top) => {
     if (!bp.condition) return true;
-    try { return !!evaluateIn(scopesOf(top.s, top.s.locs[top.k * LOC + 2], top.acc, top.blk, top.s.locs[top.k * LOC + 3]), top.self, bp.condition).value; } catch { return false; }
+    try { return !!evaluateIn(scopesOf(top.s, top.s.locs[top.k * LOC + 2], top.acc, top.blk, top.s.locs[top.k * LOC + 3]), top.self, bp.condition).value; } catch (e) { if (host.trace) host.trace("condition " + bp.condition + ": " + e); return false; }
   };
   rt.onHit((sid, k, acc, blk, self) => {
     if (Atomics.load(P, 0)) { Atomics.store(P, 0, 0); take(); }
@@ -481,6 +486,7 @@ export function createAgent(host) {
     const byte = s.b[k];
     const top = { s, k, acc, blk, self };
     if (pendingPause) return pause(top, pendingPause);
+    if (byte & START && isStart(s)) { startURL = null; for (let i = 0; i < s.b.length; i++) s.b[i] &= ~START; return pause(top, "Break on start"); }
     if (byte & INSTR) {
       s.b[k] &= ~INSTR;
       const sp = scriptParsed(s);
@@ -874,9 +880,14 @@ export function createAgent(host) {
     },
     /** fn(...args), paused at its first statement (--inspect-brk: node's callAndPauseOnStart). */
     callAndPauseOnStart(fn, self, ...args) {
-      pendingPause = "Break on start";
-      armAll();
+      // (breakOnStart has the main script's first statement already, whichever loader runs it)
+      if (startURL === null && !this.started) { pendingPause = "Break on start"; armAll(); }
       return Reflect.apply(fn, self, args);
+    },
+    breakOnStart(url) {
+      startURL = url;
+      this.started = true;
+      for (const s of rt.scripts.values()) armStart(s);
     },
     /** The program's end: while a session is connected, the process waits for it to go (node's "Waiting for the
      * debugger to disconnect..."), sending NodeRuntime.waitingForDisconnect to those that asked. */

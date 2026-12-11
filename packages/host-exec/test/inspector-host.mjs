@@ -59,6 +59,7 @@ const callSites = () => {
 const agent = createAgent({
   runtime: rt, mailbox, post: (m) => io.postMessage(m), onPoke: (f) => { onPoke = f; },
   callSites, parse: acorn.parse, types, pid: process.pid, stderr: (t) => process.stderr.write(t), require,
+  trace: process.env.WEBPOD_INSPECT_TRACE ? (t) => process.stderr.write("inspector " + t + "\n") : null,
 });
 let sid = 0;
 const CJS_PARAMS = ["exports", "require", "module", "__filename", "__dirname"];
@@ -84,4 +85,4 @@ for (const m of ["log", "info", "debug", "warn", "error", "dir", "trace"]) {
 }
 process.on("exit", () => { agent.atExit(); io.postMessage({ t: "bye" }); });
 if (mode === "wait" || mode === "brk") agent.waitForDebugger();
-if (mode === "brk") agent.callAndPauseOnStart(() => {}, undefined);
+if (mode === "brk") agent.breakOnStart(pathToFileURL(script).href);

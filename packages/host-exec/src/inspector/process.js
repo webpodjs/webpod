@@ -82,13 +82,15 @@ export function inspectorProcess(ctx) {
         runtime: rt, mailbox, post: (m) => channel.postMessage(m),
         onPoke: (f) => { channel.onmessage = () => ctx.loop.callback(f); },
         callSites, parse, types: ctx.requireBuiltin("internal/util/types"), pid: host.pid,
-        stderr: (t) => host.write(2, t), require: undefined,
+        stderr: (t) => host.write(2, t),
+        // (the command line API's require: the cwd's, as node's inspector has it)
+        require: (id) => ctx.requireBuiltin("module").createRequire((host.cwd ?? "/").replace(/\/?$/, "/")).call(null, id),
         // WEBPOD_INSPECT_TRACE=1: the protocol's messages on stderr; =<file>: appended to that file
         trace: traceTo(host),
       });
       state = { rt, agent, url, port: r.port, req: r.req, address };
       host.inspectorAtExit = () => { agent.atExit(); channel.postMessage({ t: "bye" }); mailboxReader(mailbox).waitClosed(1000); };
-      ctx.process.debugPort = r.port;
+      ctx.process.debugPort = ctx.inspectorPort = r.port;
       host.write(2, "Debugger listening on " + url + "\nFor help, see: https://nodejs.org/en/docs/inspector\n");
       return url;
     },
@@ -111,6 +113,12 @@ export function inspectorProcess(ctx) {
     strip,
     waitForDebugger() { state?.agent.waitForDebugger(); },
     callAndPauseOnStart(fn, thisArg, ...args) { return state ? state.agent.callAndPauseOnStart(fn, thisArg, ...args) : Reflect.apply(fn, thisArg, args); },
+    /** --inspect-brk: a pause at the first statement of the main script (main: its path, as given), whichever loader runs it. */
+    breakOnStart(main) {
+      if (!state || !main) return;
+      const p = main.startsWith("/") ? main : ctx.requireBuiltin("path").resolve(host.cwd ?? "/", main);
+      state.agent.breakOnStart(toURL(p));
+    },
     console(method, args) { state?.agent.console(method, args); },
     exception(e) { state?.agent.exceptionThrown(e); },
     /** An event loop's turn starts (src/impl-loop.js). */

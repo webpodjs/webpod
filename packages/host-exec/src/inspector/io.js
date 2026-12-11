@@ -138,9 +138,10 @@ export function inspectorServer({ uuid, address, target, version, mailbox, poke 
           for (const p of ws.parts) { all.set(p, o); o += p.length; }
           ws.parts = [];
           const text = dec.decode(all);
-          // Debugger.pause also raises the pause word: a busy program takes it at its next loop iteration.
-          if (text.includes('"Debugger.pause"')) { try { if (JSON.parse(text).method === "Debugger.pause") writer.pause(); } catch {} }
           toDebuggee({ t: "msg", s: ws.id, m: text });
+          // Debugger.pause also raises the pause word, once the message is in the mailbox: a busy program takes it at
+          // its next loop iteration.
+          if (text.includes('"Debugger.pause"')) { try { if (JSON.parse(text).method === "Debugger.pause") writer.pause(); } catch {} }
         }
       };
       return {

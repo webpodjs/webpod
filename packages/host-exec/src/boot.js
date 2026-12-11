@@ -126,6 +126,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
       ctx.host.mark?.("run");
       if (inspect) {
         ctx.internalBinding("inspector").open(inspect.port, inspect.host);
+        if (inspect.mode === "brk") ctx.inspector?.breakOnStart(ctx.host.argv[1]);
         if (inspect.mode !== "inspect") ctx.inspector?.waitForDebugger();
       }
       // As node's SelectLoadMode: then --test (the test runner) and --watch (watch mode), before the main module.

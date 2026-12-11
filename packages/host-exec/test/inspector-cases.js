@@ -5,12 +5,17 @@
 // V8's break locations and the host inspector's (V8 also breaks inside expressions: a loop's update, a call's
 // arguments) is not printed: lines, not columns, and steps between statements.
 
+// (INSPECT_HARNESS=<path of test/inspector-host.mjs>: the debuggee on native node with the host inspector's code, for
+// working on it.)
 // A CDP client: cdp.start(args, env?) spawns node with args (its inspector's URL from its stderr), cdp.json(path),
 // cdp.connect() its WebSocket; send(method, params) -> result (an error's message as { error }), next(method) -> the
 // next such event's params, the child's stdout and stderr as they come (out(), err()), exit() its code.
 const CDP = String.raw`const { spawn } = require("child_process");
 const net = require("net"), http = require("http"), crypto = require("crypto");
 exports.start = (args, env = {}) => new Promise((resolve, reject) => {
+  // INSPECT_HARNESS=<test/inspector-host.mjs>: the host inspector's code on native node instead of node's inspector
+  const h = process.env.INSPECT_HARNESS && /^--inspect(-brk|-wait)?(?:=(.*))?$/.exec(args[0]);
+  if (h) { env = { ...env, WEBPOD_INSPECT: (h[1] === "-brk" ? "brk" : h[1] === "-wait" ? "wait" : "run") + ":" + (h[2] ?? 9229) }; args = ["--import", process.env.INSPECT_HARNESS, ...args.slice(1)]; }
   const child = spawn(process.execPath, args, { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   let err = "", out = "", done = false;
   const exited = new Promise((r) => child.on("exit", (code) => r(code)));
@@ -126,4 +131,151 @@ export const inspectorCases = [
     "exit 0",
     "",
   ].join("\n")),
+  // An ES module (top-level await, an async function): a breakpoint after an await, step over across another, the call
+  // frame's scopes, evaluation with a module binding, a debugger statement, setVariableValue and its effect, a
+  // conditional breakpoint.
+  scenario("inspect-esm-async", ["--inspect-brk=0", "esm.mjs"], [
+    "  const c = await cdp.connect(t), tr = cdp.track(c);",
+    "  await c.send('Runtime.enable'); await c.send('Debugger.enable'); await c.send('Runtime.runIfWaitingForDebugger');",
+    "  let p = await c.next('Debugger.paused'); tr.on(); log('1', cdp.where(p, tr.scripts));",
+    "  const bp = await c.send('Debugger.setBreakpointByUrl', { lineNumber: 4, urlRegex: 'esm\\\\.mjs$' });",
+    "  await c.send('Debugger.resume');",
+    "  p = await c.next('Debugger.paused'); tr.on(); log('2', cdp.where(p, tr.scripts));",
+    "  const top = p.callFrames[0];",
+    "  log('scopes', top.scopeChain.map((s) => s.type).join(','));",
+    "  const ev = await c.send('Debugger.evaluateOnCallFrame', { callFrameId: top.callFrameId, expression: 'n * 2 + base' });",
+    "  log('eval', ev.result.value);",
+    "  await c.send('Debugger.removeBreakpoint', { breakpointId: bp.breakpointId });",
+    "  await c.send('Debugger.stepOver'); p = await c.next('Debugger.paused'); log('3', cdp.where(p, tr.scripts));",
+    "  await c.send('Debugger.stepOver'); p = await c.next('Debugger.paused'); log('4', cdp.where(p, tr.scripts));",
+    "  await c.send('Debugger.resume');",
+    "  p = await c.next('Debugger.paused'); log('5', cdp.where(p, tr.scripts));",
+    "  const local = p.callFrames[0].scopeChain.findIndex((s) => s.type === 'local');",
+    "  log('set', JSON.stringify(await c.send('Debugger.setVariableValue', { scopeNumber: local, variableName: 'label', newValue: { value: 'changed' }, callFrameId: p.callFrames[0].callFrameId })));",
+    "  const cond = await c.send('Debugger.setBreakpointByUrl', { lineNumber: 15, urlRegex: 'esm\\\\.mjs$', condition: 'i === 2' });",
+    "  await c.send('Debugger.resume');",
+    "  p = await c.next('Debugger.paused'); log('6', cdp.where(p, tr.scripts));",
+    "  const iv = await c.send('Debugger.evaluateOnCallFrame', { callFrameId: p.callFrames[0].callFrameId, expression: 'i' });",
+    "  log('i', iv.result.value);",
+    "  await c.send('Debugger.removeBreakpoint', { breakpointId: cond.breakpointId });",
+    "  await c.send('Debugger.resume');",
+    "  while (!t.err().includes('Waiting for the debugger to disconnect')) await new Promise((r) => setTimeout(r, 20));",
+    "  log('out', JSON.stringify(t.out()));",
+    "  await c.close();",
+    "  log('exit', await t.exit());",
+  ].join("\n"), [
+    "1 Break on start esm.mjs:0 (top)",
+    "2 other esm.mjs:4 work",
+    "scopes local,module,global",
+    "eval 52",
+    "3 step esm.mjs:5 work",
+    "4 step esm.mjs:6 work",
+    "5 other esm.mjs:9 report",
+    "set {}",
+    "6 other esm.mjs:15 (top)",
+    "i 2",
+    "out \"changed 52\\nloop 3\\n\"",
+    "exit 0",
+    "",
+  ].join("\n"), { files: { "esm.mjs": [
+    "const base = 40;",
+    "const tick = () => new Promise((r) => setTimeout(r, 5));",
+    "async function work(n) {",
+    "  await tick();",
+    "  const r = n * 2 + base;",
+    "  await tick();",
+    "  return r;",
+    "}",
+    "function report(label, v) {",
+    "  debugger;",
+    "  console.log(label, v);",
+    "}",
+    "report('result', await work(6));",
+    "let count = 0;",
+    "for (let i = 0; i < 3; i++) {",
+    "  count++;",
+    "}",
+    "console.log('loop', count);",
+    "",
+  ].join("\n") } }),
+  // Pause on exceptions (a throw that a caller catches: data's class and description, caught); Debugger.pause of a busy
+  // loop, and a write to the program's state there to end it.
+  scenario("inspect-exceptions-pause", ["--inspect-brk=0", "exc.js"], [
+    "  const c = await cdp.connect(t), tr = cdp.track(c);",
+    "  await c.send('Runtime.enable'); await c.send('Debugger.enable'); await c.send('Runtime.runIfWaitingForDebugger');",
+    "  let p = await c.next('Debugger.paused'); tr.on();",
+    "  await c.send('Debugger.setPauseOnExceptions', { state: 'all' });",
+    "  await c.send('Debugger.resume');",
+    "  p = await c.next('Debugger.paused'); tr.on(); log('1', cdp.where(p, tr.scripts), p.data.className, JSON.stringify(p.data.description.split('\\n')[0]), p.data.uncaught);",
+    "  await c.send('Debugger.setPauseOnExceptions', { state: 'none' });",
+    "  await c.send('Debugger.resume');",
+    "  while (!t.out().includes('in spin')) await new Promise((r) => setTimeout(r, 20));",
+    "  await c.send('Debugger.pause');",
+    "  p = await c.next('Debugger.paused'); log('2', p.reason, p.callFrames[0].functionName);",
+    "  const stop = await c.send('Debugger.evaluateOnCallFrame', { callFrameId: p.callFrames[0].callFrameId, expression: 'go = false' });",
+    "  log('stop', stop.result.value);",
+    "  await c.send('Debugger.resume');",
+    "  while (!t.err().includes('Waiting for the debugger to disconnect')) await new Promise((r) => setTimeout(r, 20));",
+    "  log('out', JSON.stringify(t.out()));",
+    "  await c.close();",
+    "  log('exit', await t.exit());",
+  ].join("\n"), [
+    "1 exception exc.js:2 check Error \"Error: bad input 7\" false",
+    "2 other spin",
+    "stop false",
+    "out \"caught bad input 7\\nin spin\\nstopped\\n\"",
+    "exit 0",
+    "",
+  ].join("\n"), { files: { "exc.js": [
+    "function check(x) {",
+    "  if (x > 5)",
+    "    throw new Error('bad input ' + x);",
+    "}",
+    "try { check(7); } catch (e) { console.log('caught', e.message); }",
+    "let go = true;",
+    "function spin() {",
+    "  let n = 0;",
+    "  console.log('in spin');",
+    "  while (go) { n++; }",
+    "  return n;",
+    "}",
+    "setTimeout(() => { spin(); console.log('stopped'); }, 50);",
+    "",
+  ].join("\n") } }),
+  // --inspect-wait, the global evaluation (require there), an object's preview and properties, callFunctionOn, an
+  // exception's details, and a second inspector on the same port: it says so and runs on.
+  scenario("inspect-wait-evaluate", ["--inspect-wait=0", "ev.js"], [
+    "  const c = await cdp.connect(t);",
+    "  await c.send('Runtime.enable');",
+    "  const g = await c.send('Runtime.evaluate', { expression: 'typeof require + \" \" + (1 + 2)', includeCommandLineAPI: true });",
+    "  log('global', g.result.value);",
+    "  const o = await c.send('Runtime.evaluate', { expression: '({ a: 1, b: \"two\", c: [1, 2, 3], m: new Map([[1, 2]]) })', generatePreview: true });",
+    "  log('object', o.result.type, o.result.className, o.result.preview.properties.map((x) => x.name + ':' + x.type + (x.subtype ? '/' + x.subtype : '')).join(' '));",
+    "  const props = await c.send('Runtime.getProperties', { objectId: o.result.objectId, ownProperties: true });",
+    "  log('props', props.result.map((x) => x.name + '=' + (x.value.description ?? x.value.value)).join(' '));",
+    "  const f = await c.send('Runtime.callFunctionOn', { objectId: o.result.objectId, functionDeclaration: 'function (k) { return this[k].length * 10; }', arguments: [{ value: 'c' }], returnByValue: true });",
+    "  log('call', f.result.value);",
+    "  const bad = await c.send('Runtime.evaluate', { expression: 'missing.x' });",
+    "  log('error', bad.exceptionDetails ? bad.result.className : 'none');",
+    "  await c.send('Runtime.runIfWaitingForDebugger');",
+    "  while (!t.err().includes('Waiting for the debugger to disconnect')) await new Promise((r) => setTimeout(r, 20));",
+    "  log('out', JSON.stringify(t.out().replace(String(t.port), 'PORT')));",
+    "  await c.close();",
+    "  log('exit', await t.exit());",
+  ].join("\n"), [
+    "global function 3",
+    "object object Object a:number b:string c:object/array m:object/map",
+    "props a=1 b=two c=Array(3) m=Map(1)",
+    "call 30",
+    "error ReferenceError",
+    "out \"second: Starting inspector on 127.0.0.1:PORT failed: address already in use\\nsecond ran 0\\n\"",
+    "exit 0",
+    "",
+  ].join("\n"), { files: { "ev.js": [
+    "const port = process.debugPort;",
+    "const r = require('child_process').spawnSync(process.execPath, ['--inspect=' + port, '-e', 'process.exitCode = 0'], { encoding: 'utf8' });",
+    "console.log('second: ' + r.stderr.split('\\n')[0]);",
+    "console.log('second ran ' + r.status);",
+    "",
+  ].join("\n") } }),
 ];

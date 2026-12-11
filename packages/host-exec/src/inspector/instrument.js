@@ -4,9 +4,9 @@
 // edits), but at the very end of a top level, after all of the source (which may end in a line comment).
 //
 // For a script of id S, a function F of depth D (the top level: 0) and a breakable location K:
-//   function body   { DIRECTIVES function __wp_aD(i,s,v){...} BODY }     its scope's accessor: binding i read (-1:
-//                                                                          the enclosing function's accessor, the
-//                                                                          closure scopes), or written with v when s
+//   function body   { DIRECTIVES function __wp_aD(__wp_i,__wp_s,__wp_v){...} BODY }   its scope's accessor: binding
+//                   __wp_i read (-1: the enclosing function's accessor, the closure scopes), or written with __wp_v
+//                   when __wp_s (names of ours: a binding of the program's of any other name stays visible)
 //   statement       ;__wp_b$S[K]&&__wp_d.h(S,K,__wp_aD,BLK,()=>this);STATEMENT
 //                   (the first of a loop's body also tests the pause word: (Atomics.load(__wp_P,0)|__wp_b$S[K]), so
 //                   that a pause request stops a busy loop; BLK: the block scopes' accessor, or 0)
@@ -88,8 +88,8 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
   const B = "__wp_b$" + sid;
   const accessorBody = (names, writable, parent) => {
     let get = parent ? "case -1:return " + parent + ";" : "", set = "";
-    names.forEach((n, i) => { get += "case " + i + ":return " + n + ";"; if (writable[i]) set += "case " + i + ":" + n + "=v;break;"; });
-    return "{if(s){switch(i){" + set + "}return}switch(i){" + get + "}}";
+    names.forEach((n, i) => { get += "case " + i + ":return " + n + ";"; if (writable[i]) set += "case " + i + ":" + n + "=__wp_v;break;"; });
+    return "{if(__wp_s){switch(__wp_i){" + set + "}return}switch(__wp_i){" + get + "}}";
   };
   const varNames = (body, out, writable) => {
     const walk = (n) => {
@@ -137,7 +137,7 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
     if (t === undefined) {
       const names = [], writable = [], seen = new Set();
       for (let x = b; x >= 0; x = blocks[x].parent) blocks[x].names.forEach((n, i) => { if (!seen.has(n)) { seen.add(n); names.push(n); writable.push(blocks[x].writable[i]); } });
-      t = "(i,s,v)=>" + accessorBody(names, writable, null);
+      t = "(__wp_i,__wp_s,__wp_v)=>" + accessorBody(names, writable, null);
       blkCache.set(b, t);
     }
     return t;
@@ -326,7 +326,7 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
     const [line, column] = lc(n.start);
     fns.push({ name: n.id?.name ?? "", start: n.start, end: n.end, line, column, parent: parent.id, names: u.names, writable: u.writable, async: !!n.async, generator: !!n.generator, arrow: n.type === "ArrowFunctionExpression" });
     for (const p of n.params) visit(p, parent, -1, d + 1);
-    const head = "function " + A(fn.depth) + "(i,s,v)" + accessorBody(u.names, u.writable, A(parent.depth)) + enterText(fn);
+    const head = "function " + A(fn.depth) + "(__wp_i,__wp_s,__wp_v)" + accessorBody(u.names, u.writable, A(parent.depth)) + enterText(fn);
     if (concise) {
       const arrow = source.lastIndexOf("=>", n.body.start) + 2;
       open(arrow, d, "{" + head);
@@ -354,7 +354,7 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
     const [line, column] = lc(n.start);
     fns.push({ name: "<static_initializer>", start: n.start, end: n.end, line, column, parent: parent.id, names: u.names, writable: u.writable, async: false, generator: false, arrow: false });
     const place = source.indexOf("{", n.start + 6) + 1, empty = place === n.end - 1;
-    open(place, d, "function " + A(fn.depth) + "(i,s,v)" + accessorBody(u.names, u.writable, A(parent.depth)) + enterText(fn));
+    open(place, d, "function " + A(fn.depth) + "(__wp_i,__wp_s,__wp_v)" + accessorBody(u.names, u.writable, A(parent.depth)) + enterText(fn));
     list(n.body, fn, -1, d + 1);
     probe(n.end - 1, fn, -1, d + 1, { end: !empty, flags: LOC_END });
     if (frames) (empty ? open : close)(n.end - 1, empty ? d + 2 : d, ";__wp_d.o();");
@@ -372,7 +372,7 @@ export function instrument(source, { parse, sid, kind = "script", params = [], f
     // After the directive prologue; after a hashbang line (its line has no room left), at the first statement.
     const place = pe >= 0 ? pe : source.startsWith("#!") ? (ast.body[0]?.start ?? source.length) : 0;
     const semi = pe >= 0 && source[pe - 1] !== ";" ? ";" : "";
-    const acc = "(i,s,v)=>" + accessorBody(u.names, u.writable, null);
+    const acc = "(__wp_i,__wp_s,__wp_v)=>" + accessorBody(u.names, u.writable, null);
     // (a script's top level: declarations, which keep its completion value)
     open(place, 0, semi + (kind === "module" ? "const " : "let ") + A(0) + "=" + acc + ";" + (frames ? (kind === "script" ? "{let __wp_v=" + enterText(top) + "}" : enterText(top)) : ""));
     list(ast.body, top, -1, 1);
