@@ -338,7 +338,7 @@ class ShimProcess {
 
   /** Before HostStarted only: the shim runs the guest's node, which finds stdin untouched. */
   #fallback(reason: string): void {
-    this.#c._emit({ pid: this.#m.pid, argv: this.#m.argv, reason, rerun: true });
+    this.#c._emit("fallback", { pid: this.#m.pid, argv: this.#m.argv, reason, rerun: true });
     this.#state = "done";
     this.#end();
     this.#c._unregister(this.#m.pid);
@@ -348,7 +348,7 @@ class ShimProcess {
 
   /** A runtime fallback after visible effects: cannot run again. */
   #fail(reason: string): void {
-    this.#c._emit({ pid: this.#m.pid, argv: this.#m.argv, reason, rerun: false });
+    this.#c._emit("fallback", { pid: this.#m.pid, argv: this.#m.argv, reason, rerun: false });
     this.#begin();
     if (!this.#closed[1]) this.#out[1].push(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest, or list it in .webpod/host-exec.json)\n`));
     this.#ended({ code: EXIT_FALLBACK, signal: null });

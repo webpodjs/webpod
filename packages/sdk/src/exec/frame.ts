@@ -116,6 +116,7 @@ function serve(port: MessagePort, appOrigin: string): void {
       pods.set(k, p);
       const hx = p.hostExec as HostExecController;
       hx.on("fallback", (event) => rpc.emit("fallback", { key: k, event }));
+      hx.on("needsguest", (event) => rpc.emit("needsguest", { key: k, event }));
       // Its status changes once this tab takes over the workspace another tab held.
       hx._onStatus(() => rpc.emit("hostExecState", { key: k, state: hostExecState(p) }));
       p.on("agent-restart", (event) => rpc.emit("agentRestart", { key: k, event }));
