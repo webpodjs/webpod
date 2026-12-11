@@ -1,7 +1,8 @@
 // /proc for host processes: a read-only subset of Linux's, made from what host mode knows, for the programs that read it
 // without a guest behind them. /proc/self is a link to the process's pid; /proc/<pid> is there for each host node
 // process (the controller's table: query) with cmdline, environ (its environment at its start, as Linux's), stat,
-// status and mounts, and the links cwd and exe; /proc/net/tcp and tcp6 list the host processes' listening sockets
+// status and mounts, the links cwd and exe, and fd (links: its stdio and listening sockets as the controller knows
+// them, socket:[inode] as /proc/net/tcp's; this process's own open files too); /proc/net/tcp and tcp6 list the host processes' listening sockets
 // (state 0A, an inode of their own each; VS Code's extension host reads them to find the ports to forward); cpuinfo,
 // meminfo, stat, uptime, loadavg, version and mounts say what os.cpus(), os.totalmem(), os.freemem(), os.uptime() and
 // os.release() say. Anything else is ENOENT, as a file this kernel does not have (a guest's own processes and sockets
@@ -21,6 +22,8 @@ const HZ = 100;
 const TOP_FILES = ["cpuinfo", "loadavg", "meminfo", "mounts", "stat", "uptime", "version"];
 const PID_FILES = ["cmdline", "environ", "mounts", "stat", "status"];
 const PID_LINKS = ["cwd", "exe"];
+// (fd: a directory of links, one per open file: Linux's /proc/<pid>/fd)
+const PID_DIRS = ["fd"];
 const NET_FILES = ["tcp", "tcp6"];
 
 const hex = (n, w) => (n >>> 0).toString(16).toUpperCase().padStart(w, "0");
@@ -58,11 +61,13 @@ function addrHex(address) {
 /**
  * self(): this process: { pid, ppid, uid, gid, umask, argv, env (its start's), cwd, start (epoch ms), cpuMs }.
  * query(msg): the controller's answer (ctl) to { type: "proc", op: "pids" } -> { pids }, { op: "get", pid } -> { proc }
- * (as self's, or none), { op: "tcp" } -> { sockets: [{ address, port, pid, uid, inode }] }; null: no controller that
- * answers (then only this process is there, and no socket). os(): host.os (cpus, release, version, totalmem, freemem,
- * boot: the epoch ms uptime counts from). mounts(): the mount points, "/" first. execPath: node's.
+ * (as self's, or none), { op: "tcp" } -> { sockets: [{ address, port, pid, uid, inode }] }, { op: "fds", pid } -> { fds:
+ * [{ fd, target }] } (what the controller knows of a process's fds: its stdio, its listening sockets); null: no
+ * controller that answers (then only this process is there, and no socket). os(): host.os (cpus, release, version,
+ * totalmem, freemem, boot: the epoch ms uptime counts from). mounts(): the mount points, "/" first. execPath: node's.
+ * fds(): this process's own open files, [{ fd, target }] (its path), over what the controller says of its fds.
  */
-export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["/"], execPath = "/usr/local/bin/node" }) {
+export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["/"], execPath = "/usr/local/bin/node", fds: ownFds = () => [] }) {
   const sys = () => ({ ...OS, ...os() });
   const cpus = () => Math.max(1, sys().cpus ?? (globalThis.navigator?.hardwareConcurrency || 1));
   const boot = () => sys().boot ?? Date.now();
@@ -73,6 +78,13 @@ export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["
     const me = self();
     if (pid === me.pid) return { ...me, me: true };
     return query?.({ type: "proc", op: "get", pid })?.proc ?? null;
+  };
+  // A process's fds: the controller's, and this process's own files (its fds of the same numbers win).
+  const fdList = (pr) => {
+    const out = new Map();
+    for (const x of query?.({ type: "proc", op: "fds", pid: pr.pid })?.fds ?? []) out.set(x.fd, x.target);
+    if (pr.me) for (const x of ownFds()) out.set(x.fd, x.target);
+    return [...out].sort((a, b) => a[0] - b[0]);
   };
   const pids = () => {
     const own = self().pid, list = query?.({ type: "proc", op: "pids" })?.pids ?? [];
@@ -169,6 +181,16 @@ export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["
     if (!pr) E("ENOENT", -2);
     const own = { pid: pr.pid, uid: pr.uid ?? 0, gid: pr.gid ?? 0, start: pr.start };
     if (b === undefined) return { type: "dir", ...own };
+    if (b === "fd") {
+      if (!more.length) return { type: "dir", mode: 0o500, ...own };
+      const [c, ...rest] = more;
+      const target = /^\d+$/.test(c) ? fdList(pr).find(([fd]) => fd === Number(c))?.[1] : undefined;
+      if (target === undefined) E("ENOENT", -2);
+      // (a path's: followed there; a pipe's or a socket's is no path, as Linux's anon inodes: the link itself)
+      if (target.startsWith("/") && (rest.length || follow)) escape(target + (rest.length ? "/" + rest.join("/") : ""));
+      if (rest.length) notDir();
+      return { type: "link", target, mode: 0o700, ...own };
+    }
     if (PID_LINKS.includes(b)) {
       const target = b === "cwd" ? pr.cwd ?? "/" : execPath;
       if (more.length || follow) escape(target.replace(/\/$/, "") + (more.length ? "/" + more.join("/") : "") || "/");
@@ -185,13 +207,15 @@ export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["
     if (n.type !== "dir") E("ENOTDIR", -20);
     if (p === "/proc") return [...TOP_FILES.map((x) => [x, "file"]), ["net", "dir"], ["self", "link"], ...pids().map((x) => [String(x), "dir"])];
     if (p === "/proc/net") return NET_FILES.map((x) => [x, "file"]);
-    return [...PID_FILES.map((x) => [x, "file"]), ...PID_LINKS.map((x) => [x, "link"])].sort((x, y) => (x[0] < y[0] ? -1 : 1));
+    const parts = p.slice(6).split("/");
+    if (parts[1] === "fd") return fdList(proc(parts[0] === "self" ? self().pid : Number(parts[0]))).map(([fd]) => [String(fd), "link"]);
+    return [...PID_FILES.map((x) => [x, "file"]), ...PID_DIRS.map((x) => [x, "dir"]), ...PID_LINKS.map((x) => [x, "link"])].sort((x, y) => (x[0] < y[0] ? -1 : 1));
   };
   const statOf = (p, n) => {
     const now = Date.now(), t = n.start ?? boot();
     const base = { dev: 4, ino: ino(p), uid: n.uid ?? 0, gid: n.gid ?? 0, rdev: 0, blksize: 1024, size: 0, blocks: 0, atimeMs: now, mtimeMs: t, ctimeMs: t, birthtimeMs: t };
-    if (n.type === "dir") return { ...base, mode: S_IFDIR | 0o555, nlink: 2, isDir: true };
-    if (n.type === "link") return { ...base, mode: S_IFLNK | 0o777, nlink: 1, size: n.target.length, isDir: false };
+    if (n.type === "dir") return { ...base, mode: S_IFDIR | (n.mode ?? 0o555), nlink: 2, isDir: true };
+    if (n.type === "link") return { ...base, mode: S_IFLNK | (n.mode ?? 0o777), nlink: 1, size: n.target.length, isDir: false };
     return { ...base, mode: S_IFREG | (n.mode ?? 0o444), nlink: 1, isDir: false };
   };
   const fds = new Map();
@@ -214,6 +238,7 @@ export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["
       return fd;
     },
     close: (fd) => void fds.delete(fd),
+    pathOf: (fd) => fds.get(fd)?.path ?? null,
     read: (fd, buf, off, len, pos) => {
       const h = fds.get(fd);
       if (!h.data) E("EISDIR", -21);

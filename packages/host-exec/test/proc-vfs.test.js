@@ -38,7 +38,7 @@ test("self is a link to the pid; a link in a path or followed goes on at its tar
 test("the listings: /proc's files, net, self and the host processes; a process's files and links", () => {
   const v = proc();
   assert.deepEqual(v.readdir("/proc").map(([n]) => n), ["cpuinfo", "loadavg", "meminfo", "mounts", "stat", "uptime", "version", "net", "self", "32768", "32770"]);
-  assert.deepEqual(v.readdir("/proc/32770"), [["cmdline", "file"], ["cwd", "link"], ["environ", "file"], ["exe", "link"], ["mounts", "file"], ["stat", "file"], ["status", "file"]]);
+  assert.deepEqual(v.readdir("/proc/32770"), [["cmdline", "file"], ["cwd", "link"], ["environ", "file"], ["exe", "link"], ["fd", "dir"], ["mounts", "file"], ["stat", "file"], ["status", "file"]]);
   assert.deepEqual(v.readdir("/proc/net"), [["tcp", "file"], ["tcp6", "file"]]);
   assert.ok(v.stat("/proc/32770", true).isDir);
   assert.equal(v.stat("/proc/32770/cmdline", true).uid, 1000);
@@ -48,7 +48,7 @@ test("the listings: /proc's files, net, self and the host processes; a process's
 
 test("what is not there is ENOENT, a path under a file ENOTDIR; nothing is written or made", () => {
   const v = proc(), code = (c) => (e) => e.code === c;
-  for (const p of ["/proc/1", "/proc/32771/stat", "/proc/self/fd", "/proc/sys", "/proc/net/udp", "/proc/0"]) assert.throws(() => v.stat(p, true), code("ENOENT"), p);
+  for (const p of ["/proc/1", "/proc/32771/stat", "/proc/self/fd/99", "/proc/self/fd/x", "/proc/sys", "/proc/net/udp", "/proc/0"]) assert.throws(() => v.stat(p, true), code("ENOENT"), p);
   assert.throws(() => v.stat("/proc/self/cmdline/x", true), code("ENOTDIR"));
   assert.throws(() => v.open("/proc/self/cmdline", 1), code("EACCES"));
   assert.throws(() => v.open("/proc/self/oom_score_adj", 0o101), code("EACCES"));
@@ -56,6 +56,25 @@ test("what is not there is ENOENT, a path under a file ENOTDIR; nothing is writt
   assert.throws(() => v.mkdir("/proc/net"), code("EEXIST"));
   assert.throws(() => v.unlink("/proc/meminfo"), code("EACCES"));
   assert.throws(() => v.open("/proc/net", 2), code("EISDIR"));
+});
+
+test("fd: the controller's fds of a process (its stdio, its listening sockets), and this process's own files", () => {
+  const fds = { 32768: [{ fd: 0, target: "pipe:[1]" }, { fd: 1, target: "pipe:[2]" }, { fd: 2, target: "pipe:[3]" }, { fd: 3, target: "socket:[1048578]" }], 32770: [{ fd: 0, target: "pipe:[5]" }, { fd: 3, target: "socket:[1048577]" }] };
+  const q = (m) => (m.op === "fds" ? { fds: fds[m.pid] ?? [] } : query(m));
+  const v = procVfs({ self: () => me, query: q, fds: () => [{ fd: 100, target: "/workspace/app/log.txt" }, { fd: 1, target: "/dev/null" }] });
+  assert.deepEqual(v.readdir("/proc/32770/fd"), [["0", "link"], ["3", "link"]]);
+  assert.equal(v.readlink("/proc/32770/fd/3"), "socket:[1048577]");
+  assert.equal(v.stat("/proc/32770/fd", true).mode & 0o7777, 0o500);
+  assert.equal(v.stat("/proc/32770/fd/3", true).mode & 0o170000, 0o120000);
+  // (its own: the controller's, and its files over them)
+  assert.deepEqual(v.readdir("/proc/self/fd").map(([n]) => n), ["0", "1", "2", "3", "100"]);
+  assert.equal(v.readlink("/proc/self/fd/1"), "/dev/null");
+  assert.throws(() => v.open("/proc/self/fd/100", 0), escape("/workspace/app/log.txt"));
+  assert.equal(v.readlink("/proc/32768/fd/3"), "socket:[1048578]");
+  // How VS Code finds a port's process: the inode in /proc/net/tcp, then the pid whose fd links to socket:[inode].
+  const inode = read(v, "/proc/net/tcp").split("\n").find((l) => l.includes(":0F9F "))?.trim().split(/\s+/)[9];
+  const owner = v.readdir("/proc").map(([n]) => n).filter((n) => /^\d+$/.test(n)).find((pid) => v.readdir(`/proc/${pid}/fd`).some(([fd]) => v.readlink(`/proc/${pid}/fd/${fd}`) === `socket:[${inode}]`));
+  assert.equal(owner, "32770");
 });
 
 test("cmdline, environ, stat and status as Linux's", () => {

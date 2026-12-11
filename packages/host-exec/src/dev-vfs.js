@@ -40,6 +40,7 @@ export function devVfs({ host, readTty, random, onWrite }) {
       return fd;
     },
     close: (fd) => void fds.delete(fd),
+    pathOf: (fd) => fds.get(fd)?.path ?? null,
     read: (fd, buf, off, len) => {
       const p = fds.get(fd).path, view = buf.subarray(off, off + len);
       if (p === "/dev") E("EISDIR", -21);

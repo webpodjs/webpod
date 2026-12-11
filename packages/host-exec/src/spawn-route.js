@@ -211,6 +211,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
   if (SHELLS.has(base(file)) && args.length >= 3 && args[1] === "-c") {
     if (npmGypfileFalse(args[2], env, cwd, fs)) return { kind: "answer", file, argv: args, stdout: "", via: "npm's node-gyp rebuild of a gypfile: false package" };
     if (sqlite3Install(args[2], env, cwd, fs)) return { kind: "node", file: execPath, argv: [execPath, "-e", SQLITE3_PLACEHOLDER], via: "sqlite3's install script, its addon host mode's binding" };
+    if (args[2] === PORT_SCAN && env.WEBPOD_COMPAT !== "0") return { kind: "node", file: execPath, argv: [execPath, "-e", PORT_SCAN_EVAL], via: "VS Code's port scan, of host mode's /proc" };
     const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
     const o = { fs, execPath, wasm, wasi, substitute, listed, shell, noGuest };
     const r = words && route({ file: words[0], args: words, env, cwd }, o, depth + 1);
@@ -316,6 +317,14 @@ function wshRoute(execPath, shArgs, env, via) {
   for (const [k, v] of Object.entries(env)) own[k.startsWith("NODE_") ? "WEBPOD_SH_" + k : k] = v;
   return { kind: "node", file: execPath, argv: [execPath, "-e", WSH_EVAL, "--", ...shArgs], env: own, via };
 }
+
+// VS Code's extension host maps the ports of /proc/net/tcp to their processes with this pipeline (its
+// extHostTunnelService.ts, every 2 s or so): the socket links of /proc/<pid>/fd. Host mode's /proc has the host
+// processes' (proc-vfs.js), which the guest's sh would not see, nor a pod without a guest run (no ls or grep there):
+// a host node process prints them as `ls -l` would (what VS Code's parse reads: "/proc/<pid>/fd/<n> -> socket:[<inode>]"),
+// grep's exit 1 when there is none. WEBPOD_COMPAT=0 in its environment: not.
+const PORT_SCAN = "ls -l /proc/[0-9]*/fd/[0-9]* | grep socket:";
+const PORT_SCAN_EVAL = "const fs = require(\"fs\"), out = []; for (const pid of fs.readdirSync(\"/proc\").filter((n) => /^\\d+$/.test(n))) { let fds = []; try { fds = fs.readdirSync(\"/proc/\" + pid + \"/fd\"); } catch { continue; } for (const fd of fds) { let t; try { t = fs.readlinkSync(\"/proc/\" + pid + \"/fd/\" + fd); } catch { continue; } if (t.startsWith(\"socket:\")) out.push(\"lrwx------ 1 root root 64 Jan  1 00:00 /proc/\" + pid + \"/fd/\" + fd + \" -> \" + t); } } if (out.length) process.stdout.write(out.join(\"\\n\") + \"\\n\"); else process.exitCode = 1;";
 
 // npm's default install script of a node-gyp package (@npmcli/run-script: a binding.gyp, no install or preinstall
 // script) is `node-gyp rebuild`, through sh. npm 10 and 11 leave it out for a package whose package.json says

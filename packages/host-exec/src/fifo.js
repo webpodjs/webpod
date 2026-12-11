@@ -116,6 +116,8 @@ export function fifoVfs({ pool, call, post }) {
     fstat(fd) { return end(fd).st; },
     // (a detached child's stdio of an end opens the FIFO again: worker.js's fileStdio)
     tell() { return 0; },
+    // (/proc/<pid>/fd's link: MountVfs's openFiles)
+    pathOf: (fd) => ends.get(fd)?.path ?? null,
     reopen(fd) { const e = end(fd); return e.path === null ? null : { path: e.path, flags: e.acc | (e.nonblock ? O_NONBLOCK : 0) }; },
     // (fd_fdstat_set_flags and fcntl's F_SETFL: the end's own O_NONBLOCK)
     setNonblock(fd, on) { end(fd).nonblock = !!on; },
