@@ -612,7 +612,10 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
     src = src.replace(init, (m, head, body, end) => head + " for (const n of Object.keys(__napiInstance.exports).filter((n) => n.startsWith(\"__napi_register__\")).sort((a, b) => a.slice(a.lastIndexOf(\"_\") + 1) - b.slice(b.lastIndexOf(\"_\") + 1))) __napiInstance.exports[n]();" + "\n".repeat(body.split("\n").length - 1) + end);
     src += "\nObject.assign(module.exports, __napiModule.exports);\n";
   }
-  const moduleOf = (p, read) => (fix?.wasm ? wasmModuleOf(ctx, p, () => fix.wasm(read()), fix.tag, null, !nodeThreads) : wasmModuleOf(ctx, p, read, "", null, !nodeThreads));
+  // (with the addresses its wasi-libc's current directory may be at: wasi-cwd.js, ctx.host.wasiCwd)
+  let addon = null;
+  const cwd = ctx.host.wasiCwd, candidates = (bytes) => (cwd ? cwd.candidates(bytes) : bytes);
+  const moduleOf = (p, read) => (addon = fix?.wasm ? wasmModuleOf(ctx, p, () => candidates(fix.wasm(read())), fix.tag, null, !nodeThreads) : wasmModuleOf(ctx, p, () => candidates(read()), "", null, !nodeThreads));
   const threadsReq = /require\((["'])node:worker_threads\1\)/, wasiReq = /require\((["'])node:wasi\1\)/;
   const hook = /worker\.onmessage = \(\{ data \}\) => \{\s*__wasmCreateOnMessageForFsProxy\(__nodeFs\)\(data\);?\s*\};?/;
   if (!threadsReq.test(src)) throw unexpected("no node:worker_threads");
@@ -624,6 +627,20 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   let wasi;
   ctx.process.emitWarning = () => {};
   try { wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
+  // Its WASI starts the addon in the process's directory (wasi-libc's own starts at "/": wasi-cwd.js), once its
+  // _initialize ran, before the addon registers anything or starts a thread (its threads share that memory).
+  // (a function: node's WASI constructor returns an object of its own, which a subclass would not get)
+  const { WASI } = wasi;
+  wasi = { ...wasi, WASI: function (options) {
+    const w = new WASI(options), initialize = w.initialize;
+    w.initialize = function (instance) {
+      const r = initialize.call(this, instance);
+      // (not found for sure: nothing changes, the addon starts in "/" as before)
+      if (cwd?.set(addon, instance, ctx.host.cwd)) ctx.host.trace?.("wasi-cwd", path + ": " + ctx.host.cwd);
+      return r;
+    };
+    return w;
+  } };
   const key = Symbol.for("webpod.napi-rs.threads");
   if (nodeThreads) {
     globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf, preload: (manager) => preloadThreads(manager, ahead) };
