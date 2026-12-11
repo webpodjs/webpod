@@ -18,7 +18,7 @@ const js = (...actions) => ["-e", JSON.stringify(actions)];
 const ok = async () => null;
 const hostExec = { node: true, workerUrl: "mock", createWorker: hostNode, preflight: ok, pool: 0 };
 
-async function bootHostOnly(extra = {}) {
+async function bootHostOnly(extra = {}, netData = undefined) {
   const logs = [];
   const onLog = (_l, text) => logs.push(text);
   const pod = await Pod.boot({
@@ -26,7 +26,7 @@ async function bootHostOnly(extra = {}) {
     executionOrigin: false,
     engine: {
       fs: () => fsWorker("mock-fs-worker.mjs", { podId: "ho", imageUrl: null, workspace: { localPaths: [] } }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog }),
-      net: netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), onLog }),
+      net: netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", netData), onLog }),
       onLog,
     },
     hostExec,
@@ -91,6 +91,19 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.throws(() => (pod.hostExec.enabled = false), /host-only pod/);
     // Listening ports: the host processes' only, no guest to watch.
     assert.deepEqual(await pod.net.listening(), []);
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("guest: false: host processes trust the net Worker's CA (a wasm program's TLS through its interception)", async () => {
+  const pem = "-----BEGIN CERTIFICATE-----\nPOD\n-----END CERTIFICATE-----\n";
+  const { pod } = await bootHostOnly({}, { pem });
+  try {
+    const roots = JSON.parse((await pod.exec("node", js(["rootFiles"]))).stdout);
+    assert.deepEqual(roots.files, [["/etc/webpod/pod-ca.pem", "100644", pem, true]]);
+    assert.equal(roots.SSL_CERT_FILE, "/etc/webpod/pod-ca.pem");
+    assert.equal(roots.CURL_CA_BUNDLE, "/etc/webpod/pod-ca.pem");
   } finally {
     await pod.dispose();
   }

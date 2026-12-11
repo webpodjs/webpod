@@ -95,6 +95,7 @@ let chain = Promise.resolve(), nextClient = 0;
   if (!indexed) new Uint8Array(sources).set(lib);
   // network: a net Worker without a guest (its NIC rings stay empty); every host process gets a host socket.
   let netw = null;
+  const caWaiters = [];
   if (network) {
     netw = new Worker(netWorkerUrl, { type: "module" });
     const memory = new SharedArrayBuffer(2 * (256 + 65536));
@@ -105,6 +106,7 @@ let chain = Promise.resolve(), nextClient = 0;
       netw.addEventListener("error", (e) => reject(new Error("net Worker " + netWorkerUrl + ": " + (e.message || "it did not load") + " (sh packages/net-worker/build.sh)")));
       netw.addEventListener("message", ({ data }) => {
         if (data.type === "ready") resolve();
+        else if (data.type === "ca") caWaiters.splice(0).forEach((w) => w(String(data.pem ?? "")));
         else if (data.type === "error") reject(new Error(data.message));
         else if (data.type === "log" && data.level !== "debug" && data.level !== "trace") console.log("[net " + data.level + "] " + data.text);
         // No guest here: its localhost refuses.
@@ -627,5 +629,5 @@ let chain = Promise.resolve(), nextClient = 0;
   const requests = () => { const r = reply("requests"); fsw.postMessage({ type: "requests" }); return r.then((x) => x.n); };
   // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
   const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
-  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; }, addTree: (buf) => { const s = new SharedArrayBuffer(buf.byteLength); new Uint8Array(s).set(new Uint8Array(buf)); addedTrees.push(s); } };
+  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; }, podCa: () => (netw ? new Promise((resolve) => (caWaiters.push(resolve), netw.postMessage({ type: "ca" }))) : Promise.resolve("")), addTree: (buf) => { const s = new SharedArrayBuffer(buf.byteLength); new Uint8Array(s).set(new Uint8Array(buf)); addedTrees.push(s); } };
 }
