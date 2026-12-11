@@ -740,7 +740,7 @@ async function boot(m) {
       const plain = { ...w.imports.wasi_snapshot_preview1, ...wx.imports };
       let nextChild = 0;
       const kids = wasixProcess({
-        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer: router, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
+        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer: router, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, noGuest: m.guest === false, execPath: "/usr/local/bin/node",
         stopped: (pid) => procStopped(procLock(session, pid)),
         stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
@@ -890,7 +890,7 @@ async function boot(m) {
       };
       let nextChild = 0;
       const kids = wasixProcess({
-        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
+        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, noGuest: m.guest === false, execPath: "/usr/local/bin/node",
         stopped: (pid) => procStopped(procLock(session, pid)),
         stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
