@@ -12,7 +12,7 @@ This page is for app authors and for anyone who types commands in a pod. How it 
 - `wpm install <name>` unpacks it into `$HOME/.webpod/pkgs/` and writes a launcher for each command into `$HOME/.webpod/bin/`, which the images' `PATH` has before their own programs. The launcher, a small node script, decides where the program runs:
   - **On the host** (host mode, `hostExec: { node: true }`): a WebAssembly program on a light WASI Worker of the page (about 4 MB, 25 to 50 ms to start, its compiled module shared by the page's processes), a node program as a host node process. Either has the pod's files, network and ports.
   - **In the guest** (no host mode, or something the host cannot give it): the image's own program of that name if there is one (`apk add git`), else what the package's manifest says: the guest's node runs the same wasm, or the command exits 127 or 126 ("Where a command runs").
-- Tools need 0.3.0's `node` or `node-fast` image (`/usr/local/bin/wpm`). `base` and `python` have no wpm, nor do 0.2.x's images.
+- Tools need 0.3.0's `node` or `node-fast` image (`/usr/local/bin/wpm`), or a host-only pod (`guest: false`, from 0.6.0) with a home share. `base` and `python` have no wpm, nor do 0.2.x's images.
 
 Where a tool runs, by who starts it:
 

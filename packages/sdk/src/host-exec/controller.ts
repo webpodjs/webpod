@@ -7,6 +7,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodLi
 import { SIGNAL_NUMBERS } from "../types.js";
 import { fetchGzipShared } from "./gzip.js";
 import { PipeWriter, createPipe } from "./pipe.js";
+import { EOF, LineDiscipline, SIGWINCH } from "./terminal.js";
 import { hostPreflight } from "./preflight.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
@@ -131,6 +132,12 @@ export interface HostExecOptions {
    * execution origin: there its own, `../host-exec/worker.js` from its exec-frame.html.
    */
   workerUrl?: string;
+  /**
+   * A host-only pod's default tool packages (docs/design/host-terminal.md, 5.2): coreutils' commands registered at boot,
+   * each package downloaded on the first use of one of its commands. Default true in a pod without a guest (its
+   * registration needs the home share: without it, a warning), ignored otherwise; false: none.
+   */
+  defaultTools?: boolean;
   /**
    * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from; several, each one's
    * entries over the ones before (npm's, then an app's: no need to join them in the page). Default: tree.bin next to
@@ -363,6 +370,29 @@ const te = new TextEncoder();
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
 const SIGPIPE = 13;
 const SIGKILL = 9;
+/** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
+const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
+/** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
+function treeOf(files: { path: string; mode: number; data: string }[]): SharedArrayBuffer {
+  const enc = new TextEncoder();
+  const parts = files.map((f) => [enc.encode(f.path), enc.encode(f.data), f.mode] as const);
+  const sab = new SharedArrayBuffer(parts.reduce((n, [p, d]) => n + 12 + p.length + d.length, 0));
+  const dv = new DataView(sab), u8 = new Uint8Array(sab);
+  let o = 0;
+  for (const [p, d, mode] of parts) {
+    dv.setUint32(o, p.length, true);
+    u8.set(p, o + 4);
+    o += 4 + p.length;
+    dv.setUint32(o, mode, true);
+    dv.setUint32(o + 4, d.length, true);
+    u8.set(d, o + 8);
+    o += 8 + d.length;
+  }
+  return sab;
+}
+const SIGNAL_NAMES = new Map(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
+/** Signals whose default action does not end a host process: SIGCHLD, SIGCONT, SIGURG, SIGWINCH; SIGSTOP's kin (it does not stop). */
+const NO_DEFAULT_END = new Set([17, 18, 23, 28, 19, 20, 21, 22]);
 
 /** A booted node Worker with its 9P sessions. */
 export interface HostWorker {
@@ -492,6 +522,11 @@ interface Entry {
   signal?(signum: number): boolean;
   /** A guest child's: its output goes on without its owner's acks (its owner is gone). */
   untaken?: () => void;
+  /**
+   * Its process group on a host terminal (docs/design/host-terminal.md, 3.3): a terminal's process starts one, its
+   * children are in their parent's, a detached one starts its own. None: not on a host terminal's session.
+   */
+  pgid?: number;
   kill(signal: Signal): void;
 }
 
@@ -1118,7 +1153,7 @@ export class HostExecController implements HostExecSide {
   /** Starts `req` as a host process, or returns null: it runs in the guest. */
   spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
-    const route = routeTopLevel(req, this.#route());
+    const route = routeTopLevel(req, { ...this.#route(), ...(this._noGuest() ? { noGuest: true as const } : {}) });
     if (!route && this._noGuest()) {
       // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
       const shell = hostShellRoute(req, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
@@ -1388,7 +1423,29 @@ export class HostExecController implements HostExecSide {
 
   /** @internal */
   _register(e: Entry): void {
+    // (a child is in its parent's process group, unless detached: a group of its own)
+    if (e.pgid === undefined) {
+      const parent = this.#table.get(e.ppid)?.pgid;
+      if (parent !== undefined) e.pgid = e.detached ? e.pid : parent;
+    }
     this.#table.set(e.pid, e);
+  }
+
+  /**
+   * @internal A signal to every process of a host terminal's process group (^C, ^\, ^Z, a resize): to its
+   * handler where the process has one, else its default action: the end, but for the signals whose default does nothing
+   * (SIGWINCH, SIGCHLD, SIGCONT, SIGURG) and those that would stop it (host processes do not stop).
+   */
+  _signalGroup(pgid: number, signum: number): void {
+    const name = SIGNAL_NAMES.get(signum);
+    for (const e of [...this.#table.values()]) {
+      if (e.pgid !== pgid || !this.#table.has(e.pid)) continue;
+      if (e.signal?.(signum)) continue;
+      if (NO_DEFAULT_END.has(signum) || !name) continue;
+      e.kill(name);
+      // (its parent sees it end by the signal, as #killPid tells it)
+      if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid: e.pid, signal: name });
+    }
   }
 
   /** @internal */
@@ -1846,6 +1903,37 @@ export class HostExecController implements HostExecSide {
   }
 
   #loadBaseTrees(): Promise<SharedArrayBuffer[]> {
+    // (a pod without a guest: the host shell's files and wpm first, under npm's tree)
+    if (this._noGuest()) return Promise.all([this.#hostOnlyTree(), this.#loadNpmTrees()]).then(([own, npm]) => [own, ...npm]);
+    return this.#loadNpmTrees();
+  }
+
+  /**
+   * What a pod without a guest has instead of an image's files (docs/design/host-terminal.md, 4.4 and 5.1): /bin/sh, the
+   * host shell's builtins as programs in /usr/bin (a script each that runs the builtin: a node program's spawn("cat")
+   * finds one), and wpm at the images' path (its files from wpm-files.json next to the Worker; none without it).
+   */
+  async #hostOnlyTree(): Promise<SharedArrayBuffer> {
+    const files: { path: string; mode: number; data: string }[] = [{ path: "/bin/sh", mode: 0o100755, data: "#!/bin/sh\n# webpod: the host shell\n" }];
+    for (const name of BUILTIN_PROGRAMS) files.push({ path: `/usr/bin/${name}`, mode: 0o100755, data: `#!/bin/sh\n# webpod: the host shell's builtin\n${name} "$@"\n` });
+    let wpm: Record<string, string> | null = null;
+    try {
+      const url = new URL("wpm-files.json", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+      const res = await fetch(url);
+      if (res.ok) wpm = (await res.json()) as Record<string, string>;
+      else this.#log("warn", `host-exec: no wpm (${url}: HTTP ${res.status}): tool packages need it`);
+    } catch (e) {
+      this.#log("warn", `host-exec: no wpm (${(e as Error).message}): tool packages need it`);
+    }
+    if (wpm) {
+      const dir = "/usr/local/lib/node_modules/@webpodjs/wpm";
+      for (const [f, text] of Object.entries(wpm)) files.push({ path: `${dir}/${f}`, mode: f.startsWith("bin/") ? 0o100755 : 0o100644, data: text });
+      files.push({ path: "/usr/local/bin/wpm", mode: 0o120777, data: "../lib/node_modules/@webpodjs/wpm/bin/wpm.cjs" });
+    }
+    return treeOf(files);
+  }
+
+  #loadNpmTrees(): Promise<SharedArrayBuffer[]> {
     const t = this.#o.tree;
     if (t === undefined) {
       // The default: tree.bin next to the Worker, if there is one.
@@ -2652,7 +2740,13 @@ export class HostExecController implements HostExecSide {
   #guestChild(spec: ChildSpec, port: MessagePort): void {
     let p: BackendProcess;
     try {
-      p = this.#backend.spawn({ command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) });
+      const req = { command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) };
+      // A host-only pod's terminal (node-pty's) is a host one: its program a host process on a terminal of the page's.
+      if (spec.pty && this._noGuest()) {
+        const host = this.spawn(req);
+        if (!host) throw new Error(`${spec.file} is not a host program, and this pod has no guest (guest: false)`);
+        p = host;
+      } else p = this.#backend.spawn(req);
     } catch (e) {
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
       port.postMessage({ type: "exit", code: 127, signal: null });
@@ -3417,6 +3511,16 @@ class HostProcess implements BackendProcess {
   #slot = false;
   /** The wpm launcher it runs (TopRoute.tool): its program on the WASI runner where it can be, else `argv` (host node). */
   readonly #tool: string | undefined;
+  /**
+   * `pty` in a host-only pod: a terminal on the page (docs/design/host-terminal.md, section 3), whose line discipline
+   * takes the app's keys and hands the process its input as it reads it (stdinDemand); stdout is the screen.
+   */
+  readonly #term: LineDiscipline | null = null;
+  #size: { cols: number; rows: number } = { cols: 80, rows: 24 };
+  /** What the reader asked for and has not got (stdin-want). */
+  #want = 0;
+  #feeding = false;
+  readonly #stdinCap: number;
 
   constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string) {
     this.#c = c;
@@ -3426,10 +3530,19 @@ class HostProcess implements BackendProcess {
     this.#pidValue = c._pid();
     this.pid = Promise.resolve(this.#pidValue);
     const o = c._options();
-    this.#pipe = createPipe(o.stdinBytes ?? 1 << 16);
+    this.#stdinCap = o.stdinBytes ?? 1 << 16;
+    this.#pipe = createPipe(this.#stdinCap);
     this.#writer = new PipeWriter(this.#pipe);
     this.stdout = this.#out[0].stream;
     this.stderr = this.#out[1].stream;
+    if (req.pty) {
+      this.#size = { cols: req.pty.cols | 0 || 80, rows: req.pty.rows | 0 || 24 };
+      this.#term = new LineDiscipline({
+        echo: (bytes) => this.#out[0].push(bytes),
+        signal: (signum) => this.#c._signalGroup(this.#pidValue, signum),
+        readable: () => void this.#feed(),
+      });
+    }
     this.stdin = new WritableStream({
       write: (chunk) => this.#writeStdin(chunk),
       close: () => this.#closeStdin(),
@@ -3437,8 +3550,8 @@ class HostProcess implements BackendProcess {
     });
     this.exit = new Promise((r) => (this.#resolveExit = r));
     // (another process's signal: to its handler, as kill() gives it; SIGPIPE does nothing to it: node ignores it)
-    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE });
-    void this.#start({ ...DEFAULT_ENV, ...o.env, ...req.env }, cwd);
+    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}) });
+    void this.#start({ ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env }, cwd);
   }
 
   async #start(env: Record<string, string>, cwd: string): Promise<void> {
@@ -3461,6 +3574,11 @@ class HostProcess implements BackendProcess {
       this.#worker = w;
       w.pid = this.#pidValue;
       w.report = (m) => this.#onReport(m);
+      if (this.#term) {
+        // (a spawnSync child's, which reports to the controller: its reads of the terminal, its raw mode)
+        w.stdinWant = (bytes) => this.#wants(bytes);
+        w.tty = (x) => this.#term?.setRaw(x.raw);
+      }
       this.#state = "running";
       const o = c._options();
       const program = wasm ? { argv: wasm.argv, env: wasm.env, wasm: wasm.module, ...(wasm.memoryMB ? { memoryMB: wasm.memoryMB, what: wasm.what } : {}) } : { argv: this.#argv, env };
@@ -3469,7 +3587,8 @@ class HostProcess implements BackendProcess {
       for (const k of Object.keys(ca)) if (!(k in own) && !(wasm && k in wasm.env)) program.env[k] = ca[k];
       // (WEBPOD_HOST_STATS: where a wasm program's start went, for its stats trace)
       const marks = wasm && program.env.WEBPOD_HOST_STATS ? { marks: { queued: Math.round(slot - t0), plan: Math.round(planned - slot), worker: Math.round(performance.now() - planned) } } : {};
-      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...marks, ...c._startFields(w) });
+      const tty = this.#term ? { tty: [true, true, true], size: { ...this.#size }, stdinDemand: true } : {};
+      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...tty, ...marks, ...c._startFields(w) });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
       if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);
@@ -3482,8 +3601,12 @@ class HostProcess implements BackendProcess {
     if (this.#state !== "running") return;
     if (m.type === "out") {
       const n = m.data.length;
-      this.#out[m.fd - 1]?.push(m.data, () => outTaken(this.#credit, n));
-    } else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
+      // (on a terminal both are the screen)
+      if (this.#term) this.#out[0].push(this.#term.output(m.data), () => outTaken(this.#credit, n));
+      else this.#out[m.fd - 1]?.push(m.data, () => outTaken(this.#credit, n));
+    } else if (m.type === "stdin-want") this.#wants(m.bytes);
+    else if (m.type === "tty") this.#term?.setRaw(m.raw);
+    else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
     else if (m.type === "fallback") {
       if (m.rerun && this.#replay && !this.#c._noGuest()) this.#toGuest(m.reason);
       else this.#fail(m.reason);
@@ -3565,6 +3688,7 @@ class HostProcess implements BackendProcess {
   async #writeStdin(chunk: Uint8Array): Promise<void> {
     if (this.#guestStdin) return this.#guestStdin.write(chunk);
     if (this.#state === "done") return;
+    if (this.#term) return this.#term.keys(chunk);
     if (this.#replay) {
       this.#replayed += chunk.length;
       if (this.#replayed > (this.#c._options().replayBytes ?? 1 << 20)) this.#replay = null;
@@ -3577,7 +3701,39 @@ class HostProcess implements BackendProcess {
   async #closeStdin(): Promise<void> {
     this.#stdinClosed = true;
     if (this.#guestStdin) return this.#guestStdin.close();
+    // (a terminal's input that ended, `pod.exec`'s stdin: what was typed, then an end of file, as a guest pty's)
+    if (this.#term) return this.#term.end();
     this.#writer.close();
+  }
+
+  /** The reader asks for input (stdin-want): what the terminal has for it, as far as the pipe has room. */
+  #wants(bytes: number): void {
+    this.#want = Math.max(this.#want, bytes);
+    void this.#feed();
+  }
+
+  async #feed(): Promise<void> {
+    const term = this.#term;
+    if (!term || this.#feeding) return;
+    this.#feeding = true;
+    try {
+      while (this.#want > 0 && this.#state !== "done" && !this.#writer.eofPending()) {
+        const room = this.#stdinCap - this.#writer.available();
+        if (room <= 0) break;
+        const x = term.take(Math.min(this.#want, room));
+        if (x === null) break;
+        if (x === EOF) {
+          // (one end of file; the reader asks again once it took it)
+          this.#writer.eof();
+          this.#want = 0;
+          break;
+        }
+        this.#want -= x.length;
+        await this.#writer.write(x).catch(() => {});
+      }
+    } finally {
+      this.#feeding = false;
+    }
   }
 
   async kill(signal: Signal = "SIGTERM"): Promise<void> {
@@ -3598,8 +3754,12 @@ class HostProcess implements BackendProcess {
     return true;
   }
 
-  async resize(): Promise<void> {
-    // No tty on the host (pty requests run in the guest).
+  async resize(size: { cols: number; rows: number }): Promise<void> {
+    // (no terminal: nothing to resize)
+    if (!this.#term || this.#state === "done") return;
+    this.#size = { cols: size.cols | 0, rows: size.rows | 0 };
+    if (this.#state === "running") this.#worker?.w.postMessage({ type: "resize", cols: this.#size.cols, rows: this.#size.rows });
+    this.#c._signalGroup(this.#pidValue, SIGWINCH);
   }
 }
 

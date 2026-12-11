@@ -200,8 +200,8 @@ async function boot(m) {
   const givenChunks = { ...m.libChunks };
   const libChunks = new Map();
   let libChunk = null;
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -951,12 +951,12 @@ async function boot(m) {
   host.spawn = (o, ev) => {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     // o.pty ({ cols, rows }: node-pty's substitute, impl-node-pty.js): the program on a terminal of the guest's, which
-    // says itself what it makes of the name.
+    // says itself what it makes of the name; in a host-only pod on a host terminal, the controller's.
     if (o.pty) o.cwd = absDir(o.cwd ?? host.cwd);
     const r = o.pty ? { kind: "guest", argv: [o.file, ...o.args], reason: "a terminal (node-pty)" } : routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
-    if (o.pty ? noGuest : nowhere(o, r)) return { error: -2 }; // UV_ENOENT
+    if (!o.pty && nowhere(o, r)) return { error: -2 }; // UV_ENOENT
     let guest = r.kind === "guest";
     const ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
@@ -1273,6 +1273,12 @@ async function boot(m) {
       useSignals: () => host.useSignals(),
       // sh -c's runner (host-sh.js): the source its route's node -e evaluates
       shell: SHELL_RUNNER,
+      // the host shell (wsh.js) of a pod without a guest: the source its route's node -e evaluates
+      wsh: WSH_SOURCE,
+      // sync(2) and syncfs(2), which node has not (a shell's sync): every 9P mount's store made durable, or the one
+      // path is on (MountVfs.sync, syncfs); blocking, an error thrown as fs's ({ code, errno }).
+      sync: () => host.vfs.sync(),
+      syncfs: (p) => host.vfs.syncfs(absDir(String(p))),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
     }),
     configurable: true,

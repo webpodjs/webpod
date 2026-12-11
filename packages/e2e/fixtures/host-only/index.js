@@ -40,7 +40,7 @@ async function run() {
     // sh -c: the host shell; a command that is no host program is not found.
     const sh = await pod.exec("sh", ["-c", "echo a && node -e 'console.log(1+1)' && cd /tmp && echo $PWD"]);
     out.sh = { code: sh.code, stdout: sh.stdout };
-    const missing = await pod.exec("sh", ["-c", "ls /workspace"]);
+    const missing = await pod.exec("sh", ["-c", "nosuchprogram /workspace"]);
     out.missing = { code: missing.code, stderr: missing.stderr };
     // A child that would run in the guest: ENOENT, as node reports a missing program.
     const child = await pod.exec("node", ["-e", "require('child_process').spawn('git', ['status']).on('error', (e) => console.log(e.code))"]);

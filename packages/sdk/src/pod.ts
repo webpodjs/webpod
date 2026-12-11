@@ -143,7 +143,7 @@ import { type DeleteSharedStorageOptions, type DeleteStorageOptions, type ListSh
 import { forgetStorage, noteStorage, originOf } from "./storage-registry.js";
 import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
-import { podTools, type PodTools } from "./tools.js";
+import { DEFAULT_TOOLS, podTools, type PodTools } from "./tools.js";
 
 /**
  * The SDK's own execution origin for this version (docs/deploy.md, "Execution origin"): where pods
@@ -192,7 +192,6 @@ function checkHostOnly(options: BootOptions): void {
   const machine = (["image", "memory", "cpus"] as const).filter((k) => options[k] !== undefined);
   if (machine.length) throw why(`no guest machine: ${machine.join(", ")} not allowed`);
   if (options.network?.lan) throw why("a page LAN links guests: no network.lan");
-  if (options.tools?.length) throw new WebPodError("UNSUPPORTED", "guest: false: tool packages (wpm) need an image with wpm: no tools");
 }
 
 function resolveConfig(options: BootOptions): PodConfig {
@@ -556,6 +555,11 @@ export class Pod {
         throw e;
       }
     }
+    // A host-only pod's default tools (hostExec.defaultTools): what the app did not name itself, registered while the
+    // pod is in use (not waited for: its boot stays quick; a spawn once it is done finds them); without a home to
+    // install them in, a warning.
+    const defaults = options.guest === false && options.hostExec?.defaultTools !== false ? DEFAULT_TOOLS.filter((t) => !options.tools?.some((o) => o.name === t.name)) : [];
+    if (defaults.length) void pod.tools.register(defaults).catch((e) => (e as { code?: string }).code !== "DISPOSED" && (options.hostExec?.onLog ?? options.engine?.onLog)?.("warn", `tools: the default tools (${defaults.map((t) => t.name).join(", ")}): ${(e as Error).message}`));
     return pod;
   }
 

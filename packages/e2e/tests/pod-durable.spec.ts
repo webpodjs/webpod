@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -73,3 +73,31 @@ for (const m of MODES) {
     await c.evaluate(() => (window as any).__pod.dispose());
   });
 }
+
+// The guest's sync(2) makes its workspace files durable at once (its kernel's v9fs sync_fs: docs/design/workspace-fs.md):
+// after a crash right after it, the files the guest wrote and closed are there, and so is one it still has open, which
+// no sync of the FS Worker's own would have logged yet (an open new file goes at the periodic sync once open for 5 s).
+// The crash: the renderers killed, no page hide. Chromium's renderer processes.
+test('the guest\'s sync makes its files durable: they survive a crash right after', async ({ context, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'chromium', 'kills the renderer processes (Chromium\'s)');
+  test.setTimeout(300_000);
+  const pod = `e2e-durable-sync-${browserName}-${Date.now()}`;
+  const a = await context.newPage();
+  await open(a, pod, '');
+  const out = await sh(
+    a,
+    'mkdir -p /workspace/s && for i in $(seq 1 20); do echo "file $i" > /workspace/s/f$i; done; ' +
+      '(printf open-data; exec sleep 600) > /workspace/s/open.log 2>/dev/null </dev/null & ' +
+      'while [ "$(cat /workspace/s/open.log)" != open-data ]; do :; done; sync && echo synced',
+  );
+  expect(out.trim()).toBe('synced');
+  const crashed = new Promise((resolve) => a.once('crash', resolve));
+  execSync("pkill -9 -f -- '--type=rendere[r]' || true");
+  await crashed;
+  const b = await context.newPage();
+  await open(b, pod, '');
+  expect(await read(b, '/workspace/s/f20')).toBe('file 20\n');
+  expect(await read(b, '/workspace/s/open.log')).toBe('open-data');
+  await b.evaluate(() => (window as any).__pod.dispose());
+});

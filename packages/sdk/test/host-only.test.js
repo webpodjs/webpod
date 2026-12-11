@@ -44,7 +44,6 @@ test("guest: false: options a host-only pod has no use for are refused", async (
   await refused({ memory: "1GiB", cpus: 2 }, /memory, cpus not allowed/);
   await refused({ network: { lan: "l" } }, /network\.lan/);
   await refused({ backend: createMemoryBackend() }, /custom backend/);
-  await refused({ tools: [{ name: "rg", version: "1", integrity: "x", commands: ["rg"] }] }, /tool packages/);
   await assert.rejects(Pod.boot({ guest: "no", backend: createMemoryBackend() }), /guest: true or false/);
 });
 
@@ -65,10 +64,10 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.deepEqual(JSON.parse((await pod.exec("node", js(["killPid", 300, 0]))).stdout), { errno: 3 });
     // Routed to the guest at its start: refused, with the reason.
     await assert.rejects(pod.exec("node", ["--inspect", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --inspect needs the guest/.test(e.message));
-    await assert.rejects(pod.spawn("node", ["x.js"], { pty: true }).exit, (e) => e.code === "UNSUPPORTED" && /pty needs the guest/.test(e.message));
+    // (a pty is a host terminal: host-terminal.test.js)
+    assert.equal((await pod.exec("node", js(["exit", 0]), { pty: true })).code, 0);
     // Any other program: the guest's.
     await assert.rejects(pod.exec("git", ["status"]), (e) => e.code === "UNSUPPORTED" && /^UNSUPPORTED: git needs the guest/.test(e.message));
-    await assert.rejects(pod.exec("sh", ["-c", "echo hi"], { pty: true }), (e) => e.code === "UNSUPPORTED" && /sh: a pty needs the guest/.test(e.message));
     // A fallback while it runs: no rerun, exit 70.
     const f = await pod.exec("node", js(["fallback", "an addon without a wasm build", true]));
     assert.equal(f.code, 70);
@@ -86,7 +85,7 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
   }
 });
 
-test("guest: false on a backend that says so: the controller's sh -c is the host shell's runner", async () => {
+test("guest: false on a backend that says so: the controller's sh is the host shell", async () => {
   const b = createMemoryBackend();
   await b.fs.mkdir("/workspace", { recursive: true });
   const be = {
@@ -109,8 +108,8 @@ test("guest: false on a backend that says so: the controller's sh -c is the host
     assert.equal(p.runner, "host");
     for (let i = 0; i < 200 && !starts.length; i++) await new Promise((r) => setTimeout(r, 10));
     const [m] = starts;
-    assert.deepEqual(m.argv.slice(1), ["-e", 'eval(globalThis[Symbol.for("webpod.host")].shell)', "--", "tsc && vite build"]);
-    // (node's own variables are not the runner's: its commands get them back, as host-sh.js's route has them)
+    assert.deepEqual(m.argv.slice(1), ["-e", 'eval(globalThis[Symbol.for("webpod.host")].wsh)', "--", "-c", "tsc && vite build"]);
+    // (node's own variables are not the shell's: its commands get them back, as host-exec's route has them)
     assert.equal(m.env.WEBPOD_SH_NODE_ENV, "production");
     assert.equal(m.env.NODE_ENV, undefined);
     assert.equal(m.env.A, "1");

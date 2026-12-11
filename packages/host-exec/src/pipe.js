@@ -1,8 +1,9 @@
 // A one-way byte pipe in a SharedArrayBuffer: stdin of a host process. The writer is asynchronous (the page's or
 // a parent Worker's event loop), the reader blocks in Atomics.wait (a host node Worker reading fd 0); a WASI program's
 // pipe (fd_pipe) writes with writeSync, blocking too.
-// Layout: Uint32 [0] bytes written, [1] bytes read (both wrap at 2^32), [2] closed (by the writer), [3] the reader gone
-// (PipeReader.close); the data after 16 bytes.
+// Layout: Uint32 [0] bytes written, [1] bytes read (both wrap at 2^32), [2] closed by the writer (1), or one end of file
+// for the reader to take (2: a terminal's ^D, the SDK's PipeWriter.eof), [3] the reader gone (PipeReader.close); the
+// data after 16 bytes.
 // The data capacity is a power of two, so a position is (count & (capacity - 1)) across the wrap.
 const HDR = 16;
 // The realm's timer, taken when the module loads (in a host node Worker, before node replaces the global).
@@ -104,8 +105,9 @@ export class PipeReader {
         Atomics.notify(this.i, 1);
         return k;
       }
-      // Closed: EOF unless the writer's last bytes came in after the look above (it writes before it closes).
-      if (this.closed()) { if (this.available() > 0) continue; return 0; }
+      // Closed: EOF unless the writer's last bytes came in after the look above (it writes before it closes). One end of
+      // file (2) is taken: the next read waits again.
+      if (this.closed()) { if (this.available() > 0) continue; Atomics.compareExchange(this.i, 2, 2, 0); return 0; }
       if (nonblock) return -1;
       if (this.onLongWait) { for (let s = 5; !this.wait(5000); s += 5) this.onLongWait(s); } else this.wait(Infinity);
     }
