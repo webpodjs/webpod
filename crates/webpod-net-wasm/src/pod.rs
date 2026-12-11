@@ -503,6 +503,12 @@ impl NetPod {
             .map_err(|e| JsValue::from_str(&e))
     }
 
+    /// A guest joins the link after a `start` without one ([`NetStack::set_guest`]): the net
+    /// Worker's attach.
+    pub fn set_guest(&mut self, on: bool) {
+        self.stack.set_guest(on);
+    }
+
     /// A host connection into the guest: the gateway dials `port` on the guest's address (the
     /// agent's HostConnect listener).
     pub fn host_connect_guest(&mut self, port: u16) -> f64 {

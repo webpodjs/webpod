@@ -166,6 +166,9 @@ describe("dev server", () => {
     assert.deepEqual(images.node.guestPath, { "/usr/local/bin": ["node", "npm"], "/usr/bin": ["awk"] });
     assert.equal(images.base.guestPath, undefined);
     assert.match(js, /image\?\.guestPath \? \{ guestPath: image\.guestPath \}/);
+    // guest "on-demand": the image's FS Worker init opens its volumes at the attach, the boots say so
+    assert.match(js, /onDemand \? \{ volumes: "later" \} : \{\}/);
+    assert.equal((js.match(/\.\.\.\(onDemand \? \{ guest: "on-demand" \} : \{\}\)/g) ?? []).length, 2);
     assert.deepEqual(await (await fetch(url + A + "images/node/boot/boot.json")).json(), { kind: "boot" });
   });
 });
