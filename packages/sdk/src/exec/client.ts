@@ -10,7 +10,7 @@ import type { PodSnapshots } from "../host/backend.js";
 import type { PodStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
-import { EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
+import { ATTACH_GUEST, EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
 import type { HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "../host-exec/events.js";
 import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
@@ -367,6 +367,9 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   const url = options.executionOrigin;
   const { spec, callbacks } = splitBootOptions(options, new URL(url, location.href).origin);
   const frame = await attachFrame(url);
+  if (options.guest === "on-demand" && !frame.features.has(ATTACH_GUEST)) {
+    throw new WebPodError("UNSUPPORTED", `guest "on-demand": the execution origin ${url} is of an SDK before 0.6, which cannot attach a guest later`);
+  }
   if (options.waitFor === "workspace" && !frame.features.has(WORKSPACE_FIRST)) {
     throw new WebPodError("UNSUPPORTED", `waitFor "workspace": the execution origin ${url} is of an SDK before 0.5, which boots to "host" at the earliest`);
   }
@@ -473,23 +476,55 @@ function remoteBackend(
   // What the guest brings: in the reply, or with the guest event (waitFor "host").
   const info: GuestInfo = { agent: reply.agent, bootedFrom: reply.bootedFrom, timeline: reply.timeline, host: reply.host };
   let guestState = reply.guestState ?? "ready";
+  // An on-demand pod's (its config's guest): no guest until its attach, which the frame's guest event then settles.
+  const onDemand = reply.config.guest === "on-demand";
+  const stateListeners = new Set<(s: "booting" | "ready" | "failed" | "none") => void>();
+  const setState = (s: "booting" | "ready" | "failed" | "none") => {
+    guestState = s;
+    for (const l of [...stateListeners]) l(s);
+  };
   let settleGuest!: (e?: Error) => void;
-  const guest = new Promise<void>((resolve, reject) => (settleGuest = (e) => (e ? reject(e) : resolve())));
-  guest.catch(() => {});
+  const nextGuest = () => {
+    const p = new Promise<void>((resolve, reject) => (settleGuest = (e) => (e ? reject(e) : resolve())));
+    p.catch(() => {});
+    return p;
+  };
+  let guest = nextGuest();
   if (guestState === "ready") settleGuest();
-  else if (guestState === "none") settleGuest(new WebPodError("UNSUPPORTED", "this pod has no guest"));
+  else if (guestState === "none" && !onDemand) settleGuest(new WebPodError("UNSUPPORTED", "this pod has no guest"));
   else if (guestState === "failed") settleGuest(new WebPodError("ENGINE_UNAVAILABLE", "the guest did not come up"));
   link.guest = (e) => {
     if (guestState !== "booting") return;
     if (e.timeline) info.timeline = e.timeline;
     if (e.state === "ready") {
       Object.assign(info, { agent: e.agent ?? null, bootedFrom: e.bootedFrom ?? null, host: e.host ?? null });
-      guestState = "ready";
+      setState("ready");
       settleGuest();
     } else {
-      guestState = "failed";
+      setState("failed");
       settleGuest(e.error ? fromWireError(e.error) : new WebPodError("ENGINE_UNAVAILABLE", "the guest did not come up"));
     }
+  };
+  let attaching: Promise<void> | null = null;
+  const attachGuest = (): Promise<void> => {
+    if (guestState === "ready") return Promise.resolve();
+    if (attaching) return attaching;
+    if (guestState === "failed") guest = nextGuest();
+    setState("booting");
+    const g = guest;
+    attaching = frame.rpc
+      .call("attachGuest", [key])
+      .then(() => g, (e) => {
+        // (the frame's guest event came first, unless the call itself failed)
+        if (guestState === "booting") {
+          setState("failed");
+          settleGuest(e as Error);
+        }
+        return g;
+      })
+      .finally(() => (attaching = null));
+    attaching.catch(() => {});
+    return attaching;
   };
   // The host stage (waitFor "workspace"): done in the reply, or with the host event.
   let settleHost!: (e?: Error) => void;
@@ -604,7 +639,14 @@ function remoteBackend(
     get guestState() {
       return guestState;
     },
-    guest,
+    get guest() {
+      return guest;
+    },
+    onGuestState(listener) {
+      stateListeners.add(listener);
+      return () => stateListeners.delete(listener);
+    },
+    ...(onDemand ? { attachGuest } : {}),
     hostStage,
     exited,
     fs,
