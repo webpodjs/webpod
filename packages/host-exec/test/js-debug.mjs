@@ -27,7 +27,7 @@ if (!existsSync(join(cache, "js-debug/src/dapDebugServer.js"))) {
 const project = mkdtempSync(join(tmpdir(), "host-exec-js-debug-"));
 try {
   cpSync(join(cache, "js-debug"), join(project, "js-debug"), { recursive: true, filter: (p) => !p.endsWith(".node") });
-  for (const f of ["dap-client.js", "app.js", "lib.js"]) cpSync(join(here, "js-debug", f), join(project, f));
+  for (const f of ["dap-client.js", "app.js", "lib.js", "child.js"]) cpSync(join(here, "js-debug", f), join(project, f));
   const cmds = join(project, "..", "host-exec-js-debug-cmds.json");
   writeFileSync(cmds, JSON.stringify([{ name: "js-debug launch", args: ["dap-client.js"], env: { DAP_TIMINGS: "1", DAP_TIMEOUT: "60000" }, timeoutMs: 90000 }]));
   execFileSync(process.execPath, [join(here, "run.mjs"), "--project", project, cmds], { stdio: "inherit" });
