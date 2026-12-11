@@ -2,7 +2,7 @@
 export { DEFAULT_EXECUTION_ORIGIN, Pod } from "./pod.js";
 export type { PodNet } from "./pod.js";
 export type { PodReleased } from "./bfcache.js";
-export type { DeleteStorageOptions, ListStorageOptions, PodStorageInfo } from "./storage.js";
+export type { DeleteSharedStorageOptions, DeleteStorageOptions, ListSharedStorageOptions, ListStorageOptions, PodStorageInfo, SharedStorageInfo, SharedToolInfo } from "./storage.js";
 export type { PodSocket } from "./net/client.js";
 export type { ExposeOptions } from "./net/preview.js";
 export { DEFAULT_PREVIEW_RELAY } from "./net/preview.js";

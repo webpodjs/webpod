@@ -227,3 +227,124 @@ export async function listLocalStorage(options: Omit<ListStorageOptions, "execut
   }
   return out;
 }
+
+/** The origin's store of wpm's tool packages, kept once for every pod (docs/design/tool-store.md; the FS Worker's src/tools.js). */
+const TOOLS_DIR = "webpod-tools";
+/** Held shared by each FS Worker that served a tool package, while it lives: the package is in use. */
+const TOOLS_USE_LOCK = "webpod:tools:use:";
+const TOOL_KEY = /^[0-9a-f]{128}$/;
+
+export interface ListSharedStorageOptions {
+  /** As `DeleteStorageOptions.executionOrigin`. */
+  executionOrigin?: string | false;
+  /** Adds `imageChunks` and `snapshotChunks`: the bytes of the origin's image and snapshot caches (reads each file's metadata). */
+  sizes?: boolean;
+}
+
+/** A tool package in the origin's store. */
+export interface SharedToolInfo {
+  name: string;
+  version: string;
+  /** Its tarball's sha512 (`sha512-<base64>`), which names it in the store. */
+  integrity: string;
+  /** What its files hold. */
+  bytes: number;
+  /** When a pod last used it (ms since the epoch). */
+  lastUsed: number;
+  /** An FS Worker of the origin has used it while it lives: `deleteSharedStorage` leaves it. */
+  inUse: boolean;
+}
+
+/** What the pods of an origin share there: its tool packages, and with `sizes` its image and snapshot caches' bytes. */
+export interface SharedStorageInfo {
+  tools: SharedToolInfo[];
+  imageChunks?: number;
+  snapshotChunks?: number;
+}
+
+export interface DeleteSharedStorageOptions {
+  /** As `DeleteStorageOptions.executionOrigin`. */
+  executionOrigin?: string | false;
+  /** The tool packages to delete: `true` for all of them, else their integrities. */
+  tools: true | string[];
+}
+
+/** A tool package's entry: its index (.store.json) and last use (.used), or null when it is not complete. */
+async function toolEntry(d: FileSystemDirectoryHandle): Promise<{ name: string; version: string; integrity: string; bytes: number; used: number } | null> {
+  const text = async (name: string) => {
+    try {
+      return await (await (await d.getFileHandle(name)).getFile()).text();
+    } catch {
+      return null;
+    }
+  };
+  let index: { format?: unknown; name?: unknown; version?: unknown; integrity?: unknown; bytes?: unknown; published?: unknown } | null = null;
+  try {
+    index = JSON.parse((await text(".store.json")) ?? "null");
+  } catch {}
+  if (!index || index.format !== 1 || typeof index.integrity !== "string") return null;
+  const used = Number(await text(".used")) || Number(index.published) || 0;
+  return { name: String(index.name), version: String(index.version), integrity: index.integrity, bytes: Number(index.bytes) || 0, used };
+}
+
+/** What the pods of this origin share in its storage (Pod.listSharedStorage without an execution origin). */
+export async function listLocalSharedStorage(options: Omit<ListSharedStorageOptions, "executionOrigin"> = {}): Promise<SharedStorageInfo> {
+  const root = await opfsRoot();
+  const out: SharedStorageInfo = { tools: [] };
+  if (!root) return out;
+  const inUse = await lockNamesInUse();
+  const tools = await dir(root, TOOLS_DIR);
+  for await (const entry of tools ? (tools as unknown as { values(): AsyncIterable<FileSystemHandle> }).values() : []) {
+    if (entry.kind !== "directory" || !TOOL_KEY.test(entry.name)) continue;
+    const e = await toolEntry(entry as FileSystemDirectoryHandle);
+    if (e) out.tools.push({ name: e.name, version: e.version, integrity: e.integrity, bytes: e.bytes, lastUsed: e.used, inUse: inUse.has(TOOLS_USE_LOCK + entry.name) });
+  }
+  out.tools.sort((a, b) => (a.name + "@" + a.version < b.name + "@" + b.version ? -1 : 1));
+  if (options.sizes) {
+    const bytesOf = async (name: string) => {
+      const d = await dir(root, name);
+      return d ? treeBytes(d) : 0;
+    };
+    out.imageChunks = await bytesOf("webpod-chunks");
+    out.snapshotChunks = await bytesOf("webpod-snapshot-chunks");
+  }
+  return out;
+}
+
+/**
+ * Deletes tool packages from this origin's store (Pod.deleteSharedStorage without an execution origin): those no FS
+ * Worker uses, each under its use lock; the others are left, and said. A pod whose package went downloads it again
+ * the next time it runs one of its commands.
+ */
+export async function deleteLocalSharedStorage(options: Omit<DeleteSharedStorageOptions, "executionOrigin">): Promise<{ removed: string[]; inUse: string[] }> {
+  const which = options?.tools;
+  if (which !== true && !(Array.isArray(which) && which.every((i) => typeof i === "string"))) throw new WebPodError("EINVAL", "deleteSharedStorage: tools is true or a list of integrities");
+  const locks = globalThis.navigator?.locks;
+  if (!locks) throw new WebPodError("UNSUPPORTED", "deleting the origin's tool packages needs Web Locks (navigator.locks)");
+  const out = { removed: [] as string[], inUse: [] as string[] };
+  const root = await opfsRoot();
+  const tools = root && (await dir(root, TOOLS_DIR));
+  if (!tools) return out;
+  const names: string[] = [];
+  for await (const entry of (tools as unknown as { values(): AsyncIterable<FileSystemHandle> }).values()) if (entry.kind === "directory" && TOOL_KEY.test(entry.name)) names.push(entry.name);
+  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("webpod:tools") : null;
+  try {
+    for (const key of names) {
+      const e = await toolEntry(await tools.getDirectoryHandle(key));
+      if (!e || (which !== true && !which.includes(e.integrity))) continue;
+      const gone = await locks.request(TOOLS_USE_LOCK + key, { ifAvailable: true }, async (lock) => {
+        if (!lock) return false;
+        await remove(tools, key);
+        return true;
+      });
+      if (gone) {
+        out.removed.push(e.integrity);
+        channel?.postMessage({ type: "removed", key });
+      } else out.inUse.push(e.integrity);
+    }
+  } finally {
+    channel?.close();
+  }
+  return out;
+}
+

@@ -7,7 +7,7 @@ import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, Di
 import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
 import type { PodSnapshots } from "../host/backend.js";
-import type { PodStorageInfo } from "../storage.js";
+import type { PodStorageInfo, SharedStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
@@ -419,6 +419,16 @@ async function frameCall<T>(url: string, op: string, args: unknown[], transfer: 
 /** Pod.listStorage of the pods that ran in execution origin `url`. */
 export function listRemoteStorage(url: string, options: { sizes?: boolean }): Promise<PodStorageInfo[]> {
   return frameCall(url, "storage.list", [{ sizes: options.sizes === true }]);
+}
+
+/** Pod.listSharedStorage of execution origin `url`. */
+export function listRemoteSharedStorage(url: string, options: { sizes?: boolean }): Promise<SharedStorageInfo> {
+  return frameCall(url, "storage.listShared", [{ sizes: options.sizes === true }]);
+}
+
+/** Pod.deleteSharedStorage of execution origin `url`: the frame deletes them (its storage partition). */
+export function deleteRemoteSharedStorage(url: string, options: { tools: true | string[] }): Promise<{ removed: string[]; inUse: string[] }> {
+  return frameCall(url, "storage.deleteShared", [{ tools: options.tools }]);
 }
 
 /** Pod.deleteStorage of a pod that ran in execution origin `url`: the frame deletes it (its storage partition). */

@@ -139,7 +139,7 @@ const pod = await bootPod({
 
 | 路径 | |
 |---|---|
-| `$HOME/.webpod/pkgs/<name>@<version>/` | 已安装的包 |
+| `$HOME/.webpod/pkgs/<name>@<version>/` | 已安装的包（有源的工具存储时，见下文：指向其中条目的链接） |
 | `$HOME/.webpod/pkgs/<name>@<version>/.wpm-files.json` | 它安装时的文件，每个文件的大小和 sha512（见上文“wpm”） |
 | `$HOME/.webpod/bin/<command>` | 其命令的启动器 |
 | `$HOME/.webpod/bin-low/<command>` | 排在镜像程序之后的命令（coreutils 的）的启动器 |
@@ -148,7 +148,8 @@ const pod = await bootPod({
 - `node` 与 `node-fast` 镜像中的 `PATH`，也是宿主进程的默认值：`/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low`。安装后的 `git` 或 `sqlite3` 会优先于镜像自带的运行；coreutils 的 `ls` 或 `sort` 则不会，运行的是镜像（busybox）的，除非用 `--shadow` 安装 coreutils。
 - 登录 shell（`sh -l`：webpod.top 的终端，`<PodTerminal command="sh" args={["-l"]} />`）会读取 `/etc/profile`，它会重设 `PATH`；镜像的 `/etc/profile.d/webpod.sh` 会把这两个目录按上述方式放回去。在 0.3.0 上，这样的 shell 两个目录都没有，也没有 `HOME`：请在其中执行 `export HOME=/root PATH="/root/.webpod/bin:$PATH:/root/.webpod/bin-low"`，或者对应用的终端使用 `<PodTerminal command="sh" env={{ HOME: "/root" }} />`（不是登录 shell：使用镜像的 `PATH`）。
 - `WPM_HOME` 可替代 `$HOME/.webpod`。
-- 使用 `node-fast` 与 `hostExec` 时，`$HOME` 是每个 Pod 各自保存在 OPFS 中的宿主共享目录：容器与宿主进程看到相同的工具，它们随 Pod 跨页面刷新保留，每个 Pod 各自下载自己的工具。同一个 Pod 不带 `hostExec` 启动时，拥有另一个 `/root`（其数据盘上的），工具也不同。
+- 使用 `node-fast` 与 `hostExec` 时，`$HOME` 是每个 Pod 各自保存在 OPFS 中的宿主共享目录：容器与宿主进程看到相同的工具，它们随 Pod 跨页面刷新保留。同一个 Pod 不带 `hostExec` 启动时，拥有另一个 `/root`（其数据盘上的），工具也不同。
+- **源的工具存储**（0.6 的 `node-fast` 起，以及纯宿主 pod）：一个包在源中只保存一份，供所有 pod 使用，位于 `/run/webpod/tools/<hex>/`（其 tarball 的 sha512 的十六进制），pod 的 `$HOME/.webpod/pkgs/<name>@<version>` 是指向那里的链接。第一个 pod 下载它；之后的 pod 安装同一版本时只为校验而再次下载（存储不保存 tarball），它们的 `$HOME` 里没有它的任何文件。存储只收不需要 wpm 额外处理的包（自带 webpod manifest、没有依赖：webpod-tools 的包都是）；其他包，以及没有该存储的镜像上的 pod，仍像以前一样装进 `$HOME/.webpod/pkgs/`。源的存储快满时，存储会按最近最少使用的顺序交还没有标签页在用的包，包被交还的 pod 会在下次运行时重新安装它（没有网络时以 69 退出）。`wpm remove` 删除链接，不删存储中的副本。`Pod.listSharedStorage` 列出存储中的包，`Pod.deleteSharedStorage` 删除它们（[用户指南](guide.zh-CN.md)“列出与删除 pod”）；`Pod.deleteStorage` 不删它们。`cache: false` 的临时 pod 没有存储。设计：[design/tool-store.md](design/tool-store.md)。
 - 删除 `$HOME/.webpod` 即删除全部工具。
 
 ## 在应用中：pod.tools
