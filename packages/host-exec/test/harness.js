@@ -203,6 +203,18 @@ let chain = Promise.resolve(), nextClient = 0;
     const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
     const ctl = newCtl();
     if (!spec.thread) { kids.set(spec.pid, w); parents.set(spec.pid, spec.ppid); }
+    // Its stop and continuation (SIGSTOP, SIGTSTP...; SIGCONT), on its stop word, as the SDK's controller has them: its
+    // parent told (child-stop, child-cont).
+    w.pause = new Int32Array(new SharedArrayBuffer(4));
+    w.stopCont = (signum) => {
+      const parent = kids.get(parents.get(spec.pid));
+      if (signum === 18) { if (Atomics.load(w.pause, 0) === 1) { Atomics.store(w.pause, 0, 0); Atomics.notify(w.pause, 0); parent?.postMessage({ type: "child-cont", pid: spec.pid }); } if (w.handled?.has(18)) w.postMessage({ type: "signal", signal: 18 }); return; }
+      if (signum !== 19 && w.handled?.has(signum)) return void w.postMessage({ type: "signal", signal: signum });
+      if (Atomics.load(w.pause, 0) === 1) return;
+      Atomics.store(w.pause, 0, 1);
+      w.postMessage({ type: "stop" });
+      parent?.postMessage({ type: "child-stop", pid: spec.pid, signal: ["SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU"][signum - 19] });
+    };
     w.onmessage = ({ data: m }) => {
       // (the signals it has handlers for: another process's kill-pid reaches them, as the SDK's controller has it)
       if (m.type === "signals") w.handled = new Set(m.signals);
@@ -210,6 +222,7 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
       else if (m.type === "spawn") spawn({ ...m, parentWant: w.stdinWant, ttyUp: w.ttyUp }, m.port);
       else if (m.type === "spawnSync") spawnSync({ ...m, parentWant: w.stdinWant, ttyUp: w.ttyUp }, ctl);
+      else if (m.type === "kill" && /^SIG(CONT|STOP|TSTP|TTIN|TTOU)$/.test(m.signal ?? "")) kids.get(m.pid)?.stopCont({ SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22 }[m.signal]);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
       // A detached child's end (as the SDK's controller has it): its Worker goes with it once its parent is gone.
       else if (m.type === "detached-exit") { w.detachedExit = true; if (parents.get(spec.pid) === 1) { stop(w); kids.delete(spec.pid); parents.delete(spec.pid); } }
@@ -219,7 +232,8 @@ let chain = Promise.resolve(), nextClient = 0;
       // none (no guest here).
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
-        if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
+        if (k && m.signal && m.signum >= 18 && m.signum <= 22) k.stopCont(m.signum);
+        else if (k && m.signal && k.handled?.has(m.signum)) k.postMessage({ type: "signal", signal: m.signum });
         // (node ignores SIGPIPE: a node process without a handler for it goes on)
         else if (k && m.signal && m.signum === 13 && k.spec?.runner !== "wasi") {}
         // (a spawnSync's child: its end the spawnSync's result, its parent blocked in it)
@@ -330,7 +344,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, proc: true, boot: hostBoot, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), ...(addedTrees.length && !topLevel ? { trees: [...addedTrees] } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...(addedTrees.length && topLevel ? { trees: [...addedTrees] } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.thread ? {} : { stopWord: w.pause.buffer }), ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...(addedTrees.length && topLevel ? { trees: [...addedTrees] } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).

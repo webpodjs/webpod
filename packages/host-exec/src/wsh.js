@@ -1089,8 +1089,8 @@ function wshMain() {
     let status;
     if (p.bang) sh.noErrexit++;
     try {
-      if (p.cmds.length === 1) status = await runCommand(sh, p.cmds[0]);
-      else status = await pipeline(sh, p.cmds);
+      const run = () => (p.cmds.length === 1 ? runCommand(sh, p.cmds[0]) : pipeline(sh, p.cmds));
+      status = jobControl(sh) && !sh.job ? await foreground(sh, run) : await run();
     } finally { if (p.bang) sh.noErrexit--; }
     if (p.bang) status = status === 0 ? 1 : 0;
     sh.status = status;
@@ -1312,12 +1312,18 @@ function wshMain() {
         void msg(sh, argv[0] + ": " + (nf ? "not found" : errText(e))).then(() => resolve(nf ? 127 : 126));
       };
       if (!argv[0]) return fail(Object.assign(new Error(""), { code: "ENOENT" }));
-      try { child = cp.spawn(argv[0], argv.slice(1), { cwd: sh.cwd, env, stdio, argv0: argv[0], ...(opts.detached ? { detached: true } : {}) }); }
+      // (a job's: in its process group, the first of them its leader, the terminal's foreground while the job is)
+      const job = sh.job;
+      try { child = cp.spawn(argv[0], argv.slice(1), { cwd: sh.cwd, env, stdio, argv0: argv[0], ...(opts.detached ? { detached: true } : {}), ...(job ? { [PGROUP]: job.pgid ?? 0 } : {}) }); }
       catch (e) { return fail(e); }
       let failed = false;
       child.on("error", (e) => { if (child.pid === undefined && !failed) { failed = true; fail(e); } });
       if (child.pid === undefined) return;
       sh.lastChild = child;
+      if (job) {
+        if (job.pgid === null) { job.pgid = child.pid; if (job.fg) hostApi().tty.setForeground(job.pgid); }
+        watch(job, child);
+      }
       opts.started?.(child);
       if (io[0]?.r) {
         // (what this side has of its input: the reader's buffer, then the rest of the link)
@@ -1340,6 +1346,8 @@ function wshMain() {
       child.on("close", (code, sig) => {
         if (sig) {
           const n = SIGNALS[sig] ?? 0;
+          // (^C of a job: the shell's own group did not get it)
+          if (sig === "SIGINT" && job?.fg) interrupted = true;
           if (sig !== "SIGINT" && sig !== "SIGPIPE" && !opts.quiet) void complain(sh, SIGTEXT[sig] ?? sig);
           resolve(128 + n);
         } else resolve(code ?? 0);
@@ -1349,13 +1357,50 @@ function wshMain() {
   const SIGTEXT = { SIGHUP: "Hangup", SIGQUIT: "Quit", SIGILL: "Illegal instruction", SIGABRT: "Aborted", SIGFPE: "Floating point exception", SIGKILL: "Killed", SIGSEGV: "Segmentation fault", SIGTERM: "Terminated", SIGUSR1: "User defined signal 1", SIGUSR2: "User defined signal 2", SIGALRM: "Alarm clock", SIGBUS: "Bus error" };
 
   // ---------------------------------------------------------------- jobs
+  // Job control (an interactive shell on a host terminal: docs/design/host-terminal.md, 3.5): each foreground pipeline
+  // a job, its programs in a process group of its own, the terminal's foreground while it runs; ^Z stops it (its
+  // programs' SIGTSTP) and the shell goes on with 128 + the signal, the job Stopped in the table, for fg and bg.
+  const PGROUP = Symbol.for("webpod.pgroup");
+  const jobControl = (sh) => sh.interactive && !sh.sub && !!hostApi()?.tty && !!process.stdin.isTTY;
+  const setForeground = (pgid) => { try { hostApi()?.tty?.setForeground(pgid); } catch {} };
+  // A child of the job: its stop and continuation (the host's handle's, which node has not)
+  function watch(job, child) {
+    const h = child._handle;
+    if (!h) return;
+    h.onwebpodstop = (sig) => {
+      job.stopped = true;
+      if (!job.fg) return;
+      job.fg = false;
+      const jobs = (job.sh.jobs ??= { next: 1, list: new Map() });
+      if (job.id === null) { job.id = jobs.next++; jobs.list.set(job.id, job); }
+      process.stderr.write("\n[" + job.id + "]+  Stopped  " + job.text + "\n");
+      job.wake?.(128 + (SIGNALS[sig] ?? 20));
+    };
+    h.onwebpodcont = () => { job.stopped = false; };
+  }
+  /** Runs a foreground pipeline as a job: its status, or 128 + the signal that stopped it. */
+  async function foreground(sh, run) {
+    const job = { id: null, sh, text: sh.lineText ?? "", pgid: null, fg: true, stopped: false, done: false, status: 0, pid: null, child: null, wake: null };
+    sh.job = job;
+    try {
+      job.promise = run().then((s) => { job.done = true; job.status = s; return s; });
+      // (a stopped job's error comes in fg's wait, if at all)
+      job.promise.catch(() => {});
+      return await waitJob(job);
+    } finally { if (sh.job === job) sh.job = null; }
+  }
+  /** Until the job ends or stops; the shell has the terminal again then. */
+  async function waitJob(job) {
+    try { return await new Promise((resolve, reject) => { job.wake = resolve; job.promise.then(resolve, reject); }); }
+    finally { job.wake = null; if (job.pgid !== null) setForeground(0); }
+  }
   function background(sh, node) {
     const jobs = (sh.jobs ??= { next: 1, list: new Map() });
     const id = jobs.next++;
     const st = sh.clone();
     // (its input: none, as a non-interactive shell's background command; ash: /dev/null)
     if (!sh.interactive && st.fds.get(0)?.os === 0) st.fds.set(0, undefined);
-    const job = { id, text: showNode(node), done: false, status: 0, pid: null, child: null };
+    const job = { id, sh, text: sh.lineText ?? showNode(node), done: false, status: 0, pid: null, child: null, pgid: null, fg: false, stopped: false, wake: null };
     const single = node.rest.length === 0 && node.first.cmds.length === 1 && node.first.cmds[0].k === "simple" && !node.first.bang;
     job.promise = (async () => {
       try {
@@ -1366,7 +1411,7 @@ function wshMain() {
             const assigns = [];
             for (const [k, w] of c.assigns) assigns.push([k, await expandOne(st, w, { assign: true })]);
             const done = await redirect(st, c.redirs);
-            try { return await external(st, words, assigns, { detached: true, started: (ch) => { job.pid = ch.pid; job.child = ch; } }); } finally { done(); }
+            try { return await external(st, words, assigns, { detached: true, started: (ch) => { job.pid = ch.pid; job.child = ch; if (jobControl(sh)) { job.pgid = ch.pid; watch(job, ch); } } }); } finally { done(); }
           }
         }
         return await runAndOr(st, node);
@@ -1831,7 +1876,7 @@ function wshMain() {
   B("jobs", async (sh, a) => {
     const jobs = sh.jobs?.list ?? new Map();
     let out = "";
-    for (const j of jobs.values()) out += "[" + j.id + "]  " + (j.done ? "Done" + (j.status ? "(" + j.status + ")" : "") : "Running") + "  " + (a.includes("-l") || a.includes("-p") ? j.pid + " " : "") + j.text + "\n";
+    for (const j of jobs.values()) out += "[" + j.id + "]  " + (j.done ? "Done" + (j.status ? "(" + j.status + ")" : "") : j.stopped ? "Stopped" : "Running") + "  " + (a.includes("-l") || a.includes("-p") ? j.pid + " " : "") + j.text + "\n";
     await say(sh, out);
     for (const [k, j] of jobs) if (j.done) jobs.delete(k);
     return 0;
@@ -1840,11 +1885,26 @@ function wshMain() {
     const j = jobOf(sh, a[1] ?? "%%");
     if (!j) { await msg(sh, "fg: no such job"); return 1; }
     await say(sh, j.text + "\n");
+    // (with job control: the terminal's foreground, continued if it was stopped; until it ends or stops again)
+    if (jobControl(sh) && j.pgid !== null && !j.done) {
+      j.fg = true;
+      setForeground(j.pgid);
+      if (j.stopped) { j.stopped = false; try { process.kill(-j.pgid, "SIGCONT"); } catch {} }
+      const s = await waitJob(j);
+      if (j.done) sh.jobs.list.delete(j.id);
+      return s;
+    }
     const s = await j.promise;
     sh.jobs.list.delete(j.id);
     return s;
   });
-  B("bg", async (sh) => { await msg(sh, "bg: jobs do not stop on the host: they are running"); return 0; });
+  B("bg", async (sh, a) => {
+    const j = jobOf(sh, a[1] ?? "%%");
+    if (!j) { await msg(sh, "bg: no such job"); return 1; }
+    if (j.stopped && j.pgid !== null) { j.stopped = false; try { process.kill(-j.pgid, "SIGCONT"); } catch {} }
+    await say(sh, "[" + j.id + "] " + j.text + " &\n");
+    return 0;
+  });
   B("kill", async (sh, a) => {
     let args = a.slice(1), sig = "SIGTERM";
     if (args[0] === "-l" || args[0] === "-L") {
@@ -1863,6 +1923,7 @@ function wshMain() {
       const j = x.startsWith("%") ? jobOf(sh, x) : null;
       try {
         if (j?.child) j.child.kill(sig);
+        else if (j?.pgid) process.kill(-j.pgid, sig || 0);
         else if (x.startsWith("%")) { await msg(sh, "kill: " + x + ": no such job"); status = 1; }
         // (the shell itself, with a trap for it: the trap now, as the signal would run it before the next command)
         else if (Number(x) === sh.pid && sig && sh.traps.has(String(sig).replace(/^SIG/, ""))) { const act = sh.traps.get(String(sig).replace(/^SIG/, "")); if (act) await BUILTINS.eval(sh, ["eval", act]); }
@@ -2363,6 +2424,7 @@ function wshMain() {
         try { process.stdin.setRawMode?.(false); } catch {}
         process.stdout.write(OSC("E;" + text.replace(/[\x00-\x1f;\\]/g, (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"))) + OSC("C"));
         interrupted = false;
+        sh.lineText = text;
         try { await runList(sh, ast); }
         catch (e) {
           if (e instanceof ShellExit) { rl.close(); return finish(sh, e.code); }

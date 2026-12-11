@@ -98,7 +98,13 @@ async function boot(m) {
   // Its stop (see the top), looked at in each wait (its slices shorter with one) and at each of the program's calls.
   const stopWord = m.stop ? new Int32Array(m.stop) : null, slice = (ms) => (stopWord ? Math.min(ms, 100) : ms);
   const stopped = () => !!stopWord && Atomics.load(stopWord, 0) !== 0;
-  const checkStop = () => { if (stopped()) throw new Stopped(); };
+  // Its pause (start's stopWord, a run's pause: SIGSTOP, SIGTSTP): [0] 1 while it is stopped, waited out at the same
+  // places, its stop looked at meanwhile.
+  let pauseWord = null;
+  const checkStop = () => {
+    if (stopped()) throw new Stopped();
+    while (pauseWord && Atomics.load(pauseWord, 0) === 1) { waitGC(pauseWord, 0, 1, 100); if (stopped()) throw new Stopped(); }
+  };
   // (wasm-stop.js's import: the stop, which the program's polled loops then end with a trap)
   const webpod = { poll: () => (stopped() ? 1 : 0) };
   // A message the controller answers in ctl while this process waits (worker.js's ctlCall): a reserve.
@@ -305,6 +311,7 @@ async function boot(m) {
   // clocks, random, its signals (its word: the main thread's has the process's), futexes, thread_*. ----
   const runThreaded = (r) => {
     Object.assign(proc, { pid: r.pid, ppid: r.ppid ?? 0, uid: r.uid ?? proc.uid, gid: r.gid ?? proc.gid, umask: r.umask ?? proc.umask });
+    pauseWord = r.pause ? new Int32Array(r.pause) : null;
     for (let i = 0; i < 3; i++) proc.tty[i] = !!r.tty?.[i];
     const memory = r.memory, tid = r.tid, main = tid === WASIX_TID, word = new Int32Array(r.word), chan = new Int32Array(r.chan);
     // (the process's monotonic clock: the process side's performance.now())
@@ -407,6 +414,7 @@ async function boot(m) {
   // Worker's mounts; its output, its end and what its owner should know go back on the port. ----
   const runThread = (r) => {
     Object.assign(proc, { pid: r.pid, ppid: r.ppid ?? 0, uid: r.uid ?? proc.uid, gid: r.gid ?? proc.gid, umask: r.umask ?? proc.umask });
+    pauseWord = r.pause ? new Int32Array(r.pause) : null;
     for (let i = 0; i < 3; i++) proc.tty[i] = !!r.tty?.[i];
     proc.stdin = r.stdin ? new PipeReader(r.stdin) : null;
     const word = new Int32Array(r.word);
@@ -523,6 +531,7 @@ async function boot(m) {
       return;
     }
     Object.assign(proc, { pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv ?? [], env: s.env ?? {}, cwd: s.cwd ?? "/", start: Date.now() });
+    pauseWord = s.stopWord ? new Int32Array(s.stopWord) : null;
     if (s.uid !== undefined) proc.uid = s.uid;
     if (s.gid !== undefined) proc.gid = s.gid;
     if (s.umask !== undefined) proc.umask = s.umask;
@@ -858,7 +867,7 @@ async function boot(m) {
         threadsMax = Math.max(threadsMax, threads.size);
         ch.port1.onmessage = ({ data: x }) => fromThread(t, x);
         hostPost({ type: "wasix-thread", tid, port: ch.port2 }, [ch.port2]);
-        ch.port1.postMessage({ type: "run", threaded: true, module: mod, memory, tid, startArg, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, chan, word, base: performance.timeOrigin, callback, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
+        ch.port1.postMessage({ type: "run", threaded: true, module: mod, memory, tid, startArg, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, chan, word, base: performance.timeOrigin, callback, ...(s.stopWord ? { pause: s.stopWord } : {}), ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
         return t;
       };
       // ---- the process's events: its owner's signals and pipes, its children's ends ----
@@ -934,7 +943,7 @@ async function boot(m) {
         else sink(x);
       };
       hostPost({ type: "wasix-thread", tid: WASIX_TID, port: ch.port2 }, [ch.port2]);
-      ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer, chan, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
+      ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer, chan, ...(s.stopWord ? { pause: s.stopWord } : {}), ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
     };
     let instance;
     try {
