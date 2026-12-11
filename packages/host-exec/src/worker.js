@@ -10,6 +10,8 @@
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
+//   <- inspector-open { address, port, uid, mailbox, uuid, target, version, channel } (as listen; src/inspector/process.js),
+//      inspector-close { req }
 //   <- proc-info { argv?, env?, cwd?, start? } (its /proc/<pid> for other processes), proc { op, pid? } (a read of /proc,
 //      blocks on ctl for the answer; with boot's proc, src/proc-vfs.js)
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)

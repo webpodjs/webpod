@@ -217,6 +217,7 @@ export function createAgent(host) {
 
   // --- remote objects: per session, by group
   const objects = new Map(); // objectId -> { v, session, group }
+  const consoleIds = [], CONSOLE_OBJECTS = 10000;
   const idOf = new Map(); // session -> WeakMap value -> objectId (one id per object and session)
   const remoteId = (v, ses, group) => {
     let m = idOf.get(ses.id);
@@ -225,6 +226,8 @@ export function createAgent(host) {
     if (key !== null && m.has(key)) { const id = m.get(key); const o = objects.get(id); if (o) { if (group && !o.group) o.group = group; return id; } }
     const id = JSON.stringify({ injectedScriptId: contextId, id: nextObj++ });
     objects.set(id, { v, session: ses.id, group });
+    // (the console's arguments: the latest ones kept, as V8 keeps a bounded console history)
+    if (group === "console" && consoleIds.push(id) > CONSOLE_OBJECTS) objects.delete(consoleIds.shift());
     if (key !== null) m.set(key, id);
     return id;
   };

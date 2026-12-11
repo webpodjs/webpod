@@ -137,6 +137,7 @@ Worker -> controller (`/proc`, `src/proc-vfs.js`; with boot's `proc`):
 Worker -> controller (servers, design §7.2):
 
 - `{ type: "listen", address, port, uid }` (tcp_wrap's listen; port 0: any): the process blocks until the controller writes `{ port, req }` or `{ error }` (a negative errno: EADDRINUSE, EACCES, ENOTSUP) into `ctl` as for spawnSync (u32 length and the JSON from byte 8, then 1 in Int32 [0]). The controller registers the port on the net Worker for the process's host socket and has the guest's agent hold it (docs/design/agent-protocol.md "Host listen"); connections then arrive on `net` as `{ type: "accept", id, port }` (packages/net-worker/README.md).
+- `{ type: "inspector-open", address, port, uid, mailbox, uuid, target, version, channel }` (the process opens its inspector: docs/design/host-inspector.md): blocks on `ctl` as `listen` does. The controller starts `dist/inspector-worker.js` (next to this Worker) with a host socket of its own on the net Worker, listens on the port for it as for `listen`, and gives it `{ type: "start", net, debuggee: channel, mailbox, uuid, address, port, req, target, version }` (`channel`, a MessagePort, transferred: the process's end of the io Worker's), answered `{ type: "started" }` before the controller answers the process. `{ type: "inspector-close", req }` ends it, and so does the process's end.
 - `{ type: "unlisten", req }`: the server closed.
 
 Worker <-> controller (unix sockets between the pod's host processes, `src/unix-socket.js`):

@@ -35,6 +35,7 @@ let onPoke = () => {};
 const listening = await new Promise((resolve, reject) => { io.once("message", (m) => (m.t === "listening" ? resolve(m) : reject(new Error(m.error)))); io.once("error", reject); });
 io.on("message", (m) => { if (m.t === "poke") onPoke(); });
 io.unref();
+process.debugPort = listening.port;
 process.stderr.write("Debugger listening on ws://127.0.0.1:" + listening.port + "/" + uuid + "\nFor help, see: https://nodejs.org/en/docs/inspector\n");
 
 const maps = new Map(); // url -> (line, column) of the instrumented code -> the source's
