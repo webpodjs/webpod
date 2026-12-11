@@ -22,6 +22,11 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.missing.stderr).toMatch(/nosuchprogram: not found/);
   expect(r.child).toBe('ENOENT');
   expect(r.git).toMatch(/^UNSUPPORTED: .*git needs the guest/);
+  expect(r.needs).toEqual([
+    { host: true, argv: ['nosuchprogram', '/workspace'], reason: 'not found on the host' },
+    { host: true, argv: ['git', 'status'], reason: 'not found on the host' },
+    { host: false, argv: ['git', 'status'], reason: 'not a host program' },
+  ]);
   expect(r.tool).toEqual({ runner: 'host', stdout: 'a|b c\n', code: 0 });
   expect(r.toolPwd).toBe('/tmp\n');
   expect(r.toolEnv).toBe('/workspace\n');
