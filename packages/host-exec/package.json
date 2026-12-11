@@ -35,6 +35,6 @@
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",
-    "@sqlite.org/sqlite-wasm": "3.54.1-build1"
+    "@webpodjs/sqlite-wasm": "3.54.1-wp.1"
   }
 }

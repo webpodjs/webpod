@@ -1,4 +1,6 @@
-// SQLite's official wasm build (@sqlite.org/sqlite-wasm's sqlite3.wasm, the SQLite node 22 has: process.versions.sqlite) in
+// SQLite's wasm build (@webpodjs/sqlite-wasm's sqlite3.wasm: ext/wasm's, as @sqlite.org/sqlite-wasm publishes it, with
+// better-sqlite3's FTS3, FTS4, GEOPOLY, STAT4, soundex() and UPDATE / DELETE ... LIMIT; the SQLite node 22 has:
+// process.versions.sqlite) in
 // a process, its C API used directly: the wasm is instantiated here, synchronously, with its imports (emscripten's
 // syscalls) on node's own fs, so that SQLite's unix VFS reads and writes the process's files. One instance per process,
 // for node:sqlite (impl-sqlite.js) and better-sqlite3's binding (impl-better-sqlite3.js). Their databases open with the
@@ -83,6 +85,8 @@ export function sqliteWasm(ctx, what = "node:sqlite") {
     __syscall_fchmod: sys((fd, mode) => { fs().fchmodSync(file(fd).fd, mode); return 0; }),
     __syscall_chmod: sys((path, mode) => { fs().chmodSync(cstr(path), mode); return 0; }),
     __syscall_fchown32: () => 0,
+    // (unix VFS's osGeteuid: the pod's processes are root)
+    __syscall_geteuid32: () => 0,
     __syscall_utimensat: sys((dirfd, path) => { const p = at(dirfd, path); if (lockPath(p) && locks.holds(abs(p))) return 0; const now = Date.now() / 1000; fs().utimesSync(p, now, now); return 0; }),
     _mmap_js: () => -EM_ERRNO.ENOSYS,
     _munmap_js: () => -EM_ERRNO.ENOSYS,

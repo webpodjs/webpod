@@ -17,7 +17,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-If you use `@webpodjs/vite-plugin`, these headers are added automatically during `vite dev` and `vite preview`. For production deployments (CDNs, reverse proxies, static hosting), see [docs/deploy.md](deploy.md).
+If you use `@webpodjs/vite-plugin`, these headers are added automatically during `vite dev` and `vite preview`. For production deployments (CDNs, reverse proxies, static hosting), see [docs/deploy.md](deploy.md). Without isolation `Pod.boot` rejects with code `NOT_ISOLATED`, saying what would isolate the page; an app embedded in another site's page that is not isolated can open itself in a window of its own with `openIsolated()` (Firefox and Safari: [docs/deploy.md](deploy.md), "Without cross-origin isolation").
 
 ### Supported Browsers
 

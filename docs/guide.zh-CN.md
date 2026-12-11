@@ -17,7 +17,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-使用 `@webpodjs/vite-plugin` 时，插件会在 `vite dev` 和 `vite preview` 阶段自动注入上述响应头。生产环境的 CDN、反向代理与静态托管配置请参阅 [docs/deploy.md](deploy.md)。
+使用 `@webpodjs/vite-plugin` 时，插件会在 `vite dev` 和 `vite preview` 阶段自动注入上述响应头。生产环境的 CDN、反向代理与静态托管配置请参阅 [docs/deploy.md](deploy.md)。没有隔离时，`Pod.boot` 以代码 `NOT_ISOLATED` reject，并说明怎样能让页面隔离；嵌入在未隔离的其他站点页面中的应用，可以用 `openIsolated()` 在独立窗口中打开自己（Firefox 和 Safari：[docs/deploy.zh-CN.md](deploy.zh-CN.md)“没有跨源隔离时”）。
 
 ### 浏览器兼容性
 

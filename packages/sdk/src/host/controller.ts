@@ -1,4 +1,5 @@
 import { WebPodError } from "../errors.js";
+import { notIsolated } from "../isolation.js";
 import { hiddenNote, progressTimeout, visibleTimeout } from "../timers.js";
 import { type ByteChannel, PumpChannels, type PumpWorker, type RingByteChannel, ringByteChannel } from "./channel.js";
 import { QmpClient } from "./qmp.js";
@@ -479,9 +480,7 @@ export class PodHost {
    * pod (`memoryBytes`, `tbSize`); a larger boot grows the engine's memory.
    */
   static async prepare(options: PrepareOptions): Promise<PreparedEngine> {
-    if (typeof SharedArrayBuffer !== "function") {
-      throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
-    }
+    if (typeof SharedArrayBuffer !== "function") throw notIsolated();
     const manifest = normalizeManifest(await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl));
     const base = new URL(options.manifestUrl, globalThis.location?.href);
     const assets = resolveAssets(manifest, base);
@@ -492,9 +491,7 @@ export class PodHost {
   }
 
   static async start(options: PodHostOptions): Promise<PodHost> {
-    if (typeof SharedArrayBuffer !== "function") {
-      throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
-    }
+    if (typeof SharedArrayBuffer !== "function") throw notIsolated();
     const t0 = options.timeline?.t0 ?? now();
     const timeline: BootEvent[] = options.timeline?.events ?? [];
     const mark = (event: string) => {
