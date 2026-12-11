@@ -46,6 +46,8 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -1251,6 +1253,33 @@ static int t_sock_child(void) {
   return 0;
 }
 
+/* A child whose stdin and stdout are a connected socket (inetd's way): child-cat sends back what came in. */
+static int t_sock_stdio(void) {
+  struct sockaddr_in a;
+  int l = bound(SOCK_STREAM, &a);
+  int c = socket(AF_INET, SOCK_STREAM, 0);
+  int k = connect(c, (struct sockaddr *)&a, sizeof a);
+  int s = accept(l, NULL, NULL);
+  SAY("connected %d accepted %d\n", k, s >= 0);
+  send_all(c, "through a socket\n", 17);
+  shutdown(c, SHUT_WR);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, s, 0);
+  posix_spawn_file_actions_adddup2(&fa, s, 1);
+  pid_t pid = child(&fa, NULL, NULL, "cat", (char *)0);
+  show_status("child", pid);
+  close(s);
+  char b[64];
+  size_t got = 0;
+  ssize_t n;
+  while (got < sizeof b - 1 && (n = recv(c, b + got, sizeof b - 1 - got, 0)) > 0) got += n;
+  SAY("back: %.*s", (int)got, b);
+  close(c);
+  close(l);
+  return 0;
+}
+
 /* 4 MiB to a child that sends it back as it reads it: both ways with backpressure, non-blocking with poll here */
 static int t_sock_bulk(void) {
   enum { TOTAL = 4 << 20 };
@@ -1997,6 +2026,30 @@ static void *t_pipe_sigpipe(void *a) {
   return NULL;
 }
 
+/* An eventfd's blocking read in one thread, woken by another's write (the process side's wait). */
+static void *t_event_writer(void *arg) {
+  struct timespec ts = {0, 50 * 1000 * 1000};
+  nanosleep(&ts, NULL);
+  eventfd_write(*(int *)arg, 7);
+  return NULL;
+}
+static int t_thread_eventfd(void) {
+  int e = eventfd(0, 0);
+  pthread_t t;
+  pthread_create(&t, NULL, t_event_writer, &e);
+  uint64_t v = 0;
+  int r = eventfd_read(e, &v);
+  pthread_join(t, NULL);
+  int ep = epoll_create1(0);
+  struct epoll_event ev = {.events = EPOLLIN, .data.fd = e}, got[1];
+  epoll_ctl(ep, EPOLL_CTL_ADD, e, &ev);
+  pthread_create(&t, NULL, t_event_writer, &e);
+  int n = epoll_wait(ep, got, 1, 5000);
+  pthread_join(t, NULL);
+  SAY("eventfd from a thread: read %d %llu, epoll_wait woken %d\n", r, (unsigned long long)v, n);
+  return 0;
+}
+
 static int t_thread_pipe(void) {
   int p[2];
   pipe(p);
@@ -2414,6 +2467,104 @@ static int t_thread_wait_timed(void) {
 }
 #endif
 
+/* epoll and eventfd (libwebpod-wasix's webpod-wasix-epoll.c on wasix-lite's epoll_* and fd_event): the interest list,
+ * level-triggered readiness, EPOLLONESHOT, a hang-up, a timeout, a closed fd gone from the list; an eventfd's counter,
+ * its semaphore mode, in epoll and poll. */
+static int t_epoll(void) {
+  int p[2];
+  pipe(p);
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  SAY("create %d cloexec %d\n", ep >= 0, (fcntl(ep, F_GETFD) & FD_CLOEXEC) != 0);
+  struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 0x1122334455667788ULL}, got[4];
+  SAY("add %d\n", epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev));
+  errno = 0;
+  int again = epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+  SAY("add again %d %d\n", again, errno == EEXIST);
+  SAY("empty %d\n", epoll_wait(ep, got, 4, 0));
+  write(p[1], "x", 1);
+  int n = epoll_wait(ep, got, 4, 1000);
+  SAY("readable %d in %d data %d\n", n, n == 1 && (got[0].events & EPOLLIN) != 0, n == 1 && got[0].data.u64 == 0x1122334455667788ULL);
+  SAY("still %d\n", epoll_wait(ep, got, 4, 0));
+  char c;
+  read(p[0], &c, 1);
+  SAY("drained %d\n", epoll_wait(ep, got, 4, 0));
+  struct epoll_event wev = {.events = EPOLLOUT, .data.fd = p[1]};
+  epoll_ctl(ep, EPOLL_CTL_ADD, p[1], &wev);
+  n = epoll_wait(ep, got, 4, 0);
+  SAY("writable %d out %d fd %d\n", n, n == 1 && (got[0].events & EPOLLOUT) != 0, n == 1 && got[0].data.fd == p[1]);
+  SAY("del %d\n", epoll_ctl(ep, EPOLL_CTL_DEL, p[1], NULL));
+  ev.events = EPOLLIN | EPOLLONESHOT;
+  SAY("mod %d\n", epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &ev));
+  write(p[1], "y", 1);
+  int once = epoll_wait(ep, got, 4, 0), then = epoll_wait(ep, got, 4, 0);
+  SAY("oneshot %d then %d\n", once, then);
+  ev.events = EPOLLIN;
+  epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &ev);
+  read(p[0], &c, 1);
+  close(p[1]);
+  n = epoll_wait(ep, got, 4, 1000);
+  SAY("hangup %d hup %d\n", n, n == 1 && (got[0].events & EPOLLHUP) != 0);
+  int q[2];
+  pipe(q);
+  int ep2 = epoll_create(1);
+  struct epoll_event e2 = {.events = EPOLLIN};
+  epoll_ctl(ep2, EPOLL_CTL_ADD, q[0], &e2);
+  struct timeval a, b;
+  gettimeofday(&a, NULL);
+  n = epoll_wait(ep2, got, 4, 50);
+  gettimeofday(&b, NULL);
+  long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_usec - a.tv_usec) / 1000;
+  SAY("timeout %d waited %d\n", n, ms >= 40);
+  close(q[0]);
+  SAY("closed %d\n", epoll_wait(ep2, got, 4, 0));
+  errno = 0;
+  int absent = epoll_ctl(ep2, EPOLL_CTL_DEL, q[1], NULL);
+  SAY("del absent %d %d\n", absent, errno == ENOENT);
+  errno = 0;
+  int bad = epoll_ctl(ep, 99, p[0], &ev);
+  SAY("bad op %d %d\n", bad, errno == EINVAL);
+  errno = 0;
+  int notep = epoll_wait(q[1], got, 4, 0);
+  SAY("not an epoll %d %d\n", notep, errno == EINVAL);
+  return 0;
+}
+
+static int t_eventfd(void) {
+  int e = eventfd(3, EFD_NONBLOCK);
+  uint64_t v = 0;
+  ssize_t r = read(e, &v, 8);
+  SAY("read %d %llu\n", (int)r, (unsigned long long)v);
+  errno = 0;
+  r = read(e, &v, 8);
+  SAY("empty %d %d\n", (int)r, errno == EAGAIN);
+  eventfd_write(e, 2);
+  eventfd_write(e, 5);
+  eventfd_read(e, &v);
+  SAY("summed %llu\n", (unsigned long long)v);
+  int s = eventfd(2, EFD_SEMAPHORE | EFD_NONBLOCK);
+  uint64_t s1 = 0, s2 = 0;
+  eventfd_read(s, &s1);
+  eventfd_read(s, &s2);
+  errno = 0;
+  int s3 = eventfd_read(s, &v);
+  SAY("semaphore %llu %llu then %d %d\n", (unsigned long long)s1, (unsigned long long)s2, s3, errno == EAGAIN);
+  int ep = epoll_create1(0);
+  struct epoll_event ev = {.events = EPOLLIN, .data.fd = e}, got[2];
+  epoll_ctl(ep, EPOLL_CTL_ADD, e, &ev);
+  int idle = epoll_wait(ep, got, 2, 0);
+  eventfd_write(e, 1);
+  int woken = epoll_wait(ep, got, 2, 0);
+  SAY("epoll idle %d woken %d fd %d\n", idle, woken, woken == 1 && got[0].data.fd == e);
+  struct pollfd pf = {.fd = e, .events = POLLIN | POLLOUT};
+  int pr = poll(&pf, 1, 0);
+  SAY("poll %d in %d out %d\n", pr, !!(pf.revents & POLLIN), !!(pf.revents & POLLOUT));
+  char small[4];
+  errno = 0;
+  r = read(e, small, sizeof small);
+  SAY("short read %d %d\n", (int)r, errno == EINVAL);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   static const struct { const char *name; int (*run)(void); } tests[] = {
     {"dup", t_dup}, {"dup2", t_dup2}, {"dup3", t_dup3}, {"fcntl", t_fcntl}, {"pipe", t_pipe}, {"pipe2", t_pipe2},
@@ -2426,8 +2577,8 @@ int main(int argc, char **argv) {
     {"kill-child", t_kill_child}, {"spawn-sigdisp", t_spawn_sigdisp}, {"system", t_system}, {"popen", t_popen},
     {"sock-tcp", t_sock_tcp}, {"sock-nonblock", t_sock_nonblock}, {"sock-refused", t_sock_refused}, {"sock-udp", t_sock_udp},
     {"sock-resolve", t_sock_resolve}, {"sock-opts", t_sock_opts}, {"sock-errors", t_sock_errors}, {"sock-child", t_sock_child},
-    {"sock-bulk", t_sock_bulk}, {"sock-unix", t_sock_unix}, {"sock-sigpipe", t_sock_sigpipe}, {"mode", t_mode},
-    {"mman", t_mman},
+    {"sock-bulk", t_sock_bulk}, {"sock-unix", t_sock_unix}, {"sock-sigpipe", t_sock_sigpipe}, {"sock-stdio", t_sock_stdio}, {"mode", t_mode},
+    {"mman", t_mman}, {"epoll", t_epoll}, {"eventfd", t_eventfd},
 #ifdef _REENTRANT
     {"thread-create", t_thread_create}, {"thread-mutex", t_thread_mutex}, {"thread-cond", t_thread_cond},
     {"thread-tls", t_thread_tls}, {"thread-sleep", t_thread_sleep}, {"thread-file", t_thread_file},
@@ -2436,7 +2587,7 @@ int main(int argc, char **argv) {
     {"thread-signal", t_thread_signal}, {"thread-kill", t_thread_kill}, {"thread-wait-signal", t_thread_wait_signal},
     {"thread-wait-term", t_thread_wait_term}, {"thread-wait-kill", t_thread_wait_kill}, {"thread-wait-timed", t_thread_wait_timed},
     {"thread-stdin-out", t_thread_stdin_out}, {"thread-stdin-main", t_thread_stdin_main},
-    {"thread-sock-shutdown", t_thread_sock_shutdown},
+    {"thread-sock-shutdown", t_thread_sock_shutdown}, {"thread-eventfd", t_thread_eventfd},
 #endif
   };
   setvbuf(stdout, NULL, _IOLBF, 0);

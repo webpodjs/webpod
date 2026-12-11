@@ -56,7 +56,7 @@ const WASIX_TID = 1, W_SEQ = 0, W_SIG = 1, W_OUT = 3, WORD_BYTES = 32;
 // the timer's); at most MAX_THREADS threads at once (wasi-threads' tid of a thread past them: EAGAIN in pthread_create).
 const CHAN_SLOTS = 8, MAX_THREADS = 64, E_AGAIN = 6, E_INTR = 27;
 const THREAD_P1 = new Set(["args_get", "args_sizes_get", "environ_get", "environ_sizes_get", "clock_res_get", "clock_time_get", "proc_exit", "proc_raise", "random_get", "sched_yield"]);
-const PROCESS_WASIX = new Set(["fd_dup", "fd_dup2", "fd_fdflags_get", "fd_fdflags_set", "fd_pipe", "tty_get", "tty_set", "getcwd", "chdir", "proc_spawn", "proc_spawn2", "proc_spawn3", "proc_join", "proc_parent", "proc_raise_interval", "resolve"]);
+const PROCESS_WASIX = new Set(["fd_dup", "fd_dup2", "fd_fdflags_get", "fd_fdflags_set", "fd_pipe", "fd_event", "epoll_create", "epoll_ctl", "epoll_wait", "tty_get", "tty_set", "getcwd", "chdir", "proc_spawn", "proc_spawn2", "proc_spawn3", "proc_join", "proc_parent", "proc_raise_interval", "resolve"]);
 /** The signals a WASIX program with a callback takes (its owner sends them): all but SIGKILL and SIGSTOP. */
 const CATCHABLE = Array.from({ length: 31 }, (_, i) => i + 1).filter((n) => n !== 9 && n !== 19);
 // Linux errnos (the 9P server's Rlerror) -> their names, for the errors of the VFS (wasi-preview1.js maps the names).
@@ -486,6 +486,7 @@ async function boot(m) {
       imports: sockets.imports,
     });
     Object.assign(hooks, wx.hooks, sockets.hooks);
+    hooks.kinds = { ...wx.hooks.kinds, ...sockets.hooks.kinds };
     setWaitHook(wx.hooks.interrupt);
     // (WEBPOD_HOST_STATS: its memory at its end and its profile, for the process side's stats trace)
     if (r.env?.WEBPOD_HOST_STATS) profileOn();
@@ -745,6 +746,8 @@ async function boot(m) {
         timers.set(sig, { repeat, h: repeat ? setInterval(() => raiseMain(sig), ms) : setTimeout(() => { timers.delete(sig); raiseMain(sig); }, ms) });
       };
       const wx = wasixLite(w.core, { pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, env, signals: Array.isArray(s.signals) ? s.signals : [], tty: () => ({ cols: s.size?.cols ?? 80, rows: s.size?.rows ?? 24 }), setRaw: (raw) => sink({ type: "tty", fd: 0, raw }), timer: setTimer, imports: socks.imports });
+      // (its epolls and eventfds: wasix-lite's, the sockets' wasix-sock's)
+      hooks.kinds = { ...wx.hooks.kinds, ...hooks.kinds };
       const gens = { ...w.core.gens, ...wx.gens, ...socks.gens };
       const plain = { ...w.imports.wasi_snapshot_preview1, ...wx.imports };
       let nextChild = 0;
@@ -754,6 +757,7 @@ async function boot(m) {
         stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
         raise: (sig) => raiseMain(sig), onEvent: soon,
+        bell: (sid) => { sockets.message({ type: "sock-bell", sid }); kick(); },
       });
       const warn = (why) => { try { sink({ type: "out", fd: 2, data: te.encode("webpod: " + why + "\n") }); } catch {} };
       const net = m.net ? netClient(m.net, { warn, listen: (address, port) => { proc.effects = true; return ctlCall({ type: "listen", address, port, uid: proc.uid }); }, unlisten: (req) => hostPost({ type: "unlisten", req }) }) : null;
@@ -904,6 +908,7 @@ async function boot(m) {
         stdinDemand,
         newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
         raise: (sig) => take({ type: "signal", signal: sig }),
+        bell: (sid) => sockets.message({ type: "sock-bell", sid }),
       });
       control = (x) => (x?.type === "child-exit" ? kids.childExit(x.pid, x.signal) : take(x));
       if (s.port) s.port.onmessage = ({ data: x }) => take(x);

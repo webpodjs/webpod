@@ -7,6 +7,7 @@ import { createWasi } from "../src/wasi-preview1.js";
 import { memoryImport, wasixLite } from "../src/wasix-lite.js";
 import { xprobe } from "./fixtures/xprobe/xprobe.js";
 import { wxprobeThreads } from "./fixtures/wxprobe/wxprobe-threads.js";
+import { wxprobe } from "./fixtures/wxprobe/wxprobe.js";
 
 const mod = new WebAssembly.Module(xprobe);
 const td = new TextDecoder();
@@ -17,9 +18,11 @@ const fs = {
     if (p === "/x/file") return { type: "file", size: 0 };
     throw { code: "ENOENT" };
   },
+  // (no links: crt-cwd's realpath of the cwd)
+  readlink: () => { throw { code: "EINVAL" }; },
 };
 
-function run(args, { proc = {}, tty = [false, false, false] } = {}) {
+function run(args, { proc = {}, tty = [false, false, false], module = mod } = {}) {
   const out = { 1: "", 2: "" };
   const hooks = {};
   // As a WASIX thread's (wasi-worker.js): sleeps and pipes' waits in slices, its signals looked at between them.
@@ -31,7 +34,7 @@ function run(args, { proc = {}, tty = [false, false, false] } = {}) {
   });
   const wx = wasixLite(w.core, proc);
   Object.assign(hooks, wx.hooks);
-  const instance = new WebAssembly.Instance(mod, { ...w.imports, wasix_32v1: wx.imports });
+  const instance = new WebAssembly.Instance(module, { ...w.imports, wasix_32v1: wx.imports });
   const r = { code: null, signal: null, stdout: "", stderr: "" };
   setWaitHook(wx.hooks.interrupt);
   try { r.code = w.start(instance); } catch (e) { if (e?.signal) r.signal = e.signal; else r.error = e; } finally { setWaitHook(null); }
@@ -39,6 +42,13 @@ function run(args, { proc = {}, tty = [false, false, false] } = {}) {
   r.stderr = out[2];
   return r;
 }
+
+// wxprobe's epoll and eventfd (libwebpod-wasix's webpod-wasix-epoll.c), as the native build prints them.
+test("epoll: the interest list, level-triggered, EPOLLONESHOT, a hang-up, a timeout, a closed fd gone; eventfd's counter", () => {
+  const m = new WebAssembly.Module(wxprobe);
+  assert.deepEqual(run(["epoll"], { module: m }), { code: 0, signal: null, stdout: "create 1 cloexec 1\nadd 0\nadd again -1 1\nempty 0\nreadable 1 in 1 data 1\nstill 1\ndrained 0\nwritable 1 out 1 fd 1\ndel 0\nmod 0\noneshot 1 then 0\nhangup 1 hup 1\ntimeout 0 waited 1\nclosed 0\ndel absent -1 1\nbad op -1 1\nnot an epoll -1 1\n", stderr: "" });
+  assert.deepEqual(run(["eventfd"], { module: m }), { code: 0, signal: null, stdout: "read 8 3\nempty -1 1\nsummed 7\nsemaphore 1 1 then -1 1\nepoll idle 0 woken 1 fd 1\npoll 1 in 1 out 1\nshort read -1 1\n", stderr: "" });
+});
 
 test("fd_dup and fd_dup2: one open file description, FD_CLOEXEC per fd, the lowest free fd", () => {
   assert.deepEqual(run(["dup"]), { code: 0, signal: null, stdout: "a;dup 0 via-dup;dup2 0 10 cloexec 1 0 1 close 0 write-closed -8 dup-bad 8\n", stderr: "" });
