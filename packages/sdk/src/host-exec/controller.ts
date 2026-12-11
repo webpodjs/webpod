@@ -909,10 +909,12 @@ export class HostExecController implements HostExecSide {
     }
     if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
     // The fallback tables and the pod CA are the guest's: before it is up (a staged boot), host processes start with
-    // none and the net Worker's CA, and get them once it is (#onGuest).
+    // none and the net Worker's CA, and get them once it is (#onGuest). A host-only pod has the net Worker's CA alone.
     if (this.#guestBooting()) {
       this.#prefetchBootFiles();
       void this.#loadEarlyCa();
+    } else if (this._noGuest()) {
+      await Promise.all([this._reloadTables(), this.#loadEarlyCa()]);
     } else {
       await this._reloadTables();
       this.#watchCa();
@@ -958,12 +960,13 @@ export class HostExecController implements HostExecSide {
   }
 
   /**
-   * Before the guest has the pod CA installed: the net Worker's certificate alone, at the file the guest will have it
-   * at, for host processes' own TLS (a WASIX program's: what they reach through the net Worker's interception).
+   * Before the guest has the pod CA installed, or in a host-only pod: the net Worker's certificate alone, at the file
+   * the guest has it at, for host processes' own TLS (a WASIX program's: what they reach through the net Worker's
+   * interception).
    */
   async #loadEarlyCa(): Promise<void> {
     const pem = await this.#backend.podCa?.catch(() => "");
-    if (!pem || this.#ca || !this.#guestBooting()) return;
+    if (!pem || this.#ca || !(this.#guestBooting() || this._noGuest())) return;
     const data = new Uint8Array(new SharedArrayBuffer(te.encode(pem).length));
     data.set(te.encode(pem));
     this.#ca = { files: [{ path: POD_CA_FILE, mode: 0o100644, data }], env: { SSL_CERT_FILE: POD_CA_FILE, CURL_CA_BUNDLE: POD_CA_FILE }, key: "early" };
