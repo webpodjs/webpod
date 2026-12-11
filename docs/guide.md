@@ -241,6 +241,13 @@ await Pod.deleteStorage("my-workspace"); // { removed: ["webpod-pods/my-workspac
 
 `pod.dispose({ deleteStorage: true })` does both in one call: it disposes the pod, then deletes its storage where it ran.
 
+What the origin's pods share is not any pod's, and `Pod.deleteStorage` leaves it: the image and snapshot caches, and wpm's tool packages, kept once for every pod ([tools.md](tools.md), "Files and PATH"). `Pod.listSharedStorage` lists the tool packages (`{ name, version, integrity, bytes, lastUsed, inUse }`), and with `sizes: true` the caches' bytes; `Pod.deleteSharedStorage` deletes tool packages (`tools: true`, or their integrities), but those a tab uses now. A pod whose package went downloads it again the next time it runs one of its commands. Both take `executionOrigin` as above:
+
+```ts
+const shared = await Pod.listSharedStorage({ sizes: true }); // { tools: [{ name: "@webpodjs/tool-cpython", bytes: 22300000, inUse: false, ... }], imageChunks, snapshotChunks }
+await Pod.deleteSharedStorage({ tools: true }); // { removed: ["sha512-..."], inUse: [] }
+```
+
 ### Storage the Browser Cleared
 
 A browser may clear a pod's storage without the app asking. Safari's tracking prevention deletes a cross-site execution origin's storage, every pod in it, at most once an hour (see [docs/deploy.md](deploy.md), "Storage in an execution origin"), and a user may clear a site's data. The pod then boots empty, as a new one. To tell that apart from a first boot, the app's page notes in its own localStorage where each pod it boots has storage: the execution origin, or the page's own origin.
