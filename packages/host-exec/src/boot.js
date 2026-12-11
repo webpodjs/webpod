@@ -104,6 +104,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
       ctx.coverageFromStart = true;
       ctx.internalBinding("profiler");
     }
+    // The inspector (--inspect and its kin; impl-inspector.js): open before anything of the program runs, as node's
+    // agent; --inspect-wait and --inspect-brk wait for a debugger there (--inspect-brk's break at the main script's
+    // first statement is node's lib's callAndPauseOnStart).
+    const inspect = thread ? null : inspectorOptions([...(env.options[INSPECT_WORDS] ?? []), ...cli.execArgv]);
     routeEsmLoader(ctx);
     redirectPackages(ctx);
     if (!thread) laterMains(ctx, !cli.main);
@@ -120,6 +124,11 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
         return;
       }
       ctx.host.mark?.("run");
+      if (inspect) {
+        ctx.internalBinding("inspector").open(inspect.port, inspect.host);
+        if (inspect.mode === "brk") ctx.inspector?.breakOnStart(ctx.host.argv[1]);
+        if (inspect.mode !== "inspect") ctx.inspector?.waitForDebugger();
+      }
       // As node's SelectLoadMode: then --test (the test runner) and --watch (watch mode), before the main module.
       // Without a script (none, or -): the REPL with -i or on a terminal, else the code from stdin (eval_stdin).
       const noScript = !thread && mainId === "internal/main/run_main_module" && (cli.argv.length < 2 || cli.argv[1] === "-");
@@ -473,6 +482,31 @@ const setBoolean = (options, key, value) => { options[key] = value; if (key.star
  * option node does not allow there (eval, envVarSettings, --) or without its value is an error. { options, error }: the
  * options as parseNodeArgv's.
  */
+const INSPECT_WORDS = Symbol("inspect words");
+/**
+ * The inspector's options (node's --inspect[=[host:]port], --inspect-brk, --inspect-wait, --inspect-port, its alias
+ * --debug-port), of NODE_OPTIONS' words and the command line's: { mode: "inspect" | "wait" | "brk", host, port } or
+ * null (none of them activates it). The last host:port given holds, the waiting modes over --inspect.
+ */
+export function inspectorOptions(words) {
+  let mode = null, host = "127.0.0.1", port = 9229;
+  const hostPort = (v) => {
+    if (v === undefined || v === "") return;
+    const i = v.lastIndexOf(":");
+    if (i >= 0) { host = v.slice(0, i).replace(/^\[|\]$/g, "") || host; v = v.slice(i + 1); }
+    if (/^\d+$/.test(v)) port = Number(v);
+  };
+  for (let i = 0; i < words.length; i++) {
+    const m = /^--(inspect|inspect-brk|inspect-wait|inspect-port|debug-port)(?:=(.*))?$/.exec(words[i]);
+    if (!m) continue;
+    if (m[1] === "inspect-port" || m[1] === "debug-port") { hostPort(m[2] ?? words[++i]); continue; }
+    hostPort(m[2]);
+    const k = m[1] === "inspect" ? "inspect" : m[1] === "inspect-brk" ? "brk" : "wait";
+    mode = mode === "brk" || (mode === "wait" && k === "inspect") ? mode : k;
+  }
+  return mode ? { mode, host, port } : null;
+}
+
 export function parseNodeOptions(text, info) {
   if (!text) return { options: {} };
   const words = [];
@@ -486,6 +520,7 @@ export function parseNodeOptions(text, info) {
   }
   if (quoted) return { options: {}, error: "invalid value for NODE_OPTIONS (unterminated string)" };
   const options = {};
+  if (words.some((w) => w.startsWith("--inspect") || w.startsWith("--debug-port"))) Object.defineProperty(options, INSPECT_WORDS, { value: words });
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (!w.startsWith("-") || w === "-") break;

@@ -231,7 +231,9 @@ test('execution origin: host processes run there, apart from the app', async ({ 
         await p.exit.catch(() => {});
         return p.runner;
       };
-      r.routed.inspect = await where(['--inspect', '-e', '0']);
+      r.routed.cpuProf = await where(['--cpu-prof', '-e', '0']);
+      // (the inspector's options stay on the host: the host inspector)
+      r.routed.inspect = await where(['--inspect=0', '-e', '0']);
       pod.hostExec.enabled = false;
       r.routed.disabled = await where(['-e', '0']);
       pod.hostExec.enabled = true;
@@ -252,7 +254,7 @@ test('execution origin: host processes run there, apart from the app', async ({ 
     expect(r.sqlite.stdout).toBe('3.54.1\n');
     expect(r.codecs.stdout).toBe('br zstd\n');
     expect(r.chunk.stdout).toBe('chunk\n');
-    expect(r.routed).toEqual({ inspect: 'guest', disabled: 'guest', enabled: 'host', events: [{ pid: null, argv: ['node', '--inspect', '-e', '0'], reason: 'node option --inspect', rerun: false }] });
+    expect(r.routed).toEqual({ cpuProf: 'guest', inspect: 'host', disabled: 'guest', enabled: 'host', events: [{ pid: null, argv: ['node', '--cpu-prof', '-e', '0'], reason: 'node option --cpu-prof', rerun: false }] });
     const p = JSON.parse(r.probe.stdout);
     if (exec) {
       for (const k of ['xhr', 'workerFetch'] as const) expect(p[k], k).toMatch(/^blocked/);

@@ -1879,6 +1879,27 @@ async function lazyRam() {
   const oi = await pi.wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot", lazy: true }, (m) => m.type === "boot-snapshot" || m.type === "error");
   check("lazy RAM: a boot snapshot without ram.hot is imported whole", oi.type === "boot-snapshot" && oi.lazy === false, { imp: err(oi) ?? oi.lazy });
   await end(pi);
+  // The network gone (its RAM's connections cut for browser.mjs's LAZY_DOWN_MS, longer than the 30 s without progress
+  // that fail a server's errors): waited for, said (ram-offline: its log), the engine's waits with no deadline (armed
+  // 2) while the guest waits for a chunk; then ram-online, and all of it in, the snapshot's, the waits disarmed.
+  if (new URLSearchParams(location.search).get("lazydown") !== "0") {
+    // (lazy3/: a snapshot whose chunks no pod before had, from the server, as a first boot's)
+    const pub3 = new Uint8Array(await (await fetch("/fixture/lazy3/ram.img")).arrayBuffer());
+    const ed = engine();
+    const pd = await resume("e2e-lazy-down", "/fixture/lazy3-down/", ed);
+    const t0 = performance.now();
+    const saidOff = () => pd.wk.logs.some((l) => /lazy RAM: the network is gone/.test(l.text ?? ""));
+    for (let i = 0; i < 300 && !saidOff(); i++) await new Promise((r) => setTimeout(r, 50));
+    const armedOff = Atomics.load(ed.lz, 3);
+    const waited = ed.need(63, 90000);
+    const online = await pd.wk.wait((m) => m.type === "ram-online" || m.type === "ram-failed", 90000);
+    const loadedD = await pd.wk.wait((m) => m.type === "ram-loaded" || m.type === "ram-failed", 60000);
+    const gotIt = await waited;
+    check("lazy RAM: a network gone for longer than 30 s is waited for (armed 2, no ram-failed), then all of it comes in",
+      saidOff() && armedOff === 2 && online?.type === "ram-online" && online.ms > 30000 && loadedD?.type === "ram-loaded" && gotIt && ed.ram.every((b, i) => b === pub3[i]) && Atomics.load(ed.lz, 3) === 0 && Atomics.load(ed.lz, 5) === 0,
+      { rm: err(pd.rm) ?? pd.rm?.lazy, saidOff: saidOff(), armedOff, online, loaded: loadedD?.type, gotIt, same: ed.ram.every((b, i) => b === pub3[i]), ms: Math.round(performance.now() - t0) });
+    await end(pd);
+  }
 }
 
 // WebKit's quota: with Playwright's (1000 MiB) new files go through createWritable, each stream leaving a copy of

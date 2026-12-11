@@ -13,7 +13,8 @@
  *    0 magic        0x524c5057 ("WPLR")
  *    4 chunk_shift  log2 of the chunk size (16: 64 KiB, a boot snapshot's RAM chunks)
  *    8 chunks       chunks of the RAM block
- *   12 armed        set by the host while chunks are missing; 0 (the default): accesses go on at once
+ *   12 armed        set by the host while chunks are missing (1); 2: and the network is gone, which the host waits
+ *                   for: a wait has no deadline meanwhile; 0 (the default): accesses go on at once
  *   16 demand       bumped by the engine for every chunk it waits for; the host waits on it (Atomics)
  *   20 failed       an errno the host sets once it gives up on the RAM: the waiting engine ends
  *   24 waits        chunk waits so far (statistics)
@@ -23,7 +24,8 @@
  * with words = ceil(chunks / 32).
  *
  * A wait re-posts its demand every second, and ends the engine with an error (Module.onWebpodChannel({ kind:
- * "fatal", message })) once the host has failed or 30 s have passed without the chunk.
+ * "fatal", message })) once the host has failed or 30 s have passed without the chunk, the time armed was 2 not
+ * counted.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
