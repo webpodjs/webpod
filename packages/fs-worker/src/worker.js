@@ -257,24 +257,38 @@ let constrainedHint;
  * the removals: 16 files took 600 ms instead of 60), in steps of about MIGRATE_STEP_MS (MIGRATE_FILES at most: each
  * file's object is opened to be read) with a turn of the event loop between them (a request that comes waits for one
  * step at most), MIGRATE_SLICE_MS of steps a second at most, until none is left. A moved file is logged at the next
- * sync, its object removed after that. Not in WebKit, which gives the quota of what is removed back only once the page
- * is gone (docs/design/workspace-packs.md §3).
+ * sync, its object removed after that. WebKit gives the quota of what is removed back only once the page is gone
+ * (docs/design/workspace-packs.md §3): there a page moves MIGRATE_WEBKIT_STEPS steps at most (their objects stay
+ * charged until it goes, the pack they go into is charged too), and where its estimate tells the disk (a small quota,
+ * createWritable's) only while the origin has room for twice as much; the next page goes on.
  */
 const MIGRATE_FILES = 16;
 const MIGRATE_BYTES = 1 << 20;
 const MIGRATE_STEP_MS = 15;
 const MIGRATE_SLICE_MS = 250;
+/** WebKit: the steps a page takes at most (MIGRATE_BYTES each at most: 64 MiB, a pack). */
+const MIGRATE_WEBKIT_STEPS = 64;
 /** Files moved into packs so far, by store (the stats' `migrated`). */
 const migrated = {};
 function migrator(name, store) {
-  let busy = false, done = false, files = MIGRATE_FILES;
+  let busy = false, done = false, files = MIGRATE_FILES, steps = 0, roomed = false;
   // (contentStats: undefined while a request holds the store)
-  const ready = (s) => performance.now() - lastActive >= QUIET_MS && s.contentStats()?.removing === 0;
+  const ready = (s) => performance.now() - lastActive >= QUIET_MS && s.contentStats()?.removing === 0 && (!isWebKit() || steps < MIGRATE_WEBKIT_STEPS);
   return () => {
     const s = store();
-    if (!s?.migrateStep || busy || done || packsMode !== "on" || isWebKit() || !ready(s)) return;
+    if (!s?.migrateStep || busy || done || packsMode !== "on" || !ready(s)) return;
     busy = true;
     (async () => {
+      // WebKit with a small quota: room for twice what this page may move, once
+      if (isWebKit() && webkit?.writable && !roomed) {
+        const e = await self.navigator?.storage?.estimate?.().catch(() => null);
+        if (!(e?.quota - e?.usage >= 2 * MIGRATE_WEBKIT_STEPS * MIGRATE_BYTES)) {
+          done = true;
+          log("info", `${name}: no room to move small files into packs in this page (${Math.round((e?.quota - e?.usage) / 2 ** 20)} MiB free)`);
+          return;
+        }
+        roomed = true;
+      }
       const until = performance.now() + MIGRATE_SLICE_MS;
       while (performance.now() < until && ready(s)) {
         const t = performance.now();
@@ -285,6 +299,7 @@ function migrator(name, store) {
           break;
         }
         migrated[name] = (migrated[name] ?? 0) + n;
+        if (++steps >= MIGRATE_WEBKIT_STEPS && isWebKit()) log("info", `${name}: ${migrated[name]} small files moved into packs in this page; the next one goes on`);
         files = Math.max(1, Math.min(MIGRATE_FILES, Math.floor((MIGRATE_STEP_MS * n) / Math.max(performance.now() - t, 0.1))));
         await new Promise((r) => setTimeout(r, 0));
       }

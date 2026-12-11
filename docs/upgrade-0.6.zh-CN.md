@@ -7,7 +7,7 @@
 ## 部署
 
 - **一起部署 0.6 的引擎、FS 与 net Worker、host-exec 和 SDK**，与每次发布一样；自己的执行源也随之部署（webpodexec.top 提供 `webpod/v0.6.0/`）。Vite 插件会把它们全部复制过去。
-- **host-exec 新增了四个文件**：`wsh.js`（宿主 shell）、`fifo.js`、`inspector-worker.js` 和 `host-node-inspector.js`（宿主 inspector，在进程打开它时加载）。逐个列出文件的部署需要加上它们，并使用与 host-exec 其他文件相同的响应头。
+- **host-exec 新增了五个文件**：`wsh.js`（宿主 shell）、`fifo.js`、`wasi-cwd.js`、`inspector-worker.js` 和 `host-node-inspector.js`（宿主 inspector，在进程打开它时加载）。逐个列出文件的部署需要加上它们，并使用与 host-exec 其他文件相同的响应头。
 - **0.6 之前的执行源**会在启动前拒绝 `guest: "on-demand"`（`UNSUPPORTED`：它的 frame 在 features 中没有 `attachGuest`），并对 `Pod.listSharedStorage` 和 `Pod.deleteSharedStorage` 回答 `UNSUPPORTED`。
 - **webpodexec.top 只提供 0.5 和 0.6 两条版本线**：0.6.0 去掉了 0.4.x（[webpod-exec 的 README](https://github.com/webpodjs/webpod-exec#versions-served)，“Versions served”）。使用 SDK 0.4.x、且 Pod 使用默认执行源（`hostExec.node` 且没有 `executionOrigin`）的应用会在那里无法启动（`ENGINE_UNAVAILABLE`）：请升级它、给它一个自己的执行源，或者设置 `executionOrigin: false`。
 

@@ -7,7 +7,7 @@ This page covers what an app built on 0.5.x needs to change, or should know, whe
 ## Deploying
 
 - **Deploy 0.6's engine, FS and net Workers, host-exec and SDK together**, as for any release, and an execution origin of your own with them (webpodexec.top serves `webpod/v0.6.0/`). The Vite plugin copies them all.
-- **host-exec has four new files**: `wsh.js` (the host shell), `fifo.js`, `inspector-worker.js` and `host-node-inspector.js` (the host inspector, loaded when a process opens it). A deployment that lists its files adds them, with the same headers as host-exec's other files.
+- **host-exec has five new files**: `wsh.js` (the host shell), `fifo.js`, `wasi-cwd.js`, `inspector-worker.js` and `host-node-inspector.js` (the host inspector, loaded when a process opens it). A deployment that lists its files adds them, with the same headers as host-exec's other files.
 - **An execution origin from before 0.6** refuses `guest: "on-demand"` before booting (`UNSUPPORTED`: its frame lists no `attachGuest` in its features), and answers `Pod.listSharedStorage` and `Pod.deleteSharedStorage` with `UNSUPPORTED`.
 - **webpodexec.top serves the 0.5 and 0.6 lines only**: 0.6.0 drops 0.4.x ([webpod-exec's README](https://github.com/webpodjs/webpod-exec#versions-served), "Versions served"). An app on SDK 0.4.x whose pods use the default execution origin (`hostExec.node` and no `executionOrigin`) stops booting there (`ENGINE_UNAVAILABLE`): upgrade it, give it an execution origin of its own, or set `executionOrigin: false`.
 
