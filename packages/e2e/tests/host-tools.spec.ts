@@ -14,6 +14,7 @@ test('host-only pod: the builtins as programs, wpm and tools', async ({ page, br
   expect(r.error, JSON.stringify(r.logs ?? [])).toBeUndefined();
   expect(r.builtin).toBe('0 c');
   expect(r.which).toBe('/usr/local/bin/wpm\n/usr/bin/cat\nsh-there\n');
+  expect(r.sync).toBe('1\n');
   expect(r.installed).toEqual(['wprobe@0.1.0 probe']);
   expect(r.probe).toEqual({ code: 0, stdout: 'x|y z\n' });
   expect(r.probeFromShell).toBe('from-sh\n');

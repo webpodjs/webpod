@@ -43,6 +43,8 @@ async function run() {
     // the builtins as programs: a node program's spawn of one, and the shell's PATH lookup
     out.builtin = (await pod.exec("node", ["-e", "const r = require('child_process').spawnSync('basename', ['/a/b/c.txt', '.txt'], { encoding: 'utf8' }); console.log(r.status + ' ' + r.stdout.trim())"])).stdout.trim();
     out.which = (await pod.exec("sh", ["-c", "command -v wpm; which cat; [ -e /bin/sh ] && echo sh-there"])).stdout;
+    // sync: the host's (the FS Worker's stores), a file system's, a file's
+    out.sync = (await pod.exec("sh", ["-c", "echo x > /workspace/s.txt && sync && sync -f /workspace/s.txt && sync -d /workspace/s.txt && sync /workspace/none 2>/dev/null; echo $?"])).stdout;
     // wpm on the host: a tool from a tarball
     const { wprobe } = await import("/host-exec/test/fixtures/wprobe/wprobe.js");
     const pkg = await tgz({ "package.json": JSON.stringify({ name: "wprobe", version: "0.1.0", webpod: { abi: "wasip1", commands: { probe: { wasm: "bin/wprobe.wasm", cwd: "chdir" } } } }), "bin/wprobe.wasm": wprobe });
