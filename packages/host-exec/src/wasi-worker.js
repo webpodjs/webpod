@@ -396,7 +396,14 @@ async function boot(m) {
       w.setInstance(instance);
       // (its pthread_create returns now: the thread runs)
       sink({ type: "thread-started", tid });
-      try { instance.exports.wasi_thread_start(tid, r.startArg); } catch (e) { return ended(e); }
+      // (a thread_exit that libwebpod-wasix's pthread_exit made, its frames unwound: wasi_thread_start again, whose start
+      // routine returns pthread_exit's value at once, and wasi-libc ends the thread as at its return: its keys'
+      // destructors, its joiner woken, its stack freed)
+      const exiting = (e) => e instanceof ThreadExit && instance.exports.__webpod_thread_exiting?.() === 1;
+      try { instance.exports.wasi_thread_start(tid, r.startArg); } catch (e) {
+        if (!exiting(e)) return ended(e);
+        try { instance.exports.wasi_thread_start(tid, r.startArg); } catch (e2) { return ended(e2); }
+      }
       return sink({ type: "thread-done", tid });
     }
     try { code = w.start(instance); } catch (e) { return ended(e); }

@@ -2050,6 +2050,117 @@ static int t_thread_eventfd(void) {
   return 0;
 }
 
+/* pthread_exit: from a call 20 deep, its value to the joiner, its cleanup handlers (last pushed first) and its key's
+ * destructor; a detached thread's; then 8 threads' values (the stacks of those that ended taken again) */
+static pthread_key_t px_key;
+static _Atomic int px_dtor, px_order;
+static void px_on_dtor(void *v) { (void)v; px_dtor++; }
+static void px_cleanup(void *v) { px_order = px_order * 10 + (int)(intptr_t)v; }
+static volatile int px_depth;
+static void px_deep(void);
+static void (*volatile px_next)(void) = px_deep;
+static void px_deep(void) {
+  if (px_depth-- > 0) {
+    px_next();
+    SAY("not here\n");
+    return;
+  }
+  pthread_exit((void *)42);
+}
+static void *px_thread(void *a) {
+  (void)a;
+  pthread_setspecific(px_key, (void *)1);
+  pthread_cleanup_push(px_cleanup, (void *)1);
+  pthread_cleanup_push(px_cleanup, (void *)2);
+  px_depth = 20;
+  px_deep();
+  pthread_cleanup_pop(0);
+  pthread_cleanup_pop(0);
+  return NULL;
+}
+static _Atomic int px_detached_ran;
+static void *px_detached(void *a) {
+  (void)a;
+  px_detached_ran = 1;
+  pthread_exit(NULL);
+}
+static void *px_square(void *a) { pthread_exit((void *)((intptr_t)a * (intptr_t)a)); }
+static int t_thread_pthread_exit(void) {
+  pthread_key_create(&px_key, px_on_dtor);
+  pthread_t t;
+  void *v = NULL;
+  pthread_create(&t, NULL, px_thread, NULL);
+  int j = pthread_join(t, &v);
+  SAY("pthread_exit 20 calls deep: joined %d, its value %d; cleanup handlers %d; key destructor %d\n", j, (int)(intptr_t)v, (int)px_order, (int)px_dtor);
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+  pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+  pthread_create(&t, &at, px_detached, NULL);
+  for (int i = 0; i < 200 && !px_detached_ran; i++) msleep(10);
+  msleep(100);
+  pthread_t ts[8];
+  intptr_t sum = 0;
+  for (intptr_t i = 0; i < 8; i++) pthread_create(&ts[i], NULL, px_square, (void *)i);
+  for (int i = 0; i < 8; i++) { pthread_join(ts[i], &v); sum += (intptr_t)v; }
+  SAY("a detached thread's pthread_exit: it ran %d; then 8 threads' values: their sum %d\n", (int)px_detached_ran, (int)sum);
+  return 0;
+}
+
+/* pthread_exit of the main thread: the process goes on until its last thread ends, then exits 0 */
+static void *pm_later(void *a) {
+  (void)a;
+  msleep(300);
+  SAY("the thread, 300 ms on: still running\n");
+  return NULL;
+}
+static int t_thread_main_exit(void) {
+  pthread_t t;
+  pthread_create(&t, NULL, pm_later, NULL);
+  SAY("the main thread's pthread_exit, a thread running\n");
+  pthread_exit(NULL);
+}
+
+/* pthread_kill: a signal to one thread, its handler there; one it blocks held in it; signal 0; to itself */
+static _Atomic int pk_ran, pk_ready, pk_stop, pk_pending;
+static pthread_t pk_on;
+static void pk_handler(int s) {
+  (void)s;
+  pk_ran++;
+  pk_on = pthread_self();
+}
+static void *pk_thread(void *a) {
+  (void)a;
+  sigset_t m;
+  sigemptyset(&m);
+  sigaddset(&m, SIGUSR2);
+  pthread_sigmask(SIG_BLOCK, &m, NULL);
+  pk_ready = 1;
+  while (!pk_stop) msleep(10);
+  sigpending(&m);
+  pk_pending = sigismember(&m, SIGUSR2);
+  return NULL;
+}
+static int t_thread_pthread_kill(void) {
+  signal(SIGUSR1, pk_handler);
+  signal(SIGUSR2, pk_handler);
+  pthread_t t;
+  pthread_create(&t, NULL, pk_thread, NULL);
+  while (!pk_ready) msleep(10);
+  int r = pthread_kill(t, SIGUSR1);
+  for (int i = 0; i < 200 && !pk_ran; i++) msleep(10);
+  SAY("pthread_kill SIGUSR1: %s, the handler ran %d, on that thread %d\n", ename(r), (int)pk_ran, pthread_equal(pk_on, t) != 0);
+  r = pthread_kill(t, SIGUSR2);
+  msleep(200);
+  SAY("SIGUSR2, which it blocks: %s, ran %d\n", ename(r), (int)pk_ran);
+  SAY("signal 0: %s; signal 999: %s\n", ename(pthread_kill(t, 0)), ename(pthread_kill(t, 999)));
+  pk_stop = 1;
+  pthread_join(t, NULL);
+  SAY("held in it: pending %d, not in the main thread's\n", (int)pk_pending);
+  r = pthread_kill(pthread_self(), SIGUSR1);
+  SAY("to itself: %s, ran %d, on the main thread %d\n", ename(r), (int)pk_ran, pthread_equal(pk_on, pthread_self()) != 0);
+  return 0;
+}
+
 static int t_thread_pipe(void) {
   int p[2];
   pipe(p);
@@ -2588,6 +2699,7 @@ int main(int argc, char **argv) {
     {"thread-wait-term", t_thread_wait_term}, {"thread-wait-kill", t_thread_wait_kill}, {"thread-wait-timed", t_thread_wait_timed},
     {"thread-stdin-out", t_thread_stdin_out}, {"thread-stdin-main", t_thread_stdin_main},
     {"thread-sock-shutdown", t_thread_sock_shutdown}, {"thread-eventfd", t_thread_eventfd},
+    {"thread-pthread-exit", t_thread_pthread_exit}, {"thread-main-exit", t_thread_main_exit}, {"thread-pthread-kill", t_thread_pthread_kill},
 #endif
   };
   setvbuf(stdout, NULL, _IOLBF, 0);
