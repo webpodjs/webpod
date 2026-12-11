@@ -85,7 +85,14 @@ Measured with host-exec's harness (`test/run.mjs --project`), Chromium, Firefox 
 | `vite dev` (6.3) ready | 0.46–0.66 s | 1.38–1.67 s | 1.37–1.71 s |
 | its first two responses (`/`, `/src/main.js`) | 0.05–0.15 s | 0.12–0.27 s | 0.16–0.25 s |
 
-Natively (node 22.23.5): ready in 0.11–0.19 s, the responses in 0.04 s, with or without the inspector. The cost is the instrumentation of what runs (vite's bundles, in the lean tier) and the slower code. On a CPU-bound worst case (TypeScript's `tsc` checking the SDK, natively with the instrumentation applied by `test/inspector-native.mjs`): 2.5 s plain, 5.9 s with all of it in the lean tier, 9.4 s with all of it in the full tier.
+Natively (node 22.23.5): ready in 0.11–0.19 s, the responses in 0.04 s, with or without the inspector.
+
+Against the guest, which ran such a node up to 0.5 (one Mac, Playwright's WebKit; the guest's on 0.5.0's release, a `node-fast` pod of its execution origin; the host's on host-exec's harness; two runs each, the first one's cold cache in parentheses):
+
+| `vite dev` | host, plain | host, inspector open | host, a debugger attached | guest, plain | guest, `--inspect` | guest, a debugger attached |
+|---|---|---|---|---|---|---|
+| ready | 0.22–0.24 s | 0.54–0.57 s | 0.56–0.57 s | 13.8–14.9 s | 13.5 s (95.6 s) | 16.1–25.1 s |
+| first two responses | 0.03–0.05 s | 0.08–0.09 s | 0.08 s | 3.0–4.2 s | 3.4 s (20.1 s) | 4.3–4.7 s | The cost is the instrumentation of what runs (vite's bundles, in the lean tier) and the slower code. On a CPU-bound worst case (TypeScript's `tsc` checking the SDK, natively with the instrumentation applied by `test/inspector-native.mjs`): 2.5 s plain, 5.9 s with all of it in the lean tier, 9.4 s with all of it in the full tier.
 
 VS Code's JavaScript debugger (js-debug 1.140's DAP server, a host process, `test/js-debug.mjs`): its default launch of a small program, from the start of js-debug to the first breakpoint, 1.4 s in Chromium (0.6 s natively); with a child it also debugs, the run (two breakpoints, the stack, the scopes, an evaluation at each) takes 2.5–2.7 s (1.8 s natively).
 
