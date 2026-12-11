@@ -139,7 +139,7 @@ const pod = await bootPod({
 
 | 路径 | |
 |---|---|
-| `$HOME/.webpod/pkgs/<name>@<version>/` | 已安装的包 |
+| `$HOME/.webpod/pkgs/<name>@<version>/` | 已安装的包（有源的工具存储时，见下文：指向其中条目的链接） |
 | `$HOME/.webpod/pkgs/<name>@<version>/.wpm-files.json` | 它安装时的文件，每个文件的大小和 sha512（见上文“wpm”） |
 | `$HOME/.webpod/bin/<command>` | 其命令的启动器 |
 | `$HOME/.webpod/bin-low/<command>` | 排在镜像程序之后的命令（coreutils 的）的启动器 |
@@ -148,7 +148,8 @@ const pod = await bootPod({
 - `node` 与 `node-fast` 镜像中的 `PATH`，也是宿主进程的默认值：`/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low`。安装后的 `git` 或 `sqlite3` 会优先于镜像自带的运行；coreutils 的 `ls` 或 `sort` 则不会，运行的是镜像（busybox）的，除非用 `--shadow` 安装 coreutils。
 - 登录 shell（`sh -l`：webpod.top 的终端，`<PodTerminal command="sh" args={["-l"]} />`）会读取 `/etc/profile`，它会重设 `PATH`；镜像的 `/etc/profile.d/webpod.sh` 会把这两个目录按上述方式放回去。在 0.3.0 上，这样的 shell 两个目录都没有，也没有 `HOME`：请在其中执行 `export HOME=/root PATH="/root/.webpod/bin:$PATH:/root/.webpod/bin-low"`，或者对应用的终端使用 `<PodTerminal command="sh" env={{ HOME: "/root" }} />`（不是登录 shell：使用镜像的 `PATH`）。
 - `WPM_HOME` 可替代 `$HOME/.webpod`。
-- 使用 `node-fast` 与 `hostExec` 时，`$HOME` 是每个 Pod 各自保存在 OPFS 中的宿主共享目录：容器与宿主进程看到相同的工具，它们随 Pod 跨页面刷新保留，每个 Pod 各自下载自己的工具。同一个 Pod 不带 `hostExec` 启动时，拥有另一个 `/root`（其数据盘上的），工具也不同。
+- 使用 `node-fast` 与 `hostExec` 时，`$HOME` 是每个 Pod 各自保存在 OPFS 中的宿主共享目录：容器与宿主进程看到相同的工具，它们随 Pod 跨页面刷新保留。同一个 Pod 不带 `hostExec` 启动时，拥有另一个 `/root`（其数据盘上的），工具也不同。
+- **源的工具存储**（0.6 的 `node-fast` 起，以及纯宿主 pod）：一个包在源中只保存一份，供所有 pod 使用，位于 `/run/webpod/tools/<hex>/`（其 tarball 的 sha512 的十六进制），pod 的 `$HOME/.webpod/pkgs/<name>@<version>` 是指向那里的链接。第一个 pod 下载它；之后的 pod 安装同一版本时只为校验而再次下载（存储不保存 tarball），它们的 `$HOME` 里没有它的任何文件。存储只收不需要 wpm 额外处理的包（自带 webpod manifest、没有依赖：webpod-tools 的包都是）；其他包，以及没有该存储的镜像上的 pod，仍像以前一样装进 `$HOME/.webpod/pkgs/`。源的存储快满时，存储会按最近最少使用的顺序交还没有标签页在用的包，包被交还的 pod 会在下次运行时重新安装它（没有网络时以 69 退出）。`wpm remove` 删除链接，不删存储中的副本。`Pod.listSharedStorage` 列出存储中的包，`Pod.deleteSharedStorage` 删除它们（[用户指南](guide.zh-CN.md)“列出与删除 pod”）；`Pod.deleteStorage` 不删它们。`cache: false` 的临时 pod 没有存储。设计：[design/tool-store.md](design/tool-store.md)。
 - 删除 `$HOME/.webpod` 即删除全部工具。
 
 ## 在应用中：pod.tools
@@ -190,8 +191,8 @@ await pod.tools.remove("rg");
 | `@webpodjs/tool-coreutils` | 0.13.0-wp.1 | `coreutils` 及 73 个工具，排在镜像程序之后 | wasm | 112 | stdin | 仅镜像自带的（否则 exit 127） | 3.7 MB (11.4) |
 | `@webpodjs/tool-git` | 2.56.1-wp.2 | `git` | wasm (wasix-lite) | 96 | stdin, spawn | 仅镜像自带的 `git`（否则 exit 127） | 1.7 MB (4.6) |
 | `@webpodjs/tool-curl` | 8.23.0-wp.1 | `curl` | wasm (wasix-lite) | 80 | stdin, net | 仅镜像自带的 `curl`（否则 exit 127） | 1.5 MB (4.3) |
-| `@webpodjs/tool-cpython` | 3.15.2-wp.4 | `python3.15`、`cpython` | wasm (wasix-lite) | 144 | stdin, threads | 仅镜像自带的 `python3.15`（否则 exit 126） | 12.4 MB (21.3) |
-| `@webpodjs/tool-pyodide` | 314.0.8-wp.2 | `python`、`python3`、`python3.14`、`pip`、`pip3`、`pip3.14` | node | 220 | （JSPI，由其自行检查） | 容器的 node | 6.9 MB (14.4) |
+| `@webpodjs/tool-cpython` | 3.15.2-wp.5 | `python3.15`、`cpython` | wasm (wasix-lite) | 144 | stdin, threads | 仅镜像自带的 `python3.15`（否则 exit 126） | 12.4 MB (21.3) |
+| `@webpodjs/tool-pyodide` | 314.0.8-wp.3 | `python`、`python3`、`python3.14`、`pip`、`pip3`、`pip3.14` | node | 220 | （JSPI，由其自行检查） | 容器的 node | 6.9 MB (14.4) |
 | `@webpodjs/tool-postgres` | 19.0.0-wp.1 | `postgres` 与 `initdb`（各 800）、`psql` 与 `pg_isready`（各 48）、`pg_dump`（208） | node | 按命令 | stdin, net | 容器的 node | 7.9 MB (19.7) |
 | `@webpodjs/tool-valkey` | 9.1.1-wp.1 | `valkey-server` 与 `redis-server`（各 144）、`valkey-cli` 与 `redis-cli`（各 48） | node | 按命令 | stdin, net | 容器的 node | 1.0 MB (2.9) |
 | `@webpodjs/tool-php` | 8.4.28-wp.1 | `php`（160）、`composer`（320） | node | 按命令 | stdin, net | 容器的 node | 10.7 MB (30.9) |
@@ -259,9 +260,14 @@ CPython 官方的 WASI 构建，带 zlib、bz2、lzma、sqlite3、decimal 的 C 
 
 - **仅限宿主模式**：在容器中运行镜像自带的 `python3.15`，否则以 126 退出。
 - **REPL**（3.15.2-wp.4，配合 0.3.2 的宿主模式，其进程的子进程拥有父进程的终端）：终端上的 `python3.15` 是 CPython 的行式 REPL（显示其 banner、`>>>`，^D 退出；不是 PyREPL，它需要 termios，而 WASI 没有）。`PYTHON_BASIC_REPL` 只为 CPython 的 main 设置（由标准库的 `sitecustomize` 设置），不出现在程序的 `os.environ` 中（其子进程的环境中有）；你的环境中已有的值会保留。使用 `-S`、`-E` 或 `-I` 时，或者你自己的 `sitecustomize` 位于 `sys.path` 前面时则不设置：此时会先出现警告。在 `>>>` 处、`input()` 中、等待中（sleep、子进程、套接字）以及计算中（`while True: pass`：求值循环每 1024 次检查进行一次系统调用，宿主模式在那里投递信号）按下 ^C 都会触发 KeyboardInterrupt。
-- **进程**：`subprocess`（其子进程通过 `posix_spawn` 启动：与 node 进程的子进程一样是 Pod 中的程序，支持管道、cwd、env、退出码与信号）、`os.system` 与 `os.popen`（容器的 `sh -c`）、`os.posix_spawn`、`os.waitpid` 与 `os.kill`。没有 fork：`preexec_fn` 会抛出 `RuntimeError`，`pass_fds` 会抛出 `ValueError`；没有 `os.fork` 或 `multiprocessing`。
+- **进程**：`subprocess`（其子进程通过 `posix_spawn` 启动：与 node 进程的子进程一样是 Pod 中的程序，支持管道、cwd、env、退出码与信号）、`os.system` 与 `os.popen`（容器的 `sh -c`）、`os.posix_spawn`、`os.waitpid` 与 `os.kill`。没有 fork：`pass_fds` 会抛出 `ValueError`，也没有 `os.fork` 和 `multiprocessing`。`preexec_fn` 不会执行（3.15.2-wp.5；之前会抛出 `RuntimeError`），并会发出一次 `RuntimeWarning` 说明这一点。每个进程本身已是一个独立的进程组，这正是多数 `preexec_fn` 用 `setsid` 或 `setpgrp` 要做到的；`os.killpg` 会向该组的进程发送信号（3.15.2-wp.5）。
 - **套接字**：TCP、UDP、IPv6 与 Unix 套接字（在宿主进程之间；代理程序支持 `host-unix` 时也可与客户机的程序相连）、`select.poll`、`socket.getaddrinfo` 以及经由 Pod 网络的 `ssl`，与 node 进程一样：`urllib` 与 `http.client` 支持 http 与 https URL，以及 `http.server` 的 `HTTPServer`。`ssl` 使用容器在 `/etc/ssl` 下的 CA 文件验证，宿主模式会把 Pod 的 CA 放在那里；`SSL_CERT_FILE` 与 `SSL_CERT_DIR` 按 OpenSSL 的方式读取。
 - **线程**（3.15.2-wp.3）：`threading`、`queue`、`concurrent.futures` 的线程池、`socketserver` 的 `ThreadingMixIn` 与 `http.server` 的 `ThreadingHTTPServer`（`python -m http.server`），线程的套接字、子进程与文件与进程共用。每个线程是运行在进程共享内存上的一个 Worker：启动需 50–80 ms，占用页面约 5 MB（Chromium；WebKit 中处于其内存波动范围内），其 8 MiB 的栈位于 1 GiB 内存之内（同时约 120 个线程；更多可用 `threading.stack_size()`）。Ctrl-C 与 `kill` 能在 100 ms 内到达正在 join、锁或队列中等待的脚本（`KeyboardInterrupt`，或 SIGTERM 导致的结束）。启用线程后，程序的每次文件调用都经过其进程的 Worker：WebKit 启动它约需 0.8 秒（不带线程为 0.65 秒），Chromium 与之前相同。不支持 `pthread_exit`、`threading.get_native_id`、`signal.pthread_kill` 或 `sigwait`；没有 `ProcessPoolExecutor` 或 `multiprocessing`（没有 fork）。没有 `compression.zstd`；没有 `pwd`、`grp` 或 `fcntl`。
+- **ctypes**（3.15.2-wp.5）没有外部函数接口：CPython 的 WASI 构建没有 `_ctypes`，因为 libffi 没有 WASI 移植。`import ctypes` 可以成功，其类型都可用（`c_int` 等、`Structure`、`POINTER`、按 wasm32 尺寸计算的 `sizeof`）。
+  - 加载库会抛出 `OSError`，与库不存在时相同（`CDLL`、`cdll.<name>`；`ctypes.util.find_library` 什么也找不到）。
+  - 需要内存或函数的调用同样如此（`addressof`、`cast`、`memmove`、`create_string_buffer`、`CFUNCTYPE` 的回调）。
+  - `pythonapi` 的符号会抛出 `AttributeError`。
+  - 遇到这些错误会回退的程序可以运行：debugpy 及其 pydevd（VS Code 的 Python 调试器），之前它会在启动器的 `import ctypes` 处停住。之前 `import ctypes` 本身就会失败（`ModuleNotFoundError: _ctypes`）。
 - 标准库是一个 zip，不含测试、IDLE、Tk 与 ensurepip。你自己的包放在 `PYTHONPATH` 上（或 `PYTHONUSERBASE` 的 `lib/python3.15/site-packages`）。`sys.platform` 为 `"wasi"`；本地时间为 UTC。
 
 ### pyodide（`python`、`python3`、`pip`）
@@ -270,6 +276,7 @@ Pyodide 314.0.8，即为 emscripten 构建的 CPython 3.14.2，以 node 程序�
 
 - **它需要 JSPI**（WebAssembly 的 JavaScript Promise Integration）：Chrome 137+、Firefox 153+、Safari 27+。在不支持它的浏览器中，`python` 与 `pip` 会给出说明并以 126 退出。在容器中由镜像的 node 22 以 `--experimental-wasm-jspi` 运行。
 - **REPL**：终端上的 `python` 是 CPython 的行式 REPL（显示其 banner、`>>>`，^D 退出；不是 3.13 的 PyREPL，它需要 raw 模式的终端）。语句等待期间（`time.sleep`、子进程、套接字、服务器、`asyncio.run`）按下 ^C 会以 KeyboardInterrupt 中断该等待，与 CPython 的阻塞调用抛出它的方式相同：语句在那里结束并回到提示符（在其他等待中，即 Pyodide 自身的 `run_sync` 等待，例如 `pyodide.http.pyfetch`，会打印 KeyboardInterrupt 而语句继续执行）。在等待输入一行时（`>>>` 处、`input()` 中）以及不等待的计算中（`while True: pass`）按下 ^C，需要 webpod 0.3.2 的宿主模式，信号才能在 Python 读取或计算时到达它；在此之前它只显示为 `^C`（并且在 `>>>` 处按下的 ^C 不会中断下一条语句）。
+- **`sys.executable`** 是 `PATH` 上该命令的启动器（`~/.webpod/bin/python`、venv 的 `bin/python`），VS Code 的 Python 扩展会把它认作解释器（314.0.8-wp.3；之前是包内的 `bin/python.mjs`）。
 - **venv 与 pip**：`python -m venv` 是 CPython 的；`pip` 使用 Pyodide 的 micropip 解析依赖，并安装到它运行所在的环境、`--target`、`--prefix`，否则安装到 `~/.local`：支持 PyPI 的纯 Python wheel、Pyodide 构建的二进制包（numpy、pydantic-core 等：来自其锁文件，从 Pyodide 的 CDN 获取并校验 sha256），以及由其 PEP 517 后端构建的纯 Python sdist 与项目（`pip install .`、`-e .`）；不支持 C 扩展或其他平台的 wheel。下载内容缓存在 `~/.cache/webpod-python`。
 - **服务器**：基于 node 套接字的 asyncio 服务器（uvicorn、FastAPI、aiohttp、websockets），客户端使用 node 的 TLS 的阻塞套接字（requests、urllib3、redis-py、`http.client`）；基于 node http 服务器的 WSGI 服务器，一次处理一个请求：`flask run`、Django 的 `runserver`、wsgiref、waitress、gunicorn（一个同步 worker）、`python -m http.server`。它们的重载器（`flask run --debug`、`uvicorn --reload`）在程序重启期间保持端口。不支持 TLS 服务器、UDP 或 Unix 套接字。
 - **进程**：`subprocess`、`os.system` 与 `os.popen` 运行 Pod 中的程序（node 的 `child_process`）；不支持 `preexec_fn`、`pass_fds` 或进程组。没有线程：`threading.Thread.start` 会抛出 `RuntimeError`，multiprocessing 会失败。

@@ -751,8 +751,8 @@ export async function bootPod(options = {}) {
     throw new Error("webpod: host processes run in an execution origin: set the Vite plugin's hostExec (or executionOrigin), or bootPod({ executionOrigin: false }) to run them in this page, only for code you trust");
   }
   const init = hostOnly ? {
-    // No disks; all of the workspace shared, and the host shares ($HOME, /tmp) of node-fast.
-    podId: id, imageUrl: null, workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"], ...options.fs,
+    // No disks; all of the workspace shared, the host shares ($HOME, /tmp) of node-fast, and the origin's tool store.
+    podId: id, imageUrl: null, workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp", "webpod-tools"], ...options.fs,
   } : {
     podId: id, imageUrl: at(image.imageUrl), manifestUrl: at(image.manifestUrl),
     // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it; host

@@ -385,7 +385,9 @@ export function createWasi(o) {
       }
       if (wantDir) return E.NOENT;
       const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0; // fd_write right, creat/trunc
-      const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow });
+      // (a FIFO's open waits for its other end: read-only, write-only, as the rights say; O_NONBLOCK)
+      const fifo = st?.type === "fifo" ? { readable: (rights & 0x2n) !== 0n, nonblock: !!(fdflags & 4) } : null;
+      const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow, fifo });
       const nfd = install(alloc(), { kind: "file", h, pos: 0, append: !!(fdflags & 1), nonblock: !!(fdflags & 4), rights: BigInt.asUintN(64, rights), path, char: st?.type === "char", tty: st?.type === "char" && path === "/dev/tty" });
       dv().setUint32(out, nfd, true);
     }),

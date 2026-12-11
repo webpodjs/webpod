@@ -42,6 +42,8 @@ for (const exec of [false, true]) {
     expect(mine(await call(page, '__list', false), id)).toBeUndefined();
     // The origin's shared chunks stay (the FS Worker's sweep removes those no pod refers to).
     if (!exec) expect(await call(page, '__stores', id)).toEqual(['webpod-snapshot-chunks']);
+    // What the origin's pods share there (Pod.listSharedStorage): its tool packages, its caches' bytes.
+    expect(await call(page, '__shared')).toMatchObject({ tools: expect.any(Array), imageChunks: expect.any(Number), snapshotChunks: expect.any(Number) });
     // Again: nothing to remove.
     expect(await call(page, '__delete', id)).toEqual({ removed: [] });
     // The next boot of the id starts empty.

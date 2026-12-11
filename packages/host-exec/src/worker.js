@@ -201,8 +201,8 @@ async function boot(m) {
   const givenChunks = { ...m.libChunks };
   const libChunks = new Map();
   let libChunk = null;
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }, { fifoVfs }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js", "./fifo.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -447,13 +447,13 @@ async function boot(m) {
   // messages with that fd, and its end (a socket's shutdown, its close) is the owner's EOF (fd-end).
   const fdPipes = new Map(), fdEnded = new Set();
   // What one of this process's fds is to a child's stdio (impl-proc.js): "own" (0 to 2, a pipe its parent gave
-  // it), "null" (/dev/null's), "file" (a regular file's); else undefined.
+  // it), "null" (/dev/null's), "file" (a regular file's, a FIFO's: fifo.js); else undefined.
   host.fdKind = (fd) => {
     if ((fd >= 0 && fd <= 2) || fdPipes.has(fd)) return "own";
     if (!host.vfs.fds.has(fd)) return undefined;
     try {
       const st = host.vfs.fstat(fd), type = st.mode & 0o170000;
-      return type === 0o020000 && st.rdev === 0x103 ? "null" : type === 0o100000 ? "file" : undefined;
+      return type === 0o020000 && st.rdev === 0x103 ? "null" : type === 0o100000 || type === 0o010000 ? "file" : undefined;
     } catch { return undefined; }
   };
   // What a child wrote to one of this process's fds (its stdio's { fd }): out as this process's own, else into the file at
@@ -582,6 +582,8 @@ async function boot(m) {
     execPath: EXEC_PATH,
   });
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: proc }, { prefix: "/", vfs: root }], stdio);
+  // FIFOs on the mounts: their pipes the controller's (fifo.js)
+  if (m.fifos) host.vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall, post: hostPost });
   // The controller's /proc of this process (proc-info): at its start and when its cwd changes (impls.js chdir).
   host.cwdChanged = () => { if (m.proc && !host.thread) hostPost({ type: "proc-info", cwd: host.cwd }); };
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
@@ -892,20 +894,22 @@ async function boot(m) {
   // A program that is not on the host: the guest's lookup (the controller stats what its PATH makes of the name there),
   // so that one that is nowhere is ENOENT, as node's spawn has it, not what the guest says of it (the shell of
   // `sh -c` is there: its own 127).
+  // Its spawn's error (libuv's, negative), or 0: in a pod without a guest a child only the guest would run fails to
+  // spawn with ENOENT, the parent going on (a node that needs regular node too: an option, WEBPOD_NODE=guest; node's
+  // spawn throws other errors where ENOENT is its error event).
   const nowhere = (o, r) => {
     if (noGuest && r.kind === "guest") {
       hostPost({ type: "needs-guest", argv: o.args?.length ? [...o.args] : [o.file], reason: r.reason ?? "" });
-      if (/^node option|^WEBPOD_NODE=guest/.test(r.reason ?? "")) throw unsupported(r.reason + " (this pod has no guest to run it in)");
-      host.trace("spawn-enoent", o.file + " (no guest)");
-      return true;
+      host.trace("spawn-enoent", o.file + " (no guest: " + r.reason + ")");
+      return -2; // UV_ENOENT
     }
-    if (r.kind !== "guest" || r.reason !== "not found on the host") return false;
+    if (r.kind !== "guest" || r.reason !== "not found on the host") return 0;
     const cwd = absDir(o.cwd ?? host.cwd), at = (p) => absDir(p.startsWith("/") ? p : cwd + "/" + p);
     const dirs = o.file.includes("/") ? [null] : (o.env?.PATH ?? "/bin:/usr/bin").split(":");
     const candidates = dirs.map((d) => (d === null ? at(o.file) : at(d || ".") + "/" + o.file));
-    if (ctlCall({ type: "guest-which", candidates }).found) return false;
+    if (ctlCall({ type: "guest-which", candidates }).found) return 0;
     host.trace("spawn-enoent", o.file);
-    return true;
+    return -2;
   };
   // A child's stdio of one of this process's files: what the child writes there this
   // process writes into the file at its offset, through a dup of the fd (the child's, as natively: this process may close
@@ -958,7 +962,8 @@ async function boot(m) {
     const r = o.pty ? { kind: "guest", argv: [o.file, ...o.args], reason: "a terminal (node-pty)" } : routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
-    if (!o.pty && nowhere(o, r)) return { error: -2 }; // UV_ENOENT
+    const missing = o.pty ? 0 : nowhere(o, r);
+    if (missing) return { error: missing };
     let guest = r.kind === "guest";
     const ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
@@ -1046,6 +1051,10 @@ async function boot(m) {
           if (exited || n !== feeds) return;
           const b = new Uint8Array(FEED_CHUNK);
           let k = 0;
+          // (a FIFO's: its bytes once there, this process's other work going on meanwhile)
+          const ready = host.vfs.whenReadable(f.fd);
+          if (ready) await ready;
+          if (exited || n !== feeds) return;
           try { k = host.vfs.read(f.fd, b, 0, b.length, f.at); } catch {}
           if (!k) break;
           f.at += k;
@@ -1162,7 +1171,8 @@ async function boot(m) {
     drainAll();
     const r = routeOf(o);
     host.trace("spawnSync", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
-    if (nowhere(o, r)) return { pid: 0, status: null, signal: null, output: null, error: -2 };
+    const missing = nowhere(o, r);
+    if (missing) return { pid: 0, status: null, signal: null, output: null, error: missing };
     if (r.kind === "answer") {
       const out = te.encode(r.stdout ?? "");
       if (o.stdio[1] === "inherit" || o.stdio[1]?.fd) host.writeFd(o.stdio[1]?.fd ?? 1, out);
@@ -1281,6 +1291,12 @@ async function boot(m) {
       // path is on (MountVfs.sync, syncfs); blocking, an error thrown as fs's ({ code, errno }).
       sync: () => host.vfs.sync(),
       syncfs: (p) => host.vfs.syncfs(absDir(String(p))),
+      // FIFOs (fifo.js) for the host shell, whose jobs run in this process: mkfifo(3), an open whose wait for the other
+      // end does not hold the thread (a promise of the fd), and promises of an end readable or writable (null: now).
+      mkfifo: (p, mode) => host.vfs.mknod(absDir(String(p)), 0o010000 | (Number(mode) & 0o7777)),
+      openAsync: (p, flags, mode) => host.vfs.openAsync(absDir(String(p)), flags, mode),
+      whenReadable: (fd) => host.vfs.whenReadable(fd),
+      whenWritable: (fd) => host.vfs.whenWritable(fd),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
     }),
     configurable: true,

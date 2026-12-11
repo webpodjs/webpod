@@ -13,7 +13,7 @@
 // (logs, console bytes, engine exit) and asks for relay tokens (the app's getToken).
 import { Pod } from "../pod.js";
 import { WebPodError } from "../errors.js";
-import { deleteLocalStorage, listLocalStorage } from "../storage.js";
+import { deleteLocalSharedStorage, deleteLocalStorage, listLocalSharedStorage, listLocalStorage } from "../storage.js";
 import { registryOff } from "../storage-registry.js";
 import { keepPageOnRestore } from "../bfcache.js";
 import type { BackendProcess, BootOptions, FsWatchOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
@@ -107,6 +107,9 @@ function serve(port: MessagePort, appOrigin: string): void {
         cancel?.close();
       }
     },
+    // Pod.listSharedStorage and Pod.deleteSharedStorage with this execution origin: what its pods share in its storage.
+    "storage.listShared": ([options]) => listLocalSharedStorage({ sizes: (options as { sizes?: unknown } | undefined)?.sizes === true }),
+    "storage.deleteShared": ([options]) => deleteLocalSharedStorage({ tools: (options as { tools: true | string[] } | undefined)?.tools as true | string[] }),
     async boot([key, spec, callbacks]) {
       const k = String(key);
       if (pods.has(k)) throw new WebPodError("EINVAL", `pod ${k} exists`);

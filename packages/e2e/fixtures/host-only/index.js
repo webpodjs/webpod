@@ -50,6 +50,10 @@ async function run() {
     out.git = await pod.exec("git", ["status"]).then(() => "ran", (e) => e.code + ": " + e.message);
     // (each told to needsguest listeners: the shell's, the node child's, the page's own)
     out.needs = needs.slice();
+    // A node child that needs regular node: its spawn fails (ENOENT), the parent goes on.
+    const n0 = needs.length;
+    const opt = await pod.exec("node", ["-e", "const cp = require('child_process'); console.log(cp.spawnSync(process.execPath, ['--cpu-prof', 'x.js']).error?.code); cp.spawn(process.execPath, ['--cpu-prof', 'x.js']).on('error', (e) => console.log(e.code)); setTimeout(() => console.log('alive'), 200)"]);
+    out.childOption = { code: opt.code, stdout: opt.stdout, stderr: opt.stderr, needs: needs.slice(n0).map((e) => e.reason) };
     // A tool's command, its launcher in $HOME/.webpod/bin as wpm writes it (wprobe, a WASI preview1 test program): its
     // program on the WASI runner. Written by the page: the launchers are read again once a process ended (wpm's).
     const { wprobeTool } = await import("/host-exec/test/fixtures/wprobe/wprobe.js");
