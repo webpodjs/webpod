@@ -719,6 +719,8 @@ export async function bootPod(options = {}) {
   if (options.preview !== false) await registerPreview();
   // A host-only pod (guest: false): no engine and no image, host processes only.
   const hostOnly = options.guest === false;
+  // (guest "on-demand": host-only until pod.attachGuest(), with the image's engine and volumes for then)
+  const onDemand = options.guest === "on-demand";
   const name = options.image ?? Object.keys(images)[0];
   const image = hostOnly ? {} : images[name];
   if (!image) throw new Error("webpod: unknown image " + name + "; add it to the Vite plugin's images");
@@ -737,9 +739,9 @@ export async function bootPod(options = {}) {
   // app says so (executionOrigin: false here or in the plugin's options): code npm installs would
   // run with the app's privileges.
   // (a host-only pod's are node's at once; host-exec's logs onLog's too, unless hostExec has an onLog of its own)
-  const hostExec = (options.hostExec || hostOnly) && {
+  const hostExec = (options.hostExec || hostOnly || onDemand) && {
     ...(urls.hostExec ? { workerUrl: at(urls.hostExec), ...(urls.hostExecTree ? { tree: at(urls.hostExecTree) } : {}) } : {}),
-    ...(hostOnly ? { node: true } : {}),
+    ...(hostOnly || onDemand ? { node: true } : {}),
     // (what the image's PATH holds: a wpm tool spawned before the guest is up is routed as once it is)
     ...(image?.guestPath ? { guestPath: image.guestPath } : {}),
     ...log,
@@ -757,7 +759,7 @@ export async function bootPod(options = {}) {
     // processes need all of it shared (node_modules too).
     dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : hostExec?.node ? { localPaths: [] } : {},
     // The image's host shares (hostExec's $HOME and /tmp): their devices are in its boot snapshot's layout.
-    ...(image.shares ? { shares: image.shares } : {}), ...options.fs,
+    ...(image.shares ? { shares: image.shares } : {}), ...(onDemand ? { volumes: "later" } : {}), ...options.fs,
   };
   // An ephemeral pod (nothing of it kept: its storage in memory): no persist name, its FS Worker's init says so.
   if (options.ephemeral) init.ephemeral = options.ephemeral;
@@ -788,6 +790,7 @@ export async function bootPod(options = {}) {
   if (exec) {
     return Pod.boot({
       executionOrigin: frame,
+      ...(onDemand ? { guest: "on-demand" } : {}),
       waitFor: options.waitFor,
       memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
       cpus: options.cpus,
@@ -811,6 +814,7 @@ export async function bootPod(options = {}) {
   }
   return Pod.boot({
     executionOrigin: false,
+    ...(onDemand ? { guest: "on-demand" } : {}),
     waitFor: options.waitFor,
     // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
     memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),

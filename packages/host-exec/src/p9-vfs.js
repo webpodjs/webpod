@@ -20,7 +20,7 @@ const ABSENT_STREAK = 4;
 // Read-ahead: the window a sequential read gets next, and what the windows of a client's fds hold at most.
 const AHEAD_NEXT = 256 << 10, AHEAD_BUDGET = 8 << 20;
 const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
-const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFREG = 0o100000;
+const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFREG = 0o100000, S_IFIFO = 0o010000;
 const DT = { 1: "fifo", 2: "char", 4: "dir", 6: "block", 8: "file", 10: "link", 12: "socket" };
 const te9 = new TextEncoder(), td9 = new TextDecoder();
 
@@ -988,6 +988,9 @@ export class P9Vfs {
     try {
       // Not sent with the open, or the open took its slow path (a symlink on the way: its fid, which may be the same
       // number, was let go), or the read failed: the plain read.
+      // (a FIFO: its open and reads, MountVfs's)
+      const a = sent.took ? attr : this.fd(fd).attr;
+      if (a && !this.lerror(a) && (new DataView(a.buffer, a.byteOffset).getUint32(28, true) & S_IFMT) === S_IFIFO) return null;
       if (!sent.took || this.lerror(attr) || this.lerror(data)) return this.readAll(fd);
       const size = this.attrs(new Dec(attr)).size, d = new Dec(data), n = d.u32(), f = this.fd(fd);
       const buf = new Uint8Array(Math.max(size, n, 4096));
@@ -1024,13 +1027,15 @@ export class P9Vfs {
         this.post(new Enc(T.READ).u32(fid).u64(0).u32(ahead.want).done(), (r) => { ahead.data = r; });
       } };
     }
-    const fast = this.post && this.gen ? this.openPipelined(path, flags, mode, after) : null;
+    // (the attributes of what it opens, with the open's requests: a FIFO's open is MountVfs's, fifoStat)
+    const probe = !after && this.post ? { attr: null } : null;
+    const fast = this.post && this.gen ? this.openPipelined(path, flags, mode, after, probe) : null;
     return () => {
       const got = fast && fast();
       // after (readFile): whether what it sent went with the fid the open took.
       if (after) after.took = !!got;
-      const { fid, qid } = got || this.openSlow(path, flags, mode);
-      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), acc: flags & O.ACCMODE, dir: !!(qid.type & QTDIR), path, ino: qid.path, made: !!(flags & (O.CREAT | O.TRUNC)) };
+      const { fid, qid, attr } = got || this.openSlow(path, flags, mode);
+      const fd = this.nextFd++, f = { fid, pos: 0, append: !!(flags & O.APPEND), acc: flags & O.ACCMODE, dir: !!(qid.type & QTDIR), path, ino: qid.path, made: !!(flags & (O.CREAT | O.TRUNC)), attr: (got ? probe?.attr ?? (ahead ? ahead.attr : null) : attr) ?? null };
       this.fds.set(fd, f);
       if (flags & O.TRUNC && !f.dir) this.inoChanged(f.ino);
       if (ahead && after.took && !f.dir) this.keepAhead(fd, f, ahead);
@@ -1046,14 +1051,23 @@ export class P9Vfs {
     }
   }
   openOnce(path, flags, mode) {
-    let fid, qid;
+    let fid, qid, attr = null;
     try {
       ({ fid, qid } = this.resolve(path, !(flags & O.NOFOLLOW)));
       if (flags & O.CREAT && flags & O.EXCL) { this.clunk(fid); throw this.err(17); }
       if (qid.type & QTSYMLINK) { this.clunk(fid); throw this.err(40); }
       if (flags & O.DIRECTORY && !(qid.type & QTDIR)) { this.clunk(fid); throw this.err(20); }
       if (qid.type & QTDIR && (flags & O.ACCMODE) !== O.RDONLY) { this.clunk(fid); throw this.err(21); }
-      try { this.rpc(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY)).done()); } catch (e) { this.clunk(fid); throw e; }
+      const lopen = new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY)).done();
+      if (this.post) {
+        // (its attributes in the same round trip: fifoStat's)
+        let lo;
+        this.post(lopen, (r) => { lo = r; });
+        this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
+        this.drain();
+        const le = this.lerror(lo);
+        if (le) { this.clunk(fid); throw le; }
+      } else try { this.rpc(lopen); } catch (e) { this.clunk(fid); throw e; }
     } catch (e) {
       if (!(flags & O.CREAT) || e?.code !== "ENOENT") throw e;
       const p = this.parent(path);
@@ -1065,7 +1079,7 @@ export class P9Vfs {
       catch (e2) { this.clunk(fid); throw e2; }
       this.named([...p.dirNames, p.name].join("/"), "file");
     }
-    return { fid, qid };
+    return { fid, qid, attr };
   }
   /**
    * open() in one round trip (returns the parse of the replies, for after drain), from the deepest cached directory: Twalk + Tlopen of the path and, with O_CREAT
@@ -1074,7 +1088,7 @@ export class P9Vfs {
    * succeed. Anything it is not sure of (a symlink, an error other than the plain ones) undoes what it got
    * and returns null for the component-by-component path. Throws what that path would.
    */
-  openPipelined(path, flags, mode, after) {
+  openPipelined(path, flags, mode, after, probe) {
     this.fresh();
     const names = this.namesOf(path);
     if (!names.length) return null;
@@ -1116,6 +1130,7 @@ export class P9Vfs {
     this.post(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY) & ~(create && flags & O.EXCL ? O.TRUNC : 0)).done(), (r) => { lopen = r; });
     // What the caller sends on the opened file with it (readFile): taken in order, it fails as the open did.
     if (!create) after?.send(fid);
+    if (probe) this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { probe.attr = r; });
     if (create) {
       cfid = this.fid();
       const { gid, umask } = this.creds();
@@ -1178,6 +1193,14 @@ export class P9Vfs {
     return null;
   }
   close(fd) { const finish = this.closeBegin(fd); if (this.fdPending) this.drain(); return finish(); }
+  /** fd's stat when its file is a FIFO, from its open's attributes where they came with it (MountVfs's open), else null. */
+  fifoStat(fd) {
+    const f = this.fds.get(fd), a = f?.attr;
+    if (!a) return null;
+    f.attr = null;
+    if (this.lerror(a) || (new DataView(a.buffer, a.byteOffset).getUint32(28, true) & S_IFMT) !== S_IFIFO) return null;
+    return this.attrs(new Dec(a));
+  }
   // A write-behind failure shows at close, as with a kernel's page cache: finish() after the writes' replies.
   closeBegin(fd) {
     const f = this.fd(fd);
@@ -1662,7 +1685,35 @@ const fail = (code, errno) => { throw { code, errno: -errno }; };
  */
 export class MountVfs {
   /** stdio: the vfs that owns fds 0-2 (the process's inherited stdio). */
-  constructor(mounts, stdio) { this.mounts = [...mounts].sort((a, b) => b.prefix.length - a.prefix.length); this.fds = new Map(); this.nextFd = 100; if (stdio) for (let i = 0; i < 3; i++) this.fds.set(i, { v: stdio, inner: i }); }
+  constructor(mounts, stdio) { this.mounts = [...mounts].sort((a, b) => b.prefix.length - a.prefix.length); this.fds = new Map(); this.nextFd = 100; this.fifo = null; this.fifoNoWait = false; if (stdio) for (let i = 0; i < 3; i++) this.fds.set(i, { v: stdio, inner: i }); }
+  /**
+   * The fd of v's open inner: a FIFO's (fifo.js, with this.fifo: the pod's FIFOs) is an end of its pipe, the mount's
+   * open of the node let go.
+   */
+  fdOf(v, inner, flags, path) {
+    const st = this.fifo && v.fifoStat?.(inner);
+    if (st) {
+      let end;
+      try { end = this.fifo.open((v.prefix || "/") + ":" + st.ino, st, flags, !this.fifoNoWait, path); } finally { v.close(inner); }
+      v = this.fifo;
+      inner = end;
+    }
+    const fd = this.nextFd++;
+    this.fds.set(fd, { v, inner });
+    return fd;
+  }
+  /** open() whose wait for a FIFO's other end does not hold the thread: a promise of the fd. */
+  async openAsync(p, flags, mode) {
+    this.fifoNoWait = true;
+    let fd;
+    try { fd = this.open(p, flags, mode); } finally { this.fifoNoWait = false; }
+    const f = this.fds.get(fd), w = f.v === this.fifo ? this.fifo.whenOpen(f.inner) : null;
+    if (w) { try { await w; } catch (e) { this.close(fd); throw e; } }
+    return fd;
+  }
+  /** For a FIFO's end: a promise of fd readable (whenReadable), of room (whenWritable); null: now, or no FIFO's. */
+  whenReadable(fd) { const f = this.fds.get(fd); return f && f.v === this.fifo ? this.fifo.whenReadable(f.inner) : null; }
+  whenWritable(fd) { const f = this.fds.get(fd); return f && f.v === this.fifo ? this.fifo.whenWritable(f.inner) : null; }
   find(path) {
     for (let i = 0; i < this.mounts.length; i++) { const m = this.mounts[i]; if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; }
     throw { code: "ENOENT", errno: -2 };
@@ -1720,7 +1771,7 @@ export class MountVfs {
     if (op === "stat") return v.begin ? v.begin("stat", p, a1) : () => v.stat(p, a1);
     if (op === "open") {
       const fin = v.begin ? v.begin("open", p, a1, a2) : () => v.open(p, a1, a2);
-      return () => { const inner = fin(), fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; };
+      return () => this.fdOf(v, fin(), a1, p);
     }
     if (op === "mkdir") return v.begin ? v.begin("mkdir", p, a1) : () => v.mkdir(p, a1);
     if (op === "mkdirp") return v.begin ? v.begin("mkdirp", p, a1, a2) : () => a2(p);
@@ -1749,13 +1800,13 @@ export class MountVfs {
   open(p, flags, mode) {
     const t = trail(clean(p));
     if (t) return this.openTrail(t, flags, mode, (b, f, m) => this.open(b, f, m));
-    return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; });
+    return this.on(p, (v, p) => this.fdOf(v, v.open(p, flags, mode), flags, p));
   }
   /** open() for reading with a read-ahead where the mount has one (P9Vfs.openAhead). */
   openAhead(p, flags) {
     const t = trail(clean(p));
     if (t) return this.openTrail(t, flags, 0o666, (b, f) => this.openAhead(b, f));
-    return this.on(p, (v, p) => { const inner = v.openAhead ? v.openAhead(p, flags) : v.open(p, flags, 0o666); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; });
+    return this.on(p, (v, p) => this.fdOf(v, v.openAhead ? v.openAhead(p, flags) : v.open(p, flags, 0o666), flags, p));
   }
   /** What p is, where its mount knows (P9Vfs.entryType): "file", "dir", null (nothing), else undefined. */
   entryType(p) {

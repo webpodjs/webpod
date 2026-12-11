@@ -150,6 +150,21 @@ function serve(port: MessagePort, appOrigin: string): void {
         ...guestInfo(p),
       };
     },
+    // An on-demand pod's guest (pod.attachGuest()): what it brings comes with the guest event, before the answer.
+    async attachGuest([key]) {
+      const k = String(key), p = pod(k), b = p.backend as Partial<EngineBackend>;
+      // (the app's routes of its spawns: a pod with a guest's from now on)
+      const off = p.on("guest-state", (s) => s === "booting" && rpc.emit("hostExecState", { key: k, state: hostExecState(p) }));
+      try {
+        await p.attachGuest();
+      } catch (e) {
+        off();
+        rpc.emit("guest", { key: k, state: "failed", error: toWireError(e), timeline: b.timeline ?? [] });
+        throw e;
+      }
+      off();
+      rpc.emit("guest", { key: k, state: "ready", ...guestInfo(p) });
+    },
     // The app watches the pod's listening ports (pod.net.on("listen" | "close")): this frame's Pod merges the host
     // processes' and the guest's, and its events go to the app as netListen.
     "net.watch"([key, on]) {
@@ -285,8 +300,9 @@ function serve(port: MessagePort, appOrigin: string): void {
     const deny: NetworkRoute = { host: app.hostname.replace(/^\[|\]$/g, ""), ports: Number(app.port || (app.protocol === "https:" ? 443 : 80)), via: "deny" };
     const network: NetworkOptions = { ...spec.network, routes: [...(spec.network?.routes ?? []), deny] };
     if (spec.network?.relay && has.has("network.relay.getToken")) network.relay = { ...spec.network.relay, getToken: () => rpc.call<string>("getToken", [key]) };
-    // (an ephemeral pod: its FS Worker's init says so)
-    const fsInit = spec.ephemeral ? { ephemeral: spec.ephemeral } : undefined;
+    // (an ephemeral pod: its FS Worker's init says so; an on-demand pod's opens the image's volumes at its attach)
+    const extra = { ...(spec.ephemeral ? { ephemeral: spec.ephemeral } : {}), ...(spec.guest === "on-demand" ? { volumes: "later" } : {}) };
+    const fsInit = Object.keys(extra).length ? extra : undefined;
     return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object, fsInit) };
   }
 }
