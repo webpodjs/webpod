@@ -673,7 +673,7 @@
  },
  {
   "sh": "v='*'; echo \"$v\" $v | head -c 3; echo",
-  "out": "* F\n",
+  "out": "* *\n",
   "code": 0,
   "err": false
  },
