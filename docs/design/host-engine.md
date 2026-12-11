@@ -165,4 +165,4 @@ The device Worker consumes `fromEngine` (frames / block requests) and produces i
 ## 6. Modes
 
 - **iso**: as above.
-- **noiso**: no `SharedArrayBuffer` at all. Not implemented: `PodHost.start` fails with `UNSUPPORTED`. A possible design is a single-threaded engine build with the host backends co-located in the engine Worker, pumped from a QEMU main-loop hook.
+- **noiso**: no `SharedArrayBuffer` at all. Not implemented: `PodHost.start` fails with `UNSUPPORTED`. A possible design is a single-threaded engine build with the host backends co-located in the engine Worker, pumped from a QEMU main-loop hook (draft: [noiso.md](noiso.md)).
