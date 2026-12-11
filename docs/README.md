@@ -13,11 +13,12 @@ For app authors embedding webpod.
 | [Deployment & Isolation](deploy.md) | [简体中文](deploy.zh-CN.md) |
 | [Host Processes (Fast Node.js)](host-exec.md) | [简体中文](host-exec.zh-CN.md) |
 | [WebAssembly CLI Tools (`wpm`)](tools.md) | [简体中文](tools.zh-CN.md) |
+| [Upgrading to 0.6](upgrade-0.6.md) | [简体中文](upgrade-0.6.zh-CN.md) |
 | [Upgrading to 0.5](upgrade-0.5.md) | [简体中文](upgrade-0.5.zh-CN.md) |
 | [Upgrading to 0.4](upgrade-0.4.md) | [简体中文](upgrade-0.4.zh-CN.md) |
 | [Upgrading to 0.3](upgrade-0.3.md) | [简体中文](upgrade-0.3.zh-CN.md) |
 
-Release notes: [0.5.0](release-notes/0.5.0.md), [0.4.4](release-notes/0.4.4.md), [0.4.3](release-notes/0.4.3.md), [0.4.2](release-notes/0.4.2.md), [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
+Release notes: [0.6.0](release-notes/0.6.0.md), [0.5.1](release-notes/0.5.1.md), [0.5.0](release-notes/0.5.0.md), [0.4.4](release-notes/0.4.4.md), [0.4.3](release-notes/0.4.3.md), [0.4.2](release-notes/0.4.2.md), [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
 
 ## Contributing
 
