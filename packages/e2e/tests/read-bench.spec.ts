@@ -13,7 +13,7 @@ const files = Number(process.env.WEBPOD_E2E_BENCH_FILES ?? 30000);
 for (const mode of ['packs=0', 'packs=1', 'migrate=1']) {
   test(`host reads of ${files} files (${mode})`, async ({ page, browserName }) => {
     test.skip(!bench || !built, 'set WEBPOD_E2E_BENCH=1 (and build packages/fs-worker, net-worker and host-exec)');
-    test.skip(mode === 'migrate=1' && browserName === 'webkit', 'WebKit moves no file into packs in the background');
+    test.skip(mode === 'migrate=1' && browserName === 'webkit', "WebKit moves a page's share at a time, where packs are on (not by default in Linux WebKit): scripts/boot-bench.mjs");
     test.setTimeout(1_200_000);
     await page.goto(`/read-bench/index.html?files=${files}&${mode}`);
     const r = await page.evaluate(() => (window as unknown as { __readBench: Promise<Record<string, any>> }).__readBench);

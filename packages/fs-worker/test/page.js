@@ -2417,10 +2417,11 @@ async function packs(opfs) {
   check("packs: packs: false takes the store back to version 1, every file there", bad === -1 && !dir2["packs/"] && !dir2["meta2.a"] && !dir2["meta2.b"],
     { bad, dir2 });
   await stop(wk);
-  // Unset, outside WebKit: those files, objects of their own again, move into packs in the background once the devices
-  // are quiet (a second without a request), each logged at a sync and its object removed at the next.
-  if (!webkit) {
-    ({ wk, ws } = await start(undefined));
+  // Unset (outside WebKit; in WebKit packs: true, Linux's default being off): those files, objects of their own again,
+  // move into packs in the background once the devices are quiet (a second without a request), each logged at a sync
+  // and its object removed at the next. WebKit: a page's share at a time, all of these 40 in one.
+  {
+    ({ wk, ws } = await start(webkit ? true : undefined));
     let stats, dir3;
     for (let i = 0; i < 40; i++) {
       await sleep(500);
@@ -2429,7 +2430,7 @@ async function packs(opfs) {
       if (stats.migrated?.workspace === N && dir3["blobs/"] === 0) break;
     }
     bad = await allBack(ws, want);
-    check("packs: by default outside WebKit, small files with objects of their own move into packs while the devices are quiet",
+    check(webkit ? "packs: in WebKit with packs on, small files with objects of their own move into packs while the devices are quiet" : "packs: by default outside WebKit, small files with objects of their own move into packs while the devices are quiet",
       bad === -1 && stats.migrated?.workspace === N && dir3["packs/"] === 1 && dir3["blobs/"] === 0, { bad, migrated: stats.migrated, dir3 });
     await stop(wk);
   }
