@@ -1273,6 +1273,10 @@ async function boot(m) {
       useSignals: () => host.useSignals(),
       // sh -c's runner (host-sh.js): the source its route's node -e evaluates
       shell: SHELL_RUNNER,
+      // sync(2) and syncfs(2), which node has not (a shell's sync): every 9P mount's store made durable, or the one
+      // path is on (MountVfs.sync, syncfs); blocking, an error thrown as fs's ({ code, errno }).
+      sync: () => host.vfs.sync(),
+      syncfs: (p) => host.vfs.syncfs(absDir(String(p))),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
     }),
     configurable: true,
