@@ -1,0 +1,55 @@
+9p: sync(2) and syncfs(2) reach the server (webpod)
+
+v9fs has no sync_fs and its write_inode sends nothing, so a guest's sync(2) and
+syncfs(2) made no 9P request: with cache=none the client holds nothing to write
+back, but the webpod FS Worker holds what is not durable yet (new files, sizes
+and times of written ones), which went to storage only at its own next sync.
+sync_fs now sends, for its wait pass, a Tfsync on the root's fid with bit 0x2
+set in its datasync word, which that server takes for a sync of the whole tree.
+Linux sends 0 or 1 there; a server that does not know the bit fsyncs the root
+directory. Its error reaches syncfs(2) (sync(2) ignores it, as Linux does).
+
+--- a/fs/9p/vfs_super.c
++++ b/fs/9p/vfs_super.c
+@@ -316,6 +316,33 @@ static int v9fs_write_inode_dotl(struct inode *inode,
+ 	return 0;
+ }
+ 
++/*
++ * webpod: the guest's sync(2) and syncfs(2) reach the server. Without a cache
++ * there is nothing to write back here, but the server holds what is not durable
++ * yet: a Tfsync on the root's fid with V9FS_FSYNC_SYNCFS in its datasync word
++ * asks it to make the whole tree durable (the webpod FS Worker's 9P server; a
++ * server that does not know the bit fsyncs the root directory). Sent once, for
++ * the wait pass: sync_filesystem() calls this without, then with it.
++ * generic_shutdown_super() calls it with sb->s_root already NULL.
++ */
++#define V9FS_FSYNC_SYNCFS 0x2
++
++static int v9fs_sync_fs(struct super_block *sb, int wait)
++{
++	struct p9_fid *fid;
++	int err;
++
++	/* not at umount either: its dentries, and so their fids, are gone */
++	if (!wait || !sb->s_root)
++		return 0;
++	fid = v9fs_fid_lookup(sb->s_root);
++	if (IS_ERR(fid))
++		return PTR_ERR(fid);
++	err = p9_client_fsync(fid, V9FS_FSYNC_SYNCFS);
++	p9_fid_put(fid);
++	return err;
++}
++
+ static const struct super_operations v9fs_super_ops = {
+ 	.alloc_inode = v9fs_alloc_inode,
+ 	.free_inode = v9fs_free_inode,
+@@ -336,6 +363,7 @@ static const struct super_operations v9fs_super_ops_dotl = {
+ 	.show_options = v9fs_show_options,
+ 	.umount_begin = v9fs_umount_begin,
+ 	.write_inode = v9fs_write_inode_dotl,
++	.sync_fs = v9fs_sync_fs,
+ };
+ 
+ struct file_system_type v9fs_fs_type = {
