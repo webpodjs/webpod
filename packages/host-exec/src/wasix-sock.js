@@ -123,6 +123,9 @@ export function wasixSockets(core, proc) {
     s.connecting = false;
     if (state === ST.FAILED) s.failed = true; else s.connected = true;
   };
+  // Its reading side shut (sock_shutdown's SHUT_RD): by this thread, or by another of the program's (each thread has
+  // its own s; the rx ring's reader end, closed, is theirs in common).
+  const rdShut = (s) => s.rdShut || (s.rdShut = s.rx.gone());
   const deadline = (s, opt) => { const t = s.opts.times[opt]; return t ? now() + Number(t) / 1e6 : Infinity; };
   // Waits until ready() (true), or the deadline (false); a signal the program handled ends it with EINTR (async: the
   // wait yielded, EINTR thrown in).
@@ -199,11 +202,12 @@ export function wasixSockets(core, proc) {
     refresh(s);
     if (!s.connected) { if (s.connecting && !nb && !(flags & RECV_DONTWAIT)) yield* wait(s, () => (refresh(s), !s.connecting), deadline(s, OPT.RECV_TIMEOUT)); refresh(s); }
     if (!s.connected) fail(s.connecting ? E.AGAIN : s.failed ? Atomics.exchange(s.st, ERR, 0) || E.NOTCONN : E.NOTCONN);
-    if (s.rdShut) return 0;
+    if (rdShut(s)) return 0;
     const want = room(list), end = deadline(s, OPT.RECV_TIMEOUT), peek = !!(flags & RECV_PEEK), all = !!(flags & RECV_WAITALL) && !peek;
     let got = 0;
     try {
       for (;;) {
+        if (rdShut(s)) return got;
         const n = s.rx.available();
         if (n > 0) {
           got += fill(s, list, got, Math.min(n, want - got), peek);
@@ -216,7 +220,7 @@ export function wasixSockets(core, proc) {
         if (err) return fail(Atomics.exchange(s.st, ERR, 0) || err);
         if (s.rx.closed()) return 0;
         if (nb || flags & RECV_DONTWAIT) { if (got > 0) return got; fail(E.AGAIN); }
-        if (!(yield* wait(s, () => s.rx.available() > 0 || s.rx.closed() || Atomics.load(s.st, ERR) !== 0, end))) { if (got > 0) return got; fail(E.AGAIN); }
+        if (!(yield* wait(s, () => s.rx.available() > 0 || s.rx.closed() || rdShut(s) || Atomics.load(s.st, ERR) !== 0, end))) { if (got > 0) return got; fail(E.AGAIN); }
       }
     } catch (e) { if (e?.wasi === E.INTR && got > 0) return got; throw e; }
   }
@@ -313,7 +317,7 @@ export function wasixSockets(core, proc) {
     if (s.listening) return Atomics.load(s.st, ACCEPTQ) > 0;
     if (s.type === DGRAM) return s.rx.available() >= DGRAM_HEADER;
     if (s.connecting) return false;
-    return !s.connected || s.rdShut || s.rx.available() > 0 || s.rx.closed() || Atomics.load(s.st, ERR) !== 0;
+    return !s.connected || rdShut(s) || s.rx.available() > 0 || s.rx.closed() || Atomics.load(s.st, ERR) !== 0;
   };
   const writable = (s) => {
     refresh(s);
@@ -346,7 +350,7 @@ export function wasixSockets(core, proc) {
       const err = s.failed || (s.connected && Atomics.load(s.st, ERR)) ? Atomics.load(s.st, ERR) || E.CONNREFUSED : 0;
       if (tag === 1) {
         const n = s.listening ? Atomics.load(s.st, ACCEPTQ) : s.type === DGRAM ? nextDgram(s) : s.rx.available();
-        return { n, hangup: s.type === STREAM && !s.listening && (s.rdShut || s.rx.closed() || Atomics.load(s.st, STATE) === ST.CLOSED), error: s.type === STREAM && s.rx.available() === 0 ? err : 0 };
+        return { n, hangup: s.type === STREAM && !s.listening && (rdShut(s) || s.rx.closed() || Atomics.load(s.st, STATE) === ST.CLOSED), error: s.type === STREAM && s.rx.available() === 0 ? err : 0 };
       }
       return { n: s.type === DGRAM ? DGRAM_MAX : s.tx.free(), hangup: s.type === STREAM && (s.wrShut || Atomics.load(s.st, STATE) === ST.CLOSED), error: err };
     },
@@ -466,7 +470,7 @@ export function wasixSockets(core, proc) {
       const s = sockOf(fd).s;
       refresh(s);
       const state = Atomics.load(s.st, STATE);
-      dv().setUint8(out, s.failed ? 3 : state === ST.CLOSED || (s.rdShut && s.wrShut) ? 2 : s.connected || s.listening || (s.type === DGRAM && s.local) ? 1 : 0);
+      dv().setUint8(out, s.failed ? 3 : state === ST.CLOSED || (rdShut(s) && s.wrShut) ? 2 : s.connected || s.listening || (s.type === DGRAM && s.local) ? 1 : 0);
     }),
     sock_addr_local: wrap((fd, out) => {
       const s = sockOf(fd).s;
@@ -585,7 +589,8 @@ export function wasixSockets(core, proc) {
       if (!(how & 3)) return E.INVAL;
       refresh(s);
       if (s.type === DGRAM || !s.connected) return E.NOTCONN;
-      if (how & SHUT_RD && !s.rdShut) { s.rdShut = true; s.rx.close(); }
+      // (a recv of another thread that waits wakes: its rdShut sees the ring's reader end closed)
+      if (how & SHUT_RD && !s.rdShut) { s.rdShut = true; s.rx.close(); Atomics.add(s.st, SEQ, 1); Atomics.notify(s.st, SEQ); }
       if (how & SHUT_WR && !s.wrShut) { s.wrShut = true; s.tx.close(); bell(s); }
     }),
   };

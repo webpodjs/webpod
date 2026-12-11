@@ -62,6 +62,9 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.equal(JSON.parse(r.stdout).mounts[0], "/workspace");
     // A pid below the host ones: no guest process can be there.
     assert.deepEqual(JSON.parse((await pod.exec("node", js(["killPid", 300, 0]))).stdout), { errno: 3 });
+    const needs = [];
+    pod.hostExec.on("needsguest", (e) => needs.push(e));
+    assert.throws(() => pod.hostExec.on("nosuchevent", () => {}), (e) => e.code === "EINVAL");
     // Routed to the guest at its start: refused, with the reason.
     await assert.rejects(pod.exec("node", ["--cpu-prof", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --cpu-prof needs the guest/.test(e.message));
     // (a pty is a host terminal: host-terminal.test.js)
@@ -72,6 +75,14 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     const f = await pod.exec("node", js(["fallback", "an addon without a wasm build", true]));
     assert.equal(f.code, 70);
     assert.match(f.stderr, /an addon without a wasm build; this program needs regular node, in the guest, which this pod does not have/);
+    // Each told to needsguest listeners: the page's starts (pid null), the host process that needed regular node.
+    assert.deepEqual(needs.slice(0, 3), [
+      { pid: null, argv: ["node", "--inspect", "x.js"], reason: "node option --inspect" },
+      { pid: null, argv: ["git", "status"], reason: "not a host program" },
+      { pid: needs[2]?.pid, argv: needs[2]?.argv, reason: "an addon without a wasm build" },
+    ]);
+    assert.equal(typeof needs[2].pid, "number");
+    assert.equal(needs.length, 3);
     // The file system outside the mounts.
     await assert.rejects(pod.fs.readFile("/etc/hosts"), (e) => e.code === "ENOENT" && /only \/workspace/.test(e.message));
     await assert.rejects(pod.fs.writeFile("/opt/x", "x"), (e) => e.code === "EROFS");

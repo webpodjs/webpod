@@ -4,10 +4,10 @@
 import { WebPodError } from "../errors.js";
 import { deferredProcess } from "../host/backend.js";
 import type { BackendProcess, BackendSpawnRequest, PodBackend, PodListenChange, PodListens } from "../types.js";
-import type { HostExecController, HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "./controller.js";
+import type { HostExecController, HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "./controller.js";
+import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import type { RouteContext } from "./route.js";
 
-type Fallback = (event: HostExecFallback) => void;
 type Listen = (change: PodListenChange) => void;
 
 export class PendingHostExec implements HostExecSide {
@@ -17,7 +17,7 @@ export class PendingHostExec implements HostExecSide {
   #error: Error | null = null;
   #enabled: boolean | null = null;
   /** Subscriptions made before the controller: their unsubscribe from it once it is up (null before). */
-  readonly #fallbacks = new Map<Fallback, (() => void) | null>();
+  readonly #events = new Set<{ event: HostExecEvent; listener: (event: never) => void; off: (() => void) | null }>();
   readonly #listens = new Map<Listen, (() => void) | null>();
   readonly #statusListeners = new Map<(s: HostExecStatus) => void, (() => void) | null>();
   #disposed = false;
@@ -38,7 +38,7 @@ export class PendingHostExec implements HostExecSide {
         }
         this.#c = c;
         if (this.#enabled !== null) c.enabled = this.#enabled;
-        for (const l of this.#fallbacks.keys()) this.#fallbacks.set(l, c.on("fallback", l));
+        for (const s of this.#events) s.off = c.on(s.event, s.listener as never);
         for (const l of this.#listens.keys()) this.#listens.set(l, c.listens.watch(l));
         for (const l of this.#statusListeners.keys()) this.#statusListeners.set(l, c._onStatus(l));
         this.#statusChanged();
@@ -83,9 +83,15 @@ export class PendingHostExec implements HostExecSide {
     return (await this.up).addTree(tree, options);
   }
 
-  on(event: "fallback", listener: Fallback): () => void {
-    if (event !== "fallback") throw new WebPodError("EINVAL", `unknown hostExec event: ${String(event)}`);
-    return this.#subscribe(this.#fallbacks, listener, (c) => c.on("fallback", listener));
+  on<E extends HostExecEvent>(event: E, listener: (event: HostExecEvents[E]) => void): () => void {
+    if (this.#c) return this.#c.on(event, listener);
+    HostExecListeners.check(event);
+    const s = { event, listener: listener as (event: never) => void, off: null as (() => void) | null };
+    this.#events.add(s);
+    return () => {
+      s.off?.();
+      this.#events.delete(s);
+    };
   }
 
   /** @internal `status` changed (an execution origin's mirror): "starting", then the controller's. */
