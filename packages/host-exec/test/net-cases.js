@@ -33,6 +33,13 @@ export const netCases = (origin) => threadsToo([
   // select, getaddrinfo, getnameinfo on wasix-lite): every one prints what its native build prints and ends as it does
   // (sock-sigpipe by SIGPIPE: 128 + 13); sock-child and sock-bulk talk to a child of its own (4 MiB each way, through
   // the rings' backpressure).
+  // A thread waits in a recv of a connected socket while another shuts it down (SHUT_RDWR): the recv returns 0 at once,
+  // as natively (each thread had its own idea of the socket's shutdown: the recv waited on).
+  { name: "wasix-threads-sock-shutdown", hostOnly: true, files: { "wxprobe-threads.wasm": wxprobeThreads, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os');\nfs.chmodSync('wxprobe-threads.wasm', 0o755);\nconst r = spawnSync('./wxprobe-threads.wasm', ['thread-sock-shutdown'], { encoding: 'utf8', timeout: 20000 });\nprocess.stdout.write(r.stdout + r.stderr + '[status ' + (r.status ?? 128 + os.constants.signals[r.signal]) + ']\\n');\n" }, args: ["main.js"], stdout: lines(
+    "shutdown SHUT_RDWR: 0 ",
+    "the other thread's recv: 0, after 100 ms or more 1, before 1 s 1",
+    "[status 0]",
+  ) },
   { name: "wasix-wxprobe-sock", hostOnly: true, files: { "wxprobe.wasm": wxprobe, "main.js": "const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os'), path = require('path');\nfs.chmodSync('wxprobe.wasm', 0o755);\nfor (const s of ['sock-tcp','sock-nonblock','sock-refused','sock-udp','sock-resolve','sock-opts','sock-errors','sock-child','sock-bulk','sock-unix','sock-sigpipe']) {\n  const r = spawnSync('./wxprobe.wasm', [s], { encoding: 'utf8', env: { ...process.env, WXPROBE_SELF: path.resolve('wxprobe.wasm') } });\n  process.stdout.write('=== ' + s + '\\n' + r.stdout + r.stderr + '[status ' + (r.status ?? 128 + os.constants.signals[r.signal]) + ']\\n');\n}\n" }, args: ["main.js"], stdout: lines(
     "=== sock-tcp",
     "listening: AF_INET 127.0.0.1, a port: 1",

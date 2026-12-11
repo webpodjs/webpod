@@ -11,7 +11,8 @@ import type { PodStorageInfo, SharedStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
-import type { HostExecFallback, HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
+import type { HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
+import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "../host-exec/events.js";
 import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
 
@@ -58,11 +59,11 @@ interface RemoteHostExecState {
 /**
  * pod.hostExec for a pod in an execution origin: the controller runs there (host Workers, their
  * sessions, the shared node lib and wasm Modules); this side mirrors its status, sets `enabled`
- * over the control port and relays its fallback events. The backend's spawn runs a request there,
+ * over the control port and relays its events (fallback, needsguest). The backend's spawn runs a request there,
  * where the controller routes it; `runnerOf` tells the same route here for PodProcess.runner.
  */
 class RemoteHostExec implements HostExecSide {
-  readonly #listeners = new Set<(e: HostExecFallback) => void>();
+  readonly #listeners = new HostExecListeners();
   #state: RemoteHostExecState;
   readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
   readonly #memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>;
@@ -111,10 +112,8 @@ class RemoteHostExec implements HostExecSide {
     void this.#setEnabled(on).then((s) => (this.#state = s), () => {});
   }
 
-  on(event: "fallback", listener: (event: HostExecFallback) => void): () => void {
-    if (event !== "fallback") throw new WebPodError("EINVAL", `unknown hostExec event: ${String(event)}`);
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+  on<E extends HostExecEvent>(event: E, listener: (event: HostExecEvents[E]) => void): () => void {
+    return this.#listeners.add(event, listener);
   }
 
   /** @internal The execution origin's controller changed its status (this tab took the workspace over). */
@@ -122,15 +121,9 @@ class RemoteHostExec implements HostExecSide {
     this.#state = s;
   }
 
-  /** @internal A fallback event of the execution origin's controller. */
-  _fallback(e: HostExecFallback): void {
-    for (const l of this.#listeners) {
-      try {
-        l(e);
-      } catch {
-        // a listener's error is its own
-      }
-    }
+  /** @internal An event of the execution origin's controller. */
+  _event<E extends HostExecEvent>(event: E, e: HostExecEvents[E]): void {
+    this.#listeners.emit(event, e);
   }
 
   spawn(): null {
@@ -167,7 +160,7 @@ interface Frame {
 interface PodLink {
   callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>>;
   exited: (exit: EngineExit) => void;
-  fallback?: (e: HostExecFallback) => void;
+  hostExecEvent?: <E extends HostExecEvent>(event: E, e: HostExecEvents[E]) => void;
   hostExecState?: (s: RemoteHostExecState) => void;
   agentRestart?: (e: AgentRestart) => void;
   guest?: (e: { state: "ready" | "failed"; error?: WireError } & Partial<GuestInfo>) => void;
@@ -315,7 +308,7 @@ async function openFrame(url: string): Promise<Frame> {
           cb?.(String(event.level), String(event.text));
         } else if (event.ev === "console") (link.callbacks["engine.onConsole"] as ((b: Uint8Array) => void) | undefined)?.(event.bytes as Uint8Array);
         else if (event.ev === "exited") link.exited(event.exit as EngineExit);
-        else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
+        else if (event.ev === "fallback" || event.ev === "needsguest") link.hostExecEvent?.(event.ev, event.event as HostExecEvents[typeof event.ev]);
         else if (event.ev === "hostExecState" || event.ev === "host") {
           // (before the boot's reply: kept for its handlers)
           if (event.ev === "hostExecState" && link.hostExecState) link.hostExecState(event.state as RemoteHostExecState);
@@ -393,7 +386,7 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   const link = frame.pods.get(key)!;
   link.netListen = (c) => listenWatchers.forEach((l) => l(c));
   const backend = remoteBackend(frame, key, reply, exitedP, restartListeners, listenWatchers, link);
-  link.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
+  link.hostExecEvent = (event, e) => (backend.hostExec as RemoteHostExec)._event(event, e);
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
   for (const e of link.early?.splice(0) ?? []) {

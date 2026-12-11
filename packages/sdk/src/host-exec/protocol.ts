@@ -310,6 +310,8 @@ export type WorkerToPage =
   /** guestArgv: the child's own command line (argv before the route expanded a shebang), for a rerun in the guest. */
   | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string; guestArgv?: string[] } & ChildSpec)
   | { type: "reap"; pid: number }
+  /** A pod without a guest: a child it would have run (argv), and why (spawn-route's reason); the spawn got ENOENT. */
+  | { type: "needs-guest"; argv: string[]; reason: string }
   /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
   | { type: "detached-exit" }
   | { type: "kill"; pid: number; signal?: string }

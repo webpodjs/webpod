@@ -11,6 +11,11 @@
 //!
 //! One thread polls while the host watches; a later WatchListen (or the session's end) ends it. Right
 //! after the agent starts a process (Spawn), it polls every 250 ms for 5 s: that is when servers start.
+//!
+//! Where the guest kernel has /proc/net/webpod_listen (engines/qemu-wasm/guest/patches/0004-listen-events.patch:
+//! a line for each listener that starts, `o`, and each that ends, `c`, as they do), the thread follows it
+//! instead of polling: it waits in poll(2), and reports each change as it comes, a listener that came and went
+//! between two of its reads too (its `open` and its close in one Listening). Nothing runs while nothing changes.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -43,6 +48,10 @@ static FAST_UNTIL: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::ne
 const FAST: Duration = Duration::from_millis(250);
 const FAST_FOR: Duration = Duration::from_secs(5);
 const COMMAND_MAX: usize = 512;
+/// The guest kernel's listen events, where it has them (0004-listen-events.patch).
+const EVENTS: &str = "/proc/net/webpod_listen";
+/// While it follows the events, how often the thread looks whether a later WatchListen ended its watch.
+const RECHECK_MS: i32 = 10_000;
 
 /// WatchListen: the full table at once, then (interval_ms > 0) its changes until the next WatchListen.
 pub fn watch(req: u32, interval_ms: u32, out: &Out) {
@@ -53,9 +62,16 @@ pub fn watch(req: u32, interval_ms: u32, out: &Out) {
     };
     let out = out.clone();
     thread::spawn(move || {
+        // (opened before the first table: a listener that starts or ends after it is among its events)
+        let events = (interval_ms > 0)
+            .then(|| fs::File::open(EVENTS).ok())
+            .flatten();
         let mut known = table(&mut HashMap::new());
         if !send(mine, &out, req, true, known.values().cloned().collect()) || interval_ms == 0 {
             return;
+        }
+        if let Some(f) = events {
+            return follow(mine, &out, f, known);
         }
         let slow = Duration::from_millis(interval_ms as u64);
         loop {
@@ -151,6 +167,160 @@ fn table(known: &mut HashMap<u64, ListenEntry>) -> HashMap<u64, ListenEntry> {
             (s.inode, e)
         })
         .collect()
+}
+
+/// A line of the kernel's listen events: a listener that started (`open`) or ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub open: bool,
+    pub sock: Sock,
+}
+
+/// The events since the last read: what each one changes, reported as it comes (the thread of watch, with the
+/// kernel's events). A read that fails ends it; a poll that times out looks at GENERATION.
+fn follow(mine: u64, out: &Out, mut f: fs::File, mut known: HashMap<u64, ListenEntry>) {
+    use std::io::Read;
+    let mut buf = vec![0u8; 16 << 10];
+    loop {
+        if crate::sys::poll_readable(f.as_raw_fd(), RECHECK_MS).is_err() {
+            return;
+        }
+        if *GENERATION.lock().unwrap() != mine {
+            return;
+        }
+        let (mut events, mut lost) = (Vec::new(), false);
+        loop {
+            let n = match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            };
+            // (the kernel gives whole lines)
+            for l in String::from_utf8_lossy(&buf[..n]).lines() {
+                if l == "lost" {
+                    lost = true;
+                } else if let Some(e) = parse_event(l) {
+                    events.push(e);
+                }
+            }
+        }
+        let changes = if lost {
+            let before = known.clone();
+            let now = table(&mut known);
+            let changes = diff(&before, &now);
+            known = now;
+            changes
+        } else {
+            apply(&mut known, events, owners)
+        };
+        if !changes.is_empty() && !send(mine, out, 0, false, changes) {
+            return;
+        }
+    }
+}
+
+/// What a batch of events changes in `known` (by inode), in their order: a listener that started (its process
+/// looked up, but one that ended in the same batch: gone), one that ended. The agent's own are left out
+/// (listen.rs: those it holds, those it made, and a socket of its own process).
+fn apply(
+    known: &mut HashMap<u64, ListenEntry>,
+    events: Vec<Event>,
+    owners: impl Fn(&HashSet<u64>) -> HashMap<u64, u32>,
+) -> Vec<ListenEntry> {
+    let held = listen::own_inodes();
+    let own = |i: u64| held.contains(&i) || listen::was_own(i);
+    let ended: HashSet<u64> = events
+        .iter()
+        .filter(|e| !e.open)
+        .map(|e| e.sock.inode)
+        .collect();
+    let new: HashSet<u64> = events
+        .iter()
+        .map(|e| e.sock.inode)
+        .filter(|&i| !known.contains_key(&i) && !own(i) && !ended.contains(&i))
+        .collect();
+    let pids = if new.is_empty() {
+        HashMap::new()
+    } else {
+        owners(&new)
+    };
+    let me = std::process::id();
+    let mut out = Vec::new();
+    for e in events {
+        let i = e.sock.inode;
+        if own(i) {
+            continue;
+        }
+        if !e.open {
+            if let Some(entry) = known.remove(&i) {
+                out.push(ListenEntry {
+                    open: false,
+                    ..entry
+                });
+            }
+            continue;
+        }
+        if known.contains_key(&i) {
+            continue;
+        }
+        let pid = pids.get(&i).copied().unwrap_or(0);
+        // (one of the agent's, read before listen.rs had it: its process is the agent's)
+        if pid == me {
+            continue;
+        }
+        let entry = ListenEntry {
+            open: true,
+            addr: e.sock.addr.to_string(),
+            port: e.sock.port,
+            uid: e.sock.uid,
+            pid,
+            command: if pid != 0 {
+                command(pid)
+            } else {
+                String::new()
+            },
+        };
+        known.insert(i, entry.clone());
+        out.push(entry);
+    }
+    out
+}
+
+/// A line of /proc/net/webpod_listen: "<o|c> <family> <address> <port> <uid> <inode>", the address in hex as
+/// /proc/net/tcp has it (u32 words in host order; IPv6 four of them), the rest in decimal.
+pub fn parse_event(line: &str) -> Option<Event> {
+    let word = |h: &str| u32::from_str_radix(h, 16).ok().map(|w| w.to_le_bytes());
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() != 6 {
+        return None;
+    }
+    let open = match f[0] {
+        "o" => true,
+        "c" => false,
+        _ => return None,
+    };
+    let a = f[2];
+    let addr = match (f[1], a.len()) {
+        ("2", 8) => IpAddr::V4(Ipv4Addr::from(word(a)?)),
+        ("10", 32) => {
+            let mut b = [0u8; 16];
+            for i in 0..4 {
+                b[i * 4..i * 4 + 4].copy_from_slice(&word(&a[i * 8..i * 8 + 8])?);
+            }
+            IpAddr::V6(Ipv6Addr::from(b))
+        }
+        _ => return None,
+    };
+    Some(Event {
+        open,
+        sock: Sock {
+            addr,
+            port: f[3].parse().ok()?,
+            uid: f[4].parse().ok()?,
+            inode: f[5].parse().ok()?,
+        },
+    })
 }
 
 /// The guest's listening TCP sockets: a sock_diag dump, else /proc/net/tcp and tcp6.
@@ -527,5 +697,95 @@ mod tests {
             "table (dump, own inodes, no new socket): {:?} per poll",
             t.elapsed() / 1000
         );
+    }
+
+    fn ev(open: bool, port: u16, inode: u64) -> Event {
+        Event {
+            open,
+            sock: Sock {
+                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                port,
+                uid: 0,
+                inode,
+            },
+        }
+    }
+
+    #[test]
+    fn listen_event_lines() {
+        assert_eq!(
+            parse_event("o 2 0100007F 7001 1000 16"),
+            Some(Event {
+                open: true,
+                sock: Sock {
+                    addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port: 7001,
+                    uid: 1000,
+                    inode: 16
+                },
+            })
+        );
+        assert_eq!(
+            parse_event("c 2 00000000 7000 0 15").map(|e| (e.open, e.sock.addr.to_string())),
+            Some((false, "0.0.0.0".into()))
+        );
+        let v6 = parse_event("o 10 00000000000000000000000001000000 8080 0 9").unwrap();
+        assert_eq!(v6.sock.addr, IpAddr::V6(Ipv6Addr::LOCALHOST));
+        for bad in [
+            "lost",
+            "x 2 00000000 1 0 1",
+            "o 2 0000 1 0 1",
+            "o 2 00000000 port 0 1",
+            "",
+        ] {
+            assert_eq!(parse_event(bad), None, "{bad}");
+        }
+    }
+
+    /// A batch of events: a listener that came and went within it is reported, its open then its close; one known
+    /// before ends; the agent's own process's are left out; one opened twice is reported once.
+    #[test]
+    fn events_change_the_table_in_their_order() {
+        let mut known = HashMap::new();
+        known.insert(
+            1,
+            ListenEntry {
+                open: true,
+                addr: "0.0.0.0".into(),
+                port: 3000,
+                uid: 0,
+                pid: 0,
+                command: String::new(),
+            },
+        );
+        let me = std::process::id();
+        let looked = std::cell::RefCell::new(Vec::new());
+        let changes = apply(
+            &mut known,
+            vec![
+                ev(true, 4000, 2),
+                ev(false, 4000, 2),
+                ev(false, 3000, 1),
+                ev(true, 5000, 3),
+                ev(true, 5000, 3),
+                ev(true, 6000, 4),
+            ],
+            |new| {
+                looked.borrow_mut().push({
+                    let mut v: Vec<u64> = new.iter().copied().collect();
+                    v.sort();
+                    v
+                });
+                new.iter().filter(|&&i| i == 4).map(|&i| (i, me)).collect()
+            },
+        );
+        let got: Vec<(bool, u16)> = changes.iter().map(|e| (e.open, e.port)).collect();
+        assert_eq!(
+            got,
+            vec![(true, 4000), (false, 4000), (false, 3000), (true, 5000)]
+        );
+        // (one lookup, of what is still open at the batch's end)
+        assert_eq!(*looked.borrow(), vec![vec![3, 4]]);
+        assert_eq!(known.keys().copied().collect::<Vec<_>>(), vec![3]);
     }
 }

@@ -12,7 +12,7 @@
 //! that connection on a one-time listener of the guest's address, which the gateway dials; the first
 //! connection from the gateway is joined to it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -35,6 +35,29 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     })
 });
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+/// The inodes of the agent's own listeners as they were made, the last OWN_KEEP: the kernel's listen events
+/// (ports.rs) name a socket by its inode, and a HostConnect offer may be gone by the time they are read.
+static OWN_MADE: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+const OWN_KEEP: usize = 1024;
+
+/// A listener of the agent's own was made: its inode, for was_own.
+fn made_own(l: &TcpListener) {
+    // SAFETY: fstat(2) of a socket we own, into a zeroed stat.
+    let mut s: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(l.as_raw_fd(), &mut s) } != 0 {
+        return;
+    }
+    let mut own = OWN_MADE.lock().unwrap();
+    if own.len() == OWN_KEEP {
+        own.pop_front();
+    }
+    own.push_back(s.st_ino);
+}
+
+/// Whether the socket of this inode is (or was) one of the agent's own listeners.
+pub fn was_own(inode: u64) -> bool {
+    OWN_MADE.lock().unwrap().contains(&inode)
+}
 
 /// HostListen: (errno, port held). The socket is bound like node binds (SO_REUSEADDR; \`::\` takes
 /// IPv4 too unless the guest's bindv6only says otherwise).
@@ -50,6 +73,7 @@ pub fn listen(req: u32, addr: &str, port: u16, uid: u32) -> (i32, u16) {
         Ok(l) => Arc::new(l),
         Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
     };
+    made_own(&listener);
     let bound = match listener.local_addr() {
         Ok(a) => a.port(),
         Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
@@ -104,6 +128,7 @@ pub fn connect(port: u16) -> (i32, u16) {
         Ok(l) => Arc::new(l),
         Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
     };
+    made_own(&offer);
     let via = match offer.local_addr() {
         Ok(a) => a.port(),
         Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
