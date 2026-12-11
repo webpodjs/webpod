@@ -1,4 +1,4 @@
-// internalBinding('sqlite') (node:sqlite: DatabaseSync, StatementSync) on SQLite's official wasm build (sqlite-wasm.js:
+// internalBinding('sqlite') (node:sqlite: DatabaseSync, StatementSync) on SQLite's wasm build (sqlite-wasm.js:
 // its C API, the process's files through SQLite's unix VFS, "unix-dotfile" locks, no WAL). What node_sqlite.cc does in
 // C++ (argument checks, binding parameters, rows, errors) is mirrored after it. Not here: user functions and
 // aggregates, sessions, extensions, backup (HostUnsupported).

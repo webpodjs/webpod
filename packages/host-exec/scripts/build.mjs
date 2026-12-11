@@ -258,10 +258,12 @@ console.log("rewrite cache versions: acf " + fingerprints.acf + ", esm " + finge
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");
 
 // 5. The Worker and its modules.
-// SQLite's official wasm build as published (node:sqlite, 0.9 MB): a file of its own, which the controller fetches for a
-// process when it first opens a database (an asset: worker.js host.codecWasm). sqlite-wasm.js implements this build's
-// imports (emscripten's syscalls), so another one is a deliberate change of SQLITE_WASM.
-const SQLITE_WASM = { file: "@sqlite.org/sqlite-wasm/sqlite3.wasm", sha256: "b8a92a19f441a90ff2339fe988fbe317c4adf3ed844096f12aee04aa72d58257" };
+// SQLite's wasm build with better-sqlite3's features (@webpodjs/sqlite-wasm, webpod-tools' scripts/sqlite-wasm: ext/wasm's
+// sqlite3.wasm with FTS3, FTS4, GEOPOLY, STAT4, soundex() and UPDATE / DELETE ... LIMIT; node:sqlite and better-sqlite3,
+// 1 MB): a file of its own, which the controller fetches for a process when it first opens a database (an asset:
+// worker.js host.codecWasm). sqlite-wasm.js implements this build's imports (emscripten's syscalls), so another one is a
+// deliberate change of SQLITE_WASM.
+const SQLITE_WASM = { file: "@webpodjs/sqlite-wasm/sqlite3.wasm", sha256: "4fe961c75e1a7b1e2937dad1bc9f8180f0f5f7383f811d9cb59eb51255da651b" };
 const sqlite = readFileSync(createRequire(import.meta.url).resolve(SQLITE_WASM.file));
 const sqliteSum = createHash("sha256").update(sqlite).digest("hex");
 if (sqliteSum !== SQLITE_WASM.sha256) throw new Error(SQLITE_WASM.file + ": sha256 " + sqliteSum + ", expected " + SQLITE_WASM.sha256);
