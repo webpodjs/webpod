@@ -13,9 +13,11 @@
 // signal), or it is ignored.
 // Processes (stage 2, §2.2): proc_spawn3 / proc_spawn2 apply their fd_ops to a copy of the fd table and send the
 // process side (proc.call, wasi-worker.js) what the child's fds 0 to 2 are, each one of the process's own stdio, a
-// pipe's end (its SharedArrayBuffer and holders: the child holds that end until it ends), a file (opened again by path
-// in the child, at the description's offset) or nothing; the process side starts it through spawn-route, keeps its end
-// for proc_join and passes proc_signal on.
+// pipe's end (its SharedArrayBuffer and holders: the child holds that end until it ends), a connected stream socket's
+// ring, a file (opened again by path in the child, at the description's offset) or nothing; the process side starts it
+// through spawn-route, keeps its end for proc_join and passes proc_signal on.
+// epoll and eventfd (step 5, §2.5): epoll_create, epoll_ctl, epoll_wait and fd_event, descriptions of their own whose
+// waits are poll_oneoff's (core.pollSubs).
 import { PipeReader, PipeWriter, waitGC } from "./pipe.js";
 
 /** The module's imports from "wasix_32v1" (__wasixlibc_real.c's), for the ENOSYS stubs of what is not here. */
