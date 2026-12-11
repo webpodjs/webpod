@@ -340,7 +340,7 @@ export type WorkerToPage =
    * A read of /proc, blocking on ctl for a ProcResult: the host processes' pids, one of them (`pid`), or the listening
    * sockets (`tcp`). Only when the boot said `proc`.
    */
-  | { type: "proc"; op: "pids" | "get" | "tcp"; pid?: number }
+  | { type: "proc"; op: "pids" | "get" | "tcp" | "fds"; pid?: number }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -528,7 +528,7 @@ export interface ProcEntry {
 }
 
 /** proc's answer: `pids`; `get`: the process, none when it is not a host process; `tcp`: the listening sockets. */
-export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] };
+export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] } | { fds: { fd: number; target: string }[] };
 
 /** A reserve's answer: granted (over: alone above the budget), or why not. */
 export type ReserveResult = { granted: true; over?: boolean } | { error: string };

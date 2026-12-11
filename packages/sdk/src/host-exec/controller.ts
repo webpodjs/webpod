@@ -2265,6 +2265,17 @@ export class HostExecController implements HostExecSide {
       const proc: ProcEntry = { pid: w.pid!, ppid: w.ppid ?? 1, uid: w.identity?.uid ?? o.uid ?? 0, gid: w.identity?.gid ?? o.gid ?? 0, argv: p.argv ?? [], env: p.env ?? {}, cwd: p.cwd ?? "/", ...(p.start !== undefined ? { start: p.start } : {}) };
       return { proc };
     }
+    if (m.op === "fds") {
+      // What the controller knows of a process's fds (its /proc/<pid>/fd): its stdio as pipes, and its listening
+      // sockets (its threads' too) as /proc/net/tcp has them, socket:[inode] (VS Code maps a port to its process so).
+      if (!procs.some((w) => w.pid === m.pid)) return { fds: [] };
+      const fds = [0, 1, 2].map((fd) => ({ fd, target: `pipe:[${0x200000 + m.pid! * 4 + fd}]` }));
+      for (const w of this.#workers) {
+        if (w.dead || !w.listens || (w.pid ?? w.root?.pid) !== m.pid) continue;
+        for (const req of w.listens.keys()) fds.push({ fd: fds.length, target: `socket:[${0x100000 + req}]` });
+      }
+      return { fds };
+    }
     const sockets = [];
     for (const w of this.#workers) {
       if (w.dead || !w.listens) continue;

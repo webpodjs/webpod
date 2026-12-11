@@ -85,8 +85,8 @@ self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Sto
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }, { procVfs }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -207,7 +207,15 @@ async function boot(m) {
   // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
   const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
   for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
-  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: root }]);
+  // /proc, as a node process's (proc-vfs.js): this program's own entry from its start's, the others' from the controller
+  const procFs = procVfs({
+    self: () => ({ pid: proc.pid ?? 0, ppid: proc.ppid ?? 0, uid: proc.uid, gid: proc.gid, umask: proc.umask, argv: proc.argv ?? [], env: proc.env ?? {}, cwd: proc.cwd ?? "/", start: proc.start }),
+    query: m.proc ? (msg) => ctlCall(msg) : null,
+    os: () => ({ cpus: m.cpus, ...(m.boot ? { boot: m.boot } : {}) }),
+    mounts: () => vfs.mounts.map((x) => x.prefix).sort((a, b) => (a === "/" ? -1 : b === "/" ? 1 : a < b ? -1 : 1)),
+    fds: () => vfs.openFiles(),
+  });
+  const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: procFs }, { prefix: "/", vfs: root }]);
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "fchmod", "fchown", "futimes", "ftruncate"]) {
@@ -513,7 +521,7 @@ async function boot(m) {
       s.port.onmessage = ({ data: r }) => { if (r?.type === "run") void (r.threaded ? runThreaded(r) : held(r.pid, () => runThread(r))); };
       return;
     }
-    Object.assign(proc, { pid: s.pid, ppid: s.ppid ?? 0 });
+    Object.assign(proc, { pid: s.pid, ppid: s.ppid ?? 0, argv: s.argv ?? [], env: s.env ?? {}, cwd: s.cwd ?? "/", start: Date.now() });
     if (s.uid !== undefined) proc.uid = s.uid;
     if (s.gid !== undefined) proc.gid = s.gid;
     if (s.umask !== undefined) proc.umask = s.umask;

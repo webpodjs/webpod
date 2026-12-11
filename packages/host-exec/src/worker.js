@@ -580,6 +580,7 @@ async function boot(m) {
     os: () => host.os,
     mounts: () => host.vfs.mounts.map((x) => x.prefix).sort((a, b) => (a === "/" ? -1 : b === "/" ? 1 : a < b ? -1 : 1)),
     execPath: EXEC_PATH,
+    fds: () => host.vfs?.openFiles?.() ?? [],
   });
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: proc }, { prefix: "/", vfs: root }], stdio);
   // The controller's /proc of this process (proc-info): at its start and when its cwd changes (impls.js chdir).
