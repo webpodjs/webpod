@@ -94,6 +94,16 @@ A browser may clear a pod's storage without the app asking: Safari's tracking pr
 - **Tabs.** A second tab of the pod finds its stores there (opened, or held by the first tab): `fresh` false. Of two tabs that open a lost pod, only the first reports it. A takeover opens the stores as they are.
 - **What keeps no note.** The execution origin's frame (`exec/frame.ts` turns it off: its storage is the one that goes), an ephemeral pod, a pod whose stores are all in memory, an FS Worker from before 0.4.4 (no `fresh`), a context without localStorage (or one that refuses it: nothing noted, nothing reported).
 - **Deleting.** `Pod.deleteStorage(id, { executionOrigin })` removes the entries of the id and of `caKey` once it has deleted the storage, and so does `pod.dispose({ deleteStorage: true })` with the pod's own; the next boot is a first one. Storage deleted without the SDK (devtools, the site's data cleared) is reported lost, as it is. Clearing the app's own site data clears the notes with it: a pod in the page is not reported then.
+- **A warning first.** In WebKit (`AppleWebKit` without `Chrome`, `Chromium` or `Edg` in the user agent: Safari, and every browser on iOS and iPadOS), `bootRemote` (`exec/client.ts`) warns, once per page and execution origin, when a pod that keeps its storage (not `ephemeral`) boots in an execution origin that is not the app's site (`checkSite`: `other` or `unsure`), and names the ways out: an execution origin on the app's site, or `executionOrigin: false`.
+
+**The Storage Access API** (evaluated, not done). A cross-site frame's `document.requestStorageAccess()` asks for its unpartitioned storage. It does not answer the deletion:
+
+- **A gesture in the frame.** The call needs a user's activation in the frame itself. The execution origin's frame is hidden (0 by 0, `aria-hidden`) and runs no UI: it would have to show a button over the app's page, or the app would hand it a click, which a frame cannot take from its parent.
+- **A first-party visit first.** WebKit grants it only to a site the user has interacted with as a first party (otherwise the promise rejects without a prompt): the user would first have to open the execution origin in a tab of its own and act there. That visit is what keeps its storage from the deletion anyway.
+- **Cookies, not the rest.** WebKit's grant is for cookies; the other storage the pods use (OPFS, IndexedDB, Web Locks) stays the frame's partitioned storage. Chromium's `requestStorageAccess({ all: true })` gives a handle to more of it (IndexedDB, locks, `getDirectory`), Chromium only, and Chromium does not delete a frame's storage that way.
+- **The deletion's clock.** Whether a grant counts as the interaction that WebKit's deletion asks for was not measured.
+
+A same-site execution origin (`Pod.allowSameSiteExecutionOrigin`) is a site the user interacts with whenever they use the app, with no prompt: the deployment docs recommend it for pods that must persist in Safari.
 
 ### Persistence and quota
 
