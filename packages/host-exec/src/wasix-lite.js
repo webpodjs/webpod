@@ -27,6 +27,8 @@ export const PIPE_BYTES = 1 << 16;
 // TTIN, TTOU too: no job control here).
 const IGNORED = new Set([17, 18, 19, 20, 21, 22, 23, 28]);
 const SIGPIPE = 13;
+// (wasix-sock.js's stream type)
+const SOCK_STREAM = 1;
 // A futex wait's slices: its signals are seen within one.
 const SLICE_MS = 50;
 /** A thread's end (thread_exit on a thread other than the main one): its Worker ends it as wasi_thread_start's return. */
@@ -175,10 +177,13 @@ export function wasixLite(core, proc = {}) {
     for (const [fd, e] of t) if (e.cloexec) t.delete(fd);
     return { t, cwd };
   };
-  // What a child's fd is (wasi-worker.js's process side reads it): the process's own fd n, a pipe's end, a file, nothing.
-  const specOf = (d) => {
+  // What a child's fd is (wasi-worker.js's process side reads it): the process's own fd n, a pipe's end, a file, a
+  // connected stream socket's buffers (its stdin rx, which the child reads as a pipe; its stdout or stderr tx, which
+  // the process side writes its output into and sends: socket, its sid), nothing.
+  const specOf = (d, fd) => {
     if (!d) return null;
     if (d.kind === "stdio") return { kind: "inherit", n: d.n };
+    if (d.kind === "socket" && d.s?.reg && d.s.sabs && d.s.type === SOCK_STREAM && d.s.connected) return fd === 0 ? { kind: "read", sab: d.s.sabs.rx, socket: d.s.sid } : { kind: "write", sab: d.s.sabs.tx, socket: d.s.sid };
     if (d.kind === "pipe") return { kind: d.r ? "read" : "write", sab: (d.r ?? d.w).i.buffer, holders: d.holders.buffer };
     if (d.kind === "file") return d.char && d.path === "/dev/null" ? null : { kind: "file", path: d.path, pos: d.pos ?? 0, append: !!d.append };
     return null;
@@ -186,7 +191,7 @@ export function wasixLite(core, proc = {}) {
   function* spawn(name, args, env, ops, nops, sigs, nsigs, search, path, out) {
     if (!proc.call && !async) return E.NOSYS;
     const { t, cwd } = childFds(ops, nops);
-    const stdio = [0, 1, 2].map((fd) => specOf(t.get(fd)?.d));
+    const stdio = [0, 1, 2].map((fd) => specOf(t.get(fd)?.d, fd));
     // fds 3 and up: a pipe's ends only (a node child's)
     const extra = [...t].filter(([fd, e]) => fd > 2 && e.d.kind === "pipe").map(([fd, e]) => ({ fd, ...specOf(e.d) }));
     const signals = [];
@@ -338,8 +343,126 @@ export function wasixLite(core, proc = {}) {
     futex_wake: (p, out) => { const mem = core.memory?.(); if (!mem) return E.NOTSUP; dv().setUint8(out, Atomics.notify(new Int32Array(mem.buffer), p >>> 2, 1) > 0 ? 1 : 0); return E.SUCCESS; },
     futex_wake_all: (p, out) => { const mem = core.memory?.(); if (!mem) return E.NOTSUP; dv().setUint8(out, Atomics.notify(new Int32Array(mem.buffer), p >>> 2) > 0 ? 1 : 0); return E.SUCCESS; },
   }, proc.imports);
+
+  // ---- epoll and eventfd (wasix_32v1's epoll_create, epoll_ctl, epoll_wait, fd_event): descriptions of their own ----
+  // __wasi_epoll_event_t: events (u32) at 0, __wasi_epoll_data_t (24 bytes: ptr, fd, data1, data2) at 8; 32 bytes.
+  // An epoll's interest list is by fd, with the description it named then: one closed (or its number another's
+  // since) goes from it, as Linux's at its file's last close. Level-triggered; EPOLLET as that (a program that reads
+  // until EAGAIN, as edge-triggered ones do, sees no difference), EPOLLONESHOT off once reported (until EPOLL_CTL_MOD).
+  const EP = { IN: 1, OUT: 2, RDHUP: 4, PRI: 8, ERR: 16, HUP: 32, ET: 64, ONESHOT: 128 };
+  const EVENT_MAX = 0xfffffffffffffffen;
+  const epollOf = (fd) => { const d = core.get(fd); if (!d) throw { wasi: E.BADF }; if (d.kind !== "epoll") throw { wasi: E.INVAL }; return d; };
+  const live = (ep) => { for (const [fd, e] of ep.interest) if (core.get(fd) !== e.d) ep.interest.delete(fd); };
+  const subsOf = (ep) => {
+    const subs = [];
+    for (const [fd, e] of ep.interest) {
+      if (e.events & (EP.IN | EP.PRI | EP.RDHUP)) subs.push({ tag: 1, fd });
+      if (e.events & EP.OUT) subs.push({ tag: 2, fd });
+    }
+    return subs;
+  };
+  // (sync: a slice of a wait in place, its signals looked at)
+  const slice = (ms) => { core.sleep(BigInt(Math.round(Math.max(1, Math.min(ms, SLICE_MS)) * 1e6))); };
+  function* epollWait(epfd, evp, max, timeout, outp) {
+    const ep = epollOf(epfd);
+    if ((max | 0) <= 0) return E.INVAL;
+    live(ep);
+    const ns = BigInt.asUintN(64, BigInt(timeout)), forever = ns === 0xffffffffffffffffn;
+    const subs = subsOf(ep);
+    if (!subs.length && forever) {
+      // nothing to wait for: until a signal ends the wait (EINTR)
+      if (async) yield { ready: () => false, end: Infinity };
+      else for (;;) core.sleep(1000000000n);
+    }
+    if (!forever) subs.push({ tag: 0, t: ns });
+    const fired = yield* core.pollSubs(subs, forever ? null : ns);
+    const got = new Map();
+    for (const { x, error, hangup } of fired) {
+      if (x.tag === 0 || error === E.BADF) continue;
+      const e = ep.interest.get(x.fd);
+      if (!e) continue;
+      let bits = got.get(x.fd) ?? 0;
+      if (x.tag === 1) bits |= e.events & (EP.IN | EP.PRI);
+      else bits |= EP.OUT;
+      if (error) bits |= EP.ERR;
+      if (hangup) bits |= EP.HUP | (e.events & EP.RDHUP);
+      got.set(x.fd, bits);
+    }
+    let n = 0;
+    for (const [fd, bits] of got) {
+      if (n >= max) break;
+      const e = ep.interest.get(fd), at = evp + n++ * 32;
+      dv().setUint32(at, bits, true);
+      u8().set(e.data, at + 8);
+      if (e.events & EP.ONESHOT) e.events = 0;
+    }
+    u32(outp, n);
+  }
+  const eventKind = {
+    *rw(d, list, write) {
+      const [b, l] = list[0] ?? [0, 0];
+      if (l < 8) throw { wasi: E.INVAL };
+      const view = new DataView(u8().buffer, b, 8);
+      if (write) {
+        const v = view.getBigUint64(0, true);
+        if (v === 0xffffffffffffffffn) throw { wasi: E.INVAL };
+        while (d.count + v > EVENT_MAX) {
+          if (d.nonblock) throw { wasi: E.AGAIN };
+          if (async) yield { ready: () => d.count + v <= EVENT_MAX }; else { slice(SLICE_MS); interrupt(); }
+        }
+        d.count += v;
+        return 8;
+      }
+      while (d.count === 0n) {
+        if (d.nonblock) throw { wasi: E.AGAIN };
+        if (async) yield { ready: () => d.count > 0n }; else { slice(SLICE_MS); interrupt(); }
+      }
+      const v = d.sem ? 1n : d.count;
+      d.count -= v;
+      view.setBigUint64(0, v, true);
+      return 8;
+    },
+    close() {},
+    stat: () => ({ type: "unknown" }),
+    waiter(d, tag) {
+      const ready = tag === 1 ? () => d.count > 0n : () => d.count < EVENT_MAX;
+      return ready() ? null : (ms) => { slice(ms); return ready(); };
+    },
+    event: () => ({ n: 8 }),
+  };
+  const epollKind = {
+    // (not read or written: EINVAL, as Linux's)
+    *rw() { throw { wasi: E.INVAL }; },
+    close() {},
+    stat: () => ({ type: "unknown" }),
+    // (in a poll or another epoll: readable once one of its list is)
+    waiter(d, tag) {
+      const ready = () => { live(d); return tag === 1 && subsOf(d).some((x) => core.readyNow(x.fd, x.tag)); };
+      return ready() ? null : (ms) => { slice(ms); return ready(); };
+    },
+    event: () => ({ n: 1 }),
+  };
+  Object.assign(imp, {
+    epoll_create: (out) => (u32(out, install(lowest(0), { kind: "epoll", interest: new Map() })), E.SUCCESS),
+    epoll_ctl: wrap((epfd, op, fd, evp) => {
+      const ep = epollOf(epfd), d = core.get(fd);
+      if (!d) return E.BADF;
+      if (d === ep) return E.INVAL;
+      live(ep);
+      const has = ep.interest.has(fd);
+      if (op === 2) { if (!has) return E.NOENT; ep.interest.delete(fd); return; }
+      if (op !== 0 && op !== 1) return E.INVAL;
+      if (op === 0 && has) return E.EXIST;
+      if (op === 1 && !has) return E.NOENT;
+      ep.interest.set(fd, { d, events: dv().getUint32(evp, true), data: u8().slice(evp + 8, evp + 32) });
+    }),
+    // fd_event(initial_val: u64, flags: __wasi_eventfdflags_t (SEMAPHORE 1), *fd)
+    fd_event: (initial, flags, out) => (u32(out, install(lowest(0), { kind: "event", count: BigInt.asUintN(64, BigInt(initial)), sem: !!(flags & 1) })), E.SUCCESS),
+  });
+
   // The calls that can wait or ask the process side (generators: core.async's; run in place otherwise).
   const gens = {
+    epoll_wait: wrapGen(epollWait),
     // (its strings as pointer and length, as wasix_32v1's ABI lowers them; args and envs arrays of NUL-terminated
     // strings, envs none or empty: the process's, as wasix-libc's system() passes an empty one)
     proc_spawn3: wrapGen((name, nameLen, args, nargs, envs, nenvs, ops, nops, sigs, nsigs, search, path, pathLen, out) => spawn(str(name, nameLen), cstrs(args, nargs), envs && nenvs ? envOf(cstrs(envs, nenvs)) : null, ops, nops, sigs, nsigs, search, path ? str(path, pathLen) : "", out)),
@@ -373,5 +496,5 @@ export function wasixLite(core, proc = {}) {
   }
   // wasi-threads' wasi.thread-spawn(start_arg) -> tid, or a negative number (wasi-libc's pthread_create: EAGAIN).
   const threadSpawn = (arg) => { const tid = proc.threadSpawn ? proc.threadSpawn(arg) : -1; afterCall(); return tid; };
-  return { imports: imp, hooks: { afterCall, interrupt, onPipe, raise }, gens, threadSpawn };
+  return { imports: imp, hooks: { afterCall, interrupt, onPipe, raise, kinds: { epoll: epollKind, event: eventKind } }, gens, threadSpawn };
 }
