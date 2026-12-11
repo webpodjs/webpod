@@ -1,6 +1,6 @@
 # Host terminals and a host shell for host-only pods
 
-Status: **proposed** (design only, for review). Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
+Status: **accepted**; built in steps (section 10). Builds on [host-only.md](host-only.md) (a pod without a guest), [wasix-lite.md](wasix-lite.md) (WASI programs with processes, pipes and a terminal), the host processes guide ([../host-exec.md](../host-exec.md)) and the tool packages ([../tools.md](../tools.md)).
 
 ## 1. Goal
 
@@ -48,7 +48,7 @@ A subset of Linux's `n_tty`, with termios state per terminal (`termios` below: w
 | Flow control | `^S`/`^Q` (`IXON`) off by default; output waits for the app's reader (`outputBuffer`), as a guest pty's | the same |
 | Size | `resize` sets it and sends `SIGWINCH` to the foreground group | the same |
 
-node's `setRawMode` is raw mode in libuv's sense (`cfmakeraw` but `OPOST`); that is the only change most programs make. A wasm program's `tty_set` maps `echo` to `ECHO` and `line_buffered` to `ICANON`. A finer termios API (`stty`) is not needed now; `stty sane`, `stty -echo`, `stty raw` and `stty size` are a builtin of the shell (5.2), on the same state.
+node's `setRawMode` is raw mode in libuv's sense (`cfmakeraw` but `OPOST`); that is the only change most programs make. A wasm program's `tty_set` maps `echo` to `ECHO` and `line_buffered` to `ICANON`. A finer termios API (`stty`) is not needed now; `stty sane`, `stty -echo`, `stty raw` and `stty size` are a builtin of the shell (4.4), on the same state.
 
 ### 3.3 Sessions and process groups
 
@@ -75,9 +75,9 @@ node-pty's binding (`impl-node-pty.js`) gets a host terminal in a host-only pod,
 | **A shell in JavaScript, run as a host node process** (chosen) | it is a node program: it gets the terminal, `readline` (raw mode, history, completion), `child_process` (its commands routed as any host process's), `fs` on the mounts, signals, for free; it grows from `host-sh.js`, whose words, expansions and exit codes already follow busybox ash; it can run builtins in its own process (no Worker per `echo`) | a parser and an interpreter to write and test (POSIX's grammar is small; the work is in expansions and redirections); one host process (node's lib, about 48 MB) per shell |
 | busybox ash, dash or bash built for wasix-lite | the real shell | they need `fork`, which wasix-lite has not and will not have (no asyncify: wasix-lite.md §0.4): every subshell, pipeline stage and `$( )` forks |
 | brush (a bash in Rust) or nushell for WASI | no `fork` in their design | brush spawns through `std::process` (wasix-lite's `proc_spawn` would do), but its job control and terminal handling assume Unix; nushell is not POSIX (npm scripts and READMEs assume `sh`); both are several MB of wasm to download |
-| an existing JS bash interpreter (mvdan/sh's JS build, just-bash and the like) | less to write | they bring their own file system and commands, or are no longer maintained; their parser alone could be taken: to evaluate against `host-sh.js`'s tests and the ash conformance tests below before writing one |
+| an existing JS bash interpreter (mvdan/sh's JS build, just-bash and the like) | less to write | they bring their own file system and commands, or are no longer maintained, and their behaviour is bash's, not ash's |
 
-So: the host shell is a node program in host-exec (`packages/host-exec/src/shell/`), `host-sh.js`'s lexer grown into a parser of POSIX's shell grammar and an interpreter. It is the `sh` of host-only pods: `sh`, `/bin/sh` and `ash` (and `bash`, which runs as `sh`: a script that uses bash's extensions fails at them) on the app's spawns, a host process's `sh -c`, `execSync`, `spawn(..., { shell: true })`, and the `#!/bin/sh` scripts a host process starts. host-sh.js's subset stays what a full pod runs on the host (section 8).
+So: the host shell is written here, a node program in host-exec (`packages/host-exec/src/shell/`), `host-sh.js`'s lexer grown into a parser of POSIX's shell grammar and an interpreter. It is the `sh` of host-only pods: `sh`, `/bin/sh` and `ash` (and `bash`, which runs as `sh`: a script that uses bash's extensions fails at them) on the app's spawns, a host process's `sh -c`, `execSync`, `spawn(..., { shell: true })`, and the `#!/bin/sh` scripts a host process starts. host-sh.js's subset stays what a full pod runs on the host (section 8).
 
 ### 4.2 Language
 
@@ -105,9 +105,10 @@ The shell runs these in its own process (no Worker, no start cost; in a pipeline
 - POSIX's special and regular builtins: `:`, `.`, `break`, `continue`, `eval`, `exec` (of an external command: the shell waits for it and exits with its status, as no `exec(2)` exists; its pid is the child's), `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `alias`, `unalias`, `cd`, `command`, `false`, `getopts`, `hash`, `jobs`, `kill`, `read`, `true`, `type`, `umask`, `wait`, `pwd`, `echo`, `printf`, `test`/`[`, `local`;
 - terminal: `stty` (3.2's subset), `clear`, `reset`, `tput` (`cols`, `lines`, `clear`, `colors` of xterm-256color), `tty`;
 - environment: `env` (with a command: run it with the environment; `-i`, `-u`), `which`, `printenv`, `basename`, `dirname`, `sleep`, `seq`, `yes`;
+- files, where a program would cost more than the work (5.3): `cat`, `head`, `tail`, `wc`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `ln`;
 - file system, where wasm cannot do it (WASI has no modes): `chmod`, `ln -s` (WASI's symlinks are relative to a preopen; fs's are not), `touch -d`, `stat` (busybox's format), `du`, `df` (the FS Worker's quota).
 
-Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/libexec/webpod/bin/<name>` in the read-only tree, a link to the shell with `argv[0]` its name (busybox's multi-call way), on `PATH` after the tools (`PATH` in 5.3). A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead.
+Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/libexec/webpod/bin/<name>` in the read-only tree, a link to the shell with `argv[0]` its name (busybox's multi-call way), on `PATH` after the tools (`PATH` in 5.5). A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead.
 
 ## 5. Commands
 
@@ -132,9 +133,42 @@ What a terminal user expects of `sh` on Linux, and where it comes from in a host
 
 The SDK registers the default set at boot in a host-only pod with a home share (`hostExec.defaultTools`, 6.: the SDK's pinned versions and integrities of coreutils and busybox): a few kB of launchers, each package downloaded on the first use of one of its commands (coreutils 3.7 MB, tools.md; busybox's to measure). An app passes `defaultTools: false` for none, and its own `tools` as with a full pod.
 
-Why not more builtins in JavaScript (`ls`, `cat`, `grep` in the shell's process)? They would start faster (no Worker: a wasm program is 25 to 50 ms, tools.md), but each is a reimplementation of a GNU or busybox program's options and output, which the wasm builds have as they are. To measure first (section 9): if `ls` and `cat` at the prompt feel slow, those few move into the shell, the program staying for other processes.
+Which commands are builtins is decided by what a command costs (5.3): a wasm program takes 30 to 55 ms (median) to run, a builtin under a millisecond. At a prompt 50 ms is not felt; in a script's loop it is (`for f in *.txt; do cat "$f"; done` over 200 files: 10 s against 0.2 s). So the commands with small, fixed semantics that scripts call in loops are builtins too: `cat`, `head`, `tail`, `wc`, `basename`, `dirname`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `ln` (GNU's options that scripts use; anything else runs the program). `ls`, `sort`, `grep`, `sed`, `awk`, `find` stay programs: their options and output are large, and the wasm builds have them as they are.
 
-### 5.3 Environment
+### 5.3 What a command costs
+
+A host-only pod in Playwright on Linux (4 cores; Chromium, Firefox, WebKit), a host node process running each command 20 times one after the other (`child_process.spawn`, output read; median, and p10 to p90, in ms), against the same work in its own process:
+
+| | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| in the process (`fs.readdirSync` of 50 files) | 0.5 (0.3–2.3) | 0.8 (0.3–1.7) | 0.3 (0.1–3.6) |
+| coreutils `ls` (wasip1, the light WASI Worker) | 31 (20–94) | 50 (38–98) | 47 (40–63) |
+| coreutils `true` | 47 (23–64) | 54 (22–112) | 45 (27–56) |
+| coreutils `cat` of a small file | 39 (23–73) | 51 (30–97) | 42 (35–63) |
+| busybox `grep -c` (wasix-lite: a process side and a wasm thread Worker) | 79 (48–144) | 109 (43–209) | 71 (55–92) |
+| busybox `sed -n 1p` | 73 (47–128) | 97 (50–182) | 75 (52–107) |
+| a node child (`node -e ''`, pooled Workers) | 62 (22–263) | 53 (21–335) | 81 (43–121) |
+| `pod.exec("ls")` from the page | 41 | 57 | 56 |
+
+The first `ls` of a pod also compiles coreutils' 11 MB module: 210, 310 and 400 ms from the page. A wasix-lite program costs about twice a wasip1 one (two Workers). So busybox is built twice from one source (5.4): the applets that need neither processes nor the terminal (`grep`, `sed`, `awk`, `diff`, `patch`, `hexdump`, `find` without `-exec`) as a wasip1 program, the others (`xargs`, `find -exec`, `tar -z`, `unzip`; `less` and `vi`, which need the terminal's raw mode and size) as a wasix-lite one.
+
+### 5.4 busybox for WASI
+
+busybox 1.37.0 with these applets (`grep`, `sed`, `awk`, `find`, `xargs`, `diff`, `patch`, `tar`, `gzip`, `unzip`, `less`, `vi`, `hexdump`, `ps`, `which`), without its shells, builds with wasi-sdk 34 and webpod-tools' webpod-posix and libwebpod-wasix: 862 KB of wasm (305 KB gzipped). `grep`, `sed`, `awk` and `find` ran on the light runner in all three engines. What the package needs, besides a build recipe:
+
+| Gap | Who uses it | What to do |
+|---|---|---|
+| `setjmp`/`longjmp` | libbb's error exits, `vi` | `-mllvm -wasm-enable-sjlj` and `-lsetjmp`: wasm exception handling, which the three engines have |
+| `vfork` (libbb's `spawn`, `xvfork`) | `xargs`, `find -exec`, `tar -z` and `unzip`'s decompressor pipes | a patch to `posix_spawn` (libwebpod-wasix has it): in the probe `xargs` failed with ENOSYS |
+| termios: webpod-posix's `termios.h` has `ISIG`, `ICANON` and `ECHO` only, and `tcgetattr` fails (ENOTTY); no `struct winsize` or `TIOCGWINSZ`; no `tcflush`, `cfmakeraw` | `vi`, `less`, libbb's line editing | Linux's termios values in webpod-posix, and `tcgetattr`/`tcsetattr`/`TIOCGWINSZ` in libwebpod-wasix on wasix-lite's `tty_get`/`tty_set` (raw mode and the size): what a terminal on the host (section 3) answers |
+| `sigsuspend` | libbb's signal waits | libwebpod-wasix, on its signal mask and `poll_oneoff` |
+| ownership and identity: `chown`, `fchown`, `lchown`, `mknod`, `setuid` and the like, `getgroups`, `chroot`, `fchdir`, `setsid`, `settimeofday`, `ttyname_r`, `sched_getaffinity`, `getrlimit` | `tar`, `cp -p`, `sed -i`, libbb | webpod-posix stubs: ownership as the one user (root) has it, the rest EPERM or ENOSYS |
+| headers: `paths.h`, `sys/sysmacros.h`, `mntent.h`, `sys/statfs.h`, `net/if.h` | libbb | small headers in the recipe |
+| libbb's x86 SHA assembly | libbb | left out of the build |
+
+busybox is GPL-2.0: a package of its own with its complete source in its release, as git's (webpod-tools' README).
+
+### 5.5 Environment
 
 A host terminal's process gets, under the spawn's `env`: `TERM=xterm-256color` (unless given), `HOME=/root`, `USER=root`, `SHELL=/bin/sh`, `LANG=C.UTF-8`, `PATH=/root/.webpod/bin:/usr/local/bin:/usr/libexec/webpod/bin:/root/.webpod/bin-low` (wpm's commands, npm's, the builtins' programs). `/bin/sh` and `/usr/bin/env` are paths in the read-only tree (links to the shell's program), so that shebangs (`#!/bin/sh`, `#!/usr/bin/env node`) resolve.
 
@@ -154,7 +188,7 @@ await term.resize({ cols: 120, rows: 30 });
 ```
 
 - `SpawnOptions.pty` in a host-only pod: a host terminal (section 3). Accepted with `node`, `npm`, `npx`, a tool's command and `sh`; else `UNSUPPORTED` as now.
-- `HostExecOptions.commands`: today the list of commands that run as host node (`node`, `npm`, `npx`); it keeps that meaning as an array. The default command set needs another name to avoid the clash: `hostExec.defaultTools: boolean` (default `true` in a host-only pod with a home share, `false` otherwise). Open for review (9.).
+- `HostExecOptions.commands`: today the list of commands that run as host node (`node`, `npm`, `npx`); it keeps that meaning as an array. The default command set has its own option: `hostExec.defaultTools: boolean` (default `true` in a host-only pod with a home share, `false` otherwise).
 - `pod.hostExec.status.terminal`: `"host"` in a host-only pod, `"guest"` in a full one, so that an app knows which it gets.
 - The vite plugin's `bootPod({ guest: false })` passes the home share (as now) and the default tools' locks.
 - No new export: the shell is a host-exec file, the terminal a controller class.
@@ -169,9 +203,7 @@ None of this is needed in a full pod, whose guest has busybox's ash and a real p
 
 ## 9. Open questions
 
-- **The shell's parser**: write it (from `host-sh.js`) or take an existing JS one; decided by its conformance against busybox ash on a corpus of npm scripts, project READMEs' snippets and ash's own tests (`busybox/shell/ash_test`), run against the guest's ash in CI (a full pod: the reference).
-- **Builtin `ls`/`cat`**: measure `ls` at the prompt as a wasm program on each engine (WebKit's Worker start is the slowest) before moving any into the shell.
-- **Option name** for the default commands (6.): `defaultTools`, or `tools: "default"` beside a list.
+- **Conformance**: the shell is tested against busybox ash and dash on a corpus of npm scripts, project READMEs' snippets and ash's own tests (`busybox/shell/ash_test`); the guest's ash (a full pod) is the reference in CI.
 - **`tcsetpgrp` for wasm programs**: busybox's `vi` and `less` read the terminal in the foreground; they need size and raw mode (wasix-lite has them), not their own groups. Job control from a wasm program is not needed.
 - **Memory of small commands**: coreutils declares 112 MB (`memoryMB`, for its large sorts), so `ls | grep x | wc -l` takes 3 × 112 MB of the budget (768 MB on phones). Small utilities should declare less (per command `memoryMB` in the manifest, or a light class under `memoryReserveMB`).
 - **Copy-on-write of a subshell's state**: a deep copy per `$( )` is cheap for variables, not for a large function table; to measure on real scripts (nvm's `nvm.sh` is the usual worst case).
