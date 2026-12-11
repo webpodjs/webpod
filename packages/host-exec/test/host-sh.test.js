@@ -79,6 +79,9 @@ test("spawn-route.js: sh -c of the subset is its runner, a host node process", (
   assert.equal(r("tsc && vite build", {}, { ...env, WEBPOD_HOST_SH: "0" }).kind, "guest");
   assert.equal(r("tsc && vite build", {}, { ...env, WEBPOD_NODE: "guest" }).kind, "guest");
   assert.equal(r("tsc | vite build").kind, "guest");
+  // VS Code's port scan: host mode's /proc, with a guest or without
+  for (const o of [{}, { noGuest: true }]) assert.equal(r("ls -l /proc/[0-9]*/fd/[0-9]* | grep socket:", o).via, "VS Code's port scan, of host mode's /proc");
+  assert.equal(r("ls -l /proc/[0-9]*/fd/[0-9]* | grep socket:", {}, { ...env, WEBPOD_COMPAT: "0" }).kind, "guest");
 });
 
 // [script or { s, env, unset, guest, busybox, pod }, [status, signal, stdout, stderr]] (pod: why the pod's runs differ:

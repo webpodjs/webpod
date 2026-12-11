@@ -36,6 +36,12 @@ async function run() {
     const reader = server.stdout.getReader();
     await reader.read();
     out.fetch = await (await pod.fetch("http://localhost:3000/x")).text();
+    // Its port's process as VS Code finds it: the inode of /proc/net/tcp's (or tcp6's) row, the pid whose fd links to the socket.
+    const mres = (await pod.exec("node", ["-e", "const fs = require('fs'); const port = (3000).toString(16).toUpperCase().padStart(4, '0'); const row = (fs.readFileSync('/proc/net/tcp', 'utf8') + fs.readFileSync('/proc/net/tcp6', 'utf8')).split('\\n').find((l) => l.includes(':' + port + ' ')); const inode = row.trim().split(/\\s+/)[9]; const pids = fs.readdirSync('/proc').filter((n) => /^\\d+$/.test(n)); const owner = pids.find((p) => { try { return fs.readdirSync('/proc/' + p + '/fd').some((fd) => fs.readlinkSync('/proc/' + p + '/fd/' + fd) === 'socket:[' + inode + ']'); } catch { return false; } }); const self = fs.readdirSync('/proc/self/fd').map((fd) => fd + ' ' + fs.readlinkSync('/proc/self/fd/' + fd)); console.log(JSON.stringify({ owner: Number(owner), self }))"], { cwd: "/workspace" })); const mapped = JSON.parse(mres.stdout);
+    out.portOwner = mapped.owner === (await server.pid);
+    // VS Code's own scan, a pipeline host mode answers from its /proc
+    out.scan = (await pod.exec("node", ["-e", "process.stdout.write(require('child_process').execSync('ls -l /proc/[0-9]*/fd/[0-9]* | grep socket:').toString())"])).stdout;
+    out.selfFds = mapped.self;
     out.refused = await pod.fetch("http://localhost:3001/").then(() => "answered", (e) => e.code ?? String(e));
     await server.kill("SIGTERM");
     await server.exit.catch(() => {});

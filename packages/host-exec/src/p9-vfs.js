@@ -1259,6 +1259,7 @@ export class P9Vfs {
   tell(fd) { const f = this.fd(fd); if (f.atEnd) { f.pos = this.getattr(f.fid).size; f.atEnd = false; } return f.pos; }
   seek(fd, pos) { const f = this.fd(fd); f.pos = pos; f.atEnd = false; }
   reopen(fd) { const f = this.fd(fd); return { path: f.path, flags: f.acc | (f.append ? O.APPEND : 0) }; }
+  pathOf(fd) { return this.fds.get(fd)?.path ?? null; }
   write(fd, buf, off, len, pos) {
     const f = this.fd(fd);
     // An append the server places: sent behind like an asynchronous write, its failure at close or fsync (npm's
@@ -1824,6 +1825,8 @@ export class MountVfs {
   tell(fd) { const f = this.fd(fd); return f.v.tell ? f.v.tell(f.inner) : null; }
   seek(fd, pos) { const f = this.fd(fd); f.v.seek?.(f.inner, pos); }
   reopen(fd) { const f = this.fd(fd); return f.v.reopen ? f.v.reopen(f.inner) : null; }
+  /** The open files: [{ fd, target }], each its path where its mount knows it (/proc/<pid>/fd's links). */
+  openFiles() { const out = []; for (const [fd, f] of this.fds) { const p = f.v.pathOf?.(f.inner); if (p) out.push({ fd, target: p }); } return out; }
   fstat(fd) { const f = this.fd(fd); return f.v.fstat(f.inner); }
   read(fd, buf, off, len, pos) { const f = this.fd(fd); return f.v.read(f.inner, buf, off, len, pos); }
   readAll(fd) { const f = this.fd(fd); return f.v.readAll(f.inner); }
