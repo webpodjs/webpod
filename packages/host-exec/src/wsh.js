@@ -1916,7 +1916,8 @@ function wshMain() {
     rest.push(...a.slice(i));
     return { o, rest };
   };
-  const defer = (sh, a) => (lookPath(sh, a[0]) ? DEFER : null);
+  // (not a host-only pod's /usr/bin/<name>, which is this builtin again: the SDK's script "# webpod: the host shell's builtin")
+  const defer = (sh, a) => { const p = lookPath(sh, a[0]); if (!p) return null; try { if (fs.readFileSync(p, "utf8").slice(0, 80).includes("# webpod: the host shell's builtin")) return null; } catch {} return DEFER; };
   async function fileErr(sh, a, what, e) { await complain(sh, a[0] + ": " + what + ": " + errText(e)); }
   B("cat", async (sh, a) => {
     const p = opts(a, "u");
@@ -2173,6 +2174,23 @@ function wshMain() {
     for (const x of a.slice(1)) { const m = /^([0-9]*\.?[0-9]+)([smhd]?)$/.exec(x); if (!m) return usage(sh, "sleep", "invalid number '" + x + "'"); ms += Number(m[1]) * { "": 1, s: 1, m: 60, h: 3600, d: 86400 }[m[2]] * 1000; }
     await new Promise((r) => setTimeout(r, ms));
     return 0;
+  });
+  // sync (busybox's): the pod's stores (the host's sync, a host-only pod's FS Worker), -f a file's file system, a
+  // file's data (-d: fdatasync). Outside a host process (plain node): only the files'.
+  B("sync", async (sh, a) => {
+    const p = opts(a, "df");
+    if (!p) return usage(sh, "sync", "usage: sync [-df] [FILE]...");
+    const host = globalThis[Symbol.for("webpod.host")];
+    let status = 0;
+    if (!p.rest.length) { try { if (typeof host?.sync === "function") host.sync(); } catch (e) { await complain(sh, "sync: " + errText(e)); return 1; } return 0; }
+    for (const f of p.rest) {
+      try {
+        if (p.o.f && typeof host?.syncfs === "function") { host.syncfs(sh.resolve(f)); continue; }
+        const fd = fs.openSync(sh.resolve(f), "r");
+        try { if (p.o.d) fs.fdatasyncSync(fd); else fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      } catch (e) { await complain(sh, "sync: " + f + ": " + errText(e)); status = 1; }
+    }
+    return status;
   });
   B("clear", async (sh) => { await say(sh, "\x1b[H\x1b[2J\x1b[3J"); return 0; });
   B("reset", async (sh) => { await say(sh, "\x1bc"); try { process.stdin.setRawMode?.(false); } catch {} return 0; });

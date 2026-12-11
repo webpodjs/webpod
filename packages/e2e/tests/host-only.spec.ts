@@ -19,7 +19,7 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.refused).toBe('ECONNREFUSED');
   expect(r.sh).toEqual({ code: 0, stdout: 'a\n2\n/tmp\n' });
   expect(r.missing.code).toBe(127);
-  expect(r.missing.stderr).toMatch(/ls: not found/);
+  expect(r.missing.stderr).toMatch(/nosuchprogram: not found/);
   expect(r.child).toBe('ENOENT');
   expect(r.git).toMatch(/^UNSUPPORTED: .*git needs the guest/);
   expect(r.tool).toEqual({ runner: 'host', stdout: 'a|b c\n', code: 0 });

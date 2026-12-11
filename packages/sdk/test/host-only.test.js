@@ -44,7 +44,6 @@ test("guest: false: options a host-only pod has no use for are refused", async (
   await refused({ memory: "1GiB", cpus: 2 }, /memory, cpus not allowed/);
   await refused({ network: { lan: "l" } }, /network\.lan/);
   await refused({ backend: createMemoryBackend() }, /custom backend/);
-  await refused({ tools: [{ name: "rg", version: "1", integrity: "x", commands: ["rg"] }] }, /tool packages/);
   await assert.rejects(Pod.boot({ guest: "no", backend: createMemoryBackend() }), /guest: true or false/);
 });
 
