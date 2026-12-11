@@ -111,5 +111,8 @@ export function roTree(buf, { execPath, onWrite }) {
     write: () => rofs(), fchmod: () => rofs(), fchown: () => rofs(), futimes: () => rofs(), ftruncate: () => rofs(), fsync() {},
     add: put,
     addTree,
+    // The directories on the way to the mount points (/run and /run/webpod of /run/webpod/tools): Linux has them in
+    // the root file system, under the mounts.
+    addMountPoints: (points) => { for (const p of points) parents(p, dirs); },
   };
 }
