@@ -4,7 +4,22 @@
 // answered at once, as node's in-process Connection does. Any other method: the process falls back to regular node
 // when nothing visible happened yet (as an unimplemented binding does, src/bindings.js), else an error answers it.
 // A session is the thread's: a worker_threads thread has its own (connectToMainThread is not supported).
+// The inspector itself (open, url, waitForDebugger, callAndPauseOnStart; --inspect and the options like it, boot.js):
+// the host inspector (src/inspector/process.js, a chunk), whose debugger serves the protocol on the inspector port to
+// clients (docs/design/host-inspector.md). The inspector console (node's consoleCall): what console prints goes to its
+// sessions too.
 import { impls } from "./impls.js";
+import { lazy, setInspector } from "./lazy.js";
+
+/** The process's host inspector (created at its first use). */
+export function hostInspector(ctx) {
+  if (!ctx.inspector) {
+    ctx.inspector = lazy("inspector").inspectorProcess(ctx);
+    setInspector(ctx.inspector);
+  }
+  return ctx.inspector;
+}
+const CONSOLE_METHODS = ["debug", "error", "info", "log", "warn", "dir", "dirxml", "table", "trace", "group", "groupCollapsed", "groupEnd", "clear", "count", "countReset", "assert", "profile", "profileEnd", "time", "timeLog", "timeEnd", "timeStamp", "context"];
 Object.assign(impls, {
   inspector: (ctx) => {
     // The sessions with precise coverage on (V8's mode is the isolate's: on while one has it).
@@ -46,7 +61,31 @@ Object.assign(impls, {
     class MainThreadConnection {
       constructor() { throw ctx.unsupported?.("inspector Session.connectToMainThread") ?? new Error("connectToMainThread is not supported in host mode"); }
     }
-    return { Connection, MainThreadConnection };
+    // The inspector console: its methods report to the sessions only (node's inspector.console); consoleCall is what
+    // node's console methods are wrapped in (wrapConsole), both.
+    const inspectorConsole = {};
+    for (const m of CONSOLE_METHODS) inspectorConsole[m] = (...args) => ctx.inspector?.console(m, args);
+    return {
+      Connection, MainThreadConnection,
+      console: inspectorConsole,
+      consoleCall(inspectorMethod, nodeMethod, ...args) {
+        if (ctx.inspector?.sessions) Reflect.apply(inspectorMethod, inspectorConsole, args);
+        return Reflect.apply(nodeMethod, this, args);
+      },
+      // open(port, host): node's inspector.open (the port: process.debugPort's when not given)
+      open: (port, address) => {
+        if (ctx.thread || ctx.host?.thread) throw ctx.unsupported?.("the inspector of a worker_threads thread") ?? new Error("not supported");
+        hostInspector(ctx).open({ port: typeof port === "number" ? port : ctx.process.debugPort ?? 9229, address: address || "127.0.0.1" });
+      },
+      url: () => ctx.inspector?.url() ?? undefined,
+      isEnabled: () => !!ctx.inspector?.active,
+      waitForDebugger: () => {
+        if (!ctx.inspector?.active) return false;
+        ctx.inspector.waitForDebugger();
+        return true;
+      },
+      callAndPauseOnStart: (fn, thisArg, ...args) => (ctx.inspector?.active ? ctx.inspector.callAndPauseOnStart(fn, thisArg, ...args) : Reflect.apply(fn, thisArg, args)),
+    };
   },
   // node's profiler binding (inspector_profiler.cc). Its V8CoverageConnection is a session of the Connection above,
   // opened by boot.js start() before the program's code compiles when NODE_V8_COVERAGE (or the test runner's

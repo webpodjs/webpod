@@ -45,6 +45,8 @@ export class Loop {
     // A callback from the host starts in the root async context frame and leaves it so (impl-acf.js), as
     // InternalCallbackScope; a binding's request or handle sets its own around its callback.
     if (!outer) this.ctx.acfFrame?.set(undefined);
+    // (the inspector's shadow stack: nothing of the program's is below this callback)
+    if (!outer) this.ctx.inspector?.unwind();
     for (;;) {
       try { r = args.length ? Reflect.apply(fn, undefined, args) : fn(); break; } catch (e) { this.ctx.fatal(e, false); }
       if (this.exiting || !again?.()) break;

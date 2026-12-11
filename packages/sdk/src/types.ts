@@ -247,6 +247,8 @@ export interface PodListen {
   pid: number | null;
   /** Its command line, space-separated, when known (best effort). */
   command?: string;
+  /** A host process's inspector port (node --inspect): a debugger's, which pod.net.expose refuses. */
+  inspector?: true;
 }
 
 /** A listener that came (`listen`) or went (`close`): a close carries the fields of its listen. */

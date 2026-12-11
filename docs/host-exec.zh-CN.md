@@ -144,14 +144,14 @@ const pod = await Pod.boot({
 ```js
 pod.hostExec.status; // { node: "on" | "off" | "unavailable", reason?, runners }
 pod.hostExec.on("fallback", ({ pid, argv, reason, rerun }) => console.warn(argv.join(" "), reason));
-const p = pod.spawn("node", ["--inspect", "server.js"], { cwd: "/workspace/app" });
-p.runner; // "guest": --inspect needs regular node (a fallback, pid null)
+const p = pod.spawn("node", ["--cpu-prof", "server.js"], { cwd: "/workspace/app" });
+p.runner; // "guest": --cpu-prof needs regular node (a fallback, pid null)
 pod.hostExec.enabled = false; // processes started from now on run in the guest; running ones go on
 ```
 
 当页面不是跨源隔离的（或缺少 `SharedArrayBuffer` 或 Worker）、pod 没有工作区，或工作区保留了 `localPaths` 时，`status.node` 为 `"unavailable"` 并附带原因；此时一切都在客户机中运行。如果某个 pod 的工作区由另一个标签页持有（`shareTabs`：由那个标签页提供工作区，宿主会话也由它提供，不提供给其他标签页），在这个标签页中也是如此，直到那个标签页关闭、这个标签页接管工作区：这时 `status.node` 变为 `"on"`（`enabled` 恢复为之前设置的值），此后启动的进程在宿主上运行。`fallback` 事件表示一个本应在宿主上运行的进程改在客户机中运行：
 
-- **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--inspect*`、`--prof`、`--cpu-prof`、`--jitless` 等）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。每一种也会记录到日志（`hostExec.onLog`，警告：`host-exec: node runs in the guest: <原因>`；主动要求的 `WEBPOD_NODE=guest` 记为 info）。其中 cwd 最容易被忽略：`pod.spawn("node", args, { cwd: "/" })` 运行的是客户机中的 node，其文件系统调用要慢几十倍（一个解压扩展 2383 个文件的脚本：在宿主上 1.2 秒，在客户机中 82 秒）。请把 cwd 设在 `/workspace` 或共享目录（`$HOME`、`/tmp`）中，并检查进程的 `runner`。
+- **在启动时**（`pid: null`、`rerun: false`）：命令行或 `NODE_OPTIONS` 中有宿主模式不支持的 node 选项（`--prof`、`--cpu-prof`、`--jitless` 等；inspector 的选项在宿主上运行：见下文“调试”）、`pty`、`user`、cwd 位于 `/workspace` 和共享之外，或者其 `env` 中有 `WEBPOD_NODE: "guest"`。每一种也会记录到日志（`hostExec.onLog`，警告：`host-exec: node runs in the guest: <原因>`；主动要求的 `WEBPOD_NODE=guest` 记为 info）。其中 cwd 最容易被忽略：`pod.spawn("node", args, { cwd: "/" })` 运行的是客户机中的 node，其文件系统调用要慢几十倍（一个解压扩展 2383 个文件的脚本：在宿主上 1.2 秒，在客户机中 82 秒）。请把 cwd 设在 `/workspace` 或共享目录（`$HOME`、`/tmp`）中，并检查进程的 `runner`。
 - **在运行时**，当它做了宿主模式无法完成的事（没有 wasm 构建的原生插件、尚未实现的 API）：如果尚未产生任何可见效果（没有输出、文件修改、子进程或套接字），它就在客户机中从头重新运行，并重放 stdin（`rerun: true`）；否则它以退出码 70 结束，并在 stderr 上输出 `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)`（`rerun: false`）。
 
 **更多只读树**（应用自己给宿主进程用的文件，例如不在工作区中的服务端包）：`pod.hostExec.addTree(tree, { roots? })`，树的格式与 `tree.bin` 相同（`packages/host-exec/src/ro-tree.js`；可以用 `packages/host-exec/test/npm-tree.mjs` 生成）。树可以是 `ArrayBuffer`、`SharedArrayBuffer`，或者一个 URL，在 pod 运行的地方获取（使用执行源时在执行源中获取）。
@@ -202,7 +202,7 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 - **选项**：`guest: false` 需要 `hostExec.node` 和 `engine.fs`，后者的 `init` 不带 `imageUrl`（没有磁盘）并且 `workspace.localPaths: []`；`engine.net` 可选（没有它就没有网络，也没有 `pod.fetch`）。引擎自身的选项（`manifestUrl`、`bootSnapshot`、`snapshot`、`cmdline` 等）、`image`、`memory`、`cpus`、`network.lan` 和 `backend` 会被拒绝（`EINVAL`）。
 - **工具**（0.6.0 起）：wpm 与 `node` 镜像中一样位于 `/usr/local/bin/wpm`（来自 Worker 旁的 host-exec `wpm-files.json`），因此 `pod.tools`、`BootOptions.tools` 和 shell 中的 `wpm` 都可以使用，安装到 `$HOME/.webpod`（需要 home 共享，否则失败）。`hostExec.defaultTools`（此处默认 `true`）在启动后、pod 使用期间注册 uutils coreutils（`ls`、`sort`、`tr` 等：首次使用时下载；在 `PATH` 上位于 shell 内建之后）；`false` 则不注册。宿主 shell 中兼作程序的内建（`cat`、`mkdir`、`test`、`echo`、`which`、`sync` 等）在 `/usr/bin` 中各有一个运行该内建的脚本，因此 node 程序的 `spawn("cat")` 也能找到；`/bin/sh` 也在。
 - **文件**：工作区和宿主共享（`/root`、`/tmp`）与同一 `podId` 的完整 pod 使用相同的存储，完整 pod 之后可以打开它们。`pod.fs` 提供这些挂载点；其他路径为 `ENOENT`（写入为 `EROFS`）。新工作区用 `pod.fs` 或 `importTar` 填充。`pod.snapshot()` 保存工作区和 `$HOME`（带磁盘的 pod 默认拒绝恢复这种快照，除非强制）；内存快照为 `UNSUPPORTED`。
-- **进程**：`node`、`npm`、`npx`、工具包的命令和 `sh` 在宿主上运行。`sh` 是宿主 shell（0.6.0 起；`docs/design/host-terminal.md` 第 4 节）：用 JavaScript 实现、行为与 busybox ash 一致的 POSIX sh，作为宿主进程运行：任意脚本的 `sh -c`、脚本文件、宿主进程启动的 `#!/bin/sh` 脚本和 `sh -c`（npm 的 scripts、`execSync`），以及终端上的交互式 shell（提示符、`PS1`、行编辑、`$HOME/.ash_history` 中的历史、命令与路径补全、`^C` 发给其前台作业、`&` 后台作业及 `jobs`、`wait`、`fg`）。内建命令为 POSIX 的内建命令，另有 `cat`、`head`、`tail`、`wc`、`mkdir`、`rm`、`cp`、`mv`、`touch`、`ln`、`chmod`、`basename`、`dirname`、`env`、`which`、`sleep`、`seq`、`mkfifo`、`clear`（常用选项；其他选项改为运行同名程序，如果有的话）。不是宿主程序的命令以 127 退出（`sh: ls: not found`）。完整 pod 会放到客户机中运行的东西会立即以 `UNSUPPORTED` 失败并给出原因：其他程序（没有工具包的 `git`）、`user`、挂载点之外的 cwd、`--inspect` 以及宿主模式不支持的其他 node 选项。宿主进程中本应在客户机运行的子进程为 `ENOENT`，与 node 报告程序不存在一致（带只有常规 node 才能运行的选项的 node 子进程也是如此：父进程继续运行）；运行中发生回退的进程以退出码 70 结束（不会重跑）。以上每一种情况也会产生一个 `needsguest` 事件（0.6.0 起），供页面提示改用完整 pod：`pod.hostExec.on("needsguest", ({ pid, argv, reason }) => ...)`，`pid` 是发起该 spawn 的宿主进程（null：页面自己的 `pod.spawn`），`reason` 是原因（pod 中任何地方都没有的程序为 `"not found on the host"`，页面启动的非宿主程序为 `"not a host program"`，其余为路由给出的原因：`"native executable"`、`"interpreter /usr/bin/python3"`、某个 node 选项、需要常规 node 的回退原因）。`hostExec.enabled = false` 会被拒绝。
+- **进程**：`node`、`npm`、`npx`、工具包的命令和 `sh` 在宿主上运行。`sh` 是宿主 shell（0.6.0 起；`docs/design/host-terminal.md` 第 4 节）：用 JavaScript 实现、行为与 busybox ash 一致的 POSIX sh，作为宿主进程运行：任意脚本的 `sh -c`、脚本文件、宿主进程启动的 `#!/bin/sh` 脚本和 `sh -c`（npm 的 scripts、`execSync`），以及终端上的交互式 shell（提示符、`PS1`、行编辑、`$HOME/.ash_history` 中的历史、命令与路径补全、`^C` 发给其前台作业、`&` 后台作业及 `jobs`、`wait`、`fg`）。内建命令为 POSIX 的内建命令，另有 `cat`、`head`、`tail`、`wc`、`mkdir`、`rm`、`cp`、`mv`、`touch`、`ln`、`chmod`、`basename`、`dirname`、`env`、`which`、`sleep`、`seq`、`mkfifo`、`clear`（常用选项；其他选项改为运行同名程序，如果有的话）。不是宿主程序的命令以 127 退出（`sh: ls: not found`）。完整 pod 会放到客户机中运行的东西会立即以 `UNSUPPORTED` 失败并给出原因：其他程序（没有工具包的 `git`）、`user`、挂载点之外的 cwd、宿主模式不支持的 node 选项（`--inspect` 及 inspector 的其他选项在宿主上运行）。宿主进程中本应在客户机运行的子进程为 `ENOENT`，与 node 报告程序不存在一致（带只有常规 node 才能运行的选项的 node 子进程也是如此：父进程继续运行）；运行中发生回退的进程以退出码 70 结束（不会重跑）。以上每一种情况也会产生一个 `needsguest` 事件（0.6.0 起），供页面提示改用完整 pod：`pod.hostExec.on("needsguest", ({ pid, argv, reason }) => ...)`，`pid` 是发起该 spawn 的宿主进程（null：页面自己的 `pod.spawn`），`reason` 是原因（pod 中任何地方都没有的程序为 `"not found on the host"`，页面启动的非宿主程序为 `"not a host program"`，其余为路由给出的原因：`"native executable"`、`"interpreter /usr/bin/python3"`、某个 node 选项、需要常规 node 的回退原因）。`hostExec.enabled = false` 会被拒绝。
 - **终端**（0.6.0 起）：带 `pty` 的 `pod.spawn`（`node`、`npm`、`npx` 或工具包的命令）在页面上的终端里运行它（`docs/design/host-terminal.md`）：`isTTY`、窗口大小和 `resize`（`SIGWINCH`）、raw 模式（`setRawMode`，或 WASI 程序的），以及 cooked 模式下进程读取之前在终端里编辑并回显的一行（退格、`^U`、`^W`）；`^C` 和 `^\` 作为 `SIGINT` 和 `SIGQUIT` 发给该进程及其启动的子进程，`^D` 为一次文件结束。stdout 就是屏幕（合并 stderr，`\n` 输出为 `\r\n`）。不带脚本的 `node` 在终端上是它的 REPL。node-pty 的终端（扩展打开的）也是这种终端，`pod.spawn("sh", [], { pty })` 也是：交互式的宿主 shell。
 - **网络**：`pod.fetch`、`pod.net.connect` 和预览可以访问宿主进程的服务器；没有程序监听的端口会立即被拒绝（`ECONNREFUSED`）。宿主进程的 socket 与完整 pod 一样经 net Worker 的路由、CORS 代理和 relay 出站。
 - **状态**：`pod.guestState` 为 `"none"`，`pod.ready.guest` 以 `UNSUPPORTED` reject，`pod.console` 为 `UNSUPPORTED`。
@@ -220,6 +220,26 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 | npm 的树（`tree.bin`，只有 npm 等包管理器需要） | 4.0 MB（`tree.bin.gz`；0.5 之前为 17.1 MB） | 4.0 MB |
 
 在 Playwright（Linux，冷缓存，未使用 npm 的树）中，纯宿主 pod 的 `Pod.boot` 在 Chromium、WebKit、Firefox 中分别耗时 0.13 s、0.43 s 和 1.3 s，第一个 `node` 进程的输出分别在页面请求 pod 之后 0.8、1.5 和 1.9 s 到达。
+
+## 调试
+
+宿主进程有自己的 inspector（自 0.6.0 起）：带 `--inspect[=[host:]port]`、`--inspect-brk` 或 `--inspect-wait`（在命令行或 `NODE_OPTIONS` 中）启动的 node，或调用 `inspector.open()` 的 node，仍在宿主上运行，并像 node 一样在 inspector 端口上提供 Chrome DevTools Protocol。Pod 中的调试器（宿主进程中的 VS Code JavaScript 调试器、客户机程序发出的 Chrome DevTools 协议、通过 `pod.net.connect` 的应用）在程序运行的地方以宿主速度调试它。
+
+```js
+const p = pod.spawn("node", ["--inspect-brk=0", "server.js"], { cwd: "/workspace/app" });
+p.runner; // "host"
+// stderr: Debugger listening on ws://127.0.0.1:<port>/<uuid>，与 node 相同
+(await pod.net.listening()).find((l) => l.inspector); // { port, address: "127.0.0.1", runner: "host", pid, inspector: true }
+```
+
+- **与 node 相同**：选项及其默认值（`127.0.0.1:9229`；端口 0 表示任意空闲端口；`--inspect-port`、`process.debugPort`），`inspector.open(port, host, wait)`、`url()`、`waitForDebugger()` 和 `close()`，stderr 上的消息（`Debugger listening on ...`；`Starting inspector on <host>:<port> failed: address already in use`，程序继续运行；`Debugger attached.`；结束时若有调试器连接，`Waiting for the debugger to disconnect...`），`GET /json/list`、`/json/version` 以及每个会话一个 WebSocket。`--inspect-brk` 在主脚本的第一条语句处暂停（CommonJS 或 ES 模块），`--inspect-wait` 等待调试器发来 `Runtime.runIfWaitingForDebugger`。
+- **调试器能做的**：断点（按 URL 或脚本、条件断点、logpoint，可在脚本加载之前设置），单步（越过、进入、跳出，跨 `await`；与 V8 一样，循环的条件和更新也是可停之处），调用栈，每一帧的作用域（块、局部、闭包、模块、全局）及其变量，在帧中求值（对变量的赋值会保留）和全局求值（可用 `require`），`Debugger.setVariableValue`，在已捕获和未捕获的异常处暂停（在程序自己的 `throw` 处），`debugger;`，`Debugger.pause`（忙循环在下一次迭代时停下），程序 console 的 `Runtime.consoleAPICalled`，对象预览和属性（Map 和 Set 的条目），脚本源码及其 `sourceMappingURL`（source map 由调试器处理）。
+- **VS Code 的 JavaScript 调试器**：它的默认 launch 与 VS Code 按 F5 时一样可用：`NODE_OPTIONS` 中的 bootloader 在程序内部打开 inspector，它的 watchdog（一个分离的子进程）也是宿主进程，能连到程序的 inspector 端口和调试器的 Unix 套接字。被调试程序启动的程序也会被调试。`packages/host-exec/test/js-debug.mjs` 以这种方式运行 js-debug 1.140 的 DAP 服务器：在 Chromium 中，从 js-debug 启动到一个小程序停在第一个断点用时 1.4 s。
+- **谁能连到端口**：与宿主进程的 listen 一样，能进入 Pod 端口空间的都能：其他宿主进程、客户机中的程序（`curl localhost:9229/json/list`）以及应用（`pod.fetch`、`pod.net.connect`）；`pod.net.on("listen")` 以 `inspector: true` 报告它。调试器能在程序中运行代码：对 inspector 端口的 `pod.net.expose` 会以 `EACCES` 失败，所以任何预览都不会携带它。端点与 node 一样检查 `Host` 头（IP 地址或 `localhost`），并拒绝来自页面的 WebSocket（`Origin` 不是 DevTools 的）。
+- **实现方式**：inspector 打开期间宿主模式编译的代码会被插入可停之处，由调试器启用；暂停的进程在其中之一等待，并在那里为调试器服务；端点是一个独立的 Worker（`inspector-worker.js`，与 `worker.js` 同目录）。细节见 [design/host-inspector.md](design/host-inspector.md)。
+- **代价**：没有 inspector 的进程没有任何开销。打开 inspector 后，它运行的代码会变慢：`vite dev` 就绪用时 1.4 到 1.7 s（不开为 0.5 到 0.7 s），前两个请求的响应用时 0.12 到 0.27 s（不开为 0.05 到 0.15 s）（Chromium、Firefox、WebKit）。在客户机中（0.5 在那里运行它），同样的 `vite dev` 在调试器下需要 16 到 25 s 才就绪（同一台 Mac 上宿主只需 0.6 s）。程序自己的代码（`node_modules` 之外）完整插桩：栈上每一帧都有作用域；`node_modules` 下轻量插桩：只有暂停所在的帧有作用域。
+- **尚不支持**：live edit（`Debugger.setScriptSource`）、`restartFrame`、CPU 和堆分析器、异步调用栈、调试 `worker_threads` 线程（`NodeWorker`）、node 自身的库（js-debug 本来也会跳过）、JavaScript 看不到的内容（promise 的状态、proxy 的目标）。在 `inspector.open()` 之前编译的代码没有可停之处：那里的断点不会绑定。精确覆盖率（`Profiler`、`NODE_V8_COVERAGE`）和 inspector 不能同时开启：inspector 打开期间，代码是为它插桩的。在 WebKit 上，`node_modules` 下代码的帧没有位置，所以暂停时的调用栈中没有它们（暂停所在的帧除外）。
+- **改为在客户机中**：进程环境中的 `WEBPOD_INSPECT=guest` 让带 inspector 选项的 node 像 0.5 及以前一样在客户机中运行（`WEBPOD_NODE=guest` 让任何 node 在那里运行）。在客户机中启动的 node（镜像的 shim）带 inspector 选项时，只有宿主声明它运行 `node --inspect` 时（0.6.0 或更新的 SDK 和镜像 agent）才会到宿主上运行，否则留在客户机中。`WEBPOD_INSPECT_TRACE=1` 把协议消息打印到进程的 stderr（`=<file>`：追加到该文件）。
 
 ## `node-fast` 镜像
 

@@ -69,9 +69,13 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     pod.hostExec.on("needsguest", (e) => needs.push(e));
     assert.throws(() => pod.hostExec.on("nosuchevent", () => {}), (e) => e.code === "EINVAL");
     // Routed to the guest at its start: refused, with the reason.
-    await assert.rejects(pod.exec("node", ["--inspect", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --inspect needs the guest/.test(e.message));
+    await assert.rejects(pod.exec("node", ["--cpu-prof", "x.js"]), (e) => e.code === "UNSUPPORTED" && /node option --cpu-prof needs the guest/.test(e.message));
     // (a pty is a host terminal: host-terminal.test.js)
     assert.equal((await pod.exec("node", js(["exit", 0]), { pty: true })).code, 0);
+    // The inspector's options run on the host (the host inspector), in a pod without a guest too.
+    const inspected = pod.spawn("node", ["--inspect=0", ...js(["exit", 0])]);
+    assert.equal(inspected.runner, "host");
+    await inspected.exit;
     // Any other program: the guest's.
     await assert.rejects(pod.exec("git", ["status"]), (e) => e.code === "UNSUPPORTED" && /^UNSUPPORTED: git needs the guest/.test(e.message));
     // A fallback while it runs: no rerun, exit 70.
@@ -80,7 +84,7 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     assert.match(f.stderr, /an addon without a wasm build; this program needs regular node, in the guest, which this pod does not have/);
     // Each told to needsguest listeners: the page's starts (pid null), the host process that needed regular node.
     assert.deepEqual(needs.slice(0, 3), [
-      { pid: null, argv: ["node", "--inspect", "x.js"], reason: "node option --inspect" },
+      { pid: null, argv: ["node", "--cpu-prof", "x.js"], reason: "node option --cpu-prof" },
       { pid: null, argv: ["git", "status"], reason: "not a host program" },
       { pid: needs[2]?.pid, argv: needs[2]?.argv, reason: "an addon without a wasm build" },
     ]);

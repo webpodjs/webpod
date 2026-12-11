@@ -405,7 +405,7 @@ export interface HostWorker {
    * Its listens: req -> port on the net Worker, the agent's req (null: none, or not yet: the guest is not up), the
    * address (/proc/net's) and the uid to hold it in the guest as.
    */
-  listens?: Map<number, { port: number; guest: number | null; address: string; uid: number }>;
+  listens?: Map<number, { port: number; guest: number | null; address: string; uid: number; inspector?: { io: HostWorkerLike; netId: string } }>;
   /** How many of the controller's trees it has (its boot's, its starts'): a start gives it the rest. */
   trees?: number;
   /** What its process's /proc/<pid> shows (its proc-info): a process's, not a thread's. */
@@ -990,7 +990,7 @@ export class HostExecController implements HostExecSide {
     const s = this.#sessions!;
     const roots = trees.flatMap((t) => this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath));
     const sorted = [...new Set(roots)].sort();
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", "node --inspect", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   async addTree(tree: HostTree | HostTree[], options: { roots?: string[] } = {}): Promise<void> {
@@ -1611,8 +1611,13 @@ export class HostExecController implements HostExecSide {
       // Its listens end now, as a process's death closes its sockets: the port is free for the next process (nodemon's
       // restart), where the net Worker would keep them for its second's grace (closeHostSocketSoon) without the
       // process's bye, which a killed Worker never sends. Its connections get that second for what it sent last.
-      for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(w.netId, l.port);
+      for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(l.inspector?.netId ?? w.netId, l.port);
       this.#backend.hostNet?.close(w.netId);
+    }
+    for (const l of w.listens?.values() ?? []) {
+      if (!l.inspector) continue;
+      this.#backend.hostNet?.close(l.inspector.netId);
+      l.inspector.io.terminate();
     }
     for (const l of w.listens?.values() ?? []) {
       if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
@@ -2129,6 +2134,16 @@ export class HostExecController implements HostExecSide {
         );
       case "unlisten":
         return this.#unlisten(rec, m.req);
+      case "inspector-open":
+        return void this.#inspectorOpen(rec, m).then(
+          (r) => writeCtl(rec.ctl, r),
+          (e) => {
+            this.#log("warn", `host-exec: the inspector on ${m.address}:${m.port}: ${(e as Error).message}`);
+            writeCtl(rec.ctl, { error: -ENOTSUP });
+          },
+        );
+      case "inspector-close":
+        return this.#unlisten(rec, m.req);
       case "unix-listen":
         return void this.#unixListen(rec, m.key, m.umask ?? 0o22).then((r) => writeCtl(rec.ctl, r));
       case "unix-unlisten":
@@ -2214,10 +2229,10 @@ export class HostExecController implements HostExecSide {
    * (and forwards the guest's). A fixed port is registered on the net Worker first, so the guest's first
    * connection is not reset; port 0 needs the guest's pick first.
    */
-  async #listen(rec: HostWorker, m: Extract<WorkerToPage, { type: "listen" }>): Promise<ListenResult> {
+  async #listen(rec: HostWorker, m: { address: string; port: number; uid: number }, netId = rec.netId, inspector?: { io: HostWorkerLike; netId: string }): Promise<ListenResult> {
     const net = this.#backend.hostNet;
-    if (!net?.listen || !net.unlisten || !rec.netId) return { error: -ENOTSUP };
-    const id = rec.netId;
+    if (!net?.listen || !net.unlisten || !netId) return { error: -ENOTSUP };
+    const id = netId;
     const guest = this.#backend.hostListen ?? null;
     const onNet = async (port: number): Promise<number | null> => {
       try {
@@ -2257,10 +2272,48 @@ export class HostExecController implements HostExecSide {
       return { error: -ENOTSUP };
     }
     const req = ++this.#listenReqs;
-    const l = { port, guest: held, address: m.address, uid: m.uid };
+    const l = { port, guest: held, address: m.address, uid: m.uid, ...(inspector ? { inspector } : {}) };
     (rec.listens ??= new Map()).set(req, l);
     this.#listenChange("listen", rec, l);
     return { port, req };
+  }
+
+  /**
+   * A process opens its inspector (docs/design/host-inspector.md): its io Worker (host-exec's inspector-worker.js) gets
+   * a host socket of its own on the net Worker, and the port is held for it as a listen of the process's (the net
+   * Worker's and the guest's), `inspector` in pod.net.on("listen") (pod.net.expose refuses it). It ends with the process,
+   * or its inspector-close.
+   */
+  async #inspectorOpen(rec: HostWorker, m: Extract<WorkerToPage, { type: "inspector-open" }>): Promise<ListenResult> {
+    const hostNet = this.#backend.hostNet;
+    if (!hostNet || !rec.netId) return { error: -ENOTSUP };
+    const io = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(inspectorWorkerUrl(this.#o.workerUrl!));
+    const netId = `${rec.netId}/inspector`;
+    const ch = new MessageChannel();
+    hostNet.open(netId, ch.port1);
+    const r = await this.#listen(rec, m, netId, { io, netId });
+    if ("error" in r || rec.dead) {
+      hostNet.close(netId);
+      io.terminate();
+      if (!("error" in r)) this.#unlisten(rec, r.req);
+      return "error" in r ? r : { error: -ENOTSUP };
+    }
+    const started = new Promise<void>((resolve, reject) => {
+      io.onmessage = ({ data }) => {
+        const d = data as { type: string; message?: string };
+        if (d.type === "started") resolve();
+        else if (d.type === "error") reject(new Error(d.message));
+      };
+      io.onerror = (e) => reject(new Error(e.message ?? "the inspector's io Worker did not start"));
+    });
+    io.postMessage({ type: "start", net: ch.port2, debuggee: m.channel, mailbox: m.mailbox, uuid: m.uuid, address: m.address, port: r.port, req: r.req, target: m.target, version: m.version }, [ch.port2, m.channel]);
+    try {
+      await started;
+    } catch (e) {
+      this.#unlisten(rec, r.req);
+      throw e;
+    }
+    return r;
   }
 
   /**
@@ -2287,9 +2340,9 @@ export class HostExecController implements HostExecSide {
     return out;
   }
 
-  #listenEntry(w: HostWorker, l: { port: number; address: string }): PodListen {
+  #listenEntry(w: HostWorker, l: { port: number; address: string; inspector?: unknown }): PodListen {
     const pid = w.pid ?? w.root?.pid ?? null, argv = (w.proc ?? w.root?.proc)?.argv;
-    return { port: l.port, address: l.address, runner: "host", pid, ...(argv?.length ? { command: argv.join(" ").slice(0, 512) } : {}) };
+    return { port: l.port, address: l.address, runner: "host", pid, ...(argv?.length ? { command: argv.join(" ").slice(0, 512) } : {}), ...(l.inspector ? { inspector: true } : {}) };
   }
 
   #listenChange(type: "listen" | "close", w: HostWorker, l: { port: number; address: string }): void {
@@ -2587,8 +2640,13 @@ export class HostExecController implements HostExecSide {
     if (!l) return;
     rec.listens!.delete(req);
     this.#listenChange("close", rec, l);
-    if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
+    const netId = l.inspector?.netId ?? rec.netId;
+    if (netId) this.#backend.hostNet?.unlisten?.(netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+    if (l.inspector) {
+      this.#backend.hostNet?.close(l.inspector.netId);
+      l.inspector.io.terminate();
+    }
   }
 
   /**
@@ -3196,6 +3254,15 @@ type ResolveTool = (req: { launcher: string; args: string[]; env: Record<string,
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 /** What host-exec's WASI runner gives a tool's program, by its abi (host-exec's spawn-route.js RUNNER_NEEDS). */
 const RUNNER_NEEDS: Record<string, Set<string>> = { wasip1: new Set(["stdin"]), "wasix-lite": new Set(["stdin", "spawn", "net", "threads"]) };
+
+/** host-exec's inspector-worker.js, next to its worker.js (workerUrl). */
+function inspectorWorkerUrl(workerUrl: string): string {
+  try {
+    return new URL("inspector-worker.js", new URL(workerUrl, globalThis.location?.href)).href;
+  } catch {
+    return workerUrl.replace(/[^/]*$/, "inspector-worker.js");
+  }
+}
 
 /** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
 function wasiWorkerUrl(workerUrl: string): string {

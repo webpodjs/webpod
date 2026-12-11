@@ -877,17 +877,17 @@ test("routing: what the host cannot run goes to the guest with a fallback event"
   const { pod } = await boot({ onLog: (level, text) => logs.push([level, text]) });
   const events = [];
   pod.hostExec.on("fallback", (e) => events.push(e));
-  assert.equal(pod.spawn("node", ["--inspect", "x.js"]).runner, "guest");
+  assert.equal(pod.spawn("node", ["--cpu-prof", "x.js"]).runner, "guest");
   assert.equal(pod.spawn("node", [], { pty: true }).runner, "guest");
   assert.equal(pod.spawn("node", [], { cwd: "/tmp" }).runner, "guest");
   assert.equal(pod.spawn("node", [], { env: { WEBPOD_NODE: "guest" } }).runner, "guest");
   assert.equal(pod.spawn("node", [], { user: "1000" }).runner, "guest");
   assert.equal(pod.spawn("echo", ["x"]).runner, "guest");
-  assert.deepEqual(events.map((e) => e.reason), ["node option --inspect", "pty", "cwd outside /workspace", "WEBPOD_NODE=guest", "user"]);
+  assert.deepEqual(events.map((e) => e.reason), ["node option --cpu-prof", "pty", "cwd outside /workspace", "WEBPOD_NODE=guest", "user"]);
   assert.ok(events.every((e) => e.pid === null && e.rerun === false));
   // ... and in the log, with the reason (WEBPOD_NODE=guest, asked for, as info)
   const said = logs.filter(([, t]) => / runs in the guest: /.test(t));
-  assert.deepEqual(said, [["warn", "host-exec: node runs in the guest: node option --inspect"], ["warn", "host-exec: node runs in the guest: pty"], ["warn", "host-exec: node runs in the guest: cwd outside /workspace"], ["info", "host-exec: node runs in the guest: WEBPOD_NODE=guest"], ["warn", "host-exec: node runs in the guest: user"]]);
+  assert.deepEqual(said, [["warn", "host-exec: node runs in the guest: node option --cpu-prof"], ["warn", "host-exec: node runs in the guest: pty"], ["warn", "host-exec: node runs in the guest: cwd outside /workspace"], ["info", "host-exec: node runs in the guest: WEBPOD_NODE=guest"], ["warn", "host-exec: node runs in the guest: user"]]);
   // runtime switch
   pod.hostExec.enabled = false;
   assert.equal(pod.spawn("node", js(["exit", 0])).runner, "guest");
@@ -901,9 +901,9 @@ test("docs/host-exec.md: the pod.hostExec example", async () => {
   const events = [];
   assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
   pod.hostExec.on("fallback", (e) => events.push(e));
-  const p = pod.spawn("node", ["--inspect", "server.js"], { cwd: "/workspace/app" });
+  const p = pod.spawn("node", ["--cpu-prof", "server.js"], { cwd: "/workspace/app" });
   assert.equal(p.runner, "guest");
-  assert.deepEqual(events, [{ pid: null, argv: ["node", "--inspect", "server.js"], reason: "node option --inspect", rerun: false }]);
+  assert.deepEqual(events, [{ pid: null, argv: ["node", "--cpu-prof", "server.js"], reason: "node option --cpu-prof", rerun: false }]);
   pod.hostExec.enabled = false;
   assert.equal(pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }).runner, "guest");
   assert.equal(events.length, 1);
@@ -954,14 +954,19 @@ test("routeTopLevel", () => {
   for (const args of [["--env-file=.env", "a.js"], ["--env-file", ".env", "-r", "x", "--max-old-space-size=4096", "a.js", "--watch"], ["--no-warnings", "--import", "tsx", "-e", "1"], ["--loader", "ts-node/esm", "a.js"], ["--experimental-loader=./l.mjs", "a.js"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));
   // yarn berry's PnP, for the node processes it runs.
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--require /workspace/.pnp.cjs --experimental-loader /workspace/.pnp.loader.mjs" } }, ctx).runner, "host");
-  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--max-old-space-size=4096 --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--max-old-space-size=4096 --cpu-prof" } }, ctx).reason, "node option --cpu-prof (NODE_OPTIONS)");
+  // The inspector's options: the host inspector, unless WEBPOD_INSPECT=guest.
+  assert.equal(routeTopLevel({ command: "node", args: ["--inspect-brk=0", "a.js"] }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "node", args: ["--inspect-port", "0", "--inspect-wait", "a.js"] }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--require /x/bootloader.js --experimental-network-inspection" } }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "node", args: ["--inspect", "a.js"], env: { WEBPOD_INSPECT: "guest" } }, ctx).reason, "node option --inspect");
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--cpu-prof" } }, ctx).reason, "node option --cpu-prof (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--watch" } }, ctx).runner, "host");
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--experimental-vm-modules" } }, ctx).reason, "node option --experimental-vm-modules (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "-r ./x --enable-source-maps" } }, ctx).runner, "host");
   // NODE_OPTIONS' words as node splits them (a quoted value is one), a word that is no option passed over.
-  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --inspect' } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
-  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "word --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --jitless' } }, ctx).reason, "node option --jitless (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "word --jitless" } }, ctx).reason, "node option --jitless (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --no-warnings' } }, ctx).runner, "host");
   // Options that print and exit: the host prints them (boot.js), on the command line; NODE_OPTIONS may not have them.
   for (const args of [["--version"], ["-v"], ["--help"], ["-h", "a.js"], ["--completion-bash"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));

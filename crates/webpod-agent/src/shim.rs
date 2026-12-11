@@ -31,6 +31,17 @@ const FORWARDED: [libc::c_int; 8] = [
     libc::SIGWINCH,
 ];
 
+/// The inspector's options, which host mode runs with too (the host inspector), when the host announces the runner
+/// `node --inspect` (runners_needed): flags or `--opt=v`, and options with a value (`--opt v` or `--opt=v`).
+/// (`--experimental-network-inspection`: js-debug's launch adds it; the host inspector has no Network domain)
+const INSPECT_FLAGS: &[&str] = &[
+    "--inspect",
+    "--inspect-brk",
+    "--inspect-wait",
+    "--experimental-network-inspection",
+];
+const INSPECT_WITH_VALUE: &[&str] = &["--inspect-port", "--debug-port", "--inspect-publish-uid"];
+
 /// Options host mode runs with; with a value (\`--opt v\` or \`--opt=v\`) or without.
 const WITH_VALUE: &[&str] = &[
     "-e",
@@ -190,10 +201,11 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
             if name == "--test" && !has_value {
                 *test = true;
             }
-            if WITH_VALUE.contains(&name) {
+            if WITH_VALUE.contains(&name) || INSPECT_WITH_VALUE.contains(&name) {
                 if !has_value {
                     i += 1;
                 }
+            } else if INSPECT_FLAGS.contains(&name) {
             } else if !in_env && !has_value && INFO.contains(&name) {
                 *info = true;
             } else if !(FLAGS.contains(&name) && !has_value
@@ -257,6 +269,11 @@ pub fn runners_needed(args: &[String], node_options: Option<&str>) -> Vec<&'stat
                 Some("node --test")
             } else if name.starts_with("--watch") {
                 Some("node --watch")
+            } else if INSPECT_FLAGS.contains(&name)
+                || name == "--inspect-port"
+                || name == "--debug-port"
+            {
+                Some("node --inspect")
             } else {
                 None
             };
@@ -265,7 +282,7 @@ pub fn runners_needed(args: &[String], node_options: Option<&str>) -> Vec<&'stat
             {
                 out.push(r);
             }
-            if WITH_VALUE.contains(&name) && !has_value {
+            if (WITH_VALUE.contains(&name) || INSPECT_WITH_VALUE.contains(&name)) && !has_value {
                 i += 1;
             }
             i += 1;
@@ -418,6 +435,12 @@ pub fn main() -> ! {
     if std::env::var("WEBPOD_NODE").is_ok_and(|v| v == "guest") {
         guest("WEBPOD_NODE=guest");
     }
+    if std::env::var("WEBPOD_INSPECT").is_ok_and(|v| v == "guest")
+        && runners_needed(&argv[1..], std::env::var("NODE_OPTIONS").ok().as_deref())
+            .contains(&"node --inspect")
+    {
+        guest("WEBPOD_INSPECT=guest");
+    }
     if std::env::var_os("NODE_CHANNEL_FD").is_some() {
         guest("an IPC channel (NODE_CHANNEL_FD)");
     }
@@ -551,6 +574,19 @@ mod tests {
         );
         // A --require's value is not an option.
         assert!(runners_needed(&s(&["-r", "--watch", "a.js"]), None).is_empty());
+        assert_eq!(
+            runners_needed(&s(&["--inspect-brk=0", "a.js"]), None),
+            ["node --inspect"]
+        );
+        assert_eq!(
+            runners_needed(
+                &s(&["a.js"]),
+                Some("--require /x/bootloader.js --inspect-port=0")
+            ),
+            ["node --inspect"]
+        );
+        // --inspect-port's value is not the script.
+        assert!(runners_needed(&s(&["--inspect-publish-uid", "http", "a.js"]), None).is_empty());
     }
 
     #[test]
@@ -598,14 +634,23 @@ mod tests {
             host(Some("a.js"))
         );
         assert_eq!(plan(&s(&["--", "-x.js"]), None, false), host(Some("-x.js")));
-        assert!(matches!(
+        // The inspector's options: on the host, which must run `node --inspect` (runners_needed).
+        assert_eq!(
             plan(&s(&["--inspect", "app.js"]), None, false),
-            Plan::Guest(_)
-        ));
-        assert!(matches!(
+            host(Some("app.js"))
+        );
+        assert_eq!(
             plan(&s(&["--inspect-brk=9229", "app.js"]), None, false),
-            Plan::Guest(_)
-        ));
+            host(Some("app.js"))
+        );
+        assert_eq!(
+            plan(
+                &s(&["--inspect-port", "0", "--inspect-wait", "app.js"]),
+                None,
+                false
+            ),
+            host(Some("app.js"))
+        );
         assert!(matches!(
             plan(&s(&["--jitless", "app.js"]), None, false),
             Plan::Guest(_)
@@ -644,14 +689,22 @@ mod tests {
         assert_eq!(
             plan(
                 &s(&["app.js"]),
+                Some(r#"--require "a b.js" --jitless"#),
+                false
+            ),
+            Plan::Guest("node option --jitless (NODE_OPTIONS)".into())
+        );
+        assert_eq!(
+            plan(&s(&["app.js"]), Some("word --jitless"), false),
+            Plan::Guest("node option --jitless (NODE_OPTIONS)".into())
+        );
+        assert_eq!(
+            plan(
+                &s(&["app.js"]),
                 Some(r#"--require "a b.js" --inspect"#),
                 false
             ),
-            Plan::Guest("node option --inspect (NODE_OPTIONS)".into())
-        );
-        assert_eq!(
-            plan(&s(&["app.js"]), Some("word --inspect"), false),
-            Plan::Guest("node option --inspect (NODE_OPTIONS)".into())
+            host(Some("app.js"))
         );
         assert_eq!(
             plan(

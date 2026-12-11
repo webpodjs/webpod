@@ -28,13 +28,20 @@ export function lazy(name) {
 }
 
 // src/coverage.js (V8's precise coverage: NODE_V8_COVERAGE, inspector's Profiler) is a chunk, loaded when coverage
-// first starts: nothing is instrumented before.
-let coverageChunk = null;
+// first starts: nothing is instrumented before. So is the inspector (src/inspector/process.js, the chunk "inspector"):
+// while it is open, the code compiled is instrumented for its debugger instead, at the same places (coverage's
+// instrument(): { code, edits } that only add text), and no code is instrumented for coverage then.
+let coverageChunk = null, inspector = null;
 const coverageOf = () => (coverageChunk ??= lazy("coverage").coverage);
+/** The process's inspector (src/inspector/process.js), once it opened. */
+export function setInspector(i) {
+  inspector = i;
+}
 export const coverage = {
-  get active() { return coverageChunk?.active ?? false; },
-  get instrumented() { return coverageChunk?.instrumented ?? false; },
-  instrument: (...a) => coverageOf().instrument(...a),
+  get active() { return (coverageChunk?.active ?? false) || (inspector?.active ?? false); },
+  get instrumented() { return (coverageChunk?.instrumented ?? false) || (inspector?.instrumented ?? false); },
+  // (params: a function body's, kind "function")
+  instrument: (code, kind, url, parse, params) => (inspector?.active ? inspector.instrument(code, kind, url, params) : coverageChunk?.active ? coverageChunk.instrument(code, kind, url, parse) : null),
   positionMap: (...a) => coverageOf().positionMap(...a),
   start: (params) => coverageOf().start(params),
   stop: () => coverageChunk?.stop(),
