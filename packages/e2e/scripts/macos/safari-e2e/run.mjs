@@ -26,11 +26,11 @@ for (const f of files) {
     let status = 'passed', message = '';
     const current = { handle: null, frame: null };
     try { await t.fn({ page: webdriverPage(wd, BASE, null, current), context: contextOf(wd, BASE, current), request, browserName: 'webkit', ephemeralPage: null }); }
-    catch (e) { if (e instanceof test.Skip) { status = 'skipped'; message = e.message; } else { status = 'failed'; message = String(e?.stack ?? e).slice(0, 4000); } }
+    catch (e) { if (e instanceof test.Skip) { status = 'skipped'; message = e.message; } else { status = 'failed'; message = String(e?.stack ?? e).slice(0, 20000); } }
     await fetch(wdUrl + '/session/' + wd.id, { method: 'DELETE' }).catch(() => {});
     const r = { file: f, name: t.name, status, ms: Date.now() - t0, message };
     results.push(r);
-    console.log((status === 'passed' ? 'ok  ' : status === 'skipped' ? 'skip' : 'FAIL') + ' ' + f + ' > ' + t.name + ' (' + r.ms + ' ms)' + (message ? '\n     ' + message.split('\n').slice(0, 12).join('\n     ') : ''));
+    console.log((status === 'passed' ? 'ok  ' : status === 'skipped' ? 'skip' : 'FAIL') + ' ' + f + ' > ' + t.name + ' (' + r.ms + ' ms)' + (message ? '\n     ' + message.split('\n').join('\n     ') : ''));
   }
 }
 console.log(JSON.stringify({ summary: { passed: results.filter((r) => r.status === 'passed').length, failed: results.filter((r) => r.status === 'failed' || r.status === 'error').length, skipped: results.filter((r) => r.status === 'skipped').length } }));
