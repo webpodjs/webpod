@@ -47,7 +47,27 @@
 // ports and an Atomics signal in that task.
 import { impls } from "./impls.js";
 // The realm's own (node's bootstrap replaces the globals with its own).
-const nativeClone = globalThis.structuredClone;
+const realmClone = globalThis.structuredClone;
+// iOS Safari 26's structuredClone copies a SharedArrayBuffer (an ArrayBuffer of its bytes) where the standard shares it,
+// and throws for a shared WebAssembly.Memory (its postMessage shares both): there the SharedArrayBuffers, their views and
+// the shared Memories (in arrays and plain objects, as replaceIn goes) go through the clone as placeholders and come
+// back shared, a view as a new one on the same memory, a Memory as itself.
+const cloneShares = (() => {
+  try {
+    if (!(realmClone(new SharedArrayBuffer(4)) instanceof SharedArrayBuffer)) return false;
+    realmClone(new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true }));
+    return true;
+  } catch { return false; }
+})();
+const SHARED_MARK = "__webpodSharedRef";
+const isShared = (x) => x instanceof SharedArrayBuffer || (ArrayBuffer.isView(x) && x.buffer instanceof SharedArrayBuffer) || (typeof WebAssembly === "object" && x instanceof WebAssembly.Memory && x.buffer instanceof SharedArrayBuffer);
+const nativeClone = cloneShares ? realmClone : (value, options) => {
+  const shared = [];
+  const marked = replaceIn(value, (x) => (isShared(x) ? { [SHARED_MARK]: shared.push(x) - 1 } : undefined));
+  if (!shared.length) return realmClone(value, options);
+  const back = (x) => (!ArrayBuffer.isView(x) ? x : x instanceof DataView ? new DataView(x.buffer, x.byteOffset, x.byteLength) : new x.constructor(x.buffer, x.byteOffset, x.length));
+  return replaceIn(realmClone(marked, options), (x) => (x && typeof x === "object" && typeof x[SHARED_MARK] === "number" && Object.keys(x).length === 1 ? back(shared[x[SHARED_MARK]]) : undefined));
+};
 const RealmChannel = globalThis.MessageChannel, RealmPort = globalThis.MessagePort, RealmBroadcast = globalThis.BroadcastChannel;
 const ua = globalThis.navigator?.userAgent ?? "";
 const WEBKIT = /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);

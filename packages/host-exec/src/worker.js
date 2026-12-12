@@ -607,6 +607,7 @@ async function boot(m) {
     execPath: EXEC_PATH,
     fds: () => host.vfs?.openFiles?.() ?? [],
   });
+  root.addMountPoints((m.mounts ?? []).map((x) => x.prefix));
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: proc }, { prefix: "/", vfs: root }], stdio);
   // FIFOs on the mounts: their pipes the controller's (fifo.js)
   if (m.fifos) host.vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall, post: hostPost });

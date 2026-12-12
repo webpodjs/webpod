@@ -365,6 +365,8 @@ const HELD_BY_ANOTHER_TAB = "another tab of this pod holds its workspace (shareT
 const te = new TextEncoder();
 
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
+/** How long a process waits for a slot (maxProcesses) before the controller says so. */
+const SLOT_WARN_MS = 2000;
 const SIGPIPE = 13;
 const SIGKILL = 9;
 /** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
@@ -608,6 +610,8 @@ export class HostExecController implements HostExecSide {
   readonly #gone = new Set<number>();
   /** The children being started (spawn received, not in the table yet): pid -> its parent's Worker. */
   readonly #starting = new Map<number, HostWorker>();
+  /** A wait for a process slot was told of (SLOT_WARN_MS), until none waits. */
+  #slotWarned = false;
   /**
    * spawnSync's host children, from the spawnSync on: pid -> the end of one another process's kill ends (its default
    * action), the spawnSync's result as its own kill's (a timeout) is; false for a guest one, whose end its port
@@ -1418,13 +1422,21 @@ export class HostExecController implements HostExecSide {
       this.#live++;
       return Promise.resolve();
     }
-    return new Promise((resolve, reject) =>
+    return new Promise((resolve, reject) => {
+      // (a wait of more than SLOT_WARN_MS says why, once while processes wait: nothing else shows it)
+      const warn = setTimeout(() => {
+        if (this.#slotWarned) return;
+        this.#slotWarned = true;
+        this.#log("warn", `host-exec: a process waits for a slot: all ${this.#max} (hostExec.maxProcesses) are taken; it starts once a process ends`);
+      }, SLOT_WARN_MS);
       this.#queue.push(() => {
+        clearTimeout(warn);
+        if (!this.#queue.length) this.#slotWarned = false;
         if (this.#disposed) return reject(new WebPodError("DISPOSED", "pod has been disposed"));
         this.#live++;
         resolve();
-      }),
-    );
+      });
+    });
   }
 
   /** @internal */

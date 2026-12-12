@@ -312,6 +312,27 @@ function wasmModuleOf(ctx, path, read, tag = "", hook = null, sliced = false) {
   return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag + (gc ? ":gc" + (hook ? ":" + hook.module + "." + hook.name : "") : ""), compile);
 }
 
+// The shared memory a napi-rs loader makes for its addon (`new WebAssembly.Memory({ initial, maximum: 65536, shared:
+// true })`: 4 GiB), which its threads share. WebKit keeps about 15 shared Memories of a 4 GiB maximum alive at once in
+// a page, 22 of 2 GiB (docs/host-exec.md, Known gaps): one more is a RangeError, which the loader reports as "Cannot find
+// native binding", so a few processes with such addons at once (vite's with rolldown, tailwind's oxide and
+// lightningcss) failed there. On WebKit the maximum is NAPI_MEMORY_MAX_MIB, or WEBPOD_NAPI_MEMORY_MAX (MiB) of the
+// process's environment on every engine (0: as the loader asks), never below the memory's initial size: an addon that
+// needs more than that fails to grow (its allocation fails) rather than to load. The module's import takes a smaller
+// maximum than it declares.
+const NAPI_MEMORY_MAX_MIB = 2048;
+function napiSharedMemory(ctx) {
+  const env = ctx.host.env.WEBPOD_NAPI_MEMORY_MAX;
+  const mib = env !== undefined && env !== "" ? Number(env) : ctx.host.webkit ? NAPI_MEMORY_MAX_MIB : 0;
+  return (desc) => {
+    const max = Number(desc?.maximum), initial = Number(desc?.initial ?? desc?.minimum ?? 0);
+    const cap = Math.max(Math.floor(mib * 16), initial);
+    if (!(mib > 0) || desc?.shared !== true || !(cap < max)) return new WebAssembly.Memory(desc);
+    ctx.host.trace?.("napi-memory", "a shared memory of " + cap + " pages at most, not " + max);
+    return new WebAssembly.Memory({ ...desc, maximum: cap });
+  };
+}
+
 // A CommonJS module compiled from patched source (line numbers kept), as Module._load would.
 function compilePatched(ctx, Module, path, src) {
   const m = new Module(path, null);
@@ -643,7 +664,7 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   } };
   const key = Symbol.for("webpod.napi-rs.threads");
   if (nodeThreads) {
-    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf, preload: (manager) => preloadThreads(manager, ahead) };
+    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf, preload: (manager) => preloadThreads(manager, ahead), sharedMemory: napiSharedMemory(ctx) };
     return finish(src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi"));
   }
   src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __webpod_threads.fsProxy(__nodeFs);" + "\n".repeat(m.split("\n").length - 1));
@@ -661,11 +682,14 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   globalThis[key] = threads;
   threads.module = moduleOf;
   threads.preload = (manager) => preloadThreads(manager, ahead);
+  threads.sharedMemory = napiSharedMemory(ctx);
   return finish(src);
 
   function finish(src) {
     // The addon's Module from the shared cache (emnapi takes a Module as well as bytes).
     src = src.replaceAll("__nodeFs.readFileSync(__wasmFilePath)", "__webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath))");
+    // Its shared memory with a smaller maximum where the engine keeps few of 4 GiB (napiSharedMemory).
+    src = src.replace(/(\bconst __sharedMemory = )new WebAssembly\.Memory\(/, "$1__webpod_threads.sharedMemory(");
     // Threads loaded ahead (NAPI_THREADS_AHEAD), in the pool of its thread manager (emnapi's), once the addon is loaded.
     if (ahead) src += "\n;try { __webpod_threads.preload(typeof __getWasiThreadManager === \"function\" ? __getWasiThreadManager() : __napiModule.PThread); } catch {}\n";
     // Its thread manager (emnapi's), whose threadSpawn napiRsThreads' serve calls.

@@ -60,6 +60,10 @@ test('a tool package is kept once for every pod, listed, deleted, and installed 
     expect(r, r.stderr).toMatchObject({ code: 0, stdout: 'installed ' + pkg.name + '@1.0.0: wshared\n' });
     const link = await call<Run>(page, '__exec', 'node', ['-e', 'const fs = require("fs"); console.log(fs.lstatSync(process.argv[1]).isSymbolicLink(), fs.readlinkSync(process.argv[1]))', dir]);
     expect(link.stdout.trim(), JSON.stringify(link)).toBe('true /run/webpod/tools/' + hex);
+    // Through the link: the directories on the way to the store's mount point are there (node's realpath, as of a
+    // node entry of a package, lstats each one).
+    const real = await call<Run>(page, '__exec', 'node', ['-e', 'console.log(require("fs").realpathSync(process.argv[1] + "/package.json"))', dir]);
+    expect(real.stdout.trim(), JSON.stringify(real)).toBe('/run/webpod/tools/' + hex + '/package.json');
     expect(await call<Run>(page, '__exec', '/root/.webpod/bin/wshared', ['a'])).toEqual({ code: 0, stdout: 'wshared\na\nPWD=/workspace\n', stderr: '' });
   };
   const a = 'e2e-tools-a-' + stamp, b = 'e2e-tools-b-' + stamp;
