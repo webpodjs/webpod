@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { DEFAULT_EXECUTION_ORIGIN, Pod, VERSION, WebPodError } from "../dist/index.js";
 import { Rpc, WithTransfer, portToWritable, readableFromPort, readableToPort, writableToPort } from "../dist/exec/wire.js";
 import { engineFromSpecs, frameHostExec, splitBootOptions } from "../dist/exec/options.js";
-import { checkSite, execSiteCheck, sameSiteExecution } from "../dist/exec/client.js";
+import { checkSite, execSiteCheck, isWebKitAgent, itpWarning, sameSiteExecution } from "../dist/exec/client.js";
 
 const bytes = (n, v = 1) => new Uint8Array(n).fill(v);
 async function drain(stream) {
@@ -259,6 +259,24 @@ test("same site: refused for the same host or a subdomain, unsure for short seco
   assert.equal(checkSite("https://app.example.com", "https://webpod-exec.net"), "other");
   assert.equal(checkSite("https://a.example.co.uk", "https://b.example.co.uk"), "unsure");
   assert.equal(checkSite("https://a.example.co.uk", "https://b.other.co.uk"), "other");
+});
+
+test("WebKit: a cross-site execution origin's storage is warned of", () => {
+  const safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+  const iosChrome = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1";
+  const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+  const edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0";
+  const firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+  assert.equal(isWebKitAgent(safari), true);
+  assert.equal(isWebKitAgent(iosChrome), true);
+  assert.equal(isWebKitAgent(chrome), false);
+  assert.equal(isWebKitAgent(edge), false);
+  assert.equal(isWebKitAgent(firefox), false);
+  assert.match(itpWarning("https://app.example.com", "https://webpodexec.top", safari), /another site than this app.*tracking prevention.*Pod\.allowSameSiteExecutionOrigin.*executionOrigin: false/);
+  assert.match(itpWarning("https://a.example.co.uk", "https://b.example.co.uk", iosChrome), /tracking prevention/);
+  assert.equal(itpWarning("https://app.example.com", "https://exec.example.com", safari), undefined);
+  assert.equal(itpWarning("https://app.example.com", "https://webpodexec.top", chrome), undefined);
+  assert.equal(itpWarning("https://app.example.com", "https://webpodexec.top", firefox), undefined);
 });
 
 test("same site: refused unless Pod.allowSameSiteExecutionOrigin, then warned of", () => {

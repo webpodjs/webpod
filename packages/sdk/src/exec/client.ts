@@ -224,6 +224,28 @@ export function execSiteCheck(appOrigin: string, execOrigin: string, allowSameSi
   return {};
 }
 
+/** WebKit's (Safari, and every browser on iOS and iPadOS), by its user agent. */
+export function isWebKitAgent(ua: string): boolean {
+  return /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);
+}
+
+/**
+ * The warning a boot of a pod that keeps its storage gives in WebKit when its execution origin is another site than
+ * the app's (or may be): Safari's tracking prevention deletes such a frame's storage, every pod in it (docs/deploy.md,
+ * "Storage in an execution origin"). None elsewhere, nor for an execution origin on the app's site.
+ */
+export function itpWarning(appOrigin: string, execOrigin: string, ua: string): string | undefined {
+  if (!isWebKitAgent(ua) || checkSite(appOrigin, execOrigin) === "same") return undefined;
+  return (
+    `executionOrigin ${execOrigin} is another site than this app (${appOrigin}): Safari's tracking prevention deletes its storage, every pod in it, once the user has not visited that site itself for a while ` +
+    `(pod.backend.storage.lost says when it did; docs/deploy.md, "Storage in an execution origin"). For pods that must keep their files in Safari and on iOS, use an execution origin on the app's site ` +
+    `(Pod.allowSameSiteExecutionOrigin), or executionOrigin: false`
+  );
+}
+
+/** The execution origins whose WebKit warning this page gave (once each). */
+const itpWarned = new Set<string>();
+
 function attachFrame(url: string): Promise<Frame> {
   const existing = frames.get(url);
   if (existing) return existing;
@@ -366,7 +388,21 @@ function killFrame(frame: Frame, error: Error): void {
 /** Boots a pod in the execution origin `options.executionOrigin`. */
 export async function bootRemote(options: BootOptions & { executionOrigin: string }): Promise<RemoteBackend> {
   const url = options.executionOrigin;
-  const { spec, callbacks } = splitBootOptions(options, new URL(url, location.href).origin);
+  const execOrigin = new URL(url, location.href).origin;
+  const { spec, callbacks } = splitBootOptions(options, execOrigin);
+  if (!options.ephemeral && !itpWarned.has(execOrigin)) {
+    const warn = itpWarning(location.origin, execOrigin, globalThis.navigator?.userAgent ?? "");
+    if (warn) {
+      itpWarned.add(execOrigin);
+      const onLog = options.engine?.onLog;
+      try {
+        if (onLog) onLog("warn", warn);
+        else console.warn(`webpod: ${warn}`);
+      } catch {
+        // (the app's onLog threw: the boot goes on)
+      }
+    }
+  }
   const frame = await attachFrame(url);
   // Every pod of an execution origin needs SharedArrayBuffer there (its engine or its host processes).
   if (!frame.crossOriginIsolated) throw notIsolated(url);
