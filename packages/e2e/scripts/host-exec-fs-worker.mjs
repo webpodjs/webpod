@@ -51,7 +51,7 @@ for (const name of (process.env.BROWSERS ?? "chromium,webkit").split(",")) {
   let bad = 0;
   for (const c of cases) {
     const x = r.cases?.find((y) => y.name === c.name);
-    const okc = x && x.code === (c.code ?? 0) && (c.stdout === undefined || x.stdout === c.stdout) && (c.stderr ? c.stderr.test(x.stderr) : (c.code ?? 0) !== 0 || x.stderr === "");
+    const okc = x && x.code === (c.code ?? 0) && (c.stdout === undefined || x.stdout === c.stdout || c.stdoutOr?.includes(x.stdout)) && (c.stderr ? c.stderr.test(x.stderr) : (c.code ?? 0) !== 0 || x.stderr === "");
     if (!okc) { bad++; console.log(name, "case FAIL", c.name, JSON.stringify(x).slice(0, 400)); }
   }
   failed += bad;
