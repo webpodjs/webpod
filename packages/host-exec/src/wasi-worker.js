@@ -223,7 +223,7 @@ async function boot(m) {
   });
   root.addMountPoints((m.mounts ?? []).map((x) => x.prefix));
   const vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: procFs }, { prefix: "/", vfs: root }]);
-  if (m.fifos) vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall, post: hostPost });
+  if (m.fifos) vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall });
   // What changes a file system is a side effect (worker.js's list); /dev's devices change nothing.
   const devFd = (fd) => vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "fchmod", "fchown", "futimes", "ftruncate"]) {

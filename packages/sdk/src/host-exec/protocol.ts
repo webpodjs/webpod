@@ -327,7 +327,7 @@ export type WorkerToPage =
   | { type: "reap"; pid: number }
   /**
    * A FIFO's open (host-exec's src/fifo.js): key its mount and inode, acc its O_ACCMODE; blocks on ctl for a FifoResult.
-   * fifo-close: its end's close.
+   * fifo-close: its end's close, blocking on ctl for {} (ordered with the opens and with the process's end).
    */
   | { type: "fifo-open"; key: string; acc: 0 | 1 | 2; nonblock: boolean }
   | { type: "fifo-close"; id: number }

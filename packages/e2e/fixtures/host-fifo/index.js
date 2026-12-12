@@ -28,6 +28,17 @@ async function run() {
     // Another process writes (node), the shell's cat reads; the other way round; a node reader of a node writer.
     out.nodeWrites = await sh("node -e 'require(\"fs\").writeFileSync(\"f\", \"from node\\n\")' & cat f; wait");
     out.nodeReads = await sh("node -e 'process.stdout.write(require(\"fs\").readFileSync(\"f\", \"utf8\"))' & echo to node > f; wait");
+    // The same two, again and again: a reader's open that comes while a writer waits for it lets the writer go on, which
+    // can open, write and close before the reader's open is done; the reader then reads what was written, and EOF. (A
+    // reader's open that looked for a writer after counting itself waited for good.)
+    out.race = { reads: 0, writes: 0 };
+    for (const [k, script, want] of [["reads", "node -e 'process.stdout.write(require(\"fs\").readFileSync(\"f\", \"utf8\"))' & echo to node > f; wait", "to node\n"], ["writes", "node -e 'require(\"fs\").writeFileSync(\"f\", \"from node\\n\")' & cat f; wait", "from node\n"]]) {
+      for (let i = 0; i < 25; i++) {
+        const r = await Promise.race([sh(script), new Promise((res) => setTimeout(() => res(null), 20000))]);
+        if (!r) { out.race[k] = "hung after " + out.race[k]; break; }
+        if (r.code === 0 && r.stdout === want) out.race[k]++;
+      }
+    }
     const reader = pod.exec("node", node("const fs = require('fs'); let s = ''; const fd = fs.openSync('f', 'r'); const b = Buffer.alloc(4); for (let n; (n = fs.readSync(fd, b, 0, 4, null)) > 0; ) s += b.toString('utf8', 0, n); console.log(JSON.stringify(s))"), { cwd: "/workspace" });
     const writer = await pod.exec("node", node("const fs = require('fs'); const fd = fs.openSync('f', 'w'); for (let i = 0; i < 3; i++) fs.writeSync(fd, 'line ' + i + '\\n'); fs.closeSync(fd)"), { cwd: "/workspace" });
     out.nodeToNode = { writer: writer.code, reader: (await reader).stdout.trim() };

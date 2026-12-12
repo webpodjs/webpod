@@ -22,9 +22,9 @@ export const isFifo = (st) => (st.mode & 0o170000) === S_IFIFO;
 
 /**
  * The FIFOs' "mount" for MountVfs: its fds are ends. pool: boot's fifos ({ sab, slot }); call(msg) the controller's
- * synchronous answer (ctlCall), post(msg) a message to it.
+ * synchronous answer (ctlCall).
  */
-export function fifoVfs({ pool, call, post }) {
+export function fifoVfs({ pool, call }) {
   const ends = new Map();
   let next = 1;
   const end = (fd) => { const e = ends.get(fd); if (!e) fail("EBADF", 9); return e; };
@@ -105,13 +105,9 @@ export function fifoVfs({ pool, call, post }) {
       const e = ends.get(fd);
       if (!e) return;
       ends.delete(fd);
-      // At once, as close(2)'s: the last reader's is EPIPE for the writers, the last writer's EOF for the readers (each
-      // looked at again after: an open meanwhile); the controller lets go of the end (and does this for a process that
-      // went with ends open).
-      const p = (e.reader ?? e.writer).i, w = e.words;
-      if (e.reader && Atomics.sub(w, 4, 1) === 1) { Atomics.store(p, 3, 1); if (Atomics.load(w, 4) > 0) Atomics.store(p, 3, 0); Atomics.notify(p, 1); }
-      if (e.writer && Atomics.sub(w, 5, 1) === 1) { Atomics.store(p, 2, 1); if (Atomics.load(w, 5) > 0) Atomics.store(p, 2, 0); Atomics.notify(p, 0); }
-      post({ type: "fifo-close", id: e.id });
+      // At once, as close(2)'s, by the controller (a call: ordered with the opens and with this process's end, which
+      // counts out what it left open): the last reader's is EPIPE for the writers, the last writer's EOF for the readers.
+      call({ type: "fifo-close", id: e.id });
     },
     fstat(fd) { return end(fd).st; },
     // (a detached child's stdio of an end opens the FIFO again: worker.js's fileStdio)
