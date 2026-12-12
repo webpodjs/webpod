@@ -146,7 +146,8 @@ export function webdriverPage(wd, base, handle = null, current = { handle: null,
       }
     },
     on: () => {}, url: () => call('GET', '/url'),
-    close: async () => { await focus(null); await raw('DELETE', '/window'); current.handle = null; },
+    // (then another window of the session is the current one: a new window needs one)
+    close: async () => { await focus(null); const left = await raw('DELETE', '/window'); current.handle = null; current.frame = null; if (left?.length) { await raw('POST', '/window', { handle: left[0] }); current.handle = left[0]; } },
     context: () => contextOf(wd, base, current),
     // A frame whose URL matches (frame({ url })): its own page object, the commands in it
     frame: (o) => frameOf(o),
