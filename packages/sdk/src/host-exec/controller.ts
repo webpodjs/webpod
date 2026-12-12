@@ -2689,6 +2689,11 @@ export class HostExecController implements HostExecSide {
       Atomics.store(p, 3, 1);
     }
     const [words, p] = this.#fifoWords(f);
+    // Whether it waits: the other side as it is now, before this end counts. Once it counts, an end that waited for it
+    // goes on at once and may be gone again (a writer's open, write and close) before this one would look: a reader
+    // that came while a writer was there reads what it wrote, then EOF, as Linux's.
+    const wait = m.nonblock || m.acc === 2 ? null : m.acc === 0 ? (Atomics.load(words, 5) > 0 ? null : 3) : Atomics.load(words, 4) > 0 ? null : 2;
+    const seen = wait === null ? 0 : Atomics.load(words, wait);
     const e: FifoEnd = { id: ++this.#fifoIds, fifo: f, rec: rec.root ?? rec, r, w };
     f.ends.add(e);
     this.#fifoEnds.set(e.id, e);
@@ -2702,8 +2707,7 @@ export class HostExecController implements HostExecSide {
       Atomics.add(words, 3, 1);
       Atomics.notify(words, 3);
     }
-    const wait = m.nonblock || m.acc === 2 ? null : m.acc === 0 ? (Atomics.load(words, 5) > 0 ? null : 3) : Atomics.load(words, 4) > 0 ? null : 2;
-    return { id: e.id, slot: f.slot, ...(wait !== null ? { wait, seen: Atomics.load(words, wait) } : {}) };
+    return { id: e.id, slot: f.slot, ...(wait !== null ? { wait, seen } : {}) };
   }
 
   /**

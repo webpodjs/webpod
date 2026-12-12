@@ -15,6 +15,8 @@ test('host processes: FIFOs, as Linux has them', async ({ page, browserName }) =
   expect(r.builtins).toEqual({ code: 0, stdout: 'hello\n', stderr: '' });
   expect(r.nodeWrites).toEqual({ code: 0, stdout: 'from node\n', stderr: '' });
   expect(r.nodeReads).toEqual({ code: 0, stdout: 'to node\n', stderr: '' });
+  // (each 25 times: the race of a reader's open with a writer that goes on at once)
+  expect(r.race).toEqual({ reads: 25, writes: 25 });
   expect(r.nodeToNode).toEqual({ writer: 0, reader: JSON.stringify('line 0\nline 1\nline 2\n') });
   expect(r.stdin).toEqual({ code: 0, stdout: 'piped\n', stderr: '' });
   expect(r.stdout).toEqual({ code: 0, stdout: 'out of node\n', stderr: '' });
