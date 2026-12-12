@@ -18,6 +18,8 @@ export class Loop {
     this.immediatePosted = false; this.exiting = false; this.checkPosted = false;
     // The round of timers or immediates running (phase), one that goes on in the next turn (resume), the timers' time.
     this.phase = null; this.resume = null; this.timersNow = 0; this.timersDue = false;
+    // A callback from the host ran since the last round of immediates (node's poll phase: its check phase is next).
+    this.polled = false;
     const ch = new MessageChannel(); this.port = ch.port2; ch.port1.onmessage = () => this.turn(); this.post = () => ch.port2.postMessage(0);
     // Each MessageChannel task is one loop iteration (a round of timers that goes on, immediates, then the idle check).
   }
@@ -45,6 +47,7 @@ export class Loop {
     // A callback from the host starts in the root async context frame and leaves it so (impl-acf.js), as
     // InternalCallbackScope; a binding's request or handle sets its own around its callback.
     if (!outer) this.ctx.acfFrame?.set(undefined);
+    if (!outer && this.phase === null) this.polled = true;
     // (the inspector's shadow stack: nothing of the program's is below this callback)
     if (!outer) this.ctx.inspector?.unwind();
     for (;;) {
@@ -76,6 +79,7 @@ export class Loop {
     const info = this.ctx.immediateInfo, resumed = this.resume === "check";
     if (info && (info[0] > 0 || resumed) && this.ctx.processImmediate) {
       this.resume = null;
+      this.polled = false;
       this.phase = "check";
       this.call(this.ctx.processImmediate, NO_ARGS, () => info[2] === 1);
       this.phase = null;
@@ -122,8 +126,10 @@ export class Loop {
   }
   fire() {
     this.timer = null;
-    // Not between two immediates of a round: after them (node's next iteration).
-    if (this.resume === "check") { this.timersDue = true; return; }
+    // Not between two immediates of a round: after them (node's next iteration). Nor before the immediates a host
+    // callback queued (an I/O completion's setImmediate runs before its setTimeout(0), node's check phase before the next
+    // timers), whose turn is posted: the realm's timer can come first, when the callback took longer than the timer.
+    if (this.resume === "check" || (this.polled && this.checkPosted && (this.ctx.immediateInfo?.[0] ?? 0) > 0)) { this.timersDue = true; return; }
     this.inTimer = true;
     try { this.runTimers(this.now()); } finally { this.inTimer = false; }
     this.schedule();
