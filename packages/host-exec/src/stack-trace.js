@@ -322,10 +322,13 @@ export function installStackTraces(callback) {
   }
 
   // JavaScriptCore: what `new` (or a call) of an error constructor makes. The traps' frames (a call's, then a native
-  // one; `new`'s are not shown) are not the error's.
+  // one; `new`'s are not shown, except on iOS 26's Safari: Reflect.construct's native frame above its trap's) are not
+  // the error's.
+  const trap = (f) => /^__webpodError/.test(f?.name ?? "");
   const own = (frames) => {
     let i = 0;
-    while (i < frames.length && /^__webpodError/.test(frames[i].name ?? "")) i++;
+    if (frames[0]?.native && trap(frames[1])) i++;
+    while (i < frames.length && trap(frames[i])) i++;
     while (i > 0 && i < frames.length && frames[i].native) i++;
     return frames.slice(i);
   };
@@ -342,7 +345,7 @@ export function installStackTraces(callback) {
       // No function between a trap and the constructor: its frame would be the stack's.
       construct: function __webpodErrorNew(target, args, newTarget) {
         const n = limit();
-        NativeError.stackTraceLimit = n + 2;
+        NativeError.stackTraceLimit = n + 3;
         let e;
         try {
           e = Reflect.construct(target, args, newTarget);
