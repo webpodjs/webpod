@@ -1727,7 +1727,7 @@ export class HostExecController implements HostExecSide {
     }
     w.listens?.clear();
     this.#unixGone(w);
-    for (const e of [...this.#fifoEnds.values()]) if (e.rec === w) this.#fifoClose(e.id, true);
+    for (const e of [...this.#fifoEnds.values()]) if (e.rec === w) this.#fifoClose(e.id);
     this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
@@ -2204,7 +2204,8 @@ export class HostExecController implements HostExecSide {
       case "fifo-open":
         return void writeCtl(rec.ctl, this.#fifoOpen(rec, m));
       case "fifo-close":
-        return this.#fifoClose(m.id, false);
+        this.#fifoClose(m.id);
+        return void writeCtl(rec.ctl, {});
       case "needs-guest":
         return this.#listeners.emit("needsguest", { pid: rec.pid ?? null, argv: m.argv, reason: m.reason });
       case "guest-which":
@@ -2711,10 +2712,10 @@ export class HostExecController implements HostExecSide {
   }
 
   /**
-   * An end let go: closed (its process counted it out, fifo.js), or its process went (counted here: the last writer's
-   * is the readers' EOF, the last reader's EPIPE).
+   * An end let go, closed (fifo-close) or left open by a process that went, counted out: the last writer's is the
+   * readers' EOF, the last reader's EPIPE.
    */
-  #fifoClose(id: number, count: boolean): void {
+  #fifoClose(id: number): void {
     const e = this.#fifoEnds.get(id);
     if (!e) return;
     this.#fifoEnds.delete(id);
@@ -2722,10 +2723,6 @@ export class HostExecController implements HostExecSide {
     f.ends.delete(e);
     // (a lock it held when its process went)
     for (const k of [0, 1]) if (Atomics.compareExchange(words, k, id, 0) === id) Atomics.notify(words, k);
-    if (!count) {
-      if (!f.ends.size) this.#fifos.delete(f.key);
-      return;
-    }
     if (e.r && Atomics.sub(words, 4, 1) === 1) {
       Atomics.store(p, 3, 1);
       Atomics.notify(p, 1);

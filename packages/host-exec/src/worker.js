@@ -610,7 +610,7 @@ async function boot(m) {
   root.addMountPoints((m.mounts ?? []).map((x) => x.prefix));
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/proc", vfs: proc }, { prefix: "/", vfs: root }], stdio);
   // FIFOs on the mounts: their pipes the controller's (fifo.js)
-  if (m.fifos) host.vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall, post: hostPost });
+  if (m.fifos) host.vfs.fifo = fifoVfs({ pool: m.fifos, call: ctlCall });
   // The controller's /proc of this process (proc-info): at its start and when its cwd changes (impls.js chdir).
   host.cwdChanged = () => { if (m.proc && !host.thread) hostPost({ type: "proc-info", cwd: host.cwd }); };
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
