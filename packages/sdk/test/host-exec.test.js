@@ -991,18 +991,26 @@ test("the pool boots a Worker ahead; each process takes one and the pool refills
   await none.pod.dispose();
 });
 
-test("maxProcesses: more processes wait for one to exit", async () => {
-  const { pod } = await boot({ maxProcesses: 1, pool: 0 });
+test("maxProcesses: more processes wait for one to exit, a wait of more than 2 s told once", async () => {
+  const logs = [];
+  const { pod } = await boot({ maxProcesses: 1, pool: 0, onLog: (level, t) => logs.push(level + " " + t) });
   const a = pod.spawn("node", js(["hang"]));
   const b = pod.spawn("node", js(["out", 1, "b"]));
+  const c = pod.spawn("node", js(["out", 1, "c"]));
   let bDone = false;
   void b.exit.then(() => (bDone = true));
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(bDone, false);
+  assert.deepEqual(logs.filter((l) => l.includes("waits for a slot")), []);
+  await new Promise((r) => setTimeout(r, 2100));
+  assert.equal(bDone, false);
+  assert.deepEqual(logs.filter((l) => l.includes("waits for a slot")), ["warn host-exec: a process waits for a slot: all 1 (hostExec.maxProcesses) are taken; it starts once a process ends"]);
   await a.kill("SIGTERM");
   assert.deepEqual(await a.exit, { code: null, signal: "SIGTERM" });
   assert.equal(await new Response(b.stdout).text(), "b");
   assert.equal((await b.exit).code, 0);
+  assert.equal(await new Response(c.stdout).text(), "c");
+  assert.equal((await c.exit).code, 0);
   await pod.dispose();
 });
 
