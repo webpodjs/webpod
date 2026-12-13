@@ -270,7 +270,8 @@ test('guest "on-demand": a host-only pod until attachGuest(), then its guest boo
     assert.ok(logs.includes("net start guest=false"), JSON.stringify(logs));
     assert.ok(!logs.includes("fs open-volumes"));
     // Until the attach: a host-only pod's.
-    await assert.rejects(pod.exec("echo", ["early"]), (e) => e.code === "UNSUPPORTED" && /attachGuest/.test(e.message));
+    // (a program of the guest's: echo, a builtin of the host shell's, runs there now)
+    await assert.rejects(pod.exec("uname", ["-a"]), (e) => e.code === "UNSUPPORTED" && /attachGuest/.test(e.message));
     assert.equal(await settledIn(pod.ready.guest, 50), "pending");
     const host = await pod.exec("node", ["-e", JSON.stringify([["exit", 0]])]);
     assert.equal(host.code, 0);

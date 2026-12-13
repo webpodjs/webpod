@@ -1225,9 +1225,13 @@ export class HostExecController implements HostExecSide {
     const route = routeTopLevel(req, { ...this.#route(), ...(this._noGuest() ? { noGuest: true as const } : {}) });
     if (!route && this._noGuest()) {
       // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
-      const shell = hostShellRoute(req, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
+      // A builtin of the host shell's that is a program too (/usr/bin's, BUILTIN_PROGRAMS): run by the host shell, as its
+      // /usr/bin script runs it for a host process's spawn.
+      const name = req.command.startsWith("/usr/bin/") ? req.command.slice("/usr/bin/".length) : req.command;
+      const asShell = BUILTIN_PROGRAMS.includes(name) ? { ...req, command: "sh", args: ["-c", '"$0" "$@"', name, ...req.args] } : req;
+      const shell = hostShellRoute(asShell, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
       if (shell && "reason" in shell) return this.#refuse(req, shell.reason);
-      if (shell) return new HostProcess(this, { ...req, env: shell.env }, shell.argv, shell.cwd);
+      if (shell) return new HostProcess(this, { ...asShell, env: shell.env }, shell.argv, shell.cwd);
     }
     if (!route) {
       // (the backend's spawn refuses it: no guest)

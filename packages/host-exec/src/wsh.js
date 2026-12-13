@@ -2235,16 +2235,20 @@ function wshMain() {
     await say(sh, out);
     return status;
   });
+  // (-0, --null: each variable ended by a NUL instead of a newline, as busybox's and coreutils')
   B("env printenv", async (sh, a) => {
     if (a[0] === "printenv") {
       const e = sh.env();
-      if (a.length > 1) { let st = 0; for (const k of a.slice(1)) { if (e[k] === undefined) st = 1; else await say(sh, e[k] + "\n"); } return st; }
-      await say(sh, Object.entries(e).map(([k, v]) => k + "=" + v + "\n").join(""));
+      const nul = a[1] === "-0" || a[1] === "--null";
+      const names = a.slice(nul ? 2 : 1), end = nul ? "\0" : "\n";
+      if (names.length) { let st = 0; for (const k of names) { if (e[k] === undefined) st = 1; else await say(sh, e[k] + end); } return st; }
+      await say(sh, Object.entries(e).map(([k, v]) => k + "=" + v + end).join(""));
       return 0;
     }
-    let i = 1, clear = false;
+    let i = 1, clear = false, nul = false;
     const unset = [], extra = [];
     for (; i < a.length; i++) {
+      if (a[i] === "-0" || a[i] === "--null") { nul = true; continue; }
       if (a[i] === "-i" || a[i] === "-") { clear = true; continue; }
       if (a[i] === "-u") { unset.push(a[++i]); continue; }
       if (a[i] === "--") { i++; break; }
@@ -2256,7 +2260,8 @@ function wshMain() {
     if (clear) { st.exported.clear(); }
     for (const k of unset) st.exported.delete(k);
     for (const [k, v] of extra) { st.vars.set(k, v); st.exported.add(k); }
-    if (i >= a.length) { await say(sh, Object.entries(st.env()).map(([k, v]) => k + "=" + v + "\n").join("")); return 0; }
+    if (i >= a.length) { await say(sh, Object.entries(st.env()).map(([k, v]) => k + "=" + v + (nul ? "\0" : "\n")).join("")); return 0; }
+    if (nul) return usage(sh, "env", "cannot specify --null (-0) with command");
     return external(st, a.slice(i), []);
   });
   B("sleep", async (sh, a) => {
