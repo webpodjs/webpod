@@ -32,6 +32,17 @@ test("wsh: sh -c as busybox ash runs it", () => {
   assert.deepEqual(failed, []);
 });
 
+test("wsh: env and printenv with -0 (--null): each variable ended by a NUL", () => {
+  assert.equal(wsh(["-c", "env -i -0 A=1 B='x y'"]).stdout, "A=1\0B=x y\0");
+  assert.equal(wsh(["-c", "env -i --null A=1"]).stdout, "A=1\0");
+  assert.equal(wsh(["-c", "env -i A=1 B=2"]).stdout, "A=1\nB=2\n");
+  assert.equal(wsh(["-c", "A=1 B=2 printenv -0 A B"]).stdout, "1\u00002\0");
+  // (not with a command: as coreutils' env)
+  const r = wsh(["-c", "env -0 true"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--null/);
+});
+
 test("wsh: a script file, its arguments, stdin, set -e, syntax errors", () => {
   const dir = mkdtempSync(join(tmpdir(), "wsh-"));
   try {
