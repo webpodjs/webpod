@@ -43,6 +43,15 @@ async function run() {
     // the builtins as programs: a node program's spawn of one, and the shell's PATH lookup
     out.builtin = (await pod.exec("node", ["-e", "const r = require('child_process').spawnSync('basename', ['/a/b/c.txt', '.txt'], { encoding: 'utf8' }); console.log(r.status + ' ' + r.stdout.trim())"])).stdout.trim();
     out.which = (await pod.exec("sh", ["-c", "command -v wpm; which cat; [ -e /bin/sh ] && echo sh-there"])).stdout;
+    // the page's own start of one (pod.exec, by its name or its /usr/bin path): the host shell runs it, no needsguest
+    const needs = [];
+    const off = pod.hostExec.on("needsguest", (e) => needs.push(e.argv.join(" ")));
+    const env0 = await pod.exec("env", ["-0"], { env: { WP_PROBE: "a b" } });
+    out.env0 = { code: env0.code, probe: env0.stdout.split("\0").includes("WP_PROBE=a b"), nul: env0.stdout.endsWith("\0") && !env0.stdout.includes("\n") };
+    const base = await pod.exec("/usr/bin/basename", ["/a/b/c.txt", ".txt"]);
+    out.pageBuiltin = base.code + " " + base.stdout.trim();
+    off();
+    out.needsguest = needs;
     // sync: the host's (the FS Worker's stores), a file system's, a file's
     out.sync = (await pod.exec("sh", ["-c", "echo x > /workspace/s.txt && sync && sync -f /workspace/s.txt && sync -d /workspace/s.txt && sync /workspace/none 2>/dev/null; echo $?"])).stdout;
     // wpm on the host: a tool from a tarball

@@ -118,7 +118,7 @@ The shell runs these in its own process (no Worker, no start cost; in a pipeline
 - files, where a program would cost more than the work (5.3): `cat`, `head`, `tail`, `wc`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `ln`;
 - file system, where wasm cannot do it (WASI has no modes): `chmod`, `ln -s` (WASI's symlinks are relative to a preopen; fs's are not), `touch -d`, `stat` (busybox's format), `du`, `df` (the FS Worker's quota).
 
-Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/bin/<name>` in the read-only tree (the SDK's tree of a host-only pod), a script `#!/bin/sh` that runs the builtin, on `PATH` before the tools in `bin-low`, as the images' busybox programs are; a builtin that defers to a program for an option it has not got skips these. A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead.
+Each builtin that also exists as a program (`echo`, `printf`, `test`, `env`, `which`, `stat`, `chmod`, ...) is also a file a host process can `spawn`: `/usr/bin/<name>` in the read-only tree (the SDK's tree of a host-only pod), a script `#!/bin/sh` that runs the builtin, on `PATH` before the tools in `bin-low`, as the images' busybox programs are; a builtin that defers to a program for an option it has not got skips these. A node program's `spawn("chmod")` thus finds one, at a host node process's cost; programs mostly call `fs.chmod` instead. So does the page's `pod.spawn` of one (by its name or `/usr/bin/<name>`, 0.6.1): the host shell runs it (`sh -c '"$0" "$@"' <name> ...`).
 
 ## 5. Commands
 
