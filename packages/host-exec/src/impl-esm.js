@@ -1099,12 +1099,14 @@ Object.assign(impls, {
       const loaded = new Map();
       let pruned = false;
       const cache = () => ctx.acf?.cache;
+      // A read-only tree's file (pod.hostExec.addTree, npm's): its mtime is its process's start, its text the key.
+      const inTree = (path) => { try { return vfs.find(path).prefix === "/"; } catch { return false; } };
       const fileOf = (url) => {
         if (!url.startsWith("file:") || !cache() || hooked() || coverage.active || evals.has(url)) return null;
         const path = fileURLToPath(url);
         let st;
         try { st = vfs.stat(path, true); } catch { return null; }
-        if (st.isDir || st.size < MIN) return null;
+        if (st.isDir || st.size < MIN || inTree(path)) return null;
         return { path, size: st.size, key: PREFIX + st.size + "-" + cache().hash(url + "\0" + st.size + "\0" + st.mtimeMs + "\0" + st.ctimeMs + "\0" + (st.ino ?? "") + "\0" + (ctx.acf.enabled ? 1 : 0)) };
       };
       const probe = (f) => {
@@ -1115,16 +1117,30 @@ Object.assign(impls, {
           return cache().hash(td.decode(b.subarray(0, n)) + "\0" + td.decode(b.subarray(PROBE, PROBE + m)));
         } finally { vfs.close(fd); }
       };
-      /** url's cached rewrite ({ text, deps, hasDefault, sourceMap }) when it holds, else null. */
+      // A smaller module's rewrite, and a read-only tree's: in the AsyncLocalStorage rewrite's pack (impl-acf.js), by a
+      // hash of its URL, its text and whether AsyncLocalStorage is on (no file's metadata: a tree's mtimes are its
+      // process's start). url -> its key, until its rewrite is done.
+      const keys = new Map();
+      const packKeyOf = (url) => {
+        if (keys.has(url)) return keys.get(url);
+        let key = null;
+        if (url.startsWith("file:") && cache()?.packGet && !hooked() && !coverage.active && !evals.has(url)) {
+          const src = textFor(url);
+          if (src.length < MIN || inTree(fileURLToPath(url))) key = PREFIX + src.length + "-" + cache().hash(url + "\0" + (ctx.acf.enabled ? 1 : 0) + "\0" + src);
+        }
+        keys.set(url, key);
+        return key;
+      };
+      /** url's cached rewrite ({ text, deps, hasDefault, sourceMap, key? }) when it holds, else null. */
       const load = (url) => {
         if (loaded.has(url)) return loaded.get(url);
-        const f = fileOf(url);
+        const f = fileOf(url), key = f ? null : packKeyOf(url);
         let hit = null;
-        const all = f ? cache().read(f.key) : undefined;
+        const all = f ? cache().read(f.key) : key ? cache().packGet(key) : undefined;
         if (all !== undefined) {
           try {
             const nl = all.indexOf("\n"), head = JSON.parse(all.slice(0, nl));
-            if (head.length === all.length - nl - 1 && head.probe === probe(f) && head.deps.every(([spec, attrs, dep]) => { const a = attrs ? JSON.parse(attrs) : undefined; return canonical(resolve(spec, url, a), a) === dep; })) hit = { ...head, text: all.slice(nl + 1) };
+            if (head.length === all.length - nl - 1 && (!f || head.probe === probe(f)) && head.deps.every(([spec, attrs, dep]) => { const a = attrs ? JSON.parse(attrs) : undefined; return canonical(resolve(spec, url, a), a) === dep; })) hit = { ...head, text: all.slice(nl + 1) };
           } catch {}
         }
         loaded.set(url, hit);
@@ -1139,10 +1155,11 @@ Object.assign(impls, {
       };
       /** url's module rewritten: from the cache, else rewritten (and kept when it is big enough). */
       const rewritten = (url) => {
-        const f = fileOf(url);
-        if (!f) return rewrite(url, textFor(url));
+        const f = fileOf(url), key = f ? null : packKeyOf(url);
+        if (!f && !key) return rewrite(url, textFor(url));
         const hit = load(url);
         loaded.delete(url);
+        keys.delete(url);
         if (hit) {
           for (const d of hit.deps) moduleUrl(d[2]);
           if (hit.sourceMap) cacheSourceMap(url, textOf(url));
@@ -1150,8 +1167,11 @@ Object.assign(impls, {
           return hit.text;
         }
         const info = {}, text = rewrite(url, textFor(url), info);
-        cache().write(f.key, JSON.stringify({ ...info, probe: probe(f), length: text.length }) + "\n" + text);
-        if (!pruned) prune();
+        if (!f) cache().packPut(key, JSON.stringify({ ...info, length: text.length }) + "\n" + text, true);
+        else {
+          cache().write(f.key, JSON.stringify({ ...info, probe: probe(f), length: text.length }) + "\n" + text);
+          if (!pruned) prune();
+        }
         esmStats.stored++;
         return text;
       };
