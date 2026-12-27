@@ -620,7 +620,7 @@ test("host-node.js's chunks: assets, fetched ahead once a Worker booted (not bef
   globalThis.fetch = async (url) => (asked.push(String(url)), new Response("(function () {})"));
   t.after(() => (globalThis.fetch = real));
   const chunk = (n) => "https://x.example/hx/" + n;
-  const { pod } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, chunksAheadMs: 50 });
+  const { pod } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, chunksAhead: 50 });
   await new Promise((r) => setTimeout(r, 120));
   assert.deepEqual(asked.filter((u) => u.endsWith(".js")), []);
   await pod.exec("node", js(["exit", 0]));
@@ -632,7 +632,7 @@ test("host-node.js's chunks: assets, fetched ahead once a Worker booted (not bef
   await pod.dispose();
   // disposed before the timer: nothing fetched
   asked.length = 0;
-  const other = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, chunksAheadMs: 50 });
+  const other = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, chunksAhead: 50 });
   await other.pod.exec("node", js(["exit", 0]));
   await other.pod.dispose();
   await new Promise((r) => setTimeout(r, 120));
@@ -1443,7 +1443,7 @@ test("node-lib.json's chunks: next to it, once for the page when a process asks 
   t.after(() => (globalThis.fetch = real));
   const chunks = (u) => asked.filter(([x]) => /node-lib-/.test(x) && x.startsWith(u));
   // (sources elsewhere than the Worker: the chunks are next to node-lib.json)
-  const { pod, workers } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: "https://x.example/lib/node-lib.json", pool: 1, chunksAheadMs: 60_000 });
+  const { pod, workers } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: "https://x.example/lib/node-lib.json", pool: 1, chunksAhead: 60_000 });
   const run = async (...actions) => (await pod.exec("node", js(...actions))).stdout.trim().split("\n");
   assert.deepEqual(JSON.parse((await run(["libChunks"]))[0]), { boot: [], start: [], shared: true, lib: "a=core a,b@node-lib-x.json,c@node-lib-y.json" });
   assert.deepEqual(await run(["lib-chunk", "node-lib-x.json"], ["lib-chunk", "node-lib-x.json"], ["lib-chunk", "../hx/worker.js"], ["lib-chunk", "https://evil.example/node-lib-x.json"], ["lib-chunk", "node-lib-z.json"]), [
@@ -1465,12 +1465,22 @@ test("node-lib.json's chunks: next to it, once for the page when a process asks 
   await pod.dispose();
   // Fetched ahead (low priority) once a Worker booted, those of node-lib.json; with sources: false, none (none known).
   asked.length = 0;
-  const ahead = await boot({ workerUrl: "https://x.example/lib/worker.js", pool: 0, chunksAheadMs: 50 });
+  const ahead = await boot({ workerUrl: "https://x.example/lib/worker.js", pool: 0, chunksAhead: 50 });
   await ahead.pod.exec("node", js(["exit", 0]));
   await until(() => chunks("https://").length === 1);
   await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(chunks("https://"), [["https://x.example/lib/node-lib-y.json", "low"]]);
   await ahead.pod.dispose();
+  // chunksAhead: false: none ahead; prefetch() fetches them (low priority) and resolves once they are in; disposed: no.
+  asked.length = 0;
+  const later = await boot({ workerUrl: "https://x.example/lib/later/worker.js", pool: 0, chunksAhead: false });
+  await later.pod.exec("node", js(["exit", 0]));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(chunks("https://"), []);
+  await later.pod.hostExec.prefetch();
+  assert.deepEqual(chunks("https://").sort(), [["https://x.example/lib/later/node-lib-x.json", "low"], ["https://x.example/lib/later/node-lib-y.json", "low"]]);
+  await later.pod.dispose();
+  await assert.rejects(later.pod.hostExec.prefetch(), { code: "DISPOSED" });
 });
 
 test("unix sockets: listeners by key, a MessagePort between the two processes, ECONNREFUSED, the other end told when one goes", async () => {

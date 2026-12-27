@@ -208,6 +208,9 @@ function serve(port: MessagePort, appOrigin: string): void {
       }
       return (pod(key).hostExec as HostExecController).addTree(tree as ArrayBuffer | string | (ArrayBuffer | string)[], (options ?? {}) as AddTreeOptions);
     },
+    "hostExec.prefetch"([key]) {
+      return (pod(key).hostExec as HostExecController).prefetch();
+    },
     "hostExec.memReport"([key, options]) {
       return (pod(key).hostExec as HostExecController)._memReport((options ?? {}) as { timeoutMs?: number });
     },

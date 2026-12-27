@@ -177,8 +177,15 @@ export interface HostExecOptions {
   poolBurst?: number;
   /** @internal How long a burst lasts after its last miss (ms; POOL_BURST_MS). */
   poolBurstMs?: number;
-  /** @internal How long after the first Worker's boot the chunks are fetched ahead (ms; CHUNKS_AHEAD_MS). */
-  chunksAheadMs?: number;
+  /**
+   * When the chunks of host-node.js and node-lib.json (what few processes need: a binding such as lmdb's, TypeScript's
+   * type stripping, the REPL, the test runner) are fetched ahead, so that a process that first needs one later (offline
+   * too) has it from the page: that many ms after the first Worker's boot, once the page is idle too (default 2000), at
+   * low priority. false: not ahead, so that they take nothing of the app's own downloads while it starts: each is
+   * fetched when a process first asks for it, or all of them when the app calls pod.hostExec.prefetch(). Never ahead on
+   * constrained devices.
+   */
+  chunksAhead?: number | false;
   /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
    * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
@@ -303,6 +310,12 @@ export interface PodHostExec {
    * The guest gets it once all its parts are in.
    */
   addTree(tree: HostTree | HostTree[] | DeferredHostTree, options?: AddTreeOptions): Promise<void>;
+  /**
+   * Fetches the chunks of host-node.js and node-lib.json now, at low priority (HostExecOptions.chunksAhead: what is
+   * otherwise fetched once the page is idle after the first Worker's boot), on constrained devices too; resolves once
+   * they are in the page. One that failed is fetched again when a process asks for it.
+   */
+  prefetch(): Promise<void>;
   /**
    * "fallback": a process meant for the host runs in the guest instead. "needsguest": a pod without a guest was asked
    * for a program only a guest would run (HostExecNeedsGuest).
@@ -2095,19 +2108,32 @@ export class HostExecController implements HostExecSide {
    * constrained devices: there each is fetched when a process first asks for it.
    */
   #fetchChunksAhead(): void {
-    if (this.#chunksAhead || constrainedDevice()) return;
+    const ahead = this.#o.chunksAhead;
+    if (this.#chunksAhead || ahead === false || constrainedDevice()) return;
     this.#chunksAhead = true;
     this.#chunksTimer = setTimeout(() => {
       this.#chunksTimer = null;
-      const fetchAll = () => {
-        if (this.#disposed) return;
-        for (const name of HOST_CHUNKS) this.#asset(name, "low").catch(() => {});
-        for (const name of this.#libChunkFiles) this.#libChunk(name, "low").catch(() => {});
-      };
       const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
-      if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
-      else fetchAll();
-    }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
+      if (g.requestIdleCallback) g.requestIdleCallback(() => void this.#fetchChunks(), { timeout: 10_000 });
+      else void this.#fetchChunks();
+    }, ahead ?? CHUNKS_AHEAD_MS);
+  }
+
+  /** Every chunk of host-node.js's and node-lib.json's (those of node-lib.json once it is known), at low priority. */
+  async #fetchChunks(): Promise<void> {
+    if (this.#disposed) return;
+    await this.#loadSources().catch(() => {});
+    if (this.#disposed) return;
+    await Promise.allSettled([...HOST_CHUNKS.map((name) => this.#asset(name, "low")), ...this.#libChunkFiles.map((name) => this.#libChunk(name, "low"))]);
+  }
+
+  prefetch(): Promise<void> {
+    if (this.#disposed) return Promise.reject(new WebPodError("DISPOSED", "pod has been disposed"));
+    // (what chunksAhead would fetch later: now instead)
+    this.#chunksAhead = true;
+    if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
+    this.#chunksTimer = null;
+    return this.#fetchChunks();
   }
 
   /**

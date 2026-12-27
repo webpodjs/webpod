@@ -84,6 +84,10 @@ export class PendingHostExec implements HostExecSide {
     return (await this.up).addTree(tree, options);
   }
 
+  async prefetch(): Promise<void> {
+    return (await this.up).prefetch();
+  }
+
   on<E extends HostExecEvent>(event: E, listener: (event: HostExecEvents[E]) => void): () => void {
     if (this.#c) return this.#c.on(event, listener);
     HostExecListeners.check(event);

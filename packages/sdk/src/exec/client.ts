@@ -69,17 +69,25 @@ class RemoteHostExec implements HostExecSide {
   readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
   readonly #memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>;
   readonly #addTree: (tree: unknown, options: AddTreeOptions, transfer: Transferable[]) => Promise<void>;
+  readonly #prefetch: () => Promise<void>;
 
   constructor(
     state: RemoteHostExecState,
     setEnabled: (on: boolean) => Promise<RemoteHostExecState>,
     memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>,
     addTree: (tree: unknown, options: AddTreeOptions, transfer: Transferable[]) => Promise<void>,
+    prefetch: () => Promise<void>,
   ) {
     this.#state = state;
     this.#setEnabled = setEnabled;
     this.#memReport = memReport;
     this.#addTree = addTree;
+    this.#prefetch = prefetch;
+  }
+
+  /** The execution origin's controller's prefetch: the chunks are fetched there, where its Workers take them. */
+  prefetch(): Promise<void> {
+    return this.#prefetch();
   }
 
   /**
@@ -675,6 +683,7 @@ function remoteBackend(
     (on) => call<RemoteHostExecState>("hostExec.enabled", [on]),
     (options) => call<HostMemReport>("hostExec.memReport", [options ?? {}]),
     (tree, options, transfer) => call<void>("hostExec.addTree", [tree, options], transfer),
+    () => call<void>("hostExec.prefetch", []),
   );
   return {
     executionOrigin: frame.url,
