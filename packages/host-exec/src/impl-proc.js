@@ -289,7 +289,7 @@ Object.assign(impls, {
           : s.type === "inherit" || fdOf(s) === i ? "inherit"
           : i > 0 && fdOf(s) > 0 && own(fdOf(s)) ? { fd: fdOf(s) }
           : s.type === "fd" && s.fd <= 2 ? "inherit" : null));
-        const pipes = (options.stdio ?? []).map((s) => (s.type === "pipe" && !s.ipc ? s.handle : null));
+        const pipes = (options.stdio ?? []).map((s) => ((s.type === "pipe" || s.type === "overlapped") && !s.ipc ? s.handle : null));
         const ipc = (options.stdio ?? []).find((s) => s.ipc)?.handle ?? null;
         if (stdio.includes(null)) throw ctx.unsupported?.("child process stdio of this kind (a stream or fd that is not this process's stdio, a file or /dev/null)") ?? new Error("unsupported child stdio");
         // (webpod's own option: its process group on a host terminal, the host shell's jobs' setpgid; 0, one of its own)
