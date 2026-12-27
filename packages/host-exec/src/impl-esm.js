@@ -1540,7 +1540,9 @@ Object.assign(impls, {
     // the program's importModuleDynamically gets it; its import.meta is made at its first use, by node's
     // initializeImportMeta (the program's). Not: timeout and breakOnSigint, cached data, source phase imports, a top-level
     // for await.
-    /** __wp_dyn's keys: a vm module's or a vm script's { id: its host-defined option, name: its URL or file name }. */
+    /** __wp_dyn's keys: a vm module's or a vm script's { id: its host-defined option, name: its URL or file name }; one
+     * only for a source with an import(). Held as long as the process: the code compiled with a key may outlive its
+     * Script (a function a REPL cell kept), as V8's code keeps its host-defined options (and node's registry for them). */
     const dyns = [];
     const dynKey = (id, name) => String(dyns.push({ id, name }) - 1);
     g.__wp_dyn = async (specifier, key, options) => {
@@ -1560,7 +1562,7 @@ Object.assign(impls, {
         return (src, edits) => rewriteScript(src, parent, edits);
       }
       let key;
-      return (src, edits) => rewriteScript(src, (key ??= dynKey(id, filename)), edits, true);
+      return (src, edits) => (IMPORT_CALL.test(src) ? rewriteScript(src, (key ??= dynKey(id, filename)), edits, true) : src);
     };
     const kContext = ctx.privateSymbols.contextify_context_private_symbol;
     const vmModules = {
@@ -1576,7 +1578,7 @@ Object.assign(impls, {
         // (d: node's own modules' host-defined option, compileSourceTextModule's; else V8's, one per module)
         const id = typeof d === "symbol" ? d : Symbol(url);
         Object.defineProperty(wrap, ctx.privateSymbols.host_defined_option_symbol, { value: id });
-        const ast = parseModule(a), tla = hasTopLevelAwait(ast), fn = syncModule(url, a, ast, tla, null, dynKey(id, url));
+        const ast = parseModule(a), tla = hasTopLevelAwait(ast), fn = syncModule(url, a, ast, tla, null, IMPORT_CALL.test(a) ? dynKey(id, url) : undefined);
         if (fn.forAwait) throw ctx.unsupported("a top-level for await in a vm module");
         const m = record(url, "esm", { ...fn, tla, status: kUninstantiated, wrap, id, scopes, lineOffset: b ?? 0, columnOffset: c ?? 0, getters: null, read: (n) => () => m.getters[n]() });
         return m;
