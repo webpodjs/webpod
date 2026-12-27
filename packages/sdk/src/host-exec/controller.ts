@@ -3240,7 +3240,9 @@ export class HostExecController implements HostExecSide {
    * spawn's route added.
    */
   #layersOf(spec: ChildSpec): LandlockLayer[] {
-    return [...(this.#table.get(spec.ppid)?.landlock ?? []), ...(spec.landlock ?? [])];
+    // (a parent the table has not got, or not yet: the layers its Worker says it has, not none)
+    const parent = this.#table.get(spec.ppid)?.landlock ?? spec.landlockInherited ?? [];
+    return [...parent, ...(spec.landlock ?? [])];
   }
 
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */

@@ -293,6 +293,8 @@ export interface ChildSpec {
   outAcks?: boolean;
   /** host children of landlock-run: the layers its route added (its parent's are the controller's). */
   landlock?: LandlockLayer[];
+  /** A confined parent's own layers, as its Worker has them: the controller's when it has none in its table. */
+  landlockInherited?: LandlockLayer[];
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */

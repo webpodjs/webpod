@@ -24,7 +24,7 @@
 import { SHELL_EVAL, shellCommands, shellPlan } from "./host-sh.js";
 import { WSH_EVAL } from "./wsh.js";
 import { PLACEHOLDER, dropEnv, execSubstitute, isPlaceholder } from "./substitutes.js";
-import { landlockRun } from "./landlock.js";
+import { executable, landlockRun } from "./landlock.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";
 
 // 's platform-binary table: the x86-64 Linux executable -> the same version's wasm build. The version
@@ -297,12 +297,16 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
   if (isElf(head)) {
     // landlock-run (landlock.js): its answer, or its command with one more layer of rules (landlock: the layers, the
     // command's own after this one). A command that runs in the guest: the launcher with it, there.
-    const ll = landlockRun(path, real, args, fs);
+    const ll = landlockRun(path, real, args, fs, cwd);
     if (ll?.answer) return { kind: "answer", file: path, argv: args, ...ll.answer, via: "landlock-run" };
     if (ll) {
       const r = route({ file: ll.argv[0], args: ll.argv, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed, shell, noGuest }, depth + 1);
+      // Its command's file (a landlock-run's after it: that one's), which the new layer must let it execute, as the
+      // launcher's execvp: else its failure; landlockExec: for the layers it inherits (the spawning process's).
+      const prog = which(ll.argv[0], env, cwd, fs), exe = r.landlockExec ?? (prog && (fs.realpath(prog) ?? prog));
+      if (exe && !executable(ll.layer, exe)) return { kind: "answer", file: path, argv: args, code: 125, stdout: "", stderr: "landlock-run: execvp " + ll.argv[0] + ": Permission denied\n", via: "landlock-run" };
       // (and its node there in the guest's: the shim's host process would not be confined)
-      return r.kind === "guest" ? { ...guest(r.reason), env: { ...env, WEBPOD_NODE: "guest" } } : { ...r, landlock: [ll.layer, ...(r.landlock ?? [])], via: "landlock-run" };
+      return r.kind === "guest" ? { ...guest(r.reason), env: { ...env, WEBPOD_NODE: "guest" } } : { ...r, landlock: [ll.layer, ...(r.landlock ?? [])], ...(exe ? { landlockExec: exe } : {}), via: "landlock-run" };
     }
     const sub = execSub();
     if (sub) return sub;

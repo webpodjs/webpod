@@ -586,7 +586,7 @@ async function boot(m) {
     for (const [k, v] of Object.entries(s.env ?? {})) env[k] = String(v);
     // A confined process (landlock-run's rules, landlock.js), as worker.js's.
     if (Array.isArray(s.landlock) && s.landlock.length) {
-      confine(vfs, s.landlock);
+      confine(vfs, s.landlock, s.pid);
       for (let i = 0; i < (s.landlockNotice | 0); i++) proc.out(2, te.encode(LANDLOCK_NOTICE));
     }
     marks = env.WEBPOD_HOST_STATS ? { ...(s.marks ?? {}), boot: bootedAt } : null;

@@ -912,7 +912,7 @@ async function boot(m) {
     const t = [0, 1, 2].map((k) => { const x = o.stdio[k], fd = x === "inherit" ? k : x && typeof x === "object" && x.fd <= 2 ? x.fd : -1; return fd >= 0 && !!host.tty[fd]; });
     return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
   };
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(Number.isInteger(o.pgroup) && o.pgroup >= 0 ? { pgroup: o.pgroup } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}), ...(r.landlock ? { landlock: r.landlock } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(Number.isInteger(o.pgroup) && o.pgroup >= 0 ? { pgroup: o.pgroup } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}), ...(r.landlock ? { landlock: r.landlock } : {}), ...(host.vfs.landlock ? { landlockInherited: host.vfs.landlock.layers } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data, handle? } and { type: "ipc-end" } both
   // ways. What arrives before node binds it waits; once either side ended it, writes are dropped. A message with a
   // handle (send's sendHandle) goes once the handle is ready to go (pass(send): send(handle, transfer)), and what is
@@ -954,9 +954,10 @@ async function boot(m) {
   // spawn throws other errors where ENOENT is its error event).
   const nowhere = (o, r) => {
     // (a confined process's: the program's file needs its execute right, landlock.js)
+    // (and a landlock-run's command, its own layer's checked by the route: landlockExec)
     if (host.vfs.landlock) {
       const cwd = absDir(o.cwd ?? host.cwd), p = which(o.file, o.env ?? host.env, cwd, vfsRouteFs(host.vfs));
-      if (p) { try { host.vfs.landlock.exec(p); } catch { host.trace("spawn-eacces", p); return -13; } } // UV_EACCES
+      for (const x of [p, r.landlockExec]) if (x && !host.vfs.landlock.executable(x)) { host.trace("spawn-eacces", x); return -13; } // UV_EACCES
     }
     if (noGuest && r.kind === "guest") {
       if (probedOnly(o.file, r.reason)) { host.trace("spawn-enoent", o.file + " (probed only)"); return -2; } // UV_ENOENT
@@ -1661,7 +1662,7 @@ async function boot(m) {
     // stdio and the files above opened already; under a partial ABI the launcher's line on stderr, once for each layer
     // its spawn added.
     if (Array.isArray(s.landlock) && s.landlock.length) {
-      confine(host.vfs, s.landlock);
+      confine(host.vfs, s.landlock, s.pid);
       for (let i = 0; i < (s.landlockNotice | 0); i++) host.write(2, LANDLOCK_NOTICE);
     }
     // A program run as another package's script (substitutes.js SCRIPT: pnpm 12's wrapper as @pnpm/wasm), that

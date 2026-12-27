@@ -115,6 +115,21 @@ test("a confined VFS: layers stack, file rules", { skip }, () => {
   eacces(() => none.landlock.exec(W + "/ro/f"));
 });
 
+test("a confined VFS: a link to nothing that a create follows, relative grants, another process's fds", { skip }, () => {
+  const mv = tree();
+  try { mv.symlink(W + "/ro/made", W + "/rw/dangling"); } catch (e) { if (e.code !== "EEXIST") throw e; }
+  const fs = vfsRouteFs(mv);
+  const r = landlockRun(LAUNCHER, LAUNCHER, ["landlock-run", "--ro", "/workspace", "--rw", "rw", "--", "true"], fs, W);
+  assert.deepEqual(r.layer.rules.map((x) => x.path), ["/workspace", W + "/rw"]);
+  confine(mv, [r.layer], 7);
+  // (the file a create through the link would make is in ro/)
+  eacces(() => write(mv, W + "/rw/dangling", "x"));
+  assert.throws(() => mv.stat(W + "/ro/made", true), { code: "ENOENT" });
+  // /proc/<pid>/fd: this process's is its own fds (no mount here: ENOENT), another's a path that is not granted
+  assert.throws(() => mv.open("/proc/7/fd/1", 0o101), (e) => e?.code !== "EACCES");
+  eacces(() => mv.open("/proc/8/fd/1", 0o101));
+});
+
 test("route: landlock-run's command with its layer, its probe answered, a guest command under the launcher", () => {
   const ELF = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
   const files = { [LAUNCHER]: ELF, "/usr/local/bin/node": ELF };
@@ -131,9 +146,16 @@ test("route: landlock-run's command with its layer, its probe answered, a guest 
   assert.deepEqual(n.argv, ["/usr/local/bin/node", "x.js"]);
   assert.deepEqual(n.landlock.map((l) => l.rules.map((x) => [x.path, x.rw])), [[["/", false], [W, true]]]);
   // landlock-run of landlock-run: two layers, the outer first
-  const two = at(["--ro", "/", "--", LAUNCHER, "--rw", W, "--", "node", "x.js"]);
-  assert.deepEqual(two.landlock.map((l) => l.rules.length), [1, 1]);
+  const two = at(["--ro", "/", "--", LAUNCHER, "--ro", "/", "--rw", W, "--", "node", "x.js"]);
+  assert.deepEqual(two.landlock.map((l) => l.rules.length), [1, 2]);
+  // (the inner launcher's layer lets it execute nothing of /usr: the outer's answer is its failure)
+  assert.equal(at(["--ro", "/", "--", LAUNCHER, "--rw", W, "--", "node", "x.js"]).code, 125);
   // (a command the host does not have: the launcher itself, in the guest)
+  // (a command its layer does not let it execute: the launcher's execvp fails)
+  const denied = at(["--ro", W, "--", "node", "x.js"]);
+  assert.equal(denied.code, 125);
+  assert.match(denied.stderr, /^landlock-run: execvp node: Permission denied/);
+  assert.equal(n.landlockExec, "/usr/local/bin/node");
   const g = at(["--ro", "/", "--", "make"]);
   assert.equal(g.kind, "guest");
   assert.deepEqual(g.argv, ["landlock-run", "--ro", "/", "--", "make"]);

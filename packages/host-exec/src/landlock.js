@@ -34,7 +34,7 @@ const FAILURE = 125;
  * rules (each grant's resolved path, whether a directory, its rights) and the command.
  * fs: spawn-route.js's route fs (realpath, kind).
  */
-export function landlockRun(path, real, args, fs) {
+export function landlockRun(path, real, args, fs, cwd = "/") {
   if (!LANDLOCK_RUN.test(path) && !LANDLOCK_RUN.test(real)) return null;
   const fail = (msg) => ({ answer: { code: FAILURE, stdout: "", stderr: "landlock-run: " + msg + "\n" } });
   const a = args.slice(1);
@@ -43,7 +43,7 @@ export function landlockRun(path, real, args, fs) {
   let i = 0;
   for (; i < a.length && a[i] !== "--"; i += 2) {
     if ((a[i] !== "--ro" && a[i] !== "--rw") || i + 1 >= a.length) return fail("usage: landlock-run [--ro <path>]... [--rw <path>]... -- <argv>... | --probe");
-    const p = norm(fs.realpath(a[i + 1]));
+    const p = norm(fs.realpath(a[i + 1].startsWith("/") ? a[i + 1] : (cwd === "/" ? "" : cwd) + "/" + a[i + 1]));
     if (!p) return fail("cannot open " + a[i + 1] + ": No such file or directory");
     const dir = fs.kind(p) === "dir";
     rules.push({ path: p, dir, rw: a[i] === "--rw", rights: (a[i] === "--rw" ? RW : RO) & (dir ? RW : FILE_RIGHTS) });
@@ -51,6 +51,9 @@ export function landlockRun(path, real, args, fs) {
   if (i >= a.length || i + 1 >= a.length) return fail("usage: landlock-run [--ro <path>]... [--rw <path>]... -- <argv>... | --probe");
   return { layer: { rules, launcher: real }, argv: a.slice(i + 1) };
 }
+
+/** Whether layer lets the resolved path p be executed. */
+export const executable = (layer, p) => (rightsAt(layer, p) & A.EXECUTE) !== 0;
 
 /** A layer's rights at the resolved path p: its rules' on p and on the directories above it. */
 export function rightsAt(layer, p) {
@@ -68,7 +71,7 @@ const makeRight = (mode) => {
 const removeRight = (st) => (st && st.isDir ? A.REMOVE_DIR : A.REMOVE_FILE);
 const O_ACCMODE = 3, O_CREAT = 0o100, O_EXCL = 0o200, O_TRUNC = 0o1000, O_DIRECTORY = 0o200000, O_NOFOLLOW = 0o400000;
 // The process's own open files again (its stdio, its fds): no new access of a file system.
-const OWN_FDS = /^\/(?:dev\/(?:std(?:in|out|err)|fd\/\d+)|proc\/(?:self|\d+)\/fd\/\d+)$/;
+const OWN_FDS = /^\/(?:dev\/(?:std(?:in|out|err)|fd\/\d+)|proc\/(self|\d+)\/fd\/\d+)$/;
 const denied = () => { throw { code: "EACCES", errno: -13 }; };
 // (a mount's root is its prefix and a slash: P9Vfs.realpath)
 const norm = (p) => (p && p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
@@ -79,8 +82,10 @@ const basename = (p) => p.slice(p.lastIndexOf("/") + 1);
  * vfs (a MountVfs) confined to layers ([{ rules }]), for good: its path operations check their rights first. A
  * no-op without layers. Returns vfs.
  */
-export function confine(vfs, layers) {
+export function confine(vfs, layers, pid = null) {
   if (!layers?.length) return vfs;
+  // (the process's own fds again, /proc/<its pid>/fd's too; another process's are a path as any)
+  const ownFd = (p) => { const m = OWN_FDS.exec(p); return !!m && (m[1] === undefined || m[1] === "self" || Number(m[1]) === pid); };
   const orig = {};
   for (const k of ["open", "openAhead", "readFile", "readdir", "mkdir", "mknod", "rmdir", "unlink", "symlink", "rename", "link", "copyFile", "begin"]) orig[k] = vfs[k].bind(vfs);
   // Rights every path has (the layers' rules on /): nothing to resolve for those.
@@ -102,10 +107,19 @@ export function confine(vfs, layers) {
     }
     let st = null;
     try { st = vfs.stat(real, false); } catch {}
+    // (followed, a link whose target is not there: that target, where an O_CREAT makes the file)
+    for (let hops = 0; follow && st && (st.mode & S_IFMT) === S_IFLNK && hops < 40; hops++) {
+      let target;
+      try { target = vfs.readlink(real); } catch { break; }
+      const next = target.startsWith("/") ? target : dirname(real) + "/" + target;
+      const r = resolve(next, false);
+      real = r.path;
+      st = r.st;
+    }
     return { path: real, st };
   };
   const check = (p, need, follow = true) => {
-    if ((everywhere & need) === need || OWN_FDS.test(p)) return null;
+    if ((everywhere & need) === need || ownFd(p)) return null;
     const r = resolve(p, follow);
     if (!allowed(layers, r.path, need)) denied();
     return r;
@@ -122,7 +136,7 @@ export function confine(vfs, layers) {
     const acc = flags & O_ACCMODE;
     let need = acc === 0 ? 0 : acc === 1 ? A.WRITE_FILE : A.WRITE_FILE | A.READ_FILE;
     if (flags & O_TRUNC) need |= A.TRUNCATE;
-    if (OWN_FDS.test(p)) return;
+    if (ownFd(p)) return;
     const all = need | (acc === 0 ? A.READ_FILE : 0) | (flags & O_CREAT ? A.MAKE_REG : 0);
     if ((everywhere & all) === all) return;
     const r = resolve(p, !(flags & O_NOFOLLOW));
@@ -167,5 +181,6 @@ export function confine(vfs, layers) {
     },
   });
   vfs.landlock = { layers, exec: (p) => check(p, A.EXECUTE) };
+  vfs.landlock.executable = (p) => { try { check(p, A.EXECUTE); return true; } catch { return false; } };
   return vfs;
 }
