@@ -7,5 +7,8 @@ export const WORKSPACE_FIRST = "waitFor:workspace";
 /** A frame that boots with `guest: "on-demand"` and answers attachGuest (0.6 on). */
 export const ATTACH_GUEST = "attachGuest";
 
+/** A frame whose spawn takes an IPC channel's port (SpawnOptions.ipc) as its fourth port (0.6.2 on). */
+export const SPAWN_IPC = "spawn:ipc";
+
 /** What a frame of this SDK does beyond the protocol's version (its ready message's features). */
-export const FEATURES = [WORKSPACE_FIRST, ATTACH_GUEST];
+export const FEATURES = [WORKSPACE_FIRST, ATTACH_GUEST, SPAWN_IPC];

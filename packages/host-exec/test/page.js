@@ -60,7 +60,7 @@ try {
     host.setRootFiles(c.podCa ? caFiles : null);
     // maxRequests: the 9P requests its processes make at most.
     const req0 = c.maxRequests !== undefined ? await host.requests() : 0;
-    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null, timeoutMs: c.timeoutMs });
+    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null, timeoutMs: c.timeoutMs, ipc: c.ipc ?? null });
     const page = c.page ? pageSteps(host, c.page) : null;
     const t0 = host.traces.length;
     const r = await running;

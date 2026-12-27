@@ -616,9 +616,11 @@ let chain = Promise.resolve(), nextClient = 0;
    * shim bridge passes and sends, { tty, size, stdinDemand, stdinOpen, control: [[stdout text, message],...] }: with
    * stdinDemand, stdin is written only as stdin-want asks for it; with stdinOpen it does not end; each control message
    * goes to the Worker once stdout contains its text (a signal: the process's signal word first, as the SDK's shim
-   * writes it). events: the Worker's tty / signals / fallback messages and the first stdin-want.
+   * writes it). events: the Worker's tty / signals / fallback messages and the first stdin-want. ipc: messages for an
+   * IPC channel to it, as the SDK's pod.spawn(..., { ipc: true }) gives one (its start's ipc and port, NODE_CHANNEL_FD),
+   * sent at its start; then the result's ipc is what it sent (lines of JSON), and "end" once it ended the channel.
    */
-  const run = async ({ argv, env = {}, cwd = "/workspace", stdin = null, timeoutMs = 30000, shim = null }) => {
+  const run = async ({ argv, env = {}, cwd = "/workspace", stdin = null, timeoutMs = 30000, shim = null, ipc = null }) => {
     const pid = Atomics.add(new Int32Array(pids), 0, 1);
     let sab = null, pending = null, pw = null;
     if (stdin !== null) {
@@ -636,9 +638,12 @@ let chain = Promise.resolve(), nextClient = 0;
     let w;
     const text = (l) => td.decode(l.reduce((a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; }, new Uint8Array(0)));
     const { control: _, stdinOpen: _open, ...start } = shim ?? {};
+    const channel = ipc ? new MessageChannel() : null, got = [];
+    let partial = "";
+    for (const m of ipc ?? []) { const data = te.encode(JSON.stringify(m) + "\n"); channel.port1.postMessage({ type: "ipc", data }, [data.buffer]); }
     const result = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ code: null, signal: "timeout" }), timeoutMs);
-      startNode({ argv, env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root", ...env }, cwd, pid, ppid: 1, stdin: sab, shim: start }, null, (m) => {
+      const report = (m) => {
         if (m.type === "out") {
           out[m.fd]?.push(m.data);
           const s = text(out[1]);
@@ -651,13 +656,26 @@ let chain = Promise.resolve(), nextClient = 0;
         else if (m.type === "fallback") { events.push(m); clearTimeout(timer); resolve({ code: null, signal: null, fallback: { reason: m.reason, rerun: m.rerun } }); }
         else if (m.type === "signals" && m.word) { word = new Int32Array(m.word); events.push({ type: "signals", signals: m.signals, word: true }); }
         else events.push(m);
-      }).then((x) => { w = x; });
+      };
+      // With an IPC channel it reports on its port, as a host process's child does; the channel's frames come there too.
+      if (channel) channel.port1.onmessage = ({ data: m }) => {
+        if (m.type === "ipc-end") got.push("end");
+        else if (m.type !== "ipc") report(m);
+        else {
+          const lines = (partial + td.decode(m.data, { stream: true })).split("\n");
+          partial = lines.pop();
+          got.push(...lines.map((l) => JSON.parse(l)));
+        }
+      };
+      const ipcEnv = channel ? { NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "json" } : {};
+      startNode({ argv, env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root", ...env, ...ipcEnv }, cwd, pid, ppid: 1, stdin: sab, shim: start, ...(channel ? { ipc: 3 } : {}) }, channel?.port2 ?? null, report).then((x) => { w = x; });
     });
+    channel?.port1.close();
     const ms = Math.round(performance.now() - t0);
     // WEBPOD_HOST_PROFILE: its console.profile reaches the DevTools client before the Worker ends.
     if (env.WEBPOD_HOST_PROFILE) { console.log("[profile] exit " + pid); await new Promise((r) => setTimeout(r, 3000)); }
     stop(w);
-    return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms, events };
+    return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms, events, ...(ipc ? { ipc: got } : {}) };
   };
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
   // The 9P server's sessions not detached yet (the processes still running).

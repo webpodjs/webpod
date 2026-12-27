@@ -18,6 +18,7 @@ import type {
   PodListenChange,
   PodListens,
   PodProcess,
+  ProcessIpc,
   SpawnOptions,
 } from "./types.js";
 import { parseSize } from "./units.js";
@@ -150,7 +151,8 @@ function randomId(): string {
   return Math.random().toString(16).slice(2, 18);
 }
 import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js";
-import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
+import { HostExecController, type HostExecSide, type PodHostExec, refusedProcess } from "./host-exec/controller.js";
+import { noIpcHere, processIpc } from "./host-exec/ipc.js";
 import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { type RemoteBackend, bootRemote, deleteRemoteSharedStorage, deleteRemoteStorage, listRemoteSharedStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
@@ -327,7 +329,7 @@ function bytesOption(name: string, value: unknown): number {
  * What pod.spawn returns for a backend's process: its output is taken from the backend's streams at once while
  * nothing reads them, the last `limit` bytes of each kept, and at the reader's pace once something does.
  */
-function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undefined, stdin: WritableStream<Uint8Array>, limit: number, command: string): PodProcess {
+function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undefined, stdin: WritableStream<Uint8Array>, limit: number, command: string, ipc?: ProcessIpc): PodProcess {
   let warned = false;
   const onDrop = () => {
     if (warned) return;
@@ -370,6 +372,7 @@ function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undef
     get runner() {
       return proc.runner ?? runner();
     },
+    ...(ipc ? { ipc } : {}),
   };
 }
 
@@ -790,19 +793,21 @@ export class Pod {
     const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
     // A terminal's TERM, as a terminal emulator gives it (xterm.js's): unless the caller's env has one.
     const env = pty && !(options.env && "TERM" in options.env) ? { TERM: "xterm-256color", ...options.env } : options.env;
-    const req = { command, args, cwd: options.cwd, env, pty, user: options.user };
+    const ipc = options.ipc ? new MessageChannel() : null;
+    const req = { command, args, cwd: options.cwd, env, pty, user: options.user, ...(ipc ? { ipc: ipc.port2 } : {}) };
     const host = this.#hostExec.spawn(req);
-    const proc: BackendProcess = host ?? this.#backend.spawn(req);
+    const proc: BackendProcess = host ?? (ipc && !this.#backend.spawnsIpc ? refusedProcess(noIpcHere(command)) : this.#backend.spawn(req));
     // (one spawned before the host stage is done has its runner once it is routed)
     const side = this.#hostExec;
     const routed = host ? () => host.runner : side.runnerOf ? () => side.runnerOf!(req) : () => "guest" as const;
     const first = routed();
     const runner = first === undefined ? routed : () => first;
-    if (options.stdin === undefined) return podProcess(proc, runner, proc.stdin, limit, command);
+    const channel = ipc ? processIpc(ipc.port1, proc.exit) : undefined;
+    if (options.stdin === undefined) return podProcess(proc, runner, proc.stdin, limit, command, channel);
     toStream(options.stdin)
       .pipeTo(proc.stdin)
       .catch(() => {});
-    return podProcess(proc, runner, rejectingWritable("stdin was supplied by options.stdin"), limit, command);
+    return podProcess(proc, runner, rejectingWritable("stdin was supplied by options.stdin"), limit, command, channel);
   }
 
   /**

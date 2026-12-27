@@ -11,8 +11,8 @@ import type { PodSnapshots } from "../host/backend.js";
 import type { PodStorageInfo, SharedStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
-import { ATTACH_GUEST, EXEC_PROTOCOL, WORKSPACE_FIRST } from "./protocol.js";
-import type { HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "../host-exec/controller.js";
+import { ATTACH_GUEST, EXEC_PROTOCOL, SPAWN_IPC, WORKSPACE_FIRST } from "./protocol.js";
+import { type HostExecSide, type HostExecStatus, type HostMemReport, type HostRunner, type HostTree, refusedProcess } from "../host-exec/controller.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "../host-exec/events.js";
 import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
@@ -715,11 +715,15 @@ function remoteBackend(
       return call("snapshotMemory", [name, meta]);
     },
     caCertificate: () => call<string | null>("net.caCertificate"),
+    spawnsIpc: frame.features.has(SPAWN_IPC),
     spawn(request: BackendSpawnRequest): BackendProcess {
+      if (request.ipc && !frame.features.has(SPAWN_IPC)) return refusedProcess(`${request.command}: an IPC channel (ipc: true) needs an execution origin of webpod 0.6.2 or later`);
       const stdin = channel();
       const stdout = channel();
       const stderr = channel();
-      const id = call<number>("spawn", [request], [stdin.port2, stdout.port2, stderr.port2]);
+      // (its IPC channel's port, the app's end's peer, goes over too: the frame relays nothing of it)
+      const { ipc, ...rest } = request;
+      const id = call<number>("spawn", [rest], [stdin.port2, stdout.port2, stderr.port2, ...(ipc ? [ipc] : [])]);
       // Both asked for at once: the frame forgets the process once it answered both.
       const exit = id.then((i) => rpc.call<{ code: number | null; signal: never }>("proc.exit", [i]));
       const pid = id.then((i) => rpc.call<number>("proc.pid", [i]));
