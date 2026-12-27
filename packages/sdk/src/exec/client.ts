@@ -12,7 +12,7 @@ import type { PodStorageInfo, SharedStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
 import { ATTACH_GUEST, EXEC_PROTOCOL, SPAWN_IPC, WORKSPACE_FIRST } from "./protocol.js";
-import { type HostExecSide, type HostExecStatus, type HostMemReport, type HostRunner, type HostTree, refusedProcess } from "../host-exec/controller.js";
+import { type AddTreeOptions, type DeferredHostTree, type HostExecSide, type HostExecStatus, type HostMemReport, type HostRunner, type HostTree, refusedProcess } from "../host-exec/controller.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "../host-exec/events.js";
 import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
@@ -68,13 +68,13 @@ class RemoteHostExec implements HostExecSide {
   #state: RemoteHostExecState;
   readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
   readonly #memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>;
-  readonly #addTree: (tree: ArrayBuffer | string | (ArrayBuffer | string)[], options: { roots?: string[] }) => Promise<void>;
+  readonly #addTree: (tree: unknown, options: AddTreeOptions, transfer: Transferable[]) => Promise<void>;
 
   constructor(
     state: RemoteHostExecState,
     setEnabled: (on: boolean) => Promise<RemoteHostExecState>,
     memReport: (options?: { timeoutMs?: number }) => Promise<HostMemReport>,
-    addTree: (tree: ArrayBuffer | string | (ArrayBuffer | string)[], options: { roots?: string[] }) => Promise<void>,
+    addTree: (tree: unknown, options: AddTreeOptions, transfer: Transferable[]) => Promise<void>,
   ) {
     this.#state = state;
     this.#setEnabled = setEnabled;
@@ -86,10 +86,27 @@ class RemoteHostExec implements HostExecSide {
    * The execution origin's controller's addTree: an ArrayBuffer moves there (transferred, no copy), a URL is fetched
    * there (several: in parallel, there).
    */
-  async addTree(tree: HostTree | HostTree[], options: { roots?: string[] } = {}): Promise<void> {
+  async addTree(tree: HostTree | HostTree[] | DeferredHostTree, options: AddTreeOptions = {}): Promise<void> {
+    // A deferred tree: its entries go there, its parts' bytes from here as it asks for them (a port of their own).
+    if (typeof tree === "object" && tree !== null && !Array.isArray(tree) && typeof (tree as DeferredHostTree).load === "function") {
+      const d = tree as DeferredHostTree;
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = ({ data }) => {
+        const part = (data as { part?: unknown } | null)?.part;
+        if (typeof part !== "number") return void port1.close();
+        void (async () => d.load(part))().then(
+          (bytes) => {
+            const buf = bytes instanceof ArrayBuffer ? bytes : bytes.slice().buffer;
+            port1.postMessage({ part, bytes: buf }, [buf]);
+          },
+          (e) => port1.postMessage({ part, error: String((e as Error)?.message ?? e) }),
+        );
+      };
+      return this.#addTree({ deferred: { size: d.size, entries: d.entries, parts: d.parts } }, options, [port2]);
+    }
     const parts = Array.isArray(tree) ? tree : [tree];
     if (typeof SharedArrayBuffer === "function" && parts.some((t) => t instanceof SharedArrayBuffer)) throw new WebPodError("UNSUPPORTED", `addTree in execution-origin mode: ${HINTS["hostExec.tree"]}`);
-    return this.#addTree(tree as ArrayBuffer | string | (ArrayBuffer | string)[], options);
+    return this.#addTree(tree, options, parts.filter((t): t is ArrayBuffer => t instanceof ArrayBuffer));
   }
 
   /** @internal The execution origin's controller's _memReport. */
@@ -657,7 +674,7 @@ function remoteBackend(
     reply.hostExec,
     (on) => call<RemoteHostExecState>("hostExec.enabled", [on]),
     (options) => call<HostMemReport>("hostExec.memReport", [options ?? {}]),
-    (tree, options) => call<void>("hostExec.addTree", [tree, options], (Array.isArray(tree) ? tree : [tree]).filter((t): t is ArrayBuffer => t instanceof ArrayBuffer)),
+    (tree, options, transfer) => call<void>("hostExec.addTree", [tree, options], transfer),
   );
   return {
     executionOrigin: frame.url,

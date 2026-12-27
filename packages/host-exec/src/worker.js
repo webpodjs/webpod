@@ -12,6 +12,7 @@
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- tty-fg { pgid } (tcsetpgrp of its host terminal: the host shell's jobs)
+//   <- tree-want { id, part } (a deferred tree's part a read waits for: ro-tree.js)
 //   <- needs-guest { argv, reason } (a pod without a guest: a child only a guest would run, which got ENOENT)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <- inspector-open { address, port, uid, mailbox, uuid, target, version, channel } (as listen; src/inspector/process.js),
@@ -597,7 +598,8 @@ async function boot(m) {
   const outsideShares = (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,");
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
+  // (a deferred tree's part it waits for: the controller puts it in, tree-want)
+  const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares, want: (id, part) => hostPost({ type: "tree-want", id, part }) });
   // More trees over it (the app's addTree), in their order.
   for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
   // /proc (proc-vfs.js): this process's own from here, the other host processes' and the sockets from the controller

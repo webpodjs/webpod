@@ -34,21 +34,56 @@ const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/"
 // ([{ path, mode, data }], data a Uint8Array or a string), as a process starts (the controller's start message:
 // rootFiles). More trees go over it in their order (boot's trees, start's: the app's addTree), each one's entries
 // over the ones before, the directories of all of them together.
+//
+// A deferred tree (the app's addTree of one whose data comes later: { buf, id, state, offsets }) has its entries in buf
+// from the start, its files' data in parts: offsets (a Float64Array's SharedArrayBuffer) has each part's start, state
+// (an Int32Array's) its state, 0 until its bytes are in buf, 1 then, 2 when they could not be had. A read of a file whose
+// part is not in yet asks for it, want(id, part), and waits (asking again every 5 s; EIO after 2 minutes): EIO for a part
+// that failed, which it asks for again.
 const te = new TextEncoder();
-export function roTree(buf, { execPath, onWrite }) {
+const NOT_IN = 0, IN = 1, FAILED = 2;
+const WANT_AGAIN_MS = 5000, WAIT_MAX_MS = 120_000;
+export function roTree(buf, { execPath, onWrite, want }) {
   const tree = new Map(), dirs = new Set(["/"]);
   const put = (list) => { for (const f of list) { tree.set(f.path, { mode: f.mode, data: typeof f.data === "string" ? te.encode(f.data) : f.data }); parents(f.path, dirs); } };
-  const addTree = (b) => {
+  const addTree = (t) => {
+    const b = t.buf ?? t, deferred = t.buf ? { id: t.id, state: new Int32Array(t.state), offsets: new Float64Array(t.offsets) } : null;
     const dv = new DataView(b), u8 = new Uint8Array(b);
+    // (the part an entry's data is in: the last that starts at or before it)
+    let part = 0;
     for (let o = 0; o < u8.length;) {
       const pl = dv.getUint32(o, true), p = td.decode(u8.slice(o + 4, o + 4 + pl));
       o += 4 + pl;
       const mode = dv.getUint32(o, true), dl = dv.getUint32(o + 4, true);
       o += 8;
-      tree.set(p, { mode, data: u8.subarray(o, o + dl) });
+      const e = { mode, data: u8.subarray(o, o + dl) };
+      if (deferred && dl && (mode & S_IFMT) !== S_IFLNK) {
+        while (part + 1 < deferred.offsets.length && deferred.offsets[part + 1] <= o) part++;
+        if (Atomics.load(deferred.state, part) !== IN) e.part = { ...deferred, part };
+      }
+      tree.set(p, e);
       o += dl;
       parents(p, dirs);
     }
+  };
+  // A file's data, once its part is in (a deferred tree's). Asked for again each WANT_AGAIN_MS it is not (a message
+  // lost, the page's load gone), EIO after WAIT_MAX_MS; a part whose load failed: EIO, and asked for again (the
+  // controller loads it again, so a later read waits for it).
+  const dataOf = (p) => {
+    const e = tree.get(p), d = e.part;
+    if (d) {
+      for (let waited = 0, asked = false; ;) {
+        const v = Atomics.load(d.state, d.part);
+        if (v === IN) break;
+        // (a part that failed as this read waited for it: not asked for again by it)
+        if (!asked) want?.(d.id, d.part);
+        if (v === FAILED || waited >= WAIT_MAX_MS) E("EIO", -5);
+        asked = Atomics.wait(d.state, d.part, v, WANT_AGAIN_MS) !== "timed-out";
+        if (!asked) waited += WANT_AGAIN_MS;
+      }
+      delete e.part;
+    }
+    return e.data;
   };
   put(GUEST_FILES);
   if (buf) addTree(buf);
@@ -96,14 +131,14 @@ export function roTree(buf, { execPath, onWrite }) {
     read: (fd, buf, off, len, pos) => {
       const h = fds.get(fd);
       if (dirs.has(h.path)) E("EISDIR", -21);
-      const f = tree.get(h.path).data, at = pos < 0 ? h.pos : pos, n = Math.max(0, Math.min(len, f.length - at));
+      const f = dataOf(h.path), at = pos < 0 ? h.pos : pos, n = Math.max(0, Math.min(len, f.length - at));
       buf.set(f.subarray(at, at + n), off);
       if (pos < 0) h.pos += n;
       return n;
     },
     // TextDecoder and node's Buffer take no shared views: file data is copied out of a shared tree, and out of files
     // added on a SharedArrayBuffer (the controller's rootFiles: one copy for every process).
-    readAll: (fd) => { const d = tree.get(fds.get(fd).path).data; return typeof SharedArrayBuffer !== "undefined" && d.buffer instanceof SharedArrayBuffer ? d.slice() : d; },
+    readAll: (fd) => { const d = dataOf(fds.get(fd).path); return typeof SharedArrayBuffer !== "undefined" && d.buffer instanceof SharedArrayBuffer ? d.slice() : d; },
     // (a child's stdio of one of its files: worker.js)
     tell: (fd) => fds.get(fd).pos, seek: (fd, pos) => { fds.get(fd).pos = pos; }, reopen: (fd) => ({ path: fds.get(fd).path, flags: 0 }),
     readdir: (p) => {

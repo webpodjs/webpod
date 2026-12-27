@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: a deferred tree (addTree)</title>
+<pre id="out"></pre>
+<script type="module">
+  // A host-only pod in this page, then in the execution origin (?exec=<its origin>): a tree whose entries are there at
+  // once and whose files' data comes in parts as host processes read them (addTree's DeferredHostTree, fill "demand"),
+  // then one filled in the background. window.__deferred: what node printed, and the parts loaded.
+  import { Pod } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const te = new TextEncoder();
+  // host-exec's tree format, each file a part of its own: [u32 path length][path][u32 mode][u32 data length][data].
+  const deferred = (files, loaded) => {
+    const entries = [], parts = [], bytes = [];
+    let o = 0;
+    for (const [path, text] of files) {
+      const p = te.encode(path), d = te.encode(text), b = new Uint8Array(12 + p.length + d.length), v = new DataView(b.buffer);
+      v.setUint32(0, p.length, true);
+      b.set(p, 4);
+      v.setUint32(4 + p.length, 0o100644, true);
+      v.setUint32(8 + p.length, d.length, true);
+      b.set(d, 12 + p.length);
+      entries.push([path, 0o100644, o + 12 + p.length, d.length]);
+      parts.push({ offset: o, size: b.length });
+      bytes.push(b);
+      o += b.length;
+    }
+    return { size: o, entries, parts, load: async (i) => (loaded.push(i), bytes[i]) };
+  };
+  const files = (dir) => [[`/opt/${dir}/a.js`, "console.log('a', require('./b.js'), require('fs').readdirSync(__dirname).join(','), require('fs').statSync(__dirname + '/c.js').size)"], [`/opt/${dir}/b.js`, "module.exports = 'b'"], [`/opt/${dir}/c.js`, "module.exports = 'c'.repeat(1000)"]];
+  window.__deferred = (async () => {
+    const r = {};
+    for (const where of ["page", "exec"]) {
+      let pod;
+      try {
+        pod = await Pod.boot({
+          guest: false,
+          executionOrigin: where === "exec" ? `${q.get("exec")}/sdk/exec-frame.html` : false,
+          engine: {
+            fs: { url: "/pkg/fs-worker/dist/worker.js", init: { podId: `tree-deferred-${where}-${Date.now()}`, workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] } },
+            net: { url: "/pkg/net-worker/dist/worker.js" },
+          },
+          hostExec: { node: true, workerUrl: "/host-exec/dist/worker.js" },
+        });
+        const demand = [];
+        await pod.hostExec.addTree(deferred(files("demand"), demand), { fill: "demand" });
+        const node = await pod.exec("node", ["/opt/demand/a.js"]);
+        const background = [];
+        await pod.hostExec.addTree(deferred(files("background"), background));
+        const all = await pod.exec("node", ["-e", "console.log(require('/opt/background/c.js').length)"]);
+        r[where] = { node, demand, all, background: background.slice().sort() };
+      } catch (e) {
+        r[where] = { error: `${e?.name ?? "Error"}: ${e?.message ?? e}` };
+      } finally {
+        await pod?.dispose();
+      }
+    }
+    document.getElementById("out").textContent = JSON.stringify(r, null, 1);
+    return r;
+  })();
+</script>
