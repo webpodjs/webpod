@@ -95,9 +95,9 @@ export interface BootMessage {
   /** The guest's network interfaces besides loopback (IPv4), as the process reports them (os.networkInterfaces()). */
   ifaces?: { name: string; address: string; netmask: string; mac: string }[];
   /** Read-only tree mounted at "/" (npm-tree.bin format). */
-  tree?: SharedArrayBuffer | ArrayBuffer;
+  tree?: WireTree | ArrayBuffer;
   /** More trees over it, in order (more of hostExec.tree's, addTree's): a later one's entries over an earlier one's. */
-  trees?: SharedArrayBuffer[];
+  trees?: WireTree[];
   /** node-lib.json, indexed (the controller's indexSources), one copy for every Worker (else the Worker fetches it). */
   sources?: SharedArrayBuffer;
   /**
@@ -192,7 +192,7 @@ export interface StartMessage {
    */
   rootFiles?: RootFile[];
   /** Trees added since its boot (addTree's: a Worker of the pool booted ahead), over its boot's, before rootFiles. */
-  trees?: SharedArrayBuffer[];
+  trees?: WireTree[];
   /** wasm Modules compiled since its boot (BootMessage.wasmModules'), by the same keys: a Worker of the pool booted ahead. */
   wasmModules?: Record<string, WebAssembly.Module>;
   /** node-lib.json's chunks the controller fetched since its boot (BootMessage.libChunks'). */
@@ -338,6 +338,8 @@ export type WorkerToPage =
   | { type: "kill"; pid: number; signal?: string }
   /** tcsetpgrp of the process's host terminal (the host shell's): that process group of its session the foreground one; 0, its own. */
   | { type: "tty-fg"; pgid: number }
+  /** A deferred tree's part a read of the process waits for (host-exec's ro-tree.js): the controller puts it in. */
+  | { type: "tree-want"; id: number; part: number }
   /**
    * process.kill of a pid that is not the process's own child, blocking on ctl for a KillResult: signal (a name; null
    * for 0, the check) and its number. The guest's kill(2) checks the uid the controller started the process with.
@@ -565,6 +567,13 @@ export interface ProcEntry {
   tty?: number;
   tpgid?: number;
 }
+
+/**
+ * A tree as a Worker gets it: its buffer, or a deferred tree's (addTree's DeferredHostTree), whose files' data comes in
+ * parts: each part's offset in buf (a Float64Array's buffer), its state (an Int32Array's: 0 not in yet, 1 in, 2 its load
+ * failed), and the id a Worker asks for a part with (tree-want). host-exec's ro-tree.js reads it.
+ */
+export type WireTree = SharedArrayBuffer | { buf: SharedArrayBuffer; id: number; state: SharedArrayBuffer; offsets: SharedArrayBuffer };
 
 /** proc's answer: `pids`; `get`: the process, none when it is not a host process; `tcp`: the listening sockets. */
 export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] } | { fds: { fd: number; target: string }[] };

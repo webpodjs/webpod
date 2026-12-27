@@ -211,7 +211,7 @@ async function boot(m) {
   // /dev's devices (dev-vfs.js), as a node process has them: its terminal is the process's.
   const dev = devVfs({ host: { tty: proc.tty, write: (fd, b) => proc.out(fd, b.slice()) }, readTty: (buf) => (proc.tty[0] && proc.stdin ? proc.stdin.read(buf, false) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); crypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
   // (the guest's root as the read-only tree has it, and start's rootFiles over it: the pod's CA files)
-  const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares });
+  const root = roTree(m.tree ?? null, { execPath: "/usr/local/bin/node", onWrite: outsideShares, want: (id, part) => hostPost({ type: "tree-want", id, part }) });
   for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
   // /proc, as a node process's (proc-vfs.js): this program's own entry from its start's, the others' from the controller
   const procFs = procVfs({

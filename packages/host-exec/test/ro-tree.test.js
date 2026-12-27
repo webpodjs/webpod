@@ -96,3 +96,44 @@ test("a link to a directory, on the way of a path (a package's copy linked to an
   assert.throws(() => t.stat("/opt/m/node_modules/b/missing", true), (e) => e.code === "ENOENT");
   assert.equal(read(t, into + "/package.json"), "{}");
 });
+
+test("a deferred tree: its entries at once, a read of a file whose part is not in waits for it (EIO if it failed)", async () => {
+  const { Worker } = await import("node:worker_threads");
+  const full = new Uint8Array(pack([["/opt/d/a.js", 0o100644, "first part"], ["/opt/d/link", 0o120777, "a.js"], ["/opt/d/b.js", 0o100644, "second part"], ["/opt/d/c.js", 0o100644, "third part"]]));
+  // parts: a.js and the link; b.js; c.js
+  const at = (p) => { for (let o = 0; o < full.length;) { const dv = new DataView(full.buffer), pl = dv.getUint32(o, true); if (td.decode(full.slice(o + 4, o + 4 + pl)) === p) return o; o += 12 + pl + dv.getUint32(o + 8 + pl, true); } throw new Error(p); };
+  const cuts = [0, at("/opt/d/b.js"), at("/opt/d/c.js"), full.length];
+  const buf = new SharedArrayBuffer(full.length), u8 = new Uint8Array(buf);
+  u8.set(full);
+  // the files' data is zeros until their parts are in (the links' targets are there from the start)
+  const zero = (p, s) => { const o = at(p), pl = te.encode(p).length; u8.fill(0, o + 12 + pl, o + 12 + pl + s.length); };
+  zero("/opt/d/a.js", "first part"); zero("/opt/d/b.js", "second part"); zero("/opt/d/c.js", "third part");
+  const state = new Int32Array(new SharedArrayBuffer(12)), offsets = new SharedArrayBuffer(24);
+  new Float64Array(offsets).set(cuts.slice(0, 3));
+  Atomics.store(state, 2, 1);
+  u8.set(full.subarray(cuts[2], cuts[3]), cuts[2]);
+  // the page: a part asked for is copied in from another thread
+  const page = new Worker(`const { parentPort } = require("node:worker_threads");
+parentPort.on("message", ({ part, buf, full, state, cuts, fail }) => { const s = new Int32Array(state); if (!fail) new Uint8Array(buf).set(new Uint8Array(full).subarray(cuts[part], cuts[part + 1]), cuts[part]); Atomics.store(s, part, fail ? 2 : 1); Atomics.notify(s, part); });`, { eval: true });
+  const wants = [];
+  const fullShared = new SharedArrayBuffer(full.length);
+  new Uint8Array(fullShared).set(full);
+  const t = roTree(null, { execPath: "/usr/local/bin/node", want: (id, part) => { wants.push([id, part]); page.postMessage({ part, buf, full: fullShared, state: state.buffer, cuts, fail: part === 1 }); } });
+  t.addTree({ buf, id: 7, state: state.buffer, offsets });
+  try {
+    assert.deepEqual(t.readdir("/opt/d").sort(), [["a.js", "file"], ["b.js", "file"], ["c.js", "file"], ["link", "link"]]);
+    assert.equal(t.stat("/opt/d/a.js", true).size, "first part".length);
+    assert.equal(t.readlink("/opt/d/link"), "a.js");
+    assert.deepEqual(wants, []);
+    assert.equal(read(t, "/opt/d/c.js"), "third part");
+    assert.deepEqual(wants, []);
+    assert.equal(read(t, "/opt/d/a.js"), "first part");
+    assert.deepEqual(wants, [[7, 0]]);
+    assert.equal(read(t, "/opt/d/a.js"), "first part");
+    assert.deepEqual(wants, [[7, 0]]);
+    assert.throws(() => read(t, "/opt/d/b.js"), (e) => e.code === "EIO");
+    assert.deepEqual(wants, [[7, 0], [7, 1]]);
+  } finally {
+    await page.terminate();
+  }
+});
