@@ -27,6 +27,8 @@ import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod, unexposePort } from "./
 import { holdUntilPageCached, type PodReleased } from "./bfcache.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
+import { CookieJar } from "./net/cookies.js";
+import { PodWebSocket, type PodWebSocketOptions } from "./net/websocket.js";
 
 /** Inbound networking: reach services running in the guest. */
 export interface PodNet {
@@ -45,6 +47,18 @@ export interface PodNet {
   unexpose(port: number): void;
   /** Raw TCP connection to a guest port. Rejects with ECONNREFUSED if nothing listens. */
   connect(port: number): Promise<PodSocket>;
+  /**
+   * A WebSocket to a server of the pod (`ws://localhost:PORT/path`), with the browser's WebSocket API, on a TCP
+   * connection through the net Worker; its handshake carries the pod's cookies (`cookies`) and the jar keeps those it
+   * sets. `options.headers`: more handshake headers (an Origin, ...). Throws EINVAL for another URL.
+   */
+  webSocket(url: string | URL, protocols?: string | string[], options?: PodWebSocketOptions): WebSocket;
+  /**
+   * The pod's cookie jar: the cookies the pod's servers set in answers to `pod.fetch` and `pod.net.webSocket`, sent
+   * back to them as a browser would (by host and port, path, expiry). A browser's fetch() cannot carry them: Cookie and
+   * Set-Cookie are not the page's to read or set. Kept as long as the Pod object.
+   */
+  readonly cookies: CookieJar;
   /**
    * `listen`: a process of the pod (a host process, or the guest's with an agent that watches its listeners) listens
    * on a TCP port; `close`: that listener is gone. A new `listen` listener first gets one for each port open then (the
@@ -420,6 +434,7 @@ export class Pod {
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
   readonly #listens: ListenTable;
+  readonly #cookies = new CookieJar();
   readonly #outputBuffer: number;
   #disposed = false;
   /** The page went into the back/forward cache (bfcache.ts): its pod let go there, disposed once it is back. */
@@ -507,12 +522,20 @@ export class Pod {
         withAsyncIterator(socket.readable);
         return socket;
       },
+      webSocket: (url, protocols, options) => {
+        this.#check();
+        return new PodWebSocket(this.#netSink(), url, protocols, this.#cookies, options) as unknown as WebSocket;
+      },
+      cookies: this.#cookies,
     };
   }
 
-  /** `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")` (`https://localhost`: a host TLS server's). */
+  /**
+   * `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")` (`https://localhost`: a host TLS
+   * server's), with the pod's cookies (`pod.net.cookies`). Redirects are not followed: a 3xx is the answer.
+   */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    return fetchOverPort(this.#netSink(), input, init);
+    return fetchOverPort(this.#netSink(), input, init, this.#cookies);
   }
 
   /**
