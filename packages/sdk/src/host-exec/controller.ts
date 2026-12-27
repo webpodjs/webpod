@@ -371,7 +371,7 @@ const SLOT_WARN_MS = 2000;
 const SIGPIPE = 13;
 const SIGKILL = 9;
 /** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
-const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mkfifo", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
+const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mkfifo", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "xdg-user-dir", "yes"];
 /** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
 function treeOf(files: { path: string; mode: number; data: string }[]): SharedArrayBuffer {
   const enc = new TextEncoder();
