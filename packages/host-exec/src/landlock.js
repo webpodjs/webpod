@@ -8,8 +8,8 @@
 // removing an entry are rights of its directory; already open files keep their access; metadata (stat, chmod,
 // utimes) is not governed. A denial is EACCES. The checks are of the process's own VFS, against the path resolved
 // as the access would resolve it: they keep a program to its grants, they are no boundary against code that sets
-// out to get around them. Guest children of a confined process run under the real launcher with its rules (the
-// guest kernel's Landlock).
+// out to get around them. Guest children of a confined process run under its layers in the guest (the guest
+// kernel's Landlock), which the agent applies (or, an older agent, the real launcher with their rules).
 
 // Landlock's file system rights (ABI 1 to 5).
 export const A = {

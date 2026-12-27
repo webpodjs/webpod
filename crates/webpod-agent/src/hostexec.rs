@@ -17,8 +17,8 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
 use webpod_agent_proto::{
-    ExitStatus, GuestMsg, HostMsg, HostRunner, HostSpawnRequest, MAX_CHUNK, MAX_FRAME, Message,
-    OutputStream, PtySize, STDIO_RUNNER,
+    ExitStatus, GuestMsg, HostMsg, HostRunner, HostSpawnRequest, LANDLOCK_RUNNER, MAX_CHUNK,
+    MAX_FRAME, Message, OutputStream, PtySize, STDIO_RUNNER,
 };
 
 use crate::session::Out;
@@ -636,6 +636,19 @@ fn serve(conn: UnixStream) {
                 }),
         }
     };
+    // A shim under Landlock layers (a confined spawn's process or one of its descendants: src/landlock.rs): its host
+    // process gets them, from a host that takes them; else the guest's node, which they confine.
+    let landlock = crate::landlock::layers_of(pid);
+    let refuse = refuse.or_else(|| {
+        let st = STATE.lock().unwrap();
+        let takes = |r: &str| {
+            st.info
+                .as_ref()
+                .is_some_and(|i| i.runners.iter().any(|x| x == r))
+        };
+        (!landlock.is_empty() && !(takes(STDIO_RUNNER) && takes(LANDLOCK_RUNNER)))
+            .then(|| "the host does not confine it to its landlock-run rules".to_string())
+    });
     if let Some(reason) = refuse {
         tell(ToShim::Fallback(reason));
         return;
@@ -679,6 +692,7 @@ fn serve(conn: UnixStream) {
             tty,
             size,
             stdio,
+            landlock,
         });
         if req.to_frame().len() - 4 > MAX_FRAME {
             drop(st);

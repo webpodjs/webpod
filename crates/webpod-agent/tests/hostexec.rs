@@ -10,8 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use webpod_agent_proto::{
-    ExitStatus, FsOp, GuestMsg, HostMsg, HostSpawnRequest, OutputStream, PROTOCOL_VERSION,
-    STDIO_RUNNER, read_message, stdio_kind, write_message,
+    ExitStatus, FsOp, GuestMsg, HostMsg, HostSpawnRequest, LANDLOCK_RUNNER, LandlockLayer,
+    LandlockRule, OutputStream, PROTOCOL_VERSION, STDIO_RUNNER, SpawnRequest, read_message,
+    stdio_kind, write_message,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -662,4 +663,116 @@ fn a_closed_reader_is_reported_once() {
     });
     let (status, _, err) = output(child);
     assert_eq!((status.code(), err.as_str()), (Some(1), "e\n"));
+}
+
+/// A Spawn under Landlock layers (agents with `landlock`): writes outside its `rw` grants fail, and a shim it starts
+/// reaches a host that takes them with the same layers, any other host's shim runs the guest's node. Needs root (its
+/// cgroup) and a kernel with Landlock.
+#[test]
+fn landlock_layers_confine_a_spawn_and_follow_its_shim() {
+    if unsafe { libc_geteuid() } != 0 {
+        eprintln!("skipped: not root");
+        return;
+    }
+    for takes in [true, false] {
+        let runners: &[&str] = if takes {
+            &["node", STDIO_RUNNER, LANDLOCK_RUNNER]
+        } else {
+            &["node", STDIO_RUNNER]
+        };
+        let mut fx = Fixture::with_runners(
+            if takes { "landlock" } else { "landlock-not" },
+            Some(runners),
+        );
+        let ws = real(&fx.dir.join("ws"));
+        std::fs::create_dir_all(fx.dir.join("ws/rw")).unwrap();
+        let layers = vec![LandlockLayer {
+            rules: vec![
+                LandlockRule {
+                    path: "/".into(),
+                    rw: false,
+                    dir: true,
+                },
+                LandlockRule {
+                    path: format!("{ws}/rw"),
+                    rw: true,
+                    dir: true,
+                },
+                LandlockRule {
+                    path: "/dev/null".into(),
+                    rw: true,
+                    dir: false,
+                },
+            ],
+        }];
+        let shim = fx.dir.join("bin/node").to_string_lossy().into_owned();
+        let script = format!(
+            "if (echo a > {ws}/x) 2>/dev/null; then echo ws; fi; echo b > {ws}/rw/y && echo rw; {shim} app.js; echo shim=$?"
+        );
+        let env = [
+            ("WEBPOD_HOSTEXEC_SOCK", fx.dir.join("hx.sock")),
+            ("WEBPOD_GUEST_NODE", fx.dir.join("guest-node")),
+            ("WEBPOD_AGENT_SYSROOT", fx.dir.join("root")),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned()));
+        fx.send(HostMsg::Spawn(SpawnRequest {
+            id: 1,
+            command: "sh".into(),
+            args: vec!["-c".into(), script],
+            env: env.to_vec(),
+            cwd: Some(ws.clone()),
+            pty: None,
+            user: None,
+            landlock: layers.clone(),
+        }));
+        fx.send(HostMsg::CloseStdin { id: 1 });
+        let (mut stdout, mut status) = (String::new(), None);
+        while status.is_none() {
+            match fx.recv() {
+                GuestMsg::SpawnFailed { message, .. } if message.contains("Landlock") => {
+                    eprintln!("skipped: {message}");
+                    return;
+                }
+                GuestMsg::Spawned { .. } | GuestMsg::StdinAck { .. } => {}
+                GuestMsg::Output {
+                    id: 1,
+                    stream,
+                    data,
+                } => {
+                    fx.send(HostMsg::OutputAck {
+                        id: 1,
+                        stream,
+                        bytes: data.len() as u32,
+                    });
+                    if stream == OutputStream::Stdout {
+                        stdout += &String::from_utf8_lossy(&data);
+                    }
+                }
+                GuestMsg::HostSpawn(req) => {
+                    assert!(takes, "a HostSpawn to a host without the landlock runner");
+                    assert_eq!(req.landlock, layers);
+                    fx.send(HostMsg::HostFallback {
+                        id: req.id,
+                        reason: "test".into(),
+                    });
+                }
+                GuestMsg::Exited { id: 1, status: s } => status = Some(s),
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+        assert_eq!(status, Some(ExitStatus::Code(0)));
+        assert!(!fx.dir.join("ws/x").exists());
+        assert_eq!(
+            std::fs::read_to_string(fx.dir.join("ws/rw/y")).unwrap(),
+            "b\n"
+        );
+        // (the guest's node, confined too: it says why it runs, then shim=3)
+        assert!(stdout.starts_with("rw\nguest node: app.js\n"), "{stdout}");
+        assert!(stdout.ends_with("shim=3\n"), "{stdout}");
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "geteuid"]
+    fn libc_geteuid() -> u32;
 }

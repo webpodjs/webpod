@@ -47,6 +47,10 @@
 //! A stream whose reader went away is reported once with [`GuestMsg::HostOutputClosed`].
 //! A host whose HostExecInfo names the runner [`STDIO_RUNNER`] gets what the shim's fds 0 to 2 are in
 //! HostSpawn's `stdio` ([`stdio_kind`]): a `< /dev/null` is no stdin there.
+//!
+//! Landlock (agents with `landlock`): a Spawn's `landlock` layers confine the process and all it
+//! starts (the agent applies them); a shim among them reaches a host that names the runner
+//! [`LANDLOCK_RUNNER`] with the same layers in its HostSpawn, any other host not at all.
 //! [`HostMsg::HostExited`] comes after all output of the process.
 //!
 //! Host listeners (agents with `host-listen`): a host process listening on a port has the agent hold
@@ -93,6 +97,25 @@ pub struct SpawnRequest {
     pub pty: Option<PtySize>,
     /// `uid[:gid]` or `name[:group]`; defaults to the image's User (/etc/webpod/image.json).
     pub user: Option<String>,
+    /// Layers of Landlock rules the process runs under, each restricting it further (agents with
+    /// `landlock`); none: not confined. A guest process's `node` the shim hands to the host gets
+    /// the same layers in its HostSpawn.
+    pub landlock: Vec<LandlockLayer>,
+}
+
+/// One layer of Landlock rules (a `landlock-run`'s grants): everything not granted is denied.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LandlockLayer {
+    pub rules: Vec<LandlockRule>,
+}
+
+/// A grant beneath `path`: read, list and execute, or (`rw`) every access; `dir`: whether the
+/// path is a directory (a file's grant has a file's rights only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandlockRule {
+    pub path: String,
+    pub rw: bool,
+    pub dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +161,9 @@ pub struct HostSpawnRequest {
     /// What fd 0, 1 and 2 are ([`stdio_kind`]), for a host whose HostExecInfo has the runner
     /// [`STDIO_RUNNER`]; none from older agents and to older hosts.
     pub stdio: Option<[u8; 3]>,
+    /// The Landlock layers the shim runs under (a process the host spawned with them, or one of
+    /// its descendants): the host process is confined to them too. Sent with `stdio` only.
+    pub landlock: Vec<LandlockLayer>,
 }
 
 /// HostSpawnRequest's `stdio`: what one of the shim's fds 0 to 2 is.
@@ -156,6 +182,10 @@ pub mod stdio_kind {
 
 /// The runner a host names in HostExecInfo when it takes HostSpawn's `stdio`.
 pub const STDIO_RUNNER: &str = "stdio";
+
+/// The runner a host names in HostExecInfo when it takes HostSpawn's `landlock` (and confines the
+/// process to it): a shim under Landlock layers runs the guest's node with any other.
+pub const LANDLOCK_RUNNER: &str = "landlock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
@@ -743,6 +773,18 @@ impl Writer<'_> {
             ExitStatus::Signal(sig) => self.u8(1).u8(sig),
         }
     }
+    /// Layers: u32 count, each a u32 count of rules, each its path and flags (1: rw, 2: dir).
+    fn landlock(&mut self, v: &[LandlockLayer]) -> &mut Self {
+        self.u32(v.len() as u32);
+        for layer in v {
+            self.u32(layer.rules.len() as u32);
+            for rule in &layer.rules {
+                self.str(&rule.path)
+                    .u8(rule.rw as u8 | (rule.dir as u8) << 1);
+            }
+        }
+        self
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -827,6 +869,27 @@ impl<'a> Reader<'a> {
             1 => Ok(ExitStatus::Signal(self.u8()?)),
             _ => Err(DecodeError::BadValue("exit status")),
         }
+    }
+    fn landlock(&mut self) -> Result<Vec<LandlockLayer>, DecodeError> {
+        (0..self.len()?)
+            .map(|_| {
+                let rules = (0..self.len()?)
+                    .map(|_| {
+                        let path = self.str()?;
+                        let flags = self.u8()?;
+                        if flags > 3 {
+                            return Err(DecodeError::BadValue("landlock rule"));
+                        }
+                        Ok(LandlockRule {
+                            path,
+                            rw: flags & 1 != 0,
+                            dir: flags & 2 != 0,
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(LandlockLayer { rules })
+            })
+            .collect()
     }
     fn finish<T>(self, v: T) -> Result<T, DecodeError> {
         if self.0.is_empty() {
@@ -940,6 +1003,9 @@ impl Message for HostMsg {
                     Some(user) => w.u8(1).str(user),
                     None => w.u8(0),
                 };
+                if !req.landlock.is_empty() {
+                    w.landlock(&req.landlock);
+                }
             }
             HostMsg::Stdin { id, data } => {
                 w.u8(tag::H_STDIN).u32(*id).bytes(data);
@@ -1133,6 +1199,11 @@ impl Message for HostMsg {
                 let cwd = if r.u8()? != 0 { Some(r.str()?) } else { None };
                 let pty = if r.u8()? != 0 { Some(r.pty()?) } else { None };
                 let user = if r.u8()? != 0 { Some(r.str()?) } else { None };
+                let landlock = if r.0.is_empty() {
+                    Vec::new()
+                } else {
+                    r.landlock()?
+                };
                 HostMsg::Spawn(SpawnRequest {
                     id,
                     command,
@@ -1141,6 +1212,7 @@ impl Message for HostMsg {
                     cwd,
                     pty,
                     user,
+                    landlock,
                 })
             }
             tag::H_STDIN => HostMsg::Stdin {
@@ -1547,6 +1619,9 @@ impl Message for GuestMsg {
                 for k in req.stdio.into_iter().flatten() {
                     w.u8(k);
                 }
+                if req.stdio.is_some() && !req.landlock.is_empty() {
+                    w.landlock(&req.landlock);
+                }
             }
             GuestMsg::HostStdin { id, data } => {
                 w.u8(tag::G_HOST_STDIN).u32(*id).bytes(data);
@@ -1699,6 +1774,11 @@ impl Message for GuestMsg {
                 } else {
                     Some([r.u8()?, r.u8()?, r.u8()?])
                 };
+                let landlock = if r.0.is_empty() {
+                    Vec::new()
+                } else {
+                    r.landlock()?
+                };
                 GuestMsg::HostSpawn(HostSpawnRequest {
                     id,
                     runner,
@@ -1714,6 +1794,7 @@ impl Message for GuestMsg {
                     tty,
                     size,
                     stdio,
+                    landlock,
                 })
             }
             tag::G_HOST_STDIN => GuestMsg::HostStdin {
@@ -1952,6 +2033,38 @@ mod tests {
                 cwd: Some("/workspace".into()),
                 pty: Some(PtySize { cols: 80, rows: 24 }),
                 user: Some("node".into()),
+                landlock: vec![],
+            }),
+            HostMsg::Spawn(SpawnRequest {
+                id: 9,
+                command: "sh".into(),
+                args: vec![],
+                env: vec![],
+                cwd: None,
+                pty: None,
+                user: None,
+                landlock: vec![
+                    LandlockLayer {
+                        rules: vec![
+                            LandlockRule {
+                                path: "/".into(),
+                                rw: false,
+                                dir: true,
+                            },
+                            LandlockRule {
+                                path: "/workspace".into(),
+                                rw: true,
+                                dir: true,
+                            },
+                            LandlockRule {
+                                path: "/dev/null".into(),
+                                rw: true,
+                                dir: false,
+                            },
+                        ],
+                    },
+                    LandlockLayer { rules: vec![] },
+                ],
             }),
             HostMsg::Spawn(SpawnRequest {
                 id: 8,
@@ -1961,6 +2074,7 @@ mod tests {
                 cwd: None,
                 pty: None,
                 user: None,
+                landlock: vec![],
             }),
             HostMsg::Stdin {
                 id: 7,
@@ -2341,6 +2455,30 @@ mod tests {
                     rows: 43,
                 },
                 stdio: Some([stdio_kind::TERMINAL, stdio_kind::TERMINAL, stdio_kind::NULL]),
+                landlock: vec![],
+            }),
+            GuestMsg::HostSpawn(HostSpawnRequest {
+                id: 3,
+                runner: HostRunner::Node,
+                argv: vec!["node".into()],
+                env: vec![],
+                cwd: "/".into(),
+                umask: 0o022,
+                uid: 0,
+                gid: 0,
+                groups: vec![],
+                pid: 323,
+                ppid: 300,
+                tty: [false; 3],
+                size: PtySize { cols: 0, rows: 0 },
+                stdio: Some([stdio_kind::PIPE; 3]),
+                landlock: vec![LandlockLayer {
+                    rules: vec![LandlockRule {
+                        path: "/tmp".into(),
+                        rw: true,
+                        dir: true,
+                    }],
+                }],
             }),
             GuestMsg::HostSpawn(HostSpawnRequest {
                 id: 2,
@@ -2357,6 +2495,7 @@ mod tests {
                 tty: [false; 3],
                 size: PtySize { cols: 0, rows: 0 },
                 stdio: None,
+                landlock: vec![],
             }),
             GuestMsg::HostStdin {
                 id: 1,

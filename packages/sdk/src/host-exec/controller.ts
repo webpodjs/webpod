@@ -1,4 +1,4 @@
-import { STDIO_RUNNER } from "../agent/protocol.js";
+import { LANDLOCK_RUNNER, type LandlockLayerMsg, STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
 import { holdUntilPageCached } from "../bfcache.js";
 import { constrainedDevice } from "../features.js";
@@ -409,6 +409,14 @@ const SIGKILL = 9;
 /** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
 const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "column", "cp", "df", "dirname", "du", "echo", "env", "false", "file", "free", "head", "hostname", "id", "kill", "ln", "mkdir", "mkfifo", "mv", "nproc", "printenv", "printf", "ps", "pwd", "rev", "rm", "rmdir", "seq", "sleep", "stat", "stty", "sync", "tail", "test", "timeout", "touch", "tree", "true", "tty", "uname", "uptime", "wc", "which", "whoami", "xdg-user-dir", "yes"];
 /** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
+// Landlock's rights (host-exec's src/landlock.js A): --ro's (execute, read, list), every one (--rw), a file's.
+const LANDLOCK_RO = 13, LANDLOCK_ALL = 65535, LANDLOCK_FILE = 49159;
+
+/** The layers an agent reports for a shim (HostSpawn's landlock), as a host process's: no launcher (the agent applies them). */
+export function agentLandlock(layers: LandlockLayerMsg[] | undefined): LandlockLayer[] {
+  return (layers ?? []).map((l) => ({ rules: l.rules.map((x) => ({ ...x, rights: (x.rw ? LANDLOCK_ALL : LANDLOCK_RO) & (x.dir ? LANDLOCK_ALL : LANDLOCK_FILE) })), launcher: "" }));
+}
+
 /** A thread's start of a confined process (its Entry's landlock): the same layers, no line of the launcher's. */
 function landlockOf(e: { landlock?: LandlockLayer[] } | undefined): { landlock?: LandlockLayer[] } {
   return e?.landlock?.length ? { landlock: e.landlock } : {};
@@ -1071,7 +1079,7 @@ export class HostExecController implements HostExecSide {
     const s = this.#sessions!;
     const roots = trees.flatMap((t) => this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath));
     const sorted = [...new Set(roots)].sort();
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", "node --inspect", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", "node --inspect", STDIO_RUNNER, LANDLOCK_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   async addTree(tree: HostTree | HostTree[] | DeferredHostTree, options: AddTreeOptions = {}): Promise<void> {
@@ -3249,16 +3257,20 @@ export class HostExecController implements HostExecSide {
   #guestChild(spec: ChildSpec, port: MessagePort): void {
     let p: BackendProcess;
     try {
-      // A confined process's child: the guest's launcher with each layer's rules (the guest kernel's Landlock), outermost
-      // first; its node the guest's (WEBPOD_NODE=guest: the shim's host process would not be confined).
+      // A confined process's child: under each layer's rules (the guest kernel's Landlock), which an agent with
+      // `landlock` applies itself (its node's host process has them too); else the guest's launcher with them,
+      // outermost first, its node the guest's (WEBPOD_NODE=guest: the shim's host process would not be confined).
       let command = spec.file, args = spec.argv.slice(1), env = spec.env;
       const layers = this.#layersOf(spec);
-      for (const l of [...layers].reverse()) {
-        args = [...l.rules.flatMap((x) => [x.rw ? "--rw" : "--ro", x.path]), "--", command, ...args];
-        command = l.launcher;
+      const applied = layers.length > 0 && this.#backend.landlock === true;
+      if (!applied) {
+        for (const l of [...layers].reverse()) {
+          args = [...l.rules.flatMap((x) => [x.rw ? "--rw" : "--ro", x.path]), "--", command, ...args];
+          command = l.launcher;
+        }
+        if (layers.length) env = { ...env, WEBPOD_NODE: "guest" };
       }
-      if (layers.length) env = { ...env, WEBPOD_NODE: "guest" };
-      const req = { command, args, cwd: spec.cwd, env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) };
+      const req = { command, args, cwd: spec.cwd, env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}), ...(applied ? { landlock: layers.map((l) => ({ rules: l.rules.map(({ path, rw, dir }) => ({ path, rw, dir })) })) } : {}) };
       // A host-only pod's terminal (node-pty's) is a host one: its program a host process on a terminal of the page's,
       // with the pid its owner was given (its table entry, /proc's, the process group and session it leads).
       if (spec.pty && this._noGuest()) {

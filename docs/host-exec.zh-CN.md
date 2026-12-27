@@ -485,9 +485,9 @@ wpm 在 pod 中运行：它的请求是宿主进程的请求（经过 net Worker
 
 - `landlock-run --probe` 立即回答 `landlock: partially enforced (older ABI)`，退出码 0：这是客户机内核所具备的（Landlock ABI 3，Linux 6.6）。用法错误、或授权的路径不存在时，与启动器一样以 125 退出，并在 stderr 输出一行 `landlock-run: `。
 - 它的命令在没有它时会运行的地方运行，多一层规则。受其约束的宿主进程（node、wasm 程序、宿主上的 `sh -c`）及其子进程、线程，对每次文件系统访问按每一层检查，与 Landlock 一致：路径的权限是该路径及其上级目录上规则的权限（`--ro`：读、列目录、执行；`--rw`：全部；对文件的授权只有文件的权限，如 `--rw /dev/null`），路径按访问时的解析结果计算（跟随符号链接）；创建或删除条目是其所在目录的权限；拒绝即 `EACCES`。已打开的文件（stdio、继承的 fd）保留其访问权，`stat`、`chmod`、`chown`、`utimes` 不受限制，与 Landlock 相同。每次运行在 stderr 输出启动器的 `landlock-run: partial enforcement (older Landlock ABI)`。
-- 在客户机中运行的命令、或受约束宿主进程的客户机子进程，在客户机中由启动器本身带着每一层的规则运行：由客户机内核的 Landlock 约束（`engines/qemu-wasm/README.md`，“Landlock”）；没有 Landlock 的客户机（0.7.0 之前的引擎）上会以启动器的 125 失败。其环境带 `WEBPOD_NODE=guest`：否则 node shim 会把它的 `node` 作为不受约束的宿主进程启动。
+- 受约束宿主进程的客户机子进程在客户机中按每一层的规则运行，即客户机内核的 Landlock（`engines/qemu-wasm/README.md`，“Landlock”），由 agent 自己施加（`docs/design/agent-protocol.md`，“Landlock”）：它及其后代的 `node` 照常在宿主上运行，并受同样的层约束。没有 Landlock 的客户机（0.7.0 之前的引擎）上它会失败。在客户机中运行的命令、或较旧 agent 下的客户机子进程，在客户机中由启动器本身运行，环境带 `WEBPOD_NODE=guest`：否则 node shim 会把它的 `node` 作为不受约束的宿主进程启动。
 
-宿主侧的检查是宿主模式自身在进程文件系统调用中的检查：它让程序守在授权之内，但对蓄意绕过它的代码并不构成边界（执行源才是：见上文“安全”）。受启动器约束的客户机进程若清除 `WEBPOD_NODE` 再启动 `node`，得到的宿主进程不受约束（见“已知不足”）。
+宿主侧的检查是宿主模式自身在进程文件系统调用中的检查：它让程序守在授权之内，但对蓄意绕过它的代码并不构成边界（执行源才是：见上文“安全”）。由启动器本身（而非 agent）约束的客户机进程若清除 `WEBPOD_NODE` 再启动 `node`，得到的宿主进程不受约束（见“已知不足”）。
 
 ## 已知不足
 
@@ -521,7 +521,7 @@ wpm 在 pod 中运行：它的请求是宿主进程的请求（经过 net Worker
 - 比较函数不一致的排序按引擎自己的排序方式排列：gatsby 的 `reorderHeadComponents`（只有第一个是 `<meta>` 时返回 -1，否则返回 0）在 Firefox 中会把页面的 `<meta>` 标签留在其内联样式之后（Chromium 和 WebKit 会把它们移到最前面，与 node 相同）。
 - sharp 0.32 运行在 `@img/sharp-wasm32` 0.33.5 上，即 libvips 8.15（0.32 使用 8.14）：它输出的 PNG、WebP、AVIF 和 JPEG 与原生构建的字节不同（gatsby build 的图标、gatsby-plugin-image 的图像和占位图，以及嵌入它们的分块和页面；在原生环境中用 wasm 版 sharp 进行同样的构建，得到的文件与宿主模式的相同）。当包中没有当前平台的 `vendor/` 时，`sharp.versions` 只有 `vips` 和 `sharp`；`tint` 是亮度为 50、采用 0.32 的 Lab 色度的颜色。
 - SolidStart 2 的 `vite dev`：编辑之后，页面有时会显示旧模块，直到再次编辑或重新加载。这是 vite 模块运行器的竞争条件（上游问题）：完整重新加载到来时尚未完成的 SSR 请求会让运行器保留旧模块，当文件监视器延迟 8 到 12 毫秒时，原生 node 也会出现这种情况。在 WebKit 上，宿主进程的 `fs.watch` 及其 SSR 更慢，会让更多的编辑落入这个时间窗口。
-- `landlock-run`（见上文）：受启动器约束的客户机进程若在环境中没有 `WEBPOD_NODE=guest`（被它清除）时启动 `node`，会经 node shim 得到一个不受约束的宿主进程，因为客户机的 Landlock 不管 shim 的套接字。受约束进程下首次使用时获取的 wasm 替代品（esbuild-wasm、`@pnpm/wasm`）也在其规则下获取：没有对 `/workspace/.webpod/cache` 的授权时获取失败，程序在客户机中运行。
+- `landlock-run`（见上文）：由启动器本身约束的客户机进程（在客户机中运行的命令，或 agent 没有 `landlock` 时的任何此类进程）若在环境中没有 `WEBPOD_NODE=guest`（被它清除）时启动 `node`，会经 node shim 得到一个不受约束的宿主进程，因为客户机的 Landlock 不管 shim 的套接字；由 agent 约束的则不会（其 cgroup 给出它的层）。受约束进程下首次使用时获取的 wasm 替代品（esbuild-wasm、`@pnpm/wasm`）也在其规则下获取：没有对 `/workspace/.webpod/cache` 的授权时获取失败，程序在客户机中运行。
 
 ## 诊断
 
