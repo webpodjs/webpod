@@ -71,12 +71,27 @@ Object.assign(impls, {
       ? (input, base) => (base === undefined ? NativeURL.parse(input) : NativeURL.parse(input, base)) ?? undefined
       : (input, base) => { try { return base === undefined ? new NativeURL(input) : new NativeURL(input, base); } catch { return undefined; } };
     const setters = ["protocol", "host", "hostname", "port", "username", "password", "pathname", "search", "hash"];
+    // The last parses' results (a parse is a function of its input and base): node's module resolution parses the same
+    // specifiers against the same parents again and again (DeepSeek Harness's start: 43,000 parses and 5,300
+    // pathToFileURLs, 94 ms). key -> [href, components] or null (invalid); emptied at MEMO_MAX.
+    const memo = new Map(), MEMO_MAX = 4096;
+    const remember = (key, h) => {
+      if (memo.size >= MEMO_MAX) memo.clear();
+      memo.set(key, h === null ? null : [h, comps.slice(0, 9)]);
+      return h;
+    };
+    const recall = (hit) => { comps.set(hit[1]); return hit[0]; };
     return {
       urlComponents: comps,
       parse: (input, base, raiseException) => {
-        const u = tryURL(input, base);
-        if (!u) { if (raiseException) throw invalid(input, base); return undefined; }
-        return fill(u);
+        const key = base === undefined ? "\0" + input : input + "\0" + base, hit = memo.get(key);
+        if (hit === undefined) {
+          const u = tryURL(input, base);
+          if (u) return remember(key, fill(u));
+          remember(key, null);
+        } else if (hit !== null) return recall(hit);
+        if (raiseException) throw invalid(input, base);
+        return undefined;
       },
       canParse: (input, base) => tryURL(input, base) !== undefined,
       update: (href, action, value) => {
@@ -86,9 +101,11 @@ Object.assign(impls, {
         return fill(u);
       },
       pathToFileURL: (path, windows, hostname) => {
+        const key = "\x01" + (hostname ?? "") + "\0" + path, hit = memo.get(key);
+        if (hit) return recall(hit);
         const esc = path.replace(/%/g, "%25").replace(/\\/g, "%5C").replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/\t/g, "%09").replace(/\?/g, "%3F").replace(/#/g, "%23");
         const u = new NativeURL("file://" + (hostname ?? "") + (esc.startsWith("/") ? "" : "/") + esc);
-        return fill(u);
+        return remember(key, fill(u));
       },
       domainToASCII: (d) => { const u = tryURL("ws://" + d); return u ? u.hostname : ""; },
       domainToUnicode: (d) => { const u = tryURL("ws://" + d); return u ? toUnicode(u.hostname) : ""; },
