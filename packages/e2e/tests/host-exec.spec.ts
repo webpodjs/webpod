@@ -5,7 +5,7 @@ import { test, expect } from './fixtures';
 // cases (packages/host-exec/test/cases.js) through pod.spawn, the pool, cold starts, maxProcesses, routing.
 // Needs packages/host-exec/dist (npm run build -w @webpodjs/host-exec; skipped without it) and the SDK's dist.
 const built = existsSync(new URL('../../host-exec/dist/worker.js', import.meta.url));
-type Case = { name: string; code?: number; stdout?: string; stdoutOr?: string[]; stderr?: RegExp; shim?: unknown; fallback?: unknown; missingAssets?: string[]; notIn?: string[]; podCa?: boolean; loop?: boolean; trees?: unknown; guestPty?: boolean; ipcOut?: unknown[] };
+type Case = { name: string; code?: number; stdout?: string; stdoutOr?: string[]; stderr?: RegExp; shim?: unknown; fallback?: unknown; missingAssets?: string[]; notIn?: string[]; podCa?: boolean; loop?: boolean; trees?: unknown; guestPty?: boolean; ipcOut?: unknown[]; internals?: boolean };
 type Result = { name: string; code: number | null; signal: string | null; stdout: string; stderr: string; runner: string; ms: number; ipc?: unknown[] };
 
 test('hostExec runs node on the host through the SDK', async ({ page, browserName }) => {
@@ -21,9 +21,10 @@ test('hostExec runs node on the host through the SDK', async ({ page, browserNam
   const failures: string[] = [];
   // As the fixture: the guest shim's cases, the runtime fallbacks and the missing files are the harness's (host-exec's
   // run.mjs), and so are the harness's pod CA (podCa), a case's added trees (trees: a pod of their own there) and its
-  // stand-in for a guest's terminal (guestPty); the loops have a spec of their own (host-exec-loops.spec.ts); a case's
-  // notIn are browsers it does not hold in (run.mjs skips them too).
-  for (const c of cases.filter((x) => !x.shim && !x.fallback && !x.missingAssets && !x.podCa && !x.trees && !x.guestPty && !x.loop && !(x.notIn ?? []).includes(browserName))) {
+  // stand-in for a guest's terminal (guestPty), and a case with --expose-internals (internals: pod.spawn's routes run such
+  // a node in the guest); the loops have a spec of their own (host-exec-loops.spec.ts); a case's notIn are browsers it
+  // does not hold in (run.mjs skips them too).
+  for (const c of cases.filter((x) => !x.shim && !x.fallback && !x.missingAssets && !x.podCa && !x.trees && !x.guestPty && !x.internals && !x.loop && !(x.notIn ?? []).includes(browserName))) {
     const x = (r.results as Result[]).find((y) => y.name === c.name);
     if (!x) {
       failures.push(`${c.name}: no result`);

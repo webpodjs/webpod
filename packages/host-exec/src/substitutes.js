@@ -158,6 +158,14 @@ export const NAPI = [
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
+  // node-addon-require-builtin and node-addon-internal-loader (one Node-API addon each, which reach node's internal
+  // require by probing V8's and node's private state; DeepSeek Harness's loader and HMR read node's module loader through
+  // the first): node's internal require of host mode's lib, nothing to fetch (impl-napi.js requireBuiltinBinding). Their
+  // platform package's prebuild (<prefix>-<target>/prebuilt/<target>-napi-v9.node), its copy in node-addon-native-custom-
+  // loader's cache (<tmp>/node-addon-native-custom-loader-<uid>/native-cache/<prefix>-<target>/<version>/<target>/), and
+  // a source build in the entry package (build/<backend>/<abi>-<target>/require_builtin.node).
+  [/\/node-addon-require-builtin(?:-[^/]+\/prebuilt\/[^/]+|-[^/]+\/[^/]+\/[^/]+\/[^/]+|\/build\/(?:napi|nodeabi)\/[^/]+\/require_builtin)\.node$/, null, null, "require-builtin"],
+  [/\/node-addon-internal-loader(?:-[^/]+\/prebuilt\/[^/]+|-[^/]+\/[^/]+\/[^/]+\/[^/]+|\/build\/(?:napi|nodeabi)\/[^/]+\/require_builtin)\.node$/, null, null, "internal-loader"],
   // nx (napi-rs, no @nx/nx-wasm32-wasi): the wasm32-wasi build in nx's own package (dist/src/native/nx.wasi.cjs), which
   // nx's loader falls back to, as on StackBlitz, here with its registrations and std::process::id fixed (impl-napi.js
   // NX_WASI). The platform package's addon, or its copy in nx's native file cache (<version>-<hash>-nx.<target>.node).

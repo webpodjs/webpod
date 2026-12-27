@@ -669,9 +669,18 @@ async function boot(m) {
   // (a module body: a file's, or one of another scheme, data:)
   const esmNode = (u) => u.startsWith("webpod-esm:") || !u.startsWith("webpod-");
   const forget = (us) => { for (const u of us) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); } };
+  // Whether u has its blob: not when source.stale names blobs to forget (src/impl-esm.js: a module the program evicted
+  // from node's module cache, which the walk makes again from its file).
+  const has = (u, source) => {
+    if (!blobs.has(u)) return false;
+    const stale = source.stale?.(u);
+    if (!stale) return true;
+    forget(stale);
+    return false;
+  };
   // kept: the URLs of the blobs it makes.
   const blobOf = (root, source, kept = []) => {
-    if (blobs.has(root)) return blobs.get(root);
+    if (has(root, source)) return blobs.get(root);
     // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
     // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
     // before, "done": to one that has its blob), the order it was done in, its cycle.
@@ -687,9 +696,11 @@ async function boot(m) {
       v.text = source(u);
       deps = null;
       v.deps = [...new Set(mine)];
+      source.linked?.(u, v.deps);
       for (const d of v.deps) {
         let w = at.get(d);
-        if (blobs.has(d)) v.edges.push([d, "done"]);
+        if (!w && has(d, source)) v.edges.push([d, "done"]);
+        else if (blobs.has(d)) v.edges.push([d, "done"]);
         else if (!w) { visit(d); w = at.get(d); v.low = Math.min(v.low, w.low); v.edges.push([d, w.on ? "tree" : "done"]); }
         else if (w.on) { v.low = Math.min(v.low, w.index); v.edges.push([d, path.has(d) ? "back" : "cross"]); }
         else v.edges.push([d, "done"]);

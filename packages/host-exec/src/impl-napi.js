@@ -179,6 +179,7 @@ impls.process_methods = (ctx, b, ref) => {
     if (sub.reason) throw unavailable(filename, sub.reason);
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
+    if (sub.loader === "require-builtin" || sub.loader === "internal-loader") { module.exports = requireBuiltinBinding(ctx, sub.loader, filename); return; }
     if (sub.loader === "better-sqlite3") { module.exports = lazy("better-sqlite3").betterSqlite3Binding(ctx, sub.version); return; }
     if (sub.loader === "sqlite3") {
       // 6.x is 5.1.7 with newer dependencies (the same lib/ and src/).
@@ -540,6 +541,30 @@ function swcBinding(ctx, wasm) {
 // server's change events. @parcel/watcher-wasm is the wrapped API on an fs of its own, no binding. Events
 // are batched as the native backend's are (one call per batch, a path once: create then delete is nothing, delete
 // then create an update); a snapshot is the tree's files with their mtime and size.
+// node-addon-require-builtin's and node-addon-internal-loader's binding (substitutes.js NAPI): node's internal require,
+// which their addon finds in V8's and node's private state, is host mode's own (ctx.requireBuiltin). node-addon-internal-
+// loader allows the two loader modules only. Its errors are the addon's (their code its probe's status): a refused id
+// Unsupported/disallowed-target, an id node's require does not load Partial/require-builtin-only. getNativeBindingInfo
+// is what node-addon-native-custom-loader checks against the file it loaded: its backend (napi, or nodeabi for a
+// source build of that backend) and ABI tag.
+const INTERNAL_LOADER_IDS = ["internal/modules/cjs/loader", "internal/modules/esm/loader"];
+function requireBuiltinBinding(ctx, product, filename) {
+  const pkg = "node-addon-" + product, whitelist = product === "internal-loader";
+  const backend = /\/build\/nodeabi\/|-nodeabi-v\d+\.node$/.test(filename) ? "nodeabi" : "napi";
+  const abi = backend === "napi" ? "napi-v9" : "node-v" + ctx.process.versions.modules;
+  const allowed = (id) => !whitelist || INTERNAL_LOADER_IDS.includes(id);
+  const unsupported = (status, why) => Object.assign(new Error(pkg + " unsupported: " + status + " (" + why + ")"), { code: status });
+  return {
+    requireBuiltin(id) {
+      if (typeof id !== "string") throw new TypeError("moduleId must be a string");
+      if (!allowed(id)) throw unsupported("Unsupported/disallowed-target", "moduleId must be one of: " + INTERNAL_LOADER_IDS.join(", "));
+      try { return ctx.requireBuiltin(id); } catch { throw unsupported("Partial/require-builtin-only", "target internal module load failed"); }
+    },
+    isAllowedInternalId: (id) => typeof id === "string" && allowed(id),
+    getNativeBindingInfo: () => ({ mode: backend, product, backend, abi }),
+  };
+}
+
 function parcelWatcherBinding(ctx) {
   const fs = ctx.requireBuiltin("fs"), path = ctx.requireBuiltin("path");
   const BATCH_MS = 50;

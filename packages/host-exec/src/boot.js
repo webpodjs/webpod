@@ -405,9 +405,10 @@ function routeEsmLoader(ctx) {
   if (Module.register === nodeRegister) Module.register = L.register;
   if (!ctx.requireBuiltin("internal/modules/esm/utils").forceDefaultLoader() && ctx.requireBuiltin("internal/options").getOptionValue("--experimental-loader").length > 0) esm.customize();
   const get = L.getOrInitializeCascadedLoader;
+  // import's last argument: isEntryPoint (node 22: after the attributes; node 24: after the phase).
   L.getOrInitializeCascadedLoader = () => {
     const loader = get();
-    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
+    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL, attributes, ...rest) => esm.importModule(specifier, parentURL, undefined, rest.at(-1) === true), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
     return loader;
   };
 }
@@ -460,7 +461,7 @@ function evalModules(ctx, esm) {
       ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn").parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
       return { __webpodEval: true, source, url };
     },
-    executeModuleJob(url, wrap) { return esm.evalModule(wrap.source, url); },
+    executeModuleJob(url, wrap, isEntryPoint) { return esm.evalModule(wrap.source, url, isEntryPoint === true); },
   };
 }
 
