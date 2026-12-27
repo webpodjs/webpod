@@ -159,6 +159,10 @@ test("wsh: system information and file utilities (uname, id, stat, file, tree, t
     // timeout: 124 when it ends the command, the command's status otherwise, 125 for its own errors
     assert.equal(out("timeout 0.3 sleep 5; echo $?; timeout 5 sh -c 'exit 3'; echo $?; timeout 5 true; echo $?"), "124\n3\n0\n");
     assert.equal(run("timeout x true").status, 125);
+    // (a command it ended: no "Terminated" of the shell's)
+    assert.equal(run("timeout 0.2 sleep 5").stderr, "");
+    assert.equal(out("printf 'a b\\ncc d\\n' | column -t -s ''"), "a   b\ncc  d\n");
+    assert.match(out("ps -u " + process.getuid()), /^PID +USER +TIME +COMMAND\n/);
     assert.equal(run("timeout 1 /nonexistent").status, 127);
   } finally {
     rmSync(dir, { recursive: true, force: true });

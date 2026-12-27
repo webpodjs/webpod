@@ -2476,7 +2476,8 @@ function wshMain() {
       child = c;
       if (secs > 0) timers.push(setTimeout(() => { timedOut = true; fire(n, Object.keys(os.constants.signals).find((k) => os.constants.signals[k] === n) ?? String(n)); if (kill !== null) timers.push(setTimeout(() => fire(9, "KILL"), kill * 1000)); }, secs * 1000));
     };
-    const code = await external(sh, cmd, [], { started });
+    // (a command it ended: its status, no "Terminated" of the shell's; what the command started ends with it)
+    const code = await external(sh, cmd, [], { started, get quiet() { return timedOut; } });
     for (const t of timers) clearTimeout(t);
     if (code === 127 || code === 126) return code;
     return timedOut && !preserve ? (code === 128 + 9 ? 137 : 124) : code;
@@ -2504,6 +2505,12 @@ function wshMain() {
     const pick = /(?:^|\s)-p\s*([0-9,]+)/.exec(args) ?? /(?:^|\s)--pid[= ]([0-9,]+)/.exec(args);
     if (pick) { const want = pick[1].split(",").map(Number); list = list.filter((p) => want.includes(p.pid)); }
     const user = (uid) => userName(uid) ?? String(uid);
+    // (-u USER, -U USER, --user USER: that user's processes, in the default format)
+    const byUser = /(?:^|\s)(?:-[uU]|--user[= ])\s*([^\s-][^\s]*)/.exec(args);
+    if (byUser) {
+      const want = byUser[1].split(",");
+      list = list.filter((p) => want.includes(user(p.uid)) || want.includes(String(p.uid)));
+    }
     const o = /(?:^|\s)-o\s*(\S+)/.exec(args) ?? /(?:^|\s)--format[= ](\S+)/.exec(args);
     let out;
     if (o) {
@@ -2513,7 +2520,7 @@ function wshMain() {
       const width = cols.map((_, k) => Math.max(heads[k].length, ...rows.map((r) => r[k].length)));
       const line = (r) => r.map((x, k) => (k === r.length - 1 ? x : x.padEnd(width[k]))).join(" ").trimEnd();
       out = (heads.every((h) => h === "") ? "" : line(heads) + "\n") + rows.map((r) => line(r) + "\n").join("");
-    } else if (/(?:^|\s)-?[a-z]*u[a-z]*(?:\s|$)/.test(args) && !/(?:^|\s)-[a-zA-Z]*[ef]/.test(args)) {
+    } else if (!byUser && /(?:^|\s)-?[a-z]*u[a-z]*(?:\s|$)/.test(args) && !/(?:^|\s)-[a-zA-Z]*[ef]/.test(args)) {
       out = "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n" + list.map((p) => user(p.uid).padEnd(10) + String(p.pid).padStart(5) + "  0.0  0.0 " + String(p.vsz).padStart(6) + " " + String(p.rss).padStart(5) + " ?        " + p.state.padEnd(4) + " 00:00 " + cpuTime(p.ticks).padStart(6) + " " + p.args + "\n").join("");
     } else if (/(?:^|\s)-[a-zA-Z]*[eAf]/.test(args)) {
       out = "UID          PID    PPID  C STIME TTY          TIME CMD\n" + list.map((p) => user(p.uid).padEnd(8) + String(p.pid).padStart(8) + String(p.ppid).padStart(8) + "  0 00:00 ?        " + ("00:" + cpuTime(p.ticks)).padStart(8) + " " + (/f/.test(args) ? p.args : p.comm) + "\n").join("");
@@ -2758,7 +2765,7 @@ function wshMain() {
     const lines = texts.join("").split("\n").filter((l) => l.trim() !== "");
     const len = (x) => [...x].length;
     if (table) {
-      const split = (l) => (sepIn === null ? l.trim().split(/\s+/) : l.split(new RegExp("[" + sepIn.replace(/[\]\\^-]/g, "\\$&") + "]+")));
+      const split = (l) => (!sepIn ? l.trim().split(/\s+/) : l.split(new RegExp("[" + sepIn.replace(/[\]\\^-]/g, "\\$&") + "]+")));
       const rows = lines.map(split), width = [];
       for (const r of rows) r.forEach((c, k) => (width[k] = Math.max(width[k] ?? 0, len(c))));
       await say(sh, rows.map((r) => r.map((c, k) => (k === r.length - 1 ? c : c + " ".repeat(width[k] - len(c)))).join(sepOut)).join("\n") + (rows.length ? "\n" : ""));
