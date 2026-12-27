@@ -182,7 +182,13 @@ Object.assign(impls, {
       const to = ctx.redirect?.(specifier, parentURL?.startsWith("file:") ? fileURLToPath(parentURL) : ctx.host.cwd + "/");
       if (to) { specifier = to.specifier; parentURL = pathToFileURL(to.parent).href; }
       if (!hooked()) {
-        const url = req("internal/modules/esm/resolve").defaultResolve(specifier, { parentURL }).url;
+        // A program that replaced the cascaded loader's resolveSync (DeepSeek Harness's profile resolution routes its
+        // plugins' packages so) resolves every module through it, as node's loader does through its own resolve: node 22's
+        // resolveSync(specifier, parentURL, attributes), or node 24's resolveSync(parentURL, { specifier, attributes }) (its
+        // loader has getOrCreateModuleJob).
+        const loader = cascaded(), a = attributes ?? { __proto__: null };
+        const url = !Object.hasOwn(loader, "resolveSync") ? req("internal/modules/esm/resolve").defaultResolve(specifier, { parentURL }).url
+          : (typeof loader.getOrCreateModuleJob === "function" ? loader.resolveSync(parentURL, { specifier, attributes: a }) : loader.resolveSync(specifier, parentURL, a)).url;
         const by = url.startsWith("file:") && url.includes("/node_modules/") ? ctx.redirectPath?.(fileURLToPath(url)) : null;
         return by ? req("internal/modules/esm/resolve").defaultResolve(by.specifier, { parentURL: pathToFileURL(by.parent).href }).url : url;
       }
@@ -316,8 +322,12 @@ Object.assign(impls, {
     const kRequiredModuleSymbol = lazy(() => req("internal/modules/cjs/loader").kRequiredModuleSymbol);
     /** url -> record of a module require() loaded (or one of its graph): { kind: "esm" | "cjs" | "builtin" | "native", ... } */
     const sync = new Map();
-    /** url -> the namespace of a native module once evaluated; nativeStarted: those whose evaluation began. */
+    /** url -> the namespace of a native module once evaluated; nativeStarted: those whose evaluation began (starts: how
+     * many evaluations began, one per module instance). */
     const native = new Map(), nativeStarted = new Set();
+    let starts = 0;
+    /** The URLs of the process's entry point (import.meta.main): an import()'s, an eval's, a require()'s of an ES module. */
+    const mains = new Set();
     // rewrite fingerprint: begin
     const nameOf = (n) => (n.type === "Identifier" ? n.name : n.value);
     // An import or export declaration's with { ... } as an object (undefined without).
@@ -705,7 +715,7 @@ Object.assign(impls, {
         Object.defineProperty(scope, local, { get, set() { throw new TypeError("Assignment to constant variable."); }, enumerable: true });
       }
       const filename = urlToFilename(m.url);
-      const meta = Object.assign(Object.create(null), m.url.startsWith("file:") ? { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename } : {}, { resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
+      const meta = Object.assign(Object.create(null), m.url.startsWith("file:") ? { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename } : {}, { main: mains.has(m.url), resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
       // Instrumented: positions of what runs -> the instrumented module's (its edits here) -> the file's.
       let map;
       if (m.covered) {
@@ -760,6 +770,7 @@ Object.assign(impls, {
     // The cascaded loader's importSyncForRequire (internal/modules/esm/loader.js), for loadESMFromCJS.
     const importSyncForRequire = (mod, filename, source, isMain, parent) => {
       const url = pathToFileURL(filename).href, parentFilename = urlToFilename(parent?.filename);
+      if (isMain) mains.add(url);
       const { kEvaluating, kEvaluated } = MW();
       let m = sync.get(url) ?? nativeRecord(url, parentFilename);
       if (m) {
@@ -1043,7 +1054,7 @@ Object.assign(impls, {
       if (out.includes("import.meta")) {
         // (filename and dirname: a file's only, as node's initializeImportMeta)
         const filename = url.startsWith("file:") ? fileURLToPath(url) : null;
-        pre += "import.meta.url=" + JSON.stringify(url) + ";" + (filename ? "import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";" : "") + "import.meta.resolve=(s,p)=>__wp_resolve(s,p," + JSON.stringify(url) + ");";
+        pre += "import.meta.url=" + JSON.stringify(url) + ";" + (filename ? "import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";" : "") + "import.meta.main=__wp_esm_main(" + JSON.stringify(url) + ");import.meta.resolve=(s,p)=>__wp_resolve(s,p," + JSON.stringify(url) + ");";
       }
       const bang = out.startsWith("#!");
       if (cov) {
@@ -1236,6 +1247,74 @@ Object.assign(impls, {
       return rewriteCache.rewritten(url);
     };
     source.cycle = sccStubs;
+    source.linked = (url, deps) => moduleCache.linked(url, deps);
+    source.stale = (url) => moduleCache.stale(url);
+
+    // ---- node's module cache: the cascaded loader's loadCache has a job for each native module the realm evaluates,
+    // under its URL, as node's has its ModuleJob: { url, module: { getStatus(), getNamespace() }, linked } (a promise of
+    // the jobs of what it imports: the modules', a stand-in { url, linked } for a builtin's, a CommonJS module's, a
+    // module require() loaded), status kEvaluating from its body's start, kEvaluated once it ran, kErrored once an import
+    // of its graph failed while it was evaluating. Programs that replace modules read it and evict from it with
+    // Map.prototype (DeepSeek Harness's HMR, cordis's): an evicted module, once its job is not in the cache, is made again
+    // from its file by the next walk that reaches it (source.stale: its blobs forgotten, its records here dropped), so an
+    // import() evaluates it again and the modules that import it and stayed in the cache keep its old instance, as in
+    // node. Not in it: CommonJS and JSON modules an import loads, modules of a cycle require()'s linker runs (sccStubs).
+    const moduleCache = (() => {
+      const { kEvaluating, kEvaluated, kErrored } = MW();
+      /** URL -> its job; a module body's URL -> the URLs of what it imports (the walk's, worker.js blobOf). */
+      const jobs = new Map(), imports = new Map();
+      const type = lazy(() => req("internal/modules/esm/assert").kImplicitTypeAttribute);
+      const loadCache = () => (hooksThread() ? undefined : cascaded().loadCache);
+      const get = Map.prototype.get, set = Map.prototype.set;
+      const cached = (url, job) => { const c = loadCache(); return !c || get.call(c, url)?.[type()] === job; };
+      // What a walk's URL is in the cache: webpod-esm:, webpod-required: and webpod-cjs: name a file's module, webpod-
+      // builtin: node's; null for a JSON module's value (webpod-json:).
+      const keyOf = (u) => {
+        const m = /^webpod-(esm|required|cjs|builtin|json):(.*)$/s.exec(u);
+        return !m ? u : m[1] === "builtin" ? "node:" + m[2] : m[1] === "json" ? null : m[2];
+      };
+      const jobOf = (u) => { const url = keyOf(u); return url === null ? null : jobs.get(url) ?? { url, linked: Promise.resolve([]) }; };
+      const linkedOf = (url) => Promise.resolve((imports.get(url) ?? []).map(jobOf).filter((j) => j));
+      return {
+        linked: (url, deps) => { if (!url.startsWith("webpod-")) imports.set(url, deps); },
+        started: (url, seq) => {
+          const job = { url, seq, status: kEvaluating, namespace: undefined };
+          job.module = {
+            url,
+            getStatus: () => job.status,
+            getNamespace: () => {
+              if (job.status !== kEvaluated) throw new ReferenceError("the namespace of " + url + " is not available: the module did not finish evaluating");
+              return job.namespace;
+            },
+          };
+          Object.defineProperty(job, "linked", { get: () => linkedOf(url), enumerable: true });
+          jobs.set(url, job);
+          const c = loadCache();
+          if (!c) return;
+          const types = get.call(c, url) ?? { __proto__: null };
+          types[type()] = job;
+          set.call(c, url, types);
+        },
+        done: (url, ns) => { const job = jobs.get(url); if (job) { job.namespace = ns; job.status = kEvaluated; } },
+        // An import's graph failed: the modules that began evaluating since seq and did not finish (another import's under
+        // way too, which its own failure would mark).
+        failed: (seq) => { for (const job of jobs.values()) if (job.seq > seq && job.status === kEvaluating) job.status = kErrored; },
+        stale: (u) => {
+          const url = keyOf(u), job = url !== null && jobs.get(url);
+          if (!job || cached(url, job)) return null;
+          jobs.delete(url);
+          imports.delete(url);
+          native.delete(url);
+          nativeStarted.delete(url);
+          nativeRecords.delete(url);
+          syntaxes.delete(url);
+          strippedText.delete(url);
+          loaded.delete(url);
+          if (sync.get(url)?.kind === "esm") sync.delete(url);
+          return ["webpod-esm:" + url, url, "webpod-required:" + url];
+        },
+      };
+    })();
 
     // The realm's import of url's graph, its modules' sources made at once (worker.js blobOf): what that throws (a cycle)
     // is thrown at once, in the caller's frame (AsyncLocalStorage: importCycle evaluates the graph in it). A SyntaxError of
@@ -1243,7 +1322,7 @@ Object.assign(impls, {
     // would, as it did when it parsed them all (the other engines' messages are their own); none fails: the engine's error.
     const importGraph = (url) => {
       let p, mine, sccs;
-      const started = nativeStarted.size, prior = [importFrame, framed], urls = [];
+      const started = starts, prior = [importFrame, framed], urls = [];
       importFrame = ctx.acf?.enabled ? ctx.acf.current() : NO_FRAME;
       framed = urls;
       // A link error (a SyntaxError, an export not found) evaluated none of its modules, the engine links them again for
@@ -1252,7 +1331,7 @@ Object.assign(impls, {
       //.
       const walk = ++walks;
       const unran = () => {
-        if (nativeStarted.size !== started || sccs.some((scc) => scc.started) || [...importing].some((w) => w > walk)) return false;
+        if (starts !== started || sccs.some((scc) => scc.started) || [...importing].some((w) => w > walk)) return false;
         for (const scc of sccs) for (const u of scc.members) sync.delete(u);
         return true;
       };
@@ -1270,7 +1349,8 @@ Object.assign(impls, {
       // modules' error is that one. (The frames of its modules that did not start: none.)
       p = p.then((ns) => { importing.delete(walk); return ns; }, (e) => {
         importing.delete(walk);
-        if (nativeStarted.size > started) for (const scc of sccs) if (!scc.started) sccFailed(scc, e);
+        if (starts > started) for (const scc of sccs) if (!scc.started) sccFailed(scc, e);
+        moduleCache.failed(started);
         for (const u of urls) esmFrames.delete(u);
         throw e;
       });
@@ -1318,16 +1398,20 @@ Object.assign(impls, {
       return undefined;
     };
     g.__wp_scc_ns = (url) => namespaceOf(sync.get(url));
-    g.__wp_esm_started = (url) => { nativeStarted.add(url); enterFrame(url); };
+    g.__wp_esm_started = (url) => { nativeStarted.add(url); starts++; moduleCache.started(url, starts); enterFrame(url); };
     g.__wp_esm_frame = enterFrame;
-    g.__wp_esm_done = (url, ns) => { native.set(url.slice(11), ns); };
-    g.__wp_import = async (specifier, parent, options) => {
+    g.__wp_esm_done = (url, ns) => { native.set(url.slice(11), ns); moduleCache.done(url.slice(11), ns); };
+    g.__wp_esm_main = (url) => mains.has(url);
+    // main: the process's entry point (the cascaded loader's import with isEntryPoint, boot.js routeEsmLoader), whose
+    // import.meta.main is true.
+    g.__wp_import = async (specifier, parent, options, main = false) => {
       ctx.loop.ref();
       try {
         // Only with: V8 ignores assert (removed with import assertions, node 22).
         const attributes = options?.with;
         if (registered()) await loadAhead(String(specifier), toParentURL(parent), attributes, new Set());
         const url = canonical(resolve(String(specifier), toParentURL(parent), attributes), attributes);
+        if (main && url.startsWith("webpod-esm:")) mains.add(url.slice(11));
         // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
         if (url.startsWith("webpod-required:")) return g.__wp_required(url.slice(16));
         let ns;
@@ -1343,8 +1427,9 @@ Object.assign(impls, {
 
     // The cascaded loader's eval(source, url) (evalModuleEntryPoint: --input-type=module -e / --eval of module syntax):
     // that source as the module at url, imported as any other.
-    const evalModule = async (text, url) => {
+    const evalModule = async (text, url, isEntryPoint = false) => {
       evals.set(url, String(text));
+      if (isEntryPoint) mains.add(url);
       ctx.loop.ref();
       try {
         if (registered()) {

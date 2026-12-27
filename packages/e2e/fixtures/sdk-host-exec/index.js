@@ -107,8 +107,9 @@ const loops = new URLSearchParams(location.search).get("loops") === "1";
 // controller reads the pod's from the guest: packages/sdk's tests); a case's trees (addTree's) want a pod of their own,
 // as the harness gives them (pod.hostExec.addTree has its own: packages/sdk's tests, tests/exec-origin.spec.ts); a
 // guest's terminal (guestPty: node-pty's) is the harness's stand-in, which the memory backend has not (a real one's:
-// tests/host-pty.spec.ts).
-const sdkCases = cases.filter((c) => !c.shim && !c.fallback && !c.missingAssets && !c.podCa && !c.trees && !c.guestPty && !!c.loop === loops);
+// tests/host-pty.spec.ts). A case with --expose-internals (internals) is the harness's too: pod.spawn's routes run such a
+// node in the guest.
+const sdkCases = cases.filter((c) => !c.shim && !c.fallback && !c.missingAssets && !c.podCa && !c.trees && !c.guestPty && !c.internals && !!c.loop === loops);
 const list = (only ? sdkCases.filter((c) => only.includes(c.name)) : sdkCases);
 
 async function main() {
