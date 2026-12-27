@@ -270,7 +270,11 @@ export interface DeferredHostTree {
   entries: [path: string, mode: number, offset: number, size: number, target?: string][];
   /** Its parts: consecutive ranges of the tree from 0 to size, each cut at entries. */
   parts: { offset: number; size: number }[];
-  /** A part's bytes (the tree's, from its offset): asked for once, when a process waits for it or to fill the tree. */
+  /**
+   * A part's bytes (the tree's, from its offset): asked for when a process waits for it or to fill the tree, and
+   * again when a process reads a file of a part whose load failed (a second after it failed at the soonest). Its
+   * entries' headers and links' targets must be the ones entries says; a load that takes longer than a minute fails.
+   */
   load(part: number): Promise<ArrayBuffer | Uint8Array>;
 }
 
@@ -295,8 +299,8 @@ export interface PodHostExec {
    * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there). Several
    * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change. A
    * DeferredHostTree: added at once, its entries, and its data as its parts come (AddTreeOptions.fill); a process
-   * that reads a file whose part is not in yet waits for it (EIO if its load failed). The guest gets it once all its
-   * parts are in.
+   * that reads a file whose part is not in yet waits for it (EIO if its load failed, and that read asks for it again).
+   * The guest gets it once all its parts are in.
    */
   addTree(tree: HostTree | HostTree[] | DeferredHostTree, options?: AddTreeOptions): Promise<void>;
   /**
@@ -723,6 +727,8 @@ export class HostExecController implements HostExecSide {
   /** The deferred trees (addTree's DeferredHostTree), by their buffer, and by the id their Workers ask with. */
   readonly #deferred = new Map<SharedArrayBuffer, Deferred>();
   readonly #deferredById = new Map<number, Deferred>();
+  /** The last deferred tree's id (never one again: a Worker of a tree from before a reset may still ask with it). */
+  #deferredIds = 0;
   #treesToGuestDone: Promise<void> = Promise.resolve();
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
@@ -1067,7 +1073,7 @@ export class HostExecController implements HostExecSide {
     if (roots !== undefined && (!Array.isArray(roots) || roots.some((r) => typeof r !== "string" || !r.startsWith("/")))) throw new WebPodError("EINVAL", "addTree: roots are absolute paths");
     if (isDeferredTree(tree)) {
       if (options.fill !== undefined && options.fill !== "background" && options.fill !== "demand") throw new WebPodError("EINVAL", 'addTree: fill is "background" or "demand"');
-      const d = deferredTree(tree, this.#deferredById.size + 1, options.fill ?? "background");
+      const d = deferredTree(tree, ++this.#deferredIds, options.fill ?? "background");
       await this.#loadTrees().catch(() => {});
       this.#deferred.set(d.buf, d);
       this.#deferredById.set(d.id, d);
@@ -1349,6 +1355,14 @@ export class HostExecController implements HostExecSide {
     this.#baseTrees = undefined;
     this.#baseLoaded = null;
     this.#added.length = 0;
+    // (a deferred tree's parts not in: failed, for the readers that wait for them in Workers that outlive the pod)
+    for (const d of this.#deferred.values()) {
+      for (let i = 0; i < d.parts.length; i++) {
+        if (Atomics.load(d.state, i) === PART_IN) continue;
+        Atomics.store(d.state, i, PART_FAILED);
+        Atomics.notify(d.state, i);
+      }
+    }
     this.#deferred.clear();
     this.#deferredById.clear();
     this.#treesInGuest.clear();
@@ -2143,34 +2157,56 @@ export class HostExecController implements HostExecSide {
     }
   }
 
-  /** A process waits for a part of a deferred tree (tree-want). */
+  /**
+   * A process waits for a part of a deferred tree (tree-want): loaded if it is not in, or again if its load failed (a
+   * second after that at the soonest: a read of it fails meanwhile).
+   */
   #want(id: number, part: number): void {
     const d = this.#deferredById.get(id);
-    if (d && Number.isInteger(part) && part >= 0 && part < d.parts.length && Atomics.load(d.state, part) === PART_NOT_IN) this.#loadPart(d, part);
+    if (!d || this.#disposed || !Number.isInteger(part) || part < 0 || part >= d.parts.length) return;
+    const state = Atomics.load(d.state, part);
+    if (state === PART_NOT_IN || (state === PART_FAILED && performance.now() - (d.failedAt.get(part) ?? 0) >= DEFERRED_RETRY_MS)) this.#loadPart(d, part);
   }
 
   #loadPart(d: Deferred, i: number): void {
     if (d.loading.has(i)) return;
     d.loading.add(i);
+    // (a part tried again: its readers from now on wait for it)
+    Atomics.store(d.state, i, PART_NOT_IN);
     const part = d.parts[i]!;
     const settle = (state: number) => {
+      if (this.#disposed) return;
       Atomics.store(d.state, i, state);
       Atomics.notify(d.state, i);
     };
-    void (async () => d.load(i))()
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer in ${DEFERRED_LOAD_TIMEOUT_MS / 1000} s`)), DEFERRED_LOAD_TIMEOUT_MS);
+    });
+    void Promise.race([(async () => d.load(i))(), late])
       .then((bytes) => {
+        if (this.#disposed) return;
         const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
         if (u8.byteLength !== part.size) throw new Error(`${u8.byteLength} bytes, not ${part.size}`);
-        new Uint8Array(d.buf, part.offset, part.size).set(u8);
+        // (its entries' headers and links' targets are in the buffer already, and Workers have read them)
+        const into = new Uint8Array(d.buf, part.offset, part.size);
+        const bad = fixedMismatch(d.fixed, part.offset, part.size, into, u8);
+        if (bad !== null) throw new Error(`its bytes at ${bad} are not the tree's entries' (a part of another tree?)`);
+        into.set(u8);
+        d.failedAt.delete(i);
         settle(PART_IN);
       })
       .catch((e) => {
-        this.#log("warn", `host-exec: a deferred tree's part ${i} could not be loaded (${(e as Error)?.message ?? String(e)}): reads of its files fail with EIO`);
+        if (this.#disposed) return;
+        this.#log("warn", `host-exec: a deferred tree's part ${i} could not be loaded (${(e as Error)?.message ?? String(e)}): reads of its files fail with EIO, and ask for it again; the guest gets the tree once all its parts are in`);
+        d.failedAt.set(i, performance.now());
         settle(PART_FAILED);
       })
       .finally(() => {
+        clearTimeout(timer);
         d.loading.delete(i);
-        if (!d.complete && d.parts.every((_, k) => Atomics.load(d.state, k) !== PART_NOT_IN)) {
+        if (this.#disposed) return;
+        if (!d.complete && d.parts.every((_, k) => Atomics.load(d.state, k) === PART_IN)) {
           d.complete = true;
           d.resolveDone();
         }
@@ -3814,6 +3850,8 @@ function toShared(bytes: Uint8Array): SharedArrayBuffer {
 const PART_NOT_IN = 0, PART_IN = 1, PART_FAILED = 2;
 /** How many parts of a deferred tree load at once to fill it (one a process waits for always starts). */
 const DEFERRED_LOADS = 2;
+/** A deferred tree's part's load that takes longer fails; one that failed is tried again this long after at the soonest. */
+const DEFERRED_LOAD_TIMEOUT_MS = 60_000, DEFERRED_RETRY_MS = 1000;
 
 interface Deferred {
   id: number;
@@ -3828,6 +3866,11 @@ interface Deferred {
   /** The next part the background fill loads, and those loading. */
   next: number;
   loading: Set<number>;
+  /** When each part whose load failed failed (performance.now()). */
+  failedAt: Map<number, number>;
+  /** The ranges of the buffer written from the start (entries' headers, links' targets): [start, end) pairs, in order. */
+  fixed: number[];
+  /** Every part is in. */
   complete: boolean;
   done: Promise<void>;
   resolveDone: () => void;
@@ -3855,6 +3898,7 @@ function deferredTree(t: DeferredHostTree, id: number, fill: "background" | "dem
   if (at !== t.size) bad("parts end at its size");
   const buf = new SharedArrayBuffer(t.size), dv = new DataView(buf), u8 = new Uint8Array(buf);
   const te = new TextEncoder();
+  const fixed: number[] = [];
   let o = 0;
   for (const e of t.entries) {
     const [path, mode, offset, size, target] = e ?? [];
@@ -3865,11 +3909,15 @@ function deferredTree(t: DeferredHostTree, id: number, fill: "background" | "dem
     u8.set(p, o + 4);
     dv.setUint32(o + 4 + p.length, mode >>> 0, true);
     dv.setUint32(o + 8 + p.length, size, true);
-    if ((mode & 0o170000) === 0o120000) {
+    const link = (mode & 0o170000) === 0o120000;
+    if (link) {
       const l = te.encode(typeof target === "string" ? target : bad(`links have their target (${path})`));
       if (l.length !== size) bad(`links' targets are their data (${path})`);
       u8.set(l, offset);
     }
+    const end = link ? offset + size : offset;
+    if (fixed.length && fixed[fixed.length - 1] === o) fixed[fixed.length - 1] = end;
+    else fixed.push(o, end);
     o = offset + size;
   }
   if (o !== t.size) bad("entries end at its size");
@@ -3877,7 +3925,26 @@ function deferredTree(t: DeferredHostTree, id: number, fill: "background" | "dem
   new Float64Array(offsets).set(t.parts.map((p) => p.offset));
   let resolveDone!: () => void;
   const done = new Promise<void>((r) => (resolveDone = r));
-  return { id, buf, state: new Int32Array(new SharedArrayBuffer(t.parts.length * 4)), offsets, parts: t.parts.map((p) => ({ offset: p.offset, size: p.size })), load: (i) => t.load(i), fill, next: 0, loading: new Set(), complete: false, done, resolveDone };
+  return { id, buf, state: new Int32Array(new SharedArrayBuffer(t.parts.length * 4)), offsets, parts: t.parts.map((p) => ({ offset: p.offset, size: p.size })), load: (i) => t.load(i), fill, next: 0, loading: new Set(), failedAt: new Map(), fixed, complete: false, done, resolveDone };
+}
+
+/**
+ * Where a deferred tree's part's loaded bytes (loaded, at offset) differ from what its buffer has (into) in the ranges
+ * written from the start (fixed): that offset, or null.
+ */
+function fixedMismatch(fixed: number[], offset: number, size: number, into: Uint8Array, loaded: Uint8Array): number | null {
+  // (the first range that ends after offset)
+  let lo = 0, hi = fixed.length / 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (fixed[mid * 2 + 1]! <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let k = lo * 2; k < fixed.length && fixed[k]! < offset + size; k += 2) {
+    const a = Math.max(fixed[k]!, offset) - offset, b = Math.min(fixed[k + 1]!, offset + size) - offset;
+    for (let j = a; j < b; j++) if (into[j] !== loaded[j]) return offset + j;
+  }
+  return null;
 }
 
 /**

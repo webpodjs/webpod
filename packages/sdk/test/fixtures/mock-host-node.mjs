@@ -219,10 +219,11 @@ async function run(m) {
     else if (op === "rootFiles") out(1, JSON.stringify({ files: (m.rootFiles ?? []).map((f) => [f.path, f.mode.toString(8), new TextDecoder().decode(f.data.slice()), f.data.buffer instanceof SharedArrayBuffer]), SSL_CERT_FILE: m.env.SSL_CERT_FILE ?? null, SSL_CERT_DIR: m.env.SSL_CERT_DIR ?? null, CURL_CA_BUNDLE: m.env.CURL_CA_BUNDLE ?? null }) + "\n");
     else if (op === "libChunks") out(1, JSON.stringify({ boot: Object.keys(boot.libChunks ?? {}), start: Object.keys(m.libChunks ?? {}), shared: [...Object.values(boot.libChunks ?? {}), ...Object.values(m.libChunks ?? {})].every((b) => b instanceof SharedArrayBuffer), lib: boot.sources ? indexedLib(boot.sources) : null }) + "\n");
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: [...Object.keys(boot.wasmModules ?? {}), ...Object.keys(m.wasmModules ?? {})], startWasm: Object.keys(m.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree, trees: [boot.tree, ...(boot.trees ?? []), ...(m.trees ?? [])].filter(Boolean).map((t) => (t.buf ? ["deferred", t.id, new Uint8Array(t.buf)[0]] : [t instanceof SharedArrayBuffer, new Uint8Array(t)[0]])), bootTrees: boot.trees?.length ?? 0, startTrees: m.trees?.length ?? 0 }) + "\n");
-    // A read of the last deferred tree's part x[0], as ro-tree.js's: it asks for it (tree-want) and waits; its state and its first bytes.
+    // A read of the last deferred tree's part x[0], as ro-tree.js's: it asks for it (tree-want: one that failed too) and
+    // waits while it is not in; its state and its first bytes.
     else if (op === "treeRead") {
       const d = [boot.tree, ...(boot.trees ?? []), ...(m.trees ?? [])].filter((t) => t?.buf).at(-1), st = new Int32Array(d.state), at = new Float64Array(d.offsets)[x[0]];
-      if (Atomics.load(st, x[0]) === 0) parentPort.postMessage({ type: "tree-want", id: d.id, part: x[0] });
+      if (Atomics.load(st, x[0]) !== 1) parentPort.postMessage({ type: "tree-want", id: d.id, part: x[0] });
       while (Atomics.load(st, x[0]) === 0) Atomics.wait(st, x[0], 0, 1000);
       out(1, JSON.stringify({ state: Atomics.load(st, x[0]), bytes: [...new Uint8Array(d.buf, at, 4)] }) + "\n");
     }

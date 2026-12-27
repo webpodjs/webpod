@@ -133,6 +133,9 @@ parentPort.on("message", ({ part, buf, full, state, cuts, fail }) => { const s =
     assert.deepEqual(wants, [[7, 0]]);
     assert.throws(() => read(t, "/opt/d/b.js"), (e) => e.code === "EIO");
     assert.deepEqual(wants, [[7, 0], [7, 1]]);
+    // a read of a part that failed: EIO, and it asks for it again (the controller tries it again)
+    assert.throws(() => read(t, "/opt/d/b.js"), (e) => e.code === "EIO");
+    assert.deepEqual(wants, [[7, 0], [7, 1], [7, 1]]);
   } finally {
     await page.terminate();
   }

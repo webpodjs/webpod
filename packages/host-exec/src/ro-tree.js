@@ -38,9 +38,11 @@ const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/"
 // A deferred tree (the app's addTree of one whose data comes later: { buf, id, state, offsets }) has its entries in buf
 // from the start, its files' data in parts: offsets (a Float64Array's SharedArrayBuffer) has each part's start, state
 // (an Int32Array's) its state, 0 until its bytes are in buf, 1 then, 2 when they could not be had. A read of a file whose
-// part is not in yet asks for it, want(id, part), and waits: EIO for a part that failed.
+// part is not in yet asks for it, want(id, part), and waits (asking again every 5 s; EIO after 2 minutes): EIO for a part
+// that failed, which it asks for again.
 const te = new TextEncoder();
 const NOT_IN = 0, IN = 1, FAILED = 2;
+const WANT_AGAIN_MS = 5000, WAIT_MAX_MS = 120_000;
 export function roTree(buf, { execPath, onWrite, want }) {
   const tree = new Map(), dirs = new Set(["/"]);
   const put = (list) => { for (const f of list) { tree.set(f.path, { mode: f.mode, data: typeof f.data === "string" ? te.encode(f.data) : f.data }); parents(f.path, dirs); } };
@@ -64,16 +66,20 @@ export function roTree(buf, { execPath, onWrite, want }) {
       parents(p, dirs);
     }
   };
-  // A file's data, once its part is in (a deferred tree's).
+  // A file's data, once its part is in (a deferred tree's). Asked for again each WANT_AGAIN_MS it is not (a message
+  // lost, the page's load gone), EIO after WAIT_MAX_MS; a part whose load failed: EIO, and asked for again (the
+  // controller loads it again, so a later read waits for it).
   const dataOf = (p) => {
     const e = tree.get(p), d = e.part;
     if (d) {
-      for (let asked = false; ;) {
+      for (let waited = 0, asked = false; ;) {
         const v = Atomics.load(d.state, d.part);
         if (v === IN) break;
-        if (v === FAILED) E("EIO", -5);
-        if (!asked) { asked = true; want?.(d.id, d.part); }
-        Atomics.wait(d.state, d.part, v, 5000);
+        // (a part that failed as this read waited for it: not asked for again by it)
+        if (!asked) want?.(d.id, d.part);
+        if (v === FAILED || waited >= WAIT_MAX_MS) E("EIO", -5);
+        asked = Atomics.wait(d.state, d.part, v, WANT_AGAIN_MS) !== "timed-out";
+        if (!asked) waited += WANT_AGAIN_MS;
       }
       delete e.part;
     }
