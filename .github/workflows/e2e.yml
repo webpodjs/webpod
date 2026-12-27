@@ -138,6 +138,36 @@ jobs:
       - run: npx playwright test host-exec.spec.ts --project=${{ matrix.browser }}
         working-directory: packages/e2e
 
+  # Safari 26's engine (iOS 26, which many users still run): the host-exec cases on WebKit 26.6, the last WebKit 26 of
+  # Playwright (1.63.0), beside the repository's Playwright and its WebKit 27.
+  host-exec-webkit26:
+    name: host-exec (webkit 26)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/webpod/node-src
+          key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
+      - run: npm run build -w @webpodjs/abi -w @webpodjs/host-exec
+        env:
+          WEBPOD_HOST_EXEC_STRICT: "1"
+      - name: Playwright 1.63.0 and its WebKit 26.6
+        run: |
+          mkdir -p "$RUNNER_TEMP/pw-webkit26" && cd "$RUNNER_TEMP/pw-webkit26"
+          echo '{ "private": true }' > package.json
+          npm install --no-audit --no-fund playwright@1.63.0
+          npx playwright install --with-deps webkit || { sleep 10; npx playwright install --with-deps webkit; }
+      - run: npm run test:browser -w @webpodjs/host-exec
+        env:
+          BROWSERS: webkit
+          PLAYWRIGHT: ${{ runner.temp }}/pw-webkit26/node_modules/playwright
+
   # Host sockets through a real net Worker: packages/host-exec/test/net-cases.js, without the
   # registry.npmjs.org cases (--no-internet); then a host-only pod (packages/e2e/tests/host-only.spec.ts, host-fifo.spec.ts).
   host-exec-net:

@@ -29,11 +29,14 @@
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net and --npm also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
+//   PLAYWRIGHT=<dir>                       the browsers of another playwright package than the repository's (an older
+//                                          one's WebKit: CI's host-exec WebKit 26 job)
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize } from "node:path";
+import { pathToFileURL } from "node:url";
 import { cases } from "./cases.js";
 import { netCases } from "./net-cases.js";
 
@@ -375,7 +378,7 @@ const launchOptions = (name) => !netMode ? {}
 if (args[0] === "--serve") {
   console.log("serving " + url);
 } else {
-  const pw = await import("@playwright/test");
+  const pw = process.env.PLAYWRIGHT ? await import(pathToFileURL(join(process.env.PLAYWRIGHT, "index.mjs")).href) : await import("@playwright/test");
   let failed = 0;
   // WPE's lock-up: Linux's Playwright WebKit sometimes stops for good while Workers start and end in numbers (the
   // page's main thread and a Worker's waiting on WebKit's own lock; Apple's WebKit does not). A page that does not answer
@@ -396,6 +399,7 @@ if (args[0] === "--serve") {
   for (let k = 0; k < browsers.length; k++) {
     const name = browsers[k];
     const browser = await pw[name].launch(launchOptions(name));
+    console.log(name + " " + browser.version());
     try {
       // PW_IGNORE_HTTPS_ERRORS=1 behind a TLS-inspecting egress gateway (the internet cases).
       const page = await browser.newPage({ ignoreHTTPSErrors: process.env.PW_IGNORE_HTTPS_ERRORS === "1" });
