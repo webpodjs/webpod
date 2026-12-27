@@ -717,7 +717,7 @@ function remoteBackend(
     caCertificate: () => call<string | null>("net.caCertificate"),
     spawnsIpc: frame.features.has(SPAWN_IPC),
     spawn(request: BackendSpawnRequest): BackendProcess {
-      if (request.ipc && !frame.features.has(SPAWN_IPC)) return refusedProcess(`${request.command}: an IPC channel (ipc: true) needs an execution origin of webpod 0.6.2 or later`);
+      if (request.ipc && !frame.features.has(SPAWN_IPC)) return refusedProcess(`${request.command}: an IPC channel (ipc: true) needs an execution origin of webpod 0.7.0 or later`);
       const stdin = channel();
       const stdout = channel();
       const stderr = channel();
