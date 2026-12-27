@@ -416,7 +416,7 @@ describe("host processes", () => {
   });
 
   test("the node Worker and the tree, in the app and in the execution origin with its CSP", async () => {
-    assert.equal(HOST_EXEC_CSP, "default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'");
+    assert.equal(HOST_EXEC_CSP, "default-src 'self'; script-src 'self' blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'");
     assert.equal(await (await fetch(app.href + A + "host-exec/worker.js")).text(), "// host");
     assert.equal(await (await fetch(app.href + A + "host-exec/tree.bin")).text(), "TREE");
     for (const p of ["worker.js", "node-lib.json", "abi/index.js", "tree.bin"]) {

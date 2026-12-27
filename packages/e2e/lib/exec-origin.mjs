@@ -17,7 +17,7 @@
 export function createExecOriginHandler({ staticHandler, hosts }) {
   const frameCsp = [`frame-ancestors ${hosts.filter((h) => !h.includes('[')).join(' ')}`, "default-src 'self'", "script-src 'self'", "worker-src 'self'", "connect-src 'self'"].join('; ');
   const workerCsp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src *";
-  const hostCsp = "default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'";
+  const hostCsp = "default-src 'self'; script-src 'self' blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'";
   const engineCsp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; connect-src 'self'";
   return (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');

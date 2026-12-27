@@ -40,6 +40,10 @@ const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel,
 // The Worker's Web Locks (node's bootstrap replaces navigator): a worker_threads thread holds one while it runs.
 const webLocks = self.navigator?.locks ?? null;
 const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self), hostConsole = console;
+// Whether the Worker may import data: modules (its CSP's script-src, HOST_EXEC_CSP's from 0.7.0: an execution origin of
+// before has blob: only): known in a few ms, long before a process imports a module; until then, and without, blobs.
+let dataModules = false;
+import("data:text/javascript,").then(() => (dataModules = true), () => {});
 importScripts("./host-node.js", "./node-ref.js");
 mark("importScripts");
 const PROTOCOL = 1;
@@ -642,6 +646,15 @@ async function boot(m) {
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   // rewrite fingerprint: end
   const LONG_URL = 1024;
+  // The modules made here, small (a wrapper, a builtin's or a CommonJS module's facade: webpod-*: URLs, up to
+  // DATA_MODULE text), are data: URLs where the Worker may import them: a blob: URL is a synchronous call into the
+  // browser to make (about 0.25 ms in Chromium: DeepSeek Harness's start made 1638, 0.4 s, half of them these) and a
+  // request to load, a data: URL neither. A module body stays a blob: its importers' text names its URL (a data: URL
+  // would hold its text, and theirs all of it).
+  const DATA_MODULE = 8192;
+  // Each one's text its own (a serial number): the engine keeps a module by its URL, and one made again (forgotten after
+  // an import that failed, or for HMR: a facade over a CommonJS module required again) must be a module of its own.
+  let dataSerial = 0;
   // u's blob of text, its dependencies' URLs ds (as the rewrite wrote them, JSON strings) -> their blobs', in one pass;
   // long ones first, each by its places (a regular expression of a data: URL's, VS Code's API facade of 35 KB and more,
   // was too large for Chromium's). One JSON string is no part of another.
@@ -660,7 +673,9 @@ async function boot(m) {
       for (const [k] of long) to.delete(k);
     }
     if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
-    const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
+    const b = dataModules && text.length <= DATA_MODULE && u.startsWith("webpod-")
+      ? "data:text/javascript;charset=utf-8," + encodeURIComponent(text + "\n// " + ++dataSerial + "\n//# sourceURL=" + u)
+      : createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
     // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
     HostNode.stackSources.set(b, { name: u, column: 0 });

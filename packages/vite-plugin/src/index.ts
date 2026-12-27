@@ -383,9 +383,9 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
 /**
  * Host process Workers: no request leaves them (connect-src 'none'; their sockets go through the
  * net Worker); node's builtins and CommonJS modules are compiled with new Function, ES modules
- * load from blob: URLs, napi-wasm substitutes are wasm.
+ * load from blob: URLs (the small ones host-exec makes, from data: URLs), napi-wasm substitutes are wasm.
  */
-export const HOST_EXEC_CSP = "default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'";
+export const HOST_EXEC_CSP = "default-src 'self'; script-src 'self' blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'";
 
 /**
  * Headers of an execution origin's files (docs/deploy.md, "Execution origin"): embedded by the

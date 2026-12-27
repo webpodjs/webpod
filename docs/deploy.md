@@ -271,7 +271,7 @@ A static host on **another site** than the app (another registrable domain: not 
 | `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'` (a shared one: `connect-src 'self' https:`, below; `'wasm-unsafe-eval'`: the frame hands host processes' compiled wasm modules on, which Firefox refuses without it) |
 | `fs-worker/*`, `net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
-| `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
+| `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
 
 A release's `sdk/`, `fs-worker/`, `net-worker/` and `host-exec/` never change under their version's directory, so they can be cached for good (`Cache-Control: public, max-age=31536000, immutable`), as webpodexec.top and the vite plugin's `_headers` do. The frame reads `sdk/webpod-exec.json` with `cache: "no-store"`.
 
