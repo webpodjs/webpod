@@ -7,8 +7,10 @@
 // wasi: the light WASI runner is there (wasi-worker.js): an executable wasm module, or a tool launcher with its
 //         marker (wasiLauncher: resolveTool's plan), is kind "wasi" with module (the .wasm's path), argv (the
 // program's), env (the child's with the command's own) and memoryMB, what (a manifest's memory)
-//   answer: nothing to run, the process prints stdout and exits 0 (an executable substitute asked only its --version,
-//         npm's node-gyp rebuild of a "gypfile": false package)
+//   answer: nothing to run, the process prints stdout (and stderr) and exits 0 (or code): an executable substitute asked
+//         only its --version, npm's node-gyp rebuild of a "gypfile": false package, landlock-run's --probe
+//   landlock: [{ rules, launcher }] the rules a host child runs under (landlock-run's command: landlock.js), more than
+//         one layer for landlock-run of landlock-run
 // node: also sqlite3's install script, as a host node script that puts the placeholder its loader finds; and
 // sh -c of a script of host-sh.js's subset, its runner (shell: the child has no fds but 0 to 2, which
 //         the runner's commands get)
@@ -22,6 +24,7 @@
 import { SHELL_EVAL, shellCommands, shellPlan } from "./host-sh.js";
 import { WSH_EVAL } from "./wsh.js";
 import { PLACEHOLDER, dropEnv, execSubstitute, isPlaceholder } from "./substitutes.js";
+import { executable, landlockRun } from "./landlock.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";
 
 // 's platform-binary table: the x86-64 Linux executable -> the same version's wasm build. The version
@@ -292,6 +295,19 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
     return tool ? { kind: "wasi", file: path, ...tool, via: "launcher" } : n;
   }
   if (isElf(head)) {
+    // landlock-run (landlock.js): its answer, or its command with one more layer of rules (landlock: the layers, the
+    // command's own after this one). A command that runs in the guest: the launcher with it, there.
+    const ll = landlockRun(path, real, args, fs, cwd);
+    if (ll?.answer) return { kind: "answer", file: path, argv: args, ...ll.answer, via: "landlock-run" };
+    if (ll) {
+      const r = route({ file: ll.argv[0], args: ll.argv, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed, shell, noGuest }, depth + 1);
+      // Its command's file (a landlock-run's after it: that one's), which the new layer must let it execute, as the
+      // launcher's execvp: else its failure; landlockExec: for the layers it inherits (the spawning process's).
+      const prog = which(ll.argv[0], env, cwd, fs), exe = r.landlockExec ?? (prog && (fs.realpath(prog) ?? prog));
+      if (exe && !executable(ll.layer, exe)) return { kind: "answer", file: path, argv: args, code: 125, stdout: "", stderr: "landlock-run: execvp " + ll.argv[0] + ": Permission denied\n", via: "landlock-run" };
+      // (and its node there in the guest's: the shim's host process would not be confined)
+      return r.kind === "guest" ? { ...guest(r.reason), env: { ...env, WEBPOD_NODE: "guest" } } : { ...r, landlock: [ll.layer, ...(r.landlock ?? [])], ...(exe ? { landlockExec: exe } : {}), via: "landlock-run" };
+    }
     const sub = execSub();
     if (sub) return sub;
     for (const t of WASI_TABLE) {

@@ -4,7 +4,7 @@
 // kind "wasi" (src/spawn-route.js: an executable wasm module, or a tool launcher's marker) and speaks the same
 // protocol 1 as to worker.js (README.md "Worker protocol"), the part a WASI program needs:
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, memory?, tree?, wasmModules?, net?, ifaces?, options?, stop? }      <- { type: "booted", version, protocol } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles?, wasmModules?, marks? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, wasm, memoryMB?, what?, tty?, stdinDemand?, detached?, outCredit?, rootFiles?, wasmModules?, marks?, landlock?, landlockNotice? }
 //      (argv: the program's, argv[0] included; wasm: the module's path; env: as the program sees it, with
 //      WEBPOD_LOCK_OWNER; memoryMB: what its manifest declares, reserved first when the controller answers reserves)
 // <- { type: "reserve", mb, what } (blocks on ctl for { granted, over? } | { error }: then exit 75)
@@ -85,8 +85,8 @@ self.addEventListener("unhandledrejection", (e) => { if (e.reason instanceof Sto
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker " + VERSION + " speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }, { fifoVfs }, { procVfs }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js", "./fifo.js", "./proc-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeReader, waitGC, letGCRun, setWaitHook, isWebKit }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES, ThreadExit, memoryImport }, { wasixProcess }, { wasixSockets }, { wasixNet }, { netClient }, { udpClient }, { unixClient }, { gcWaits, gcYield }, { procLock, holdProcLock, procStopped }, { stopLoops }, { fifoVfs }, { procVfs }, { confine, NOTICE: LANDLOCK_NOTICE }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js", "./wasix-sock.js", "./wasix-net.js", "./net-client.js", "./udp-socket.js", "./unix-socket.js", "./wasm-gc.js", "./proc-lock.js", "./wasm-stop.js", "./fifo.js", "./proc-vfs.js", "./landlock.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -584,6 +584,11 @@ async function boot(m) {
     const stdio = wasiStdio({ stdin: proc.stdin, want: stdinDemand ? (bytes) => sink({ type: "stdin-want", bytes }) : undefined, write: proc.out, tty: proc.tty, pipe });
     const argv = s.argv ?? [], env = {};
     for (const [k, v] of Object.entries(s.env ?? {})) env[k] = String(v);
+    // A confined process (landlock-run's rules, landlock.js), as worker.js's.
+    if (Array.isArray(s.landlock) && s.landlock.length) {
+      confine(vfs, s.landlock, s.pid);
+      for (let i = 0; i < (s.landlockNotice | 0); i++) proc.out(2, te.encode(LANDLOCK_NOTICE));
+    }
     marks = env.WEBPOD_HOST_STATS ? { ...(s.marks ?? {}), boot: bootedAt } : null;
     if (env.WEBPOD_HOST_STATS) profileOn();
     // The owner host-lock.js names this process's locks by (<pid>.<thread id>.<session>), for a WASI program that takes

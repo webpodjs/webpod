@@ -479,6 +479,16 @@ A host node process's signal handlers run in its event loop, as node's, so a pro
 
 The process's owner and the controller get the word with the signals it has handlers for (its `signals` message, `packages/sdk/src/host-exec/protocol.ts`). WASI programs are POSIX's: a wasix-lite program's read that waits ends with `EINTR` when its signal callback takes a signal (the WASI row above).
 
+### landlock-run
+
+`@deepseek-ai/node-addon-system`'s launcher (`landlock-run [--ro <path>]... [--rw <path>]... -- <command>...`, a static Linux executable that confines a command's file system access with Landlock: DeepSeek Harness runs its sandboxed commands under it) is no process of its own when a host process starts it (`packages/host-exec/src/landlock.js`):
+
+- `landlock-run --probe` answers `landlock: partially enforced (older ABI)`, exit 0, at once: what the guest's kernel has (Landlock ABI 3, Linux 6.6). A usage error, or a grant whose path is not there, exits 125 with its one `landlock-run: ` line on stderr, as the launcher's.
+- Its command runs where it would run without it, with one more layer of rules. A host process under them (node, a wasm program, `sh -c` on the host), its children and its threads check each file system access against every layer, as Landlock does: a path's rights are those of the rules on it and on the directories above it (`--ro`: read, list, execute; `--rw`: all; a grant on a file has a file's rights only, as `--rw /dev/null`), the path as the access resolves it (symlinks followed); making or removing an entry is a right of its directory; a denial is `EACCES`. Files already open (stdio, inherited fds) keep their access, and `stat`, `chmod`, `chown` and `utimes` are not governed, as with Landlock. Each run prints the launcher's `landlock-run: partial enforcement (older Landlock ABI)` on stderr.
+- A command that runs in the guest, or a guest child of a confined host process, runs under the launcher itself there, with each layer's rules: the guest kernel's Landlock confines it (`engines/qemu-wasm/README.md`, "Landlock"); a guest without it (an engine before 0.7.0) fails it with the launcher's 125. Its environment has `WEBPOD_NODE=guest`: the node shim would start its `node` as a host process that is not confined.
+
+The host's checks are host mode's own, in the process's file system calls: they keep a program to its grants, but they are no boundary against code that sets out to get around them (the execution origin is: Security, above). A guest process confined by the launcher that clears `WEBPOD_NODE` and starts `node` gets a host process that is not confined (Known gaps).
+
 ## Known gaps
 
 - An ES module the realm's engine loads has two namespace objects: `import * as` in another module gets that of the wrapper its importers load (`webpod-esm:`, which records the module's namespace for a later `require()`), `import()` and `require()` get the module's own. In node they are one (`import * as ns` and `await import()` give the same object).
@@ -511,6 +521,7 @@ The process's owner and the controller get the word with the signals it has hand
 - A sort whose comparator is not consistent orders as the engine's sort does: gatsby's `reorderHeadComponents` (-1 when only the first is a `<meta>`, else 0) leaves a page's `<meta>` tags after its inline styles in Firefox (Chromium and WebKit move them first, as node does).
 - sharp 0.32 runs on `@img/sharp-wasm32` 0.33.5, libvips 8.15 (0.32 has 8.14): its PNG, WebP, AVIF and JPEG output are not the native build's bytes (gatsby build's icons, gatsby-plugin-image's images and placeholders, and the chunks and pages that embed them; the same build with the wasm sharp natively gives the same files as host mode's). `sharp.versions` has only `vips` and `sharp` when the package has no `vendor/` for the platform; `tint` is the colour of lightness 50 with 0.32's Lab chroma.
 - SolidStart 2's `vite dev`: after an edit the page sometimes shows the old module until another edit or a reload. It is a race of vite's module runner (upstream): an SSR request that has not finished when the full reload comes leaves the runner with the old module, and native node shows it too when the file watcher is 8 to 12 ms late. On WebKit a host process's `fs.watch` and its SSR are slower, which puts more edits in that window.
+- `landlock-run` (above): a guest process the launcher confines that starts `node` without `WEBPOD_NODE=guest` in its environment (it cleared it) gets a host process through the node shim that is not confined, as the guest's Landlock does not govern the shim's socket. A wasm substitute fetched on first use under a confined process (esbuild-wasm, `@pnpm/wasm`) is fetched under its rules: without a grant of `/workspace/.webpod/cache` the fetch fails and the program runs in the guest.
 
 ## Diagnostics
 
