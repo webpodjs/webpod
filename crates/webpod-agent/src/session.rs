@@ -21,6 +21,7 @@ use crate::ca;
 use crate::fs::{self, Watches};
 use crate::hostexec;
 use crate::image;
+use crate::landlock;
 use crate::leftovers;
 use crate::listen;
 use crate::ops;
@@ -288,7 +289,7 @@ fn skip_to_rejoin<R: Read>(reader: &mut R, session: u64, out: &Out) -> io::Resul
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/design/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin listen-watch host-unix fs-watched";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin listen-watch host-unix fs-watched landlock";
 
 /// The session's Hello: `session=<hex>` for the host's Rejoin; `resumed` when it answers a Resume.
 fn hello(session: u64, resumed: bool) -> GuestMsg {
@@ -592,6 +593,17 @@ fn start(req: &SpawnRequest) -> io::Result<Started> {
     cmd.args(&req.args);
     // SAFETY: the hook only makes async-signal-safe syscalls.
     unsafe { cmd.pre_exec(sys::default_signals) };
+    // Landlock's layers (src/landlock.rs), while the child is still root (its cgroup), before its user's.
+    let confined = if req.landlock.is_empty() {
+        None
+    } else {
+        Some(landlock::prepare(&req.landlock)?)
+    };
+    if let Some(c) = &confined {
+        let (procs, rulesets) = c.fds();
+        // SAFETY: the hook only makes async-signal-safe syscalls.
+        unsafe { cmd.pre_exec(move || landlock::apply(procs, &rulesets)) };
+    }
     let image = image::config().as_ref();
     let mut base = Vec::new();
     if let Some(image) = image {
@@ -758,9 +770,13 @@ fn spawn(req: SpawnRequest, procs: &Procs, out: &Out) {
     }
     let procs = procs.clone();
     let out = out.clone();
+    let confined = !req.landlock.is_empty();
     thread::spawn(move || {
         let status = child.wait();
         leftovers::reaped(pid);
+        if confined {
+            landlock::sweep();
+        }
         for r in readers {
             r.join().ok();
         }
@@ -895,6 +911,7 @@ mod tests {
             cwd: None,
             pty: None,
             user: None,
+            landlock: vec![],
         });
         write_message(&mut frames, &spawn).unwrap();
         let dropped = Arc::new(AtomicBool::new(false));

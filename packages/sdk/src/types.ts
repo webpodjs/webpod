@@ -200,6 +200,8 @@ export interface BackendSpawnRequest {
    * the process a channel refuses the spawn (`UNSUPPORTED`).
    */
   ipc?: MessagePort;
+  /** Landlock layers that confine the process (a host process's landlock-run): only to a backend with `landlock`. */
+  landlock?: import("./agent/protocol.js").LandlockLayerMsg[];
 }
 
 /**
@@ -231,6 +233,8 @@ export interface PodBackend {
   readonly hostListen?: import("./host-exec/controller.js").HostGuestPorts | null;
   /** Host processes' unix sockets bound in the guest, guest programs' sockets reached (agents with `host-unix`). */
   readonly hostUnix?: import("./host-exec/controller.js").HostGuestUnix | null;
+  /** Whether spawn confines a process to its request's `landlock` itself (agents with `landlock`). */
+  readonly landlock?: boolean;
   /** Read-only trees in the guest (the FS Worker's `webpod-trees` share, once the guest is up), else null. */
   readonly hostTrees?: import("./host-exec/controller.js").HostGuestTrees | null;
   /** The guest's node shim (agents with `host-exec`): HostSpawn and its stdio. */
