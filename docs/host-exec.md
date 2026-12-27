@@ -221,6 +221,20 @@ What a host-only pod downloads, against a full `node-fast` pod's first boot (thi
 
 In Playwright (Linux, a cold cache, the tree not used) a host-only pod's `Pod.boot` took 0.13 s in Chromium, 0.43 s in WebKit and 1.3 s in Firefox, and its first `node` process's output came 0.8, 1.5 and 1.9 s after the page asked for the pod.
 
+### Host-only pods' commands
+
+What an agent's or a script's shell commands find in a host-only pod (from 0.7.0), besides `node`, `npm`, `npx` and the tools an app adds:
+
+| Commands | From |
+|---|---|
+| `cd`, `echo`, `printf`, `test`, `env`, `which`, `kill`, `cat`, `head`, `tail`, `wc`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `ln`, `chmod`, `basename`, `dirname`, `sleep`, `seq`, ... | the host shell's builtins |
+| `uname`, `hostname`, `whoami`, `id`, `nproc`, `stat`, `timeout`, `ps`, `du`, `df`, `free`, `uptime`, `file`, `tree`, `rev`, `column` | the host shell's builtins too (from 0.7.0): what the host knows (`uname` and `hostname` as node's `os` says them, `ps` the host processes of `/proc`, `df` the mounts, without sizes), their common options (`stat -c`, `ps aux`, `ps -ef`, `ps -o`, `du -sh`, `timeout -s -k`, `file -b -i --mime-type`, `tree -a -L -d -I`, `column -t -s`); another option runs a program of that name when there is one |
+| `ls`, `sort`, `uniq`, `cut`, `tr`, `date`, `mktemp`, `realpath`, `readlink`, `tee`, `od`, `base64`, `sha256sum`, ... | `@webpodjs/tool-coreutils` (uutils) |
+| `grep`, `egrep`, `fgrep`, `sed`, `awk`, `find`, `xargs`, `diff`, `patch`, `cmp`, `tar`, `gzip`, `gunzip`, `zcat`, `bzip2`, `unzip`, `xxd`, `hexdump`, `strings`, `less`, `vi` | `@webpodjs/tool-busybox` (from 0.7.0) |
+| `rg`, `jq` | `@webpodjs/tool-ripgrep`, `@webpodjs/tool-jq` (from 0.7.0) |
+
+The builtins are scripts in `/usr/bin` too, so a node program's `spawn("uname")` finds them. The packages are `hostExec.defaultTools` (default `true`): registered at boot with their pinned versions and integrities, each downloaded on the first use of one of its commands (the pod's network). Not there: `git`, `python3`, `curl` and the other large tools (an app's `tools`), `bc`, `zip`, `top`, `lsof`.
+
 ## Debugging
 
 A host process has an inspector of its own (since 0.6.0): a node started with `--inspect[=[host:]port]`, `--inspect-brk` or `--inspect-wait` (on its command line or in `NODE_OPTIONS`), or that calls `inspector.open()`, stays on the host and serves the Chrome DevTools Protocol on its inspector port, as node does. A debugger in the pod (VS Code's JavaScript debugger in a host process, Chrome DevTools' protocol from a guest program, the app through `pod.net.connect`) debugs the program where it runs, at host speed.

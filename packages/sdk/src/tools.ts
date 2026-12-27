@@ -6,11 +6,17 @@ export const WPM = "/usr/local/lib/node_modules/@webpodjs/wpm/bin/wpm.cjs";
 
 /**
  * A host-only pod's default tools (HostExecOptions.defaultTools, docs/design/host-terminal.md 5.2): uutils coreutils,
- * its commands after the others on PATH (the host shell's builtins in /usr/bin come first), as in the images.
+ * busybox's applets (grep, sed, awk, find, xargs, diff, tar, ...), their commands after the others on PATH (the host
+ * shell's builtins in /usr/bin come first), as in the images; ripgrep and jq, whose packages' commands come first (their
+ * install keeps them there: a first rg finds its launcher where it was).
  */
 const COREUTILS = ["coreutils","b2sum","base32","base64","basename","basenc","cat","cksum","comm","cp","csplit","cut","date","dd","dir","dircolors","dirname","echo","expand","expr","factor","false","fmt","fold","head","join","link","ln","ls","md5sum","mkdir","mktemp","mv","nl","numfmt","od","paste","pathchk","pr","printenv","printf","ptx","pwd","readlink","realpath","rm","rmdir","seq","sha1sum","sha224sum","sha256sum","sha384sum","sha512sum","shred","shuf","sleep","sort","split","sum","tac","tail","tee","test","touch","tr","true","truncate","tsort","unexpand","uniq","unlink","vdir","wc","yes"];
+const BUSYBOX = ["awk", "bunzip2", "bzcat", "bzip2", "cmp", "diff", "egrep", "fgrep", "find", "grep", "gunzip", "gzip", "hexdump", "less", "patch", "sed", "strings", "tar", "unzip", "vi", "xargs", "xxd", "zcat"];
 export const DEFAULT_TOOLS: ToolLock[] = [
   { name: "@webpodjs/tool-coreutils", version: "0.13.0-wp.1", integrity: "sha512-Ja0mpblCou+Z/EhUm77DNcIYq1sJ7otrAUBwkz0tXOuWTqbWQT4ch5WhoP4ltQhNB+Jw6OsLU2DJXf9Ry8/mjA==", commands: COREUTILS, low: COREUTILS },
+  { name: "@webpodjs/tool-busybox", version: "1.37.0-wp.2", integrity: "sha512-hLX379SqDyXiR98KjLeeViRm61iu1QqE/K0AkKTJhfuND8l5132939IB7hQ/vh0R0vDaq/gcQnvXf4bWpW0tWQ==", commands: BUSYBOX, low: BUSYBOX },
+  { name: "@webpodjs/tool-ripgrep", version: "16.0.0-wp.1", integrity: "sha512-nXmNcGsKyd3EnIWw1p+3LmryadtLv6rGGDrLQPe1T+4DFHLsVqFdFI1wtEzN1CpZ/rbIiWm3h1u/y/c70/kEaw==", commands: ["rg"] },
+  { name: "@webpodjs/tool-jq", version: "1.8.2-wp.1", integrity: "sha512-fv1jyeS0H+fuMM+An6QWiz5U1j3EDKPz1VNgR7W3ZRWaMZ49DJq+TeFyxhAXJom712clKL+kKYdS1oYb2pVbKQ==", commands: ["jq"] },
 ];
 
 /** A tool package of a pod (`wpm list`). */

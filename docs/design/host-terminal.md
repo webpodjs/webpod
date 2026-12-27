@@ -135,13 +135,13 @@ What a terminal user expects of `sh` on Linux, and where it comes from in a host
 
 | Commands | From |
 |---|---|
-| `cd`, `echo`, `printf`, `test`, `kill`, `env`, `which`, `chmod`, `stat`, `clear`, ... | the shell's builtins (4.4) |
+| `cd`, `echo`, `printf`, `test`, `kill`, `env`, `which`, `chmod`, `clear`, ...; `uname`, `hostname`, `whoami`, `id`, `nproc`, `stat`, `timeout`, `ps` (`/proc`'s host processes), `du`, `df`, `free`, `uptime`, `file`, `tree`, `rev`, `column` (0.7.0) | the shell's builtins (4.4) |
 | `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `tee`, `date`, `base64`, `sha256sum`, ... | `@webpodjs/tool-coreutils` (uutils, wasm), in `bin` (not `bin-low`: there is no image program before it) |
-| `grep`, `sed`, `awk`, `find`, `xargs`, `diff`, `patch`, `tar`, `gzip`/`gunzip`, `unzip`, `less`, `vi`, `hexdump`, `ps` | a new package, `@webpodjs/tool-busybox`: busybox's applets for wasix-lite, without its shells and init, with the applets that only spawn (`xargs`, `find -exec`) on `posix_spawn` (webpod-tools; GPL-2.0, a package of its own with its source release, as git). `ps` lists `/proc` (host-exec's, host processes) |
-| `git`, `rg`, `jq`, `curl`, `sqlite3`, `python`, ... | their tool packages, as now |
+| `grep`, `sed`, `awk`, `find`, `xargs`, `diff`, `patch`, `tar`, `gzip`/`gunzip`, `unzip`, `less`, `vi`, `hexdump` | a new package, `@webpodjs/tool-busybox`: busybox's applets for wasix-lite, without its shells and init, with the applets that only spawn (`xargs`, `find -exec`) on `posix_spawn` (webpod-tools; GPL-2.0, a package of its own with its source release, as git). |
+| `git`, `rg`, `jq`, `curl`, `sqlite3`, `python`, ... | their tool packages, as now (`rg` and `jq` default tools too, from 0.7.0) |
 | `node`, `npm`, `npx`, `corepack`, `pnpm`, `yarn` | npm's tree, as now |
 
-The SDK registers the default set at boot in a host-only pod with a home share (`hostExec.defaultTools`, 6.: the SDK's pinned versions and integrities of coreutils and busybox): a few kB of launchers, each package downloaded on the first use of one of its commands (coreutils 3.7 MB, tools.md; busybox's to measure). An app passes `defaultTools: false` for none, and its own `tools` as with a full pod.
+The SDK registers the default set at boot in a host-only pod with a home share (`hostExec.defaultTools`, 6.: the SDK's pinned versions and integrities of coreutils and busybox; from 0.7.0 ripgrep and jq as well): a few kB of launchers, each package downloaded on the first use of one of its commands (coreutils 3.7 MB, tools.md; busybox's to measure). An app passes `defaultTools: false` for none, and its own `tools` as with a full pod.
 
 Which commands are builtins is decided by what a command costs (5.3): a wasm program takes 30 to 55 ms (median) to run, a builtin under a millisecond. At a prompt 50 ms is not felt; in a script's loop it is (`for f in *.txt; do cat "$f"; done` over 200 files: 10 s against 0.2 s). So the commands with small, fixed semantics that scripts call in loops are builtins too: `cat`, `head`, `tail`, `wc`, `basename`, `dirname`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `ln` (GNU's options that scripts use; anything else runs the program). `ls`, `sort`, `grep`, `sed`, `awk`, `find` stay programs: their options and output are large, and the wasm builds have them as they are.
 

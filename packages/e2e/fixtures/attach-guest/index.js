@@ -37,7 +37,8 @@ window.__attach = (async () => {
     const server = pod.spawn("node", ["server.js"], { cwd: "/workspace" });
     await server.stdout.getReader().read();
     r.before = {
-      uname: await pod.exec("uname", []).then((x) => x.stdout, err),
+      // (a program only the guest has: uname, a host shell's builtin from 0.7.0, runs on the host)
+      apk: await pod.exec("apk", ["--version"]).then((x) => x.stdout, err),
       fetch: await (await pod.fetch("http://localhost:3000/a")).text(),
       needs: needs.slice(),
     };
