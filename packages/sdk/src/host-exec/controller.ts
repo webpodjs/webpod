@@ -15,6 +15,7 @@ import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 import { VERSION } from "../version.js";
+import { NO_GUEST, NO_GUEST_YET } from "../host/backend.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
 // ended this long for its drain (#endThread).
@@ -824,6 +825,11 @@ export class HostExecController implements HostExecSide {
     return this.#backend.guestState === "none";
   }
 
+  /** A pod without a guest that can boot one (guest: "on-demand", before pod.attachGuest()). */
+  _attachable(): boolean {
+    return !!this.#backend.attachGuest;
+  }
+
   #guestBooting(): boolean {
     return this.#backend.guestState === "booting";
   }
@@ -1216,7 +1222,7 @@ export class HostExecController implements HostExecSide {
   /** A start a pod without a guest cannot do: refused, told to needsguest listeners. */
   #refuse(req: BackendSpawnRequest, reason: string): BackendProcess & { runner: HostRunner } {
     this.#listeners.emit("needsguest", { pid: null, argv: [req.command, ...req.args], reason });
-    return refusedProcess(`${req.command}: ${reason} needs the guest; this pod has none (guest: false)`);
+    return refusedProcess(`${req.command}: ${reason} needs the guest; ${noGuestYet(this._attachable())}`);
   }
 
   /** Starts `req` as a host process, or returns null: it runs in the guest. */
@@ -3300,7 +3306,7 @@ export class HostExecController implements HostExecSide {
       this.#table.get(m.pid)?.kill("SIGKILL");
       if (!x.rerun || this._noGuest()) {
         const s2 = m.stdio[2], kind = s2 === "pipe" ? 2 : s2 === "inherit" ? -2 : typeof s2 === "object" ? -s2.fd : 0;
-        if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; ${needsNode(this._noGuest())}\n`)]);
+        if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; ${needsNode(this._noGuest(), this._attachable())}\n`)]);
         if (this._noGuest()) this.#listeners.emit("needsguest", { pid: m.pid, argv: m.guestArgv ?? m.argv, reason: x.reason });
         return finish(EXIT_FALLBACK, null);
       }
@@ -3799,7 +3805,9 @@ function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8
 
 /** A top-level host process (`pod.spawn`), with the PodProcess surface of a guest one. */
 /** What a host process that falls back after its start says it needs. */
-const needsNode = (noGuest: boolean) => (noGuest ? "this program needs regular node, in the guest, which this pod does not have (guest: false)" : "this program needs regular node (WEBPOD_NODE=guest)");
+/** Why a pod without a guest has none: a host-only pod never has one, an on-demand one until it attaches it. */
+const noGuestYet = (attachable: boolean) => (attachable ? NO_GUEST_YET : NO_GUEST);
+const needsNode = (noGuest: boolean, attachable: boolean) => (noGuest ? `this program needs regular node, in the guest; ${noGuestYet(attachable)}` : "this program needs regular node (WEBPOD_NODE=guest)");
 
 /** A process a host-only pod cannot start: its exit rejects with UNSUPPORTED, saying why. */
 function refusedProcess(why: string): BackendProcess & { runner: HostRunner } {
@@ -3996,7 +4004,7 @@ class HostProcess implements BackendProcess {
   #fail(reason: string): void {
     this.#c._emit("fallback", { pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
     if (this.#c._noGuest()) this.#c._emit("needsguest", { pid: this.#pidValue, argv: this.#argv, reason });
-    this.#out[1].push(te.encode(`webpod: ${reason}; ${needsNode(this.#c._noGuest())}\n`));
+    this.#out[1].push(te.encode(`webpod: ${reason}; ${needsNode(this.#c._noGuest(), this.#c._attachable())}\n`));
     this.#finish({ code: EXIT_FALLBACK, signal: null });
   }
 
