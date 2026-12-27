@@ -828,7 +828,7 @@ async function boot(m) {
   for (const k of ["bind", "send"]) { const f = host.udp[k]; host.udp[k] = (...a) => { host.effects = true; return f(...a); }; }
   udpMessage = (msg) => host.udp.onMessage(msg);
   const noWasm = { has: () => false };
-  const substitute = ({ pkg, version }) => host.wasmPackage(pkg, version);
+  const substitute = ({ pkg, version, pins }) => host.wasmPackage(pkg, version, pins);
   // The fallback tables for this process's node children: the image's and the learned one (start's guest, from the
   // controller), the project's (/workspace/.webpod/host-exec.json, read when a child starts).
   const projectTable = () => { try { const t = JSON.parse(td.decode(vfsRouteFs(host.vfs).head("/workspace/.webpod/host-exec.json", 1 << 16) ?? new Uint8Array())); return Array.isArray(t?.guest) ? t.guest : []; } catch { return []; } };

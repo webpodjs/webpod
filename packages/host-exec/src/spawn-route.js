@@ -21,7 +21,7 @@
 //         the guest, as the shim does for the processes the guest starts (docs/design/agent-protocol.md "Host mode")
 import { SHELL_EVAL, shellCommands, shellPlan } from "./host-sh.js";
 import { WSH_EVAL } from "./wsh.js";
-import { dropEnv, execSubstitute } from "./substitutes.js";
+import { PLACEHOLDER, dropEnv, execSubstitute, isPlaceholder } from "./substitutes.js";
 import { readMarker, resolveTool } from "./tools/resolve.js";
 
 // 's platform-binary table: the x86-64 Linux executable -> the same version's wasm build. The version
@@ -211,6 +211,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
   if (SHELLS.has(base(file)) && args.length >= 3 && args[1] === "-c") {
     if (npmGypfileFalse(args[2], env, cwd, fs)) return { kind: "answer", file, argv: args, stdout: "", via: "npm's node-gyp rebuild of a gypfile: false package" };
     if (sqlite3Install(args[2], env, cwd, fs)) return { kind: "node", file: execPath, argv: [execPath, "-e", SQLITE3_PLACEHOLDER], via: "sqlite3's install script, its addon host mode's binding" };
+    if (vscodeRipgrepInstall(args[2], env, cwd, fs)) return { kind: "node", file: execPath, argv: [execPath, "-e", VSCODE_RIPGREP_PLACEHOLDER], via: "@vscode/ripgrep's postinstall, its rg @webpodjs/tool-ripgrep's" };
     if (args[2] === PORT_SCAN && env.WEBPOD_COMPAT !== "0") return { kind: "node", file: execPath, argv: [execPath, "-e", PORT_SCAN_EVAL], via: "VS Code's port scan, of host mode's /proc" };
     const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
     const o = { fs, execPath, wasm, wasi, substitute, listed, shell, noGuest };
@@ -238,6 +239,34 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
   // A wasm program, run by the light WASI runner; WEBPOD_WASI=0 in the child's environment: not (the guest's).
   const light = wasi && env.WEBPOD_WASI !== "0";
   if (light && isWasm(head)) return { kind: "wasi", file: path, module: real, argv: args, env: { ...env, PWD: cwd } };
+  // An executable of substitutes.js's EXEC table: the substitute, once fetched (null: none for it).
+  const execSub = () => {
+    const sub = substitute && execSubstitute(path, real, fs, args, env);
+    if (!sub) return null;
+    if (sub.reason) return guest(sub.reason);
+    // `--version` alone: the substitute is the same version's build, which prints just that. Nothing to fetch or run
+    //.
+    if (sub.versionText !== undefined && args.length === 2 && args[1] === "--version") return { kind: "answer", file: path, argv: args, stdout: sub.versionText + "\n", via: sub.pkg + "@" + sub.version };
+    // The first of its packages the cache or the registry has (TypeScript 7's: its own, else ours).
+    let got, pkg;
+    const reasons = [];
+    for (pkg of sub.pkgs ?? [sub.pkg]) {
+      got = substitute({ ...sub, pkg });
+      if (got.dir) break;
+      reasons.push(got.reason);
+    }
+    if (!got.dir) return guest(reasons.join("; "));
+    const via = pkg + "@" + sub.version;
+    // a wasm program (@webpodjs/tool-ripgrep's rg): on the light WASI runner, as a tool's launcher would run it, else
+    // on node:wasi
+    if (sub.wasm && light) return { kind: "wasi", file: path, module: got.dir + "/" + sub.wasm, argv: args, env: { ...env, PWD: cwd }, ...(sub.memoryMB ? { memoryMB: sub.memoryMB, what: via } : {}), via };
+    if (sub.wasm) return { kind: "node", file: execPath, argv: [execPath, "-e", sub.runner, got.dir + "/" + sub.wasm, ...args.slice(1)], via };
+    return { kind: "node", file: execPath, argv: sub.runner ? [execPath, "-e", sub.runner, got.dir, ...args.slice(1)] : [execPath, got.dir + "/" + sub.bin, ...args.slice(1)], ...(sub.dropEnv ? { env: dropEnv(sub.dropEnv, env) } : {}), via };
+  };
+  // (a placeholder of host mode's for such an executable: vscodeRipgrepInstall's; without the substitute, the script
+  // it is)
+  const placeholder = isPlaceholder(head) && execSub();
+  if (placeholder && placeholder.kind !== "guest") return placeholder;
   const sb = shebang(head);
   if (sb) {
     const text = SHELLS.has(base(sb[0])) && head.length < 256 ? dec.decode(head) : SHELLS.has(base(sb[0])) ? fs.text(path) : null;
@@ -257,23 +286,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, subs
     return tool ? { kind: "wasi", file: path, ...tool, via: "launcher" } : n;
   }
   if (isElf(head)) {
-    const sub = substitute && execSubstitute(path, real, fs, args, env);
-    if (sub?.reason) return guest(sub.reason);
-    if (sub) {
-      // `--version` alone: the substitute is the same version's build, which prints just that. Nothing to fetch or run
-      //.
-      if (args.length === 2 && args[1] === "--version") return { kind: "answer", file: path, argv: args, stdout: sub.versionText + "\n", via: sub.pkg + "@" + sub.version };
-      // The first of its packages the cache or the registry has (TypeScript 7's: its own, else ours).
-      let got, pkg;
-      const reasons = [];
-      for (pkg of sub.pkgs ?? [sub.pkg]) {
-        got = substitute({ ...sub, pkg });
-        if (got.dir) break;
-        reasons.push(got.reason);
-      }
-      if (!got.dir) return guest(reasons.join("; "));
-      return { kind: "node", file: execPath, argv: sub.runner ? [execPath, "-e", sub.runner, got.dir, ...args.slice(1)] : [execPath, got.dir + "/" + sub.bin, ...args.slice(1)], ...(sub.dropEnv ? { env: dropEnv(sub.dropEnv, env) } : {}), via: pkg + "@" + sub.version };
-    }
+    const sub = execSub();
+    if (sub) return sub;
     for (const t of WASI_TABLE) {
       if (!t.test.test(real) && !t.test.test(path)) continue;
       let version;
@@ -362,6 +376,25 @@ const SQLITE3_PLACEHOLDER = [
   "const to = pkg.binary && pkg.binary.module_path ? require('@mapbox/node-pre-gyp').find(path.resolve('package.json')) : 'build/Release/node_sqlite3.node';",
   "fs.mkdirSync(path.dirname(to), { recursive: true });",
   "fs.writeFileSync(to, 'webpod: no addon, a placeholder: host processes load host mode\\'s binding of sqlite3 for it; regular node cannot (npm rebuild sqlite3 builds the addon)\\n');",
+].join("\n");
+
+// @vscode/ripgrep's postinstall (up to 1.17: node ./lib/postinstall.js; 1.18 on has a platform package and none) downloads
+// ripgrep from GitHub's releases (no CORS: not from a browser) into its bin/rg: npm install failed. Host processes run
+// @webpodjs/tool-ripgrep's rg for it (substitutes.js EXEC): the script runs as a host node script that writes a
+// placeholder there, a shell script that is that substitute on the host (isPlaceholder) and in the guest runs rg from
+// PATH (the image's, or a tool package's launcher). Not with WEBPOD_COMPAT=0 or WEBPOD_NODE=guest in its environment.
+const VSCODE_RIPGREP_INSTALL = "node ./lib/postinstall.js";
+function vscodeRipgrepInstall(command, env, cwd, fs) {
+  if (command !== VSCODE_RIPGREP_INSTALL || env.npm_lifecycle_event !== "postinstall" || env.WEBPOD_COMPAT === "0" || env.WEBPOD_NODE === "guest" || !cwd) return false;
+  let pkg = null;
+  try { pkg = JSON.parse(fs.text(cwd.replace(/\/$/, "") + "/package.json") ?? "null"); } catch {}
+  return pkg?.name === "@vscode/ripgrep" && pkg.scripts?.postinstall === command;
+}
+const VSCODE_RIPGREP_PLACEHOLDER = [
+  "const fs = require('fs');",
+  "fs.mkdirSync('bin', { recursive: true });",
+  "fs.writeFileSync('bin/rg', " + JSON.stringify("#!/bin/sh\n" + PLACEHOLDER + " of ripgrep: host processes run @webpodjs/tool-ripgrep's rg for it, the guest rg from PATH\nexec rg \"$@\"\n") + ", { mode: 0o755 });",
+  "fs.chmodSync('bin/rg', 0o755);",
 ].join("\n");
 
 // The route fs on a VFS of impl-fs.js (MountVfs / P9Vfs).

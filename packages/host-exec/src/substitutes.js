@@ -26,6 +26,15 @@ export function dropEnv(drop, env, inPlace = false) {
   return out;
 }
 
+// @webpodjs/tool-ripgrep, @vscode/ripgrep's substitute (EXEC): its version, sha512, and its rg command's wasm and memory
+// (its manifest's).
+const RIPGREP = {
+  version: "16.0.0-wp.1",
+  pins: { "@webpodjs/tool-ripgrep": ["16.0.0-wp.1", "sha512-nXmNcGsKyd3EnIWw1p+3LmryadtLv6rGGDrLQPe1T+4DFHLsVqFdFI1wtEzN1CpZ/rbIiWm3h1u/y/c70/kEaw=="] },
+  wasm: "bin/rg.wasm",
+  memoryMB: 112,
+};
+
 // The executable's version comes from the package that ships it (esbuild/bin/esbuild is a hard link to the
 // platform package's binary after esbuild's postinstall, so both carry the version).
 export const EXEC = [
@@ -42,6 +51,13 @@ export const EXEC = [
   // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: webpod-tools' scripts/typescript-wasip1).
   // Single threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
   { test: /(?:^|\/)@typescript\/typescript-linux-x64(?:-musl)?\/lib\/tsc$/, pkg: (p) => p.replace(/\/lib\/tsc$/, "/package.json"), use: ["@typescript/typescript-wasip1-wasm", "@webpodjs/typescript-wasip1"], runner: "TSGO", guest: /^(?:--watch|-w|--lsp|--api)$/, versionText: (v) => "Version " + v },
+  // @vscode/ripgrep's rg (VS Code's search, agents' grep tools; ripgrep's x86-64 musl build): ripgrep for wasm32-wasip1,
+  // @webpodjs/tool-ripgrep's rg (webpod-tools' build), whatever @vscode/ripgrep's version, as ripgrep's command line is
+  // the same: RIPGREP's version, pinned (pins), run as a wasm program (wasm: on the light WASI runner, else node:wasi).
+  // From 1.18 the binary is its platform package's bin/rg; before, the one its postinstall downloads into its bin/rg
+  // from GitHub's releases (no CORS), which on the host writes a placeholder there instead (spawn-route.js
+  // vscodeRipgrepInstall): the placeholder is this substitute on the host, ripgrep from PATH in the guest.
+  { test: /(?:^|\/)@vscode\/ripgrep(?:-linux-x64)?\/bin\/rg$/, use: "@webpodjs/tool-ripgrep", version: RIPGREP.version, pins: RIPGREP.pins, wasm: RIPGREP.wasm, memoryMB: RIPGREP.memoryMB, placeholder: true },
 ];
 
 // Runners of an EXEC substitute that has no bin of its own: node -e <runner> <package dir> <args...>, a host node
@@ -64,7 +80,22 @@ function tsgo() {
   const module = globalThis[Symbol.for("webpod.wasm.module")]?.(file) ?? new WebAssembly.Module(fs.readFileSync(file));
   process.exitCode = wasi.start(new WebAssembly.Instance(module, wasi.getImportObject()));
 }
-export const RUNNERS = { TSGO: "(" + tsgo.toString() + ")()" };
+// node -e <runner> <wasm> <args...>: a wasm32-wasip1 program of a substitute's (wasm), where the light WASI runner is
+// not there: on node:wasi, / preopened, its cwd as $PWD (webpod-tools' builds change to it before main), argv[0] the
+// file's name without .wasm.
+function wasip1() {
+  const [file, ...args] = process.argv.slice(1);
+  const fs = require("fs");
+  const emit = process.emitWarning;
+  process.emitWarning = () => {};
+  const { WASI } = require("wasi");
+  process.emitWarning = emit;
+  const argv0 = file.slice(file.lastIndexOf("/") + 1).replace(/\.wasm$/, "");
+  const wasi = new WASI({ version: "preview1", args: [argv0, ...args], env: { ...process.env, PWD: process.cwd() }, preopens: { "/": "/" }, returnOnExit: true });
+  const module = globalThis[Symbol.for("webpod.wasm.module")]?.(file) ?? new WebAssembly.Module(fs.readFileSync(file));
+  process.exitCode = wasi.start(new WebAssembly.Instance(module, wasi.getImportObject()));
+}
+export const RUNNERS = { TSGO: "(" + tsgo.toString() + ")()", WASIP1: "(" + wasip1.toString() + ")()" };
 
 // [addon path, wasm package, entry inside it, loader]: the addon's own package.json gives the version.
 export const NAPI = [
@@ -278,22 +309,36 @@ export function scriptSubstitute(argv, cwd, fs, env = {}) {
 }
 
 /**
+ * Whether a file's first bytes are a placeholder host mode wrote for an EXEC substitute's executable (an entry with
+ * placeholder: true; spawn-route.js vscodeRipgrepInstall): a shell script whose second line is PLACEHOLDER.
+ */
+export const PLACEHOLDER = "# webpod: placeholder";
+export function isPlaceholder(head) {
+  if (!head || head[0] !== 0x23 || head[1] !== 0x21) return false;
+  const lines = new TextDecoder().decode(head).split("\n");
+  return lines.length > 2 && lines[1].startsWith(PLACEHOLDER);
+}
+
+/**
  * The executable substitute for `path` (its realpath `real`, run with `args` in `env`): null when the table has
  * none, else the package to run ({ pkg, version, bin | runner, versionText: what --version prints; pkgs: the packages
- * to try in order, an entry's use when it names more than one, pkg the first; dropEnv as scriptSubstitute's) or why not
- * ({ reason }). An entry with optOut does not apply when that variable is "0" in env (applies()).
+ * to try in order, an entry's use when it names more than one, pkg the first; dropEnv as scriptSubstitute's; for a wasm
+ * program, { pkg, version, pins, wasm: its file in the package, memoryMB, runner: node:wasi's }, no versionText) or why
+ * not ({ reason }). An entry with optOut does not apply when that variable is "0" in env (applies()).
  */
 export function execSubstitute(path, real, fs, args = [], env = {}) {
   for (const t of EXEC) {
     if (!applies(t, env)) continue;
     const hit = t.test.test(path) ? path : t.test.test(real) ? real : null;
     if (!hit) continue;
-    let version;
-    try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
+    // (an entry's own version: another program's build, whose --version is its own)
+    let version = t.version;
+    if (!version) try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
     if (!version) return { reason: "no version for " + hit };
     const pkgs = [].concat(t.use);
     const arg = t.guest && args.slice(1).find((a) => t.guest.test(a));
     if (arg) return { reason: arg + " (" + pkgs.join(", ") + ")" };
+    if (t.wasm) return { pkg: pkgs[0], pkgs, version, pins: t.pins, wasm: t.wasm, memoryMB: t.memoryMB, runner: RUNNERS.WASIP1 };
     return { pkg: pkgs[0], pkgs, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version), ...(t.dropEnv ? { dropEnv: t.dropEnv } : {}) };
   }
   return null;
