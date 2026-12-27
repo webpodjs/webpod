@@ -410,7 +410,7 @@ wpm 在 pod 中运行：它的请求是宿主进程的请求（经过 net Worker
 宿主进程运行的是 `npm install` 带来的代码，包括安装脚本：任意的 JavaScript，运行在托管它们的那个源的 Worker 中。如果在应用页面中运行，它们会拥有应用的权限：应用的 OPFS 和 IndexedDB，以及带应用 cookie 的同源请求。因此：
 
 - **带宿主进程的 pod 默认运行在执行源中**：一个跨源、跨源隔离、位于独立站点上的 iframe（`docs/deploy.md` 的“Execution origin”）。那里的任何东西都无法读取应用的存储、cookie 或 DOM，客户机和宿主进程的请求也不能访问应用的源。它的存储按嵌入站点分区（WebKit 只给它十分之一的配额）。
-- **宿主进程的 Worker 不能发送任何请求**：它们的脚本以 `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` 提供，因此无论 npm 的代码做什么，`fetch`、`WebSocket`、`XMLHttpRequest` 和 `EventSource` 都会被阻止；它们的套接字经过 net Worker，受其路由和拒绝规则约束。
+- **宿主进程的 Worker 不能发送任何请求**：它们的脚本以 `Content-Security-Policy: default-src 'self'; script-src 'self' blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` 提供，因此无论 npm 的代码做什么，`fetch`、`WebSocket`、`XMLHttpRequest` 和 `EventSource` 都会被阻止；它们的套接字经过 net Worker，受其路由和拒绝规则约束。它们的 ES 模块从 blob: URL 加载，宿主模式为它们生成的小模块（每个模块的包装、内置模块和 CommonJS 模块的门面）从 data: URL 加载（自 0.7.0 起；`host-exec/*` 的 CSP 中没有 `data:` 的执行源，即更早版本的部署，也会像以前一样把这些做成 blob：模块多的启动会更慢，DeepSeek Harness 的慢 0.35 秒）。
 - **`executionOrigin: false`** 让它们以应用的权限在应用页面中运行：仅用于你信任的代码（你自己的脚本、锁定的一组依赖）。
 - **在宿主模式不做 TLS 的地方，明文留在浏览器内部。** 宿主进程自己不做 TLS。它们发往网络的 HTTPS 通过浏览器的 `fetch()` 发出，由浏览器检查证书；而字节必须原样穿越网络的 TLS（中继路由、STARTTLS、不承载 HTTP 的 TLS）会被拒绝。它们的 TLS 服务器接收的是明文：宿主进程的监听器收到的每个连接都来自浏览器内部（经由 MessagePort 的页面预览和 `pod.fetch`、客户机及其 LAN 上的 pod、其他宿主进程），从不来自网络，因此保护它的是页面自己的通道（到应用或预览源的 HTTPS）。宿主客户端到 pod 的 localhost 的 TLS 只有在对端是宿主进程的 TLS 服务器（即该 TLS 的终点）时才是明文；对那里的其他任何服务器（会把它转发到网络的代理、端口转发器），它都会被拒绝。
 - **先部署执行源。** `webpodexec.top` 在各自的路径下提供每个 SDK 版本；你自己的执行源要在引用它的 SDK 或构建的应用之前部署（`docs/deploy.md` 的“Hosting it”；`docs/contributing/release.md`）：在此之前，它的 pod 会以 `ENGINE_UNAVAILABLE` 启动失败。
