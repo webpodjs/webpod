@@ -11,7 +11,7 @@ import { EOF, LineDiscipline, SIGWINCH } from "./terminal.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import { hostPreflight } from "./preflight.js";
 import { IPC_ENV, IPC_FD } from "./ipc.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WireTree, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type LandlockLayer, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WireTree, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
@@ -409,6 +409,11 @@ const SIGKILL = 9;
 /** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
 const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "column", "cp", "df", "dirname", "du", "echo", "env", "false", "file", "free", "head", "hostname", "id", "kill", "ln", "mkdir", "mkfifo", "mv", "nproc", "printenv", "printf", "ps", "pwd", "rev", "rm", "rmdir", "seq", "sleep", "stat", "stty", "sync", "tail", "test", "timeout", "touch", "tree", "true", "tty", "uname", "uptime", "wc", "which", "whoami", "xdg-user-dir", "yes"];
 /** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
+/** A thread's start of a confined process (its Entry's landlock): the same layers, no line of the launcher's. */
+function landlockOf(e: { landlock?: LandlockLayer[] } | undefined): { landlock?: LandlockLayer[] } {
+  return e?.landlock?.length ? { landlock: e.landlock } : {};
+}
+
 function treeOf(files: { path: string; mode: number; data: string }[]): SharedArrayBuffer {
   const enc = new TextEncoder();
   const parts = files.map((f) => [enc.encode(f.path), enc.encode(f.data), f.mode] as const);
@@ -587,6 +592,8 @@ interface Entry {
   sid?: number;
   /** spawn's process group (ChildSpec.pgroup): 0 one of its own, else that group, of its session. */
   pgroup?: number;
+  /** A confined process's layers of landlock-run's rules (its parent's and its spawn's), which its children inherit. */
+  landlock?: LandlockLayer[];
   /**
    * Its stop and continuation (SIGSTOP's, SIGTSTP's, SIGCONT's: docs/design/host-terminal.md, 3.5): a node child's, which
    * waits on its stop word. None: it does not stop (a guest child, a wasm one, a terminal's own process).
@@ -3023,7 +3030,7 @@ export class HostExecController implements HostExecSide {
     const o = this.#o;
     const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}), ...(m.nodeOptions !== undefined ? { nodeOptions: m.nodeOptions } : {}) };
     w.w.postMessage(
-      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...this._startFields(w) },
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...landlockOf(this.#table.get(parent.pid ?? 0)), ...this._startFields(w) },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
@@ -3054,7 +3061,7 @@ export class HostExecController implements HostExecSide {
       }
     };
     const o = this.#o;
-    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...this._startFields(w) }, [m.port]);
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...landlockOf(this.#table.get(parent.pid ?? 0)), ...this._startFields(w) }, [m.port]);
   }
 
   /**
@@ -3164,7 +3171,8 @@ export class HostExecController implements HostExecSide {
       w.w.postMessage({ type: "signal", signal: signum });
       return true;
     };
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.pgroup !== undefined ? { pgroup: spec.pgroup } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
+    const layers = this.#layersOf(spec);
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(layers.length ? { landlock: layers } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.pgroup !== undefined ? { pgroup: spec.pgroup } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child stops on its stop word until it is continued: a node one's Worker waits on it at its next turn and in its
     // waits for stdin, a wasm one's at its next call and in its waits (a WASIX program's threads too).
     const stopWord = new Int32Array(new SharedArrayBuffer(4));
@@ -3219,6 +3227,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.signals ? { signals: spec.signals } : {}),
         ...(spec.stdinDemand ? { stdinDemand: true } : {}),
         ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}),
+        ...(layers.length ? { landlock: layers, ...(spec.landlock?.length ? { landlockNotice: spec.landlock.length } : {}) } : {}),
         ...this._startFields(w),
       },
       [port],
@@ -3226,11 +3235,28 @@ export class HostExecController implements HostExecSide {
     if (parent?.dead) outUntaken(spec.outCredit);
   }
 
+  /**
+   * A process's layers of landlock-run's rules: its parent's (a confined one's children are confined) and those its
+   * spawn's route added.
+   */
+  #layersOf(spec: ChildSpec): LandlockLayer[] {
+    return [...(this.#table.get(spec.ppid)?.landlock ?? []), ...(spec.landlock ?? [])];
+  }
+
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
   #guestChild(spec: ChildSpec, port: MessagePort): void {
     let p: BackendProcess;
     try {
-      const req = { command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) };
+      // A confined process's child: the guest's launcher with each layer's rules (the guest kernel's Landlock), outermost
+      // first; its node the guest's (WEBPOD_NODE=guest: the shim's host process would not be confined).
+      let command = spec.file, args = spec.argv.slice(1), env = spec.env;
+      const layers = this.#layersOf(spec);
+      for (const l of [...layers].reverse()) {
+        args = [...l.rules.flatMap((x) => [x.rw ? "--rw" : "--ro", x.path]), "--", command, ...args];
+        command = l.launcher;
+      }
+      if (layers.length) env = { ...env, WEBPOD_NODE: "guest" };
+      const req = { command, args, cwd: spec.cwd, env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) };
       // A host-only pod's terminal (node-pty's) is a host one: its program a host process on a terminal of the page's,
       // with the pid its owner was given (its table entry, /proc's, the process group and session it leads).
       if (spec.pty && this._noGuest()) {

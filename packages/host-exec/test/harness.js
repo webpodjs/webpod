@@ -157,6 +157,9 @@ let chain = Promise.resolve(), nextClient = 0;
   };
 
   // A host process: boot, then start. sink gets its out/exit messages when it has no port.
+  // Each confined process's layers of landlock-run's rules (src/landlock.js), its parent's and its spawn's, as the SDK's
+  // controller keeps them (its threads have them too).
+  const landlocks = new Map();
   const startNode = async (spec, port, sink) => {
     const w = new Worker(new URL(spec.runner === "wasi" ? workerUrl.replace(/worker\.js$/, "wasi-worker.js") : workerUrl, import.meta.url));
     workers.add(w);
@@ -343,8 +346,11 @@ let chain = Promise.resolve(), nextClient = 0;
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, proc: true, boot: hostBoot, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), ...(addedTrees.length && !topLevel ? { trees: [...addedTrees] } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
+    const layers = t ? (landlocks.get(spec.pid) ?? []) : [...(landlocks.get(spec.ppid) ?? []), ...(spec.landlock ?? [])];
+    if (!t && layers.length) landlocks.set(spec.pid, layers);
+    const landlock = layers.length ? { landlock: layers, ...(!t && spec.landlock?.length ? { landlockNotice: spec.landlock.length } : {}) } : {};
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.thread ? {} : { stopWord: w.pause.buffer }), ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...(addedTrees.length && topLevel ? { trees: [...addedTrees] } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.thread ? {} : { stopWord: w.pause.buffer }), ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.files ? { files: spec.files } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}), ...(rootFiles ? { rootFiles } : {}), ...(addedTrees.length && topLevel ? { trees: [...addedTrees] } : {}), ...spec.shim, ...(spec.stdinDemand ? { stdinDemand: true } : {}), ...landlock, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).

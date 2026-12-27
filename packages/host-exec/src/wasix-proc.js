@@ -153,6 +153,7 @@ export function wasixProcess(o) {
       ...(!c.guest && c.extra.size ? { fds: [...c.extra].map(([fd, x]) => ({ fd, sab: x.kind === "read" ? x.sab : closedPipe() })) } : {}),
       ...(c.signals.length ? { signals: c.signals } : {}),
       ...(o.stdinDemand && stdin && stdin === o.stdin ? { stdinDemand: true } : {}),
+      ...(r.landlock ? { landlock: r.landlock } : {}),
     }, [ch.port2]);
     if (c.guest) guestStdin(c, s0);
     // A socket's rx as its stdin: the socket's doorbell as the child takes from it (the process side holds what rx had

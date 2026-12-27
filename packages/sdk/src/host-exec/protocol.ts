@@ -168,6 +168,13 @@ export interface StartMessage {
   /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
   detached?: boolean;
   /**
+   * A confined process's layers of rules (landlock-run's: host-exec's src/landlock.js), its parent's and its spawn's:
+   * its file system accesses are checked against them; landlockNotice: how many its spawn added (the launcher's line
+   * on stderr for each).
+   */
+  landlock?: LandlockLayer[];
+  landlockNotice?: number;
+  /**
    * A node child's stop word: [0] is 1 while it is stopped (SIGSTOP, SIGTSTP: a stop message comes then), and its Worker
    * waits on it, at that message and in its waits for stdin, until the controller continues it (0, notified).
    */
@@ -227,6 +234,12 @@ export type ControlMessage =
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
+/** A layer of landlock-run's rules (host-exec's src/landlock.js): each grant's resolved path, and the launcher's path. */
+export interface LandlockLayer {
+  rules: { path: string; dir: boolean; rw: boolean; rights: number }[];
+  launcher: string;
+}
+
 /** A child process a host process starts; `runner` is the route its spawn-route.js chose. */
 export interface ChildSpec {
   pid: number;
@@ -278,6 +291,8 @@ export interface ChildSpec {
   outCredit?: SharedArrayBuffer;
   /** guest children: the owner acknowledges their out messages (out-ack), and the controller sends OUT_WINDOW ahead. */
   outAcks?: boolean;
+  /** host children of landlock-run: the layers its route added (its parent's are the controller's). */
+  landlock?: LandlockLayer[];
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */

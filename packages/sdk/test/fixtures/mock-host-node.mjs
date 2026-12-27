@@ -119,7 +119,7 @@ async function run(m) {
   for (const a of JSON.parse(actions)) {
     const [op, ...x] = a;
     if (op === "out") out(x[0], x[1]);
-    else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env, marks: m.marks }) + "\n");
+    else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env, marks: m.marks, landlock: m.landlock, landlockNotice: m.landlockNotice }) + "\n");
     else if (op === "signals" || op === "tty") {
       report(op === "signals" ? { type: "signals", signals: x[0] } : { type: "tty", fd: x[0], raw: x[1] });
       // (a child's to the controller too, as host-exec's worker.js host.onSignals: another process's kill reaches them)
@@ -494,7 +494,7 @@ async function run(m) {
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
       const stdin = c.runner === "node" || c.runner === "wasi" ? createPipe(1 << 12) : null;
-      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}), ...(c.signals ? { signals: c.signals } : {}), ...(c.pty ? { pty: c.pty } : {}) }, [ch.port2]);
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}), ...(c.signals ? { signals: c.signals } : {}), ...(c.pty ? { pty: c.pty } : {}), ...(c.landlock ? { landlock: c.landlock } : {}) }, [ch.port2]);
       // (a terminal's: its resize after c.resize.after ms; its input after c.inputAfter ms, not ended)
       if (c.resize) setTimeout(() => ch.port1.postMessage({ type: "resize", cols: c.resize.cols, rows: c.resize.rows }), c.resize.after);
       if (c.inputAfter !== undefined) setTimeout(() => ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }), c.inputAfter);

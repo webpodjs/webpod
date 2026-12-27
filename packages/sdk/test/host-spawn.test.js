@@ -122,6 +122,32 @@ test("a host process's guest child on a terminal (node-pty's substitute): its si
   }
 });
 
+test("landlock-run's layers: a host child's start has its parent's and its own, a guest child runs under the launcher with each", { skip }, async () => {
+  const t = await setup();
+  try {
+    // (a launcher that says how it was run, then runs the command after --)
+    const ll = join(t.dir, "ll");
+    writeFileSync(ll, '#!/bin/sh\necho "launcher $WEBPOD_NODE $*"\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n');
+    chmodSync(ll, 0o755);
+    const layer = (rw) => ({ rules: [{ path: "/", dir: true, rw: false, rights: 13 }, { path: rw, dir: true, rw: true, rights: 65535 }], launcher: ll });
+    const grand = { runner: "guest", file: "sh", argv: ["sh", "-c", "echo in the guest"] };
+    const inner = { runner: "node", argv: ["/usr/local/bin/node", ...js(["start"], ["spawn", grand])], landlock: [layer("/b")] };
+    const child = { runner: "node", argv: ["/usr/local/bin/node", ...js(["start"], ["spawn", inner])], landlock: [layer("/a")] };
+    const r = await t.pod.exec("node", js(["spawn", child]), { cwd: t.ws });
+    assert.equal(r.code, 0, r.stderr);
+    const [cStart, cSpawn] = JSON.parse(r.stdout).stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(cStart.landlock, [layer("/a")]);
+    assert.equal(cStart.landlockNotice, 1);
+    const [iStart, iSpawn] = cSpawn.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(iStart.landlock, [layer("/a"), layer("/b")]);
+    assert.equal(iStart.landlockNotice, 1);
+    assert.equal(iSpawn.code, 0, JSON.stringify(iSpawn));
+    assert.equal(iSpawn.stdout, "launcher guest --ro / --rw /a -- " + ll + " --ro / --rw /b -- sh -c echo in the guest\nlauncher guest --ro / --rw /b -- sh -c echo in the guest\nin the guest\n");
+  } finally {
+    await t.close();
+  }
+});
+
 test("another user: a Worker and a 9P session of its own, checked as that user with its groups", { skip: skip || (process.getuid() !== 0 && "needs root") }, async () => {
   const t = await setup();
   try {
