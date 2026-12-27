@@ -3,7 +3,8 @@
 // its own, as here). With busybox on PATH (WSH_ASH=1), each case runs in its ash too.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -107,3 +108,63 @@ test("wsh: bash's long options: --noprofile, --norc, --rcfile, --verbose (-v's);
 function require_write(p, text) {
   spawnSync(process.execPath, ["-e", "require('fs').writeFileSync(process.argv[1], process.argv[2], { mode: 0o755 })", p, text]);
 }
+
+test("wsh: system information and file utilities (uname, id, stat, file, tree, timeout, ...)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wsh-utils-"));
+  try {
+    writeFileSync(join(dir, "a.txt"), "hello\nworld\n");
+    writeFileSync(join(dir, "u.txt"), "h\u00e9llo\r\n");
+    writeFileSync(join(dir, "j.json"), '{"a": [1, 2]}');
+    writeFileSync(join(dir, "s.sh"), "#!/usr/bin/env bash\necho\n");
+    writeFileSync(join(dir, "e"), "");
+    writeFileSync(join(dir, "b.bin"), Buffer.from([0, 1, 2, 255]));
+    writeFileSync(join(dir, "w.wasm"), Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+    const run = (s) => wsh(["-c", s], { cwd: dir });
+    const out = (s) => { const r = run(s); assert.equal(r.status, 0, s + ": " + r.stderr); return r.stdout; };
+    // uname and the others: what node's os says
+    assert.equal(out("uname"), "Linux\n");
+    assert.equal(out("uname -s -m"), "Linux " + (os.machine?.() ?? "x86_64") + "\n");
+    assert.equal(out("uname -r; uname --kernel-release"), os.release() + "\n" + os.release() + "\n");
+    assert.equal(out("uname -a").split(" ")[1], os.hostname());
+    assert.equal(out("hostname"), os.hostname() + "\n");
+    assert.equal(out("nproc"), os.availableParallelism() + "\n");
+    assert.equal(out("id -u; id -g"), process.getuid() + "\n" + process.getgid() + "\n");
+    assert.match(out("id"), new RegExp("^uid=" + process.getuid() + "(\\([^)]*\\))? gid=" + process.getgid()));
+    assert.notEqual(run("hostname other").status, 0);
+    // stat: GNU's format and its default
+    assert.equal(out("stat -c '%s %a %F %n' a.txt e"), "12 " + (statSync(join(dir, "a.txt")).mode & 0o777).toString(8) + " regular file a.txt\n0 " + (statSync(join(dir, "e")).mode & 0o777).toString(8) + " regular empty file e\n");
+    assert.equal(out("stat --printf '%s\\n' a.txt"), "12\n");
+    assert.match(out("stat a.txt"), /^ {2}File: a\.txt\n {2}Size: 12 +\tBlocks: \d+ +IO Block: \d+ +regular file\n/);
+    assert.equal(out("stat -c %Y a.txt"), Math.floor(statSync(join(dir, "a.txt")).mtimeMs / 1000) + "\n");
+    assert.notEqual(run("stat none").status, 0);
+    // file: kinds by their bytes, text by its encoding
+    assert.equal(out("file a.txt u.txt j.json s.sh e b.bin w.wasm ."), [
+      "a.txt: ASCII text", "u.txt: Unicode text, UTF-8 text, with CRLF line terminators", "j.json: JSON text data",
+      "s.sh: Bourne-Again shell script, ASCII text executable", "e: empty", "b.bin: data",
+      "w.wasm: WebAssembly (wasm) binary module version 0x1 (MVP)", ".: directory", "",
+    ].join("\n"));
+    assert.equal(out("file -b --mime-type a.txt; file -i u.txt"), "text/plain\nu.txt: text/plain; charset=utf-8\n");
+    // tree, rev, column, du
+    out("mkdir -p t/x/y; echo 1 > t/x/f; echo 2 > t/.h");
+    assert.equal(out("tree t"), "t\n└── x\n    ├── f\n    └── y\n\n2 directories, 1 file\n");
+    assert.equal(out("tree -a -L 1 --noreport t"), "t\n├── .h\n└── x\n");
+    assert.equal(out("printf 'abc\\nxyz\\n' | rev"), "cba\nzyx\n");
+    assert.equal(out("printf 'a b c\\nddd e f\\n' | column -t"), "a    b  c\nddd  e  f\n");
+    assert.equal(out("printf 'a,b\\nccc,d\\n' | column -t -s ,"), "a    b\nccc  d\n");
+    assert.match(out("du -s t; du -sh t"), /^\d+\tt\n[0-9.]+K?\tt\n$/);
+    assert.match(out("du -a t | tail -1"), /^\d+\tt\n$/);
+    assert.match(out("free -m"), /^ +total +used +free +shared +buff\/cache +available\nMem: +\d+/);
+    assert.match(out("uptime"), /up .*load average: /);
+    assert.match(out("ps -o pid,comm"), /^PID +COMM\n/);
+    // timeout: 124 when it ends the command, the command's status otherwise, 125 for its own errors
+    assert.equal(out("timeout 0.3 sleep 5; echo $?; timeout 5 sh -c 'exit 3'; echo $?; timeout 5 true; echo $?"), "124\n3\n0\n");
+    assert.equal(run("timeout x true").status, 125);
+    // (a command it ended: no "Terminated" of the shell's)
+    assert.equal(run("timeout 0.2 sleep 5").stderr, "");
+    assert.equal(out("printf 'a b\\ncc d\\n' | column -t -s ''"), "a   b\ncc  d\n");
+    assert.match(out("ps -u " + process.getuid()), /^PID +USER +TIME +COMMAND\n/);
+    assert.equal(run("timeout 1 /nonexistent").status, 127);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
