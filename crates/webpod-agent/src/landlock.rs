@@ -3,7 +3,8 @@
 //! that handles every file system access of the kernel's ABI, `landlock_restrict_self`), and puts the process in a
 //! cgroup of its own: its descendants stay there (moving out is a write to another cgroup's `cgroup.procs`, which
 //! its own rules deny), so a shim one of them starts is known to run under those layers (`layers_of`) and its host
-//! process gets them too. The kernel without Landlock, or no cgroup2: the spawn fails (nothing runs unconfined).
+//! process gets them too. The kernel without Landlock, or no cgroup2: the spawn fails (nothing runs unconfined); a
+//! rule's path the guest has not got grants nothing (it is left out: less access, not more).
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -118,6 +119,10 @@ pub fn prepare(layers: &[LandlockLayer]) -> io::Result<Confined> {
             let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
             if fd < 0 {
                 let e = io::Error::last_os_error();
+                // (a grant of a path the guest has not got, a host share's own: nothing there to grant)
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    continue;
+                }
                 return Err(io::Error::new(
                     e.kind(),
                     format!("landlock-run: cannot open {}: {e}", rule.path),

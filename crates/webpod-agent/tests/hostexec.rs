@@ -703,6 +703,12 @@ fn landlock_layers_confine_a_spawn_and_follow_its_shim() {
                     rw: true,
                     dir: false,
                 },
+                // (a path the guest has not got: left out)
+                LandlockRule {
+                    path: "/nonexistent/webpod-landlock".into(),
+                    rw: true,
+                    dir: true,
+                },
             ],
         }];
         let shim = fx.dir.join("bin/node").to_string_lossy().into_owned();
