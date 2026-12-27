@@ -413,10 +413,11 @@ function routeEsmLoader(ctx) {
   if (Module.register === nodeRegister) Module.register = L.register;
   if (ctx.requireBuiltin("internal/modules/esm/utils").shouldSpawnLoaderHookWorker() && ctx.requireBuiltin("internal/options").getOptionValue("--experimental-loader").length > 0) esm.customize();
   const get = L.getOrInitializeCascadedLoader;
-  // import's last argument: isEntryPoint (node 22: after the attributes; node 24: after the phase).
+  // import's last argument: isEntryPoint (node 22: after the attributes; node 24: after the phase). Its attributes: an
+  // import()'s that node's callback passes on (the importModuleDynamically of node -e's script, a program's of a vm one).
   L.getOrInitializeCascadedLoader = () => {
     const loader = get();
-    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL, attributes, ...rest) => esm.importModule(specifier, parentURL, undefined, rest.at(-1) === true), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
+    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL, attributes, ...rest) => esm.importModule(specifier, parentURL, attributes ? { with: attributes } : undefined, rest.at(-1) === true), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
     return loader;
   };
 }
