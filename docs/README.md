@@ -53,3 +53,4 @@ How webpod works inside, and the protocols between its parts. English only.
 - [CORS proxy protocol](design/cors-proxy-protocol.md)
 - [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)
 - [Listening ports (pod.net.on("listen"))](design/listen-events.md)
+- [Sharing a pod with another page (pod.share, Pod.attach)](design/pod-share.md)

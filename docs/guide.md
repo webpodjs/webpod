@@ -133,6 +133,66 @@ await pod.ready.host; // host processes, pod.net: as after waitFor "host"
 
 If the host stage fails (the net Worker does not start), `pod.ready.host` rejects with its error. So do the processes and connections waiting for it, and `pod.ready.guest`. The workspace goes on, so an app can say "terminal unavailable" and keep its editor. An execution origin from before 0.5 cannot boot this way: `Pod.boot` rejects at once with `UNSUPPORTED` (its message starts `UNSUPPORTED: waitFor "workspace":`), and `waitFor: "host"` boots there.
 
+### Sharing a Pod with Another Page (`pod.share`)
+
+A page can let another page drive the pod it booted: the same processes, guest, workspace and ports, not a second pod. An editor in an iframe of the page, or in a window the page opens, then works on the page's pod. `pod.share({ allow })` returns a share whose `port` you hand to that page with `window.postMessage`; there `Pod.attach(port)` gives a `Pod` like any other. The attaching page boots nothing, holds none of the pod's storage and needs no cross-origin isolation.
+
+`allow` lists what the other page may do; nothing else is shared, and anything else fails with `EACCES`. This is checked where the pod runs:
+
+| `allow` | |
+|---|---|
+| `fs` | `true`: `pod.fs`; `"read"`: only its reads and `watch` |
+| `spawn` | `pod.spawn` and `pod.exec` (host processes, terminals, `ipc`); `kill` and `resize` only of the processes that page started |
+| `net` | `pod.fetch`, `pod.net.connect`, `expose`, `webSocket` |
+| `console`, `hostExec`, `attachGuest`, `snapshots` | the guest's console; `hostExec.enabled` and `addTree`; `attachGuest()`; snapshots |
+
+The pod's config and state, `hostExec.status` and its events, and its listening ports are always seen. Disposing the pod and deleting its storage are never shared: an attached pod's `dispose()` detaches. The port is the capability. Post it to the window you mean, with that page's origin as `targetOrigin`.
+
+One share is for one page; share again for each other page. When that page goes away (it disposes its pod, closes, navigates, crashes, or goes into the back/forward cache), the processes it started get `SIGHUP`, as when a terminal closes (`onDetach: "kill"` sends `SIGKILL`, `"keep"` leaves them running). `share.revoke()` ends a share, and disposing the pod ends all of its shares. The attached pod's calls then fail with `DISPOSED`.
+
+An iframe of this page:
+
+```ts
+const share = pod.share({ allow: { fs: true, spawn: true, net: true } });
+share.on("detach", () => console.log("the editor went"));
+iframe.contentWindow!.postMessage({ type: "webpod-pod" }, "https://code.example.com", [share.port]);
+
+// in the iframe (https://code.example.com):
+addEventListener("message", async (e) => {
+  if (e.source !== parent || e.origin !== "https://app.example.com" || e.data?.type !== "webpod-pod") return;
+  const pod = await Pod.attach(e.ports[0]);
+  await pod.exec("npm", ["test"], { cwd: "/workspace/app" });
+});
+```
+
+A window this page opens (WebDSH's "Open in WebCode"): a port posted to a window before it has loaded is lost, so the window says hello first, then gets the port:
+
+```ts
+// the page that shares (https://app.example.com)
+const editor = "https://code.example.com";
+const win = window.open(`${editor}/?attach=1`, "_blank");
+addEventListener("message", function onHello(e) {
+  if (e.source !== win || e.origin !== editor || e.data?.type !== "webpod-hello") return;
+  removeEventListener("message", onHello);
+  const share = pod.share({ allow: { fs: true, spawn: true, net: true } });
+  win!.postMessage({ type: "webpod-pod" }, editor, [share.port]);
+});
+
+// the window it opened (https://code.example.com/?attach=1)
+const app = "https://app.example.com";
+addEventListener("message", async function onPod(e) {
+  if (e.source !== window.opener || e.origin !== app || e.data?.type !== "webpod-pod") return;
+  removeEventListener("message", onPod);
+  const pod = await Pod.attach(e.ports[0]);
+  // ...
+});
+window.opener?.postMessage({ type: "webpod-hello" }, app);
+```
+
+`window.opener` takes `Cross-Origin-Opener-Policy` into account. If the two pages are of different origins, neither may send `same-origin`, or the opened window gets `opener === null`. The page that shares can send `same-origin-allow-popups` or none. The window it opens does not need cross-origin isolation to attach, so it can go without `same-origin`. Chromium can isolate either page with `Document-Isolation-Policy` instead, which keeps the opener. A share's port cannot go over a `BroadcastChannel`.
+
+A pod in an execution origin is shared by its frame, and the attached page then talks to that frame directly. A share lasts as long as the page that shares, because that frame is an iframe of it. Execution origins before 0.8.0 cannot share (`UNSUPPORTED`). Details, including the back/forward cache and `shareTabs`: [design/pod-share.md](design/pod-share.md).
+
 Always call `await pod.dispose()` when tearing down a pod so pending OPFS/workspace writes are flushed cleanly.
 
 Soon after a pod's first boot from its image's boot snapshot, a dispose can take up to about 20 s. It stores the snapshot's RAM so that the pod's next boot resumes instead of booting cold. The pod also stores it by itself once it is quiet, 10–20 s after the boot, and a dispose after that is quick. If you don't want to wait, leave the dispose to finish in the background (`void pod.dispose()`). A boot of the same pod meanwhile, in the page or another tab, doesn't wait for the store: the dispose stops storing within a second and lets go of the pod, and that boot may be cold. `pod.dispose({ deleteStorage: true })` doesn't store it.

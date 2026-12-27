@@ -95,6 +95,8 @@ const build = await pod.exec("make", [], { maxBuffer: 1 << 20, truncate: "tail" 
 
 `Pod.boot({ executionOrigin: "<url of dist/exec-frame.html on another site>", engine })` boots the pod in a hidden cross-origin iframe there: the engine, the FS and net Workers and the agent run apart from the app's origin, which they can no longer reach (storage, cookies, DOM), and the app's `Pod` forwards over one MessagePort, with the same API. `engine.fs` / `engine.net` are passed as data (`{ url, init, options }` / `{ url, options }`); only the log and console callbacks and `network.relay.getToken` may be functions. `pod.backend` is then a `RemoteBackend` (no `PodHost`; `host` is a copy of the boot message and devices). Hosting, headers and storage partitioning: `docs/deploy.md`, "Execution origin".
 
+`pod.share({ allow, onDetach? })` shares a running pod with another page: its `port` goes to that page with `window.postMessage`, where `Pod.attach(port, { timeoutMs? })` gives a `Pod` driven over it (`pod.attached`; its `backend` a `RemoteBackend` with `attached: true`). `allow` lists what that page may do (`fs: true | "read"`, `spawn`, `net`, `console`, `hostExec`, `attachGuest`, `snapshots`; the rest `EACCES`, checked where the pod runs); one share per page, its processes SIGHUP'd when it goes (`onDetach: "hangup" | "kill" | "keep"`); `share.revoke()`, `share.state`, `share.on("attach" | "detach")`. A pod in an execution origin is shared by its frame. `docs/guide.md`, "Sharing a Pod with Another Page"; `docs/design/pod-share.md`.
+
 ## Inbound networking (previews, `pod.fetch`, `pod.net.connect`)
 
 Needs a backend with `net` (a `NetPortSink` that hands MessagePorts to the net Worker, where webpod-net's `InboundBridge` serves them).
