@@ -221,6 +221,20 @@ await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
 
 在 Playwright（Linux，冷缓存，未使用 npm 的树）中，纯宿主 pod 的 `Pod.boot` 在 Chromium、WebKit、Firefox 中分别耗时 0.13 s、0.43 s 和 1.3 s，第一个 `node` 进程的输出分别在页面请求 pod 之后 0.8、1.5 和 1.9 s 到达。
 
+### 纯宿主 pod 中的命令
+
+在纯宿主 pod 中，智能体或脚本的 shell 命令能找到的（自 0.7.0 起），除 `node`、`npm`、`npx` 及应用添加的工具外：
+
+| 命令 | 来源 |
+|---|---|
+| `cd`、`echo`、`printf`、`test`、`env`、`which`、`kill`、`cat`、`head`、`tail`、`wc`、`mkdir`、`rm`、`cp`、`mv`、`touch`、`ln`、`chmod`、`basename`、`dirname`、`sleep`、`seq` 等 | 宿主 shell 的内建命令 |
+| `uname`、`hostname`、`whoami`、`id`、`nproc`、`stat`、`timeout`、`ps`、`du`、`df`、`free`、`uptime`、`file`、`tree`、`rev`、`column` | 同为宿主 shell 的内建命令（自 0.7.0 起）：给出宿主所知道的（`uname` 和 `hostname` 与 node 的 `os` 一致，`ps` 为 `/proc` 中的宿主进程，`df` 为挂载点、不含容量），支持常用选项（`stat -c`、`ps aux`、`ps -ef`、`ps -o`、`du -sh`、`timeout -s -k`、`file -b -i --mime-type`、`tree -a -L -d -I`、`column -t -s`）；其他选项在有同名程序时运行该程序 |
+| `ls`、`sort`、`uniq`、`cut`、`tr`、`date`、`mktemp`、`realpath`、`readlink`、`tee`、`od`、`base64`、`sha256sum` 等 | `@webpodjs/tool-coreutils`（uutils） |
+| `grep`、`egrep`、`fgrep`、`sed`、`awk`、`find`、`xargs`、`diff`、`patch`、`cmp`、`tar`、`gzip`、`gunzip`、`zcat`、`bzip2`、`unzip`、`xxd`、`hexdump`、`strings`、`less`、`vi` | `@webpodjs/tool-busybox`（自 0.7.0 起） |
+| `rg`、`jq` | `@webpodjs/tool-ripgrep`、`@webpodjs/tool-jq`（自 0.7.0 起） |
+
+这些内建命令在 `/usr/bin` 中也有脚本，因此 node 程序的 `spawn("uname")` 也能找到。这些包即 `hostExec.defaultTools`（默认 `true`）：启动时以固定的版本和完整性校验登记，各自在首次使用其某个命令时下载（经 pod 的网络）。不包含：`git`、`python3`、`curl` 等大型工具（由应用的 `tools` 添加）、`bc`、`zip`、`top`、`lsof`。
+
 ## 调试
 
 宿主进程有自己的 inspector（自 0.6.0 起）：带 `--inspect[=[host:]port]`、`--inspect-brk` 或 `--inspect-wait`（在命令行或 `NODE_OPTIONS` 中）启动的 node，或调用 `inspector.open()` 的 node，仍在宿主上运行，并像 node 一样在 inspector 端口上提供 Chrome DevTools Protocol。Pod 中的调试器（宿主进程中的 VS Code JavaScript 调试器、客户机程序发出的 Chrome DevTools 协议、通过 `pod.net.connect` 的应用）在程序运行的地方以宿主速度调试它。

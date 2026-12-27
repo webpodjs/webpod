@@ -63,15 +63,21 @@ async function run() {
     const probe = await pod.exec("probe", ["args", "x", "y z"]);
     out.probe = { code: probe.code, stdout: probe.stdout };
     out.probeFromShell = (await pod.exec("sh", ["-c", "probe args from-sh | cat"])).stdout;
-    // the default tools: coreutils registered (not downloaded) once the boot's registration is done
+    // the default tools: coreutils, busybox, ripgrep and jq registered (not downloaded) once the boot's registration is done
+    const DEFAULTS = ["@webpodjs/tool-busybox", "@webpodjs/tool-coreutils", "@webpodjs/tool-jq", "@webpodjs/tool-ripgrep"];
     let list = [];
-    for (let i = 0; i < 100 && !list.some((p) => p.name === "@webpodjs/tool-coreutils"); i++) {
+    for (let i = 0; i < 100 && !DEFAULTS.every((n) => list.some((p) => p.name === n)); i++) {
       list = await pod.tools.list();
-      if (!list.some((p) => p.name === "@webpodjs/tool-coreutils")) await new Promise((r) => setTimeout(r, 200));
+      if (!DEFAULTS.every((n) => list.some((p) => p.name === n))) await new Promise((r) => setTimeout(r, 200));
     }
+    out.lazyDefaults = list.filter((p) => DEFAULTS.includes(p.name) && p.lazy).map((p) => p.name).sort();
     const cu = list.find((p) => p.name === "@webpodjs/tool-coreutils");
     out.defaults = cu ? { lazy: !!cu.lazy, ls: cu.commands.includes("ls"), low: (cu.low ?? []).includes("ls") } : null;
     out.lsLauncher = (await pod.exec("sh", ["-c", "command -v ls"])).stdout.trim();
+    out.launchers = (await pod.exec("sh", ["-c", "command -v grep sed awk find xargs tar rg jq"])).stdout;
+    // the shell's system information and file utilities, from the shell and as /usr/bin's programs
+    out.sysinfo = (await pod.exec("sh", ["-c", "uname -s; id -u; nproc > /dev/null && echo nproc; stat -c %s /workspace/s.txt; file /workspace/s.txt; timeout 5 true && echo timeout; command -v uname"])).stdout;
+    out.unameNode = (await pod.exec("node", ["-e", "console.log(require('child_process').execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim())"])).stdout.trim();
   } finally {
     await pod.dispose();
   }
