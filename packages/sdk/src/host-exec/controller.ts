@@ -1219,8 +1219,11 @@ export class HostExecController implements HostExecSide {
     return refusedProcess(`${req.command}: ${reason} needs the guest; this pod has none (guest: false)`);
   }
 
-  /** Starts `req` as a host process, or returns null: it runs in the guest. */
-  spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
+  /**
+   * Starts `req` as a host process, or returns null: it runs in the guest. `at`: the pid it has (and its parent), one a
+   * host process's child was given already (node-pty's program on a host terminal: its `pid` is the process's).
+   */
+  spawn(req: BackendSpawnRequest, at?: { pid: number; ppid: number }): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
     const route = routeTopLevel(req, { ...this.#route(), ...(this._noGuest() ? { noGuest: true as const } : {}) });
     if (!route && this._noGuest()) {
@@ -1231,7 +1234,7 @@ export class HostExecController implements HostExecSide {
       const asShell = BUILTIN_PROGRAMS.includes(name) ? { ...req, command: "sh", args: ["-c", '"$0" "$@"', name, ...req.args] } : req;
       const shell = hostShellRoute(asShell, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
       if (shell && "reason" in shell) return this.#refuse(req, shell.reason);
-      if (shell) return new HostProcess(this, { ...asShell, env: shell.env }, shell.argv, shell.cwd);
+      if (shell) return new HostProcess(this, { ...asShell, env: shell.env }, shell.argv, shell.cwd, undefined, at);
     }
     if (!route) {
       // (the backend's spawn refuses it: no guest)
@@ -1245,7 +1248,7 @@ export class HostExecController implements HostExecSide {
       this.#listeners.emit("fallback", { pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }
-    return new HostProcess(this, req, route.argv, route.cwd, route.tool);
+    return new HostProcess(this, req, route.argv, route.cwd, route.tool, at);
   }
 
   /** @internal `status` changed (an execution origin's mirror); returns the unsubscribe. */
@@ -2482,6 +2485,9 @@ export class HostExecController implements HostExecSide {
       if (!w) return {};
       const p = w.proc!, o = this.#o;
       const proc: ProcEntry = { pid: w.pid!, ppid: w.ppid ?? 1, uid: w.identity?.uid ?? o.uid ?? 0, gid: w.identity?.gid ?? o.gid ?? 0, argv: p.argv ?? [], env: p.env ?? {}, cwd: p.cwd ?? "/", ...(p.start !== undefined ? { start: p.start } : {}) };
+      // (on a host terminal: its group, its session and the terminal's foreground group, as tcgetpgrp says it)
+      const e = this.#table.get(w.pid!);
+      if (e?.sid !== undefined && e.pgid !== undefined) Object.assign(proc, { pgid: e.pgid, sid: e.sid, tty: ptsDevice(e.sid), tpgid: this._foreground(e.sid) });
       return { proc };
     }
     if (m.op === "fds") {
@@ -3072,9 +3078,10 @@ export class HostExecController implements HostExecSide {
     let p: BackendProcess;
     try {
       const req = { command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) };
-      // A host-only pod's terminal (node-pty's) is a host one: its program a host process on a terminal of the page's.
+      // A host-only pod's terminal (node-pty's) is a host one: its program a host process on a terminal of the page's,
+      // with the pid its owner was given (its table entry, /proc's, the process group and session it leads).
       if (spec.pty && this._noGuest()) {
-        const host = this.spawn(req);
+        const host = this.spawn(req, { pid: spec.pid, ppid: spec.ppid });
         if (!host) throw new Error(`${spec.file} is not a host program, and this pod has no guest (guest: false)`);
         p = host;
       } else p = this.#backend.spawn(req);
@@ -3122,7 +3129,11 @@ export class HostExecController implements HostExecSide {
         for (const wake of credit.splice(0)) wake();
       }
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => (release(), signal(sig)), untaken: release, ...(spec.detached ? { detached: true } : {}) });
+    // (a host process has its own entry, by the same pid)
+    const own = p.runner !== "host";
+    // (its output goes as it comes once it ended, as once its owner is gone: its owner may not take the rest)
+    if (!own) void p.exit.then(release, release);
+    if (own) this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => (release(), signal(sig)), untaken: release, ...(spec.detached ? { detached: true } : {}) });
     // An owner that acknowledges its output (outAcks) waits for its stdin writes too, once told they are acknowledged.
     if (spec.outAcks) port.postMessage({ type: "acks" });
     if (this.#gone.delete(spec.pid)) signal("SIGKILL");
@@ -3153,7 +3164,7 @@ export class HostExecController implements HostExecSide {
       )
       .finally(() => {
         ended = true;
-        this._unregister(spec.pid);
+        if (own) this._unregister(spec.pid);
         port.close();
       });
   }
@@ -3393,6 +3404,9 @@ interface ToolPlan {
   check: { mark: string; size: number | null } | null;
 }
 type ResolveTool = (req: { launcher: string; args: string[]; env: Record<string, string>; cwd: string }, fs: { text(path: string): string | null; exists(path: string): boolean }) => ToolPlan;
+
+/** A host terminal's device number, as Linux's for /dev/pts/<its session> (major 136; new_encode_dev's bits). */
+const ptsDevice = (sid: number) => (136 << 8) | (sid & 0xff) | ((sid & ~0xff) << 12);
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 /** What host-exec's WASI runner gives a tool's program, by its abi (host-exec's spawn-route.js RUNNER_NEEDS). */
@@ -3832,6 +3846,8 @@ class HostProcess implements BackendProcess {
   readonly #req: BackendSpawnRequest;
   readonly #argv: string[];
   readonly #pidValue: number;
+  /** Its parent's pid, a host process's (spawn's at), else none: the app's. */
+  readonly #ppid: number | undefined;
   /** Its stdout and stderr: a pipe's, what the Worker wrote taken once it is read (its StartMessage.outCredit). */
   readonly #out: [ProcessOutput, ProcessOutput] = [new ProcessOutput(), new ProcessOutput()];
   readonly #credit = outCredit();
@@ -3859,12 +3875,13 @@ class HostProcess implements BackendProcess {
   #feeding = false;
   readonly #stdinCap: number;
 
-  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string) {
+  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string, at?: { pid: number; ppid: number }) {
     this.#c = c;
     this.#req = req;
     this.#argv = argv;
     this.#tool = tool;
-    this.#pidValue = c._pid();
+    this.#pidValue = at?.pid ?? c._pid();
+    this.#ppid = at?.ppid;
     this.pid = Promise.resolve(this.#pidValue);
     const o = c._options();
     this.#stdinCap = o.stdinBytes ?? 1 << 16;
@@ -3888,7 +3905,7 @@ class HostProcess implements BackendProcess {
     });
     this.exit = new Promise((r) => (this.#resolveExit = r));
     // (another process's signal: to its handler, as kill() gives it; SIGPIPE does nothing to it: node ignores it)
-    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}) });
+    c._register({ pid: this.#pidValue, ppid: this.#ppid ?? 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}) });
     void this.#start({ ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env }, cwd);
   }
 
@@ -3911,6 +3928,7 @@ class HostProcess implements BackendProcess {
       }
       this.#worker = w;
       w.pid = this.#pidValue;
+      if (this.#ppid !== undefined) w.ppid = this.#ppid;
       w.report = (m) => this.#onReport(m);
       if (this.#term) {
         // (a spawnSync child's, which reports to the controller: its reads of the terminal, its raw mode)
@@ -3926,7 +3944,7 @@ class HostProcess implements BackendProcess {
       // (WEBPOD_HOST_STATS: where a wasm program's start went, for its stats trace)
       const marks = wasm && program.env.WEBPOD_HOST_STATS ? { marks: { queued: Math.round(slot - t0), plan: Math.round(planned - slot), worker: Math.round(performance.now() - planned) } } : {};
       const tty = this.#term ? { tty: [true, true, true], size: { ...this.#size }, stdinDemand: true } : {};
-      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...tty, ...marks, ...c._startFields(w) });
+      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: this.#ppid ?? 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...tty, ...marks, ...c._startFields(w) });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
       if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);
