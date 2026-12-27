@@ -76,3 +76,23 @@ test("the directories on the way to the mount points, as Linux has them under it
   assert.throws(() => t.stat("/run/webpod/tools", false), (e) => e.code === "ENOENT");
   assert.throws(() => t.mkdir("/run/x"), (e) => e.code === "EROFS");
 });
+
+test("a link to a directory, on the way of a path (a package's copy linked to another one's)", () => {
+  const t = roTree(pack([["/opt/m/node_modules/a/node_modules/zod/package.json", 0o100644, "{}"], ["/opt/m/node_modules/b/node_modules/zod", 0o120777, "../../a/node_modules/zod"], ["/opt/m/abs", 0o120777, "/opt/m/node_modules/a"]]), { execPath: "/usr/local/bin/node" });
+  const escapes = (f, to) => assert.throws(f, (e) => e.constructor.name === "P9Escape" && e.path === to);
+  const into = "/opt/m/node_modules/a/node_modules/zod";
+  // below the link: its target's, the rest of the path after it
+  escapes(() => t.stat("/opt/m/node_modules/b/node_modules/zod/package.json", true), into + "/package.json");
+  escapes(() => t.stat("/opt/m/node_modules/b/node_modules/zod/package.json", false), into + "/package.json");
+  escapes(() => t.open("/opt/m/node_modules/b/node_modules/zod/package.json", 0), into + "/package.json");
+  escapes(() => t.stat("/opt/m/node_modules/b/node_modules/zod/missing.js", true), into + "/missing.js");
+  escapes(() => t.realpath("/opt/m/abs/node_modules"), "/opt/m/node_modules/a/node_modules");
+  escapes(() => t.mkdir("/opt/m/abs/x"), "/opt/m/node_modules/a/x");
+  // the link itself: listed, followed when read as a directory
+  escapes(() => t.readdir("/opt/m/node_modules/b/node_modules/zod"), into);
+  assert.equal(t.readlink("/opt/m/node_modules/b/node_modules/zod"), "../../a/node_modules/zod");
+  assert.equal(t.stat("/opt/m/node_modules/b/node_modules/zod", false).mode & 0o170000, 0o120000);
+  // not below a link: as before
+  assert.throws(() => t.stat("/opt/m/node_modules/b/missing", true), (e) => e.code === "ENOENT");
+  assert.equal(read(t, into + "/package.json"), "{}");
+});
