@@ -232,7 +232,7 @@ const moduleOf1 = (file, own) => {
 const CHUNKS = [
   ["better-sqlite3", "impl-better-sqlite3.js"], ["node-sqlite3", "impl-node-sqlite3.js"], ["lmdb", "impl-lmdb.js"],
   ["parcel", "impl-parcel.js"], ["sharp", "impl-sharp.js"], ["password-hash", "impl-password-hash.js"],
-  ["extract-zip", "impl-extract-zip.js"], ["node-pty", "impl-node-pty.js"], ["prisma-engine", "prisma-engine.js"], ["coverage", "coverage.js"],
+  ["extract-zip", "impl-extract-zip.js"], ["node-pty", "impl-node-pty.js"], ["node-addon-system", "impl-flock.js"], ["prisma-engine", "prisma-engine.js"], ["coverage", "coverage.js"],
   // the host inspector (docs/design/host-inspector.md): loaded when a process opens it
   ["inspector", ["inspector/instrument.js", "inspector/runtime.js", "inspector/mailbox.js", "inspector/agent.js", "inspector/process.js"]],
 ];
