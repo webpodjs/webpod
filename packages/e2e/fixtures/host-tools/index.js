@@ -50,6 +50,8 @@ async function run() {
     out.env0 = { code: env0.code, probe: env0.stdout.split("\0").includes("WP_PROBE=a b"), nul: env0.stdout.endsWith("\0") && !env0.stdout.includes("\n") };
     const base = await pod.exec("/usr/bin/basename", ["/a/b/c.txt", ".txt"]);
     out.pageBuiltin = base.code + " " + base.stdout.trim();
+    // a sandbox runner a program only probes for (bwrap): not found at once, no needsguest (a page would boot its guest)
+    out.bwrap = (await pod.exec("node", ["-e", "const r = require('child_process').spawnSync('bwrap', ['--ro-bind', '/', '/', 'true']); console.log(r.error && r.error.code, r.status)"])).stdout.trim();
     off();
     out.needsguest = needs;
     // sync: the host's (the FS Worker's stores), a file system's, a file's

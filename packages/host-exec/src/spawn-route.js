@@ -31,6 +31,12 @@ export const WASI_TABLE = [
   { test: /(?:^|\/)(?:@esbuild\/linux-x64|esbuild)\/bin\/esbuild$/, pkg: (p) => p.replace(/\/bin\/esbuild$/, "/package.json"), name: "esbuild-wasip1" },
 ];
 
+// Sandbox runners a program looks for only to probe them (DeepSeek Harness's local sandbox spawns bwrap before its
+// Landlock launcher): in a pod without its guest (a host-only one, or one before attachGuest), one the host has not got
+// is not found at once, without a needsguest, which a page may answer with the guest's boot.
+export const PROBED_ONLY = new Set(["bwrap", "firejail", "nsjail", "sandbox-exec"]);
+export const probedOnly = (file, reason) => reason === "not found on the host" && PROBED_ONLY.has(String(file).split("/").pop());
+
 export const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22 };
 const SHELLS = new Set(["sh", "bash", "dash", "ash"]);
 // The node options host mode runs with, the shim's (crates/webpod-agent/src/shim.rs plan(), and the SDK's route.ts for
