@@ -24,7 +24,9 @@ const EXEC_ELF = (() => {
   return b;
 })();
 const parentOf = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
-const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/")) || "/") !== "/";) dirs.add(d); };
+// (up to the first one dirs has: its own are there too, as only parents() adds below "/"; a tree's sorted paths share
+// theirs with the entry before: DeepSeek Harness's 11,500 entries have 2,600 directories)
+const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/")) || "/") !== "/";) { if (dirs.has(d)) return; dirs.add(d); } };
 
 // onWrite(path): a write here (the guest's root file system, which is writable there and of which this is a host
 // process's read-only copy) before it fails with EROFS: worker.js runs the process in the guest instead if nothing visible
