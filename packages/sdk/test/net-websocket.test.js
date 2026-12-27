@@ -149,7 +149,8 @@ test("pod.net.webSocket: handshake with the pod's cookies, messages, fragments, 
   assert.equal(ws.protocol, "mux");
   const s = sockets[0];
   assert.match(s.request[0], /^GET \/api\/remote\.mux\?x=1 HTTP\/1\.1$/);
-  assert.ok(s.request.includes("Host: 127.0.0.1:8080"));
+  // (as pod.fetch's requests say, the net Worker's: a server sees one authority, however the page names the loopback)
+  assert.ok(s.request.includes("Host: localhost:8080"));
   assert.ok(s.request.includes("Origin: http://127.0.0.1:8080"));
   assert.equal((await greeting).data, "cookie=scoped=1; sid=abc");
   assert.equal(pod.net.cookies.header("http://127.0.0.1:8080/api/remote.mux"), "scoped=1; ws=1; sid=abc", "the handshake's Set-Cookie is kept (for /api: its URL's directory)");

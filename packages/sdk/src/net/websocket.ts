@@ -126,7 +126,7 @@ export class PodWebSocket extends EventTarget {
     const writer = (this.#writer = socket.writable.getWriter());
     const key = base64(crypto.getRandomValues(new Uint8Array(16)));
     const lines = [
-      `GET ${t.target} HTTP/1.1`, `Host: ${t.url.host}`, "Upgrade: websocket", "Connection: Upgrade",
+      `GET ${t.target} HTTP/1.1`, `Host: localhost:${t.port}`, "Upgrade: websocket", "Connection: Upgrade",
       `Sec-WebSocket-Key: ${key}`, "Sec-WebSocket-Version: 13",
     ];
     if (protocols.length) lines.push(`Sec-WebSocket-Protocol: ${protocols.join(", ")}`);
