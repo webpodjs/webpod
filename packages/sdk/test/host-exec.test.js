@@ -1762,6 +1762,99 @@ test("trees in the guest (hostTrees): every tree but npm's, at its roots, once t
   await pod.dispose();
 });
 
+test("a deferred tree (addTree): its entries at once, its parts as they load (background or on demand), the guest's once all are in", async () => {
+  const te = new TextEncoder();
+  // A tree of these files (host-exec's format), cut into parts before the entries at cuts; load records each part asked for.
+  const deferred = (files, cuts, load) => {
+    const entries = [], bytes = [];
+    let o = 0;
+    for (const [path, data] of files) {
+      const p = te.encode(path), d = te.encode(data), h = new Uint8Array(12 + p.length), dv = new DataView(h.buffer);
+      dv.setUint32(0, p.length, true);
+      h.set(p, 4);
+      dv.setUint32(4 + p.length, 0o100644, true);
+      dv.setUint32(8 + p.length, d.length, true);
+      entries.push([path, 0o100644, o + h.length, d.length]);
+      bytes.push(h, d);
+      o += h.length + d.length;
+    }
+    const full = new Uint8Array(o);
+    let k = 0;
+    for (const b of bytes) (full.set(b, k), (k += b.length));
+    const starts = [0, ...cuts.map((i) => entries[i][2] - 12 - te.encode(entries[i][0]).length), o];
+    const parts = starts.slice(0, -1).map((s, i) => ({ offset: s, size: starts[i + 1] - s }));
+    return { tree: { size: o, entries, parts, load: (i) => load(i, full.slice(parts[i].offset, parts[i].offset + parts[i].size)) }, full, parts };
+  };
+  const files = [["/srv/a.js", "AAAA"], ["/srv/b.js", "BBBB"], ["/srv/c.js", "CCCC"]];
+  const added = [];
+  const logs = [];
+  const be = backend();
+  be.hostTrees = { add: async (buf, roots) => (added.push([buf, roots]), { kept: [] }) };
+  const workers = hostWorkers();
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, onLog: (l, t) => logs.push(l + " " + t) } });
+  const read = async (part) => JSON.parse((await pod.exec("node", js(["treeRead", part]))).stdout);
+  // "demand": only the parts a process waits for.
+  const asked = [];
+  const d1 = deferred(files, [1, 2], async (i, b) => (asked.push(i), b));
+  await pod.hostExec.addTree(d1.tree, { roots: ["/srv"], fill: "demand" });
+  const info = JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+  // (its entries' headers there from the start: the first path's length)
+  assert.deepEqual(info.trees.at(-1), ["deferred", 1, "/srv/a.js".length]);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(await read(1), { state: 1, bytes: [...d1.full.subarray(d1.parts[1].offset, d1.parts[1].offset + 4)] });
+  assert.deepEqual(asked, [1]);
+  assert.deepEqual(await read(1), { state: 1, bytes: [...d1.full.subarray(d1.parts[1].offset, d1.parts[1].offset + 4)] });
+  assert.deepEqual(asked, [1]);
+  // (not the guest's while parts are not in)
+  assert.equal(added.length, 0);
+  await read(0);
+  await read(2);
+  await until(() => added.length === 1);
+  assert.deepEqual(added[0][1], ["/srv"]);
+  assert.deepEqual(new Uint8Array(added[0][0]), d1.full);
+  // "background" (the default): every part once it is added, one a process waits for first; a part that fails: EIO for
+  // its files' reads (state 2), logged, and the tree not the guest's; a read of it a second later loads it again.
+  const gates = [];
+  const order = [];
+  let failed = false;
+  const d2 = deferred(files, [1, 2], (i, b) => (order.push(i), new Promise((r, j) => gates.push([i, () => (i === 2 && !failed ? ((failed = true), j(new Error("HTTP 500"))) : r(b))]))));
+  await pod.hostExec.addTree(d2.tree, { roots: ["/srv"] });
+  await until(() => order.length === 2);
+  assert.deepEqual(order, [0, 1]);
+  const waiting = read(2);
+  await until(() => order.length === 3);
+  assert.deepEqual(order, [0, 1, 2]);
+  for (const [, go] of gates.splice(0)) go();
+  assert.deepEqual(await waiting, { state: 2, bytes: ["/srv/c.js".length, 0, 0, 0] });
+  assert.ok(logs.some((l) => /^warn host-exec: a deferred tree's part 2 could not be loaded \(HTTP 500\)/.test(l)), logs.join("\n"));
+  assert.deepEqual((await read(0)).state, 1);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(added.length, 1);
+  // (at once: still failed, not loaded again)
+  assert.deepEqual((await read(2)).state, 2);
+  assert.deepEqual(order, [0, 1, 2]);
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.deepEqual((await read(2)).state, 2);
+  await until(() => order.length === 4);
+  gates.splice(0)[0][1]();
+  await until(() => added.length === 2);
+  assert.deepEqual(await read(2), { state: 1, bytes: [...d2.full.subarray(d2.parts[2].offset, d2.parts[2].offset + 4)] });
+  // A part whose bytes are not the tree's where its entries' headers are: failed, its buffer as it was.
+  const d3 = deferred(files, [1, 2], async (i, b) => (i === 1 && (b[0] ^= 1), b));
+  await pod.hostExec.addTree(d3.tree, { roots: ["/srv"], fill: "demand" });
+  assert.deepEqual(await read(1), { state: 2, bytes: [...d3.full.subarray(d3.parts[1].offset, d3.parts[1].offset + 4)] });
+  assert.ok(logs.some((l) => /^warn host-exec: a deferred tree's part 1 could not be loaded \(its bytes at \d+ are not the tree's entries'/.test(l)), logs.join("\n"));
+  // Not a tree: EINVAL.
+  const bad = (change) => assert.rejects(pod.hostExec.addTree({ ...d1.tree, ...change }), (e) => e instanceof WebPodError && e.code === "EINVAL");
+  await bad({ parts: [{ offset: 0, size: 3 }] });
+  await bad({ parts: [] });
+  await bad({ entries: d1.tree.entries.slice(1) });
+  await bad({ entries: [["relative", 0o100644, 20, 0]] });
+  await assert.rejects(pod.hostExec.addTree(d1.tree, { fill: "eager" }), (e) => e instanceof WebPodError && e.code === "EINVAL");
+  await pod.dispose();
+});
+
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {
   const { pod, be, workers } = await boot({ pool: 1 });
   await until(() => be.list.length === 1 && typeof be.list[0].onerror === "function");

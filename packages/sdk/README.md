@@ -45,6 +45,8 @@ await p.kill("SIGINT");
 await p.exit; // { code: number | null, signal: Signal | null }, dropped when some output was ("Output")
 
 await pod.exec("ls", ["-l"]); // { code, signal, stdout, stderr } as text, 16 MiB of each at most
+const h = pod.spawn("node", ["server.js"], { ipc: true }); // a host node process (hostExec) with node's IPC channel
+h.ipc.on("message", (m) => console.log(m)); // its process.send(m); h.ipc.send({ hi: 1 }) -> its process.on("message")
 await pod.fs.writeFile("/workspace/a.txt", "hi");
 await pod.fs.readFile("/workspace/a.txt", "utf8");
 await pod.fs.readdir("/"); await pod.fs.mkdir("/x", { recursive: true }); await pod.fs.stat("/x"); await pod.fs.rm("/x", { recursive: true });

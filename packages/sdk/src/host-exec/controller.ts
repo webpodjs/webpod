@@ -1,4 +1,4 @@
-import { STDIO_RUNNER } from "../agent/protocol.js";
+import { LANDLOCK_RUNNER, type LandlockLayerMsg, STDIO_RUNNER } from "../agent/protocol.js";
 import { WebPodError } from "../errors.js";
 import { holdUntilPageCached } from "../bfcache.js";
 import { constrainedDevice } from "../features.js";
@@ -10,11 +10,13 @@ import { PipeWriter, createPipe } from "./pipe.js";
 import { EOF, LineDiscipline, SIGWINCH } from "./terminal.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { IPC_ENV, IPC_FD } from "./ipc.js";
+import { type AssetResult, type ChildSpec, type LandlockLayer, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WireTree, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 import { VERSION } from "../version.js";
+import { NO_GUEST, NO_GUEST_YET } from "../host/backend.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
 // ended this long for its drain (#endThread).
@@ -254,6 +256,38 @@ export type { HostExecEvent, HostExecEvents, HostExecFallback, HostExecNeedsGues
 /** A read-only tree for host processes (npm-tree.bin's format, packages/host-exec/src/ro-tree.js), or a URL to fetch it from. */
 export type HostTree = SharedArrayBuffer | ArrayBuffer | string;
 
+/**
+ * A read-only tree whose entries are known at once and whose files' data comes later, in parts (addTree): processes see
+ * every entry from the start (stat, readdir, links), and a read of a file whose part is not in yet waits for it.
+ */
+export interface DeferredHostTree {
+  /** The tree's bytes (npm-tree.bin's format: each entry's header, then its data). */
+  size: number;
+  /**
+   * Its entries, in the tree's order: path, mode, the offset of its data in the tree and its size; a link's target
+   * (its data, which is there from the start). They follow each other with no gap from 0 to size.
+   */
+  entries: [path: string, mode: number, offset: number, size: number, target?: string][];
+  /** Its parts: consecutive ranges of the tree from 0 to size, each cut at entries. */
+  parts: { offset: number; size: number }[];
+  /**
+   * A part's bytes (the tree's, from its offset): asked for when a process waits for it or to fill the tree, and
+   * again when a process reads a file of a part whose load failed (a second after it failed at the soonest). Its
+   * entries' headers and links' targets must be the ones entries says; a load that takes longer than a minute fails.
+   */
+  load(part: number): Promise<ArrayBuffer | Uint8Array>;
+}
+
+/** addTree's options. */
+export interface AddTreeOptions {
+  roots?: string[];
+  /**
+   * A deferred tree's parts: "background" (default) loads them one after the other once it is added, those a process
+   * waits for first; "demand" only those a process waits for.
+   */
+  fill?: "background" | "demand";
+}
+
 export interface PodHostExec {
   readonly status: HostExecStatus;
   /** false: processes started from now on run in the guest; running ones are not affected. */
@@ -263,9 +297,12 @@ export interface PodHostExec {
    * started once it resolves see its files, its entries over the earlier trees' at the same paths; running ones do
    * not. `roots`: the paths of it the guest's node shim hands to the host (default: its packages' directories and its
    * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there). Several
-   * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change.
+   * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change. A
+   * DeferredHostTree: added at once, its entries, and its data as its parts come (AddTreeOptions.fill); a process
+   * that reads a file whose part is not in yet waits for it (EIO if its load failed, and that read asks for it again).
+   * The guest gets it once all its parts are in.
    */
-  addTree(tree: HostTree | HostTree[], options?: { roots?: string[] }): Promise<void>;
+  addTree(tree: HostTree | HostTree[] | DeferredHostTree, options?: AddTreeOptions): Promise<void>;
   /**
    * "fallback": a process meant for the host runs in the guest instead. "needsguest": a pod without a guest was asked
    * for a program only a guest would run (HostExecNeedsGuest).
@@ -370,8 +407,21 @@ const SLOT_WARN_MS = 2000;
 const SIGPIPE = 13;
 const SIGKILL = 9;
 /** The host shell's builtins that are programs too (host-exec's wsh.js): /usr/bin's in a pod without a guest. */
-const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "cp", "dirname", "echo", "env", "false", "head", "kill", "ln", "mkdir", "mkfifo", "mv", "printenv", "printf", "pwd", "rm", "rmdir", "seq", "sleep", "stty", "sync", "tail", "test", "touch", "true", "tty", "wc", "which", "yes"];
+const BUILTIN_PROGRAMS = ["[", "basename", "cat", "chmod", "clear", "column", "cp", "df", "dirname", "du", "echo", "env", "false", "file", "free", "head", "hostname", "id", "kill", "ln", "mkdir", "mkfifo", "mv", "nproc", "printenv", "printf", "ps", "pwd", "rev", "rm", "rmdir", "seq", "sleep", "stat", "stty", "sync", "tail", "test", "timeout", "touch", "tree", "true", "tty", "uname", "uptime", "wc", "which", "whoami", "xdg-user-dir", "yes"];
 /** A read-only tree in host-exec's format (src/ro-tree.js): each entry its path's length and path, mode, data's length and data. */
+// Landlock's rights (host-exec's src/landlock.js A): --ro's (execute, read, list), every one (--rw), a file's.
+const LANDLOCK_RO = 13, LANDLOCK_ALL = 65535, LANDLOCK_FILE = 49159;
+
+/** The layers an agent reports for a shim (HostSpawn's landlock), as a host process's: no launcher (the agent applies them). */
+export function agentLandlock(layers: LandlockLayerMsg[] | undefined): LandlockLayer[] {
+  return (layers ?? []).map((l) => ({ rules: l.rules.map((x) => ({ ...x, rights: (x.rw ? LANDLOCK_ALL : LANDLOCK_RO) & (x.dir ? LANDLOCK_ALL : LANDLOCK_FILE) })), launcher: "" }));
+}
+
+/** A thread's start of a confined process (its Entry's landlock): the same layers, no line of the launcher's. */
+function landlockOf(e: { landlock?: LandlockLayer[] } | undefined): { landlock?: LandlockLayer[] } {
+  return e?.landlock?.length ? { landlock: e.landlock } : {};
+}
+
 function treeOf(files: { path: string; mode: number; data: string }[]): SharedArrayBuffer {
   const enc = new TextEncoder();
   const parts = files.map((f) => [enc.encode(f.path), enc.encode(f.data), f.mode] as const);
@@ -550,6 +600,8 @@ interface Entry {
   sid?: number;
   /** spawn's process group (ChildSpec.pgroup): 0 one of its own, else that group, of its session. */
   pgroup?: number;
+  /** A confined process's layers of landlock-run's rules (its parent's and its spawn's), which its children inherit. */
+  landlock?: LandlockLayer[];
   /**
    * Its stop and continuation (SIGSTOP's, SIGTSTP's, SIGCONT's: docs/design/host-terminal.md, 3.5): a node child's, which
    * waits on its stop word. None: it does not stop (a guest child, a wasm one, a terminal's own process).
@@ -687,6 +739,11 @@ export class HostExecController implements HostExecSide {
   readonly #added: { buf: SharedArrayBuffer; roots?: string[] }[] = [];
   /** The trees handed to the guest (the backend's hostTrees), and the last of those hand-overs (one at a time). */
   readonly #treesInGuest = new Set<SharedArrayBuffer>();
+  /** The deferred trees (addTree's DeferredHostTree), by their buffer, and by the id their Workers ask with. */
+  readonly #deferred = new Map<SharedArrayBuffer, Deferred>();
+  readonly #deferredById = new Map<number, Deferred>();
+  /** The last deferred tree's id (never one again: a Worker of a tree from before a reset may still ask with it). */
+  #deferredIds = 0;
   #treesToGuestDone: Promise<void> = Promise.resolve();
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
@@ -822,6 +879,11 @@ export class HostExecController implements HostExecSide {
   /** A host-only pod (docs/design/host-only.md): no guest will ever run what host mode cannot. */
   _noGuest(): boolean {
     return this.#backend.guestState === "none";
+  }
+
+  /** A pod without a guest that can boot one (guest: "on-demand", before pod.attachGuest()). */
+  _attachable(): boolean {
+    return !!this.#backend.attachGuest;
   }
 
   #guestBooting(): boolean {
@@ -967,6 +1029,12 @@ export class HostExecController implements HostExecSide {
       const npm = this.#baseLoaded?.[0];
       for (const t of trees) {
         if (t === npm || this.#treesInGuest.has(t)) continue;
+        // (a deferred tree once all its parts are in: the guest's reads do not wait for them)
+        const d = this.#deferred.get(t);
+        if (d && !d.complete) {
+          void d.done.then(() => this.#treesToGuest());
+          continue;
+        }
         this.#treesInGuest.add(t);
         const roots = this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath);
         try {
@@ -1011,13 +1079,24 @@ export class HostExecController implements HostExecSide {
     const s = this.#sessions!;
     const roots = trees.flatMap((t) => this.#added.find((a) => a.buf === t)?.roots ?? treeRoots(t, this.#execPath));
     const sorted = [...new Set(roots)].sort();
-    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", "node --inspect", STDIO_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch", "node --inspect", STDIO_RUNNER, LANDLOCK_RUNNER] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...sorted.filter((r) => !sorted.some((o) => o !== r && (r === o || r.startsWith(o === "/" ? o : o + "/"))))], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
-  async addTree(tree: HostTree | HostTree[], options: { roots?: string[] } = {}): Promise<void> {
+  async addTree(tree: HostTree | HostTree[] | DeferredHostTree, options: AddTreeOptions = {}): Promise<void> {
     if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
     const roots = options.roots;
     if (roots !== undefined && (!Array.isArray(roots) || roots.some((r) => typeof r !== "string" || !r.startsWith("/")))) throw new WebPodError("EINVAL", "addTree: roots are absolute paths");
+    if (isDeferredTree(tree)) {
+      if (options.fill !== undefined && options.fill !== "background" && options.fill !== "demand") throw new WebPodError("EINVAL", 'addTree: fill is "background" or "demand"');
+      const d = deferredTree(tree, ++this.#deferredIds, options.fill ?? "background");
+      await this.#loadTrees().catch(() => {});
+      this.#deferred.set(d.buf, d);
+      this.#deferredById.set(d.id, d);
+      this.#added.push({ buf: d.buf, ...(roots ? { roots: roots.map((r) => r.replace(/(.)\/+$/, "$1")) } : {}) });
+      await Promise.all([this.#announce(), this.#treesToGuest()]);
+      this.#fillTree(d);
+      return;
+    }
     const parts = Array.isArray(tree) ? tree : [tree];
     if (!parts.length) throw new WebPodError("EINVAL", "addTree: no tree");
     // (in parallel: a tree in parts fetched at once, each one where the pod runs)
@@ -1216,13 +1295,21 @@ export class HostExecController implements HostExecSide {
   /** A start a pod without a guest cannot do: refused, told to needsguest listeners. */
   #refuse(req: BackendSpawnRequest, reason: string): BackendProcess & { runner: HostRunner } {
     this.#listeners.emit("needsguest", { pid: null, argv: [req.command, ...req.args], reason });
-    return refusedProcess(`${req.command}: ${reason} needs the guest; this pod has none (guest: false)`);
+    return refusedProcess(`${req.command}: ${reason} needs the guest; ${noGuestYet(this._attachable())}`);
   }
 
-  /** Starts `req` as a host process, or returns null: it runs in the guest. */
-  spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
+  /**
+   * Starts `req` as a host process, or returns null: it runs in the guest. `at`: the pid it has (and its parent), one a
+   * host process's child was given already (node-pty's program on a host terminal: its `pid` is the process's).
+   */
+  spawn(req: BackendSpawnRequest, at?: { pid: number; ppid: number }): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
     const route = routeTopLevel(req, { ...this.#route(), ...(this._noGuest() ? { noGuest: true as const } : {}) });
+    // An IPC channel is a host node process's only: node's lib opens it (the guest's processes, a tool's program on the
+    // WASI runner and the host shell have none).
+    if (req.ipc && (route?.runner !== "host" || route.tool)) {
+      return refusedProcess(`${req.command}: an IPC channel (ipc: true) needs a host node process; this runs ${route?.runner === "host" ? "a tool's program" : route ? `in the guest (${route.reason})` : "elsewhere than host node"}`);
+    }
     if (!route && this._noGuest()) {
       // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
       // A builtin of the host shell's that is a program too (/usr/bin's, BUILTIN_PROGRAMS): run by the host shell, as its
@@ -1231,7 +1318,7 @@ export class HostExecController implements HostExecSide {
       const asShell = BUILTIN_PROGRAMS.includes(name) ? { ...req, command: "sh", args: ["-c", '"$0" "$@"', name, ...req.args] } : req;
       const shell = hostShellRoute(asShell, { execPath: this.#execPath, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
       if (shell && "reason" in shell) return this.#refuse(req, shell.reason);
-      if (shell) return new HostProcess(this, { ...asShell, env: shell.env }, shell.argv, shell.cwd);
+      if (shell) return new HostProcess(this, { ...asShell, env: shell.env }, shell.argv, shell.cwd, undefined, at);
     }
     if (!route) {
       // (the backend's spawn refuses it: no guest)
@@ -1245,7 +1332,7 @@ export class HostExecController implements HostExecSide {
       this.#listeners.emit("fallback", { pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
       return null;
     }
-    return new HostProcess(this, req, route.argv, route.cwd, route.tool);
+    return new HostProcess(this, req, route.argv, route.cwd, route.tool, at);
   }
 
   /** @internal `status` changed (an execution origin's mirror); returns the unsubscribe. */
@@ -1283,6 +1370,16 @@ export class HostExecController implements HostExecSide {
     this.#baseTrees = undefined;
     this.#baseLoaded = null;
     this.#added.length = 0;
+    // (a deferred tree's parts not in: failed, for the readers that wait for them in Workers that outlive the pod)
+    for (const d of this.#deferred.values()) {
+      for (let i = 0; i < d.parts.length; i++) {
+        if (Atomics.load(d.state, i) === PART_IN) continue;
+        Atomics.store(d.state, i, PART_FAILED);
+        Atomics.notify(d.state, i);
+      }
+    }
+    this.#deferred.clear();
+    this.#deferredById.clear();
     this.#treesInGuest.clear();
     this.#assets.clear();
     return warm;
@@ -1381,7 +1478,7 @@ export class HostExecController implements HostExecSide {
    * @internal What a start to `w` carries besides its process: rootFiles (the pod's CA), when there are some; the wasm
    * Modules compiled since it booted (wasmModules), which a Worker of the pool booted ahead has not got.
    */
-  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: SharedArrayBuffer[]; libChunks?: Record<string, SharedArrayBuffer> } {
+  _startFields(w: HostWorker): { rootFiles?: RootFile[]; wasmModules?: Record<string, WebAssembly.Module>; trees?: WireTree[]; libChunks?: Record<string, SharedArrayBuffer> } {
     const fresh = Object.keys(this.#wasmModules).filter((k) => !w.modules?.has(k));
     for (const k of fresh) (w.modules ??= new Set()).add(k);
     // (and node-lib.json's chunks fetched since: a node Worker's)
@@ -1391,7 +1488,7 @@ export class HostExecController implements HostExecSide {
     const trees = [...(this.#baseLoaded ?? []), ...this.#added.map((a) => a.buf)];
     const more = trees.slice(w.trees ?? trees.length);
     w.trees = trees.length;
-    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more } : {}), ...(chunks.length ? { libChunks: Object.fromEntries(chunks.map((k) => [k, this.#libChunks[k]])) } : {}) };
+    return { ...(this.#ca ? { rootFiles: this.#ca.files } : {}), ...(fresh.length ? { wasmModules: Object.fromEntries(fresh.map((k) => [k, this.#wasmModules[k]])) } : {}), ...(more.length ? { trees: more.map((t) => this.#wireTree(t)) } : {}), ...(chunks.length ? { libChunks: Object.fromEntries(chunks.map((k) => [k, this.#libChunks[k]])) } : {}) };
   }
 
   /** @internal The pod's CA variables, for a host process's environment (its own win). */
@@ -1967,8 +2064,8 @@ export class HostExecController implements HostExecSide {
         boot: this.#bootAt,
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         // npm's tree, and the trees over it (more of hostExec.tree's, addTree's)
-        ...(trees.length ? { tree: trees[0] } : {}),
-        ...(trees.length > 1 ? { trees: trees.slice(1) } : {}),
+        ...(trees.length ? { tree: this.#wireTree(trees[0]!) } : {}),
+        ...(trees.length > 1 ? { trees: trees.slice(1).map((t) => this.#wireTree(t)) } : {}),
         ...(sources ? { sources } : {}),
         ...(Object.keys(libChunks).length ? { libChunks } : {}),
         ...(netPort ? { net: netPort } : {}),
@@ -2058,6 +2155,78 @@ export class HostExecController implements HostExecSide {
       this.#assets.set(name, p);
     }
     return p;
+  }
+
+  /** A tree as a Worker gets it: its buffer, or a deferred one's with what its reads wait on (host-exec's ro-tree.js). */
+  #wireTree(t: SharedArrayBuffer): WireTree {
+    const d = this.#deferred.get(t);
+    return d ? { buf: d.buf, id: d.id, state: d.state.buffer as SharedArrayBuffer, offsets: d.offsets } : t;
+  }
+
+  /** A deferred tree's parts, one after the other ("background"; those a process waits for first, want). */
+  #fillTree(d: Deferred): void {
+    if (d.fill !== "background") return;
+    while (!this.#disposed && d.loading.size < DEFERRED_LOADS && d.next < d.parts.length) {
+      const i = d.next++;
+      if (Atomics.load(d.state, i) === PART_NOT_IN) this.#loadPart(d, i);
+    }
+  }
+
+  /**
+   * A process waits for a part of a deferred tree (tree-want): loaded if it is not in, or again if its load failed (a
+   * second after that at the soonest: a read of it fails meanwhile).
+   */
+  #want(id: number, part: number): void {
+    const d = this.#deferredById.get(id);
+    if (!d || this.#disposed || !Number.isInteger(part) || part < 0 || part >= d.parts.length) return;
+    const state = Atomics.load(d.state, part);
+    if (state === PART_NOT_IN || (state === PART_FAILED && performance.now() - (d.failedAt.get(part) ?? 0) >= DEFERRED_RETRY_MS)) this.#loadPart(d, part);
+  }
+
+  #loadPart(d: Deferred, i: number): void {
+    if (d.loading.has(i)) return;
+    d.loading.add(i);
+    // (a part tried again: its readers from now on wait for it)
+    Atomics.store(d.state, i, PART_NOT_IN);
+    const part = d.parts[i]!;
+    const settle = (state: number) => {
+      if (this.#disposed) return;
+      Atomics.store(d.state, i, state);
+      Atomics.notify(d.state, i);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer in ${DEFERRED_LOAD_TIMEOUT_MS / 1000} s`)), DEFERRED_LOAD_TIMEOUT_MS);
+    });
+    void Promise.race([(async () => d.load(i))(), late])
+      .then((bytes) => {
+        if (this.#disposed) return;
+        const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        if (u8.byteLength !== part.size) throw new Error(`${u8.byteLength} bytes, not ${part.size}`);
+        // (its entries' headers and links' targets are in the buffer already, and Workers have read them)
+        const into = new Uint8Array(d.buf, part.offset, part.size);
+        const bad = fixedMismatch(d.fixed, part.offset, part.size, into, u8);
+        if (bad !== null) throw new Error(`its bytes at ${bad} are not the tree's entries' (a part of another tree?)`);
+        into.set(u8);
+        d.failedAt.delete(i);
+        settle(PART_IN);
+      })
+      .catch((e) => {
+        if (this.#disposed) return;
+        this.#log("warn", `host-exec: a deferred tree's part ${i} could not be loaded (${(e as Error)?.message ?? String(e)}): reads of its files fail with EIO, and ask for it again; the guest gets the tree once all its parts are in`);
+        d.failedAt.set(i, performance.now());
+        settle(PART_FAILED);
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        d.loading.delete(i);
+        if (this.#disposed) return;
+        if (!d.complete && d.parts.every((_, k) => Atomics.load(d.state, k) === PART_IN)) {
+          d.complete = true;
+          d.resolveDone();
+        }
+        this.#fillTree(d);
+      });
   }
 
   /** Every tree, hostExec.tree's (loaded once, each on a SharedArrayBuffer: one copy for every Worker) and then addTree's. */
@@ -2205,6 +2374,8 @@ export class HostExecController implements HostExecSide {
         return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
       case "tty-fg":
         return this.#setForeground(rec.pid, m.pgid);
+      case "tree-want":
+        return this.#want(m.id, m.part);
       case "fifo-open":
         return void writeCtl(rec.ctl, this.#fifoOpen(rec, m));
       case "fifo-close":
@@ -2482,6 +2653,9 @@ export class HostExecController implements HostExecSide {
       if (!w) return {};
       const p = w.proc!, o = this.#o;
       const proc: ProcEntry = { pid: w.pid!, ppid: w.ppid ?? 1, uid: w.identity?.uid ?? o.uid ?? 0, gid: w.identity?.gid ?? o.gid ?? 0, argv: p.argv ?? [], env: p.env ?? {}, cwd: p.cwd ?? "/", ...(p.start !== undefined ? { start: p.start } : {}) };
+      // (on a host terminal: its group, its session and the terminal's foreground group, as tcgetpgrp says it)
+      const e = this.#table.get(w.pid!);
+      if (e?.sid !== undefined && e.pgid !== undefined) Object.assign(proc, { pgid: e.pgid, sid: e.sid, tty: ptsDevice(e.sid), tpgid: this._foreground(e.sid) });
       return { proc };
     }
     if (m.op === "fds") {
@@ -2864,7 +3038,7 @@ export class HostExecController implements HostExecSide {
     const o = this.#o;
     const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}), ...(m.nodeOptions !== undefined ? { nodeOptions: m.nodeOptions } : {}) };
     w.w.postMessage(
-      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...this._startFields(w) },
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...landlockOf(this.#table.get(parent.pid ?? 0)), ...this._startFields(w) },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
@@ -2895,7 +3069,7 @@ export class HostExecController implements HostExecSide {
       }
     };
     const o = this.#o;
-    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...this._startFields(w) }, [m.port]);
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true, ...landlockOf(this.#table.get(parent.pid ?? 0)), ...this._startFields(w) }, [m.port]);
   }
 
   /**
@@ -3005,7 +3179,8 @@ export class HostExecController implements HostExecSide {
       w.w.postMessage({ type: "signal", signal: signum });
       return true;
     };
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.pgroup !== undefined ? { pgroup: spec.pgroup } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
+    const layers = this.#layersOf(spec);
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(layers.length ? { landlock: layers } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.pgroup !== undefined ? { pgroup: spec.pgroup } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child stops on its stop word until it is continued: a node one's Worker waits on it at its next turn and in its
     // waits for stdin, a wasm one's at its next call and in its waits (a WASIX program's threads too).
     const stopWord = new Int32Array(new SharedArrayBuffer(4));
@@ -3060,6 +3235,7 @@ export class HostExecController implements HostExecSide {
         ...(spec.signals ? { signals: spec.signals } : {}),
         ...(spec.stdinDemand ? { stdinDemand: true } : {}),
         ...(spec.tty ? { tty: spec.tty, ...(spec.size ? { size: spec.size } : {}) } : {}),
+        ...(layers.length ? { landlock: layers, ...(spec.landlock?.length ? { landlockNotice: spec.landlock.length } : {}) } : {}),
         ...this._startFields(w),
       },
       [port],
@@ -3067,14 +3243,38 @@ export class HostExecController implements HostExecSide {
     if (parent?.dead) outUntaken(spec.outCredit);
   }
 
+  /**
+   * A process's layers of landlock-run's rules: its parent's (a confined one's children are confined) and those its
+   * spawn's route added.
+   */
+  #layersOf(spec: ChildSpec): LandlockLayer[] {
+    // (a parent the table has not got, or not yet: the layers its Worker says it has, not none)
+    const parent = this.#table.get(spec.ppid)?.landlock ?? spec.landlockInherited ?? [];
+    return [...parent, ...(spec.landlock ?? [])];
+  }
+
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
   #guestChild(spec: ChildSpec, port: MessagePort): void {
     let p: BackendProcess;
     try {
-      const req = { command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}) };
-      // A host-only pod's terminal (node-pty's) is a host one: its program a host process on a terminal of the page's.
+      // A confined process's child: under each layer's rules (the guest kernel's Landlock), which an agent with
+      // `landlock` applies itself (its node's host process has them too); else the guest's launcher with them,
+      // outermost first, its node the guest's (WEBPOD_NODE=guest: the shim's host process would not be confined).
+      let command = spec.file, args = spec.argv.slice(1), env = spec.env;
+      const layers = this.#layersOf(spec);
+      const applied = layers.length > 0 && this.#backend.landlock === true;
+      if (!applied) {
+        for (const l of [...layers].reverse()) {
+          args = [...l.rules.flatMap((x) => [x.rw ? "--rw" : "--ro", x.path]), "--", command, ...args];
+          command = l.launcher;
+        }
+        if (layers.length) env = { ...env, WEBPOD_NODE: "guest" };
+      }
+      const req = { command, args, cwd: spec.cwd, env, ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}), ...(applied ? { landlock: layers.map((l) => ({ rules: l.rules.map(({ path, rw, dir }) => ({ path, rw, dir })) })) } : {}) };
+      // A host-only pod's terminal (node-pty's) is a host one: its program a host process on a terminal of the page's,
+      // with the pid its owner was given (its table entry, /proc's, the process group and session it leads).
       if (spec.pty && this._noGuest()) {
-        const host = this.spawn(req);
+        const host = this.spawn(req, { pid: spec.pid, ppid: spec.ppid });
         if (!host) throw new Error(`${spec.file} is not a host program, and this pod has no guest (guest: false)`);
         p = host;
       } else p = this.#backend.spawn(req);
@@ -3122,7 +3322,11 @@ export class HostExecController implements HostExecSide {
         for (const wake of credit.splice(0)) wake();
       }
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => (release(), signal(sig)), untaken: release, ...(spec.detached ? { detached: true } : {}) });
+    // (a host process has its own entry, by the same pid)
+    const own = p.runner !== "host";
+    // (its output goes as it comes once it ended, as once its owner is gone: its owner may not take the rest)
+    if (!own) void p.exit.then(release, release);
+    if (own) this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => (release(), signal(sig)), untaken: release, ...(spec.detached ? { detached: true } : {}) });
     // An owner that acknowledges its output (outAcks) waits for its stdin writes too, once told they are acknowledged.
     if (spec.outAcks) port.postMessage({ type: "acks" });
     if (this.#gone.delete(spec.pid)) signal("SIGKILL");
@@ -3153,7 +3357,7 @@ export class HostExecController implements HostExecSide {
       )
       .finally(() => {
         ended = true;
-        this._unregister(spec.pid);
+        if (own) this._unregister(spec.pid);
         port.close();
       });
   }
@@ -3300,7 +3504,7 @@ export class HostExecController implements HostExecSide {
       this.#table.get(m.pid)?.kill("SIGKILL");
       if (!x.rerun || this._noGuest()) {
         const s2 = m.stdio[2], kind = s2 === "pipe" ? 2 : s2 === "inherit" ? -2 : typeof s2 === "object" ? -s2.fd : 0;
-        if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; ${needsNode(this._noGuest())}\n`)]);
+        if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; ${needsNode(this._noGuest(), this._attachable())}\n`)]);
         if (this._noGuest()) this.#listeners.emit("needsguest", { pid: m.pid, argv: m.guestArgv ?? m.argv, reason: x.reason });
         return finish(EXIT_FALLBACK, null);
       }
@@ -3393,6 +3597,9 @@ interface ToolPlan {
   check: { mark: string; size: number | null } | null;
 }
 type ResolveTool = (req: { launcher: string; args: string[]; env: Record<string, string>; cwd: string }, fs: { text(path: string): string | null; exists(path: string): boolean }) => ToolPlan;
+
+/** A host terminal's device number, as Linux's for /dev/pts/<its session> (major 136; new_encode_dev's bits). */
+const ptsDevice = (sid: number) => (136 << 8) | (sid & 0xff) | ((sid & ~0xff) << 12);
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 /** What host-exec's WASI runner gives a tool's program, by its abi (host-exec's spawn-route.js RUNNER_NEEDS). */
@@ -3679,6 +3886,107 @@ function toShared(bytes: Uint8Array): SharedArrayBuffer {
   return sab;
 }
 
+/** A deferred tree's part's state (its Int32Array): not in yet, in, or its load failed (host-exec's ro-tree.js). */
+const PART_NOT_IN = 0, PART_IN = 1, PART_FAILED = 2;
+/** How many parts of a deferred tree load at once to fill it (one a process waits for always starts). */
+const DEFERRED_LOADS = 2;
+/** A deferred tree's part's load that takes longer fails; one that failed is tried again this long after at the soonest. */
+const DEFERRED_LOAD_TIMEOUT_MS = 60_000, DEFERRED_RETRY_MS = 1000;
+
+interface Deferred {
+  id: number;
+  buf: SharedArrayBuffer;
+  /** Each part's state (PART_*), shared with the Workers. */
+  state: Int32Array;
+  /** Each part's offset, a Float64Array's, shared with the Workers. */
+  offsets: SharedArrayBuffer;
+  parts: { offset: number; size: number }[];
+  load: (part: number) => Promise<ArrayBuffer | Uint8Array>;
+  fill: "background" | "demand";
+  /** The next part the background fill loads, and those loading. */
+  next: number;
+  loading: Set<number>;
+  /** When each part whose load failed failed (performance.now()). */
+  failedAt: Map<number, number>;
+  /** The ranges of the buffer written from the start (entries' headers, links' targets): [start, end) pairs, in order. */
+  fixed: number[];
+  /** Every part is in. */
+  complete: boolean;
+  done: Promise<void>;
+  resolveDone: () => void;
+}
+
+function isDeferredTree(t: unknown): t is DeferredHostTree {
+  return typeof t === "object" && t !== null && !Array.isArray(t) && typeof (t as DeferredHostTree).load === "function";
+}
+
+/**
+ * A deferred tree's buffer, with its entries' headers (and links' targets) written: a tree in ro-tree.js's format whose
+ * files' data is zeros until their parts are in.
+ */
+function deferredTree(t: DeferredHostTree, id: number, fill: "background" | "demand"): Deferred {
+  const bad = (why: string): never => {
+    throw new WebPodError("EINVAL", `addTree: a deferred tree's ${why}`);
+  };
+  if (!Number.isSafeInteger(t.size) || t.size < 0 || t.size > 0xffffffff) bad("size is a byte count below 4 GiB");
+  if (!Array.isArray(t.entries) || !Array.isArray(t.parts) || !t.parts.length) bad("entries and parts are arrays (one part at least)");
+  let at = 0;
+  for (const p of t.parts) {
+    if (!p || p.offset !== at || !Number.isSafeInteger(p.size) || p.size <= 0) bad("parts follow each other from 0, each of a size");
+    at += p.size;
+  }
+  if (at !== t.size) bad("parts end at its size");
+  const buf = new SharedArrayBuffer(t.size), dv = new DataView(buf), u8 = new Uint8Array(buf);
+  const te = new TextEncoder();
+  const fixed: number[] = [];
+  let o = 0;
+  for (const e of t.entries) {
+    const [path, mode, offset, size, target] = e ?? [];
+    if (typeof path !== "string" || !path.startsWith("/") || !Number.isInteger(mode) || !Number.isInteger(size) || size < 0) bad("entries are [path, mode, offset, size, target?]");
+    const p = te.encode(path);
+    if (offset !== o + 12 + p.length || offset + size > t.size) bad(`entries follow each other (${path})`);
+    dv.setUint32(o, p.length, true);
+    u8.set(p, o + 4);
+    dv.setUint32(o + 4 + p.length, mode >>> 0, true);
+    dv.setUint32(o + 8 + p.length, size, true);
+    const link = (mode & 0o170000) === 0o120000;
+    if (link) {
+      const l = te.encode(typeof target === "string" ? target : bad(`links have their target (${path})`));
+      if (l.length !== size) bad(`links' targets are their data (${path})`);
+      u8.set(l, offset);
+    }
+    const end = link ? offset + size : offset;
+    if (fixed.length && fixed[fixed.length - 1] === o) fixed[fixed.length - 1] = end;
+    else fixed.push(o, end);
+    o = offset + size;
+  }
+  if (o !== t.size) bad("entries end at its size");
+  const offsets = new SharedArrayBuffer(t.parts.length * 8);
+  new Float64Array(offsets).set(t.parts.map((p) => p.offset));
+  let resolveDone!: () => void;
+  const done = new Promise<void>((r) => (resolveDone = r));
+  return { id, buf, state: new Int32Array(new SharedArrayBuffer(t.parts.length * 4)), offsets, parts: t.parts.map((p) => ({ offset: p.offset, size: p.size })), load: (i) => t.load(i), fill, next: 0, loading: new Set(), failedAt: new Map(), fixed, complete: false, done, resolveDone };
+}
+
+/**
+ * Where a deferred tree's part's loaded bytes (loaded, at offset) differ from what its buffer has (into) in the ranges
+ * written from the start (fixed): that offset, or null.
+ */
+function fixedMismatch(fixed: number[], offset: number, size: number, into: Uint8Array, loaded: Uint8Array): number | null {
+  // (the first range that ends after offset)
+  let lo = 0, hi = fixed.length / 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (fixed[mid * 2 + 1]! <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let k = lo * 2; k < fixed.length && fixed[k]! < offset + size; k += 2) {
+    const a = Math.max(fixed[k]!, offset) - offset, b = Math.min(fixed[k + 1]!, offset + size) - offset;
+    for (let j = a; j < b; j++) if (into[j] !== loaded[j]) return offset + j;
+  }
+  return null;
+}
+
 /**
  * A tree on a SharedArrayBuffer: a URL fetched (`gzip`: from its gzip copy if it has one, hostExec.tree's), an
  * ArrayBuffer copied once (each Worker would get a copy of its own).
@@ -3799,10 +4107,13 @@ function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8
 
 /** A top-level host process (`pod.spawn`), with the PodProcess surface of a guest one. */
 /** What a host process that falls back after its start says it needs. */
-const needsNode = (noGuest: boolean) => (noGuest ? "this program needs regular node, in the guest, which this pod does not have (guest: false)" : "this program needs regular node (WEBPOD_NODE=guest)");
+/** Why a pod without a guest has none: a host-only pod never has one, an on-demand one until it attaches it. */
+const noGuestYet = (attachable: boolean) => (attachable ? NO_GUEST_YET : NO_GUEST);
+const needsNode = (noGuest: boolean, attachable: boolean) => (noGuest ? `this program needs regular node, in the guest; ${noGuestYet(attachable)}` : "this program needs regular node (WEBPOD_NODE=guest)");
 
 /** A process a host-only pod cannot start: its exit rejects with UNSUPPORTED, saying why. */
-function refusedProcess(why: string): BackendProcess & { runner: HostRunner } {
+/** @internal A process that did not start: `pid` and `exit` reject with UNSUPPORTED and `why`. */
+export function refusedProcess(why: string): BackendProcess & { runner: HostRunner } {
   const error = new WebPodError("UNSUPPORTED", why);
   const exit = Promise.reject(error);
   exit.catch(() => {});
@@ -3832,6 +4143,8 @@ class HostProcess implements BackendProcess {
   readonly #req: BackendSpawnRequest;
   readonly #argv: string[];
   readonly #pidValue: number;
+  /** Its parent's pid, a host process's (spawn's at), else none: the app's. */
+  readonly #ppid: number | undefined;
   /** Its stdout and stderr: a pipe's, what the Worker wrote taken once it is read (its StartMessage.outCredit). */
   readonly #out: [ProcessOutput, ProcessOutput] = [new ProcessOutput(), new ProcessOutput()];
   readonly #credit = outCredit();
@@ -3858,13 +4171,19 @@ class HostProcess implements BackendProcess {
   #want = 0;
   #feeding = false;
   readonly #stdinCap: number;
+  /**
+   * With an IPC channel (SpawnOptions.ipc): the Worker's port, on which it reports (as a host process's child does) and
+   * which carries the channel's frames, relayed to and from the request's `ipc` port.
+   */
+  readonly #ipc: MessageChannel | null = null;
 
-  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string) {
+  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string, at?: { pid: number; ppid: number }) {
     this.#c = c;
     this.#req = req;
     this.#argv = argv;
     this.#tool = tool;
-    this.#pidValue = c._pid();
+    this.#pidValue = at?.pid ?? c._pid();
+    this.#ppid = at?.ppid;
     this.pid = Promise.resolve(this.#pidValue);
     const o = c._options();
     this.#stdinCap = o.stdinBytes ?? 1 << 16;
@@ -3887,9 +4206,23 @@ class HostProcess implements BackendProcess {
       abort: () => this.#closeStdin(),
     });
     this.exit = new Promise((r) => (this.#resolveExit = r));
+    if (req.ipc) {
+      const app = req.ipc;
+      const chan = (this.#ipc = new MessageChannel());
+      chan.port1.onmessage = ({ data: m }) => {
+        if (m?.type === "ipc" || m?.type === "ipc-end") app.postMessage(m, m.type === "ipc" ? [m.data.buffer] : []);
+        else this.#onReport(m as WorkerToPage);
+      };
+      // (what the app sends before the Worker has its end waits in the port)
+      app.onmessage = ({ data: m }) => {
+        if (this.#state === "done") return;
+        if (m?.type === "ipc" && m.data instanceof Uint8Array) chan.port1.postMessage(m, [m.data.buffer]);
+        else if (m?.type === "ipc-end") chan.port1.postMessage(m);
+      };
+    }
     // (another process's signal: to its handler, as kill() gives it; SIGPIPE does nothing to it: node ignores it)
-    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}) });
-    void this.#start({ ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env }, cwd);
+    c._register({ pid: this.#pidValue, ppid: this.#ppid ?? 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}) });
+    void this.#start({ ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env, ...(req.ipc ? IPC_ENV : {}) }, cwd);
   }
 
   async #start(env: Record<string, string>, cwd: string): Promise<void> {
@@ -3911,6 +4244,7 @@ class HostProcess implements BackendProcess {
       }
       this.#worker = w;
       w.pid = this.#pidValue;
+      if (this.#ppid !== undefined) w.ppid = this.#ppid;
       w.report = (m) => this.#onReport(m);
       if (this.#term) {
         // (a spawnSync child's, which reports to the controller: its reads of the terminal, its raw mode)
@@ -3926,10 +4260,11 @@ class HostProcess implements BackendProcess {
       // (WEBPOD_HOST_STATS: where a wasm program's start went, for its stats trace)
       const marks = wasm && program.env.WEBPOD_HOST_STATS ? { marks: { queued: Math.round(slot - t0), plan: Math.round(planned - slot), worker: Math.round(performance.now() - planned) } } : {};
       const tty = this.#term ? { tty: [true, true, true], size: { ...this.#size }, stdinDemand: true } : {};
-      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...tty, ...marks, ...c._startFields(w) });
+      const ipc = this.#ipc ? { ipc: IPC_FD, port: this.#ipc.port2 } : {};
+      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: this.#ppid ?? 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...tty, ...marks, ...ipc, ...c._startFields(w) }, this.#ipc ? [this.#ipc.port2] : []);
     } catch (e) {
-      // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
-      if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);
+      // Nothing ran on the host: the guest runs it from the start (none in a host-only pod; nor one with an IPC channel).
+      if (this.#state === "starting" && (c._noGuest() || this.#ipc)) this.#fail(`host start failed: ${(e as Error).message}`);
       else if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
       else this.#end();
     }
@@ -3946,7 +4281,7 @@ class HostProcess implements BackendProcess {
     else if (m.type === "tty") this.#term?.setRaw(m.raw);
     else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
     else if (m.type === "fallback") {
-      if (m.rerun && this.#replay && !this.#c._noGuest()) this.#toGuest(m.reason);
+      if (m.rerun && this.#replay && !this.#c._noGuest() && !this.#ipc) this.#toGuest(m.reason);
       else this.#fail(m.reason);
     } else if (m.type === "error") this.#fail(`host process failed: ${m.message}`);
   }
@@ -3996,7 +4331,7 @@ class HostProcess implements BackendProcess {
   #fail(reason: string): void {
     this.#c._emit("fallback", { pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
     if (this.#c._noGuest()) this.#c._emit("needsguest", { pid: this.#pidValue, argv: this.#argv, reason });
-    this.#out[1].push(te.encode(`webpod: ${reason}; ${needsNode(this.#c._noGuest())}\n`));
+    this.#out[1].push(te.encode(`webpod: ${reason}; ${needsNode(this.#c._noGuest(), this.#c._attachable())}\n`));
     this.#finish({ code: EXIT_FALLBACK, signal: null });
   }
 
@@ -4006,6 +4341,13 @@ class HostProcess implements BackendProcess {
     this.#end();
     for (const o of this.#out) o.end();
     this.#writer.close();
+    if (this.#ipc && this.#req.ipc) {
+      // (its channel ends with it, as a child's when it exits)
+      this.#req.ipc.postMessage({ type: "ipc-end" });
+      this.#req.ipc.onmessage = null;
+      this.#req.ipc.close();
+      this.#ipc.port1.close();
+    }
     this.#c._unregister(this.#pidValue);
     void this.#c._toolsRead().then(() => this.#resolveExit(status));
   }

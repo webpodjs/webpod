@@ -1,6 +1,7 @@
 import { WebPodError } from "../errors.js";
 import type { HeaderList, InboundCommand, InboundReply, NetPortSink } from "./protocol.js";
 import { HTTP_INITIAL_CREDIT, SKIP_REQUEST_HEADERS, SKIP_RESPONSE_HEADERS, TCP_INITIAL_CREDIT } from "./protocol.js";
+import type { CookieJar } from "./cookies.js";
 
 function send(port: MessagePort, cmd: InboundCommand, transfer: Transferable[] = []): void {
   port.postMessage(cmd, transfer);
@@ -30,14 +31,20 @@ export function guestTarget(url: string): { port: number; target: string } {
   return { port: u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80, target: u.pathname + u.search };
 }
 
-/** Sends one HTTP request to a guest port through the net Worker. */
-export async function fetchOverPort(sink: NetPortSink, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+/**
+ * Sends one HTTP request to a guest port through the net Worker. With `cookies`, the request carries the jar's cookies
+ * for its URL (after a Cookie header of its own, where the Request keeps one: not in a browser) and the jar keeps those
+ * the response sets.
+ */
+export async function fetchOverPort(sink: NetPortSink, input: RequestInfo | URL, init?: RequestInit, cookies?: CookieJar): Promise<Response> {
   const request = new Request(input, init);
   const { port, target } = guestTarget(request.url);
   const headers: HeaderList = [];
   request.headers.forEach((value, name) => {
-    if (!SKIP_REQUEST_HEADERS.has(name)) headers.push([name, value]);
+    if (!SKIP_REQUEST_HEADERS.has(name) && !(cookies && name === "cookie")) headers.push([name, value]);
   });
+  const cookie = [request.headers.get("cookie"), cookies?.header(request.url)].filter(Boolean).join("; ");
+  if (cookie) headers.push(["cookie", cookie]);
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
   const body = hasBody ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
   const channel = new MessageChannel();
@@ -46,11 +53,17 @@ export async function fetchOverPort(sink: NetPortSink, input: RequestInfo | URL,
   if (body.byteLength > 0) send(local, { t: "body", chunk: body.buffer as ArrayBuffer }, [body.buffer as ArrayBuffer]);
   send(local, { t: "end" });
   sink.openPort(channel.port2);
-  return responseFromPort(local, request.method, request.signal);
+  const url = request.url;
+  return responseFromPort(local, request.method, request.signal, undefined, cookies && ((h) => cookies.store(url, setCookies(h))));
+}
+
+/** The values of a header list's Set-Cookie headers. */
+export function setCookies(headers: HeaderList): string[] {
+  return headers.filter(([name]) => name.toLowerCase() === "set-cookie").map(([, value]) => value);
 }
 
 /** Builds a streaming Response from replies on `port`. */
-export function responseFromPort(port: MessagePort, method: string, signal?: AbortSignal, mapHeaders?: (headers: Headers) => void): Promise<Response> {
+export function responseFromPort(port: MessagePort, method: string, signal?: AbortSignal, mapHeaders?: (headers: Headers) => void, onHead?: (headers: HeaderList) => void): Promise<Response> {
   // WebKit keeps a Response's body stream alive from native code, and the stream's callbacks
   // share this scope: nothing reachable from here may lead back to the Response, or the cycle is
   // never collected (every pod.fetch() kept about 10 KB until the page closed). So the
@@ -90,6 +103,7 @@ export function responseFromPort(port: MessagePort, method: string, signal?: Abo
     const m = event.data;
     switch (m.t) {
       case "head": {
+        onHead?.(m.headers);
         const headers = new Headers();
         for (const [name, value] of m.headers) {
           if (SKIP_RESPONSE_HEADERS.has(name.toLowerCase())) continue;

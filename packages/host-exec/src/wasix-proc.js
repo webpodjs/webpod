@@ -9,7 +9,7 @@
 // offset it had; a host child's stdin pumped from it), or nothing. Its end is kept until a join takes it, SIGCHLD goes to
 // the thread, and the pipe ends it held are let go once what it wrote is in (holders: the last holder's end is EOF, or
 // EPIPE).
-import { listedIn, route, vfsRouteFs } from "./spawn-route.js";
+import { listedIn, probedOnly, route, vfsRouteFs, which } from "./spawn-route.js";
 import { PipeReader, PipeWriter } from "./pipe.js";
 import { SIGNAL_NAMES } from "./wasix-lite.js";
 
@@ -153,6 +153,8 @@ export function wasixProcess(o) {
       ...(!c.guest && c.extra.size ? { fds: [...c.extra].map(([fd, x]) => ({ fd, sab: x.kind === "read" ? x.sab : closedPipe() })) } : {}),
       ...(c.signals.length ? { signals: c.signals } : {}),
       ...(o.stdinDemand && stdin && stdin === o.stdin ? { stdinDemand: true } : {}),
+      ...(r.landlock ? { landlock: r.landlock } : {}),
+      ...(o.vfs.landlock ? { landlockInherited: o.vfs.landlock.layers } : {}),
     }, [ch.port2]);
     if (c.guest) guestStdin(c, s0);
     // A socket's rx as its stdin: the socket's doorbell as the child takes from it (the process side holds what rx had
@@ -213,7 +215,13 @@ export function wasixProcess(o) {
     // (and a guest child the route did not look for, sh -c's shell as named: of a path neither the host nor the guest
     // has, ENOENT, as execve's; CPython's subprocess tries PATH's directories in turn)
     // (a pod without a guest: ENOENT, the page told of it)
+    if (o.noGuest && r.kind === "guest" && probedOnly(file, r.reason)) return { errno: E.NOENT };
     if (o.noGuest && r.kind === "guest") { o.post({ type: "needs-guest", argv: x.args?.length ? [...x.args] : [file], reason: r.reason ?? "" }); return { errno: E.NOENT }; }
+    // (a confined process's: the program's file needs its execute right, and a landlock-run's command too: landlock.js)
+    if (o.vfs.landlock) {
+      const p = which(file, routeEnv, x.cwd, routeFs);
+      if ([p, r.landlockExec].some((q) => q && !o.vfs.landlock.executable(q))) return { errno: E.ACCES };
+    }
     const unseen = r.reason === "not found on the host" || (file.includes("/") && routeFs.kind(abs(file, x.cwd)) === null);
     if (r.kind === "guest" && unseen && !inGuest(file, routeEnv, x.cwd)) return { errno: E.NOENT };
     // its environment its own (the route's adds PWD, a launcher's own variables), its PATH as given

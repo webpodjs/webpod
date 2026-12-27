@@ -344,6 +344,17 @@ pod.net.on("close", ({ port }) => hidePort(port));
 const open = await pod.net.listening(); // [{ port: 5173, address: "::", runner: "host", pid: 32770, command: "node ..." }]
 ```
 
+A WebSocket to a server of the pod: `pod.net.webSocket(url, protocols?, { headers }?)`, with the browser's WebSocket API (the page's own `WebSocket` cannot reach the pod's loopback):
+
+```ts
+const ws = pod.net.webSocket("ws://localhost:8000/socket");
+ws.binaryType = "arraybuffer";
+ws.onmessage = (e) => console.log(e.data);
+ws.onopen = () => ws.send("hello");
+```
+
+`pod.fetch` and `pod.net.webSocket` share the pod's cookie jar, `pod.net.cookies`: the cookies the pod's servers set (`Set-Cookie`) are sent back to them as a browser would send them (by host and port, path and expiry; `Secure` ones to `https://localhost` only), for as long as the `Pod` object lives. A browser's `fetch()` could not: `Cookie` and `Set-Cookie` are not the page's to set or read, so they are not on the `Response` either. A server that signs its client in with a cookie (a login URL that answers with one) works through the pod as it does in a browser tab. `pod.fetch` does not follow redirects: a 3xx is its answer.
+
 Host processes' ports are always reported. The guest's need an agent that watches its listeners (images with `listen-watch`), which it does only while something listens to these events.
 
 By default, previews run on an isolated preview origin, one per preview, so guest-served pages cannot access your app's DOM, cookies, or OPFS storage, and client-side routers see the paths the guest serves (see [docs/deploy.md](deploy.md), "Previews and isolation").

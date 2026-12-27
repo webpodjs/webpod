@@ -17,7 +17,7 @@ type Probe = {
   idb: string[];
   caches: string[];
   document: { cors: string; noCors: string };
-  host: { fetch: string; ws: string; xhr: string; es: string; blobImport: string };
+  host: { fetch: string; ws: string; xhr: string; es: string; blobImport: string; dataImport: string };
 };
 
 test('execution origin: isolated from the app, no requests to it, only the frame attaches', async ({ page }) => {
@@ -39,11 +39,12 @@ test('execution origin: isolated from the app, no requests to it, only the frame
   expect(p.caches).not.toContain('app-cache');
   expect(r.heard).toEqual([]);
   // Its document (the frame's CSP: connect-src 'self') cannot send requests to the app, let alone
-  // read the responses; host Workers (connect-src 'none') send nothing anywhere, blob: modules load.
+  // read the responses; host Workers (connect-src 'none') send nothing anywhere, blob: and data: modules load.
   expect(p.document.cors).toMatch(/^blocked/);
   expect(p.document.noCors).toMatch(/^blocked/);
   for (const k of ['fetch', 'ws', 'xhr', 'es'] as const) expect(p.host[k], k).toMatch(/^blocked/);
   expect(p.host.blobImport).toBe('ok');
+  expect(p.host.dataImport).toBe('ok');
   // So no request of the execution origin reached the app: no cookie, SameSite or not, went with one.
   expect(r.cookies).toEqual([]);
   expect(r.control[0].cookie).toMatch(/appsecret=s3cret/);

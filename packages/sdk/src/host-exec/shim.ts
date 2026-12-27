@@ -2,7 +2,7 @@ import type { HostModeChannel } from "../agent/backend.js";
 import { DEFAULT_WINDOW, type GuestHostModeMsg, type HostModeMsg, type HostSpawnMsg, MAX_CHUNK, STDIO_KIND } from "../agent/protocol.js";
 import { markSignal, outCredit, outTaken } from "./protocol.js";
 import { type PodFs, SIGNAL_NUMBERS } from "../types.js";
-import type { HostExecController, HostWorker } from "./controller.js";
+import { type HostExecController, type HostWorker, agentLandlock } from "./controller.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { globalCommand } from "./route.js";
 import type { WorkerToPage } from "./protocol.js";
@@ -177,7 +177,9 @@ class ShimProcess {
     w.ppid = m.ppid;
     w.report = (x) => this.#onReport(x);
     // (another process's kill of it by number: its handler, ignored, or its end by that signal)
-    c._register({ pid: m.pid, ppid: m.ppid, kill: (sig) => this.#signal(SIGNAL_NUMBERS[sig] ?? SIGKILL), signal: (signum) => (this.#signal(signum), true) });
+    // (a confined guest process's node: its layers, the agent's cgroup says them; its children inherit them)
+    const landlock = agentLandlock(m.landlock);
+    c._register({ pid: m.pid, ppid: m.ppid, kill: (sig) => this.#signal(SIGNAL_NUMBERS[sig] ?? SIGKILL), signal: (signum) => (this.#signal(signum), true), ...(landlock.length ? { landlock } : {}) });
     this.#state = "running";
     w.w.postMessage({
       type: "start",
@@ -196,6 +198,7 @@ class ShimProcess {
       stdinDemand: true,
       guest: c._guestTable(),
       outCredit: this.#credit,
+      ...(landlock.length ? { landlock } : {}),
       ...c._startFields(w),
     });
   }

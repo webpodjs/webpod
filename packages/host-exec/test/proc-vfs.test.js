@@ -92,6 +92,20 @@ test("cmdline, environ, stat and status as Linux's", () => {
   assert.equal(status.Cpus_allowed_list, "0-2");
 });
 
+test("stat on a host terminal: its group, session, terminal and the terminal's foreground group, the controller's", () => {
+  // (a shell, 32768, on its terminal; its job, 32770, in a group of its own that has the terminal)
+  const tty = (136 << 8) | 0x00 | ((32768 & ~0xff) << 12);
+  const on = { sid: 32768, tty, tpgid: 32770 };
+  const job = { ...other, pgid: 32770, ...on };
+  const q = (m) => (m.op === "get" ? { proc: m.pid === job.pid ? job : { ...me, pgid: 32768, ...on } } : query(m));
+  const v = proc(q);
+  const fields = (p) => read(v, p).trim().split(" ").slice(4, 8);
+  assert.deepEqual(fields("/proc/32770/stat"), ["32770", "32768", String(tty), "32770"]);
+  assert.deepEqual(fields("/proc/self/stat"), ["32768", "32768", String(tty), "32770"]);
+  // (not on one: its own group and session, no terminal)
+  assert.deepEqual(read(proc(), "/proc/32770/stat").trim().split(" ").slice(4, 8), ["32770", "32770", "0", "-1"]);
+});
+
 test("cpuinfo, meminfo, uptime, version, mounts, loadavg as os.* report", () => {
   const v = proc();
   assert.equal(read(v, "/proc/cpuinfo").match(/^processor\t: \d+$/gm).length, 3);

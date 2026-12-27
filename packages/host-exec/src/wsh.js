@@ -2264,6 +2264,21 @@ function wshMain() {
     if (nul) return usage(sh, "env", "cannot specify --null (-0) with command");
     return external(st, a.slice(i), []);
   });
+  // xdg-user-dir NAME, as xdg-user-dirs' script (a program in a pod without a guest: an app's lookup of its Documents or
+  // Downloads): XDG_<NAME>_DIR as $XDG_CONFIG_HOME/user-dirs.dirs (default ~/.config), which it sources, sets it; else
+  // $HOME/Desktop for DESKTOP, $HOME for any other.
+  B("xdg-user-dir", async (sh, a) => {
+    const st = sh.clone(), home = st.get("HOME") ?? "";
+    let src = null;
+    try { src = fs.readFileSync((st.get("XDG_CONFIG_HOME") || home + "/.config") + "/user-dirs.dirs", "utf8"); } catch {}
+    if (src !== null) {
+      try { await runList(st, new Parser(src).program()); }
+      catch (e) { if (e instanceof ShellExit) return e.code; if (!(e instanceof SyntaxErr || e instanceof ExpandErr)) throw e; }
+    }
+    const dir = a[1] === undefined ? undefined : st.get("XDG_" + a[1] + "_DIR");
+    await say(sh, (dir || (a[1] === "DESKTOP" ? home + "/Desktop" : home)) + "\n");
+    return 0;
+  });
   B("sleep", async (sh, a) => {
     let ms = 0;
     for (const x of a.slice(1)) { const m = /^([0-9]*\.?[0-9]+)([smhd]?)$/.exec(x); if (!m) return usage(sh, "sleep", "invalid number '" + x + "'"); ms += Number(m[1]) * { "": 1, s: 1, m: 60, h: 3600, d: 86400 }[m[2]] * 1000; }
@@ -2313,6 +2328,460 @@ function wshMain() {
     const line = (a.length > 1 ? a.slice(1).join(" ") : "y") + "\n";
     const block = line.repeat(Math.max(1, Math.floor(8192 / line.length)));
     try { for (;;) await write(sh, 1, block); } catch { return 1; }
+  });
+
+  // ---------------------------------------------------------------- system information and file utilities
+  // What a host-only pod has no program for, which only the host knows or which is cheaper here than as one (host-exec.md,
+  // "Host-only pods"): uname, hostname, whoami, id, nproc, stat, timeout, ps, du, df, free, uptime, file, tree, rev,
+  // column. Their common forms; another option runs the program of that name instead (DEFER), when there is one.
+  const readTable = (p) => { try { return fs.readFileSync(p, "utf8").split("\n").filter((l) => l && !l.startsWith("#")).map((l) => l.split(":")); } catch { return []; } };
+  const userName = (uid) => readTable("/etc/passwd").find((f) => Number(f[2]) === uid)?.[0] ?? (uid === 0 ? "root" : null);
+  const groupName = (gid) => readTable("/etc/group").find((f) => Number(f[2]) === gid)?.[0] ?? (gid === 0 ? "root" : null);
+  const ids = () => ({ uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0, groups: process.getgroups?.() ?? [] });
+  const machine = () => os.machine?.() ?? ({ x64: "x86_64", arm64: "aarch64" }[os.arch()] ?? os.arch());
+  B("uname", async (sh, a) => {
+    const long = { "--all": "a", "--kernel-name": "s", "--nodename": "n", "--kernel-release": "r", "--kernel-version": "v", "--machine": "m", "--processor": "p", "--hardware-platform": "i", "--operating-system": "o" };
+    const p = opts(a.map((x) => (long[x] ? "-" + long[x] : x)), "asnrvmpio");
+    if (!p || p.rest.length) return defer(sh, a) ?? usage(sh, "uname", "usage: uname [-asnrvmpio]");
+    const f = { s: os.type(), n: os.hostname(), r: os.release(), v: os.version(), m: machine(), p: "unknown", i: "unknown", o: "Linux" };
+    const want = p.o.a ? "snrvmo" : "snrvmpio".split("").filter((k) => p.o[k]).join("") || "s";
+    await say(sh, [...want].map((k) => f[k]).join(" ") + "\n");
+    return 0;
+  });
+  B("hostname", async (sh, a) => {
+    const p = opts(a, "sfF");
+    if (!p) return defer(sh, a) ?? usage(sh, "hostname", "usage: hostname [-s]");
+    if (p.rest.length || p.o.F) { await complain(sh, "hostname: sethostname: Operation not permitted"); return 1; }
+    const h = os.hostname();
+    await say(sh, (p.o.s ? h.split(".")[0] : h) + "\n");
+    return 0;
+  });
+  B("whoami", async (sh) => { const { uid } = ids(); await say(sh, (userName(uid) ?? os.userInfo().username ?? String(uid)) + "\n"); return 0; });
+  B("id", async (sh, a) => {
+    const p = opts(a, "ugGnr");
+    if (!p || p.rest.length > 1) return defer(sh, a) ?? usage(sh, "id", "usage: id [-ugGnr] [USER]");
+    let { uid, gid, groups } = ids();
+    if (p.rest.length) {
+      const u = readTable("/etc/passwd").find((f) => f[0] === p.rest[0] || f[2] === p.rest[0]);
+      if (!u) { await complain(sh, "id: unknown user " + p.rest[0]); return 1; }
+      uid = Number(u[2]); gid = Number(u[3]);
+      groups = readTable("/etc/group").filter((g) => (g[3] ?? "").split(",").includes(u[0])).map((g) => Number(g[2]));
+    }
+    const all = [gid, ...groups.filter((g) => g !== gid)];
+    const one = (n, name) => (p.o.n ? name ?? String(n) : String(n));
+    if (p.o.u) await say(sh, one(uid, userName(uid)) + "\n");
+    else if (p.o.g) await say(sh, one(gid, groupName(gid)) + "\n");
+    else if (p.o.G) await say(sh, all.map((g) => one(g, groupName(g))).join(" ") + "\n");
+    else {
+      const named = (n, name) => n + (name ? "(" + name + ")" : "");
+      await say(sh, "uid=" + named(uid, userName(uid)) + " gid=" + named(gid, groupName(gid)) + " groups=" + all.map((g) => named(g, groupName(g))).join(",") + "\n");
+    }
+    return 0;
+  });
+  B("nproc", async (sh, a) => {
+    let ignore = 0;
+    for (let i = 1; i < a.length; i++) {
+      if (a[i] === "--all") continue;
+      const m = /^--ignore(?:=(.*))?$/.exec(a[i]);
+      if (m) { ignore = Number(m[1] ?? a[++i]); if (!Number.isInteger(ignore)) return usage(sh, "nproc", "invalid number"); continue; }
+      return defer(sh, a) ?? usage(sh, "nproc", "usage: nproc [--all] [--ignore=N]");
+    }
+    await say(sh, Math.max(1, (os.availableParallelism?.() ?? os.cpus().length) - ignore) + "\n");
+    return 0;
+  });
+  // (ls -l's mode string and stat's file type)
+  const modeString = (m) => {
+    const t = { 0o140000: "s", 0o120000: "l", 0o100000: "-", 0o60000: "b", 0o40000: "d", 0o20000: "c", 0o10000: "p" }[m & 0o170000] ?? "?";
+    const rwx = (v, s, ch) => (v & 4 ? "r" : "-") + (v & 2 ? "w" : "-") + (s ? (v & 1 ? ch : ch.toUpperCase()) : v & 1 ? "x" : "-");
+    return t + rwx((m >> 6) & 7, m & 0o4000, "s") + rwx((m >> 3) & 7, m & 0o2000, "s") + rwx(m & 7, m & 0o1000, "t");
+  };
+  const fileType = (st) => (st.isFile() ? (st.size ? "regular file" : "regular empty file") : st.isDirectory() ? "directory" : st.isSymbolicLink() ? "symbolic link" : st.isFIFO() ? "fifo" : st.isSocket() ? "socket" : st.isCharacterDevice() ? "character special file" : st.isBlockDevice() ? "block special file" : "weird file");
+  // (stat's times: local, nanoseconds, the offset)
+  const statTime = (ms) => {
+    const d = new Date(ms), off = -d.getTimezoneOffset(), z = (n, w = 2) => String(n).padStart(w, "0");
+    const ns = z(Math.round((ms % 1000) * 1e6) % 1e9, 9);
+    return d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + " " + z(d.getHours()) + ":" + z(d.getMinutes()) + ":" + z(d.getSeconds()) + "." + ns + " " + (off < 0 ? "-" : "+") + z(Math.floor(Math.abs(off) / 60)) + z(Math.abs(off) % 60);
+  };
+  B("stat", async (sh, a) => {
+    let fmt = null, follow = false, terse = false, printf = false;
+    const files = [];
+    for (let i = 1; i < a.length; i++) {
+      const x = a[i];
+      if (x === "-c" || x === "--format" || x === "--printf") { printf = x === "--printf"; fmt = a[++i]; continue; }
+      const m = /^--(format|printf)=(.*)$/s.exec(x);
+      if (m) { printf = m[1] === "printf"; fmt = m[2]; continue; }
+      if (x === "-L" || x === "--dereference") { follow = true; continue; }
+      if (x === "-t" || x === "--terse") { terse = true; continue; }
+      if (x.startsWith("-") && x !== "-") return defer(sh, a) ?? usage(sh, "stat", "usage: stat [-L] [-c FORMAT] [-t] FILE...");
+      files.push(x);
+    }
+    if (!files.length || fmt === undefined) return usage(sh, "stat", "missing operand");
+    let status = 0;
+    for (const f of files) {
+      let st;
+      try { st = follow ? fs.statSync(sh.resolve(f)) : fs.lstatSync(sh.resolve(f)); } catch (e) { await complain(sh, "stat: cannot stat '" + f + "': " + errText(e)); status = 1; continue; }
+      const link = () => { try { return fs.readlinkSync(sh.resolve(f)); } catch { return ""; } };
+      const blocks = st.blocks ?? Math.ceil(st.size / 512);
+      const v = {
+        n: () => f, N: () => "'" + f + "'" + (st.isSymbolicLink() ? " -> '" + link() + "'" : ""), s: () => st.size, b: () => blocks, B: () => 512, o: () => st.blksize ?? 4096,
+        f: () => st.mode.toString(16), F: () => fileType(st), a: () => (st.mode & 0o7777).toString(8), A: () => modeString(st.mode),
+        u: () => st.uid, U: () => userName(st.uid) ?? "UNKNOWN", g: () => st.gid, G: () => groupName(st.gid) ?? "UNKNOWN", i: () => st.ino, h: () => st.nlink,
+        d: () => st.dev, D: () => st.dev.toString(16), t: () => (st.rdev >> 8).toString(16), T: () => (st.rdev & 0xff).toString(16),
+        x: () => statTime(st.atimeMs), X: () => Math.floor(st.atimeMs / 1000), y: () => statTime(st.mtimeMs), Y: () => Math.floor(st.mtimeMs / 1000),
+        z: () => statTime(st.ctimeMs), Z: () => Math.floor(st.ctimeMs / 1000), w: () => (st.birthtimeMs ? statTime(st.birthtimeMs) : "-"), W: () => (st.birthtimeMs ? Math.floor(st.birthtimeMs / 1000) : 0), m: () => "/",
+      };
+      let out;
+      if (fmt !== null) {
+        out = fmt.replace(/%([%a-zA-Z])/g, (_, c) => (c === "%" ? "%" : v[c] ? String(v[c]()) : "?" + c));
+        if (printf) out = out.replace(/\\([\\nt"])/g, (_, c) => ({ n: "\n", t: "\t", "\\": "\\", '"': '"' })[c]); else out += "\n";
+      } else if (terse) out = [f, st.size, blocks, v.f(), st.uid, st.gid, v.D(), st.ino, st.nlink, v.t(), v.T(), v.X(), v.Y(), v.Z(), v.W(), v.o()].join(" ") + "\n";
+      else {
+        const dev = Math.floor(st.dev / 256) + "," + (st.dev % 256);
+        out = "  File: " + f + (st.isSymbolicLink() ? " -> " + link() : "") + "\n  Size: " + String(st.size).padEnd(10) + "\tBlocks: " + String(blocks).padEnd(10) + " IO Block: " + String(v.o()).padEnd(6) + " " + fileType(st) + "\n" +
+          "Device: " + dev + "\tInode: " + String(st.ino).padEnd(11) + " Links: " + st.nlink + (st.isCharacterDevice() || st.isBlockDevice() ? "     Device type: " + (st.rdev >> 8) + "," + (st.rdev & 0xff) : "") + "\n" +
+          "Access: (" + v.a().padStart(4, "0") + "/" + v.A() + ")  Uid: (" + String(st.uid).padStart(5) + "/" + v.U().padStart(8) + ")   Gid: (" + String(st.gid).padStart(5) + "/" + v.G().padStart(8) + ")\n" +
+          "Access: " + v.x() + "\nModify: " + v.y() + "\nChange: " + v.z() + "\n Birth: " + v.w() + "\n";
+      }
+      await say(sh, out);
+    }
+    return status;
+  });
+  // (timeout's durations: s, m, h, d)
+  const seconds = (x) => { const m = /^([0-9]*\.?[0-9]+)([smhd]?)$/.exec(x ?? ""); return m ? Number(m[1]) * { "": 1, s: 1, m: 60, h: 3600, d: 86400 }[m[2]] : NaN; };
+  const signum = (s) => { const n = String(s).replace(/^SIG/, ""); return /^[0-9]+$/.test(n) ? Number(n) : os.constants.signals["SIG" + n.toUpperCase()]; };
+  B("timeout", async (sh, a) => {
+    let sig = "TERM", kill = null, preserve = false, verbose = false, i = 1;
+    for (; i < a.length; i++) {
+      const x = a[i];
+      if (x === "-s" || x === "--signal") { sig = a[++i]; continue; }
+      if (x.startsWith("--signal=")) { sig = x.slice(9); continue; }
+      if (/^-s./.test(x)) { sig = x.slice(2); continue; }
+      if (x === "-k" || x === "--kill-after") { kill = seconds(a[++i]); continue; }
+      if (x.startsWith("--kill-after=")) { kill = seconds(x.slice(13)); continue; }
+      if (x === "--preserve-status") { preserve = true; continue; }
+      if (x === "-v" || x === "--verbose") { verbose = true; continue; }
+      if (x === "--foreground") continue;
+      if (x === "--") { i++; break; }
+      if (x.startsWith("-") && Number.isNaN(seconds(x))) return defer(sh, a) ?? usage(sh, "timeout", "usage: timeout [-s SIG] [-k DURATION] [--preserve-status] DURATION COMMAND [ARG]...");
+      break;
+    }
+    const secs = seconds(a[i]), cmd = a.slice(i + 1);
+    const n = signum(sig);
+    if (Number.isNaN(secs) || !cmd.length) { await complain(sh, "timeout: " + (Number.isNaN(secs) ? "invalid time interval '" + (a[i] ?? "") + "'" : "missing operand")); return 125; }
+    if (!n || (kill !== null && Number.isNaN(kill))) { await complain(sh, "timeout: invalid " + (n ? "kill-after interval" : "signal '" + sig + "'")); return 125; }
+    let child = null, timedOut = false;
+    const timers = [];
+    const fire = (s, name) => { if (!child) return; if (verbose) void complain(sh, "timeout: sending signal " + name + " to command '" + cmd[0] + "'"); try { child.kill(s); } catch {} };
+    const started = (c) => {
+      child = c;
+      if (secs > 0) timers.push(setTimeout(() => { timedOut = true; fire(n, Object.keys(os.constants.signals).find((k) => os.constants.signals[k] === n) ?? String(n)); if (kill !== null) timers.push(setTimeout(() => fire(9, "KILL"), kill * 1000)); }, secs * 1000));
+    };
+    // (a command it ended: its status, no "Terminated" of the shell's; what the command started ends with it)
+    const code = await external(sh, cmd, [], { started, get quiet() { return timedOut; } });
+    for (const t of timers) clearTimeout(t);
+    if (code === 127 || code === 126) return code;
+    return timedOut && !preserve ? (code === 128 + 9 ? 137 : 124) : code;
+  });
+  // (/proc's processes: host-exec's, the host processes)
+  const procs = () => {
+    const out = [];
+    let names = [];
+    try { names = fs.readdirSync("/proc").filter((n) => /^[0-9]+$/.test(n)); } catch {}
+    for (const n of names) {
+      try {
+        const st = fs.readFileSync("/proc/" + n + "/stat", "utf8"), r = st.slice(st.lastIndexOf(")") + 2).split(" ");
+        const status = fs.readFileSync("/proc/" + n + "/status", "utf8"), field = (k) => (new RegExp("^" + k + ":\\s*(.*)$", "m").exec(status)?.[1] ?? "");
+        const cmd = fs.readFileSync("/proc/" + n + "/cmdline", "utf8").split("\0").filter(Boolean);
+        const comm = st.slice(st.indexOf("(") + 1, st.lastIndexOf(")"));
+        out.push({ pid: Number(n), ppid: Number(r[1]), state: r[0], uid: Number(field("Uid").split(/\s+/)[0] || 0), comm, args: cmd.length ? cmd.join(" ") : "[" + comm + "]", rss: parseInt(field("VmRSS")) || 0, vsz: parseInt(field("VmSize")) || 0, ticks: Number(r[11]) + Number(r[12]), start: Number(r[19]) });
+      } catch {}
+    }
+    return out.sort((x, y) => x.pid - y.pid);
+  };
+  const cpuTime = (t) => { const s = Math.floor(t / 100); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
+  B("ps", async (sh, a) => {
+    const args = a.slice(1).join(" ");
+    let list = procs();
+    const pick = /(?:^|\s)-p\s*([0-9,]+)/.exec(args) ?? /(?:^|\s)--pid[= ]([0-9,]+)/.exec(args);
+    if (pick) { const want = pick[1].split(",").map(Number); list = list.filter((p) => want.includes(p.pid)); }
+    const user = (uid) => userName(uid) ?? String(uid);
+    // (-u USER, -U USER, --user USER: that user's processes, in the default format)
+    const byUser = /(?:^|\s)(?:-[uU]|--user[= ])\s*([^\s-][^\s]*)/.exec(args);
+    if (byUser) {
+      const want = byUser[1].split(",");
+      list = list.filter((p) => want.includes(user(p.uid)) || want.includes(String(p.uid)));
+    }
+    const o = /(?:^|\s)-o\s*(\S+)/.exec(args) ?? /(?:^|\s)--format[= ](\S+)/.exec(args);
+    let out;
+    if (o) {
+      const cols = o[1].split(",").map((c) => c.replace(/=.*$/, "")), heads = o[1].split(",").map((c) => (c.includes("=") ? c.slice(c.indexOf("=") + 1) : c.toUpperCase()));
+      const val = (p, c) => ({ pid: p.pid, ppid: p.ppid, user: user(p.uid), uid: p.uid, comm: p.comm, ucomm: p.comm, args: p.args, cmd: p.args, command: p.args, stat: p.state, s: p.state, rss: p.rss, vsz: p.vsz, time: cpuTime(p.ticks), etime: cpuTime(p.ticks), tty: "?", "%cpu": "0.0", "%mem": "0.0", pcpu: "0.0", pmem: "0.0" }[c.toLowerCase()] ?? "-");
+      const rows = list.map((p) => cols.map((c) => String(val(p, c))));
+      const width = cols.map((_, k) => Math.max(heads[k].length, ...rows.map((r) => r[k].length)));
+      const line = (r) => r.map((x, k) => (k === r.length - 1 ? x : x.padEnd(width[k]))).join(" ").trimEnd();
+      out = (heads.every((h) => h === "") ? "" : line(heads) + "\n") + rows.map((r) => line(r) + "\n").join("");
+    } else if (!byUser && /(?:^|\s)-?[a-z]*u[a-z]*(?:\s|$)/.test(args) && !/(?:^|\s)-[a-zA-Z]*[ef]/.test(args)) {
+      out = "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n" + list.map((p) => user(p.uid).padEnd(10) + String(p.pid).padStart(5) + "  0.0  0.0 " + String(p.vsz).padStart(6) + " " + String(p.rss).padStart(5) + " ?        " + p.state.padEnd(4) + " 00:00 " + cpuTime(p.ticks).padStart(6) + " " + p.args + "\n").join("");
+    } else if (/(?:^|\s)-[a-zA-Z]*[eAf]/.test(args)) {
+      out = "UID          PID    PPID  C STIME TTY          TIME CMD\n" + list.map((p) => user(p.uid).padEnd(8) + String(p.pid).padStart(8) + String(p.ppid).padStart(8) + "  0 00:00 ?        " + ("00:" + cpuTime(p.ticks)).padStart(8) + " " + (/f/.test(args) ? p.args : p.comm) + "\n").join("");
+    } else out = "PID   USER     TIME  COMMAND\n" + list.map((p) => String(p.pid).padEnd(5) + " " + user(p.uid).padEnd(8) + " " + cpuTime(p.ticks).padStart(5) + " " + p.args + "\n").join("");
+    await say(sh, out);
+    return 0;
+  });
+  // (sizes as du -h and df -h print them: one decimal under 10)
+  const human = (b) => { const u = ["", "K", "M", "G", "T", "P"]; let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return i === 0 ? String(b) : (b < 10 ? (Math.ceil(b * 10) / 10).toFixed(1) : String(Math.ceil(b))) + u[i]; };
+  B("du", async (sh, a) => {
+    let p = opts(a, "sahckbmx", "d");
+    if (!p) {
+      const m = a.findIndex((x) => /^--max-depth(=|$)/.test(x));
+      if (m < 0) return defer(sh, a) ?? usage(sh, "du", "usage: du [-sahckbm] [-d N] [FILE]...");
+      const v = a[m].includes("=") ? a[m].split("=")[1] : a[m + 1];
+      p = opts([...a.slice(0, m), "-d", v, ...a.slice(m + (a[m].includes("=") ? 1 : 2))], "sahckbmx", "d");
+      if (!p) return usage(sh, "du", "usage: du [-sahckbm] [-d N] [FILE]...");
+    }
+    const depth = p.o.s ? 0 : p.o.d !== undefined ? Number(p.o.d) : Infinity;
+    const unit = p.o.b ? 1 : p.o.m ? 1048576 : 1024;
+    const show = (bytes, name) => say(sh, (p.o.h ? human(bytes) : String(p.o.b ? bytes : Math.ceil(bytes / unit))) + "\t" + name + "\n");
+    const seen = new Set();
+    let status = 0, total = 0;
+    const walk = async (path, name, level) => {
+      let st;
+      try { st = fs.lstatSync(path); } catch (e) { await complain(sh, "du: cannot access '" + name + "': " + errText(e)); status = 1; return 0; }
+      if (st.nlink > 1 && !st.isDirectory()) { const k = st.dev + ":" + st.ino; if (seen.has(k)) return 0; seen.add(k); }
+      let size = p.o.b ? st.size : (st.blocks ?? Math.ceil(st.size / 512)) * 512;
+      if (st.isDirectory()) {
+        let names = [];
+        try { names = fs.readdirSync(path); } catch (e) { await complain(sh, "du: cannot read directory '" + name + "': " + errText(e)); status = 1; }
+        for (const n of names) size += await walk(pathm.join(path, n), name === "/" ? "/" + n : name + "/" + n, level + 1);
+        if (level <= depth) await show(size, name);
+      } else if ((p.o.a && level <= depth) || level === 0) await show(size, name);
+      return size;
+    };
+    for (const f of p.rest.length ? p.rest : ["."]) total += await walk(sh.resolve(f), f, 0);
+    if (p.o.c) await show(total, "total");
+    return status;
+  });
+  B("df", async (sh, a) => {
+    const p = opts(a, "hkPTa");
+    if (!p) return defer(sh, a) ?? usage(sh, "df", "usage: df [-hkPT] [FILE]...");
+    let mounts = [];
+    try { mounts = fs.readFileSync("/proc/mounts", "utf8").split("\n").filter(Boolean).map((l) => l.split(" ")); } catch {}
+    const under = (path) => mounts.filter((m) => path === m[1] || path.startsWith(m[1] === "/" ? "/" : m[1] + "/")).sort((x, y) => y[1].length - x[1].length)[0];
+    const rows = p.rest.length ? p.rest.map((f) => under(sh.resolve(f))).filter(Boolean) : mounts.filter((m) => m[2] === "9p" || m[1] === "/");
+    // (a mount's size and use: the FS Worker's store says none)
+    const out = [(p.o.h ? "Filesystem      Size  Used Avail Use% Mounted on" : "Filesystem     1K-blocks  Used Available Use% Mounted on")];
+    for (const m of [...new Set(rows)]) out.push((m[0] + (p.o.T ? " " + m[2] : "")).padEnd(p.o.h ? 15 : 14) + (p.o.h ? "     -     -     -    - " : "         -     -         -    - ") + m[1]);
+    await say(sh, out.join("\n") + "\n");
+    return 0;
+  });
+  B("free", async (sh, a) => {
+    const p = opts(a, "bkmght");
+    if (!p) return defer(sh, a) ?? usage(sh, "free", "usage: free [-bkmgh]");
+    const total = os.totalmem(), free = os.freemem(), used = total - free;
+    const f = (b) => (p.o.h ? human(b) : String(Math.floor(b / (p.o.b ? 1 : p.o.m ? 1048576 : p.o.g ? 1073741824 : 1024))));
+    const row = (name, v) => name.padEnd(7) + v.map((x) => x.padStart(12)).join("");
+    const lines = [" ".repeat(7) + ["total", "used", "free", "shared", "buff/cache", "available"].map((x) => x.padStart(12)).join(""), row("Mem:", [f(total), f(used), f(free), f(0), f(0), f(free)]), row("Swap:", [f(0), f(0), f(0)])];
+    if (p.o.t) lines.push(row("Total:", [f(total), f(used), f(free)]));
+    await say(sh, lines.join("\n") + "\n");
+    return 0;
+  });
+  B("uptime", async (sh, a) => {
+    const up = os.uptime(), la = os.loadavg().map((x) => x.toFixed(2)).join(", ");
+    const d = Math.floor(up / 86400), h = Math.floor((up % 86400) / 3600), m = Math.floor((up % 3600) / 60);
+    if (a.includes("-p") || a.includes("--pretty")) {
+      const parts = [[d, "day"], [h, "hour"], [m, "minute"]].filter(([n]) => n).map(([n, w]) => n + " " + w + (n === 1 ? "" : "s"));
+      await say(sh, "up " + (parts.join(", ") || "0 minutes") + "\n");
+      return 0;
+    }
+    if (a.length > 1) return defer(sh, a) ?? usage(sh, "uptime", "usage: uptime [-p]");
+    const now = new Date(), z = (n) => String(n).padStart(2, "0");
+    const since = (d ? d + " day" + (d === 1 ? "" : "s") + ", " : "") + (h ? h + ":" + z(m) : m + " min");
+    await say(sh, " " + z(now.getHours()) + ":" + z(now.getMinutes()) + ":" + z(now.getSeconds()) + " up " + since + ",  0 users,  load average: " + la + "\n");
+    return 0;
+  });
+  // file(1) for the common kinds, by their bytes (a small table of magic numbers) and, for text, its encoding.
+  const fileKind = (st, b) => {
+    const s = (o, t) => b.length >= o + t.length && b.toString("latin1", o, o + t.length) === t;
+    const u16 = (o, le) => (le ? b.readUInt16LE(o) : b.readUInt16BE(o)), u32 = (o, le) => (le ? b.readUInt32LE(o) : b.readUInt32BE(o));
+    if (s(0, "\x7fELF") && b.length >= 20) {
+      const le = b[5] === 1, bits = b[4] === 2 ? "64" : "32", type = { 1: "relocatable", 2: "executable", 3: "shared object", 4: "core file" }[u16(16, le)] ?? "unknown type";
+      const arch = { 3: "Intel 80386", 62: "x86-64", 183: "ARM aarch64", 40: "ARM", 243: "RISC-V" }[u16(18, le)] ?? "unknown arch";
+      return ["ELF " + bits + "-bit " + (le ? "LSB" : "MSB") + " " + type + ", " + arch, "application/x-" + (type === "shared object" ? "sharedlib" : type === "executable" ? "executable" : "object")];
+    }
+    if (s(0, "\x1f\x8b")) return ["gzip compressed data", "application/gzip"];
+    if (s(0, "BZh")) return ["bzip2 compressed data", "application/x-bzip2"];
+    if (s(0, "\xfd7zXZ\0")) return ["XZ compressed data", "application/x-xz"];
+    if (s(0, "(\xb5/\xfd")) return ["Zstandard compressed data", "application/zstd"];
+    if (s(0, "7z\xbc\xaf\x27\x1c")) return ["7-zip archive data", "application/x-7z-compressed"];
+    if (s(0, "PK\x03\x04") || s(0, "PK\x05\x06")) return ["Zip archive data", "application/zip"];
+    if (s(257, "ustar")) return ["POSIX tar archive", "application/x-tar"];
+    if (s(0, "%PDF-")) return ["PDF document, version " + b.toString("latin1", 5, 8), "application/pdf"];
+    if (s(0, "\x89PNG\r\n\x1a\n") && b.length >= 24) return ["PNG image data, " + u32(16) + " x " + u32(20), "image/png"];
+    if (s(0, "GIF8") && b.length >= 10) return ["GIF image data, version " + b.toString("latin1", 3, 6) + ", " + u16(6, true) + " x " + u16(8, true), "image/gif"];
+    if (s(0, "\xff\xd8\xff")) return ["JPEG image data", "image/jpeg"];
+    if (s(0, "RIFF") && s(8, "WEBP")) return ["RIFF (little-endian) data, Web/P image", "image/webp"];
+    if (s(0, "\0asm") && b.length >= 8) return ["WebAssembly (wasm) binary module version 0x" + u32(4, true).toString(16) + (u32(4, true) === 1 ? " (MVP)" : ""), "application/wasm"];
+    if (s(0, "SQLite format 3\0")) return ["SQLite 3.x database", "application/vnd.sqlite3"];
+    if (s(0, "\xca\xfe\xba\xbe")) return ["compiled Java class data", "application/x-java-applet"];
+    // text: ASCII, UTF-8 (with a BOM), else data
+    const bom = s(0, "\xef\xbb\xbf"), body = bom ? b.subarray(3) : b;
+    let ascii = true, text = true;
+    for (const c of body) { if (c >= 0x80) ascii = false; else if (c < 0x20 && c !== 9 && c !== 10 && c !== 13 && c !== 12 && c !== 27 && c !== 8) { text = false; break; } }
+    let utf8 = false;
+    // (a read that cut a character at its end: up to 3 bytes of it left out)
+    if (text && !ascii) { for (let cut = 0; cut < 4 && !utf8; cut++) { if (cut && st.size <= b.length) break; try { new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(0, body.length - cut)); utf8 = true; } catch {} } }
+    if (!text || (!ascii && !utf8)) return ["data", "application/octet-stream"];
+    const str = body.toString("utf8");
+    const enc = ascii ? "ASCII text" : "Unicode text, UTF-8" + (bom ? " (with BOM)" : "") + " text";
+    const notes = [];
+    const longest = Math.max(0, ...str.split("\n").map((l) => l.length));
+    if (longest > 300) notes.push("with very long lines (" + longest + ")");
+    if (/\r\n/.test(str)) notes.push("with CRLF line terminators");
+    else if (/\r/.test(str)) notes.push("with CR line terminators");
+    if (str.length && !/\n/.test(str)) notes.push("with no line terminators");
+    const charset = ascii ? "us-ascii" : "utf-8";
+    const she = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(str);
+    if (she) {
+      const interp = pathm.basename(she[1]) === "env" && she[2] ? she[2] : pathm.basename(she[1]);
+      const name = { sh: "POSIX shell script", bash: "Bourne-Again shell script", node: "Node.js script", python3: "Python script", python: "Python script", perl: "Perl script", ruby: "Ruby script" }[interp] ?? "a " + she[1] + (she[2] ? " " + she[2] : "") + " script";
+      return [[name + ", " + enc + " executable", ...notes].join(", "), (interp === "sh" || interp === "bash" ? "text/x-shellscript" : interp === "node" ? "application/javascript" : interp.startsWith("python") ? "text/x-script.python" : "text/plain") + "; charset=" + charset];
+    }
+    const trimmed = str.trim();
+    if (/^[[{]/.test(trimmed) && st.size <= b.length) { try { JSON.parse(trimmed); return ["JSON text data", "application/json; charset=" + charset]; } catch {} }
+    if (/^<\?xml\s/.test(trimmed)) return [["XML 1.0 document, " + enc, ...notes].join(", "), "text/xml; charset=" + charset];
+    if (/^<!doctype html|^<html[\s>]/i.test(trimmed)) return [["HTML document, " + enc, ...notes].join(", "), "text/html; charset=" + charset];
+    return [[enc, ...notes].join(", "), "text/plain; charset=" + charset];
+  };
+  B("file", async (sh, a) => {
+    let brief = false, mime = null, follow = false, sep = ":";
+    const files = [];
+    for (let i = 1; i < a.length; i++) {
+      const x = a[i];
+      if (x === "-b" || x === "--brief") brief = true;
+      else if (x === "-i" || x === "--mime") mime = "full";
+      else if (x === "--mime-type") mime = "type";
+      else if (x === "-L" || x === "--dereference") follow = true;
+      else if (x === "-h" || x === "--no-dereference") follow = false;
+      else if (x === "-F") sep = a[++i] ?? ":";
+      else if (x === "--") { files.push(...a.slice(i + 1)); break; }
+      else if (x.startsWith("-") && x !== "-") return defer(sh, a) ?? usage(sh, "file", "usage: file [-bLhi] [--mime-type] FILE...");
+      else files.push(x);
+    }
+    if (!files.length) return usage(sh, "file", "usage: file [-bLhi] [--mime-type] FILE...");
+    for (const f of files) {
+      let d, m;
+      const path = sh.resolve(f);
+      try {
+        const st = follow ? fs.statSync(path) : fs.lstatSync(path);
+        if (st.isDirectory()) [d, m] = ["directory", "inode/directory"];
+        else if (st.isSymbolicLink()) [d, m] = ["symbolic link to " + fs.readlinkSync(path), "inode/symlink"];
+        else if (st.isFIFO()) [d, m] = ["fifo (named pipe)", "inode/fifo"];
+        else if (st.isSocket()) [d, m] = ["socket", "inode/socket"];
+        else if (st.isCharacterDevice()) [d, m] = ["character special (" + (st.rdev >> 8) + "/" + (st.rdev & 0xff) + ")", "inode/chardevice"];
+        else if (st.isBlockDevice()) [d, m] = ["block special", "inode/blockdevice"];
+        else if (!st.size) [d, m] = ["empty", "inode/x-empty"];
+        else {
+          const fd = fs.openSync(path, "r"), b = Buffer.alloc(Math.min(st.size, 65536));
+          try { fs.readSync(fd, b, 0, b.length, 0); } finally { fs.closeSync(fd); }
+          [d, m] = fileKind(st, b);
+        }
+      } catch (e) { [d, m] = ["cannot open '" + f + "' (" + errText(e) + ")", "cannot open"]; }
+      const what = mime === "type" ? m.split(";")[0] : mime ? (m.includes(";") ? m : m + "; charset=binary") : d;
+      await say(sh, (brief ? "" : f + sep + " ") + what + "\n");
+    }
+    return 0;
+  });
+  B("tree", async (sh, a) => {
+    let all = false, dirsOnly = false, depth = Infinity, report = true, ignore = null;
+    const roots = [];
+    for (let i = 1; i < a.length; i++) {
+      const x = a[i];
+      if (x === "-a") all = true;
+      else if (x === "-d") dirsOnly = true;
+      else if (x === "-L") { depth = Number(a[++i]); if (!(depth >= 1)) { await complain(sh, "tree: Invalid level, must be greater than 0."); return 1; } }
+      else if (x === "-I") { const g = (a[++i] ?? "").split("|").map((q) => new RegExp("^" + q.replace(/[.+^{}()$[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$")); ignore = (n) => g.some((r) => r.test(n)); }
+      else if (x === "--noreport") report = false;
+      else if (x.startsWith("-")) return defer(sh, a) ?? usage(sh, "tree", "usage: tree [-ad] [-L LEVEL] [-I PATTERN] [--noreport] [DIR]...");
+      else roots.push(x);
+    }
+    let dirs = 0, files = 0;
+    const lines = [];
+    const walk = (path, prefix, level) => {
+      let names;
+      try { names = fs.readdirSync(path).filter((n) => (all || !n.startsWith(".")) && !(ignore && ignore(n))).sort((x, y) => (x.toLowerCase() < y.toLowerCase() ? -1 : x.toLowerCase() > y.toLowerCase() ? 1 : 0)); } catch { return; }
+      const entries = names.map((n) => { const p = pathm.join(path, n); let st = null; try { st = fs.lstatSync(p); } catch {} return { n, p, st }; }).filter((e) => !dirsOnly || e.st?.isDirectory());
+      entries.forEach((e, k) => {
+        const last = k === entries.length - 1;
+        const link = e.st?.isSymbolicLink() ? " -> " + (() => { try { return fs.readlinkSync(e.p); } catch { return "?"; } })() : "";
+        lines.push(prefix + (last ? "└── " : "├── ") + e.n + link);
+        if (e.st?.isDirectory()) { dirs++; if (level < depth) walk(e.p, prefix + (last ? "    " : "│   "), level + 1); }
+        else files++;
+      });
+    };
+    for (const r of roots.length ? roots : ["."]) {
+      const path = sh.resolve(r);
+      if (!isDir(path)) { lines.push(r + "  [error opening dir]"); continue; }
+      lines.push(r);
+      walk(path, "", 1);
+    }
+    if (report) lines.push("", dirs + " director" + (dirs === 1 ? "y" : "ies") + (dirsOnly ? "" : ", " + files + " file" + (files === 1 ? "" : "s")));
+    await say(sh, lines.join("\n") + "\n");
+    return 0;
+  });
+  // (a filter's input: its files, else stdin)
+  const inputOf = async (sh, files) => {
+    const stdin = async () => { const parts = []; for (let ch; (ch = await readSome(sh, 0)) !== null; ) parts.push(ch); return Buffer.concat(parts).toString(); };
+    if (!files.length) return [await stdin()];
+    const out = [];
+    for (const f of files) out.push(f === "-" ? await stdin() : fs.readFileSync(sh.resolve(f), "utf8"));
+    return out;
+  };
+  B("rev", async (sh, a) => {
+    if (a.slice(1).some((x) => x.startsWith("-") && x !== "-")) return defer(sh, a) ?? usage(sh, "rev", "usage: rev [FILE]...");
+    let texts;
+    try { texts = await inputOf(sh, a.slice(1)); } catch (e) { await complain(sh, "rev: " + errText(e)); return 1; }
+    for (const t of texts) {
+      const lines = t.split("\n"), end = t.endsWith("\n");
+      if (end) lines.pop();
+      await say(sh, lines.map((l) => [...l].reverse().join("")).join("\n") + (end ? "\n" : ""));
+    }
+    return 0;
+  });
+  B("column", async (sh, a) => {
+    let table = false, sepIn = null, sepOut = "  ";
+    const files = [];
+    for (let i = 1; i < a.length; i++) {
+      const x = a[i];
+      if (x === "-t" || x === "--table") table = true;
+      else if (x === "-s" || x === "--separator") sepIn = a[++i];
+      else if (x === "-o" || x === "--output-separator") sepOut = a[++i];
+      else if (/^-s./.test(x)) sepIn = x.slice(2);
+      else if (/^-t./.test(x) && /^-t(s.+)$/.test(x)) { table = true; sepIn = x.slice(3); }
+      else if (x.startsWith("-") && x !== "-") return defer(sh, a) ?? usage(sh, "column", "usage: column [-t] [-s SEP] [-o SEP] [FILE]...");
+      else files.push(x);
+    }
+    let texts;
+    try { texts = await inputOf(sh, files); } catch (e) { await complain(sh, "column: " + errText(e)); return 1; }
+    const lines = texts.join("").split("\n").filter((l) => l.trim() !== "");
+    const len = (x) => [...x].length;
+    if (table) {
+      const split = (l) => (!sepIn ? l.trim().split(/\s+/) : l.split(new RegExp("[" + sepIn.replace(/[\]\\^-]/g, "\\$&") + "]+")));
+      const rows = lines.map(split), width = [];
+      for (const r of rows) r.forEach((c, k) => (width[k] = Math.max(width[k] ?? 0, len(c))));
+      await say(sh, rows.map((r) => r.map((c, k) => (k === r.length - 1 ? c : c + " ".repeat(width[k] - len(c)))).join(sepOut)).join("\n") + (rows.length ? "\n" : ""));
+      return 0;
+    }
+    // (entries in columns, down first, to the terminal's width: tab stops of 8)
+    const cols = Number(sh.get("COLUMNS")) || process.stdout.columns || 80, longest = Math.max(0, ...lines.map(len)), w = longest + 8 - (longest % 8);
+    const per = Math.max(1, Math.floor(cols / w)), rowsN = Math.ceil(lines.length / per);
+    let out = "";
+    for (let r = 0; r < rowsN; r++) {
+      const cells = [];
+      for (let c = 0; c < per; c++) { const k = c * rowsN + r; if (k < lines.length) cells.push(lines[k]); }
+      out += cells.map((x, k) => (k === cells.length - 1 ? x : x + " ".repeat(w - len(x)))).join("") + "\n";
+    }
+    await say(sh, out);
+    return 0;
   });
 
   // ---------------------------------------------------------------- the shell's start
@@ -2389,18 +2858,31 @@ function wshMain() {
       rl.setPrompt(buffer ? sh.get("PS2") ?? "> " : ps1() + OSC("B"));
       rl.prompt();
     };
+    // PROMPT_COMMAND (bash's): run before each primary prompt, $? as it was for it and after it.
+    const promptCommand = async () => {
+      const text = sh.get("PROMPT_COMMAND");
+      if (!text) return;
+      const status = sh.status;
+      try { await runSource(sh, text); }
+      catch (e) {
+        if (e instanceof ShellExit) { rl.close(); return finish(sh, e.code); }
+        await ended(sh, e);
+      }
+      sh.status = status;
+    };
     rl.on("SIGINT", () => {
       buffer = "";
       rl.write(null, { ctrl: true, name: "u" });
       process.stdout.write("^C\n");
       sh.status = 130;
-      show();
+      void promptCommand().then(show);
     });
     rl.on("SIGTSTP", () => {});
     const lines = [];
     let waiting = null, closed = false;
     rl.on("line", (l) => { lines.push(l); waiting?.(); });
     rl.on("close", () => { closed = true; waiting?.(); });
+    await promptCommand();
     show();
     for (;;) {
       while (!lines.length && !closed) await new Promise((r) => (waiting = r));
@@ -2418,6 +2900,7 @@ function wshMain() {
         await msg(sh, e.message);
         buffer = "";
         sh.status = 2;
+        await promptCommand();
         show();
         continue;
       }
@@ -2440,9 +2923,10 @@ function wshMain() {
         if (interrupted) process.stdout.write("\n");
         process.stdout.write(OSC("D;" + sh.status));
         for (const j of sh.jobs?.list.values() ?? []) if (j.done && !j.told) { j.told = true; process.stderr.write("[" + j.id + "]+  Done" + (j.status ? "(" + j.status + ")" : "") + "  " + j.text + "\n"); }
+        await promptCommand();
         try { process.stdin.setRawMode?.(true); } catch {}
         rl.resume();
-      }
+      } else await promptCommand();
       show();
     }
     process.stdout.write("\n");
@@ -2467,12 +2951,18 @@ function wshMain() {
     // sh's arguments: options, then -c's string (and $0, $1...), a script (and its arguments), or -s.
     const args = process.argv.slice(process.argv[1] === "--" ? 2 : 1);
     if (args[0] === "--") args.shift();
-    let cmd = null, login = (process.argv0 ?? "").startsWith("-"), forceI = false, stdinScript = false, i = 0;
+    let cmd = null, login = (process.argv0 ?? "").startsWith("-"), forceI = false, stdinScript = false, rcfile = null, i = 0;
     for (; i < args.length; i++) {
       const a = args[i];
       if (a === "--" || a === "-") { i++; break; }
       if (a === "-c") { cmd = args[++i]; continue; }
       if (a === "--login") { login = true; continue; }
+      // bash's long options: its startup files (wsh reads none of bash's; --rcfile's is read where ENV's would be), its
+      // line editing, its POSIX mode (wsh is ash's), --verbose (-v)
+      if (a === "--noprofile" || a === "--norc" || a === "--noediting" || a === "--posix") continue;
+      if (a === "--rcfile" || a === "--init-file") { rcfile = args[++i] ?? null; continue; }
+      if (a === "--verbose") { sh.opts.v = true; continue; }
+      if (a.startsWith("--")) { process.stderr.write("sh: " + a + ": invalid option\n"); process.exit(2); }
       if (a === "-o" || a === "+o") { const n = args[++i]; if (OPT_NAMES[n]) sh.opts[OPT_NAMES[n]] = a === "-o"; continue; }
       if (/^[-+][a-zA-Z]+$/.test(a)) {
         for (const c of a.slice(1)) {
@@ -2513,8 +3003,8 @@ function wshMain() {
         try { await BUILTINS["."](sh, [".", f]); } catch (e) { if (e instanceof ShellExit) return finish(sh, e.code); }
       }
     }
-    if (isI && sh.get("ENV")) {
-      try { const f = await expandOne(sh, sh.get("ENV")); if (exists(sh.resolve(f))) await BUILTINS["."](sh, [".", f]); } catch (e) { if (e instanceof ShellExit) return finish(sh, e.code); }
+    if (isI && (rcfile !== null || sh.get("ENV"))) {
+      try { const f = rcfile ?? await expandOne(sh, sh.get("ENV")); if (exists(sh.resolve(f))) await BUILTINS["."](sh, [".", f]); } catch (e) { if (e instanceof ShellExit) return finish(sh, e.code); }
     }
     if (isI && tty.isatty(0)) return interactive(sh);
     // The script from stdin, as it comes.

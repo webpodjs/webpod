@@ -60,4 +60,11 @@ sharp 0.32.6 (gatsby-plugin-sharp's; its binding is @img/sharp-wasm32 0.33.5's, 
 PROJECT_SKIP='/sharp/vendor/' PROJECT_OVERLAY=$F/sharp032/overlay node test/run.mjs --project $F/sharp032 $F/sharp032/cmds.json
 ```
 
+node-addon-require-builtin 0.1.10 (its binding is node's internal require of host mode's lib, src/impl-napi.js requireBuiltinBinding) runs with --project, its glibc and musl platform packages both installed (host mode is musl, so its loader looks for the musl one there). builtin.cjs: internal modules by id, the refusals, getBindingInfo. hmr.mjs: cordis's loader with its HMR plugin (which reads node's module cache through the addon) watching src/; src/value.mjs, which src/plugin.mjs imports, is changed twice, and the plugin reloads with each new value (host mode's loadCache, src/impl-esm.js moduleCache).
+
+```sh
+(cd $F/require-builtin && npm ci --os=linux --cpu=x64 --libc=glibc --libc=musl)
+node test/run.mjs --project $F/require-builtin $F/require-builtin/cmds.json
+```
+
 Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one browser.

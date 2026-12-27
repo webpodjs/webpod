@@ -13,9 +13,9 @@ for (const exec of [false, true]) {
     expect(r.boot, JSON.stringify(r.logs?.slice(-10))).toBeUndefined();
     expect(r.error, JSON.stringify(r.logs?.slice(-10))).toBeUndefined();
     expect(r.atBoot).toEqual({ guestState: 'none', guest: 'on-demand' });
-    expect(r.before.uname.code).toBe('UNSUPPORTED');
+    expect(r.before.apk.code).toBe('UNSUPPORTED');
     expect(r.before.fetch).toBe('from host /a');
-    expect(r.before.needs).toEqual(['uname: not a host program']);
+    expect(r.before.needs).toEqual(['apk: not a host program']);
     expect(r.states).toEqual(['booting', 'ready']);
     expect(r.after).toEqual({ guestState: 'ready', uname: 'Linux\n', sh: expect.stringMatching(/^3 3\.\n$/), fetch: 'from host /b', guestToHost: 'from host /c', hostChild: 'Linux\n' });
   });

@@ -139,6 +139,8 @@ export interface AgentBackend extends PodBackend {
   readonly hostListen: import("../host-exec/controller.js").HostGuestPorts | null;
   /** Host processes' unix sockets in the guest (agents with `host-unix`), else null. */
   readonly hostUnix: HostGuestUnix | null;
+  /** Whether spawn confines a process to its `landlock` layers (agents with `landlock`). */
+  readonly landlock: boolean;
   /** Host mode, when the agent has it (`host-exec`), else null. */
   readonly hostMode: HostModeChannel | null;
   /** kill(2) in the guest with user `uid`'s permission (agents with `kill`): 0 or the errno; else null. */
@@ -1093,6 +1095,9 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     get session() {
       return session;
     },
+    get landlock() {
+      return /(^|\s)landlock(\s|$)/.test(agentName);
+    },
     onAgentRestart,
     hostListen,
     hostUnix,
@@ -1139,6 +1144,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
         cwd: req.cwd ?? null,
         pty: req.pty ?? null,
         user: req.user ?? null,
+        ...(req.landlock?.length ? { landlock: req.landlock } : {}),
       }).catch((e) => {
         procs.delete(id);
         proc.fail(e);

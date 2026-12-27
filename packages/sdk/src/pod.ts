@@ -18,6 +18,7 @@ import type {
   PodListenChange,
   PodListens,
   PodProcess,
+  ProcessIpc,
   SpawnOptions,
 } from "./types.js";
 import { parseSize } from "./units.js";
@@ -27,6 +28,8 @@ import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod, unexposePort } from "./
 import { holdUntilPageCached, type PodReleased } from "./bfcache.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
+import { CookieJar } from "./net/cookies.js";
+import { PodWebSocket, type PodWebSocketOptions } from "./net/websocket.js";
 
 /** Inbound networking: reach services running in the guest. */
 export interface PodNet {
@@ -45,6 +48,18 @@ export interface PodNet {
   unexpose(port: number): void;
   /** Raw TCP connection to a guest port. Rejects with ECONNREFUSED if nothing listens. */
   connect(port: number): Promise<PodSocket>;
+  /**
+   * A WebSocket to a server of the pod (`ws://localhost:PORT/path`), with the browser's WebSocket API, on a TCP
+   * connection through the net Worker; its handshake carries the pod's cookies (`cookies`) and the jar keeps those it
+   * sets. `options.headers`: more handshake headers (an Origin, ...). Throws EINVAL for another URL.
+   */
+  webSocket(url: string | URL, protocols?: string | string[], options?: PodWebSocketOptions): WebSocket;
+  /**
+   * The pod's cookie jar: the cookies the pod's servers set in answers to `pod.fetch` and `pod.net.webSocket`, sent
+   * back to them as a browser would (by host and port, path, expiry). A browser's fetch() cannot carry them: Cookie and
+   * Set-Cookie are not the page's to read or set. Kept as long as the Pod object.
+   */
+  readonly cookies: CookieJar;
   /**
    * `listen`: a process of the pod (a host process, or the guest's with an agent that watches its listeners) listens
    * on a TCP port; `close`: that listener is gone. A new `listen` listener first gets one for each port open then (the
@@ -136,7 +151,8 @@ function randomId(): string {
   return Math.random().toString(16).slice(2, 18);
 }
 import { type StagedEngineBackend, startEngineBackend } from "./host/backend.js";
-import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
+import { HostExecController, type HostExecSide, type PodHostExec, refusedProcess } from "./host-exec/controller.js";
+import { noIpcHere, processIpc } from "./host-exec/ipc.js";
 import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { type RemoteBackend, bootRemote, deleteRemoteSharedStorage, deleteRemoteStorage, listRemoteSharedStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
@@ -313,7 +329,7 @@ function bytesOption(name: string, value: unknown): number {
  * What pod.spawn returns for a backend's process: its output is taken from the backend's streams at once while
  * nothing reads them, the last `limit` bytes of each kept, and at the reader's pace once something does.
  */
-function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undefined, stdin: WritableStream<Uint8Array>, limit: number, command: string): PodProcess {
+function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undefined, stdin: WritableStream<Uint8Array>, limit: number, command: string, ipc?: ProcessIpc): PodProcess {
   let warned = false;
   const onDrop = () => {
     if (warned) return;
@@ -356,6 +372,7 @@ function podProcess(proc: BackendProcess, runner: () => "guest" | "host" | undef
     get runner() {
       return proc.runner ?? runner();
     },
+    ...(ipc ? { ipc } : {}),
   };
 }
 
@@ -420,6 +437,7 @@ export class Pod {
   #hostExec: HostExecSide;
   #tools: PodTools | null = null;
   readonly #listens: ListenTable;
+  readonly #cookies = new CookieJar();
   readonly #outputBuffer: number;
   #disposed = false;
   /** The page went into the back/forward cache (bfcache.ts): its pod let go there, disposed once it is back. */
@@ -507,12 +525,20 @@ export class Pod {
         withAsyncIterator(socket.readable);
         return socket;
       },
+      webSocket: (url, protocols, options) => {
+        this.#check();
+        return new PodWebSocket(this.#netSink(), url, protocols, this.#cookies, options) as unknown as WebSocket;
+      },
+      cookies: this.#cookies,
     };
   }
 
-  /** `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")` (`https://localhost`: a host TLS server's). */
+  /**
+   * `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")` (`https://localhost`: a host TLS
+   * server's), with the pod's cookies (`pod.net.cookies`). Redirects are not followed: a 3xx is the answer.
+   */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    return fetchOverPort(this.#netSink(), input, init);
+    return fetchOverPort(this.#netSink(), input, init, this.#cookies);
   }
 
   /**
@@ -767,19 +793,21 @@ export class Pod {
     const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
     // A terminal's TERM, as a terminal emulator gives it (xterm.js's): unless the caller's env has one.
     const env = pty && !(options.env && "TERM" in options.env) ? { TERM: "xterm-256color", ...options.env } : options.env;
-    const req = { command, args, cwd: options.cwd, env, pty, user: options.user };
+    const ipc = options.ipc ? new MessageChannel() : null;
+    const req = { command, args, cwd: options.cwd, env, pty, user: options.user, ...(ipc ? { ipc: ipc.port2 } : {}) };
     const host = this.#hostExec.spawn(req);
-    const proc: BackendProcess = host ?? this.#backend.spawn(req);
+    const proc: BackendProcess = host ?? (ipc && !this.#backend.spawnsIpc ? refusedProcess(noIpcHere(command)) : this.#backend.spawn(req));
     // (one spawned before the host stage is done has its runner once it is routed)
     const side = this.#hostExec;
     const routed = host ? () => host.runner : side.runnerOf ? () => side.runnerOf!(req) : () => "guest" as const;
     const first = routed();
     const runner = first === undefined ? routed : () => first;
-    if (options.stdin === undefined) return podProcess(proc, runner, proc.stdin, limit, command);
+    const channel = ipc ? processIpc(ipc.port1, proc.exit) : undefined;
+    if (options.stdin === undefined) return podProcess(proc, runner, proc.stdin, limit, command, channel);
     toStream(options.stdin)
       .pipeTo(proc.stdin)
       .catch(() => {});
-    return podProcess(proc, runner, rejectingWritable("stdin was supplied by options.stdin"), limit, command);
+    return podProcess(proc, runner, rejectingWritable("stdin was supplied by options.stdin"), limit, command, channel);
   }
 
   /**

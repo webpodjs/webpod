@@ -271,7 +271,7 @@ const pod = await Pod.boot({
 | `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'`（共享的执行源：`connect-src 'self' https:`，见下文；`'wasm-unsafe-eval'`：iframe 会把宿主进程编译好的 wasm 模块转交出去，没有它 Firefox 会拒绝） |
 | `fs-worker/*`、`net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
-| `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
+| `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
 
 某个发布版本的 `sdk/`、`fs-worker/`、`net-worker/` 和 `host-exec/` 在其版本目录下永不改变，因此可以永久缓存（`Cache-Control: public, max-age=31536000, immutable`），webpodexec.top 和 vite 插件的 `_headers` 都是这样做的。iframe 以 `cache: "no-store"` 读取 `sdk/webpod-exec.json`。
 

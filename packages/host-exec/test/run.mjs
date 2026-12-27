@@ -57,6 +57,7 @@ function check(c, r) {
   // stdoutOr: what an engine that does otherwise prints (the realm's engine's order, a feature it has not got).
   if (c.stdout !== undefined && r.stdout !== c.stdout && !c.stdoutOr?.includes(r.stdout)) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
+  if (c.ipcOut !== undefined && JSON.stringify(r.ipc) !== JSON.stringify(c.ipcOut)) errs.push("ipc " + JSON.stringify(r.ipc) + ", expected " + JSON.stringify(c.ipcOut));
   if (c.sessions !== undefined && r.sessions !== c.sessions) errs.push("9P sessions left open " + r.sessions + ", expected " + c.sessions);
   // (host mode only: natively there is no 9P)
   if (c.maxRequests !== undefined && r.requests !== undefined && r.requests > c.maxRequests) errs.push("9P requests " + r.requests + ", expected " + c.maxRequests + " at most");

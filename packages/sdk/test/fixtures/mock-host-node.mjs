@@ -119,7 +119,7 @@ async function run(m) {
   for (const a of JSON.parse(actions)) {
     const [op, ...x] = a;
     if (op === "out") out(x[0], x[1]);
-    else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env, marks: m.marks }) + "\n");
+    else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env, marks: m.marks, landlock: m.landlock, landlockNotice: m.landlockNotice }) + "\n");
     else if (op === "signals" || op === "tty") {
       report(op === "signals" ? { type: "signals", signals: x[0] } : { type: "tty", fd: x[0], raw: x[1] });
       // (a child's to the controller too, as host-exec's worker.js host.onSignals: another process's kill reaches them)
@@ -147,6 +147,29 @@ async function run(m) {
       }
     }
     else if (op === "exit") return exit(x[0]);
+    else if (op === "ipc") {
+      // An IPC channel (start's ipc and port, NODE_CHANNEL_FD): x[0] sent first (and a node-internal message, which the
+      // app's end leaves out), split across frames; then each message back as { echo, fd, mode }, until { bye }, which
+      // ends the channel; or the app's end of it.
+      const send = (msg) => { const b = te.encode(JSON.stringify(msg) + "\n"); return b; };
+      const first = new Uint8Array([...send({ cmd: "NODE_HANDLE_ACK" }), ...send(x[0])]);
+      const cut = first.length - 3;
+      m.port.postMessage({ type: "ipc", data: first.slice(0, cut) });
+      m.port.postMessage({ type: "ipc", data: first.slice(cut) });
+      let partial = "";
+      await new Promise((resolve) => m.port.on("message", (f) => {
+        if (f?.type === "ipc-end") return resolve();
+        if (f?.type !== "ipc") return;
+        const lines = (partial + td.decode(f.data)).split("\n");
+        partial = lines.pop();
+        for (const line of lines) {
+          const msg = JSON.parse(line);
+          if (msg.bye) { m.port.postMessage({ type: "ipc-end" }); return resolve(); }
+          m.port.postMessage({ type: "ipc", data: send({ echo: msg, fd: m.env.NODE_CHANNEL_FD, mode: m.env.NODE_CHANNEL_SERIALIZATION_MODE, ipc: m.ipc }) });
+        }
+      }));
+      out(1, "ipc ended\n");
+    }
     else if (op === "cpus") out(1, boot.cpus + "\n");
     //: whether its owner takes its output (start's outCredit); output in 64 KB chunks
     else if (op === "credit") out(1, JSON.stringify({ outCredit: !!m.outCredit }) + "\n");
@@ -195,7 +218,15 @@ async function run(m) {
     //: start's rootFiles (their bytes, one SharedArrayBuffer for all) and the CA's variables of its environment
     else if (op === "rootFiles") out(1, JSON.stringify({ files: (m.rootFiles ?? []).map((f) => [f.path, f.mode.toString(8), new TextDecoder().decode(f.data.slice()), f.data.buffer instanceof SharedArrayBuffer]), SSL_CERT_FILE: m.env.SSL_CERT_FILE ?? null, SSL_CERT_DIR: m.env.SSL_CERT_DIR ?? null, CURL_CA_BUNDLE: m.env.CURL_CA_BUNDLE ?? null }) + "\n");
     else if (op === "libChunks") out(1, JSON.stringify({ boot: Object.keys(boot.libChunks ?? {}), start: Object.keys(m.libChunks ?? {}), shared: [...Object.values(boot.libChunks ?? {}), ...Object.values(m.libChunks ?? {})].every((b) => b instanceof SharedArrayBuffer), lib: boot.sources ? indexedLib(boot.sources) : null }) + "\n");
-    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: [...Object.keys(boot.wasmModules ?? {}), ...Object.keys(m.wasmModules ?? {})], startWasm: Object.keys(m.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree, trees: [boot.tree, ...(boot.trees ?? []), ...(m.trees ?? [])].filter(Boolean).map((t) => [t instanceof SharedArrayBuffer, new Uint8Array(t)[0]]), bootTrees: boot.trees?.length ?? 0, startTrees: m.trees?.length ?? 0 }) + "\n");
+    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: [...Object.keys(boot.wasmModules ?? {}), ...Object.keys(m.wasmModules ?? {})], startWasm: Object.keys(m.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree, trees: [boot.tree, ...(boot.trees ?? []), ...(m.trees ?? [])].filter(Boolean).map((t) => (t.buf ? ["deferred", t.id, new Uint8Array(t.buf)[0]] : [t instanceof SharedArrayBuffer, new Uint8Array(t)[0]])), bootTrees: boot.trees?.length ?? 0, startTrees: m.trees?.length ?? 0 }) + "\n");
+    // A read of the last deferred tree's part x[0], as ro-tree.js's: it asks for it (tree-want: one that failed too) and
+    // waits while it is not in; its state and its first bytes.
+    else if (op === "treeRead") {
+      const d = [boot.tree, ...(boot.trees ?? []), ...(m.trees ?? [])].filter((t) => t?.buf).at(-1), st = new Int32Array(d.state), at = new Float64Array(d.offsets)[x[0]];
+      if (Atomics.load(st, x[0]) !== 1) parentPort.postMessage({ type: "tree-want", id: d.id, part: x[0] });
+      while (Atomics.load(st, x[0]) === 0) Atomics.wait(st, x[0], 0, 1000);
+      out(1, JSON.stringify({ state: Atomics.load(st, x[0]), bytes: [...new Uint8Array(d.buf, at, 4)] }) + "\n");
+    }
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
       const buf = new Uint8Array(4096);
@@ -463,7 +494,7 @@ async function run(m) {
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
       const stdin = c.runner === "node" || c.runner === "wasi" ? createPipe(1 << 12) : null;
-      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}), ...(c.signals ? { signals: c.signals } : {}), ...(c.pty ? { pty: c.pty } : {}) }, [ch.port2]);
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2, ...(c.wasm ? { wasm: c.wasm } : {}), ...(c.signals ? { signals: c.signals } : {}), ...(c.pty ? { pty: c.pty } : {}), ...(c.landlock ? { landlock: c.landlock } : {}) }, [ch.port2]);
       // (a terminal's: its resize after c.resize.after ms; its input after c.inputAfter ms, not ended)
       if (c.resize) setTimeout(() => ch.port1.postMessage({ type: "resize", cols: c.resize.cols, rows: c.resize.rows }), c.resize.after);
       if (c.inputAfter !== undefined) setTimeout(() => ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }), c.inputAfter);

@@ -16,6 +16,7 @@ test('host-only pod: the builtins as programs, wpm and tools', async ({ page, br
   expect(r.which).toBe('/usr/local/bin/wpm\n/usr/bin/cat\nsh-there\n');
   expect(r.env0).toEqual({ code: 0, probe: true, nul: true });
   expect(r.pageBuiltin).toBe('0 c');
+  expect(r.bwrap).toBe('ENOENT null');
   expect(r.needsguest).toEqual([]);
   expect(r.sync).toBe('1\n');
   expect(r.installed).toEqual(['wprobe@0.1.0 probe']);
@@ -23,4 +24,8 @@ test('host-only pod: the builtins as programs, wpm and tools', async ({ page, br
   expect(r.probeFromShell).toBe('from-sh\n');
   expect(r.defaults).toEqual({ lazy: true, ls: true, low: true });
   expect(r.lsLauncher).toBe('/root/.webpod/bin-low/ls');
+  expect(r.lazyDefaults).toEqual(['@webpodjs/tool-busybox', '@webpodjs/tool-coreutils', '@webpodjs/tool-jq', '@webpodjs/tool-ripgrep']);
+  expect(r.launchers).toBe(['grep', 'sed', 'awk', 'find', 'xargs', 'tar'].map((c) => '/root/.webpod/bin-low/' + c + '\n').join('') + '/root/.webpod/bin/rg\n/root/.webpod/bin/jq\n');
+  expect(r.sysinfo).toBe('Linux\n0\nnproc\n2\n/workspace/s.txt: ASCII text\ntimeout\nuname\n');
+  expect(r.unameNode).toBe('x86_64');
 });

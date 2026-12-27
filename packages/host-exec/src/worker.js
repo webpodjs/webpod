@@ -2,7 +2,7 @@
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, ifaces?, tree?, trees?, sources?, net?, options?, proc?, boot? }   <- { type: "booted", version, protocol } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached?, stopWord? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached?, stopWord?, landlock?, landlockNotice? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
 //   -> { type: "stop" } (stopped: it waits on start's stopWord until continued) | { type: "child-stop", pid, signal } |
@@ -12,6 +12,7 @@
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- tty-fg { pgid } (tcsetpgrp of its host terminal: the host shell's jobs)
+//   <- tree-want { id, part } (a deferred tree's part a read waits for: ro-tree.js)
 //   <- needs-guest { argv, reason } (a pod without a guest: a child only a guest would run, which got ENOENT)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <- inspector-open { address, port, uid, mailbox, uuid, target, version, channel } (as listen; src/inspector/process.js),
@@ -40,6 +41,10 @@ const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel,
 // The Worker's Web Locks (node's bootstrap replaces navigator): a worker_threads thread holds one while it runs.
 const webLocks = self.navigator?.locks ?? null;
 const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self), hostConsole = console;
+// Whether the Worker may import data: modules (its CSP's script-src, HOST_EXEC_CSP's from 0.7.0: an execution origin of
+// before has blob: only): known in a few ms, long before a process imports a module; until then, and without, blobs.
+let dataModules = false;
+import("data:text/javascript,").then(() => (dataModules = true), () => {});
 importScripts("./host-node.js", "./node-ref.js");
 mark("importScripts");
 const PROTOCOL = 1;
@@ -211,8 +216,8 @@ async function boot(m) {
   const givenChunks = { ...m.libChunks };
   const libChunks = new Map();
   let libChunk = null;
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }, { fifoVfs }, wasiCwd] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js", "./fifo.js", "./wasi-cwd.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS, which, probedOnly }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }, { fifoVfs }, wasiCwd, { confine, NOTICE: LANDLOCK_NOTICE }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js", "./fifo.js", "./wasi-cwd.js", "./landlock.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // The WebAssembly.Memory objects the process makes, listed for the controller's mem message (mem-report.js).
@@ -593,7 +598,8 @@ async function boot(m) {
   const outsideShares = (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,");
   // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
   const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
-  const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares });
+  // (a deferred tree's part it waits for: the controller puts it in, tree-want)
+  const root = roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares, want: (id, part) => hostPost({ type: "tree-want", id, part }) });
   // More trees over it (the app's addTree), in their order.
   for (const t of Array.isArray(m.trees) ? m.trees : []) root.addTree(t);
   // /proc (proc-vfs.js): this process's own from here, the other host processes' and the sockets from the controller
@@ -642,6 +648,15 @@ async function boot(m) {
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   // rewrite fingerprint: end
   const LONG_URL = 1024;
+  // The modules made here, small (a wrapper, a builtin's or a CommonJS module's facade: webpod-*: URLs, up to
+  // DATA_MODULE text), are data: URLs where the Worker may import them: a blob: URL is a synchronous call into the
+  // browser to make (about 0.25 ms in Chromium: DeepSeek Harness's start made 1638, 0.4 s, half of them these) and a
+  // request to load, a data: URL neither. A module body stays a blob: its importers' text names its URL (a data: URL
+  // would hold its text, and theirs all of it).
+  const DATA_MODULE = 8192;
+  // Each one's text its own (a serial number): the engine keeps a module by its URL, and one made again (forgotten after
+  // an import that failed, or for HMR: a facade over a CommonJS module required again) must be a module of its own.
+  let dataSerial = 0;
   // u's blob of text, its dependencies' URLs ds (as the rewrite wrote them, JSON strings) -> their blobs', in one pass;
   // long ones first, each by its places (a regular expression of a data: URL's, VS Code's API facade of 35 KB and more,
   // was too large for Chromium's). One JSON string is no part of another.
@@ -660,7 +675,9 @@ async function boot(m) {
       for (const [k] of long) to.delete(k);
     }
     if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
-    const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
+    const b = dataModules && text.length <= DATA_MODULE && u.startsWith("webpod-")
+      ? "data:text/javascript;charset=utf-8," + encodeURIComponent(text + "\n// " + ++dataSerial + "\n//# sourceURL=" + u)
+      : createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
     // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
     HostNode.stackSources.set(b, { name: u, column: 0 });
@@ -669,9 +686,18 @@ async function boot(m) {
   // (a module body: a file's, or one of another scheme, data:)
   const esmNode = (u) => u.startsWith("webpod-esm:") || !u.startsWith("webpod-");
   const forget = (us) => { for (const u of us) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); } };
+  // Whether u has its blob: not when source.stale names blobs to forget (src/impl-esm.js: a module the program evicted
+  // from node's module cache, which the walk makes again from its file).
+  const has = (u, source) => {
+    if (!blobs.has(u)) return false;
+    const stale = source.stale?.(u);
+    if (!stale) return true;
+    forget(stale);
+    return false;
+  };
   // kept: the URLs of the blobs it makes.
   const blobOf = (root, source, kept = []) => {
-    if (blobs.has(root)) return blobs.get(root);
+    if (has(root, source)) return blobs.get(root);
     // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
     // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
     // before, "done": to one that has its blob), the order it was done in, its cycle.
@@ -687,9 +713,11 @@ async function boot(m) {
       v.text = source(u);
       deps = null;
       v.deps = [...new Set(mine)];
+      source.linked?.(u, v.deps);
       for (const d of v.deps) {
         let w = at.get(d);
-        if (blobs.has(d)) v.edges.push([d, "done"]);
+        if (!w && has(d, source)) v.edges.push([d, "done"]);
+        else if (blobs.has(d)) v.edges.push([d, "done"]);
         else if (!w) { visit(d); w = at.get(d); v.low = Math.min(v.low, w.low); v.edges.push([d, w.on ? "tree" : "done"]); }
         else if (w.on) { v.low = Math.min(v.low, w.index); v.edges.push([d, path.has(d) ? "back" : "cross"]); }
         else v.edges.push([d, "done"]);
@@ -828,7 +856,7 @@ async function boot(m) {
   for (const k of ["bind", "send"]) { const f = host.udp[k]; host.udp[k] = (...a) => { host.effects = true; return f(...a); }; }
   udpMessage = (msg) => host.udp.onMessage(msg);
   const noWasm = { has: () => false };
-  const substitute = ({ pkg, version }) => host.wasmPackage(pkg, version);
+  const substitute = ({ pkg, version, pins }) => host.wasmPackage(pkg, version, pins);
   // The fallback tables for this process's node children: the image's and the learned one (start's guest, from the
   // controller), the project's (/workspace/.webpod/host-exec.json, read when a child starts).
   const projectTable = () => { try { const t = JSON.parse(td.decode(vfsRouteFs(host.vfs).head("/workspace/.webpod/host-exec.json", 1 << 16) ?? new Uint8Array())); return Array.isArray(t?.guest) ? t.guest : []; } catch { return []; } };
@@ -884,7 +912,7 @@ async function boot(m) {
     const t = [0, 1, 2].map((k) => { const x = o.stdio[k], fd = x === "inherit" ? k : x && typeof x === "object" && x.fd <= 2 ? x.fd : -1; return fd >= 0 && !!host.tty[fd]; });
     return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
   };
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(Number.isInteger(o.pgroup) && o.pgroup >= 0 ? { pgroup: o.pgroup } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(Number.isInteger(o.pgroup) && o.pgroup >= 0 ? { pgroup: o.pgroup } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}), ...(r.landlock ? { landlock: r.landlock } : {}), ...(host.vfs.landlock ? { landlockInherited: host.vfs.landlock.layers } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data, handle? } and { type: "ipc-end" } both
   // ways. What arrives before node binds it waits; once either side ended it, writes are dropped. A message with a
   // handle (send's sendHandle) goes once the handle is ready to go (pass(send): send(handle, transfer)), and what is
@@ -925,7 +953,14 @@ async function boot(m) {
   // spawn with ENOENT, the parent going on (a node that needs regular node too: an option, WEBPOD_NODE=guest; node's
   // spawn throws other errors where ENOENT is its error event).
   const nowhere = (o, r) => {
+    // (a confined process's: the program's file needs its execute right, landlock.js)
+    // (and a landlock-run's command, its own layer's checked by the route: landlockExec)
+    if (host.vfs.landlock) {
+      const cwd = absDir(o.cwd ?? host.cwd), p = which(o.file, o.env ?? host.env, cwd, vfsRouteFs(host.vfs));
+      for (const x of [p, r.landlockExec]) if (x && !host.vfs.landlock.executable(x)) { host.trace("spawn-eacces", x); return -13; } // UV_EACCES
+    }
     if (noGuest && r.kind === "guest") {
+      if (probedOnly(o.file, r.reason)) { host.trace("spawn-enoent", o.file + " (probed only)"); return -2; } // UV_ENOENT
       hostPost({ type: "needs-guest", argv: o.args?.length ? [...o.args] : [o.file], reason: r.reason ?? "" });
       host.trace("spawn-enoent", o.file + " (no guest: " + r.reason + ")");
       return -2; // UV_ENOENT
@@ -1188,12 +1223,15 @@ async function boot(m) {
   const answered = (o, r, ev) => {
     const held = fileStdio(o, r);
     host.effects = true;
-    const pid = newPid(), out = te.encode(r.stdout ?? "");
+    const pid = newPid(), outs = [null, te.encode(r.stdout ?? ""), te.encode(r.stderr ?? "")];
     hostSetTimeout(() => {
-      if (out.length && o.stdio[1] === "pipe") ev.ondata(1, out); else if (out.length && o.stdio[1] === "inherit") host.write(1, out); else if (out.length && o.stdio[1]?.fd) host.writeFd(o.stdio[1].fd, out);
+      for (const fd of [1, 2]) {
+        const out = outs[fd];
+        if (out.length && o.stdio[fd] === "pipe") ev.ondata(fd, out); else if (out.length && o.stdio[fd] === "inherit") host.write(fd, out); else if (out.length && o.stdio[fd]?.fd) host.writeFd(o.stdio[fd].fd, out);
+      }
       dropFiles(held);
       o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") ev.onend(fd); });
-      ev.onexit(0, null);
+      ev.onexit(r.code ?? 0, null);
     }, 0);
     return { pid, write: () => {}, end: () => {}, kill: () => {} };
   };
@@ -1205,9 +1243,10 @@ async function boot(m) {
     const missing = nowhere(o, r);
     if (missing) return { pid: 0, status: null, signal: null, output: null, error: missing };
     if (r.kind === "answer") {
-      const out = te.encode(r.stdout ?? "");
+      const out = te.encode(r.stdout ?? ""), err = te.encode(r.stderr ?? "");
       if (o.stdio[1] === "inherit" || o.stdio[1]?.fd) host.writeFd(o.stdio[1]?.fd ?? 1, out);
-      return { pid: newPid(), status: 0, signal: null, output: [null, o.stdio[1] === "pipe" ? out : null, o.stdio[2] === "pipe" ? new Uint8Array(0) : null], error: undefined };
+      if (err.length && (o.stdio[2] === "inherit" || o.stdio[2]?.fd)) host.writeFd(o.stdio[2]?.fd ?? 2, err);
+      return { pid: newPid(), status: r.code ?? 0, signal: null, output: [null, o.stdio[1] === "pipe" ? out : null, o.stdio[2] === "pipe" ? err : null], error: undefined };
     }
     // stdin one of this process's files, its own fd 0 that is one too: the file from its offset on as the input
     // (spawnSync's own input is not used then, as node's), the offset then where the child stopped reading (a host
@@ -1618,6 +1657,13 @@ async function boot(m) {
         if (!Reflect.deleteProperty(p, k) || own) continue;
         Object.defineProperty(globalThis, k, d.set ? { get: d.get, set: d.set, enumerable: d.enumerable, configurable: true } : { value: v, writable: true, enumerable: d.enumerable, configurable: true });
       }
+    }
+    // A confined process (landlock-run's rules: its parent's and its spawn's, landlock.js): its file system for good, its
+    // stdio and the files above opened already; under a partial ABI the launcher's line on stderr, once for each layer
+    // its spawn added.
+    if (Array.isArray(s.landlock) && s.landlock.length) {
+      confine(host.vfs, s.landlock, s.pid);
+      for (let i = 0; i < (s.landlockNotice | 0); i++) host.write(2, LANDLOCK_NOTICE);
     }
     // A program run as another package's script (substitutes.js SCRIPT: pnpm 12's wrapper as @pnpm/wasm), that
     // package fetched first if it has to be; without it, the program itself.

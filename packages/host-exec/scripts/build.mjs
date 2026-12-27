@@ -232,7 +232,7 @@ const moduleOf1 = (file, own) => {
 const CHUNKS = [
   ["better-sqlite3", "impl-better-sqlite3.js"], ["node-sqlite3", "impl-node-sqlite3.js"], ["lmdb", "impl-lmdb.js"],
   ["parcel", "impl-parcel.js"], ["sharp", "impl-sharp.js"], ["password-hash", "impl-password-hash.js"],
-  ["extract-zip", "impl-extract-zip.js"], ["node-pty", "impl-node-pty.js"], ["prisma-engine", "prisma-engine.js"], ["coverage", "coverage.js"],
+  ["extract-zip", "impl-extract-zip.js"], ["node-pty", "impl-node-pty.js"], ["node-addon-system", "impl-flock.js"], ["prisma-engine", "prisma-engine.js"], ["coverage", "coverage.js"],
   // the host inspector (docs/design/host-inspector.md): loaded when a process opens it
   ["inspector", ["inspector/instrument.js", "inspector/runtime.js", "inspector/mailbox.js", "inspector/agent.js", "inspector/process.js"]],
 ];
@@ -240,7 +240,7 @@ const CHUNK_FILES = new Set(CHUNKS.flatMap(([, f]) => f));
 const chunks = [["pako", { text: pakoChunk, imports: [], exports: null }], ...CHUNKS.map(([name, f]) => [name, moduleOf(f)])];
 const chunkText = ({ text, imports, exports }) => "(function (imports) {\n'use strict';\n" + (imports.length ? "const { " + imports.join(", ") + " } = imports;\n" : "") + text + (exports ? "\nreturn { " + exports.join(", ") + " };\n" : "") + "})\n";
 const chunkImports = "{ " + chunks.map(([name, c]) => JSON.stringify(name) + ": () => ({ " + c.imports.join(", ") + " })").join(", ") + " }";
-const hostNode = fingerprinted("self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + guestAbi + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("lazy.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+const hostNode = fingerprinted("self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + guestAbi + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("native-text.js") + part("lazy.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources, setChunkHost };\n})();\n").replace('"__CHUNK_IMPORTS__"', chunkImports);
 // The boundary, checked: what a chunk names of host-node.js's scope it imports (else it would be a ReferenceError, or
 // a global of that name, once the chunk is a file of its own), what it imports is there, and host-node.js imports no
@@ -284,7 +284,7 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "wasix-proc.js", "wasix-sock.js", "wasix-net.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "host-sh.js", "wsh.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "wasm-stop.js", "dev-vfs.js", "proc-vfs.js", "mem-report.js", "proc-lock.js", "wasi-cwd.js", "fifo.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "wasix-proc.js", "wasix-sock.js", "wasix-net.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "host-sh.js", "wsh.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "wasm-stop.js", "dev-vfs.js", "proc-vfs.js", "mem-report.js", "proc-lock.js", "wasi-cwd.js", "fifo.js", "landlock.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 // The inspector's io Worker (src/inspector-worker.js): a classic script of it and what it imports.
 {
   const files = ["net-client.js", "inspector/mailbox.js", "inspector/io.js", "inspector-worker.js"];

@@ -157,6 +157,7 @@ impl Host {
             cwd: None,
             pty: None,
             user: None,
+            landlock: vec![],
         };
         f(&mut req);
         self.send(HostMsg::Spawn(req));
@@ -1693,6 +1694,7 @@ fn after_a_dead_agent_the_input_is_dropped_up_to_the_rejoin() {
             cwd: None,
             pty: None,
             user: None,
+            landlock: vec![],
         })
         .to_frame(),
     );

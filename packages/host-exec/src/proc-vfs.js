@@ -61,10 +61,10 @@ function addrHex(address) {
 /**
  * self(): this process: { pid, ppid, uid, gid, umask, argv, env (its start's), cwd, start (epoch ms), cpuMs }.
  * query(msg): the controller's answer (ctl) to { type: "proc", op: "pids" } -> { pids }, { op: "get", pid } -> { proc }
- * (as self's, or none), { op: "tcp" } -> { sockets: [{ address, port, pid, uid, inode }] }, { op: "fds", pid } -> { fds:
- * [{ fd, target }] } (what the controller knows of a process's fds: its stdio, its listening sockets); null: no
- * controller that answers (then only this process is there, and no socket). os(): host.os (cpus, release, version,
- * totalmem, freemem, boot: the epoch ms uptime counts from). mounts(): the mount points, "/" first. execPath: node's.
+ * (as self's, with pgid, sid, tty and tpgid on a host terminal; or none), { op: "tcp" } -> { sockets: [{ address, port,
+ * pid, uid, inode }] }, { op: "fds", pid } -> { fds: [{ fd, target }] } (what the controller knows of a process's fds:
+ * its stdio, its listening sockets); null: no controller that answers (then only this process is there, and no
+ * socket). os(): host.os (cpus, release, version, totalmem, freemem, boot: the epoch ms uptime counts from). mounts(): the mount points, "/" first. execPath: node's.
  * fds(): this process's own open files, [{ fd, target }] (its path), over what the controller says of its fds.
  */
 export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["/"], execPath = "/usr/local/bin/node", fds: ownFds = () => [] }) {
@@ -76,7 +76,11 @@ export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["
   const ino = (p) => { let n = inos.get(p); if (!n) inos.set(p, (n = 0x1000 + inos.size)); return n; };
   const proc = (pid) => {
     const me = self();
-    if (pid === me.pid) return { ...me, me: true };
+    if (pid === me.pid) {
+      // (its terminal's: the controller's, as for another's)
+      const c = query?.({ type: "proc", op: "get", pid })?.proc;
+      return { ...me, ...(c?.sid !== undefined ? { pgid: c.pgid, sid: c.sid, tty: c.tty, tpgid: c.tpgid } : {}), me: true };
+    }
     return query?.({ type: "proc", op: "get", pid })?.proc ?? null;
   };
   // A process's fds: the controller's, and this process's own files (its fds of the same numbers win).
@@ -100,8 +104,9 @@ export function procVfs({ self, query = null, os = () => ({}), mounts = () => ["
     const cpu = ticks(p.cpuMs ?? 0);
     // Linux's 52 fields: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime
     // cutime cstime priority nice num_threads itrealvalue starttime vsize rss rsslim, the addresses and signals (0),
-    // exit_signal 17, ...
-    const f = [p.pid, "(" + comm(p) + ")", p.me ? "R" : "S", p.ppid, p.pid, p.pid, 0, -1, 4194560, 0, 0, 0, 0, cpu, 0, 0, 0, 20, 0, p.threads ?? 1, 0,
+    // exit_signal 17, ... On a host terminal pgrp, session, tty_nr and tpgid are its (the controller's); else its own
+    // group and session, no terminal.
+    const f = [p.pid, "(" + comm(p) + ")", p.me ? "R" : "S", p.ppid, p.pgid ?? p.pid, p.sid ?? p.pid, p.tty ?? 0, p.tpgid ?? -1, 4194560, 0, 0, 0, 0, cpu, 0, 0, 0, 20, 0, p.threads ?? 1, 0,
       ticks((p.start ?? boot()) - boot()), VSIZE_KB * 1024, RSS_KB / 4, "18446744073709551615", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     return f.join(" ") + "\n";
   };

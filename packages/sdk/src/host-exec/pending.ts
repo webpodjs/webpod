@@ -4,7 +4,8 @@
 import { WebPodError } from "../errors.js";
 import { deferredProcess } from "../host/backend.js";
 import type { BackendProcess, BackendSpawnRequest, PodBackend, PodListenChange, PodListens } from "../types.js";
-import type { HostExecController, HostExecSide, HostExecStatus, HostMemReport, HostRunner, HostTree } from "./controller.js";
+import { type AddTreeOptions, type DeferredHostTree, type HostExecController, type HostExecSide, type HostExecStatus, type HostMemReport, type HostRunner, type HostTree, refusedProcess } from "./controller.js";
+import { noIpcHere } from "./ipc.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import type { RouteContext } from "./route.js";
 
@@ -79,7 +80,7 @@ export class PendingHostExec implements HostExecSide {
     return this.#c?.routeContext ?? null;
   }
 
-  async addTree(tree: HostTree | HostTree[], options?: { roots?: string[] }): Promise<void> {
+  async addTree(tree: HostTree | HostTree[] | DeferredHostTree, options?: AddTreeOptions): Promise<void> {
     return (await this.up).addTree(tree, options);
   }
 
@@ -118,7 +119,7 @@ export class PendingHostExec implements HostExecSide {
     const started = this.up.then((c) => {
       const host = c.spawn(req);
       runner = host ? host.runner : "guest";
-      return host ?? this.#backend.spawn(req);
+      return host ?? (req.ipc && !this.#backend.spawnsIpc ? refusedProcess(noIpcHere(req.command)) : this.#backend.spawn(req));
     });
     return Object.defineProperty(deferredProcess(started), "runner", { get: () => runner, enumerable: true });
   }

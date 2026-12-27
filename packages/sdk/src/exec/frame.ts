@@ -22,7 +22,8 @@ import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
 import { Rpc, WithTransfer, portToWritable, readableToPort, toWireError } from "./wire.js";
 import { EXEC_PROTOCOL, FEATURES } from "./protocol.js";
-import type { HostExecController, HostExecStatus } from "../host-exec/controller.js";
+import { type AddTreeOptions, type DeferredHostTree, type HostExecController, type HostExecStatus, refusedProcess } from "../host-exec/controller.js";
+import { noIpcHere } from "../host-exec/ipc.js";
 import type { RouteContext } from "../host-exec/route.js";
 
 const here = new URL(location.href);
@@ -185,9 +186,27 @@ function serve(port: MessagePort, appOrigin: string): void {
     },
     //
     // A tree for its host processes (pod.hostExec.addTree): an ArrayBuffer transferred here, or a URL fetched here; or
-    // several (the parts of a tree, fetched here in parallel).
-    "hostExec.addTree"([key, tree, options]) {
-      return (pod(key).hostExec as HostExecController).addTree(tree as ArrayBuffer | string | (ArrayBuffer | string)[], (options ?? {}) as { roots?: string[] });
+    // several (the parts of a tree, fetched here in parallel); or a deferred tree's entries, its parts' bytes asked of
+    // the app over the port that comes with it, as they are needed.
+    "hostExec.addTree"([key, tree, options], ports) {
+      const deferred = (tree as { deferred?: Omit<DeferredHostTree, "load"> } | null)?.deferred;
+      if (deferred && ports[0]) {
+        const port = ports[0], waiting = new Map<number, { resolve: (b: ArrayBuffer) => void; reject: (e: Error) => void }>();
+        port.onmessage = ({ data }) => {
+          const m = data as { part: number; bytes?: ArrayBuffer; error?: string };
+          const w = waiting.get(m.part);
+          waiting.delete(m.part);
+          if (m.bytes) w?.resolve(m.bytes);
+          else w?.reject(new Error(m.error ?? "no bytes"));
+        };
+        const load = (part: number) =>
+          new Promise<ArrayBuffer>((resolve, reject) => {
+            waiting.set(part, { resolve, reject });
+            port.postMessage({ part });
+          });
+        return (pod(key).hostExec as HostExecController).addTree({ ...deferred, load }, (options ?? {}) as AddTreeOptions);
+      }
+      return (pod(key).hostExec as HostExecController).addTree(tree as ArrayBuffer | string | (ArrayBuffer | string)[], (options ?? {}) as AddTreeOptions);
     },
     "hostExec.memReport"([key, options]) {
       return (pod(key).hostExec as HostExecController)._memReport((options ?? {}) as { timeoutMs?: number });
@@ -209,10 +228,11 @@ function serve(port: MessagePort, appOrigin: string): void {
     },
     spawn([key, request], ports) {
       const r = request as { command: string; args: string[]; cwd?: string; env?: Record<string, string>; pty?: PtySize; user?: string };
-      const req = { command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user };
+      const ipc = ports[3];
+      const req = { command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user, ...(ipc ? { ipc } : {}) };
       // The pod's hostExec controller routes it (host node, or the guest), as Pod.spawn does.
       const pp = pod(key);
-      const p = (pp.hostExec as HostExecController).spawn(req) ?? pp.backend.spawn(req);
+      const p = (pp.hostExec as HostExecController).spawn(req) ?? (ipc ? refusedProcess(noIpcHere(req.command)) : pp.backend.spawn(req));
       const id = nextId++;
       procs.set(id, { proc: p, asked: 0 });
       portToWritable(ports[0], p.stdin);

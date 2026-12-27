@@ -1,0 +1,1 @@
+[{"name":"builtin","args":["builtin.cjs"]},{"name":"hmr","args":["hmr.mjs"],"timeoutMs":60000}]

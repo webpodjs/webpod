@@ -40,7 +40,7 @@ function hostWorkers() {
  * dir/bin/node: the agent binary as the shim; the guest's node is a script that says so, echoes its stdin and
  * exits 3. The workspace is dir/ws.
  */
-async function setup({ hostExec = {}, tree } = {}) {
+async function setup({ hostExec = {}, tree, landlock = true } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "webpod-hostspawn-")));
   chmodSync(dir, 0o755);
   for (const d of ["bin", "ws", "home"]) mkdirSync(join(dir, d));
@@ -58,6 +58,7 @@ async function setup({ hostExec = {}, tree } = {}) {
   const backend = {
     fs: agent.fs,
     spawn: (req) => agent.spawn(req),
+    landlock: landlock && agent.landlock,
     hostMode: { ...agent.hostMode, send: (m) => (m.type === "hostExecInfo" && info.push(m), agent.hostMode.send(m)), listen: agent.hostMode.listen, closed: agent.hostMode.closed },
     hostSessions: {
       workspace: ws,
@@ -117,6 +118,59 @@ test("a host process's guest child on a terminal (node-pty's substitute): its si
     assert.match(s.stdout, /^30 100\r\n40 120\r\n/, JSON.stringify(s.stdout));
     assert.match(s.stdout, /got hi\r\n$/, JSON.stringify(s.stdout));
     assert.equal(s.stderr, "");
+  } finally {
+    await t.close();
+  }
+});
+
+test("landlock-run's layers: a host child's start has its parent's and its own, a guest child runs under the launcher with each", { skip }, async () => {
+  // (an agent without landlock: the guest's launcher)
+  const t = await setup({ landlock: false });
+  try {
+    // (a launcher that says how it was run, then runs the command after --)
+    const ll = join(t.dir, "ll");
+    writeFileSync(ll, '#!/bin/sh\necho "launcher $WEBPOD_NODE $*"\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n');
+    chmodSync(ll, 0o755);
+    const layer = (rw) => ({ rules: [{ path: "/", dir: true, rw: false, rights: 13 }, { path: rw, dir: true, rw: true, rights: 65535 }], launcher: ll });
+    const grand = { runner: "guest", file: "sh", argv: ["sh", "-c", "echo in the guest"] };
+    const inner = { runner: "node", argv: ["/usr/local/bin/node", ...js(["start"], ["spawn", grand])], landlock: [layer("/b")] };
+    const child = { runner: "node", argv: ["/usr/local/bin/node", ...js(["start"], ["spawn", inner])], landlock: [layer("/a")] };
+    const r = await t.pod.exec("node", js(["spawn", child]), { cwd: t.ws });
+    assert.equal(r.code, 0, r.stderr);
+    const [cStart, cSpawn] = JSON.parse(r.stdout).stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(cStart.landlock, [layer("/a")]);
+    assert.equal(cStart.landlockNotice, 1);
+    const [iStart, iSpawn] = cSpawn.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(iStart.landlock, [layer("/a"), layer("/b")]);
+    assert.equal(iStart.landlockNotice, 1);
+    assert.equal(iSpawn.code, 0, JSON.stringify(iSpawn));
+    assert.equal(iSpawn.stdout, "launcher guest --ro / --rw /a -- " + ll + " --ro / --rw /b -- sh -c echo in the guest\nlauncher guest --ro / --rw /b -- sh -c echo in the guest\nin the guest\n");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an agent with landlock: a confined host process's guest child under its layers, and that child's node on the host with them", { skip: skip || (process.getuid() !== 0 && "needs root (the agent's cgroup)") }, async () => {
+  const t = await setup();
+  try {
+    if (!t.pod.hostExec) throw new Error("no hostExec");
+    const rw = join(t.ws, "rw");
+    mkdirSync(rw);
+    const layer = { rules: [{ path: "/", dir: true, rw: false, rights: 13 }, { path: rw, dir: true, rw: true, rights: 65535 }, { path: "/dev/null", dir: false, rw: true, rights: 49159 }], launcher: "/nonexistent/landlock-run" };
+    const script = `(echo a > ${t.ws}/x) 2>/dev/null || echo denied; echo b > ${rw}/y && echo rw; node -e '${JSON.stringify([["start"]])}'`;
+    const grand = { runner: "guest", file: "sh", argv: ["sh", "-c", script], env: t.env };
+    const child = { runner: "node", argv: ["/usr/local/bin/node", ...js(["spawn", grand])], landlock: [layer] };
+    const r = await t.pod.exec("node", js(["spawn", child]), { cwd: t.ws });
+    assert.equal(r.code, 0, r.stderr);
+    const [gSpawn] = JSON.parse(r.stdout).stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(gSpawn.code, 0, JSON.stringify(gSpawn));
+    const lines = gSpawn.stdout.trim().split("\n");
+    // (the agent's Landlock: no launcher, which is not there; its node on the host, confined to the same rules)
+    assert.deepEqual(lines.slice(0, 2), ["denied", "rw"], gSpawn.stdout + gSpawn.stderr);
+    assert.ok(!existsSync(join(t.ws, "x")));
+    const start = JSON.parse(lines[2]);
+    assert.deepEqual(start.landlock, [{ rules: layer.rules.map(({ path, rw, dir, rights }) => ({ path, rw, dir, rights })), launcher: "" }]);
+    assert.equal(start.landlockNotice, undefined);
   } finally {
     await t.close();
   }
@@ -492,7 +546,7 @@ test("HostExecInfo: runners while host processes can start, mounts with the read
     // A host process that starts (the SDK's own entry here) shows the workspace is ours after all.
     await pod.exec("node", js(["out", 1, "x"]), { cwd: "/workspace" });
     await until(() => sent.length === 2);
-    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node", "node --test", "node --watch", "node --inspect", "stdio"], mounts: ["/workspace", "/root", "/tmp", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
+    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node", "node --test", "node --watch", "node --inspect", "stdio", "landlock"], mounts: ["/workspace", "/root", "/tmp", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
     pod.hostExec.enabled = false;
     await until(() => sent.length === 3);
     assert.deepEqual(sent[2].runners, []);
@@ -545,6 +599,15 @@ test("host mode messages round-trip through the codec", () => {
   assert.deepEqual(decodeGuestMsg(new Uint8Array(spawn)), base);
   assert.deepEqual(decodeGuestMsg(new Uint8Array([...spawn, 2, 4, 6])), { ...base, stdio: [2, 4, 6] });
   assert.throws(() => decodeGuestMsg(new Uint8Array([...spawn, 2])), /truncated/);
+  // and its landlock (to a host with the runner landlock): layers of rules, path and flags (1 rw, 2 dir)
+  const rule = (p, f) => [...u32(p.length), ...p.split("").map((c) => c.charCodeAt(0)), f];
+  const layers = [...u32(1), ...u32(2), ...rule("/", 2), ...rule("/dev/null", 1)];
+  assert.deepEqual(decodeGuestMsg(new Uint8Array([...spawn, 2, 4, 6, ...layers])), { ...base, stdio: [2, 4, 6], landlock: [{ rules: [{ path: "/", rw: false, dir: true }, { path: "/dev/null", rw: true, dir: false }] }] });
+  assert.throws(() => decodeGuestMsg(new Uint8Array([...spawn, 2, 4, 6, ...u32(1), ...u32(1), ...rule("/", 4)])), /landlock rule/);
+  // a Spawn's landlock: after its user, none without layers
+  const sp = { type: "spawn", id: 3, command: "sh", args: [], env: [], cwd: null, pty: null, user: null };
+  const plain = encodeHostMsg(sp), confined = encodeHostMsg({ ...sp, landlock: [{ rules: [{ path: "/", rw: false, dir: true }, { path: "/dev/null", rw: true, dir: false }] }] });
+  assert.deepEqual([...confined.subarray(4 + plain.length - 4)], layers);
 });
 
 /** A read-only tree (host-exec's ro-tree.js format) of files (their text) and links ({ link: target }). */

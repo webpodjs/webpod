@@ -95,9 +95,9 @@ export interface BootMessage {
   /** The guest's network interfaces besides loopback (IPv4), as the process reports them (os.networkInterfaces()). */
   ifaces?: { name: string; address: string; netmask: string; mac: string }[];
   /** Read-only tree mounted at "/" (npm-tree.bin format). */
-  tree?: SharedArrayBuffer | ArrayBuffer;
+  tree?: WireTree | ArrayBuffer;
   /** More trees over it, in order (more of hostExec.tree's, addTree's): a later one's entries over an earlier one's. */
-  trees?: SharedArrayBuffer[];
+  trees?: WireTree[];
   /** node-lib.json, indexed (the controller's indexSources), one copy for every Worker (else the Worker fetches it). */
   sources?: SharedArrayBuffer;
   /**
@@ -168,6 +168,13 @@ export interface StartMessage {
   /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
   detached?: boolean;
   /**
+   * A confined process's layers of rules (landlock-run's: host-exec's src/landlock.js), its parent's and its spawn's:
+   * its file system accesses are checked against them; landlockNotice: how many its spawn added (the launcher's line
+   * on stderr for each).
+   */
+  landlock?: LandlockLayer[];
+  landlockNotice?: number;
+  /**
    * A node child's stop word: [0] is 1 while it is stopped (SIGSTOP, SIGTSTP: a stop message comes then), and its Worker
    * waits on it, at that message and in its waits for stdin, until the controller continues it (0, notified).
    */
@@ -192,7 +199,7 @@ export interface StartMessage {
    */
   rootFiles?: RootFile[];
   /** Trees added since its boot (addTree's: a Worker of the pool booted ahead), over its boot's, before rootFiles. */
-  trees?: SharedArrayBuffer[];
+  trees?: WireTree[];
   /** wasm Modules compiled since its boot (BootMessage.wasmModules'), by the same keys: a Worker of the pool booted ahead. */
   wasmModules?: Record<string, WebAssembly.Module>;
   /** node-lib.json's chunks the controller fetched since its boot (BootMessage.libChunks'). */
@@ -226,6 +233,12 @@ export type ControlMessage =
   | { type: "drain" };
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
+
+/** A layer of landlock-run's rules (host-exec's src/landlock.js): each grant's resolved path, and the launcher's path. */
+export interface LandlockLayer {
+  rules: { path: string; dir: boolean; rw: boolean; rights: number }[];
+  launcher: string;
+}
 
 /** A child process a host process starts; `runner` is the route its spawn-route.js chose. */
 export interface ChildSpec {
@@ -278,6 +291,10 @@ export interface ChildSpec {
   outCredit?: SharedArrayBuffer;
   /** guest children: the owner acknowledges their out messages (out-ack), and the controller sends OUT_WINDOW ahead. */
   outAcks?: boolean;
+  /** host children of landlock-run: the layers its route added (its parent's are the controller's). */
+  landlock?: LandlockLayer[];
+  /** A confined parent's own layers, as its Worker has them: the controller's when it has none in its table. */
+  landlockInherited?: LandlockLayer[];
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */
@@ -338,6 +355,8 @@ export type WorkerToPage =
   | { type: "kill"; pid: number; signal?: string }
   /** tcsetpgrp of the process's host terminal (the host shell's): that process group of its session the foreground one; 0, its own. */
   | { type: "tty-fg"; pgid: number }
+  /** A deferred tree's part a read of the process waits for (host-exec's ro-tree.js): the controller puts it in. */
+  | { type: "tree-want"; id: number; part: number }
   /**
    * process.kill of a pid that is not the process's own child, blocking on ctl for a KillResult: signal (a name; null
    * for 0, the check) and its number. The guest's kill(2) checks the uid the controller started the process with.
@@ -452,7 +471,7 @@ export type WorkerToPage =
  * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
  * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
  */
-export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-prisma-engine.js", "host-node-coverage.js", "host-node-inspector.js"];
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-node-pty.js", "host-node-node-addon-system.js", "host-node-prisma-engine.js", "host-node-coverage.js", "host-node-inspector.js"];
 
 /** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
 export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
@@ -556,7 +575,22 @@ export interface ProcEntry {
   env: Record<string, string>;
   cwd: string;
   start?: number;
+  /**
+   * On a host terminal (docs/design/host-terminal.md, 3.3): its process group, its session (the terminal's process's
+   * pid), the terminal's device number (/proc's tty_nr: a pts of its session's) and its foreground process group.
+   */
+  pgid?: number;
+  sid?: number;
+  tty?: number;
+  tpgid?: number;
 }
+
+/**
+ * A tree as a Worker gets it: its buffer, or a deferred tree's (addTree's DeferredHostTree), whose files' data comes in
+ * parts: each part's offset in buf (a Float64Array's buffer), its state (an Int32Array's: 0 not in yet, 1 in, 2 its load
+ * failed), and the id a Worker asks for a part with (tree-want). host-exec's ro-tree.js reads it.
+ */
+export type WireTree = SharedArrayBuffer | { buf: SharedArrayBuffer; id: number; state: SharedArrayBuffer; offsets: SharedArrayBuffer };
 
 /** proc's answer: `pids`; `get`: the process, none when it is not a host process; `tcp`: the listening sockets. */
 export type ProcResult = { pids: number[] } | { proc?: ProcEntry } | { sockets: { address: string; port: number; pid: number; uid: number; inode: number }[] } | { fds: { fd: number; target: string }[] };

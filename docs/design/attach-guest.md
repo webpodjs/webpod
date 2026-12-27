@@ -41,7 +41,7 @@ pod.guestState;               // "ready": a full pod
 | `pod.spawn` of host programs (`node`, npm, tools, `sh` in a host process's children: below) | host | host | host |
 | `pod.spawn` of anything else, a `pty` of a non-host program, a `user`, a fallback at start | `UNSUPPORTED` (and `needsguest`) | waits for the guest (staged boot) | guest |
 | `pod.spawn("sh", ...)` | the host shell | the guest's sh (waits) | the guest's sh |
-| A host process's guest child | `ENOENT` (and `needsguest`) | waits, as staged boot's | guest |
+| A host process's guest child | `ENOENT` (and `needsguest`; not for a sandbox runner programs only probe for, `bwrap` and the like: host-exec's `PROBED_ONLY`, which is just `ENOENT`) | waits, as staged boot's | guest |
 | A run-time fallback | exit 70 | rerun in the guest (it waits) or 70, as a full pod's | the same |
 | `pod.console`, `pod.on("agent-restart")` | the stream, nothing on it / subscribes | the console's bytes from the engine's start | as a full pod |
 | `pod.snapshot` | the workspace and `$HOME` (`image: "none"`) | waits | a full pod's (the data disk too) |

@@ -26,6 +26,15 @@ export function dropEnv(drop, env, inPlace = false) {
   return out;
 }
 
+// @webpodjs/tool-ripgrep, @vscode/ripgrep's substitute (EXEC): its version, sha512, and its rg command's wasm and memory
+// (its manifest's).
+const RIPGREP = {
+  version: "16.0.0-wp.1",
+  pins: { "@webpodjs/tool-ripgrep": ["16.0.0-wp.1", "sha512-nXmNcGsKyd3EnIWw1p+3LmryadtLv6rGGDrLQPe1T+4DFHLsVqFdFI1wtEzN1CpZ/rbIiWm3h1u/y/c70/kEaw=="] },
+  wasm: "bin/rg.wasm",
+  memoryMB: 112,
+};
+
 // The executable's version comes from the package that ships it (esbuild/bin/esbuild is a hard link to the
 // platform package's binary after esbuild's postinstall, so both carry the version).
 export const EXEC = [
@@ -42,6 +51,13 @@ export const EXEC = [
   // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: webpod-tools' scripts/typescript-wasip1).
   // Single threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
   { test: /(?:^|\/)@typescript\/typescript-linux-x64(?:-musl)?\/lib\/tsc$/, pkg: (p) => p.replace(/\/lib\/tsc$/, "/package.json"), use: ["@typescript/typescript-wasip1-wasm", "@webpodjs/typescript-wasip1"], runner: "TSGO", guest: /^(?:--watch|-w|--lsp|--api)$/, versionText: (v) => "Version " + v },
+  // @vscode/ripgrep's rg (VS Code's search, agents' grep tools; ripgrep's x86-64 musl build): ripgrep for wasm32-wasip1,
+  // @webpodjs/tool-ripgrep's rg (webpod-tools' build), whatever @vscode/ripgrep's version, as ripgrep's command line is
+  // the same: RIPGREP's version, pinned (pins), run as a wasm program (wasm: on the light WASI runner, else node:wasi).
+  // From 1.18 the binary is its platform package's bin/rg; before, the one its postinstall downloads into its bin/rg
+  // from GitHub's releases (no CORS), which on the host writes a placeholder there instead (spawn-route.js
+  // vscodeRipgrepInstall): the placeholder is this substitute on the host, ripgrep from PATH in the guest.
+  { test: /(?:^|\/)@vscode\/ripgrep(?:-linux-x64)?\/bin\/rg$/, use: "@webpodjs/tool-ripgrep", version: RIPGREP.version, pins: RIPGREP.pins, wasm: RIPGREP.wasm, memoryMB: RIPGREP.memoryMB, placeholder: true },
 ];
 
 // Runners of an EXEC substitute that has no bin of its own: node -e <runner> <package dir> <args...>, a host node
@@ -64,7 +80,22 @@ function tsgo() {
   const module = globalThis[Symbol.for("webpod.wasm.module")]?.(file) ?? new WebAssembly.Module(fs.readFileSync(file));
   process.exitCode = wasi.start(new WebAssembly.Instance(module, wasi.getImportObject()));
 }
-export const RUNNERS = { TSGO: "(" + tsgo.toString() + ")()" };
+// node -e <runner> <wasm> <args...>: a wasm32-wasip1 program of a substitute's (wasm), where the light WASI runner is
+// not there: on node:wasi, / preopened, its cwd as $PWD (webpod-tools' builds change to it before main), argv[0] the
+// file's name without .wasm.
+function wasip1() {
+  const [file, ...args] = process.argv.slice(1);
+  const fs = require("fs");
+  const emit = process.emitWarning;
+  process.emitWarning = () => {};
+  const { WASI } = require("wasi");
+  process.emitWarning = emit;
+  const argv0 = file.slice(file.lastIndexOf("/") + 1).replace(/\.wasm$/, "");
+  const wasi = new WASI({ version: "preview1", args: [argv0, ...args], env: { ...process.env, PWD: process.cwd() }, preopens: { "/": "/" }, returnOnExit: true });
+  const module = globalThis[Symbol.for("webpod.wasm.module")]?.(file) ?? new WebAssembly.Module(fs.readFileSync(file));
+  process.exitCode = wasi.start(new WebAssembly.Instance(module, wasi.getImportObject()));
+}
+export const RUNNERS = { TSGO: "(" + tsgo.toString() + ")()", WASIP1: "(" + wasip1.toString() + ")()" };
 
 // [addon path, wasm package, entry inside it, loader]: the addon's own package.json gives the version.
 export const NAPI = [
@@ -102,6 +133,10 @@ export const NAPI = [
   // VS Code ships it in its own node_modules, which extensions load; the prebuilt-multiarch forks the same): its binding
   // on a terminal of the guest's (impl-node-pty.js), under the package's own lib/; nothing to fetch.
   [/\/(?:@[^/]+\/)?node-pty(?:-prebuilt-multiarch)?\/(?:build\/(?:Release|Debug)|prebuilds\/[^/]+)\/pty\.node$/, null, null, "node-pty"],
+  // @deepseek-ai/node-addon-system (DeepSeek Harness' flock: its lib/flock.js loads the platform package's
+  // bin/glibc/system.node or bin/musl/system.node): its tryLock on host-lock.js's locks (impl-flock.js); nothing to
+  // fetch.
+  [/\/@deepseek-ai\/node-addon-system-linux-[^/]+\/bin\/(?:glibc|musl)\/system\.node$/, null, null, "node-addon-system"],
   // bcrypt (node-gyp: 6.x's prebuilds/<target>/bcrypt[.<libc>].node, 5.x's lib/binding/napi-v3/bcrypt_lib.node, a source
   // build's build/Release/bcrypt_lib.node) and argon2 (0.40 and up: prebuilds/<target>/argon2[.<tags>].node, a source
   // build's build/Release/argon2.node): their bindings on PASSWORD_HASH's packages (impl-password-hash.js).
@@ -127,6 +162,14 @@ export const NAPI = [
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
+  // node-addon-require-builtin and node-addon-internal-loader (one Node-API addon each, which reach node's internal
+  // require by probing V8's and node's private state; DeepSeek Harness's loader and HMR read node's module loader through
+  // the first): node's internal require of host mode's lib, nothing to fetch (impl-napi.js requireBuiltinBinding). Their
+  // platform package's prebuild (<prefix>-<target>/prebuilt/<target>-napi-v9.node), its copy in node-addon-native-custom-
+  // loader's cache (<tmp>/node-addon-native-custom-loader-<uid>/native-cache/<prefix>-<target>/<version>/<target>/), and
+  // a source build in the entry package (build/<backend>/<abi>-<target>/require_builtin.node).
+  [/\/node-addon-require-builtin(?:-[^/]+\/prebuilt\/[^/]+|-[^/]+\/[^/]+\/[^/]+\/[^/]+|\/build\/(?:napi|nodeabi)\/[^/]+\/require_builtin)\.node$/, null, null, "require-builtin"],
+  [/\/node-addon-internal-loader(?:-[^/]+\/prebuilt\/[^/]+|-[^/]+\/[^/]+\/[^/]+\/[^/]+|\/build\/(?:napi|nodeabi)\/[^/]+\/require_builtin)\.node$/, null, null, "internal-loader"],
   // nx (napi-rs, no @nx/nx-wasm32-wasi): the wasm32-wasi build in nx's own package (dist/src/native/nx.wasi.cjs), which
   // nx's loader falls back to, as on StackBlitz, here with its registrations and std::process::id fixed (impl-napi.js
   // NX_WASI). The platform package's addon, or its copy in nx's native file cache (<version>-<hash>-nx.<target>.node).
@@ -278,22 +321,36 @@ export function scriptSubstitute(argv, cwd, fs, env = {}) {
 }
 
 /**
+ * Whether a file's first bytes are a placeholder host mode wrote for an EXEC substitute's executable (an entry with
+ * placeholder: true; spawn-route.js vscodeRipgrepInstall): a shell script whose second line is PLACEHOLDER.
+ */
+export const PLACEHOLDER = "# webpod: placeholder";
+export function isPlaceholder(head) {
+  if (!head || head[0] !== 0x23 || head[1] !== 0x21) return false;
+  const lines = new TextDecoder().decode(head).split("\n");
+  return lines.length > 2 && lines[1].startsWith(PLACEHOLDER);
+}
+
+/**
  * The executable substitute for `path` (its realpath `real`, run with `args` in `env`): null when the table has
  * none, else the package to run ({ pkg, version, bin | runner, versionText: what --version prints; pkgs: the packages
- * to try in order, an entry's use when it names more than one, pkg the first; dropEnv as scriptSubstitute's) or why not
- * ({ reason }). An entry with optOut does not apply when that variable is "0" in env (applies()).
+ * to try in order, an entry's use when it names more than one, pkg the first; dropEnv as scriptSubstitute's; for a wasm
+ * program, { pkg, version, pins, wasm: its file in the package, memoryMB, runner: node:wasi's }, no versionText) or why
+ * not ({ reason }). An entry with optOut does not apply when that variable is "0" in env (applies()).
  */
 export function execSubstitute(path, real, fs, args = [], env = {}) {
   for (const t of EXEC) {
     if (!applies(t, env)) continue;
     const hit = t.test.test(path) ? path : t.test.test(real) ? real : null;
     if (!hit) continue;
-    let version;
-    try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
+    // (an entry's own version: another program's build, whose --version is its own)
+    let version = t.version;
+    if (!version) try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
     if (!version) return { reason: "no version for " + hit };
     const pkgs = [].concat(t.use);
     const arg = t.guest && args.slice(1).find((a) => t.guest.test(a));
     if (arg) return { reason: arg + " (" + pkgs.join(", ") + ")" };
+    if (t.wasm) return { pkg: pkgs[0], pkgs, version, pins: t.pins, wasm: t.wasm, memoryMB: t.memoryMB, runner: RUNNERS.WASIP1 };
     return { pkg: pkgs[0], pkgs, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version), ...(t.dropEnv ? { dropEnv: t.dropEnv } : {}) };
   }
   return null;

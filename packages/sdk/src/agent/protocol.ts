@@ -56,6 +56,8 @@ export type HostMsg =
       cwd: string | null;
       pty: PtySizeMsg | null;
       user: string | null;
+      /** Landlock layers that confine it and all it starts (agents with `landlock`). */
+      landlock?: LandlockLayerMsg[];
     }
   | { type: "stdin"; id: number; data: Uint8Array }
   | { type: "closeStdin"; id: number }
@@ -139,12 +141,21 @@ export interface HostSpawnMsg {
   size: PtySizeMsg;
   /** What fd 0, 1 and 2 are (STDIO_KIND), from agents that send it to a host with the runner STDIO_RUNNER. */
   stdio?: [number, number, number];
+  /** The Landlock layers the shim runs under (a confined spawn's descendant), to a host with the runner LANDLOCK_RUNNER. */
+  landlock?: LandlockLayerMsg[];
+}
+
+/** One layer of Landlock rules (a landlock-run's grants): each a path, read-write or read-only, whether a directory. */
+export interface LandlockLayerMsg {
+  rules: { path: string; rw: boolean; dir: boolean }[];
 }
 
 /** HostSpawnMsg's stdio: what one of the shim's fds 0 to 2 is. */
 export const STDIO_KIND = { other: 0, terminal: 1, null: 2, char: 3, pipe: 4, socket: 5, file: 6, dir: 7 } as const;
 /** The runner of HostExecInfo that has the agent send HostSpawn's stdio (an older host fails one with it). */
 export const STDIO_RUNNER = "stdio";
+/** The runner of HostExecInfo that has the agent send HostSpawn's landlock (the host confines the process to it). */
+export const LANDLOCK_RUNNER = "landlock";
 
 /** Host mode: guest -> host. */
 export type GuestHostModeMsg =
@@ -190,6 +201,15 @@ export interface ListenEntryMsg {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
+
+/** Landlock layers: u32 count, each a u32 count of rules, each its path and flags (1 rw, 2 dir). */
+function landlockLayers(w: Writer, layers: LandlockLayerMsg[]): void {
+  w.u32(layers.length);
+  for (const l of layers) {
+    w.u32(l.rules.length);
+    for (const x of l.rules) w.str(x.path).u8((x.rw ? 1 : 0) | (x.dir ? 2 : 0));
+  }
+}
 
 class Writer {
   #buf = new Uint8Array(64);
@@ -274,6 +294,7 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       else w.u8(1).u16(msg.pty.cols).u16(msg.pty.rows);
       if (msg.user === null) w.u8(0);
       else w.u8(1).str(msg.user);
+      if (msg.landlock?.length) landlockLayers(w, msg.landlock);
       break;
     case "stdin":
       w.u8(0x03).u32(msg.id).bytes(msg.data);
@@ -640,6 +661,15 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       const size = r.pty();
       const msg: HostSpawnMsg = { type: "hostSpawn", id, runner, argv, env, cwd, umask, uid, gid, groups, pid, ppid, tty, size };
       if (r.more()) msg.stdio = [r.u8(), r.u8(), r.u8()];
+      if (r.more()) {
+        msg.landlock = Array.from({ length: r.len() }, () => ({
+          rules: Array.from({ length: r.len() }, () => {
+            const path = r.str(), flags = r.u8();
+            if (flags > 3) throw new ProtocolError("invalid landlock rule");
+            return { path, rw: (flags & 1) !== 0, dir: (flags & 2) !== 0 };
+          }),
+        }));
+      }
       return r.finish(msg);
     }
     case 0x8e:

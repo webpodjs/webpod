@@ -81,7 +81,7 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     // A fallback while it runs: no rerun, exit 70.
     const f = await pod.exec("node", js(["fallback", "an addon without a wasm build", true]));
     assert.equal(f.code, 70);
-    assert.match(f.stderr, /an addon without a wasm build; this program needs regular node, in the guest, which this pod does not have/);
+    assert.match(f.stderr, /an addon without a wasm build; this program needs regular node, in the guest; this pod has no guest \(guest: false\)/);
     // Each told to needsguest listeners: the page's starts (pid null), the host process that needed regular node.
     assert.deepEqual(needs.slice(0, 3), [
       { pid: null, argv: ["node", "--cpu-prof", "x.js"], reason: "node option --cpu-prof" },

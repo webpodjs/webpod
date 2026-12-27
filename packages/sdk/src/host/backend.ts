@@ -1032,6 +1032,9 @@ export async function startEngineBackend(config: PodConfig, engineOptions: Engin
     get hostUnix() {
       return agent?.hostUnix ?? null;
     },
+    get landlock() {
+      return agent?.landlock ?? false;
+    },
     get hostTrees() {
       if (!agent || !fs?.treesShare || !/(^|\s)mount-bind(\s|$)/.test(agent.agent)) return null;
       if (trees?.agent !== agent) trees = { agent, trees: guestTrees(fs.treesShare, agent) };

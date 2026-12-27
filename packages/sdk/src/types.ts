@@ -37,6 +37,13 @@ export interface SpawnOptions {
    * read, as a pipe's writer. Default `BootOptions.outputBuffer` (1 MiB); `Infinity` drops nothing.
    */
   outputBuffer?: number;
+  /**
+   * An IPC channel to the process, as node's `fork()` gives its child: the process has `process.send` and
+   * `process.on("message")`, the app `PodProcess.ipc`. Messages are JSON (node's default `serialization`). Only a host
+   * node process has one: a spawn that would run elsewhere (in the guest, a tool's program, the host shell) fails with
+   * `UNSUPPORTED`.
+   */
+  ipc?: boolean;
 }
 
 export interface ExecOptions extends SpawnOptions {
@@ -77,6 +84,27 @@ export interface PodProcess {
   resize(size: PtySize): Promise<void>;
   /** Where it runs: "host" for a host node process (`Pod.boot({ hostExec })`), else "guest". */
   readonly runner?: "guest" | "host";
+  /** Its IPC channel, when it was spawned with `ipc: true`. */
+  readonly ipc?: ProcessIpc;
+}
+
+/**
+ * The app's end of a process's IPC channel (`SpawnOptions.ipc`), as node's `ChildProcess` has it: what one side
+ * `send`s, the other gets as a `message`, in order. Messages are JSON values (an `undefined` property is left out, as
+ * `JSON.stringify` does). The channel ends when either side disconnects or the process exits (`disconnect`); messages
+ * sent after that are dropped.
+ */
+export interface ProcessIpc {
+  /** Sends one message; dropped once the channel ended. A value `JSON.stringify` cannot write throws. */
+  send(message: unknown): void;
+  /** Ends the channel: the process's `process.on("disconnect")`, as node's `child.disconnect()`. */
+  disconnect(): void;
+  /** Whether messages still go: false once either side ended the channel. */
+  readonly connected: boolean;
+  /** A message from the process (its `process.send`); returns the unsubscribe. */
+  on(event: "message", listener: (message: unknown) => void): () => void;
+  /** The channel ended (either side, or the process exited); returns the unsubscribe. */
+  on(event: "disconnect", listener: () => void): () => void;
 }
 
 export interface ExecResult extends ExitStatus {
@@ -166,6 +194,14 @@ export interface BackendSpawnRequest {
   env?: Record<string, string>;
   pty?: PtySize;
   user?: string;
+  /**
+   * The backend's end of the process's IPC channel (`SpawnOptions.ipc`): bytes of node's channel both ways, as
+   * `{ type: "ipc", data: Uint8Array }` and, once a side ended it, `{ type: "ipc-end" }`. A backend that cannot give
+   * the process a channel refuses the spawn (`UNSUPPORTED`).
+   */
+  ipc?: MessagePort;
+  /** Landlock layers that confine the process (a host process's landlock-run): only to a backend with `landlock`. */
+  landlock?: import("./agent/protocol.js").LandlockLayerMsg[];
 }
 
 /**
@@ -187,6 +223,8 @@ export interface PodBackend {
   /** Guest console byte stream, when the backend has one. */
   readonly console?: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
   spawn(request: BackendSpawnRequest): BackendProcess;
+  /** Whether `spawn` gives a process the IPC channel of a request with `ipc` itself (an execution origin's backend does). */
+  readonly spawnsIpc?: boolean;
   /** 9P sessions of the shared workspace for host processes (`Pod.boot({ hostExec })`). */
   readonly hostSessions?: import("./host-exec/controller.js").HostSessions | null;
   /** Sockets of host processes through the guest's egress (the net Worker's host sockets). */
@@ -195,6 +233,8 @@ export interface PodBackend {
   readonly hostListen?: import("./host-exec/controller.js").HostGuestPorts | null;
   /** Host processes' unix sockets bound in the guest, guest programs' sockets reached (agents with `host-unix`). */
   readonly hostUnix?: import("./host-exec/controller.js").HostGuestUnix | null;
+  /** Whether spawn confines a process to its request's `landlock` itself (agents with `landlock`). */
+  readonly landlock?: boolean;
   /** Read-only trees in the guest (the FS Worker's `webpod-trees` share, once the guest is up), else null. */
   readonly hostTrees?: import("./host-exec/controller.js").HostGuestTrees | null;
   /** The guest's node shim (agents with `host-exec`): HostSpawn and its stdio. */
