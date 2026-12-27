@@ -2264,6 +2264,21 @@ function wshMain() {
     if (nul) return usage(sh, "env", "cannot specify --null (-0) with command");
     return external(st, a.slice(i), []);
   });
+  // xdg-user-dir NAME, as xdg-user-dirs' script (a program in a pod without a guest: an app's lookup of its Documents or
+  // Downloads): XDG_<NAME>_DIR as $XDG_CONFIG_HOME/user-dirs.dirs (default ~/.config), which it sources, sets it; else
+  // $HOME/Desktop for DESKTOP, $HOME for any other.
+  B("xdg-user-dir", async (sh, a) => {
+    const st = sh.clone(), home = st.get("HOME") ?? "";
+    let src = null;
+    try { src = fs.readFileSync((st.get("XDG_CONFIG_HOME") || home + "/.config") + "/user-dirs.dirs", "utf8"); } catch {}
+    if (src !== null) {
+      try { await runList(st, new Parser(src).program()); }
+      catch (e) { if (e instanceof ShellExit) return e.code; if (!(e instanceof SyntaxErr || e instanceof ExpandErr)) throw e; }
+    }
+    const dir = a[1] === undefined ? undefined : st.get("XDG_" + a[1] + "_DIR");
+    await say(sh, (dir || (a[1] === "DESKTOP" ? home + "/Desktop" : home)) + "\n");
+    return 0;
+  });
   B("sleep", async (sh, a) => {
     let ms = 0;
     for (const x of a.slice(1)) { const m = /^([0-9]*\.?[0-9]+)([smhd]?)$/.exec(x); if (!m) return usage(sh, "sleep", "invalid number '" + x + "'"); ms += Number(m[1]) * { "": 1, s: 1, m: 60, h: 3600, d: 86400 }[m[2]] * 1000; }

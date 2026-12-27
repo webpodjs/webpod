@@ -47,6 +47,23 @@ test("wsh: env and printenv with -0 (--null): each variable ended by a NUL", () 
   assert.match(r.stderr, /--null/);
 });
 
+test("wsh: xdg-user-dir, as xdg-user-dirs' script: user-dirs.dirs, else $HOME (DESKTOP: $HOME/Desktop)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wsh-xdg-"));
+  try {
+    const e = { ...env, HOME: dir };
+    assert.equal(wsh(["-c", "xdg-user-dir DOCUMENTS; xdg-user-dir DESKTOP; xdg-user-dir"], { env: e }).stdout, dir + "\n" + dir + "/Desktop\n" + dir + "\n");
+    spawnSync("mkdir", ["-p", dir + "/.config", dir + "/cfg"]);
+    writeFileSync(dir + "/.config/user-dirs.dirs", '# from xdg-user-dirs-update\nXDG_DOCUMENTS_DIR="$HOME/Docs"\nXDG_DESKTOP_DIR="$HOME/"\n');
+    assert.equal(wsh(["-c", "xdg-user-dir DOCUMENTS; xdg-user-dir DESKTOP; xdg-user-dir MUSIC"], { env: e }).stdout, dir + "/Docs\n" + dir + "/\n" + dir + "\n");
+    writeFileSync(dir + "/cfg/user-dirs.dirs", 'XDG_DOCUMENTS_DIR="/data/docs"\n');
+    assert.equal(wsh(["-c", "xdg-user-dir DOCUMENTS"], { env: { ...e, XDG_CONFIG_HOME: dir + "/cfg" } }).stdout, "/data/docs\n");
+    // (the file's variables are not the shell's)
+    assert.equal(wsh(["-c", 'xdg-user-dir DOCUMENTS >/dev/null; echo "[$XDG_DOCUMENTS_DIR]"'], { env: e }).stdout, "[]\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("wsh: a script file, its arguments, stdin, set -e, syntax errors", () => {
   const dir = mkdtempSync(join(tmpdir(), "wsh-"));
   try {
