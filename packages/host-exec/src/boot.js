@@ -33,6 +33,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // functions: the stack of an error is what node's PrepareStackTraceCallback makes of its CallSites, once there.
   let realm = null;
   const emulatedStacks = installStackTraces(() => realm?.prepareStackTrace);
+  // V8's text of native functions (src/native-text.js), before the primordials take Function.prototype.toString.
+  installNativeFunctionText();
   const symbolTable = (prefix) => new Proxy({}, { get: (t, k) => (typeof k === "string" ? (t[k] ??= Symbol(prefix ? k : k)) : undefined) });
   const privateSymbols = symbolTable(true);
   const perIsolateSymbols = symbolTable(false);
