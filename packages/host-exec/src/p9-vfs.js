@@ -1761,7 +1761,7 @@ export class MountVfs {
     }
     if (op === "close" || op === "fstat") {
       const f = this.fd(a0);
-      if (op === "close") { this.fds.delete(a0); if (f.refs > 1) { f.refs--; return () => {}; } }
+      if (op === "close") { this.fds.delete(a0); if (f.refs > 1) { f.refs--; return () => {}; } f.unlock?.(); }
       return f.v.begin ? f.v.begin(op, f.inner) : () => f.v[op](f.inner);
     }
     const a = Array.prototype.slice.call(arguments, 1);
@@ -1818,7 +1818,8 @@ export class MountVfs {
   }
   /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */
   readFile(p) { const t = trail(clean(p)); if (t) { this.dirOf(t); fail("EISDIR", 21); } return this.on(p, (v, p) => (v.readFile && v.post && v.gen ? v.readFile(p) : null)); }
-  close(fd) { const f = this.fd(fd); this.fds.delete(fd); if (f.refs > 1) f.refs--; else f.v.close(f.inner); }
+  // (f.unlock: its flock's release, impl-flock.js, when the last fd of the open file closes)
+  close(fd) { const f = this.fd(fd); this.fds.delete(fd); if (f.refs > 1) f.refs--; else { f.unlock?.(); f.v.close(f.inner); } }
   /** dup(2): fd's open file at another fd (to: dup2's, replacing what is there), its offset the same; it closes with the last of them. */
   dup(fd, to = this.nextFd++) { const f = this.fd(fd); f.refs = (f.refs ?? 1) + 1; this.fds.set(to, f); return to; }
   /** An fd's offset, a new one, what opens its file again (P9Vfs.reopen): null where its mount has none. */

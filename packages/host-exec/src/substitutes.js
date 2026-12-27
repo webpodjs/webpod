@@ -133,6 +133,10 @@ export const NAPI = [
   // VS Code ships it in its own node_modules, which extensions load; the prebuilt-multiarch forks the same): its binding
   // on a terminal of the guest's (impl-node-pty.js), under the package's own lib/; nothing to fetch.
   [/\/(?:@[^/]+\/)?node-pty(?:-prebuilt-multiarch)?\/(?:build\/(?:Release|Debug)|prebuilds\/[^/]+)\/pty\.node$/, null, null, "node-pty"],
+  // @deepseek-ai/node-addon-system (DeepSeek Harness' flock: its lib/flock.js loads the platform package's
+  // bin/glibc/system.node or bin/musl/system.node): its tryLock on host-lock.js's locks (impl-flock.js); nothing to
+  // fetch.
+  [/\/@deepseek-ai\/node-addon-system-linux-[^/]+\/bin\/(?:glibc|musl)\/system\.node$/, null, null, "node-addon-system"],
   // bcrypt (node-gyp: 6.x's prebuilds/<target>/bcrypt[.<libc>].node, 5.x's lib/binding/napi-v3/bcrypt_lib.node, a source
   // build's build/Release/bcrypt_lib.node) and argon2 (0.40 and up: prebuilds/<target>/argon2[.<tags>].node, a source
   // build's build/Release/argon2.node): their bindings on PASSWORD_HASH's packages (impl-password-hash.js).
