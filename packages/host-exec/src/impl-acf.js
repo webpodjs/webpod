@@ -107,6 +107,95 @@ impls.webpod_acf = (ctx) => {
       vfs().rename(tmp, cacheDir + "/" + key);
     } catch (e) { cacheOk = false; ctx.trace("acf-cache", String(e?.message ?? e)); } finally { ctx.host.effects = effects; }
   };
+  // ---- The pack: the rewrites of sources under CACHE_MIN, many to a file (a cache file each would cost more 9P round
+  // trips than their rewrite: a few ms each, but DeepSeek Harness' start rewrites 767 ES modules, 10.6 MB, in 0.48 s).
+  // Its files are cacheDir/pack/<segment>, each records of [u32 key length, key, u32 value length, value] (UTF-8)
+  // after PACK_MAGIC; a process reads them all at its first lookup (one read each) and keeps their bytes, a value
+  // decoded when it is asked for. What it rewrote that was not there is written as one more segment once its loading
+  // went quiet (PACK_FLUSH_MS after the last) and at its exit; the writer of the segment past PACK_SEGMENTS writes all of
+  // them as one instead (the ones it read removed: another process's written meanwhile stay), and past PACK_MAX bytes
+  // only its own (the others dropped). A key names its source's text (a hash of it), so a value holds for any file
+  // with that text, a read-only tree's (whose mtimes are its process's start) too. ----
+  const PACK_MAGIC = "WPRP1\n", PACK_SEGMENTS = 8, PACK_MAX = 64 * 1024 * 1024, PACK_FLUSH_MS = 1000;
+  const SEGMENT = /^s-\d+-[0-9a-z]+-[0-9a-z]+$/;
+  let pack = null;
+  const packDir = () => cacheDir + "/pack";
+  const packLoad = () => {
+    if (pack) return pack;
+    pack = { index: new Map(), added: new Map(), segments: [], bytes: 0, timer: null, atExit: false };
+    if (!cacheInit()) return pack;
+    let entries;
+    try { entries = vfs().readdir(packDir()); } catch { return pack; }
+    const te = new TextEncoder(), magic = te.encode(PACK_MAGIC), td = new TextDecoder();
+    // (oldest first: a later segment's value of a key over an earlier one's)
+    const at = (n) => parseInt(n.split("-")[2], 36);
+    for (const [n] of entries.filter(([n, t]) => t !== "dir" && SEGMENT.test(n)).sort((x, y) => at(x[0]) - at(y[0]))) {
+      let b;
+      try { const fd = vfs().open(packDir() + "/" + n, 0, 0); try { b = vfs().readAll(fd); } finally { vfs().close(fd); } } catch { continue; }
+      if (b.length < magic.length || magic.some((x, i) => b[i] !== x)) continue;
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      for (let o = magic.length; o + 8 <= b.length;) {
+        const kl = dv.getUint32(o, true);
+        if (o + 4 + kl + 4 > b.length) break;
+        const key = td.decode(b.subarray(o + 4, o + 4 + kl));
+        const vl = dv.getUint32(o + 4 + kl, true), v = o + 8 + kl;
+        if (v + vl > b.length) break;
+        pack.index.set(key, b.subarray(v, v + vl));
+        o = v + vl;
+      }
+      pack.segments.push(n);
+      pack.bytes += b.length;
+    }
+    return pack;
+  };
+  const packGet = (key) => {
+    const p = packLoad(), a = p.added.get(key);
+    if (a !== undefined) return a;
+    const b = p.index.get(key);
+    return b === undefined ? undefined : new TextDecoder().decode(b);
+  };
+  const packFlush = () => {
+    const p = pack;
+    if (!p || !p.added.size || cacheOk === false) return;
+    if (p.timer !== null) { ctx.host.clearTimeout(p.timer); p.timer = null; }
+    const effects = ctx.host.effects;
+    try {
+      if (!cacheOk) { let q = ""; for (const c of cacheDir.split("/").filter(Boolean)) { q += "/" + c; try { vfs().mkdir(q, 0o755); } catch {} } cacheOk = true; prune(); }
+      try { vfs().mkdir(packDir(), 0o755); } catch {}
+      const te = new TextEncoder(), parts = [te.encode(PACK_MAGIC)];
+      const record = (k, v) => { const kb = te.encode(k), h = new Uint8Array(4); new DataView(h.buffer).setUint32(0, kb.length, true); const l = new Uint8Array(4); new DataView(l.buffer).setUint32(0, v.length, true); parts.push(h, kb, l, v); };
+      const added = [...p.added].map(([k, v]) => [k, te.encode(v)]);
+      const addedBytes = added.reduce((n, [k, v]) => n + k.length + v.length + 8, 0);
+      // all of them in one segment (the ones read removed), only this one's past PACK_MAX, else one more segment
+      const whole = p.segments.length + 1 > PACK_SEGMENTS, over = p.bytes + addedBytes > PACK_MAX;
+      if (whole && !over) for (const [k, v] of p.index) if (!p.added.has(k)) record(k, v);
+      for (const [k, v] of added) record(k, v);
+      const name = "s-" + (ctx.host.pid ?? 0) + "-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 2 ** 32).toString(36);
+      const tmp = packDir() + "/." + name;
+      const fd = vfs().open(tmp, 0o1101, 0o644);
+      try { let at = 0; for (const x of parts) { vfs().write(fd, x, 0, x.length, at); at += x.length; } } finally { vfs().close(fd); }
+      vfs().rename(tmp, packDir() + "/" + name);
+      if (whole || over) { for (const n of p.segments) try { vfs().unlink(packDir() + "/" + n); } catch {} p.segments = []; p.bytes = 0; }
+      for (const [k, v] of added) p.index.set(k, v);
+      p.segments.push(name);
+      p.bytes += parts.reduce((n, x) => n + x.length, 0);
+      p.added.clear();
+    } catch (e) { ctx.trace("acf-cache", "pack: " + String(e?.message ?? e)); } finally { ctx.host.effects = effects; }
+  };
+  // replace: over what the key has (a rewrite that no longer held: its dependencies resolve elsewhere now).
+  const packPut = (key, text, replace = false) => {
+    const p = packLoad();
+    if (cacheOk === false || (!replace && (p.index.has(key) || p.added.has(key)))) return;
+    p.added.set(key, text);
+    // (and at the process's end: its exit; a fallback reruns it anyway)
+    if (!p.atExit) {
+      p.atExit = true;
+      const exit = ctx.host.exit;
+      if (typeof exit === "function") ctx.host.exit = (...a) => { try { packFlush(); } catch {} return exit.apply(ctx.host, a); };
+    }
+    if (p.timer !== null) ctx.host.clearTimeout(p.timer);
+    p.timer = ctx.host.setTimeout(() => { p.timer = null; packFlush(); }, PACK_FLUSH_MS);
+  };
   // Other versions' directories (v<fingerprint>, the v4 to v6 of before) and the files of before them (v4s-...,
   // .v4m-....<pid>): only names of ours, whatever else $WEBPOD_ACF_CACHE holds stays. Of the other directories the most
   // recently written one stays too: another release's on the same workspace (an app and its preview of the next).
@@ -141,8 +230,9 @@ impls.webpod_acf = (ctx) => {
    */
   const rewrite = (src, { module = false, filename, edits: made } = {}) => {
     if (!on() || !ACF_HINT.test(src) || skipped(filename)) return src;
-    const key = filename && src.length >= CACHE_MIN && !made ? (module ? "m" : "s") + "-" + src.length + "-" + hash(filename + "\0" + src) : undefined;
-    if (key) { const hit = cacheRead(key); if (hit !== undefined) { stats.cached++; return hit; } }
+    const key = filename && !made ? (module ? "m" : "s") + "-" + src.length + "-" + hash(filename + "\0" + src) : undefined;
+    const packed = key && src.length < CACHE_MIN;
+    if (key) { const hit = packed ? packGet(key) : cacheRead(key); if (hit !== undefined) { stats.cached++; return hit; } }
     const t0 = now();
     let edits = scan(src, { module });
     if (edits) stats.scanned++;
@@ -153,7 +243,7 @@ impls.webpod_acf = (ctx) => {
     const out = edits.length ? applyEdits(src, edits) : src;
     stats.bytes += src.length; stats.ms += now() - t0;
     if (made) made.push(...edits);
-    if (key) cacheWrite(key, out);
+    if (key) { if (packed) packPut(key, out); else cacheWrite(key, out); }
     return out;
   };
   /**
@@ -190,7 +280,7 @@ impls.webpod_acf = (ctx) => {
     }
   };
   // The cache's files, for the ES module rewrite's (impl-esm.js: its names start with e<version>-), with the hash.
-  const cache = { read: cacheRead, write: cacheWrite, hash, dir: () => (cacheInit() ? cacheDir : null) };
+  const cache = { read: cacheRead, write: cacheWrite, hash, dir: () => (cacheInit() ? cacheDir : null), min: CACHE_MIN, packGet, packPut };
   ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, compile, wrapClass, callback, cache };
   return ctx.acf;
 };

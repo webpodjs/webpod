@@ -576,7 +576,7 @@ pnpm 不在 npm 的只读树中：corepack 第一次运行时把项目指定的�
 
 间隔 400 毫秒时，`npm run`（215、283、297）和 `npx`（408、907、676）的时间是 npm 自己的 JS：它的进程都能找到已启动的 Worker。
 
-64 KB 及以上的 ES 模块只重写一次（`src/impl-esm.js`，它的重写缓存）：当模块的头尾各 4 KB 及其导入解析到的目标与之前相同时，后续进程从 AsyncLocalStorage 重写的缓存目录中取它的重写结果（那里的 `e<fingerprint>-<size>-<hash>` 文件，哈希基于其路径、大小、mtime、ctime 和 inode）。由 `require()` 加载的模块（require(esm)，它在同一次扫描的语法上把模块变成一个独立的函数，无法判断时使用 acorn 解析；导入图中循环里的模块也是如此）也只生成一次：后续进程和线程从那里取该函数（`r<fingerprint>-<length>-<hash>` 文件，使用 ES 模块重写的指纹，哈希基于其 URL 和文本，与 AsyncLocalStorage 重写自己的文件的命名方式相同；它的导入每次都重新解析）。每个 napi-rs wasm 插件的运行时都会加载的 @emnapi/core（340 KB），曾在每个进程及其每个线程中花费 60 毫秒。
+64 KB 及以上的 ES 模块只重写一次（`src/impl-esm.js`，它的重写缓存）：当模块的头尾各 4 KB 及其导入解析到的目标与之前相同时，后续进程从 AsyncLocalStorage 重写的缓存目录中取它的重写结果（那里的 `e<fingerprint>-<size>-<hash>` 文件，哈希基于其路径、大小、mtime、ctime 和 inode）。由 `require()` 加载的模块（require(esm)，它在同一次扫描的语法上把模块变成一个独立的函数，无法判断时使用 acorn 解析；导入图中循环里的模块也是如此）也只生成一次：后续进程和线程从那里取该函数（`r<fingerprint>-<length>-<hash>` 文件，使用 ES 模块重写的指纹，哈希基于其 URL 和文本，与 AsyncLocalStorage 重写自己的文件的命名方式相同；它的导入每次都重新解析）。每个 napi-rs wasm 插件的运行时都会加载的 @emnapi/core（340 KB），曾在每个进程及其每个线程中花费 60 毫秒。更小的 ES 模块，以及只读树中任意大小的 ES 模块（`pod.hostExec.addTree`，其文件的 mtime 是所在进程的启动时间），改为保存在重写包中（见下文），按其 URL、文本以及 AsyncLocalStorage 是否开启的哈希保存；当它的导入解析到的目标与之前相同时就从那里取用（不再成立的重写会被替换）：DeepSeek Harness 启动时曾在每个进程中重写它的 767 个 ES 模块（10.6 MB），占其 2.8 秒中的 0.3 到 0.35 秒。
 
 oxlint 和 oxfmt（测试工具的进程，`run.mjs --project`，node 的 lib 按 SDK 传入的方式提供，毫秒，一个 6 个文件的项目和一个 250 个文件的项目，每条命令都在一次预热运行之后；WebKit：3 次运行的中位数）。之前，一次运行要等待已加载的线程 1 秒（napi-rs 线程的持有），它的线程一个接一个地启动（oxlint 3 个，oxfmt 5 个，每个都要在宿主线程中启动并加载插件：300 毫秒），每个线程都要重新解析 @emnapi/core 并重新解析其运行时的模块。现在，线程只在加载完成之前持有其进程，oxlint 和 oxfmt 的线程随插件一起同时加载（`src/substitutes.js` 中的 `NAPI_THREADS_AHEAD`），线程会沿用其进程的模块解析结果和 require() 生成的函数：
 
@@ -640,7 +640,7 @@ Playwright 的 Firefox 是它自己的构建（Juggler 的），会为每个页�
 | vite dev：预览 → 首次 React 渲染 | 1.47 s | 1.44 s |
 | vite dev：HMR | 49 ms | 45 ms |
 
-重写后源码的缓存（`/workspace/.webpod/cache/acf/v<fingerprint>`）保存 64 KB 及以上的源码，每个一个文件：更小的源码重写只需几毫秒，比在冷 pod 中写缓存文件的开销还小（以 8 KB 为下限时，使用 jsdom 的 jest 写了 68 个文件，约 300 毫秒）。重写的每个版本一个目录，即它的指纹：基于决定其输出的内容（构建的内容）计算的哈希（`packages/host-exec/scripts/rewrite-fingerprint.mjs`；那里的 ES 模块重写文件有它们自己的指纹，`e<fingerprint>-...`），因此不改变重写逻辑的发布版会保留缓存。进程第一次在那里写入时，会删除其他版本的目录，但保留最近写入的那个（同一工作区上另一个发布版的）。没有任何机制会删除工作区中已不存在的包版本的文件；删除缓存是安全的。
+重写后源码的缓存（`/workspace/.webpod/cache/acf/v<fingerprint>`）保存 64 KB 及以上的源码，每个一个文件：更小的源码重写只需几毫秒，比在冷 pod 中写缓存文件的开销还小（以 8 KB 为下限时，使用 jsdom 的 jest 写了 68 个文件，约 300 毫秒）。重写的每个版本一个目录，即它的指纹：基于决定其输出的内容（构建的内容）计算的哈希（`packages/host-exec/scripts/rewrite-fingerprint.mjs`；那里的 ES 模块重写文件有它们自己的指纹，`e<fingerprint>-...`），因此不改变重写逻辑的发布版会保留缓存。进程第一次在那里写入时，会删除其他版本的目录，但保留最近写入的那个（同一工作区上另一个发布版的）。64 KB 以下源码的重写（AsyncLocalStorage 重写的，按其路径与文本的哈希）以及上面那些 ES 模块的重写改为保存在它的 `pack/` 中，多个共用一个文件：进程在第一次查找时读取这些文件（每个读一次）并保留其字节（被用到时才解码）；它重写了而那里没有的内容，会在其加载平静下来后（最后一次之后 1 秒）以及退出时写成一个新文件；写第九个文件的进程会把它们全部写成一个（并删除它读过的那些），超过 64 MB 时只写它自己的。没有任何机制会删除工作区中已不存在的包版本的文件；删除缓存是安全的。
 
 客户机自己的命令在共享工作区上经由仿真下的 9P 运行，每个文件要往返几次：在基准测试的 Angular 项目上，BusyBox 的 `find node_modules -type f` 遍历其 16,205 个文件需要 73 秒，`rm -rf node_modules` 需要 149 秒，而在同一个 shell 中执行 `node -e "fs.rmSync('node_modules', { recursive: true })"`（一个宿主进程）只需 4.9 秒，`npm ci` 会在宿主上删除它，作为其 29 秒的一部分。大型目录树最好由宿主进程删除或遍历。
 
