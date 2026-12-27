@@ -556,6 +556,14 @@ export interface ProcEntry {
   env: Record<string, string>;
   cwd: string;
   start?: number;
+  /**
+   * On a host terminal (docs/design/host-terminal.md, 3.3): its process group, its session (the terminal's process's
+   * pid), the terminal's device number (/proc's tty_nr: a pts of its session's) and its foreground process group.
+   */
+  pgid?: number;
+  sid?: number;
+  tty?: number;
+  tpgid?: number;
 }
 
 /** proc's answer: `pids`; `get`: the process, none when it is not a host process; `tcp`: the listening sockets. */

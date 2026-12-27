@@ -3,7 +3,7 @@
 // its own, as here). With busybox on PATH (WSH_ASH=1), each case runs in its ash too.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,7 +11,11 @@ import { WSH_SOURCE } from "../src/wsh.js";
 
 const cases = JSON.parse(readFileSync(new URL("./fixtures/wsh-cases.json", import.meta.url), "utf8"));
 const env = { PATH: process.env.PATH, HOME: "/root" };
-const wsh = (args, opts = {}) => spawnSync(process.execPath, ["-e", WSH_SOURCE, "--", ...args], { encoding: "utf8", env, timeout: 20000, ...opts });
+// (its source from a file: it is more than an argument can be, MAX_ARG_STRLEN's 128 KiB)
+const source = join(mkdtempSync(join(tmpdir(), "wsh-src-")), "wsh.js");
+writeFileSync(source, WSH_SOURCE);
+const WSH_RUN = "eval(require('fs').readFileSync(" + JSON.stringify(source) + ", 'utf8'))";
+const wsh = (args, opts = {}) => spawnSync(process.execPath, ["-e", WSH_RUN, "--", ...args], { encoding: "utf8", env, timeout: 20000, ...opts });
 
 test("wsh: sh -c as busybox ash runs it", () => {
   const failed = [];
@@ -59,8 +63,25 @@ test("wsh: a script file, its arguments, stdin, set -e, syntax errors", () => {
     assert.match(s.stderr, /syntax error|expecting/);
     assert.equal(wsh(["-c", "nosuch_cmd_x"]).status, 127);
     // node's own variables: WEBPOD_SH_NODE_<x> for the shell, NODE_<x> for its commands
-    const n = spawnSync(process.execPath, ["-e", WSH_SOURCE, "--", "-c", "echo $NODE_ENV; node -e 'console.log(process.env.NODE_ENV)'"], { encoding: "utf8", env: { ...env, WEBPOD_SH_NODE_ENV: "production" } });
+    const n = spawnSync(process.execPath, ["-e", WSH_RUN, "--", "-c", "echo $NODE_ENV; node -e 'console.log(process.env.NODE_ENV)'"], { encoding: "utf8", env: { ...env, WEBPOD_SH_NODE_ENV: "production" } });
     assert.equal(n.stdout, "production\nproduction\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("wsh: bash's long options: --noprofile, --norc, --rcfile, --verbose (-v's); another is an error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wsh-"));
+  try {
+    assert.equal(wsh(["--noprofile", "--norc", "-c", "echo $0 ok", "bash"]).stdout, "bash ok\n");
+    // (-i on no terminal: the commands from stdin, after --rcfile's)
+    const rc = join(dir, "rc");
+    require_write(rc, "X=from-rc\n");
+    assert.equal(wsh(["--noprofile", "--rcfile", rc, "-i"], { input: "echo $X\n" }).stdout, "from-rc\n");
+    assert.equal(wsh(["--verbose", "-c", "true"]).status, 0);
+    const bad = wsh(["--nosuch", "-c", "true"]);
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr, /--nosuch: invalid option/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

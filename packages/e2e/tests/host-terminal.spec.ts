@@ -20,6 +20,8 @@ test('host-only pod: terminals on the host', async ({ page, browserName }) => {
   expect(r.nodePty.code, r.nodePty.stderr).toBe(0);
   expect(r.nodePty.stdout).toContain('child true 70');
   expect(r.nodePty.stdout).toMatch(/exit 0 0/);
+  expect(r.bashPty.code, r.bashPty.stderr).toBe(0);
+  expect(JSON.parse(r.bashPty.stdout)).toEqual({ atPrompt: { group: true, session: true, tty: true, fg: true }, inJob: true, afterJob: true, marks: ['0', '5', '0'], exit: [0, 0] });
   expect(r.shC).toEqual({ code: 4, stdout: '123\n[SUB]\nABC\nhome\n', stderr: '' });
   expect(r.shScript).toEqual({ code: 0, stdout: 'script 1 one\nin f: a b\n', stderr: '' });
   expect(r.jobs, r.shInteractive?.screen).toEqual({ quiet: true, resumed: true, background: true, repl: true });

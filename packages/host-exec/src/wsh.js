@@ -2389,18 +2389,31 @@ function wshMain() {
       rl.setPrompt(buffer ? sh.get("PS2") ?? "> " : ps1() + OSC("B"));
       rl.prompt();
     };
+    // PROMPT_COMMAND (bash's): run before each primary prompt, $? as it was for it and after it.
+    const promptCommand = async () => {
+      const text = sh.get("PROMPT_COMMAND");
+      if (!text) return;
+      const status = sh.status;
+      try { await runSource(sh, text); }
+      catch (e) {
+        if (e instanceof ShellExit) { rl.close(); return finish(sh, e.code); }
+        await ended(sh, e);
+      }
+      sh.status = status;
+    };
     rl.on("SIGINT", () => {
       buffer = "";
       rl.write(null, { ctrl: true, name: "u" });
       process.stdout.write("^C\n");
       sh.status = 130;
-      show();
+      void promptCommand().then(show);
     });
     rl.on("SIGTSTP", () => {});
     const lines = [];
     let waiting = null, closed = false;
     rl.on("line", (l) => { lines.push(l); waiting?.(); });
     rl.on("close", () => { closed = true; waiting?.(); });
+    await promptCommand();
     show();
     for (;;) {
       while (!lines.length && !closed) await new Promise((r) => (waiting = r));
@@ -2418,6 +2431,7 @@ function wshMain() {
         await msg(sh, e.message);
         buffer = "";
         sh.status = 2;
+        await promptCommand();
         show();
         continue;
       }
@@ -2440,9 +2454,10 @@ function wshMain() {
         if (interrupted) process.stdout.write("\n");
         process.stdout.write(OSC("D;" + sh.status));
         for (const j of sh.jobs?.list.values() ?? []) if (j.done && !j.told) { j.told = true; process.stderr.write("[" + j.id + "]+  Done" + (j.status ? "(" + j.status + ")" : "") + "  " + j.text + "\n"); }
+        await promptCommand();
         try { process.stdin.setRawMode?.(true); } catch {}
         rl.resume();
-      }
+      } else await promptCommand();
       show();
     }
     process.stdout.write("\n");
@@ -2467,12 +2482,18 @@ function wshMain() {
     // sh's arguments: options, then -c's string (and $0, $1...), a script (and its arguments), or -s.
     const args = process.argv.slice(process.argv[1] === "--" ? 2 : 1);
     if (args[0] === "--") args.shift();
-    let cmd = null, login = (process.argv0 ?? "").startsWith("-"), forceI = false, stdinScript = false, i = 0;
+    let cmd = null, login = (process.argv0 ?? "").startsWith("-"), forceI = false, stdinScript = false, rcfile = null, i = 0;
     for (; i < args.length; i++) {
       const a = args[i];
       if (a === "--" || a === "-") { i++; break; }
       if (a === "-c") { cmd = args[++i]; continue; }
       if (a === "--login") { login = true; continue; }
+      // bash's long options: its startup files (wsh reads none of bash's; --rcfile's is read where ENV's would be), its
+      // line editing, its POSIX mode (wsh is ash's), --verbose (-v)
+      if (a === "--noprofile" || a === "--norc" || a === "--noediting" || a === "--posix") continue;
+      if (a === "--rcfile" || a === "--init-file") { rcfile = args[++i] ?? null; continue; }
+      if (a === "--verbose") { sh.opts.v = true; continue; }
+      if (a.startsWith("--")) { process.stderr.write("sh: " + a + ": invalid option\n"); process.exit(2); }
       if (a === "-o" || a === "+o") { const n = args[++i]; if (OPT_NAMES[n]) sh.opts[OPT_NAMES[n]] = a === "-o"; continue; }
       if (/^[-+][a-zA-Z]+$/.test(a)) {
         for (const c of a.slice(1)) {
@@ -2513,8 +2534,8 @@ function wshMain() {
         try { await BUILTINS["."](sh, [".", f]); } catch (e) { if (e instanceof ShellExit) return finish(sh, e.code); }
       }
     }
-    if (isI && sh.get("ENV")) {
-      try { const f = await expandOne(sh, sh.get("ENV")); if (exists(sh.resolve(f))) await BUILTINS["."](sh, [".", f]); } catch (e) { if (e instanceof ShellExit) return finish(sh, e.code); }
+    if (isI && (rcfile !== null || sh.get("ENV"))) {
+      try { const f = rcfile ?? await expandOne(sh, sh.get("ENV")); if (exists(sh.resolve(f))) await BUILTINS["."](sh, [".", f]); } catch (e) { if (e instanceof ShellExit) return finish(sh, e.code); }
     }
     if (isI && tty.isatty(0)) return interactive(sh);
     // The script from stdin, as it comes.

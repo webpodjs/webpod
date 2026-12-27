@@ -99,6 +99,40 @@ async function run() {
     const np = await pod.exec("node", ["pty.js"], { cwd: "/workspace" });
     out.nodePty = { code: np.code, stdout: np.stdout, stderr: np.stderr };
 
+    // node-pty's bash as a terminal tool starts it (DSH's bash terminal): the host shell, with bash's options, its
+    // PROMPT_COMMAND's command-end marker, and /proc's tpgid of the shell (its own group at a prompt, a job's meanwhile)
+    await pod.fs.writeFile("/workspace/bash-pty.js", [
+      "const tty = require('tty'), fs = require('fs');",
+      "const b = require('node-pty/build/Release/pty.node');",
+      "const env = ['HOME=/root', 'TERM=xterm-256color', 'PS1=DSH> ', 'PROMPT_COMMAND=printf \"\\033]133;D;%s\\007\" \"$?\"; PS1=\\'DSH> \\''];",
+      "let screen = '';",
+      "const r = {};",
+      "const t = b.fork('/bin/bash', ['--noprofile', '--norc', '-i'], env, '/workspace', 80, 24, -1, -1, true, '', (code, sig) => { console.log(JSON.stringify({ ...r, exit: [code, sig] })); setTimeout(() => process.exit(0), 100); });",
+      "const stat = () => fs.readFileSync('/proc/' + t.pid + '/stat', 'utf8').split(' ');",
+      "const marks = () => [...screen.matchAll(/\\x1b\\]133;D;(\\d+)\\x07/g)].map((m) => m[1]);",
+      "const until = (f) => new Promise((ok) => { const c = () => (f() ? ok() : setTimeout(c, 50)); c(); });",
+      "const prompt = (n) => until(() => marks().length >= n && screen.slice(screen.lastIndexOf('133;D;')).includes('DSH> '));",
+      "const s = new tty.ReadStream(t.fd);",
+      "s.on('data', (d) => { screen += String(d); });",
+      "s.on('error', () => {});",
+      "(async () => {",
+      "  await prompt(1);",
+      "  const st = stat();",
+      "  r.atPrompt = { group: st[4] === String(t.pid), session: st[5] === String(t.pid), tty: st[6] !== '0', fg: st[7] === String(t.pid) };",
+      "  fs.writeSync(t.fd, '(exit 5)\\r');",
+      "  await prompt(2);",
+      "  fs.writeSync(t.fd, 'node -e \"console.log(\\'job-\\' + \\'up\\'); setTimeout(() => {}, 1500)\"\\r');",
+      "  await until(() => screen.includes('job-up'));",
+      "  r.inJob = stat()[7] !== String(t.pid) && stat()[7] !== '-1';",
+      "  await prompt(3);",
+      "  r.afterJob = stat()[7] === String(t.pid);",
+      "  r.marks = marks();",
+      "  fs.writeSync(t.fd, 'exit 0\\r');",
+      "})();",
+    ].join("\n"));
+    const bp = await pod.exec("node", ["bash-pty.js"], { cwd: "/workspace" });
+    out.bashPty = { code: bp.code, stdout: bp.stdout, stderr: bp.stderr };
+
     // The host shell: sh -c of a script beyond the old subset, a script file, and an interactive one on a terminal
     const sc = await pod.exec("sh", ["-c", "for i in 1 2 3; do printf %s $i; done; echo; x=$(echo sub | tr a-z A-Z 2>/dev/null || echo SUB); echo \"[$x]\"; echo abc | node -e \"process.stdin.on('data', (d) => process.stdout.write(String(d).toUpperCase()))\"; case $HOME in /root) echo home;; esac; exit 4"]);
     out.shC = { code: sc.code, stdout: sc.stdout, stderr: sc.stderr };
