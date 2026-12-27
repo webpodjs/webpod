@@ -22,7 +22,8 @@ import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
 import { Rpc, WithTransfer, portToWritable, readableToPort, toWireError } from "./wire.js";
 import { EXEC_PROTOCOL, FEATURES } from "./protocol.js";
-import type { HostExecController, HostExecStatus } from "../host-exec/controller.js";
+import { type HostExecController, type HostExecStatus, refusedProcess } from "../host-exec/controller.js";
+import { noIpcHere } from "../host-exec/ipc.js";
 import type { RouteContext } from "../host-exec/route.js";
 
 const here = new URL(location.href);
@@ -209,10 +210,11 @@ function serve(port: MessagePort, appOrigin: string): void {
     },
     spawn([key, request], ports) {
       const r = request as { command: string; args: string[]; cwd?: string; env?: Record<string, string>; pty?: PtySize; user?: string };
-      const req = { command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user };
+      const ipc = ports[3];
+      const req = { command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user, ...(ipc ? { ipc } : {}) };
       // The pod's hostExec controller routes it (host node, or the guest), as Pod.spawn does.
       const pp = pod(key);
-      const p = (pp.hostExec as HostExecController).spawn(req) ?? pp.backend.spawn(req);
+      const p = (pp.hostExec as HostExecController).spawn(req) ?? (ipc ? refusedProcess(noIpcHere(req.command)) : pp.backend.spawn(req));
       const id = nextId++;
       procs.set(id, { proc: p, asked: 0 });
       portToWritable(ports[0], p.stdin);

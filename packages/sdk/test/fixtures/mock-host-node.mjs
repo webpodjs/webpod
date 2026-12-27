@@ -147,6 +147,29 @@ async function run(m) {
       }
     }
     else if (op === "exit") return exit(x[0]);
+    else if (op === "ipc") {
+      // An IPC channel (start's ipc and port, NODE_CHANNEL_FD): x[0] sent first (and a node-internal message, which the
+      // app's end leaves out), split across frames; then each message back as { echo, fd, mode }, until { bye }, which
+      // ends the channel; or the app's end of it.
+      const send = (msg) => { const b = te.encode(JSON.stringify(msg) + "\n"); return b; };
+      const first = new Uint8Array([...send({ cmd: "NODE_HANDLE_ACK" }), ...send(x[0])]);
+      const cut = first.length - 3;
+      m.port.postMessage({ type: "ipc", data: first.slice(0, cut) });
+      m.port.postMessage({ type: "ipc", data: first.slice(cut) });
+      let partial = "";
+      await new Promise((resolve) => m.port.on("message", (f) => {
+        if (f?.type === "ipc-end") return resolve();
+        if (f?.type !== "ipc") return;
+        const lines = (partial + td.decode(f.data)).split("\n");
+        partial = lines.pop();
+        for (const line of lines) {
+          const msg = JSON.parse(line);
+          if (msg.bye) { m.port.postMessage({ type: "ipc-end" }); return resolve(); }
+          m.port.postMessage({ type: "ipc", data: send({ echo: msg, fd: m.env.NODE_CHANNEL_FD, mode: m.env.NODE_CHANNEL_SERIALIZATION_MODE, ipc: m.ipc }) });
+        }
+      }));
+      out(1, "ipc ended\n");
+    }
     else if (op === "cpus") out(1, boot.cpus + "\n");
     //: whether its owner takes its output (start's outCredit); output in 64 KB chunks
     else if (op === "credit") out(1, JSON.stringify({ outCredit: !!m.outCredit }) + "\n");

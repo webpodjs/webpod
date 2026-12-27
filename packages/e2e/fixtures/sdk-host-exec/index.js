@@ -124,9 +124,17 @@ async function main() {
   const results = [];
   for (const c of list) {
     const t0 = performance.now();
-    const p = pod.spawn("node", c.args, { cwd: "/workspace/" + c.name, env: c.env, stdin: c.stdin ?? "" });
+    // A case's ipc: messages sent on the process's IPC channel (pod.spawn's ipc), what it sends back collected, and
+    // "end" once the channel ended.
+    const p = pod.spawn("node", c.args, { cwd: "/workspace/" + c.name, env: c.env, stdin: c.stdin ?? "", ...(c.ipc ? { ipc: true } : {}) });
+    const got = [];
+    if (c.ipc && p.ipc) {
+      p.ipc.on("message", (m) => got.push(m));
+      p.ipc.on("disconnect", () => got.push("end"));
+      for (const m of c.ipc) p.ipc.send(m);
+    }
     const [stdout, stderr, st] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]);
-    results.push({ name: c.name, ...st, stdout, stderr, runner: p.runner, ms: Math.round(performance.now() - t0) });
+    results.push({ name: c.name, ...st, stdout, stderr, runner: p.runner, ms: Math.round(performance.now() - t0), ...(c.ipc ? { ipc: got } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   // Starts: node -e 0, from the warm pool (after it refilled) and cold (pool 0).

@@ -10,6 +10,7 @@ import { PipeWriter, createPipe } from "./pipe.js";
 import { EOF, LineDiscipline, SIGWINCH } from "./terminal.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "./events.js";
 import { hostPreflight } from "./preflight.js";
+import { IPC_ENV, IPC_FD } from "./ipc.js";
 import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, markSignal, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcEntry, type ProcessReport, type ProcResult, PROTOCOL, type ReserveResult, type RootFile, FIFO_SLOT, FIFO_SLOTS, FIFO_WORDS, type FifoResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from "./route.js";
 import { readMarker, resolveTool } from "./tool-resolve.js";
@@ -1232,6 +1233,11 @@ export class HostExecController implements HostExecSide {
   spawn(req: BackendSpawnRequest, at?: { pid: number; ppid: number }): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
     const route = routeTopLevel(req, { ...this.#route(), ...(this._noGuest() ? { noGuest: true as const } : {}) });
+    // An IPC channel is a host node process's only: node's lib opens it (the guest's processes, a tool's program on the
+    // WASI runner and the host shell have none).
+    if (req.ipc && (route?.runner !== "host" || route.tool)) {
+      return refusedProcess(`${req.command}: an IPC channel (ipc: true) needs a host node process; this runs ${route?.runner === "host" ? "a tool's program" : route ? `in the guest (${route.reason})` : "elsewhere than host node"}`);
+    }
     if (!route && this._noGuest()) {
       // sh -c: the host shell's runner (host-exec's host-sh.js), whose commands that are no host programs are not found.
       // A builtin of the host shell's that is a program too (/usr/bin's, BUILTIN_PROGRAMS): run by the host shell, as its
@@ -3824,7 +3830,8 @@ const noGuestYet = (attachable: boolean) => (attachable ? NO_GUEST_YET : NO_GUES
 const needsNode = (noGuest: boolean, attachable: boolean) => (noGuest ? `this program needs regular node, in the guest; ${noGuestYet(attachable)}` : "this program needs regular node (WEBPOD_NODE=guest)");
 
 /** A process a host-only pod cannot start: its exit rejects with UNSUPPORTED, saying why. */
-function refusedProcess(why: string): BackendProcess & { runner: HostRunner } {
+/** @internal A process that did not start: `pid` and `exit` reject with UNSUPPORTED and `why`. */
+export function refusedProcess(why: string): BackendProcess & { runner: HostRunner } {
   const error = new WebPodError("UNSUPPORTED", why);
   const exit = Promise.reject(error);
   exit.catch(() => {});
@@ -3882,6 +3889,11 @@ class HostProcess implements BackendProcess {
   #want = 0;
   #feeding = false;
   readonly #stdinCap: number;
+  /**
+   * With an IPC channel (SpawnOptions.ipc): the Worker's port, on which it reports (as a host process's child does) and
+   * which carries the channel's frames, relayed to and from the request's `ipc` port.
+   */
+  readonly #ipc: MessageChannel | null = null;
 
   constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string, tool?: string, at?: { pid: number; ppid: number }) {
     this.#c = c;
@@ -3912,9 +3924,23 @@ class HostProcess implements BackendProcess {
       abort: () => this.#closeStdin(),
     });
     this.exit = new Promise((r) => (this.#resolveExit = r));
+    if (req.ipc) {
+      const app = req.ipc;
+      const chan = (this.#ipc = new MessageChannel());
+      chan.port1.onmessage = ({ data: m }) => {
+        if (m?.type === "ipc" || m?.type === "ipc-end") app.postMessage(m, m.type === "ipc" ? [m.data.buffer] : []);
+        else this.#onReport(m as WorkerToPage);
+      };
+      // (what the app sends before the Worker has its end waits in the port)
+      app.onmessage = ({ data: m }) => {
+        if (this.#state === "done") return;
+        if (m?.type === "ipc" && m.data instanceof Uint8Array) chan.port1.postMessage(m, [m.data.buffer]);
+        else if (m?.type === "ipc-end") chan.port1.postMessage(m);
+      };
+    }
     // (another process's signal: to its handler, as kill() gives it; SIGPIPE does nothing to it: node ignores it)
     c._register({ pid: this.#pidValue, ppid: this.#ppid ?? 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}) });
-    void this.#start({ ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env }, cwd);
+    void this.#start({ ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env, ...(req.ipc ? IPC_ENV : {}) }, cwd);
   }
 
   async #start(env: Record<string, string>, cwd: string): Promise<void> {
@@ -3952,10 +3978,11 @@ class HostProcess implements BackendProcess {
       // (WEBPOD_HOST_STATS: where a wasm program's start went, for its stats trace)
       const marks = wasm && program.env.WEBPOD_HOST_STATS ? { marks: { queued: Math.round(slot - t0), plan: Math.round(planned - slot), worker: Math.round(performance.now() - planned) } } : {};
       const tty = this.#term ? { tty: [true, true, true], size: { ...this.#size }, stdinDemand: true } : {};
-      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: this.#ppid ?? 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...tty, ...marks, ...c._startFields(w) });
+      const ipc = this.#ipc ? { ipc: IPC_FD, port: this.#ipc.port2 } : {};
+      w.w.postMessage({ type: "start", ...program, cwd, pid: this.#pidValue, ppid: this.#ppid ?? 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...tty, ...marks, ...ipc, ...c._startFields(w) }, this.#ipc ? [this.#ipc.port2] : []);
     } catch (e) {
-      // Nothing ran on the host: the guest runs it from the start (none in a host-only pod).
-      if (this.#state === "starting" && c._noGuest()) this.#fail(`host start failed: ${(e as Error).message}`);
+      // Nothing ran on the host: the guest runs it from the start (none in a host-only pod; nor one with an IPC channel).
+      if (this.#state === "starting" && (c._noGuest() || this.#ipc)) this.#fail(`host start failed: ${(e as Error).message}`);
       else if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
       else this.#end();
     }
@@ -3972,7 +3999,7 @@ class HostProcess implements BackendProcess {
     else if (m.type === "tty") this.#term?.setRaw(m.raw);
     else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
     else if (m.type === "fallback") {
-      if (m.rerun && this.#replay && !this.#c._noGuest()) this.#toGuest(m.reason);
+      if (m.rerun && this.#replay && !this.#c._noGuest() && !this.#ipc) this.#toGuest(m.reason);
       else this.#fail(m.reason);
     } else if (m.type === "error") this.#fail(`host process failed: ${m.message}`);
   }
@@ -4032,6 +4059,13 @@ class HostProcess implements BackendProcess {
     this.#end();
     for (const o of this.#out) o.end();
     this.#writer.close();
+    if (this.#ipc && this.#req.ipc) {
+      // (its channel ends with it, as a child's when it exits)
+      this.#req.ipc.postMessage({ type: "ipc-end" });
+      this.#req.ipc.onmessage = null;
+      this.#req.ipc.close();
+      this.#ipc.port1.close();
+    }
     this.#c._unregister(this.#pidValue);
     void this.#c._toolsRead().then(() => this.#resolveExit(status));
   }
