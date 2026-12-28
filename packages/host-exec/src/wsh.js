@@ -1314,7 +1314,8 @@ function wshMain() {
       if (!argv[0]) return fail(Object.assign(new Error(""), { code: "ENOENT" }));
       // (a job's: in its process group, the first of them its leader, the terminal's foreground while the job is)
       const job = sh.job;
-      try { child = cp.spawn(argv[0], argv.slice(1), { cwd: sh.cwd, env, stdio, argv0: argv[0], ...(opts.detached ? { detached: true } : {}), ...(job ? { [PGROUP]: job.pgid ?? 0 } : {}) }); }
+      const spawn = () => cp.spawn(argv[0], argv.slice(1), { cwd: sh.cwd, env, stdio, argv0: argv[0], ...(opts.detached ? { detached: true } : {}), ...(job ? { [PGROUP]: job.pgid ?? 0 } : {}) });
+      try { child = job && hostApi()?.inGroup ? hostApi().inGroup(job.pgid ?? 0, spawn) : spawn(); }
       catch (e) { return fail(e); }
       let failed = false;
       child.on("error", (e) => { if (child.pid === undefined && !failed) { failed = true; fail(e); } });

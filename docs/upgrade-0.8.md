@@ -14,6 +14,7 @@ This page covers what an app built on 0.7.x needs to change, or should know, whe
 
 - **Host processes run Node 24.24.0 LTS, and so does the images' `node`** (`node:24-alpine3.24`): `process.version` is v24, and what Node 24 changed applies on both sides: its removed and deprecated APIs, its defaults (`require()` of ES modules, type stripping of `.ts` files), and its ES module loader, which is synchronous on the main thread. A loader registered with `module.register` blocks every import on its hooks thread, as in Node 24: a hook that waits for the main thread's event loop waits forever. Check a project's `engines` and its dependencies' against Node 24.
 - **Native addons built in the guest for Node 22 are built again** there (`npm rebuild`): Node 24 has another ABI (`NODE_MODULE_VERSION` 137, 127 before). Host processes load addons through host mode's substitutes, as before.
+- **A host process's name stays `node`**: Node 24 names its main thread `MainThread`, which is what `ps`, `pgrep` and `/proc/<pid>/stat` show for a node process in the guest; host processes keep `node` there (`ps` in a host-only pod, `/proc` of host processes). A script that finds node processes by name matches `node` on the host and `MainThread` in the guest; by their command line (`pgrep -f node`), both.
 - **Node 24's newer crypto** (Ed448 and X448, ML-DSA and ML-KEM, Argon2, KMAC, AES-OCB, ChaCha20-Poly1305) runs on regular node, in the guest: a host-only pod has none for it.
 
 ## Host processes

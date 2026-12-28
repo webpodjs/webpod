@@ -1356,6 +1356,9 @@ async function boot(m) {
       // tcsetpgrp of its host terminal (docs/design/host-terminal.md, 3.5: the host shell's jobs): that process group
       // of its session the foreground one, which the terminal's ^C, ^Z and resizes go to; 0 or none, its own group.
       tty: Object.freeze({ setForeground: (pgid) => hostPost({ type: "tty-fg", pgid: Number(pgid) | 0 }) }),
+      // setpgid of the children fn() spawns (the host shell's jobs): in process group pgid of its session, 0 one of their
+      // own. (node 24's lib hands ProcessWrap.spawn no options object, which webpod's own spawn option was on)
+      inGroup: (pgid, fn) => { const was = host.spawnGroup; host.spawnGroup = Number(pgid) | 0; try { return fn(); } finally { host.spawnGroup = was; } },
       // sh -c's runner (host-sh.js): the source its route's node -e evaluates
       shell: SHELL_RUNNER,
       // the host shell (wsh.js) of a pod without a guest: the source its route's node -e evaluates
