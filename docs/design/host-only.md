@@ -105,7 +105,7 @@ const pod = await Pod.boot({
   hostExec: { node: true },
 });
 await pod.fs.writeFile("/workspace/index.js", "console.log(process.version)");
-(await pod.exec("node", ["index.js"])).stdout; // "v22.23.5\n"
+(await pod.exec("node", ["index.js"])).stdout; // "v24.24.0\n"
 ```
 
 - `BootOptions.guest` (default `true`): `false` boots a host-only pod. It needs `hostExec.node: true` and `engine.fs` (`EINVAL` otherwise). `engine.net` is optional (without it there is no egress and no inbound: `pod.fetch` is `UNSUPPORTED`, as for a full pod without a net Worker). The engine's own options (`manifestUrl`, `snapshot`, `bootSnapshot`, `cmdline`, ...), `image`, `memory`, `cpus`, `network.lan` and a custom `backend` are refused (`EINVAL`), `tools` too (`UNSUPPORTED`), so a pod is never silently not what the caller configured. `PodConfig.guest` is `false`, `pod.guestState` `"none"`, `pod.ready.guest` rejects with `UNSUPPORTED`.

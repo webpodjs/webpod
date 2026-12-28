@@ -45,18 +45,18 @@
     "HTTP2SETTINGS": 16,
     "HTTPINCOMINGMESSAGE": 17,
     "HTTPCLIENTREQUEST": 18,
-    "JSSTREAM": 19,
-    "JSUDPWRAP": 20,
-    "MESSAGEPORT": 21,
-    "PIPECONNECTWRAP": 22,
-    "PIPESERVERWRAP": 23,
-    "PIPEWRAP": 24,
-    "PROCESSWRAP": 25,
-    "PROMISE": 26,
-    "QUERYWRAP": 27,
-    "QUIC_ENDPOINT": 28,
-    "QUIC_LOGSTREAM": 29,
-    "QUIC_PACKET": 30,
+    "LOCKS": 19,
+    "JSSTREAM": 20,
+    "JSUDPWRAP": 21,
+    "MESSAGEPORT": 22,
+    "PIPECONNECTWRAP": 23,
+    "PIPESERVERWRAP": 24,
+    "PIPEWRAP": 25,
+    "PROCESSWRAP": 26,
+    "PROMISE": 27,
+    "QUERYWRAP": 28,
+    "QUIC_ENDPOINT": 29,
+    "QUIC_LOGSTREAM": 30,
     "QUIC_SESSION": 31,
     "QUIC_STREAM": 32,
     "QUIC_UDP": 33,
@@ -74,24 +74,26 @@
     "WORKER": 45,
     "WORKERCPUPROFILE": 46,
     "WORKERCPUUSAGE": 47,
-    "WORKERHEAPSNAPSHOT": 48,
-    "WORKERHEAPSTATISTICS": 49,
-    "WRITEWRAP": 50,
-    "ZLIB": 51,
-    "CHECKPRIMEREQUEST": 52,
-    "PBKDF2REQUEST": 53,
-    "KEYPAIRGENREQUEST": 54,
-    "KEYGENREQUEST": 55,
-    "KEYEXPORTREQUEST": 56,
-    "CIPHERREQUEST": 57,
-    "DERIVEBITSREQUEST": 58,
-    "HASHREQUEST": 59,
-    "RANDOMBYTESREQUEST": 60,
-    "RANDOMPRIMEREQUEST": 61,
-    "SCRYPTREQUEST": 62,
-    "SIGNREQUEST": 63,
-    "TLSWRAP": 64,
-    "VERIFYREQUEST": 65
+    "WORKERHEAPPROFILE": 48,
+    "WORKERHEAPSNAPSHOT": 49,
+    "WORKERHEAPSTATISTICS": 50,
+    "WRITEWRAP": 51,
+    "ZLIB": 52,
+    "CHECKPRIMEREQUEST": 53,
+    "PBKDF2REQUEST": 54,
+    "KEYPAIRGENREQUEST": 55,
+    "KEYGENREQUEST": 56,
+    "KEYEXPORTREQUEST": 57,
+    "ARGON2REQUEST": 58,
+    "CIPHERREQUEST": 59,
+    "DERIVEBITSREQUEST": 60,
+    "HASHREQUEST": 61,
+    "RANDOMBYTESREQUEST": 62,
+    "RANDOMPRIMEREQUEST": 63,
+    "SCRYPTREQUEST": 64,
+    "SIGNREQUEST": 65,
+    "TLSWRAP": 66,
+    "VERIFYREQUEST": 67
    }
   },
   "fns": [
@@ -167,6 +169,7 @@
    "swap64",
    "isUtf8",
    "isAscii",
+   "stringLengthUtf8",
    "asciiSlice",
    "base64Slice",
    "base64urlSlice",
@@ -180,19 +183,21 @@
    "ucs2Write",
    "asciiWriteStatic",
    "latin1WriteStatic",
-   "utf8WriteStatic"
+   "utf8WriteStatic",
+   "setDetachKey"
   ],
   "other": {}
  },
  "builtins": {
   "data": {
-   "config": "{\n  \"variables\": {\n    \"use_ccache_win\": 0,\n    \"clang\": 0,\n    \"llvm_version\": \"0.0\",\n    \"gas_version\": \"2.35\",\n    \"node_prefix\": \"/\",\n    \"node_install_npm\": true,\n    \"node_install_corepack\": true,\n    \"control_flow_guard\": false,\n    \"node_use_amaro\": true,\n    \"debug_node\": false,\n    \"error_on_warn\": false,\n    \"suppress_all_error_on_warn\": false,\n    \"use_prefix_to_find_headers\": false,\n    \"host_arch\": \"x64\",\n    \"target_arch\": \"x64\",\n    \"node_byteorder\": \"little\",\n    \"want_separate_host_toolset\": 0,\n    \"node_use_node_snapshot\": true,\n    \"node_use_node_code_cache\": true,\n    \"node_write_snapshot_as_array_literals\": false,\n    \"node_enable_v8_vtunejit\": false,\n    \"enable_pgo_generate\": false,\n    \"enable_pgo_use\": false,\n    \"enable_lto\": false,\n    \"single_executable_application\": true,\n    \"node_with_ltcg\": false,\n    \"node_tag\": \"\",\n    \"node_release_urlbase\": \"https://nodejs.org/download/release/\",\n    \"node_debug_lib\": false,\n    \"debug_nghttp2\": false,\n    \"node_no_browser_globals\": false,\n    \"node_shared\": false,\n    \"libdir\": \"lib\",\n    \"node_module_version\": 127,\n    \"shlib_suffix\": \"so.127\",\n    \"asan\": 0,\n    \"ubsan\": 0,\n    \"coverage\": false,\n    \"node_target_type\": \"executable\",\n    \"node_library_files\": [\n      \"lib/_http_agent.js\",\n      \"lib/_http_client.js\",\n      \"lib/_http_common.js\",\n      \"lib/_http_incoming.js\",\n      \"lib/_http_outgoing.js\",\n      \"lib/_http_server.js\",\n      \"lib/_stream_duplex.js\",\n      \"lib/_stream_passthrough.js\",\n      \"lib/_stream_readable.js\",\n      \"lib/_stream_transform.js\",\n      \"lib/_stream_wrap.js\",\n      \"lib/_stream_writable.js\",\n      \"lib/_tls_common.js\",\n      \"lib/_tls_wrap.js\",\n      \"lib/assert.js\",\n      \"lib/assert/strict.js\",\n      \"lib/async_hooks.js\",\n      \"lib/buffer.js\",\n      \"lib/child_process.js\",\n      \"lib/cluster.js\",\n      \"lib/console.js\",\n      \"lib/constants.js\",\n      \"lib/crypto.js\",\n      \"lib/dgram.js\",\n      \"lib/diagnostics_channel.js\",\n      \"lib/dns.js\",\n      \"lib/dns/promises.js\",\n      \"lib/domain.js\",\n      \"lib/events.js\",\n      \"lib/fs.js\",\n      \"lib/fs/promises.js\",\n      \"lib/http.js\",\n      \"lib/http2.js\",\n      \"lib/https.js\",\n      \"lib/inspector.js\",\n      \"lib/inspector/promises.js\",\n      \"lib/internal/abort_controller.js\",\n      \"lib/internal/assert.js\",\n      \"lib/internal/assert/assertion_error.js\",\n      \"lib/internal/assert/calltracker.js\",\n      \"lib/internal/assert/myers_diff.js\",\n      \"lib/internal/assert/utils.js\",\n      \"lib/internal/async_context_frame.js\",\n      \"lib/internal/async_hooks.js\",\n      \"lib/internal/async_local_storage/async_context_frame.js\",\n      \"lib/internal/async_local_storage/async_hooks.js\",\n      \"lib/internal/blob.js\",\n      \"lib/internal/blocklist.js\",\n      \"lib/internal/bootstrap/node.js\",\n      \"lib/internal/bootstrap/realm.js\",\n      \"lib/internal/bootstrap/shadow_realm.js\",\n      \"lib/internal/bootstrap/switches/does_not_own_process_state.js\",\n      \"lib/internal/bootstrap/switches/does_own_process_state.js\",\n      \"lib/internal/bootstrap/switches/is_main_thread.js\",\n      \"lib/internal/bootstrap/switches/is_not_main_thread.js\",\n      \"lib/internal/bootstrap/web/exposed-wildcard.js\",\n      \"lib/internal/bootstrap/web/exposed-window-or-worker.js\",\n      \"lib/internal/buffer.js\",\n      \"lib/internal/child_process.js\",\n      \"lib/internal/child_process/serialization.js\",\n      \"lib/internal/cli_table.js\",\n      \"lib/internal/cluster/child.js\",\n      \"lib/internal/cluster/primary.js\",\n      \"lib/internal/cluster/round_robin_handle.js\",\n      \"lib/internal/cluster/shared_handle.js\",\n      \"lib/internal/cluster/utils.js\",\n      \"lib/internal/cluster/worker.js\",\n      \"lib/internal/console/constructor.js\",\n      \"lib/internal/console/global.js\",\n      \"lib/internal/constants.js\",\n      \"lib/internal/crypto/aes.js\",\n      \"lib/internal/crypto/certificate.js\",\n      \"lib/internal/crypto/cfrg.js\",\n      \"lib/internal/crypto/cipher.js\",\n      \"lib/internal/crypto/diffiehellman.js\",\n      \"lib/internal/crypto/ec.js\",\n      \"lib/internal/crypto/hash.js\",\n      \"lib/internal/crypto/hashnames.js\",\n      \"lib/internal/crypto/hkdf.js\",\n      \"lib/internal/crypto/keygen.js\",\n      \"lib/internal/crypto/keys.js\",\n      \"lib/internal/crypto/mac.js\",\n      \"lib/internal/crypto/pbkdf2.js\",\n      \"lib/internal/crypto/random.js\",\n      \"lib/internal/crypto/rsa.js\",\n      \"lib/internal/crypto/scrypt.js\",\n      \"lib/internal/crypto/sig.js\",\n      \"lib/internal/crypto/util.js\",\n      \"lib/internal/crypto/webcrypto.js\",\n      \"lib/internal/crypto/webidl.js\",\n      \"lib/internal/crypto/x509.js\",\n      \"lib/internal/data_url.js\",\n      \"lib/internal/debugger/inspect.js\",\n      \"lib/internal/debugger/inspect_client.js\",\n      \"lib/internal/debugger/inspect_repl.js\",\n      \"lib/internal/dgram.js\",\n      \"lib/internal/dns/callback_resolver.js\",\n      \"lib/internal/dns/promises.js\",\n      \"lib/internal/dns/utils.js\",\n      \"lib/internal/encoding.js\",\n      \"lib/internal/error_serdes.js\",\n      \"lib/internal/errors.js\",\n      \"lib/internal/errors/error_source.js\",\n      \"lib/internal/event_target.js\",\n      \"lib/internal/events/abort_listener.js\",\n      \"lib/internal/events/symbols.js\",\n      \"lib/internal/file.js\",\n      \"lib/internal/fixed_queue.js\",\n      \"lib/internal/freelist.js\",\n      \"lib/internal/freeze_intrinsics.js\",\n      \"lib/internal/fs/cp/cp-sync.js\",\n      \"lib/internal/fs/cp/cp.js\",\n      \"lib/internal/fs/dir.js\",\n      \"lib/internal/fs/glob.js\",\n      \"lib/internal/fs/promises.js\",\n      \"lib/internal/fs/read/context.js\",\n      \"lib/internal/fs/recursive_watch.js\",\n      \"lib/internal/fs/rimraf.js\",\n      \"lib/internal/fs/streams.js\",\n      \"lib/internal/fs/sync_write_stream.js\",\n      \"lib/internal/fs/utils.js\",\n      \"lib/internal/fs/watchers.js\",\n      \"lib/internal/heap_utils.js\",\n      \"lib/internal/histogram.js\",\n      \"lib/internal/http.js\",\n      \"lib/internal/http2/compat.js\",\n      \"lib/internal/http2/core.js\",\n      \"lib/internal/http2/util.js\",\n      \"lib/internal/inspector/network.js\",\n      \"lib/internal/inspector/network_http.js\",\n      \"lib/internal/inspector/network_http2.js\",\n      \"lib/internal/inspector/network_resources.js\",\n      \"lib/internal/inspector/network_undici.js\",\n      \"lib/internal/inspector_async_hook.js\",\n      \"lib/internal/inspector_network_tracking.js\",\n      \"lib/internal/js_stream_socket.js\",\n      \"lib/internal/legacy/processbinding.js\",\n      \"lib/internal/linkedlist.js\",\n      \"lib/internal/main/check_syntax.js\",\n      \"lib/internal/main/embedding.js\",\n      \"lib/internal/main/eval_stdin.js\",\n      \"lib/internal/main/eval_string.js\",\n      \"lib/internal/main/inspect.js\",\n      \"lib/internal/main/mksnapshot.js\",\n      \"lib/internal/main/print_help.js\",\n      \"lib/internal/main/prof_process.js\",\n      \"lib/internal/main/repl.js\",\n      \"lib/internal/main/run_main_module.js\",\n      \"lib/internal/main/test_runner.js\",\n      \"lib/internal/main/watch_mode.js\",\n      \"lib/internal/main/worker_thread.js\",\n      \"lib/internal/mime.js\",\n      \"lib/internal/modules/cjs/loader.js\",\n      \"lib/internal/modules/customization_hooks.js\",\n      \"lib/internal/modules/esm/assert.js\",\n      \"lib/internal/modules/esm/create_dynamic_module.js\",\n      \"lib/internal/modules/esm/formats.js\",\n      \"lib/internal/modules/esm/get_format.js\",\n      \"lib/internal/modules/esm/hooks.js\",\n      \"lib/internal/modules/esm/initialize_import_meta.js\",\n      \"lib/internal/modules/esm/load.js\",\n      \"lib/internal/modules/esm/loader.js\",\n      \"lib/internal/modules/esm/module_job.js\",\n      \"lib/internal/modules/esm/module_map.js\",\n      \"lib/internal/modules/esm/resolve.js\",\n      \"lib/internal/modules/esm/shared_constants.js\",\n      \"lib/internal/modules/esm/translators.js\",\n      \"lib/internal/modules/esm/utils.js\",\n      \"lib/internal/modules/esm/worker.js\",\n      \"lib/internal/modules/helpers.js\",\n      \"lib/internal/modules/package_json_reader.js\",\n      \"lib/internal/modules/run_main.js\",\n      \"lib/internal/modules/typescript.js\",\n      \"lib/internal/navigator.js\",\n      \"lib/internal/net.js\",\n      \"lib/internal/options.js\",\n      \"lib/internal/per_context/domexception.js\",\n      \"lib/internal/per_context/messageport.js\",\n      \"lib/internal/per_context/primordials.js\",\n      \"lib/internal/perf/event_loop_delay.js\",\n      \"lib/internal/perf/event_loop_utilization.js\",\n      \"lib/internal/perf/nodetiming.js\",\n      \"lib/internal/perf/observe.js\",\n      \"lib/internal/perf/performance.js\",\n      \"lib/internal/perf/performance_entry.js\",\n      \"lib/internal/perf/resource_timing.js\",\n      \"lib/internal/perf/timerify.js\",\n      \"lib/internal/perf/usertiming.js\",\n      \"lib/internal/perf/utils.js\",\n      \"lib/internal/priority_queue.js\",\n      \"lib/internal/process/execution.js\",\n      \"lib/internal/process/finalization.js\",\n      \"lib/internal/process/per_thread.js\",\n      \"lib/internal/process/permission.js\",\n      \"lib/internal/process/pre_execution.js\",\n      \"lib/internal/process/promises.js\",\n      \"lib/internal/process/report.js\",\n      \"lib/internal/process/signal.js\",\n      \"lib/internal/process/task_queues.js\",\n      \"lib/internal/process/warning.js\",\n      \"lib/internal/process/worker_thread_only.js\",\n      \"lib/internal/promise_hooks.js\",\n      \"lib/internal/querystring.js\",\n      \"lib/internal/quic/quic.js\",\n      \"lib/internal/quic/state.js\",\n      \"lib/internal/quic/stats.js\",\n      \"lib/internal/quic/symbols.js\",\n      \"lib/internal/readline/callbacks.js\",\n      \"lib/internal/readline/emitKeypressEvents.js\",\n      \"lib/internal/readline/interface.js\",\n      \"lib/internal/readline/promises.js\",\n      \"lib/internal/readline/utils.js\",\n      \"lib/internal/repl.js\",\n      \"lib/internal/repl/await.js\",\n      \"lib/internal/repl/history.js\",\n      \"lib/internal/repl/utils.js\",\n      \"lib/internal/socket_list.js\",\n      \"lib/internal/socketaddress.js\",\n      \"lib/internal/source_map/prepare_stack_trace.js\",\n      \"lib/internal/source_map/source_map.js\",\n      \"lib/internal/source_map/source_map_cache.js\",\n      \"lib/internal/source_map/source_map_cache_map.js\",\n      \"lib/internal/stream_base_commons.js\",\n      \"lib/internal/streams/add-abort-signal.js\",\n      \"lib/internal/streams/compose.js\",\n      \"lib/internal/streams/destroy.js\",\n      \"lib/internal/streams/duplex.js\",\n      \"lib/internal/streams/duplexify.js\",\n      \"lib/internal/streams/duplexpair.js\",\n      \"lib/internal/streams/end-of-stream.js\",\n      \"lib/internal/streams/from.js\",\n      \"lib/internal/streams/lazy_transform.js\",\n      \"lib/internal/streams/legacy.js\",\n      \"lib/internal/streams/operators.js\",\n      \"lib/internal/streams/passthrough.js\",\n      \"lib/internal/streams/pipeline.js\",\n      \"lib/internal/streams/readable.js\",\n      \"lib/internal/streams/state.js\",\n      \"lib/internal/streams/transform.js\",\n      \"lib/internal/streams/utils.js\",\n      \"lib/internal/streams/writable.js\",\n      \"lib/internal/test/binding.js\",\n      \"lib/internal/test/transfer.js\",\n      \"lib/internal/test_runner/assert.js\",\n      \"lib/internal/test_runner/coverage.js\",\n      \"lib/internal/test_runner/harness.js\",\n      \"lib/internal/test_runner/mock/loader.js\",\n      \"lib/internal/test_runner/mock/mock.js\",\n      \"lib/internal/test_runner/mock/mock_timers.js\",\n      \"lib/internal/test_runner/reporter/dot.js\",\n      \"lib/internal/test_runner/reporter/junit.js\",\n      \"lib/internal/test_runner/reporter/lcov.js\",\n      \"lib/internal/test_runner/reporter/spec.js\",\n      \"lib/internal/test_runner/reporter/tap.js\",\n      \"lib/internal/test_runner/reporter/utils.js\",\n      \"lib/internal/test_runner/reporter/v8-serializer.js\",\n      \"lib/internal/test_runner/runner.js\",\n      \"lib/internal/test_runner/snapshot.js\",\n      \"lib/internal/test_runner/test.js\",\n      \"lib/internal/test_runner/tests_stream.js\",\n      \"lib/internal/test_runner/utils.js\",\n      \"lib/internal/timers.js\",\n      \"lib/internal/tls/common.js\",\n      \"lib/internal/tls/secure-context.js\",\n      \"lib/internal/tls/secure-pair.js\",\n      \"lib/internal/tls/wrap.js\",\n      \"lib/internal/trace_events_async_hooks.js\",\n      \"lib/internal/tty.js\",\n      \"lib/internal/url.js\",\n      \"lib/internal/util.js\",\n      \"lib/internal/util/colors.js\",\n      \"lib/internal/util/comparisons.js\",\n      \"lib/internal/util/debuglog.js\",\n      \"lib/internal/util/diff.js\",\n      \"lib/internal/util/inspect.js\",\n      \"lib/internal/util/inspector.js\",\n      \"lib/internal/util/parse_args/parse_args.js\",\n      \"lib/internal/util/parse_args/utils.js\",\n      \"lib/internal/util/trace_sigint.js\",\n      \"lib/internal/util/types.js\",\n      \"lib/internal/v8/startup_snapshot.js\",\n      \"lib/internal/v8_prof_polyfill.js\",\n      \"lib/internal/v8_prof_processor.js\",\n      \"lib/internal/validators.js\",\n      \"lib/internal/vm.js\",\n      \"lib/internal/vm/module.js\",\n      \"lib/internal/wasm_web_api.js\",\n      \"lib/internal/watch_mode/files_watcher.js\",\n      \"lib/internal/watchdog.js\",\n      \"lib/internal/webidl.js\",\n      \"lib/internal/webstorage.js\",\n      \"lib/internal/webstreams/adapters.js\",\n      \"lib/internal/webstreams/compression.js\",\n      \"lib/internal/webstreams/encoding.js\",\n      \"lib/internal/webstreams/queuingstrategies.js\",\n      \"lib/internal/webstreams/readablestream.js\",\n      \"lib/internal/webstreams/transfer.js\",\n      \"lib/internal/webstreams/transformstream.js\",\n      \"lib/internal/webstreams/util.js\",\n      \"lib/internal/webstreams/writablestream.js\",\n      \"lib/internal/worker.js\",\n      \"lib/internal/worker/clone_dom_exception.js\",\n      \"lib/internal/worker/io.js\",\n      \"lib/internal/worker/js_transferable.js\",\n      \"lib/internal/worker/messaging.js\",\n      \"lib/module.js\",\n      \"lib/net.js\",\n      \"lib/os.js\",\n      \"lib/path.js\",\n      \"lib/path/posix.js\",\n      \"lib/path/win32.js\",\n      \"lib/perf_hooks.js\",\n      \"lib/process.js\",\n      \"lib/punycode.js\",\n      \"lib/querystring.js\",\n      \"lib/readline.js\",\n      \"lib/readline/promises.js\",\n      \"lib/repl.js\",\n      \"lib/sea.js\",\n      \"lib/sqlite.js\",\n      \"lib/stream.js\",\n      \"lib/stream/consumers.js\",\n      \"lib/stream/promises.js\",\n      \"lib/stream/web.js\",\n      \"lib/string_decoder.js\",\n      \"lib/sys.js\",\n      \"lib/test.js\",\n      \"lib/test/reporters.js\",\n      \"lib/timers.js\",\n      \"lib/timers/promises.js\",\n      \"lib/tls.js\",\n      \"lib/trace_events.js\",\n      \"lib/tty.js\",\n      \"lib/url.js\",\n      \"lib/util.js\",\n      \"lib/util/types.js\",\n      \"lib/v8.js\",\n      \"lib/vm.js\",\n      \"lib/wasi.js\",\n      \"lib/worker_threads.js\",\n      \"lib/zlib.js\"\n    ],\n    \"node_cctest_sources\": [\n      \"src/node_snapshot_stub.cc\",\n      \"test/cctest/inspector/test_network_requests_buffer.cc\",\n      \"test/cctest/inspector/test_node_protocol.cc\",\n      \"test/cctest/node_test_fixture.cc\",\n      \"test/cctest/test_aliased_buffer.cc\",\n      \"test/cctest/test_base64.cc\",\n      \"test/cctest/test_base_object_ptr.cc\",\n      \"test/cctest/test_cppgc.cc\",\n      \"test/cctest/test_crypto_clienthello.cc\",\n      \"test/cctest/test_dataqueue.cc\",\n      \"test/cctest/test_environment.cc\",\n      \"test/cctest/test_inspector_socket.cc\",\n      \"test/cctest/test_inspector_socket_server.cc\",\n      \"test/cctest/test_json_utils.cc\",\n      \"test/cctest/test_linked_binding.cc\",\n      \"test/cctest/test_node_api.cc\",\n      \"test/cctest/test_node_crypto.cc\",\n      \"test/cctest/test_node_crypto_env.cc\",\n      \"test/cctest/test_node_postmortem_metadata.cc\",\n      \"test/cctest/test_node_task_runner.cc\",\n      \"test/cctest/test_path.cc\",\n      \"test/cctest/test_per_process.cc\",\n      \"test/cctest/test_platform.cc\",\n      \"test/cctest/test_quic_cid.cc\",\n      \"test/cctest/test_quic_error.cc\",\n      \"test/cctest/test_quic_tokens.cc\",\n      \"test/cctest/test_report.cc\",\n      \"test/cctest/test_sockaddr.cc\",\n      \"test/cctest/test_traced_value.cc\",\n      \"test/cctest/test_util.cc\",\n      \"test/cctest/node_test_fixture.h\"\n    ],\n    \"napi_build_version\": \"10\",\n    \"node_shared_zlib\": false,\n    \"node_shared_http_parser\": false,\n    \"node_shared_libuv\": false,\n    \"node_shared_ada\": false,\n    \"node_shared_simdjson\": false,\n    \"node_shared_simdutf\": false,\n    \"node_shared_brotli\": false,\n    \"node_shared_cares\": false,\n    \"node_shared_nghttp2\": false,\n    \"node_shared_nghttp3\": false,\n    \"node_shared_ngtcp2\": false,\n    \"node_use_sqlite\": true,\n    \"node_shared_sqlite\": false,\n    \"node_shared_uvwasi\": false,\n    \"node_shared_zstd\": false,\n    \"v8_enable_webassembly\": 1,\n    \"v8_enable_javascript_promise_hooks\": 1,\n    \"v8_enable_lite_mode\": 0,\n    \"v8_enable_gdbjit\": 0,\n    \"v8_optimized_debug\": 1,\n    \"dcheck_always_on\": 0,\n    \"v8_enable_object_print\": 1,\n    \"v8_random_seed\": 0,\n    \"v8_promise_internal_field_count\": 1,\n    \"v8_use_siphash\": 1,\n    \"v8_enable_maglev\": 0,\n    \"v8_enable_pointer_compression\": 0,\n    \"v8_enable_sandbox\": 0,\n    \"v8_enable_pointer_compression_shared_cage\": 0,\n    \"v8_enable_external_code_space\": 0,\n    \"v8_enable_31bit_smis_on_64bit_arch\": 0,\n    \"v8_enable_shared_ro_heap\": 1,\n    \"v8_enable_extensible_ro_snapshot\": 0,\n    \"v8_trace_maps\": 0,\n    \"node_use_v8_platform\": true,\n    \"node_use_bundled_v8\": true,\n    \"force_dynamic_crt\": 0,\n    \"node_enable_d8\": false,\n    \"node_enable_v8windbg\": false,\n    \"v8_enable_hugepage\": 0,\n    \"v8_enable_short_builtin_calls\": 1,\n    \"v8_enable_wasm_simd256_revec\": 1,\n    \"node_use_openssl\": true,\n    \"node_shared_openssl\": false,\n    \"openssl_is_fips\": false,\n    \"node_fipsinstall\": false,\n    \"node_without_node_options\": false,\n    \"openssl_quic\": false,\n    \"icu_small\": false,\n    \"v8_enable_i18n_support\": 1,\n    \"icu_gyp_path\": \"tools/icu/icu-generic.gyp\",\n    \"icu_path\": \"deps/icu-small\",\n    \"icu_ver_major\": \"78\",\n    \"icu_endianness\": \"l\",\n    \"icu_data_in\": \"../../deps/icu-tmp/icudt78l.dat\",\n    \"v8_enable_inspector\": 1,\n    \"node_section_ordering_info\": \"\",\n    \"node_builtin_shareable_builtins\": [\n      \"deps/cjs-module-lexer/lexer.js\",\n      \"deps/cjs-module-lexer/dist/lexer.js\",\n      \"deps/undici/undici.js\",\n      \"deps/amaro/dist/index.js\"\n    ],\n    \"ossfuzz\": false\n  },\n  \"target_defaults\": {\n    \"include_dirs\": [],\n    \"libraries\": [],\n    \"defines\": [\n      \"NODE_OPENSSL_CONF_NAME=nodejs_conf\",\n      \"ICU_NO_USER_DATA_OVERRIDE\"\n    ],\n    \"cflags\": [],\n    \"default_configuration\": \"Release\",\n    \"configurations\": {\n      \"Release\": {\n        \"variables\": {},\n        \"v8_enable_v8_checks\": 1\n      },\n      \"Debug\": {\n        \"variables\": {},\n        \"v8_enable_v8_checks\": 0\n      }\n    }\n  }\n}\n"
+   "config": "{\n  \"variables\": {\n    \"use_ccache_win\": 0,\n    \"clang\": 0,\n    \"llvm_version\": \"0.0\",\n    \"gas_version\": \"2.45\",\n    \"node_enable_experimentals\": false,\n    \"node_prefix\": \"/\",\n    \"node_install_npm\": true,\n    \"node_install_corepack\": true,\n    \"control_flow_guard\": false,\n    \"node_use_amaro\": true,\n    \"debug_node\": false,\n    \"debug_symbols\": false,\n    \"error_on_warn\": false,\n    \"suppress_all_error_on_warn\": false,\n    \"use_prefix_to_find_headers\": false,\n    \"host_arch\": \"x64\",\n    \"target_arch\": \"x64\",\n    \"node_byteorder\": \"little\",\n    \"want_separate_host_toolset\": 0,\n    \"node_use_node_snapshot\": true,\n    \"node_use_node_code_cache\": true,\n    \"node_write_snapshot_as_array_literals\": false,\n    \"node_enable_v8_vtunejit\": false,\n    \"enable_pgo_generate\": false,\n    \"enable_pgo_use\": false,\n    \"enable_lto\": false,\n    \"enable_thin_lto\": false,\n    \"single_executable_application\": true,\n    \"node_with_ltcg\": false,\n    \"node_tag\": \"\",\n    \"node_release_urlbase\": \"https://nodejs.org/download/release/\",\n    \"node_debug_lib\": false,\n    \"debug_nghttp2\": false,\n    \"node_no_browser_globals\": false,\n    \"node_shared\": false,\n    \"libdir\": \"lib\",\n    \"node_module_version\": 137,\n    \"shlib_suffix\": \"so.137\",\n    \"asan\": 0,\n    \"ubsan\": 0,\n    \"coverage\": false,\n    \"node_target_type\": \"executable\",\n    \"node_library_files\": [\n      \"lib/_http_agent.js\",\n      \"lib/_http_client.js\",\n      \"lib/_http_common.js\",\n      \"lib/_http_incoming.js\",\n      \"lib/_http_outgoing.js\",\n      \"lib/_http_server.js\",\n      \"lib/_stream_duplex.js\",\n      \"lib/_stream_passthrough.js\",\n      \"lib/_stream_readable.js\",\n      \"lib/_stream_transform.js\",\n      \"lib/_stream_wrap.js\",\n      \"lib/_stream_writable.js\",\n      \"lib/_tls_common.js\",\n      \"lib/_tls_wrap.js\",\n      \"lib/assert.js\",\n      \"lib/assert/strict.js\",\n      \"lib/async_hooks.js\",\n      \"lib/buffer.js\",\n      \"lib/child_process.js\",\n      \"lib/cluster.js\",\n      \"lib/console.js\",\n      \"lib/constants.js\",\n      \"lib/crypto.js\",\n      \"lib/dgram.js\",\n      \"lib/diagnostics_channel.js\",\n      \"lib/dns.js\",\n      \"lib/dns/promises.js\",\n      \"lib/domain.js\",\n      \"lib/events.js\",\n      \"lib/fs.js\",\n      \"lib/fs/promises.js\",\n      \"lib/http.js\",\n      \"lib/http2.js\",\n      \"lib/https.js\",\n      \"lib/inspector.js\",\n      \"lib/inspector/promises.js\",\n      \"lib/internal/abort_controller.js\",\n      \"lib/internal/assert.js\",\n      \"lib/internal/assert/assertion_error.js\",\n      \"lib/internal/assert/calltracker.js\",\n      \"lib/internal/assert/myers_diff.js\",\n      \"lib/internal/assert/utils.js\",\n      \"lib/internal/async_context_frame.js\",\n      \"lib/internal/async_hooks.js\",\n      \"lib/internal/async_local_storage/async_context_frame.js\",\n      \"lib/internal/async_local_storage/async_hooks.js\",\n      \"lib/internal/async_local_storage/run_scope.js\",\n      \"lib/internal/blob.js\",\n      \"lib/internal/blocklist.js\",\n      \"lib/internal/bootstrap/node.js\",\n      \"lib/internal/bootstrap/realm.js\",\n      \"lib/internal/bootstrap/shadow_realm.js\",\n      \"lib/internal/bootstrap/switches/does_not_own_process_state.js\",\n      \"lib/internal/bootstrap/switches/does_own_process_state.js\",\n      \"lib/internal/bootstrap/switches/is_main_thread.js\",\n      \"lib/internal/bootstrap/switches/is_not_main_thread.js\",\n      \"lib/internal/bootstrap/web/exposed-wildcard.js\",\n      \"lib/internal/bootstrap/web/exposed-window-or-worker.js\",\n      \"lib/internal/buffer.js\",\n      \"lib/internal/child_process.js\",\n      \"lib/internal/child_process/serialization.js\",\n      \"lib/internal/cli_table.js\",\n      \"lib/internal/cluster/child.js\",\n      \"lib/internal/cluster/primary.js\",\n      \"lib/internal/cluster/round_robin_handle.js\",\n      \"lib/internal/cluster/shared_handle.js\",\n      \"lib/internal/cluster/utils.js\",\n      \"lib/internal/cluster/worker.js\",\n      \"lib/internal/console/constructor.js\",\n      \"lib/internal/console/global.js\",\n      \"lib/internal/constants.js\",\n      \"lib/internal/crypto/aes.js\",\n      \"lib/internal/crypto/argon2.js\",\n      \"lib/internal/crypto/certificate.js\",\n      \"lib/internal/crypto/cfrg.js\",\n      \"lib/internal/crypto/chacha20_poly1305.js\",\n      \"lib/internal/crypto/cipher.js\",\n      \"lib/internal/crypto/diffiehellman.js\",\n      \"lib/internal/crypto/ec.js\",\n      \"lib/internal/crypto/hash.js\",\n      \"lib/internal/crypto/hashnames.js\",\n      \"lib/internal/crypto/hkdf.js\",\n      \"lib/internal/crypto/kem.js\",\n      \"lib/internal/crypto/kem_hybrids.js\",\n      \"lib/internal/crypto/keygen.js\",\n      \"lib/internal/crypto/keys.js\",\n      \"lib/internal/crypto/mac.js\",\n      \"lib/internal/crypto/ml_dsa.js\",\n      \"lib/internal/crypto/ml_kem.js\",\n      \"lib/internal/crypto/pbkdf2.js\",\n      \"lib/internal/crypto/provider_mac.js\",\n      \"lib/internal/crypto/random.js\",\n      \"lib/internal/crypto/rsa.js\",\n      \"lib/internal/crypto/scrypt.js\",\n      \"lib/internal/crypto/sig.js\",\n      \"lib/internal/crypto/util.js\",\n      \"lib/internal/crypto/webcrypto.js\",\n      \"lib/internal/crypto/webcrypto_util.js\",\n      \"lib/internal/crypto/webidl.js\",\n      \"lib/internal/crypto/x509.js\",\n      \"lib/internal/data_url.js\",\n      \"lib/internal/debugger/inspect.js\",\n      \"lib/internal/debugger/inspect_client.js\",\n      \"lib/internal/debugger/inspect_helpers.js\",\n      \"lib/internal/debugger/inspect_probe.js\",\n      \"lib/internal/debugger/inspect_repl.js\",\n      \"lib/internal/dgram.js\",\n      \"lib/internal/dns/callback_resolver.js\",\n      \"lib/internal/dns/promises.js\",\n      \"lib/internal/dns/utils.js\",\n      \"lib/internal/encoding.js\",\n      \"lib/internal/encoding/single-byte.js\",\n      \"lib/internal/encoding/util.js\",\n      \"lib/internal/error_serdes.js\",\n      \"lib/internal/errors.js\",\n      \"lib/internal/errors/error_source.js\",\n      \"lib/internal/event_target.js\",\n      \"lib/internal/events/abort_listener.js\",\n      \"lib/internal/events/symbols.js\",\n      \"lib/internal/file.js\",\n      \"lib/internal/fixed_queue.js\",\n      \"lib/internal/freelist.js\",\n      \"lib/internal/freeze_intrinsics.js\",\n      \"lib/internal/fs/cp/cp-sync.js\",\n      \"lib/internal/fs/cp/cp.js\",\n      \"lib/internal/fs/dir.js\",\n      \"lib/internal/fs/glob.js\",\n      \"lib/internal/fs/promises.js\",\n      \"lib/internal/fs/read/context.js\",\n      \"lib/internal/fs/recursive_watch.js\",\n      \"lib/internal/fs/rimraf.js\",\n      \"lib/internal/fs/streams.js\",\n      \"lib/internal/fs/sync_write_stream.js\",\n      \"lib/internal/fs/utils.js\",\n      \"lib/internal/fs/watchers.js\",\n      \"lib/internal/heap_utils.js\",\n      \"lib/internal/histogram.js\",\n      \"lib/internal/http.js\",\n      \"lib/internal/http2/compat.js\",\n      \"lib/internal/http2/core.js\",\n      \"lib/internal/http2/util.js\",\n      \"lib/internal/inspector/network.js\",\n      \"lib/internal/inspector/network_http.js\",\n      \"lib/internal/inspector/network_http2.js\",\n      \"lib/internal/inspector/network_resources.js\",\n      \"lib/internal/inspector/network_undici.js\",\n      \"lib/internal/inspector/webstorage.js\",\n      \"lib/internal/inspector_async_hook.js\",\n      \"lib/internal/inspector_network_tracking.js\",\n      \"lib/internal/js_stream_socket.js\",\n      \"lib/internal/legacy/processbinding.js\",\n      \"lib/internal/linkedlist.js\",\n      \"lib/internal/locks.js\",\n      \"lib/internal/main/check_syntax.js\",\n      \"lib/internal/main/embedding.js\",\n      \"lib/internal/main/eval_stdin.js\",\n      \"lib/internal/main/eval_string.js\",\n      \"lib/internal/main/inspect.js\",\n      \"lib/internal/main/mksnapshot.js\",\n      \"lib/internal/main/print_help.js\",\n      \"lib/internal/main/prof_process.js\",\n      \"lib/internal/main/repl.js\",\n      \"lib/internal/main/run_main_module.js\",\n      \"lib/internal/main/test_runner.js\",\n      \"lib/internal/main/watch_mode.js\",\n      \"lib/internal/main/worker_thread.js\",\n      \"lib/internal/mime.js\",\n      \"lib/internal/modules/cjs/loader.js\",\n      \"lib/internal/modules/customization_hooks.js\",\n      \"lib/internal/modules/esm/assert.js\",\n      \"lib/internal/modules/esm/create_dynamic_module.js\",\n      \"lib/internal/modules/esm/get_format.js\",\n      \"lib/internal/modules/esm/hooks.js\",\n      \"lib/internal/modules/esm/initialize_import_meta.js\",\n      \"lib/internal/modules/esm/load.js\",\n      \"lib/internal/modules/esm/loader.js\",\n      \"lib/internal/modules/esm/module_job.js\",\n      \"lib/internal/modules/esm/module_map.js\",\n      \"lib/internal/modules/esm/resolve.js\",\n      \"lib/internal/modules/esm/shared_constants.js\",\n      \"lib/internal/modules/esm/translators.js\",\n      \"lib/internal/modules/esm/utils.js\",\n      \"lib/internal/modules/esm/worker.js\",\n      \"lib/internal/modules/helpers.js\",\n      \"lib/internal/modules/package_json_reader.js\",\n      \"lib/internal/modules/package_map.js\",\n      \"lib/internal/modules/run_main.js\",\n      \"lib/internal/modules/typescript.js\",\n      \"lib/internal/navigator.js\",\n      \"lib/internal/net.js\",\n      \"lib/internal/options.js\",\n      \"lib/internal/per_context/domexception.js\",\n      \"lib/internal/per_context/messageport.js\",\n      \"lib/internal/per_context/primordials.js\",\n      \"lib/internal/perf/event_loop_delay.js\",\n      \"lib/internal/perf/event_loop_utilization.js\",\n      \"lib/internal/perf/nodetiming.js\",\n      \"lib/internal/perf/observe.js\",\n      \"lib/internal/perf/performance.js\",\n      \"lib/internal/perf/performance_entry.js\",\n      \"lib/internal/perf/resource_timing.js\",\n      \"lib/internal/perf/timerify.js\",\n      \"lib/internal/perf/usertiming.js\",\n      \"lib/internal/perf/utils.js\",\n      \"lib/internal/priority_queue.js\",\n      \"lib/internal/process/execution.js\",\n      \"lib/internal/process/finalization.js\",\n      \"lib/internal/process/per_thread.js\",\n      \"lib/internal/process/permission.js\",\n      \"lib/internal/process/pre_execution.js\",\n      \"lib/internal/process/promises.js\",\n      \"lib/internal/process/report.js\",\n      \"lib/internal/process/signal.js\",\n      \"lib/internal/process/task_queues.js\",\n      \"lib/internal/process/warning.js\",\n      \"lib/internal/process/worker_thread_only.js\",\n      \"lib/internal/promise_hooks.js\",\n      \"lib/internal/querystring.js\",\n      \"lib/internal/quic/diagnostics.js\",\n      \"lib/internal/quic/quic.js\",\n      \"lib/internal/quic/state.js\",\n      \"lib/internal/quic/stats.js\",\n      \"lib/internal/quic/symbols.js\",\n      \"lib/internal/readline/callbacks.js\",\n      \"lib/internal/readline/emitKeypressEvents.js\",\n      \"lib/internal/readline/interface.js\",\n      \"lib/internal/readline/promises.js\",\n      \"lib/internal/readline/utils.js\",\n      \"lib/internal/repl.js\",\n      \"lib/internal/repl/await.js\",\n      \"lib/internal/repl/completion.js\",\n      \"lib/internal/repl/history.js\",\n      \"lib/internal/repl/utils.js\",\n      \"lib/internal/socket_list.js\",\n      \"lib/internal/socketaddress.js\",\n      \"lib/internal/source_map/prepare_stack_trace.js\",\n      \"lib/internal/source_map/source_map.js\",\n      \"lib/internal/source_map/source_map_cache.js\",\n      \"lib/internal/source_map/source_map_cache_map.js\",\n      \"lib/internal/stream_base_commons.js\",\n      \"lib/internal/streams/add-abort-signal.js\",\n      \"lib/internal/streams/compose.js\",\n      \"lib/internal/streams/destroy.js\",\n      \"lib/internal/streams/duplex.js\",\n      \"lib/internal/streams/duplexify.js\",\n      \"lib/internal/streams/duplexpair.js\",\n      \"lib/internal/streams/end-of-stream.js\",\n      \"lib/internal/streams/fast-utf8-stream.js\",\n      \"lib/internal/streams/from.js\",\n      \"lib/internal/streams/iter/broadcast.js\",\n      \"lib/internal/streams/iter/classic.js\",\n      \"lib/internal/streams/iter/consumers.js\",\n      \"lib/internal/streams/iter/duplex.js\",\n      \"lib/internal/streams/iter/from.js\",\n      \"lib/internal/streams/iter/pull.js\",\n      \"lib/internal/streams/iter/push.js\",\n      \"lib/internal/streams/iter/ringbuffer.js\",\n      \"lib/internal/streams/iter/share.js\",\n      \"lib/internal/streams/iter/transform.js\",\n      \"lib/internal/streams/iter/types.js\",\n      \"lib/internal/streams/iter/utils.js\",\n      \"lib/internal/streams/lazy_transform.js\",\n      \"lib/internal/streams/legacy.js\",\n      \"lib/internal/streams/operators.js\",\n      \"lib/internal/streams/passthrough.js\",\n      \"lib/internal/streams/pipeline.js\",\n      \"lib/internal/streams/readable.js\",\n      \"lib/internal/streams/state.js\",\n      \"lib/internal/streams/transform.js\",\n      \"lib/internal/streams/utils.js\",\n      \"lib/internal/streams/writable.js\",\n      \"lib/internal/test/binding.js\",\n      \"lib/internal/test/transfer.js\",\n      \"lib/internal/test_runner/assert.js\",\n      \"lib/internal/test_runner/coverage.js\",\n      \"lib/internal/test_runner/harness.js\",\n      \"lib/internal/test_runner/mock/loader.js\",\n      \"lib/internal/test_runner/mock/mock.js\",\n      \"lib/internal/test_runner/mock/mock_timers.js\",\n      \"lib/internal/test_runner/reporter/dot.js\",\n      \"lib/internal/test_runner/reporter/junit.js\",\n      \"lib/internal/test_runner/reporter/lcov.js\",\n      \"lib/internal/test_runner/reporter/rerun.js\",\n      \"lib/internal/test_runner/reporter/spec.js\",\n      \"lib/internal/test_runner/reporter/tap.js\",\n      \"lib/internal/test_runner/reporter/utils.js\",\n      \"lib/internal/test_runner/reporter/v8-serializer.js\",\n      \"lib/internal/test_runner/runner.js\",\n      \"lib/internal/test_runner/snapshot.js\",\n      \"lib/internal/test_runner/tag_filter.js\",\n      \"lib/internal/test_runner/test.js\",\n      \"lib/internal/test_runner/tests_stream.js\",\n      \"lib/internal/test_runner/utils.js\",\n      \"lib/internal/timers.js\",\n      \"lib/internal/tls/common.js\",\n      \"lib/internal/tls/secure-context.js\",\n      \"lib/internal/tls/wrap.js\",\n      \"lib/internal/trace_events_async_hooks.js\",\n      \"lib/internal/tty.js\",\n      \"lib/internal/url.js\",\n      \"lib/internal/util.js\",\n      \"lib/internal/util/colors.js\",\n      \"lib/internal/util/comparisons.js\",\n      \"lib/internal/util/debounce.js\",\n      \"lib/internal/util/debuglog.js\",\n      \"lib/internal/util/diff.js\",\n      \"lib/internal/util/inspect.js\",\n      \"lib/internal/util/inspector.js\",\n      \"lib/internal/util/parse_args/parse_args.js\",\n      \"lib/internal/util/parse_args/utils.js\",\n      \"lib/internal/util/throttle.js\",\n      \"lib/internal/util/trace_sigint.js\",\n      \"lib/internal/util/types.js\",\n      \"lib/internal/v8/startup_snapshot.js\",\n      \"lib/internal/v8_prof_polyfill.js\",\n      \"lib/internal/validators.js\",\n      \"lib/internal/vm.js\",\n      \"lib/internal/vm/module.js\",\n      \"lib/internal/wasm_web_api.js\",\n      \"lib/internal/watch_mode/files_watcher.js\",\n      \"lib/internal/watchdog.js\",\n      \"lib/internal/webidl.js\",\n      \"lib/internal/webstorage.js\",\n      \"lib/internal/webstreams/adapters.js\",\n      \"lib/internal/webstreams/compression.js\",\n      \"lib/internal/webstreams/encoding.js\",\n      \"lib/internal/webstreams/queuingstrategies.js\",\n      \"lib/internal/webstreams/readablestream.js\",\n      \"lib/internal/webstreams/transfer.js\",\n      \"lib/internal/webstreams/transformstream.js\",\n      \"lib/internal/webstreams/util.js\",\n      \"lib/internal/webstreams/writablestream.js\",\n      \"lib/internal/worker.js\",\n      \"lib/internal/worker/clone_dom_exception.js\",\n      \"lib/internal/worker/io.js\",\n      \"lib/internal/worker/js_transferable.js\",\n      \"lib/internal/worker/messaging.js\",\n      \"lib/module.js\",\n      \"lib/net.js\",\n      \"lib/os.js\",\n      \"lib/path.js\",\n      \"lib/path/posix.js\",\n      \"lib/path/win32.js\",\n      \"lib/perf_hooks.js\",\n      \"lib/process.js\",\n      \"lib/punycode.js\",\n      \"lib/querystring.js\",\n      \"lib/quic.js\",\n      \"lib/readline.js\",\n      \"lib/readline/promises.js\",\n      \"lib/repl.js\",\n      \"lib/sea.js\",\n      \"lib/sqlite.js\",\n      \"lib/stream.js\",\n      \"lib/stream/consumers.js\",\n      \"lib/stream/iter.js\",\n      \"lib/stream/promises.js\",\n      \"lib/stream/web.js\",\n      \"lib/string_decoder.js\",\n      \"lib/sys.js\",\n      \"lib/test.js\",\n      \"lib/test/reporters.js\",\n      \"lib/timers.js\",\n      \"lib/timers/promises.js\",\n      \"lib/tls.js\",\n      \"lib/trace_events.js\",\n      \"lib/tty.js\",\n      \"lib/url.js\",\n      \"lib/util.js\",\n      \"lib/util/types.js\",\n      \"lib/v8.js\",\n      \"lib/vm.js\",\n      \"lib/wasi.js\",\n      \"lib/worker_threads.js\",\n      \"lib/zlib.js\",\n      \"lib/zlib/iter.js\"\n    ],\n    \"node_cctest_sources\": [\n      \"test/cctest/inspector/test_network_requests_buffer.cc\",\n      \"test/cctest/inspector/test_node_protocol.cc\",\n      \"test/cctest/node_test_fixture.cc\",\n      \"test/cctest/test_aliased_buffer.cc\",\n      \"test/cctest/test_base64.cc\",\n      \"test/cctest/test_base_object_ptr.cc\",\n      \"test/cctest/test_cppgc.cc\",\n      \"test/cctest/test_dataqueue.cc\",\n      \"test/cctest/test_diagnostics_channel.cc\",\n      \"test/cctest/test_environment.cc\",\n      \"test/cctest/test_inspector_socket.cc\",\n      \"test/cctest/test_inspector_socket_server.cc\",\n      \"test/cctest/test_json_utils.cc\",\n      \"test/cctest/test_linked_binding.cc\",\n      \"test/cctest/test_lru_cache.cc\",\n      \"test/cctest/test_node_api.cc\",\n      \"test/cctest/test_node_crypto.cc\",\n      \"test/cctest/test_node_crypto_env.cc\",\n      \"test/cctest/test_node_ipc_serdes.cc\",\n      \"test/cctest/test_node_postmortem_metadata.cc\",\n      \"test/cctest/test_node_task_runner.cc\",\n      \"test/cctest/test_path.cc\",\n      \"test/cctest/test_per_process.cc\",\n      \"test/cctest/test_platform.cc\",\n      \"test/cctest/test_quic_arena.cc\",\n      \"test/cctest/test_quic_cid.cc\",\n      \"test/cctest/test_quic_error.cc\",\n      \"test/cctest/test_quic_preferredaddress.cc\",\n      \"test/cctest/test_quic_tokenbucket.cc\",\n      \"test/cctest/test_quic_tokens.cc\",\n      \"test/cctest/test_report.cc\",\n      \"test/cctest/test_sockaddr.cc\",\n      \"test/cctest/test_string_bytes.cc\",\n      \"test/cctest/test_traced_value.cc\",\n      \"test/cctest/test_util.cc\",\n      \"test/cctest/node_test_fixture.h\"\n    ],\n    \"napi_build_version\": \"10\",\n    \"node_shared_zlib\": false,\n    \"node_shared_http_parser\": false,\n    \"node_shared_libuv\": false,\n    \"node_shared_ada\": false,\n    \"node_shared_simdjson\": false,\n    \"node_shared_simdutf\": false,\n    \"node_shared_brotli\": false,\n    \"node_shared_cares\": false,\n    \"node_shared_gtest_libraries\": [],\n    \"node_shared_gtest\": false,\n    \"node_shared_hdr_histogram\": false,\n    \"node_shared_merve\": false,\n    \"node_shared_nbytes\": false,\n    \"node_shared_nghttp2\": false,\n    \"node_shared_nghttp3\": false,\n    \"node_shared_ngtcp2\": false,\n    \"node_use_sqlite\": true,\n    \"node_shared_sqlite\": false,\n    \"node_shared_uvwasi\": false,\n    \"node_shared_zstd\": false,\n    \"v8_enable_webassembly\": 1,\n    \"v8_enable_javascript_promise_hooks\": 1,\n    \"v8_enable_lite_mode\": 0,\n    \"v8_enable_gdbjit\": 1,\n    \"v8_optimized_debug\": 1,\n    \"dcheck_always_on\": 0,\n    \"v8_enable_object_print\": 1,\n    \"v8_random_seed\": 0,\n    \"v8_promise_internal_field_count\": 1,\n    \"v8_use_siphash\": 1,\n    \"v8_enable_maglev\": 1,\n    \"v8_enable_pointer_compression\": 0,\n    \"v8_enable_sandbox\": 0,\n    \"v8_enable_pointer_compression_shared_cage\": 0,\n    \"v8_enable_external_code_space\": 0,\n    \"v8_enable_31bit_smis_on_64bit_arch\": 0,\n    \"v8_enable_extensible_ro_snapshot\": 0,\n    \"v8_trace_maps\": 0,\n    \"node_use_v8_platform\": true,\n    \"node_use_bundled_v8\": true,\n    \"force_dynamic_crt\": 0,\n    \"node_enable_d8\": false,\n    \"node_enable_v8windbg\": false,\n    \"v8_enable_hugepage\": 0,\n    \"v8_enable_short_builtin_calls\": 1,\n    \"v8_enable_wasm_simd256_revec\": 1,\n    \"node_use_openssl\": true,\n    \"node_shared_openssl\": false,\n    \"openssl_is_fips\": false,\n    \"node_fipsinstall\": false,\n    \"node_without_node_options\": false,\n    \"openssl_version\": 810549423,\n    \"openssl_is_boringssl\": false,\n    \"node_use_quic\": false,\n    \"icu_small\": false,\n    \"v8_enable_i18n_support\": 1,\n    \"icu_gyp_path\": \"tools/icu/icu-generic.gyp\",\n    \"icu_path\": \"deps/icu-small\",\n    \"icu_ver_major\": \"78\",\n    \"icu_endianness\": \"l\",\n    \"icu_data_in\": \"../../deps/icu-tmp/icudt78l.dat\",\n    \"v8_enable_inspector\": 1,\n    \"node_section_ordering_info\": \"\",\n    \"node_builtin_shareable_builtins\": [\n      \"deps/undici/undici.js\",\n      \"deps/amaro/dist/index.js\"\n    ],\n    \"ossfuzz\": false\n  },\n  \"target_defaults\": {\n    \"include_dirs\": [],\n    \"libraries\": [],\n    \"defines\": [\n      \"NODE_OPENSSL_CONF_NAME=nodejs_conf\",\n      \"ICU_NO_USER_DATA_OVERRIDE\"\n    ],\n    \"cflags\": [],\n    \"default_configuration\": \"Release\",\n    \"configurations\": {\n      \"Release\": {\n        \"variables\": {},\n        \"v8_enable_v8_checks\": 0\n      },\n      \"Debug\": {\n        \"variables\": {},\n        \"v8_enable_v8_checks\": 1\n      }\n    }\n  }\n}\n"
   },
   "fns": [
    "getCacheUsage",
    "compileFunction",
    "hasCachedBuiltins",
-   "setInternalLoaders"
+   "setInternalLoaders",
+   "importBuiltinSourceTextModule"
   ],
   "other": {
    "builtinCategories": {
@@ -229,6 +234,13 @@
   ],
   "other": {}
  },
+ "cjs_lexer": {
+  "data": {},
+  "fns": [
+   "parse"
+  ],
+  "other": {}
+ },
  "config": {
   "data": {
    "isDebugBuild": false,
@@ -255,8 +267,7 @@
      "RTLD_LAZY": 1,
      "RTLD_NOW": 2,
      "RTLD_GLOBAL": 256,
-     "RTLD_LOCAL": 0,
-     "RTLD_DEEPBIND": 8
+     "RTLD_LOCAL": 0
     },
     "errno": {
      "E2BIG": 7,
@@ -372,7 +383,8 @@
      "SIGIO": 29,
      "SIGPOLL": 29,
      "SIGPWR": 30,
-     "SIGSYS": 31
+     "SIGSYS": 31,
+     "SIGUNUSED": 31
     },
     "priority": {
      "PRIORITY_LOW": 19,
@@ -408,6 +420,10 @@
     "O_CREAT": 64,
     "O_EXCL": 128,
     "UV_FS_O_FILEMAP": 0,
+    "UV_FS_O_TEMPORARY": 0,
+    "UV_FS_O_SHORT_LIVED": 0,
+    "UV_FS_O_SEQUENTIAL": 0,
+    "UV_FS_O_RANDOM": 0,
     "O_NOCTTY": 256,
     "O_TRUNC": 512,
     "O_APPEND": 1024,
@@ -442,7 +458,7 @@
     "COPYFILE_FICLONE_FORCE": 4
    },
    "crypto": {
-    "OPENSSL_VERSION_NUMBER": 810549392,
+    "OPENSSL_VERSION_NUMBER": 810549408,
     "SSL_OP_ALL": 2147485776,
     "SSL_OP_ALLOW_NO_DHE_KEX": 1024,
     "SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION": 262144,
@@ -482,6 +498,7 @@
     "DH_UNABLE_TO_CHECK_GENERATOR": 4,
     "DH_NOT_SUITABLE_GENERATOR": 8,
     "RSA_PKCS1_PADDING": 1,
+    "RSA_SSLV23_PADDING": 2,
     "RSA_NO_PADDING": 3,
     "RSA_PKCS1_OAEP_PADDING": 4,
     "RSA_X931_PADDING": 5,
@@ -523,7 +540,7 @@
     "Z_RLE": 3,
     "Z_FIXED": 4,
     "Z_DEFAULT_STRATEGY": 0,
-    "ZLIB_VERNUM": 4880,
+    "ZLIB_VERNUM": 5120,
     "DEFLATE": 1,
     "INFLATE": 2,
     "GZIP": 3,
@@ -600,6 +617,7 @@
     "BROTLI_DECODER_ERROR_FORMAT_PADDING_2": -15,
     "BROTLI_DECODER_ERROR_FORMAT_DISTANCE": -16,
     "BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH": -17,
+    "BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY": -18,
     "BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET": -19,
     "BROTLI_DECODER_ERROR_INVALID_ARGUMENTS": -20,
     "BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES": -21,
@@ -770,6 +788,9 @@
    "kKeyVariantAES_KW_128": 9,
    "kKeyVariantAES_KW_192": 10,
    "kKeyVariantAES_KW_256": 11,
+   "kKeyVariantAES_OCB_128": 12,
+   "kKeyVariantAES_OCB_192": 13,
+   "kKeyVariantAES_OCB_256": 14,
    "kWebCryptoCipherEncrypt": 0,
    "kWebCryptoCipherDecrypt": 1,
    "OPENSSL_EC_NAMED_CURVE": 1,
@@ -778,10 +799,6 @@
    "kWebCryptoKeyFormatPKCS8": 1,
    "kWebCryptoKeyFormatSPKI": 2,
    "kWebCryptoKeyFormatJWK": 3,
-   "EVP_PKEY_ED25519": 1087,
-   "EVP_PKEY_ED448": 1088,
-   "EVP_PKEY_X25519": 1034,
-   "EVP_PKEY_X448": 1035,
    "kKeyEncodingPKCS1": 0,
    "kKeyEncodingPKCS8": 1,
    "kKeyEncodingSPKI": 2,
@@ -789,6 +806,10 @@
    "kKeyFormatDER": 0,
    "kKeyFormatPEM": 1,
    "kKeyFormatJWK": 2,
+   "kKeyFormatRawPublic": 3,
+   "kKeyFormatRawPrivate": 4,
+   "kKeyFormatRawSeed": 5,
+   "kKeyFormatStore": 6,
    "kKeyTypeSecret": 0,
    "kKeyTypePublic": 1,
    "kKeyTypePrivate": 2,
@@ -802,15 +823,22 @@
    "RSA_PKCS1_PSS_PADDING": 6,
    "kCryptoJobAsync": 0,
    "kCryptoJobSync": 1,
+   "kCryptoJobWebCrypto": 2,
    "X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT": 1,
    "X509_CHECK_FLAG_NEVER_CHECK_SUBJECT": 32,
    "X509_CHECK_FLAG_NO_WILDCARDS": 2,
    "X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS": 4,
    "X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS": 8,
-   "X509_CHECK_FLAG_SINGLE_LABEL_SUBDOMAINS": 16
+   "X509_CHECK_FLAG_SINGLE_LABEL_SUBDOMAINS": 16,
+   "kTypeArgon2d": 0,
+   "kTypeArgon2i": 1,
+   "kTypeArgon2id": 2,
+   "kKEMEncapsulate": 0,
+   "kKEMDecapsulate": 1
   },
   "fns": [
    "AESCipherJob",
+   "ChaCha20Poly1305CipherJob",
    "CipherBase",
    "getSSLCiphers",
    "getCiphers",
@@ -821,7 +849,6 @@
    "getCipherInfo",
    "DiffieHellman",
    "DiffieHellmanGroup",
-   "statelessDH",
    "DhKeyPairGenJob",
    "DHKeyExportJob",
    "DHBitsJob",
@@ -829,7 +856,6 @@
    "ECDH",
    "ECDHConvertKey",
    "getCurves",
-   "ECDHBitsJob",
    "EcKeyPairGenJob",
    "ECKeyExportJob",
    "Hash",
@@ -837,15 +863,25 @@
    "getCachedAliases",
    "oneShotDigest",
    "HashJob",
-   "internalVerifyIntegrity",
    "HKDFJob",
    "Hmac",
    "HmacJob",
-   "NidKeyPairGenJob",
+   "NamedKeyPairGenJob",
    "SecretKeyGenJob",
    "KeyObjectHandle",
+   "isKeyAlgorithmAvailable",
+   "Mac",
+   "getMacs",
+   "getCachedMacAliases",
+   "createCryptoKeyClass",
+   "getCryptoKeySlots",
+   "isCryptoKey",
    "createNativeKeyObjectClass",
+   "getKeyObjectSlots",
+   "isKeyObject",
    "PBKDF2Job",
+   "parsePKCS12",
+   "randomFillSync",
    "RandomBytesJob",
    "RandomPrimeJob",
    "CheckPrimeJob",
@@ -859,6 +895,7 @@
    "resetRootCertStore",
    "getUserRootCertificates",
    "startLoadingCertificatesOffThread",
+   "getCertificateCompressionAlgorithms",
    "addBlockedSPKIForTesting",
    "clearBlockedSPKIsForTesting",
    "Sign",
@@ -869,16 +906,40 @@
    "timingSafeEqual",
    "setEngine",
    "getFipsCrypto",
+   "getFipsCryptoGeneration",
+   "setupFipsIndicatorChannel",
    "setFipsCrypto",
    "testFipsCrypto",
    "secureBuffer",
    "secureHeapUsed",
    "getOpenSSLSecLevelCrypto",
    "Verify",
+   "createX509CertificateClass",
+   "isX509Certificate",
    "parseX509",
-   "ScryptJob"
+   "Argon2Job",
+   "KEMEncapsulateJob",
+   "KEMDecapsulateJob",
+   "KmacJob",
+   "ScryptJob",
+   "TurboShakeJob",
+   "KangarooTwelveJob"
   ],
   "other": {}
+ },
+ "diagnostics_channel": {
+  "data": {},
+  "fns": [
+   "linkNativeChannel",
+   "notifyChannelActive",
+   "notifyChannelInactive"
+  ],
+  "other": {
+   "subscribers": {
+    "typed": "Uint32Array",
+    "length": 1024
+   }
+  }
  },
  "encoding_binding": {
   "data": {},
@@ -887,8 +948,7 @@
    "encodeUtf8String",
    "decodeUTF8",
    "toASCII",
-   "toUnicode",
-   "decodeWindows1252"
+   "toUnicode"
   ],
   "other": {
    "encodeIntoResults": {
@@ -946,6 +1006,7 @@
    "rename",
    "ftruncate",
    "rmdir",
+   "rmSync",
    "mkdir",
    "readdir",
    "internalModuleStat",
@@ -995,11 +1056,11 @@
    },
    "statFsValues": {
     "typed": "Float64Array",
-    "length": 7
+    "length": 8
    },
    "bigintStatFsValues": {
     "typed": "BigInt64Array",
-    "length": 7
+    "length": 8
    }
   }
  },
@@ -1496,10 +1557,30 @@
  "internal_only_v8": {
   "error": "Error: No such binding: internal_only_v8"
  },
+ "ipc_serdes": {
+  "data": {},
+  "fns": [
+   "serialize",
+   "deserialize"
+  ],
+  "other": {}
+ },
  "js_stream": {
   "data": {},
   "fns": [
    "JSStream"
+  ],
+  "other": {}
+ },
+ "locks": {
+  "data": {
+   "LOCK_MODE_SHARED": "shared",
+   "LOCK_MODE_EXCLUSIVE": "exclusive",
+   "LOCK_STOLEN_ERROR": "LOCK_STOLEN"
+  },
+  "fns": [
+   "request",
+   "query"
   ],
   "other": {}
  },
@@ -1545,7 +1626,9 @@
    "kInstantiated": 2,
    "kEvaluating": 3,
    "kEvaluated": 4,
-   "kErrored": 5
+   "kErrored": 5,
+   "kEvaluationPhase": 2,
+   "kSourcePhase": 1
   },
   "fns": [
    "ModuleWrap",
@@ -1563,16 +1646,30 @@
     "ENABLED",
     "ALREADY_ENABLED",
     "DISABLED"
-   ]
+   ],
+   "cachedCodeTypes": {
+    "kCommonJS": 0,
+    "kESM": 1,
+    "kStrippedTypeScript": 2,
+    "kTransformedTypeScript": 3,
+    "kTransformedTypeScriptWithSourceMaps": 4
+   },
+   "moduleFormats": {
+    "kCommonJS": 0,
+    "kModule": 1
+   }
   },
   "fns": [
    "readPackageJSON",
    "getNearestParentPackageJSONType",
+   "getNearestParentPackageJSON",
    "getPackageScopeConfig",
    "getPackageType",
    "enableCompileCache",
    "getCompileCacheDir",
    "flushCompileCache",
+   "getCompileCacheEntry",
+   "saveCompileCacheEntry",
    "setLazyPathHelpers"
   ],
   "other": {}
@@ -1597,60 +1694,46 @@
   "fns": [
    "getCLIOptionsValues",
    "getCLIOptionsInfo",
+   "getOptionsAsFlags",
    "getEmbedderOptions",
-   "getEnvOptionsInputType"
+   "getEnvOptionsInputType",
+   "getNamespaceOptionsInputType",
+   "parseNodeOptionsEnvVar"
   ],
   "other": {},
   "cli": {
    "--run": "",
    "--experimental-sea-config": "",
-   "--no-heap-prof": true,
-   "--heap-prof": false,
-   "--test-timeout": 0,
-   "--no-experimental-worker-inspection": true,
-   "--experimental-worker-inspection": false,
-   "--test-coverage-include": [],
-   "--env-file": "",
-   "--no-experimental-network-inspection": true,
-   "--experimental-network-inspection": false,
-   "--cpu-prof-dir": "",
-   "--no-report-on-signal": true,
-   "--report-on-signal": false,
-   "--heap-prof-interval": 524288,
-   "--cpu-prof-interval": 1000,
-   "--no-cpu-prof": true,
-   "--cpu-prof": false,
-   "--no-tls-max-v1.3": true,
-   "--tls-max-v1.3": false,
-   "--no-test-udp-no-try-send": true,
-   "--test-udp-no-try-send": false,
-   "--no-trace-tls": true,
-   "--trace-tls": false,
-   "--no-permission": true,
-   "--permission": false,
-   "--experimental-loader": [],
-   "--no-experimental-addon-modules": true,
-   "--experimental-addon-modules": false,
-   "--test-skip-pattern": [],
-   "--no-use-env-proxy": true,
-   "--use-env-proxy": false,
-   "--test-coverage-functions": 0,
+   "--config-file": "",
    "--heapsnapshot-signal": "",
+   "--no-addons": false,
+   "--addons": true,
+   "--no-report-exclude-env": true,
+   "--report-exclude-env": false,
+   "--no-global-search-paths": false,
+   "--global-search-paths": true,
    "--test-coverage-exclude": [],
-   "--no-entry-url": true,
-   "--entry-url": false,
-   "--no-trace-atomics-wait": true,
-   "--trace-atomics-wait": false,
+   "--no-experimental-stream-iter": true,
+   "--experimental-stream-iter": false,
+   "--no-require-module": false,
+   "--require-module": true,
+   "--no-trace-env": true,
+   "--trace-env": false,
+   "--test-rerun-failures": "",
    "--no-experimental-detect-module": false,
    "--experimental-detect-module": true,
    "--no-allow-addons": true,
    "--allow-addons": false,
-   "--no-experimental-global-webcrypto": false,
-   "--experimental-global-webcrypto": true,
-   "--no-experimental-fetch": false,
-   "--experimental-fetch": true,
-   "--no-trace-promises": true,
-   "--trace-promises": false,
+   "--experimental-package-map": "",
+   "--allow-fs-read": [],
+   "--no-build-snapshot": true,
+   "--build-snapshot": false,
+   "--no-debug": true,
+   "--debug": false,
+   "--no-force-context-aware": true,
+   "--force-context-aware": false,
+   "--no-expose-internals": true,
+   "--expose-internals": false,
    "--test-concurrency": 0,
    "--no-disable-sigusr1": true,
    "--disable-sigusr1": false,
@@ -1658,180 +1741,164 @@
    "--experimental-inspector-network-resource": false,
    "--no-allow-wasi": true,
    "--allow-wasi": false,
+   "--experimental-loader": [],
+   "--no-trace-tls": true,
+   "--trace-tls": false,
+   "--no-permission": true,
+   "--permission": false,
    "--diagnostic-dir": "",
    "--no-force-async-hooks-checks": false,
    "--force-async-hooks-checks": true,
+   "--no-strip-types": false,
+   "--strip-types": true,
    "--no-experimental-sqlite": false,
    "--experimental-sqlite": true,
-   "--no-debug": true,
-   "--debug": false,
-   "--allow-fs-read": [],
-   "--no-build-snapshot": true,
-   "--build-snapshot": false,
+   "--no-allow-inspector": true,
+   "--allow-inspector": false,
+   "--no-trace-promises": true,
+   "--trace-promises": false,
+   "--no-experimental-import-meta-resolve": true,
+   "--experimental-import-meta-resolve": false,
+   "--trace-require-module": "",
+   "--no-experimental-import-text": true,
+   "--experimental-import-text": false,
    "--no-preserve-symlinks-main": true,
    "--preserve-symlinks-main": false,
    "--allow-fs-write": [],
    "--no-allow-child-process": true,
    "--allow-child-process": false,
-   "--no-experimental-async-context-frame": true,
-   "--experimental-async-context-frame": false,
-   "--no-experimental-vm-modules": true,
-   "--experimental-vm-modules": false,
+   "--no-print": true,
+   "--print": false,
+   "--no-allow-worker": true,
+   "--allow-worker": false,
    "--inspect-publish-uid": "stderr,http",
    "--no-inspect-brk": true,
    "--inspect-brk": false,
-   "--no-check": true,
-   "--check": false,
-   "--no-inspect": true,
-   "--inspect": false,
    "--inspect-port": {
     "host": "127.0.0.1",
     "port": 9229
    },
-   "--no-report-uncaught-exception": true,
-   "--report-uncaught-exception": false,
-   "--cpu-prof-name": "",
-   "--env-file-if-exists": "",
+   "--no-report-on-signal": true,
+   "--report-on-signal": false,
+   "--cpu-prof-dir": "",
+   "--no-inspect-wait": true,
+   "--inspect-wait": false,
+   "--no-experimental-transform-types": true,
+   "--experimental-transform-types": false,
    "--no-track-heap-objects": true,
    "--track-heap-objects": false,
    "--input-type": "",
    "--no-enable-source-maps": true,
    "--enable-source-maps": false,
-   "--no-experimental-transform-types": true,
-   "--experimental-transform-types": false,
-   "--no-inspect-wait": true,
-   "--inspect-wait": false,
+   "--eval": "",
    "--max-old-space-size-percentage": "",
+   "--no-extra-info-on-fatal-exception": false,
+   "--extra-info-on-fatal-exception": true,
+   "--stack-trace-limit": 10,
    "--build-snapshot-config": "",
    "--no-test-only": true,
    "--test-only": false,
    "--dns-result-order": "",
    "--no-network-family-autoselection": false,
    "--network-family-autoselection": true,
-   "--no-throw-deprecation": true,
-   "--throw-deprecation": false,
-   "--no-trace-deprecation": true,
-   "--trace-deprecation": false,
-   "--eval": "",
-   "--heap-prof-dir": "",
-   "--experimental-default-type": "",
-   "--no-trace-env-native-stack": true,
-   "--trace-env-native-stack": false,
+   "--report-signal": "SIGUSR2",
+   "--abort-on-uncaught-exception": false,
+   "--test-random-seed": 0,
+   "--no-test-force-exit": true,
+   "--test-force-exit": false,
+   "--no-deprecation": false,
+   "--deprecation": true,
+   "--no-inspect-brk-node": true,
+   "--inspect-brk-node": false,
+   "--no-tls-min-v1.0": true,
+   "--tls-min-v1.0": false,
+   "--no-experimental-require-module": false,
+   "--experimental-require-module": true,
+   "--no-inspect": true,
+   "--inspect": false,
+   "--no-check": true,
+   "--check": false,
+   "--no-report-uncaught-exception": true,
+   "--report-uncaught-exception": false,
+   "--cpu-prof-name": "",
+   "--env-file-if-exists": [],
+   "--no-pending-deprecation": true,
+   "--pending-deprecation": false,
+   "--no-tls-min-v1.2": true,
+   "--tls-min-v1.2": false,
+   "--test-coverage-lines": 0,
+   "--test-coverage-functions": 0,
    "--no-report-exclude-network": true,
    "--report-exclude-network": false,
-   "--no-print": true,
-   "--print": false,
-   "--no-allow-worker": true,
-   "--allow-worker": false,
+   "--no-trace-env-native-stack": true,
+   "--trace-env-native-stack": false,
+   "--no-throw-deprecation": true,
+   "--throw-deprecation": false,
+   "--no-experimental-test-coverage": true,
+   "--experimental-test-coverage": false,
+   "--no-trace-deprecation": true,
+   "--trace-deprecation": false,
+   "--heap-prof-dir": "",
+   "--no-test-randomize": true,
+   "--test-randomize": false,
+   "--experimental-test-tag-filter": [],
    "--secure-heap-min": 2,
-   "--abort-on-uncaught-exception": false,
-   "--no-disable-wasm-trap-handler": true,
-   "--disable-wasm-trap-handler": false,
-   "--snapshot-blob": "",
-   "--unhandled-rejections": "",
-   "--no-watch": true,
-   "--watch": false,
+   "--no-enable-fips-indicator-events": true,
+   "--enable-fips-indicator-events": false,
+   "--test-isolation": "process",
+   "--no-entry-url": true,
+   "--entry-url": false,
    "--no-openssl-shared-config": true,
    "--openssl-shared-config": false,
    "--conditions": [],
    "--no-help": true,
    "--help": false,
-   "--nohas_eval_string]": true,
-   "[has_eval_string]": false,
+   "--heap-prof-interval": 524288,
+   "--cpu-prof-interval": 1000,
    "--security-revert": [],
-   "--watch-path": [],
-   "--tls-cipher-list": "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA",
    "--disable-proto": "",
+   "--test-coverage-include": [],
+   "--env-file": [],
+   "--no-experimental-network-inspection": true,
+   "--experimental-network-inspection": false,
+   "--localstorage-file": "",
+   "--no-test": true,
+   "--test": false,
+   "--nohas_test_random_seed]": true,
+   "[has_test_random_seed]": false,
+   "--no-trace-sigint": true,
+   "--trace-sigint": false,
+   "--import": [],
+   "--no-cpu-prof": true,
+   "--cpu-prof": false,
    "--no-zero-fill-buffers": true,
    "--zero-fill-buffers": false,
-   "--no-experimental-webstorage": true,
-   "--experimental-webstorage": false,
-   "--no-openssl-legacy-provider": true,
-   "--openssl-legacy-provider": false,
-   "--v8-pool-size": 4,
+   "--trace-event-categories": "",
    "--no-force-fips": true,
    "--force-fips": false,
    "--no-experimental-shadow-realm": true,
    "--experimental-shadow-realm": false,
-   "--no-preserve-symlinks": true,
-   "--preserve-symlinks": false,
-   "--no-completion-bash": true,
-   "--completion-bash": false,
-   "--test-reporter-destination": [],
-   "--no-trace-env-js-stack": true,
-   "--trace-env-js-stack": false,
-   "--trace-event-file-pattern": "node_trace.${rotation}.log",
-   "--trace-event-categories": "",
-   "--no-trace-env": true,
-   "--trace-env": false,
-   "--experimental-test-isolation": "process",
-   "--test-coverage-lines": 0,
-   "--no-experimental-strip-types": false,
-   "--experimental-strip-types": true,
-   "--no-v8-options": true,
-   "--v8-options": false,
-   "--network-family-autoselection-attempt-timeout": 250,
-   "--report-dir": "",
-   "--no-experimental-test-module-mocks": true,
-   "--experimental-test-module-mocks": false,
-   "--no-addons": false,
-   "--addons": true,
+   "--no-async-context-frame": false,
+   "--async-context-frame": true,
    "--no-trace-sync-io": true,
    "--trace-sync-io": false,
-   "--no-debug-arraybuffer-allocations": true,
-   "--debug-arraybuffer-allocations": false,
    "--no-report-compact": true,
    "--report-compact": false,
-   "--title": "",
-   "--no-experimental-test-coverage": true,
-   "--experimental-test-coverage": false,
-   "--no-trace-exit": true,
-   "--trace-exit": false,
-   "--no-tls-min-v1.3": true,
-   "--tls-min-v1.3": false,
-   "--no-experimental-websocket": false,
-   "--experimental-websocket": true,
-   "--no-enable-fips": true,
-   "--enable-fips": false,
-   "--no-report-on-fatalerror": true,
-   "--report-on-fatalerror": false,
-   "--no-node-snapshot": false,
-   "--node-snapshot": true,
-   "--icu-data-dir": "",
-   "--report-filename": "",
-   "--trace-require-module": "",
-   "--no-experimental-import-meta-resolve": true,
-   "--experimental-import-meta-resolve": false,
-   "--no-use-openssl-ca": true,
-   "--use-openssl-ca": false,
-   "--no-experimental-print-required-tla": true,
-   "--experimental-print-required-tla": false,
-   "--no-use-bundled-ca": true,
-   "--use-bundled-ca": false,
-   "--test-shard": "",
-   "--nossl_openssl_cert_store]": true,
-   "[ssl_openssl_cert_store]": false,
-   "--no-experimental-global-navigator": false,
-   "--experimental-global-navigator": true,
-   "--no-tls-min-v1.1": true,
-   "--tls-min-v1.1": false,
-   "--no-use-system-ca": true,
-   "--use-system-ca": false,
-   "--no-warnings": false,
-   "--warnings": true,
-   "--test-name-pattern": [],
-   "--no-verify-base-objects": true,
-   "--verify-base-objects": false,
-   "--use-largepages": "off",
-   "--no-experimental-eventsource": true,
-   "--experimental-eventsource": false,
-   "--test-reporter": [],
-   "--secure-heap": 0,
-   "--no-experimental-repl-await": false,
-   "--experimental-repl-await": true,
-   "--openssl-config": "",
-   "--no-trace-uncaught": true,
-   "--trace-uncaught": false,
+   "--no-debug-arraybuffer-allocations": true,
+   "--debug-arraybuffer-allocations": false,
+   "--no-experimental-test-module-mocks": true,
+   "--experimental-test-module-mocks": false,
+   "--test-reporter-destination": [],
+   "--trace-event-file-pattern": "node_trace.${rotation}.log",
+   "--no-trace-env-js-stack": true,
+   "--trace-env-js-stack": false,
+   "--no-disable-wasm-trap-handler": true,
+   "--disable-wasm-trap-handler": false,
+   "--snapshot-blob": "",
+   "--unhandled-rejections": "",
+   "--test-coverage-branches": 0,
+   "--no-v8-options": true,
+   "--v8-options": false,
    "--no-trace-warnings": true,
    "--trace-warnings": false,
    "--watch-kill-signal": "SIGTERM",
@@ -1839,69 +1906,119 @@
    "[has_env_file_string]": false,
    "--no-prof-process": true,
    "--prof-process": false,
-   "--no-global-search-paths": false,
-   "--global-search-paths": true,
-   "--no-experimental-global-customevent": false,
-   "--experimental-global-customevent": true,
-   "--test-coverage-branches": 0,
+   "--no-experimental-repl-await": false,
+   "--experimental-repl-await": true,
+   "--no-test-coverage-include-all": true,
+   "--test-coverage-include-all": false,
+   "--no-tls-min-v1.3": true,
+   "--tls-min-v1.3": false,
+   "--no-experimental-websocket": false,
+   "--experimental-websocket": true,
+   "--no-enable-fips": true,
+   "--enable-fips": false,
+   "--test-global-setup": "",
+   "--no-report-on-fatalerror": true,
+   "--report-on-fatalerror": false,
+   "--no-trace-uncaught": true,
+   "--trace-uncaught": false,
+   "--openssl-config": "",
+   "--report-filename": "",
+   "[force_fips_crypto_policy]": "provider",
+   "--tls-cipher-list": "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA",
+   "--watch-path": [],
+   "--no-use-openssl-ca": true,
+   "--use-openssl-ca": false,
+   "--no-experimental-addon-modules": false,
+   "--experimental-addon-modules": true,
+   "--no-use-bundled-ca": true,
+   "--use-bundled-ca": false,
+   "--test-shard": "",
+   "--nossl_openssl_cert_store]": true,
+   "[ssl_openssl_cert_store]": false,
+   "--no-tls-min-v1.1": true,
+   "--tls-min-v1.1": false,
+   "--no-experimental-global-navigator": false,
+   "--experimental-global-navigator": true,
+   "--test-name-pattern": [],
+   "--use-largepages": "off",
    "--no-test-update-snapshots": true,
    "--test-update-snapshots": false,
-   "--no-trace-sigint": true,
-   "--trace-sigint": false,
-   "--import": [],
-   "--no-test": true,
-   "--test": false,
-   "--localstorage-file": "",
-   "--experimental-config-file": "",
    "--redirect-warnings": "",
    "--max-http-header-size": 16384,
-   "--no-experimental-default-config-file": true,
-   "--experimental-default-config-file": false,
-   "--no-experimental-require-module": false,
-   "--experimental-require-module": true,
+   "--no-allow-openssl-store": true,
+   "--allow-openssl-store": false,
+   "--no-heap-prof": true,
+   "--heap-prof": false,
+   "--test-timeout": 0,
+   "--no-experimental-worker-inspection": true,
+   "--experimental-worker-inspection": false,
+   "--no-trace-exit": true,
+   "--trace-exit": false,
+   "--no-node-snapshot": false,
+   "--node-snapshot": true,
+   "--icu-data-dir": "",
+   "--no-experimental-storage-inspection": true,
+   "--experimental-storage-inspection": false,
+   "--no-completion-bash": true,
+   "--completion-bash": false,
+   "--no-preserve-symlinks": true,
+   "--preserve-symlinks": false,
+   "--no-test-udp-no-try-send": true,
+   "--test-udp-no-try-send": false,
+   "--no-tls-max-v1.3": true,
+   "--tls-max-v1.3": false,
+   "--test-reporter": [],
+   "--secure-heap": 0,
+   "--no-experimental-eventsource": true,
+   "--experimental-eventsource": false,
+   "--no-use-env-proxy": true,
+   "--use-env-proxy": false,
+   "--test-skip-pattern": [],
+   "--no-permission-audit": true,
+   "--permission-audit": false,
+   "--no-openssl-legacy-provider": true,
+   "--openssl-legacy-provider": false,
+   "--v8-pool-size": 4,
+   "--no-experimental-webstorage": true,
+   "--experimental-webstorage": false,
+   "--no-experimental-vm-modules": true,
+   "--experimental-vm-modules": false,
+   "--report-dir": "",
+   "--network-family-autoselection-attempt-timeout": 250,
    "--heap-prof-name": "",
    "--no-version": true,
    "--version": false,
    "--no-frozen-intrinsics": true,
    "--frozen-intrinsics": false,
+   "--no-verify-base-objects": true,
+   "--verify-base-objects": false,
+   "--no-watch": true,
+   "--watch": false,
    "--no-interactive": true,
    "--interactive": false,
+   "--no-force-node-api-uncaught-exceptions-policy": true,
+   "--force-node-api-uncaught-exceptions-policy": false,
    "--no-watch-preserve-output": true,
    "--watch-preserve-output": false,
    "--no-insecure-http-parser": true,
    "--insecure-http-parser": false,
-   "--no-force-node-api-uncaught-exceptions-policy": true,
-   "--force-node-api-uncaught-exceptions-policy": false,
-   "--no-report-exclude-env": true,
-   "--report-exclude-env": false,
-   "--no-expose-internals": false,
-   "--expose-internals": true,
+   "--nohas_eval_string]": true,
+   "[has_eval_string]": false,
    "--require": [],
-   "--tls-keylog": "",
-   "--no-pending-deprecation": true,
-   "--pending-deprecation": false,
-   "--no-tls-min-v1.2": true,
-   "--tls-min-v1.2": false,
    "--no-tls-max-v1.2": true,
    "--tls-max-v1.2": false,
-   "--stack-trace-limit": 10,
-   "--no-extra-info-on-fatal-exception": false,
-   "--extra-info-on-fatal-exception": true,
    "--no-debug-brk": true,
    "--debug-brk": false,
    "--disable-warning": [],
    "--heapsnapshot-near-heap-limit": 0,
-   "--no-force-context-aware": true,
-   "--force-context-aware": false,
-   "--no-tls-min-v1.0": true,
-   "--tls-min-v1.0": false,
-   "--no-inspect-brk-node": true,
-   "--inspect-brk-node": false,
-   "--no-deprecation": false,
-   "--deprecation": true,
-   "--no-test-force-exit": true,
-   "--test-force-exit": false,
-   "--report-signal": "SIGUSR2"
+   "--title": "",
+   "--no-warnings": false,
+   "--warnings": true,
+   "--no-use-system-ca": true,
+   "--use-system-ca": false,
+   "--no-experimental-print-required-tla": true,
+   "--experimental-print-required-tla": false,
+   "--tls-keylog": ""
   },
   "info": {
    "options": [
@@ -1924,200 +2041,11 @@
      }
     ],
     [
-     "--heap-prof",
+     "--config-file",
      {
-      "helpText": "Start the V8 heap profiler on start up, and write the heap profile to disk before exit. If --heap-prof-dir is not specified, write the profile to the current working directory.",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-timeout",
-     {
-      "helpText": "specify test runner timeout",
-      "envVarSettings": 1,
-      "type": 4,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-worker-inspection",
-     {
-      "helpText": "experimental worker inspection support",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-coverage-include",
-     {
-      "helpText": "include files in coverage report that match this glob pattern",
-      "envVarSettings": 0,
-      "type": 7,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--env-file",
-     {
-      "helpText": "set environment variables from supplied file",
+      "helpText": "set config file path",
       "envVarSettings": 1,
       "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-network-inspection",
-     {
-      "helpText": "experimental network inspection support",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--cpu-prof-dir",
-     {
-      "helpText": "Directory where the V8 profiles generated by --cpu-prof will be placed. Does not affect --prof.",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--report-on-signal",
-     {
-      "helpText": "generate diagnostic report upon receiving signals",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--heap-prof-interval",
-     {
-      "helpText": "specified sampling interval in bytes for the V8 heap profile generated with --heap-prof. (default: 512 * 1024)",
-      "envVarSettings": 0,
-      "type": 4,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--cpu-prof-interval",
-     {
-      "helpText": "specified sampling interval in microseconds for the V8 CPU profile generated with --cpu-prof. (default: 1000)",
-      "envVarSettings": 0,
-      "type": 4,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--cpu-prof",
-     {
-      "helpText": "Start the V8 CPU profiler on start up, and write the CPU profile to disk before exit. If --cpu-prof-dir is not specified, write the profile to the current working directory.",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--tls-max-v1.3",
-     {
-      "helpText": "set default TLS maximum to TLSv1.3 (default: TLSv1.3)",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-udp-no-try-send",
-     {
-      "helpText": "",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-tls",
-     {
-      "helpText": "prints TLS packet trace information to stderr",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--permission",
-     {
-      "helpText": "enable the permission system",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-loader",
-     {
-      "helpText": "use the specified module as a custom loader",
-      "envVarSettings": 0,
-      "type": 7,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-addon-modules",
-     {
-      "helpText": "experimental import support for addons",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-report",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 0,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-modules",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 0,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-skip-pattern",
-     {
-      "helpText": "run tests whose name do not match this regular expression",
-      "envVarSettings": 0,
-      "type": 7,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--use-env-proxy",
-     {
-      "helpText": "parse proxy settings from HTTP_PROXY/HTTPS_PROXY/NO_PROXYenvironment variables and apply the setting in global HTTP/HTTPS clients",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-coverage-functions",
-     {
-      "helpText": "the function coverage minimum threshold",
-      "envVarSettings": 0,
-      "type": 4,
       "defaultIsTrue": false
      }
     ],
@@ -2131,6 +2059,69 @@
      }
     ],
     [
+     "--addons",
+     {
+      "helpText": "disable loading native addons",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
+     "--node-memory-debug",
+     {
+      "helpText": "Run with extra debug checks for memory leaks in Node.js itself",
+      "envVarSettings": 0,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-specifier-resolution",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--report-exclude-env",
+     {
+      "helpText": "Exclude environment variables when generating report (default: false)",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--prof",
+     {
+      "helpText": "Generate V8 profiler output.",
+      "envVarSettings": 1,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--global-search-paths",
+     {
+      "helpText": "disable global module search paths",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
+     "--experimental-global-customevent",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
      "--test-coverage-exclude",
      {
       "helpText": "exclude files from coverage report that match this glob pattern",
@@ -2140,20 +2131,38 @@
      }
     ],
     [
-     "--entry-url",
+     "--experimental-stream-iter",
      {
-      "helpText": "Treat the entrypoint as a URL",
+      "helpText": "experimental iterable streams API (node:stream/iter)",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--trace-atomics-wait",
+     "--require-module",
      {
-      "helpText": "(deprecated) trace Atomics.wait() operations",
+      "helpText": "Allow loading synchronous ES Modules in require().",
       "envVarSettings": 0,
       "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
+     "--trace-env",
+     {
+      "helpText": "Print accesses to the environment variables",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-rerun-failures",
+     {
+      "helpText": "specifies the path to the rerun state file",
+      "envVarSettings": 0,
+      "type": 5,
       "defaultIsTrue": false
      }
     ],
@@ -2176,37 +2185,37 @@
      }
     ],
     [
-     "--experimental-global-webcrypto",
+     "--experimental-package-map",
      {
-      "helpText": "expose experimental Web Crypto API on the global scope",
+      "helpText": "use the specified file for package map resolution",
       "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
-     }
-    ],
-    [
-     "--http-parser",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 0,
+      "type": 5,
       "defaultIsTrue": false
      }
     ],
     [
-     "--experimental-fetch",
+     "--allow-fs-read",
      {
-      "helpText": "experimental Fetch API",
+      "helpText": "allow permissions to read the filesystem",
       "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
+      "type": 7,
+      "defaultIsTrue": false
      }
     ],
     [
-     "--trace-promises",
+     "--build-snapshot",
      {
-      "helpText": "show stack traces on promise initialization and resolution",
-      "envVarSettings": 0,
+      "helpText": "Generate a snapshot blob when the process exits.",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--debug",
+     {
+      "helpText": "",
+      "envVarSettings": 1,
       "type": 2,
       "defaultIsTrue": false
      }
@@ -2221,11 +2230,74 @@
      }
     ],
     [
+     "--force-context-aware",
+     {
+      "helpText": "disable loading non-context-aware addons",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--max-semi-space-size",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--perf-prof-unwinding-info",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--expose-internals",
+     {
+      "helpText": "",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--http-parser",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-fetch",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
      "--test-concurrency",
      {
       "helpText": "specify test runner concurrency",
       "envVarSettings": 1,
       "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-quic",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 0,
       "defaultIsTrue": false
      }
     ],
@@ -2251,6 +2323,33 @@
      "--allow-wasi",
      {
       "helpText": "allow wasi when any permissions are set",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-loader",
+     {
+      "helpText": "use the specified module as a custom loader",
+      "envVarSettings": 0,
+      "type": 7,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-tls",
+     {
+      "helpText": "prints TLS packet trace information to stderr",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--permission",
+     {
+      "helpText": "enable the permission system",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
@@ -2284,6 +2383,15 @@
      }
     ],
     [
+     "--strip-types",
+     {
+      "helpText": "Type-stripping for TypeScript files.",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
      "--experimental-sqlite",
      {
       "helpText": "experimental node:sqlite module",
@@ -2293,28 +2401,46 @@
      }
     ],
     [
-     "--debug",
+     "--allow-inspector",
      {
-      "helpText": "",
-      "envVarSettings": 1,
+      "helpText": "allow use of inspector when any permissions are set",
+      "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--allow-fs-read",
+     "--trace-promises",
      {
-      "helpText": "allow permissions to read the filesystem",
+      "helpText": "show stack traces on promise initialization and resolution",
       "envVarSettings": 0,
-      "type": 7,
+      "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--build-snapshot",
+     "--experimental-import-meta-resolve",
      {
-      "helpText": "Generate a snapshot blob when the process exits.",
-      "envVarSettings": 1,
+      "helpText": "experimental ES Module import.meta.resolve() parentURL support",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-require-module",
+     {
+      "helpText": "Print access to require(esm). Options are 'all' (print all usage) and 'no-node-modules' (excluding usage from the node_modules folder)",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-import-text",
+     {
+      "helpText": "experimental support for importing source as text with import attributes",
+      "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
@@ -2347,18 +2473,18 @@
      }
     ],
     [
-     "--experimental-async-context-frame",
+     "--print",
      {
-      "helpText": "Improve AsyncLocalStorage performance with AsyncContextFrame",
-      "envVarSettings": 0,
+      "helpText": "evaluate script and print result",
+      "envVarSettings": 1,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--experimental-vm-modules",
+     "--allow-worker",
      {
-      "helpText": "experimental ES Module support in vm module",
+      "helpText": "allow worker threads when any permissions are set",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
@@ -2383,56 +2509,11 @@
      }
     ],
     [
-     "--check",
-     {
-      "helpText": "syntax check script without executing",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--inspect",
-     {
-      "helpText": "activate inspector on host:port (default: 127.0.0.1:9229)",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
      "--inspect-port",
      {
       "helpText": "set host:port for inspector",
       "envVarSettings": 0,
       "type": 6,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--report-uncaught-exception",
-     {
-      "helpText": "generate diagnostic report on uncaught exceptions",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--cpu-prof-name",
-     {
-      "helpText": "specified file name of the V8 CPU profile generated with --cpu-prof",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--env-file-if-exists",
-     {
-      "helpText": "set environment variables from supplied file",
-      "envVarSettings": 1,
-      "type": 5,
       "defaultIsTrue": false
      }
     ],
@@ -2446,11 +2527,92 @@
      }
     ],
     [
+     "--report-on-signal",
+     {
+      "helpText": "generate diagnostic report upon receiving signals",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--cpu-prof-dir",
+     {
+      "helpText": "Directory where the V8 profiles generated by --cpu-prof will be placed. Does not affect --prof.",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--enable-etw-stack-walking",
+     {
+      "helpText": "provides heap data to ETW Windows native tracing",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--max-old-space-size",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--perf-basic-prof",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--inspect-wait",
+     {
+      "helpText": "activate inspector on host:port and wait for debugger to be attached",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-transform-types",
+     {
+      "helpText": "enable transformation of TypeScript-onlysyntax into JavaScript code",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--perf-prof",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
      "--track-heap-objects",
      {
       "helpText": "track heap object allocations for heap snapshots",
       "envVarSettings": 0,
       "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--max-heap-size",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 1,
       "defaultIsTrue": false
      }
     ],
@@ -2482,29 +2644,11 @@
      }
     ],
     [
-     "--experimental-transform-types",
+     "--eval",
      {
-      "helpText": "enable transformation of TypeScript-onlysyntax into JavaScript code",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--inspect-wait",
-     {
-      "helpText": "activate inspector on host:port and wait for debugger to be attached",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--perf-prof",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 1,
+      "helpText": "evaluate script",
+      "envVarSettings": 1,
+      "type": 5,
       "defaultIsTrue": false
      }
     ],
@@ -2514,6 +2658,24 @@
       "helpText": "set V8's max old space size as a percentage of available memory (e.g., '50%'). Takes precedence over --max-old-space-size.",
       "envVarSettings": 0,
       "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--extra-info-on-fatal-exception",
+     {
+      "helpText": "hide extra information on fatal exception that causes exit",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
+     "--stack-trace-limit",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 3,
       "defaultIsTrue": false
      }
     ],
@@ -2554,10 +2716,199 @@
      }
     ],
     [
+     "--report-signal",
+     {
+      "helpText": "causes diagnostic report to be produced on provided signal, unsupported in Windows. (default: SIGUSR2)",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--abort-on-uncaught-exception",
+     {
+      "helpText": "aborting instead of exiting causes a core file to be generated for analysis",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-random-seed",
+     {
+      "helpText": "seed used to randomize test execution order",
+      "envVarSettings": 0,
+      "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-force-exit",
+     {
+      "helpText": "force test runner to exit upon completion",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--deprecation",
+     {
+      "helpText": "silence deprecation warnings",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
+     "--inspect-brk-node",
+     {
+      "helpText": "",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--tls-min-v1.0",
+     {
+      "helpText": "set default TLS minimum to TLSv1.0 (default: TLSv1.2)",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--interpreted-frames-native-stack",
+     {
+      "helpText": "help system profilers to translate JavaScript interpreted frames",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-require-module",
+     {
+      "helpText": "Legacy alias for --require-module",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
+     "--inspect",
+     {
+      "helpText": "activate inspector on host:port (default: 127.0.0.1:9229)",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--check",
+     {
+      "helpText": "syntax check script without executing",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--report-uncaught-exception",
+     {
+      "helpText": "generate diagnostic report on uncaught exceptions",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--cpu-prof-name",
+     {
+      "helpText": "specified file name of the V8 CPU profile generated with --cpu-prof",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--env-file-if-exists",
+     {
+      "helpText": "set environment variables from supplied file",
+      "envVarSettings": 1,
+      "type": 7,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--pending-deprecation",
+     {
+      "helpText": "emit pending deprecation warnings",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--tls-min-v1.2",
+     {
+      "helpText": "set default TLS minimum to TLSv1.2 (default: TLSv1.2)",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-coverage-lines",
+     {
+      "helpText": "the line coverage minimum threshold",
+      "envVarSettings": 0,
+      "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-coverage-functions",
+     {
+      "helpText": "the function coverage minimum threshold",
+      "envVarSettings": 0,
+      "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--report-exclude-network",
+     {
+      "helpText": "exclude network interface diagnostics. (default: false)",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-env-native-stack",
+     {
+      "helpText": "Print accesses to the environment variables and the native stack trace",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
      "--throw-deprecation",
      {
       "helpText": "throw an exception on deprecations",
       "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-test-coverage",
+     {
+      "helpText": "enable code coverage in the test runner",
+      "envVarSettings": 1,
       "type": 2,
       "defaultIsTrue": false
      }
@@ -2572,15 +2923,6 @@
      }
     ],
     [
-     "--eval",
-     {
-      "helpText": "evaluate script",
-      "envVarSettings": 1,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
      "--heap-prof-dir",
      {
       "helpText": "Directory where the V8 heap profiles generated by --heap-prof will be placed.",
@@ -2590,47 +2932,29 @@
      }
     ],
     [
-     "--experimental-default-type",
+     "--test-randomize",
      {
-      "helpText": "set module system to use by default",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-env-native-stack",
-     {
-      "helpText": "Print accesses to the environment variables and the native stack trace",
+      "helpText": "run tests in a random order",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--report-exclude-network",
+     "--experimental-test-tag-filter",
      {
-      "helpText": "exclude network interface diagnostics. (default: false)",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--print",
-     {
-      "helpText": "evaluate script and print result",
+      "helpText": "run tests matching the given tag filter expression",
       "envVarSettings": 1,
-      "type": 2,
+      "type": 7,
       "defaultIsTrue": false
      }
     ],
     [
-     "--allow-worker",
+     "--experimental-json-modules",
      {
-      "helpText": "allow worker threads when any permissions are set",
+      "helpText": "",
       "envVarSettings": 0,
-      "type": 2,
+      "type": 0,
       "defaultIsTrue": false
      }
     ],
@@ -2644,56 +2968,29 @@
      }
     ],
     [
-     "--abort-on-uncaught-exception",
+     "--enable-fips-indicator-events",
      {
-      "helpText": "aborting instead of exiting causes a core file to be generated for analysis",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--disable-wasm-trap-handler",
-     {
-      "helpText": "Disable trap-handler-based WebAssembly bound checks. V8 will insert inline bound checks when compiling WebAssembly which may slow down performance.",
+      "helpText": "publish FIPS indicator results to the crypto.fips.indicator diagnostics channel",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--snapshot-blob",
+     "--test-isolation",
      {
-      "helpText": "Path to the snapshot blob that's either the result of snapshotbuilding, or the blob that is used to restore the application state",
+      "helpText": "configures the type of test isolation used in the test runner",
       "envVarSettings": 0,
       "type": 5,
       "defaultIsTrue": false
      }
     ],
     [
-     "--unhandled-rejections",
+     "--entry-url",
      {
-      "helpText": "define unhandled rejections behavior. Options are 'strict' (always raise an error), 'throw' (raise an error unless 'unhandledRejection' hook is set), 'warn' (log a warning), 'none' (silence warnings), 'warn-with-error-code' (log a warning and set exit code 1 unless 'unhandledRejection' hook is set). (default: throw)",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--watch",
-     {
-      "helpText": "run in watch mode",
+      "helpText": "Treat the entrypoint as a URL",
       "envVarSettings": 0,
       "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-json-modules",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 0,
       "defaultIsTrue": false
      }
     ],
@@ -2725,11 +3022,20 @@
      }
     ],
     [
-     "[has_eval_string]",
+     "--heap-prof-interval",
      {
-      "helpText": "",
-      "envVarSettings": 1,
-      "type": 2,
+      "helpText": "specified sampling interval in bytes for the V8 heap profile generated with --heap-prof. (default: 512 * 1024)",
+      "envVarSettings": 0,
+      "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--cpu-prof-interval",
+     {
+      "helpText": "specified sampling interval in microseconds for the V8 CPU profile generated with --cpu-prof. (default: 1000)",
+      "envVarSettings": 0,
+      "type": 4,
       "defaultIsTrue": false
      }
     ],
@@ -2743,29 +3049,92 @@
      }
     ],
     [
-     "--watch-path",
+     "--disable-proto",
      {
-      "helpText": "path to watch",
+      "helpText": "disable Object.prototype.__proto__",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-coverage-include",
+     {
+      "helpText": "include files in coverage report that match this glob pattern",
       "envVarSettings": 0,
       "type": 7,
       "defaultIsTrue": false
      }
     ],
     [
-     "--tls-cipher-list",
+     "--env-file",
      {
-      "helpText": "use an alternative default TLS cipher list",
+      "helpText": "set environment variables from supplied file",
+      "envVarSettings": 1,
+      "type": 7,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-network-inspection",
+     {
+      "helpText": "experimental network inspection support",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--localstorage-file",
+     {
+      "helpText": "file used to persist localStorage data",
       "envVarSettings": 0,
       "type": 5,
       "defaultIsTrue": false
      }
     ],
     [
-     "--disable-proto",
+     "--test",
      {
-      "helpText": "disable Object.prototype.__proto__",
+      "helpText": "launch test runner on startup",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "[has_test_random_seed]",
+     {
+      "helpText": "",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-sigint",
+     {
+      "helpText": "enable printing JavaScript stacktrace on SIGINT",
       "envVarSettings": 0,
-      "type": 5,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--import",
+     {
+      "helpText": "ES module to preload (option can be repeated)",
+      "envVarSettings": 0,
+      "type": 7,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--cpu-prof",
+     {
+      "helpText": "Start the V8 CPU profiler on start up, and write the CPU profile to disk before exit. If --cpu-prof-dir is not specified, write the profile to the current working directory.",
+      "envVarSettings": 0,
+      "type": 2,
       "defaultIsTrue": false
      }
     ],
@@ -2779,36 +3148,27 @@
      }
     ],
     [
-     "--experimental-webstorage",
+     "--experimental-global-webcrypto",
      {
-      "helpText": "experimental Web Storage API",
+      "helpText": "",
       "envVarSettings": 0,
-      "type": 2,
+      "type": 0,
       "defaultIsTrue": false
      }
     ],
     [
-     "--openssl-legacy-provider",
+     "--trace-event-categories",
      {
-      "helpText": "enable OpenSSL 3.0 legacy provider",
+      "helpText": "comma separated list of trace event categories to record",
       "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--v8-pool-size",
-     {
-      "helpText": "set V8's thread pool size",
-      "envVarSettings": 0,
-      "type": 3,
+      "type": 5,
       "defaultIsTrue": false
      }
     ],
     [
      "--force-fips",
      {
-      "helpText": "force FIPS crypto (cannot be disabled)",
+      "helpText": "force FIPS crypto (optional mode: provider or strict)",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
@@ -2824,207 +3184,18 @@
      }
     ],
     [
-     "--max-old-space-size",
+     "--async-context-frame",
      {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--enable-etw-stack-walking",
-     {
-      "helpText": "provides heap data to ETW Windows native tracing",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--perf-basic-prof",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--preserve-symlinks",
-     {
-      "helpText": "preserve symbolic links when resolving",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--completion-bash",
-     {
-      "helpText": "print source-able bash completion script",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-reporter-destination",
-     {
-      "helpText": "report given reporter to the given destination",
-      "envVarSettings": 0,
-      "type": 7,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-env-js-stack",
-     {
-      "helpText": "Print accesses to the environment variables and the JavaScript stack trace",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-event-file-pattern",
-     {
-      "helpText": "Template string specifying the filepath for the trace-events data, it supports ${rotation} and ${pid}.",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-event-categories",
-     {
-      "helpText": "comma separated list of trace event categories to record",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-env",
-     {
-      "helpText": "Print accesses to the environment variables",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-test-isolation",
-     {
-      "helpText": "configures the type of test isolation used in the test runner",
-      "envVarSettings": 1,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-coverage-lines",
-     {
-      "helpText": "the line coverage minimum threshold",
-      "envVarSettings": 0,
-      "type": 4,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-strip-types",
-     {
-      "helpText": "Experimental type-stripping for TypeScript files.",
+      "helpText": "Improve AsyncLocalStorage performance with AsyncContextFrame",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": true
-     }
-    ],
-    [
-     "--napi-modules",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 0,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--v8-options",
-     {
-      "helpText": "print V8 command line options",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--network-family-autoselection-attempt-timeout",
-     {
-      "helpText": "Sets the default value for the network family autoselection attempt timeout.",
-      "envVarSettings": 0,
-      "type": 4,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--report-dir",
-     {
-      "helpText": "define custom report pathname. (default: current working directory)",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-test-module-mocks",
-     {
-      "helpText": "enable module mocking in the test runner",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--addons",
-     {
-      "helpText": "disable loading native addons",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
-     }
-    ],
-    [
-     "--node-memory-debug",
-     {
-      "helpText": "Run with extra debug checks for memory leaks in Node.js itself",
-      "envVarSettings": 0,
-      "type": 0,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-specifier-resolution",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 0,
-      "defaultIsTrue": false
      }
     ],
     [
      "--trace-sync-io",
      {
       "helpText": "show stack trace when use of sync IO is detected after the first tick",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--debug-arraybuffer-allocations",
-     {
-      "helpText": "",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
@@ -3040,36 +3211,153 @@
      }
     ],
     [
-     "--disallow-code-generation-from-strings",
+     "--debug-arraybuffer-allocations",
      {
-      "helpText": "disallow eval and friends",
+      "helpText": "",
       "envVarSettings": 0,
-      "type": 1,
+      "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--title",
+     "--experimental-test-module-mocks",
      {
-      "helpText": "the process title to use on startup",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-test-coverage",
-     {
-      "helpText": "enable code coverage in the test runner",
+      "helpText": "enable module mocking in the test runner",
       "envVarSettings": 1,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--trace-exit",
+     "--test-reporter-destination",
      {
-      "helpText": "show stack trace when an environment exits",
+      "helpText": "report given reporter to the given destination",
+      "envVarSettings": 0,
+      "type": 7,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-event-file-pattern",
+     {
+      "helpText": "Template string specifying the filepath for the trace-events data, it supports ${rotation} and ${pid}.",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-env-js-stack",
+     {
+      "helpText": "Print accesses to the environment variables and the JavaScript stack trace",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--disable-wasm-trap-handler",
+     {
+      "helpText": "Disable trap-handler-based WebAssembly bound checks. V8 will insert inline bound checks when compiling WebAssembly which may slow down performance.",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--snapshot-blob",
+     {
+      "helpText": "Path to the snapshot blob that's either the result of snapshotbuilding, or the blob that is used to restore the application state",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--unhandled-rejections",
+     {
+      "helpText": "define unhandled rejections behavior. Options are 'strict' (always raise an error), 'throw' (raise an error unless 'unhandledRejection' hook is set), 'warn' (log a warning), 'none' (silence warnings), 'warn-with-error-code' (log a warning and set exit code 1 unless 'unhandledRejection' hook is set). (default: throw)",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-coverage-branches",
+     {
+      "helpText": "the branch coverage minimum threshold",
+      "envVarSettings": 0,
+      "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--v8-options",
+     {
+      "helpText": "print V8 command line options",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-warnings",
+     {
+      "helpText": "show stack traces on process warnings",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--watch-kill-signal",
+     {
+      "helpText": "kill signal to send to the process on watch mode restarts(default: SIGTERM)",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-test-snapshots",
+     {
+      "helpText": "",
+      "envVarSettings": 1,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "[has_env_file_string]",
+     {
+      "helpText": "",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--prof-process",
+     {
+      "helpText": "process V8 profiler output generated using --prof",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-repl-await",
+     {
+      "helpText": "experimental await keyword support in REPL",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": true
+     }
+    ],
+    [
+     "--test-coverage-include-all",
+     {
+      "helpText": "include source files that were never loaded in the coverage report",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
@@ -3103,6 +3391,15 @@
      }
     ],
     [
+     "--test-global-setup",
+     {
+      "helpText": "specifies the path to the global setup file",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
      "--report-on-fatalerror",
      {
       "helpText": "generate diagnostic report on fatal (internal) errors",
@@ -3112,27 +3409,18 @@
      }
     ],
     [
-     "--huge-max-old-generation-size",
+     "--trace-uncaught",
      {
-      "helpText": "increase default maximum heap size on machines with 16GB memory or more",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--node-snapshot",
-     {
-      "helpText": "",
+      "helpText": "show stack traces for the `throw` behind uncaught exceptions",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--icu-data-dir",
+     "--openssl-config",
      {
-      "helpText": "set ICU data load path to dir (overrides NODE_ICU_DATA) (note: linked-in ICU data is present)",
+      "helpText": "load OpenSSL configuration from the specified file (overrides OPENSSL_CONF)",
       "envVarSettings": 0,
       "type": 5,
       "defaultIsTrue": false
@@ -3148,29 +3436,29 @@
      }
     ],
     [
-     "--interpreted-frames-native-stack",
+     "[force_fips_crypto_policy]",
      {
-      "helpText": "help system profilers to translate JavaScript interpreted frames",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-require-module",
-     {
-      "helpText": "Print access to require(esm). Options are 'all' (print all usage) and 'no-node-modules' (excluding usage from the node_modules folder)",
+      "helpText": "",
       "envVarSettings": 0,
       "type": 5,
       "defaultIsTrue": false
      }
     ],
     [
-     "--experimental-import-meta-resolve",
+     "--tls-cipher-list",
      {
-      "helpText": "experimental ES Module import.meta.resolve() parentURL support",
+      "helpText": "use an alternative default TLS cipher list",
       "envVarSettings": 0,
-      "type": 2,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--watch-path",
+     {
+      "helpText": "path to watch",
+      "envVarSettings": 0,
+      "type": 7,
       "defaultIsTrue": false
      }
     ],
@@ -3193,18 +3481,9 @@
      }
     ],
     [
-     "--perf-basic-prof-only-functions",
+     "--experimental-addon-modules",
      {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-print-required-tla",
-     {
-      "helpText": "Print pending top-level await. If --experimental-require-module is true, evaluate asynchronous graphs loaded by `require()` but do not run the microtasks, in order to to find and print top-level await in the graph",
+      "helpText": "experimental import support for addons",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
@@ -3247,15 +3526,6 @@
      }
     ],
     [
-     "--experimental-global-navigator",
-     {
-      "helpText": "expose experimental Navigator API on the global scope",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
-     }
-    ],
-    [
      "--tls-min-v1.1",
      {
       "helpText": "set default TLS minimum to TLSv1.1 (default: TLSv1.2)",
@@ -3265,18 +3535,9 @@
      }
     ],
     [
-     "--use-system-ca",
+     "--experimental-global-navigator",
      {
-      "helpText": "use system's CA store",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--warnings",
-     {
-      "helpText": "silence all process warnings",
+      "helpText": "expose experimental Navigator API on the global scope",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": true
@@ -3292,15 +3553,6 @@
      }
     ],
     [
-     "--verify-base-objects",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
      "--use-largepages",
      {
       "helpText": "Map the Node.js static code to large pages. Options are 'off' (the default value, meaning do not map), 'on' (map and ignore failure, reporting it to stderr), or 'silent' (map and silently ignore failure)",
@@ -3310,9 +3562,135 @@
      }
     ],
     [
-     "--experimental-eventsource",
+     "--test-update-snapshots",
      {
-      "helpText": "experimental EventSource API",
+      "helpText": "regenerate test snapshots",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--redirect-warnings",
+     {
+      "helpText": "write warnings to file instead of stderr",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--max-http-header-size",
+     {
+      "helpText": "set the maximum size of HTTP headers (default: 16384 (16KB))",
+      "envVarSettings": 0,
+      "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--allow-openssl-store",
+     {
+      "helpText": "allow use of OpenSSL STORE loaders when any permissions are set",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--heap-prof",
+     {
+      "helpText": "Start the V8 heap profiler on start up, and write the heap profile to disk before exit. If --heap-prof-dir is not specified, write the profile to the current working directory.",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-timeout",
+     {
+      "helpText": "specify test runner timeout",
+      "envVarSettings": 1,
+      "type": 4,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-worker-inspection",
+     {
+      "helpText": "experimental worker inspection support",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--trace-exit",
+     {
+      "helpText": "show stack trace when an environment exits",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--node-snapshot",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--icu-data-dir",
+     {
+      "helpText": "set ICU data load path to dir (overrides NODE_ICU_DATA) (note: linked-in ICU data is present)",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-storage-inspection",
+     {
+      "helpText": "experimental storage inspection support",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--completion-bash",
+     {
+      "helpText": "print source-able bash completion script",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--preserve-symlinks",
+     {
+      "helpText": "preserve symbolic links when resolving",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--test-udp-no-try-send",
+     {
+      "helpText": "",
+      "envVarSettings": 1,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--tls-max-v1.3",
+     {
+      "helpText": "set default TLS maximum to TLSv1.3 (default: TLSv1.3)",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
@@ -3337,192 +3715,111 @@
      }
     ],
     [
-     "--experimental-repl-await",
+     "--experimental-eventsource",
      {
-      "helpText": "experimental await keyword support in REPL",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
-     }
-    ],
-    [
-     "--openssl-config",
-     {
-      "helpText": "load OpenSSL configuration from the specified file (overrides OPENSSL_CONF)",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-uncaught",
-     {
-      "helpText": "show stack traces for the `throw` behind uncaught exceptions",
+      "helpText": "experimental EventSource API",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--trace-warnings",
+     "--use-env-proxy",
      {
-      "helpText": "show stack traces on process warnings",
+      "helpText": "parse proxy settings from HTTP_PROXY/HTTPS_PROXY/NO_PROXYenvironment variables and apply the setting in global HTTP/HTTPS clients",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--watch-kill-signal",
+     "--test-skip-pattern",
      {
-      "helpText": "kill signal to send to the process on watch mode restarts(default: SIGTERM)",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "[has_env_file_string]",
-     {
-      "helpText": "",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--prof-process",
-     {
-      "helpText": "process V8 profiler output generated using --prof",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-test-snapshots",
-     {
-      "helpText": "",
-      "envVarSettings": 1,
-      "type": 0,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--global-search-paths",
-     {
-      "helpText": "disable global module search paths",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
-     }
-    ],
-    [
-     "--experimental-global-customevent",
-     {
-      "helpText": "expose experimental CustomEvent on the global scope",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
-     }
-    ],
-    [
-     "--test-coverage-branches",
-     {
-      "helpText": "the branch coverage minimum threshold",
-      "envVarSettings": 0,
-      "type": 4,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--test-update-snapshots",
-     {
-      "helpText": "regenerate test snapshots",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--trace-sigint",
-     {
-      "helpText": "enable printing JavaScript stacktrace on SIGINT",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--import",
-     {
-      "helpText": "ES module to preload (option can be repeated)",
+      "helpText": "run tests whose name do not match this regular expression",
       "envVarSettings": 0,
       "type": 7,
       "defaultIsTrue": false
      }
     ],
     [
-     "--test",
+     "--experimental-report",
      {
-      "helpText": "launch test runner on startup",
-      "envVarSettings": 1,
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-modules",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--permission-audit",
+     {
+      "helpText": "enable audit only for the permission system",
+      "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--localstorage-file",
+     "--openssl-legacy-provider",
      {
-      "helpText": "file used to persist localStorage data",
+      "helpText": "enable OpenSSL 3.0 legacy provider",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--v8-pool-size",
+     {
+      "helpText": "set V8's thread pool size",
+      "envVarSettings": 0,
+      "type": 3,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-webstorage",
+     {
+      "helpText": "experimental Web Storage API",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--experimental-vm-modules",
+     {
+      "helpText": "experimental ES Module support in vm module",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--report-dir",
+     {
+      "helpText": "define custom report pathname. (default: current working directory)",
       "envVarSettings": 0,
       "type": 5,
       "defaultIsTrue": false
      }
     ],
     [
-     "--experimental-config-file",
+     "--network-family-autoselection-attempt-timeout",
      {
-      "helpText": "set config file from supplied file",
-      "envVarSettings": 1,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--redirect-warnings",
-     {
-      "helpText": "write warnings to file instead of stderr",
-      "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--max-http-header-size",
-     {
-      "helpText": "set the maximum size of HTTP headers (default: 16384 (16KB))",
+      "helpText": "Sets the default value for the network family autoselection attempt timeout.",
       "envVarSettings": 0,
       "type": 4,
       "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-default-config-file",
-     {
-      "helpText": "set config file from default config file",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--experimental-require-module",
-     {
-      "helpText": "Allow loading synchronous ES Modules in require().",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
      }
     ],
     [
@@ -3562,6 +3859,24 @@
      }
     ],
     [
+     "--verify-base-objects",
+     {
+      "helpText": "",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--watch",
+     {
+      "helpText": "run in watch mode",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
      "--interactive",
      {
       "helpText": "always enter the REPL even if stdin does not appear to be a terminal",
@@ -3576,6 +3891,15 @@
       "helpText": "",
       "envVarSettings": 0,
       "type": 0,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--force-node-api-uncaught-exceptions-policy",
+     {
+      "helpText": "enforces 'uncaughtException' event on Node API asynchronous callbacks",
+      "envVarSettings": 0,
+      "type": 2,
       "defaultIsTrue": false
      }
     ],
@@ -3598,34 +3922,7 @@
      }
     ],
     [
-     "--force-node-api-uncaught-exceptions-policy",
-     {
-      "helpText": "enforces 'uncaughtException' event on Node API asynchronous callbacks",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--prof",
-     {
-      "helpText": "Generate V8 profiler output.",
-      "envVarSettings": 1,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--report-exclude-env",
-     {
-      "helpText": "Exclude environment variables when generating report (default: false)",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--expose-internals",
+     "[has_eval_string]",
      {
       "helpText": "",
       "envVarSettings": 1,
@@ -3643,29 +3940,11 @@
      }
     ],
     [
-     "--tls-keylog",
+     "--napi-modules",
      {
-      "helpText": "log TLS decryption keys to named file for traffic analysis",
+      "helpText": "",
       "envVarSettings": 0,
-      "type": 5,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--pending-deprecation",
-     {
-      "helpText": "emit pending deprecation warnings",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--tls-min-v1.2",
-     {
-      "helpText": "set default TLS minimum to TLSv1.2 (default: TLSv1.2)",
-      "envVarSettings": 0,
-      "type": 2,
+      "type": 0,
       "defaultIsTrue": false
      }
     ],
@@ -3676,24 +3955,6 @@
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
-     }
-    ],
-    [
-     "--stack-trace-limit",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 3,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--extra-info-on-fatal-exception",
-     {
-      "helpText": "hide extra information on fatal exception that causes exit",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": true
      }
     ],
     [
@@ -3724,7 +3985,25 @@
      }
     ],
     [
-     "--max-semi-space-size",
+     "--title",
+     {
+      "helpText": "the process title to use on startup",
+      "envVarSettings": 0,
+      "type": 5,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--disallow-code-generation-from-strings",
+     {
+      "helpText": "disallow eval and friends",
+      "envVarSettings": 0,
+      "type": 1,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--perf-basic-prof-only-functions",
      {
       "helpText": "",
       "envVarSettings": 0,
@@ -3733,63 +4012,36 @@
      }
     ],
     [
-     "--force-context-aware",
+     "--warnings",
      {
-      "helpText": "disable loading non-context-aware addons",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--perf-prof-unwinding-info",
-     {
-      "helpText": "",
-      "envVarSettings": 0,
-      "type": 1,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--tls-min-v1.0",
-     {
-      "helpText": "set default TLS minimum to TLSv1.0 (default: TLSv1.2)",
-      "envVarSettings": 0,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--inspect-brk-node",
-     {
-      "helpText": "",
-      "envVarSettings": 1,
-      "type": 2,
-      "defaultIsTrue": false
-     }
-    ],
-    [
-     "--deprecation",
-     {
-      "helpText": "silence deprecation warnings",
+      "helpText": "silence all process warnings",
       "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": true
      }
     ],
     [
-     "--test-force-exit",
+     "--use-system-ca",
      {
-      "helpText": "force test runner to exit upon completion",
-      "envVarSettings": 1,
+      "helpText": "use system's CA store",
+      "envVarSettings": 0,
       "type": 2,
       "defaultIsTrue": false
      }
     ],
     [
-     "--report-signal",
+     "--experimental-print-required-tla",
      {
-      "helpText": "causes diagnostic report to be produced on provided signal, unsupported in Windows. (default: SIGUSR2)",
+      "helpText": "Print pending top-level await. If --require-module is true, evaluate asynchronous graphs loaded by `require()` but do not run the microtasks, in order to find and print top-level await in the graph",
+      "envVarSettings": 0,
+      "type": 2,
+      "defaultIsTrue": false
+     }
+    ],
+    [
+     "--tls-keylog",
+     {
+      "helpText": "log TLS decryption keys to named file for traffic analysis",
       "envVarSettings": 0,
       "type": 5,
       "defaultIsTrue": false
@@ -3798,44 +4050,6 @@
    ],
    "aliases": [
     [
-     "--debug-port",
-     [
-      "--inspect-port"
-     ]
-    ],
-    [
-     "--inspect=",
-     [
-      "--inspect-port",
-      "--inspect"
-     ]
-    ],
-    [
-     "-i",
-     [
-      "--interactive"
-     ]
-    ],
-    [
-     "--debug=",
-     [
-      "--debug"
-     ]
-    ],
-    [
-     "--debug-brk=",
-     [
-      "--debug-brk"
-     ]
-    ],
-    [
-     "--inspect-brk=",
-     [
-      "--inspect-port",
-      "--inspect-brk"
-     ]
-    ],
-    [
      "--inspect-wait=",
      [
       "--inspect-port",
@@ -3843,9 +4057,9 @@
      ]
     ],
     [
-     "-C",
+     "--experimental-config-file",
      [
-      "--conditions"
+      "--config-file"
      ]
     ],
     [
@@ -3856,47 +4070,15 @@
      ]
     ],
     [
-     "--enable-network-family-autoselection",
+     "-C",
      [
-      "--network-family-autoselection"
+      "--conditions"
      ]
     ],
     [
-     "--prof-process",
+     "--experimental-strip-types",
      [
-      "--prof-process",
-      "--"
-     ]
-    ],
-    [
-     "--loader",
-     [
-      "--experimental-loader"
-     ]
-    ],
-    [
-     "--inspect-brk-node=",
-     [
-      "--inspect-port",
-      "--inspect-brk-node"
-     ]
-    ],
-    [
-     "-c",
-     [
-      "--check"
-     ]
-    ],
-    [
-     "-e",
-     [
-      "--eval"
-     ]
-    ],
-    [
-     "--experimental-permission",
-     [
-      "--permission"
+      "--strip-types"
      ]
     ],
     [
@@ -3906,9 +4088,54 @@
      ]
     ],
     [
-     "--print <arg>",
+     "-i",
      [
-      "-pe"
+      "--interactive"
+     ]
+    ],
+    [
+     "--inspect-brk=",
+     [
+      "--inspect-port",
+      "--inspect-brk"
+     ]
+    ],
+    [
+     "--debug-brk=",
+     [
+      "--debug-brk"
+     ]
+    ],
+    [
+     "--debug=",
+     [
+      "--debug"
+     ]
+    ],
+    [
+     "--inspect=",
+     [
+      "--inspect-port",
+      "--inspect"
+     ]
+    ],
+    [
+     "--loader",
+     [
+      "--experimental-loader"
+     ]
+    ],
+    [
+     "--debug-port",
+     [
+      "--inspect-port"
+     ]
+    ],
+    [
+     "--prof-process",
+     [
+      "--prof-process",
+      "--"
      ]
     ],
     [
@@ -3931,6 +4158,12 @@
      ]
     ],
     [
+     "--print <arg>",
+     [
+      "-pe"
+     ]
+    ],
+    [
      "--es-module-specifier-resolution",
      [
       "--experimental-specifier-resolution"
@@ -3943,15 +4176,59 @@
      ]
     ],
     [
+     "--report-directory",
+     [
+      "--report-dir"
+     ]
+    ],
+    [
      "-p",
      [
       "--print"
      ]
     ],
     [
-     "--report-directory",
+     "--inspect-brk-node=",
      [
-      "--report-dir"
+      "--inspect-port",
+      "--inspect-brk-node"
+     ]
+    ],
+    [
+     "-c",
+     [
+      "--check"
+     ]
+    ],
+    [
+     "-e",
+     [
+      "--eval"
+     ]
+    ],
+    [
+     "--experimental-test-isolation",
+     [
+      "--test-isolation"
+     ]
+    ],
+    [
+     "--enable-network-family-autoselection",
+     [
+      "--network-family-autoselection"
+     ]
+    ],
+    [
+     "--force-fips=",
+     [
+      "[force_fips_crypto_policy]",
+      "--force-fips"
+     ]
+    ],
+    [
+     "--experimental-default-config-file",
+     [
+      "--config-file"
      ]
     ]
    ]
@@ -3989,6 +4266,7 @@
    "constants": {
     "NODE_PERFORMANCE_GC_MAJOR": 4,
     "NODE_PERFORMANCE_GC_MINOR": 1,
+    "NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP": 2,
     "NODE_PERFORMANCE_GC_INCREMENTAL": 8,
     "NODE_PERFORMANCE_GC_WEAKCB": 16,
     "NODE_PERFORMANCE_GC_FLAGS_NO": 0,
@@ -4002,9 +4280,9 @@
   },
   "fns": [
    "Histogram",
+   "SlidingWindowHistogram",
    "setupObservers",
-   "installGarbageCollectionTracking",
-   "removeGarbageCollectionTracking",
+   "updateGarbageCollectionTracking",
    "notify",
    "loopIdleTime",
    "createELDHistogram",
@@ -4015,18 +4293,27 @@
   "other": {
    "observerCounts": {
     "typed": "Uint32Array",
-    "length": 5
+    "length": 6
    },
    "milestones": {
     "typed": "Float64Array",
     "length": 8
+   },
+   "uvMetricsBuffer": {
+    "typed": "Float64Array",
+    "length": 3
+   },
+   "uvMetricsBigIntBuffer": {
+    "typed": "BigUint64Array",
+    "length": 3
    }
   }
  },
  "permission": {
   "data": {},
   "fns": [
-   "has"
+   "has",
+   "drop"
   ],
   "other": {}
  },
@@ -4087,9 +4374,16 @@
   }
  },
  "process_wrap": {
-  "data": {},
+  "data": {
+   "constants": {
+    "kProcessFlagDetached": 1,
+    "kProcessFlagWindowsHide": 2,
+    "kProcessFlagWindowsVerbatimArguments": 4
+   }
+  },
   "fns": [
-   "Process"
+   "Process",
+   "getEnvPairs"
   ],
   "other": {}
  },
@@ -4098,6 +4392,7 @@
   "fns": [
    "setCoverageDirectory",
    "setSourceMapCacheGetter",
+   "startCoverage",
    "takeCoverage",
    "stopCoverage",
    "endCoverage"
@@ -4164,7 +4459,8 @@
    "kReadBytesOrError": 0,
    "kArrayBufferOffset": 1,
    "kBytesWritten": 2,
-   "kLastWriteWasAsync": 3
+   "kLastWriteWasAsync": 3,
+   "kLastWriteErr": 4
   },
   "fns": [
    "ShutdownWrap",
@@ -4173,7 +4469,7 @@
   "other": {
    "streamBaseState": {
     "typed": "Int32Array",
-    "length": 4
+    "length": 5
    }
   }
  },
@@ -4264,6 +4560,10 @@
     "keys": []
    },
    "trigger_async_id_symbol": {
+    "kind": "[object Symbol]",
+    "keys": []
+   },
+   "builtin_source_text_module_hdo": {
     "kind": "[object Symbol]",
     "keys": []
    },
@@ -4363,6 +4663,7 @@
  "trace_events": {
   "data": {},
   "fns": [
+   "hasAgent",
    "getEnabledCategories",
    "setTraceCategoryStateUpdateHandler",
    "getCategoryEnabledBuffer",
@@ -4373,7 +4674,11 @@
   "other": {}
  },
  "tty_wrap": {
-  "data": {},
+  "data": {
+   "UV_TTY_MODE_NORMAL": 0,
+   "UV_TTY_MODE_IO": 2,
+   "UV_TTY_MODE_RAW_VT": 3
+  },
   "fns": [
    "isTTY",
    "TTY"
@@ -4388,7 +4693,6 @@
    "isAsyncFunction",
    "isBigIntObject",
    "isBooleanObject",
-   "isDataView",
    "isDate",
    "isExternal",
    "isGeneratorFunction",
@@ -4446,6 +4750,13 @@
    }
   }
  },
+ "url_pattern": {
+  "data": {},
+  "fns": [
+   "URLPattern"
+  ],
+  "other": {}
+ },
  "util": {
   "data": {
    "constants": {
@@ -4467,6 +4778,7 @@
    }
   },
   "fns": [
+   "getSharedArrayBufferGrowable",
    "isInsideNodeModules",
    "defineLazyProperties",
    "getPromiseDetails",
@@ -4480,6 +4792,8 @@
    "sleep",
    "parseEnv",
    "arrayBufferViewHasBuffer",
+   "constructSharedArrayBuffer",
+   "markPromiseAsHandled",
    "guessHandleType",
    "isArrayBuffer",
    "isArrayBufferView",
@@ -4505,6 +4819,7 @@
      "arrow_message_private_symbol",
      "contextify_context_private_symbol",
      "decorated_private_symbol",
+     "empty_context_frame_sentinel_symbol",
      "transfer_mode_private_symbol",
      "host_defined_option_symbol",
      "js_transferable_wrapper_private_symbol",
@@ -5231,10 +5546,12 @@
     "code_space",
     "shared_space",
     "trusted_space",
+    "shared_trusted_space",
     "new_large_object_space",
     "large_object_space",
     "code_large_object_space",
     "shared_large_object_space",
+    "shared_trusted_large_object_space",
     "trusted_large_object_space"
    ],
    "kTotalHeapSizeIndex": 0,
@@ -5272,7 +5589,10 @@
    "getCppHeapStatistics",
    "updateHeapSpaceStatisticsBuffer",
    "setFlagsFromString",
+   "startCpuProfile",
+   "stopCpuProfile",
    "isStringOneByteRepresentation",
+   "getHashSeed",
    "GCProfiler"
   ],
   "other": {
@@ -5318,7 +5638,7 @@
  },
  "zlib": {
   "data": {
-   "ZLIB_VERSION": "1.3.1"
+   "ZLIB_VERSION": "1.4"
   },
   "fns": [
    "Zlib",
@@ -5332,39 +5652,41 @@
  },
  "process": {
   "versions": {
-   "node": "22.23.5",
-   "acorn": "8.16.0",
-   "ada": "2.9.2",
-   "amaro": "1.1.8",
+   "node": "24.24.0",
+   "acorn": "8.19.0",
+   "ada": "4.0.0",
+   "amaro": "1.1.11",
    "ares": "1.34.9",
-   "brotli": "1.1.0",
-   "cjs_module_lexer": "2.2.0",
+   "brotli": "1.2.1",
    "cldr": "48.0",
    "icu": "78.3",
-   "llhttp": "9.4.4",
-   "modules": "127",
+   "llhttp": "9.5.0",
+   "merve": "1.2.2",
+   "modules": "137",
    "napi": "10",
-   "nbytes": "0.1.3",
+   "nbytes": "0.1.5",
    "ncrypto": "0.0.1",
-   "nghttp2": "1.69.0",
-   "openssl": "3.5.9",
-   "simdjson": "4.5.0",
-   "simdutf": "6.4.2",
+   "nghttp2": "1.71.0",
+   "nghttp3": "",
+   "ngtcp2": "",
+   "openssl": "3.5.10",
+   "simdjson": "5.3.0",
+   "simdutf": "6.4.0",
    "sqlite": "3.54.1",
    "tz": "2026e",
-   "undici": "6.29.1",
+   "undici": "7.30.4",
    "unicode": "17.0",
-   "uv": "1.51.0",
+   "uv": "1.52.1",
    "uvwasi": "0.0.23",
-   "v8": "12.4.254.21-node.57",
-   "zlib": "1.3.1-e00f703",
-   "zstd": "1.5.7"
+   "v8": "13.6.233.17-node.66",
+   "zlib": "1.4-02826db",
+   "zstd": "1.6.0"
   },
   "release": {
    "name": "node",
-   "lts": "Jod",
-   "sourceUrl": "https://nodejs.org/download/release/v22.23.5/node-v22.23.5.tar.gz",
-   "headersUrl": "https://nodejs.org/download/release/v22.23.5/node-v22.23.5-headers.tar.gz"
+   "lts": "Krypton",
+   "sourceUrl": "https://nodejs.org/download/release/v24.24.0/node-v24.24.0.tar.gz",
+   "headersUrl": "https://nodejs.org/download/release/v24.24.0/node-v24.24.0-headers.tar.gz"
   },
   "features": {
    "inspector": true,
@@ -5378,6 +5700,7 @@
    "openssl_is_boringssl": false,
    "cached_builtins": true,
    "require_module": true,
+   "quic": false,
    "typescript": "strip"
   },
   "config": {
@@ -5385,13 +5708,15 @@
     "use_ccache_win": 0,
     "clang": 0,
     "llvm_version": "0.0",
-    "gas_version": "2.35",
+    "gas_version": "2.45",
+    "node_enable_experimentals": false,
     "node_prefix": "/",
     "node_install_npm": true,
     "node_install_corepack": true,
     "control_flow_guard": false,
     "node_use_amaro": true,
     "debug_node": false,
+    "debug_symbols": false,
     "error_on_warn": false,
     "suppress_all_error_on_warn": false,
     "use_prefix_to_find_headers": false,
@@ -5406,6 +5731,7 @@
     "enable_pgo_generate": false,
     "enable_pgo_use": false,
     "enable_lto": false,
+    "enable_thin_lto": false,
     "single_executable_application": true,
     "node_with_ltcg": false,
     "node_tag": "",
@@ -5415,8 +5741,8 @@
     "node_no_browser_globals": false,
     "node_shared": false,
     "libdir": "lib",
-    "node_module_version": 127,
-    "shlib_suffix": "so.127",
+    "node_module_version": 137,
+    "shlib_suffix": "so.137",
     "asan": 0,
     "ubsan": 0,
     "coverage": false,
@@ -5468,6 +5794,7 @@
      "lib/internal/async_hooks.js",
      "lib/internal/async_local_storage/async_context_frame.js",
      "lib/internal/async_local_storage/async_hooks.js",
+     "lib/internal/async_local_storage/run_scope.js",
      "lib/internal/blob.js",
      "lib/internal/blocklist.js",
      "lib/internal/bootstrap/node.js",
@@ -5493,35 +5820,47 @@
      "lib/internal/console/global.js",
      "lib/internal/constants.js",
      "lib/internal/crypto/aes.js",
+     "lib/internal/crypto/argon2.js",
      "lib/internal/crypto/certificate.js",
      "lib/internal/crypto/cfrg.js",
+     "lib/internal/crypto/chacha20_poly1305.js",
      "lib/internal/crypto/cipher.js",
      "lib/internal/crypto/diffiehellman.js",
      "lib/internal/crypto/ec.js",
      "lib/internal/crypto/hash.js",
      "lib/internal/crypto/hashnames.js",
      "lib/internal/crypto/hkdf.js",
+     "lib/internal/crypto/kem.js",
+     "lib/internal/crypto/kem_hybrids.js",
      "lib/internal/crypto/keygen.js",
      "lib/internal/crypto/keys.js",
      "lib/internal/crypto/mac.js",
+     "lib/internal/crypto/ml_dsa.js",
+     "lib/internal/crypto/ml_kem.js",
      "lib/internal/crypto/pbkdf2.js",
+     "lib/internal/crypto/provider_mac.js",
      "lib/internal/crypto/random.js",
      "lib/internal/crypto/rsa.js",
      "lib/internal/crypto/scrypt.js",
      "lib/internal/crypto/sig.js",
      "lib/internal/crypto/util.js",
      "lib/internal/crypto/webcrypto.js",
+     "lib/internal/crypto/webcrypto_util.js",
      "lib/internal/crypto/webidl.js",
      "lib/internal/crypto/x509.js",
      "lib/internal/data_url.js",
      "lib/internal/debugger/inspect.js",
      "lib/internal/debugger/inspect_client.js",
+     "lib/internal/debugger/inspect_helpers.js",
+     "lib/internal/debugger/inspect_probe.js",
      "lib/internal/debugger/inspect_repl.js",
      "lib/internal/dgram.js",
      "lib/internal/dns/callback_resolver.js",
      "lib/internal/dns/promises.js",
      "lib/internal/dns/utils.js",
      "lib/internal/encoding.js",
+     "lib/internal/encoding/single-byte.js",
+     "lib/internal/encoding/util.js",
      "lib/internal/error_serdes.js",
      "lib/internal/errors.js",
      "lib/internal/errors/error_source.js",
@@ -5555,11 +5894,13 @@
      "lib/internal/inspector/network_http2.js",
      "lib/internal/inspector/network_resources.js",
      "lib/internal/inspector/network_undici.js",
+     "lib/internal/inspector/webstorage.js",
      "lib/internal/inspector_async_hook.js",
      "lib/internal/inspector_network_tracking.js",
      "lib/internal/js_stream_socket.js",
      "lib/internal/legacy/processbinding.js",
      "lib/internal/linkedlist.js",
+     "lib/internal/locks.js",
      "lib/internal/main/check_syntax.js",
      "lib/internal/main/embedding.js",
      "lib/internal/main/eval_stdin.js",
@@ -5578,7 +5919,6 @@
      "lib/internal/modules/customization_hooks.js",
      "lib/internal/modules/esm/assert.js",
      "lib/internal/modules/esm/create_dynamic_module.js",
-     "lib/internal/modules/esm/formats.js",
      "lib/internal/modules/esm/get_format.js",
      "lib/internal/modules/esm/hooks.js",
      "lib/internal/modules/esm/initialize_import_meta.js",
@@ -5593,6 +5933,7 @@
      "lib/internal/modules/esm/worker.js",
      "lib/internal/modules/helpers.js",
      "lib/internal/modules/package_json_reader.js",
+     "lib/internal/modules/package_map.js",
      "lib/internal/modules/run_main.js",
      "lib/internal/modules/typescript.js",
      "lib/internal/navigator.js",
@@ -5625,6 +5966,7 @@
      "lib/internal/process/worker_thread_only.js",
      "lib/internal/promise_hooks.js",
      "lib/internal/querystring.js",
+     "lib/internal/quic/diagnostics.js",
      "lib/internal/quic/quic.js",
      "lib/internal/quic/state.js",
      "lib/internal/quic/stats.js",
@@ -5636,6 +5978,7 @@
      "lib/internal/readline/utils.js",
      "lib/internal/repl.js",
      "lib/internal/repl/await.js",
+     "lib/internal/repl/completion.js",
      "lib/internal/repl/history.js",
      "lib/internal/repl/utils.js",
      "lib/internal/socket_list.js",
@@ -5652,7 +5995,20 @@
      "lib/internal/streams/duplexify.js",
      "lib/internal/streams/duplexpair.js",
      "lib/internal/streams/end-of-stream.js",
+     "lib/internal/streams/fast-utf8-stream.js",
      "lib/internal/streams/from.js",
+     "lib/internal/streams/iter/broadcast.js",
+     "lib/internal/streams/iter/classic.js",
+     "lib/internal/streams/iter/consumers.js",
+     "lib/internal/streams/iter/duplex.js",
+     "lib/internal/streams/iter/from.js",
+     "lib/internal/streams/iter/pull.js",
+     "lib/internal/streams/iter/push.js",
+     "lib/internal/streams/iter/ringbuffer.js",
+     "lib/internal/streams/iter/share.js",
+     "lib/internal/streams/iter/transform.js",
+     "lib/internal/streams/iter/types.js",
+     "lib/internal/streams/iter/utils.js",
      "lib/internal/streams/lazy_transform.js",
      "lib/internal/streams/legacy.js",
      "lib/internal/streams/operators.js",
@@ -5674,19 +6030,20 @@
      "lib/internal/test_runner/reporter/dot.js",
      "lib/internal/test_runner/reporter/junit.js",
      "lib/internal/test_runner/reporter/lcov.js",
+     "lib/internal/test_runner/reporter/rerun.js",
      "lib/internal/test_runner/reporter/spec.js",
      "lib/internal/test_runner/reporter/tap.js",
      "lib/internal/test_runner/reporter/utils.js",
      "lib/internal/test_runner/reporter/v8-serializer.js",
      "lib/internal/test_runner/runner.js",
      "lib/internal/test_runner/snapshot.js",
+     "lib/internal/test_runner/tag_filter.js",
      "lib/internal/test_runner/test.js",
      "lib/internal/test_runner/tests_stream.js",
      "lib/internal/test_runner/utils.js",
      "lib/internal/timers.js",
      "lib/internal/tls/common.js",
      "lib/internal/tls/secure-context.js",
-     "lib/internal/tls/secure-pair.js",
      "lib/internal/tls/wrap.js",
      "lib/internal/trace_events_async_hooks.js",
      "lib/internal/tty.js",
@@ -5694,17 +6051,18 @@
      "lib/internal/util.js",
      "lib/internal/util/colors.js",
      "lib/internal/util/comparisons.js",
+     "lib/internal/util/debounce.js",
      "lib/internal/util/debuglog.js",
      "lib/internal/util/diff.js",
      "lib/internal/util/inspect.js",
      "lib/internal/util/inspector.js",
      "lib/internal/util/parse_args/parse_args.js",
      "lib/internal/util/parse_args/utils.js",
+     "lib/internal/util/throttle.js",
      "lib/internal/util/trace_sigint.js",
      "lib/internal/util/types.js",
      "lib/internal/v8/startup_snapshot.js",
      "lib/internal/v8_prof_polyfill.js",
-     "lib/internal/v8_prof_processor.js",
      "lib/internal/validators.js",
      "lib/internal/vm.js",
      "lib/internal/vm/module.js",
@@ -5737,6 +6095,7 @@
      "lib/process.js",
      "lib/punycode.js",
      "lib/querystring.js",
+     "lib/quic.js",
      "lib/readline.js",
      "lib/readline/promises.js",
      "lib/repl.js",
@@ -5744,6 +6103,7 @@
      "lib/sqlite.js",
      "lib/stream.js",
      "lib/stream/consumers.js",
+     "lib/stream/iter.js",
      "lib/stream/promises.js",
      "lib/stream/web.js",
      "lib/string_decoder.js",
@@ -5762,10 +6122,10 @@
      "lib/vm.js",
      "lib/wasi.js",
      "lib/worker_threads.js",
-     "lib/zlib.js"
+     "lib/zlib.js",
+     "lib/zlib/iter.js"
     ],
     "node_cctest_sources": [
-     "src/node_snapshot_stub.cc",
      "test/cctest/inspector/test_network_requests_buffer.cc",
      "test/cctest/inspector/test_node_protocol.cc",
      "test/cctest/node_test_fixture.cc",
@@ -5773,26 +6133,32 @@
      "test/cctest/test_base64.cc",
      "test/cctest/test_base_object_ptr.cc",
      "test/cctest/test_cppgc.cc",
-     "test/cctest/test_crypto_clienthello.cc",
      "test/cctest/test_dataqueue.cc",
+     "test/cctest/test_diagnostics_channel.cc",
      "test/cctest/test_environment.cc",
      "test/cctest/test_inspector_socket.cc",
      "test/cctest/test_inspector_socket_server.cc",
      "test/cctest/test_json_utils.cc",
      "test/cctest/test_linked_binding.cc",
+     "test/cctest/test_lru_cache.cc",
      "test/cctest/test_node_api.cc",
      "test/cctest/test_node_crypto.cc",
      "test/cctest/test_node_crypto_env.cc",
+     "test/cctest/test_node_ipc_serdes.cc",
      "test/cctest/test_node_postmortem_metadata.cc",
      "test/cctest/test_node_task_runner.cc",
      "test/cctest/test_path.cc",
      "test/cctest/test_per_process.cc",
      "test/cctest/test_platform.cc",
+     "test/cctest/test_quic_arena.cc",
      "test/cctest/test_quic_cid.cc",
      "test/cctest/test_quic_error.cc",
+     "test/cctest/test_quic_preferredaddress.cc",
+     "test/cctest/test_quic_tokenbucket.cc",
      "test/cctest/test_quic_tokens.cc",
      "test/cctest/test_report.cc",
      "test/cctest/test_sockaddr.cc",
+     "test/cctest/test_string_bytes.cc",
      "test/cctest/test_traced_value.cc",
      "test/cctest/test_util.cc",
      "test/cctest/node_test_fixture.h"
@@ -5806,6 +6172,11 @@
     "node_shared_simdutf": false,
     "node_shared_brotli": false,
     "node_shared_cares": false,
+    "node_shared_gtest_libraries": [],
+    "node_shared_gtest": false,
+    "node_shared_hdr_histogram": false,
+    "node_shared_merve": false,
+    "node_shared_nbytes": false,
     "node_shared_nghttp2": false,
     "node_shared_nghttp3": false,
     "node_shared_ngtcp2": false,
@@ -5816,20 +6187,19 @@
     "v8_enable_webassembly": 1,
     "v8_enable_javascript_promise_hooks": 1,
     "v8_enable_lite_mode": 0,
-    "v8_enable_gdbjit": 0,
+    "v8_enable_gdbjit": 1,
     "v8_optimized_debug": 1,
     "dcheck_always_on": 0,
     "v8_enable_object_print": 1,
     "v8_random_seed": 0,
     "v8_promise_internal_field_count": 1,
     "v8_use_siphash": 1,
-    "v8_enable_maglev": 0,
+    "v8_enable_maglev": 1,
     "v8_enable_pointer_compression": 0,
     "v8_enable_sandbox": 0,
     "v8_enable_pointer_compression_shared_cage": 0,
     "v8_enable_external_code_space": 0,
     "v8_enable_31bit_smis_on_64bit_arch": 0,
-    "v8_enable_shared_ro_heap": 1,
     "v8_enable_extensible_ro_snapshot": 0,
     "v8_trace_maps": 0,
     "node_use_v8_platform": true,
@@ -5845,7 +6215,9 @@
     "openssl_is_fips": false,
     "node_fipsinstall": false,
     "node_without_node_options": false,
-    "openssl_quic": false,
+    "openssl_version": 810549423,
+    "openssl_is_boringssl": false,
+    "node_use_quic": false,
     "icu_small": false,
     "v8_enable_i18n_support": 1,
     "icu_gyp_path": "tools/icu/icu-generic.gyp",
@@ -5856,8 +6228,6 @@
     "v8_enable_inspector": 1,
     "node_section_ordering_info": "",
     "node_builtin_shareable_builtins": [
-     "deps/cjs-module-lexer/lexer.js",
-     "deps/cjs-module-lexer/dist/lexer.js",
      "deps/undici/undici.js",
      "deps/amaro/dist/index.js"
     ],
@@ -5875,11 +6245,11 @@
     "configurations": {
      "Release": {
       "variables": {},
-      "v8_enable_v8_checks": 1
+      "v8_enable_v8_checks": 0
      },
      "Debug": {
       "variables": {},
-      "v8_enable_v8_checks": 0
+      "v8_enable_v8_checks": 1
      }
     }
    }

@@ -186,7 +186,7 @@ Object.assign(impls, {
         while (step(this, s) === SQLITE.ROW);
         x.sqlite3_reset(s);
         const db = this[kOwner][kDb], changes = x.sqlite3_changes64(db), id = x.sqlite3_last_insert_rowid(db);
-        return this[kFlags].readBigInts ? { lastInsertRowid: id, changes } : { lastInsertRowid: Number(id), changes: Number(changes) };
+        return this[kFlags].readBigInts ? { changes, lastInsertRowid: id } : { changes: Number(changes), lastInsertRowid: Number(id) };
       }
       iterate(...args) {
         const s = bind(this, args), st = this;

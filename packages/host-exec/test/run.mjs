@@ -53,7 +53,7 @@ function check(c, r) {
     if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun);
     else if (c.fallback.reason && !c.fallback.reason.test(r.fallback.reason ?? "")) errs.push("fallback reason " + JSON.stringify(r.fallback.reason) + ", expected " + c.fallback.reason);
   }
-  else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
+  else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + (r.fallback ? " (fell back: " + r.fallback.reason + ")" : "") + ", expected " + (c.code ?? 0));
   // stdoutOr: what an engine that does otherwise prints (the realm's engine's order, a feature it has not got).
   if (c.stdout !== undefined && r.stdout !== c.stdout && !c.stdoutOr?.includes(r.stdout)) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));

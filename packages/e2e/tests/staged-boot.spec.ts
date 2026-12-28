@@ -17,7 +17,7 @@ test('waitFor host: host processes and the workspace before the guest; guest pro
       console.log(browserName, wait, snapshot ? 'boot snapshot' : 'cold', JSON.stringify(r));
       expect(r.ok, r.error).toBe(true);
       expect(r.t.hostExec).toBe('on');
-      expect(r.t.hostNodeOut).toMatch(/^v22\.\d+\.\d+ linux$/);
+      expect(r.t.hostNodeOut).toMatch(/^v24\.\d+\.\d+ linux$/);
       expect(r.t.echo).toBe('up\n');
       expect(r.t.guestLs).toContain('a.js');
       if (wait === 'host') {
@@ -32,7 +32,7 @@ test('waitFor host: host processes and the workspace before the guest; guest pro
   console.log(browserName, 'host', 'execution origin', JSON.stringify(r));
   expect(r.ok, r.error).toBe(true);
   expect(r.t.guestStateAtBoot).toBe('booting');
-  expect(r.t.hostNodeOut).toMatch(/^v22\.\d+\.\d+ linux$/);
+  expect(r.t.hostNodeOut).toMatch(/^v24\.\d+\.\d+ linux$/);
   expect(r.t.echo).toBe('up\n');
   expect(r.agent).toMatch(/webpod-agent/);
   expect(r.bootedFrom).toBe(boot ? 'snapshot' : 'cold');

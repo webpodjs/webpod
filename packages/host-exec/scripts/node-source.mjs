@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 const here = new URL("..", import.meta.url).pathname;
 // What the build takes from the tree (scripts/build.mjs).
-export const MEMBERS = ["LICENSE", "src/node_version.h", "lib", "deps/acorn", "deps/minimatch", "deps/cjs-module-lexer", "deps/undici", "deps/amaro"];
+export const MEMBERS = ["LICENSE", "src/node_version.h", "lib", "deps/acorn", "deps/minimatch", "deps/undici", "deps/amaro"];
 
 export class SourceUnavailable extends Error {}
 

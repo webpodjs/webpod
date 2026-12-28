@@ -73,13 +73,17 @@ Object.assign(impls, {
         onread?.call(this, ab);
       }
       flush() { while (this.reading && this.queue.length) this.emitRead(this.queue.shift()); }
+      // node 24's StreamBase writes: without a req (stream_base_commons' writes), the WriteWrap of a write that completes
+      // later is made here and returned, a write done at once returns 0 (or its error); with one (child_process' IPC
+      // writes), 0 and req completes. kLastWriteErr: the error.
       writeBytes(req, bytes) {
-        const s = state();
-        s[2] = bytes.length; s[3] = 0;
-        if (this.sinkClosed()) return UV_EPIPE;
+        const s = state(), lazy = req == null;
+        s[2] = bytes.length; s[3] = 0; s[4] = 0;
+        if (this.sinkClosed()) { s[4] = UV_EPIPE; return UV_EPIPE; }
         this.bytesWritten += bytes.length;
+        if (lazy) { req = new (ctx.internalBinding("stream_wrap").WriteWrap)(); req.writeStatus = null; }
         // A sink that cannot take the bytes yet (a unix socket's full window) completes req later.
-        if (this.sink(Uint8Array.from(bytes), req)) s[3] = 1;
+        if (this.sink(Uint8Array.from(bytes), req)) { s[3] = 1; return lazy ? req : 0; }
         return 0;
       }
       writeBuffer(req, buf) { return this.writeBytes(req, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)); }
@@ -449,20 +453,30 @@ Object.assign(impls, {
       key() { return this.words.reduce((n, x) => (n << 16n) | BigInt(x), 0n); }
     }
     const fam = (a) => (a.type === AF_INET ? "IPv4" : "IPv6");
+    // Its rules as node 24 lists them: the addresses (by their 128-bit key: an IPv4 address and its IPv4-mapped form are
+    // one), then the subnets and the ranges, the latest first.
     class BlockList {
-      constructor() { this.rules = []; }
-      addAddress(a) { this.rules.unshift({ text: "Address: " + fam(a) + " " + a.text, test: (k) => k === a.key() }); }
+      constructor() { this.addresses = new Map(); this.subnets = []; this.ranges = []; }
+      addAddress(a) { this.addresses.set(a.key(), "Address: " + fam(a) + " " + a.text); }
+      addAddresses(list) { for (const a of list) this.addAddress(a); }
+      removeAddress(a) { this.addresses.delete(a.key()); }
       addRange(a, b) {
         if (a.key() > b.key()) return false;
-        this.rules.unshift({ text: "Range: " + fam(a) + " " + a.text + "-" + b.text, test: (k) => k >= a.key() && k <= b.key() });
+        this.ranges.unshift({ a, b, text: "Range: " + fam(a) + " " + a.text + "-" + b.text, test: (k) => k >= a.key() && k <= b.key() });
         return true;
       }
+      removeRange(a, b) { const i = this.ranges.findIndex((r) => r.a.key() === a.key() && r.b.key() === b.key() && r.a.type === a.type); if (i >= 0) this.ranges.splice(i, 1); }
       addSubnet(a, prefix) {
         const bits = a.type === AF_INET ? prefix + 96 : prefix, mask = bits === 0 ? 0n : ((1n << BigInt(bits)) - 1n) << BigInt(128 - bits);
-        this.rules.unshift({ text: "Subnet: " + fam(a) + " " + a.text + "/" + prefix, test: (k) => (k & mask) === (a.key() & mask) });
+        this.subnets.unshift({ a, prefix, text: "Subnet: " + fam(a) + " " + a.text + "/" + prefix, test: (k) => (k & mask) === (a.key() & mask) });
       }
-      check(a) { const k = a.key(); return this.rules.some((r) => r.test(k)); }
-      getRules() { return this.rules.map((r) => r.text); }
+      removeSubnet(a, prefix) { const i = this.subnets.findIndex((r) => r.a.key() === a.key() && r.a.type === a.type && r.prefix === prefix); if (i >= 0) this.subnets.splice(i, 1); }
+      check(a) { const k = a.key(); return this.addresses.has(k) || this.subnets.some((r) => r.test(k)) || this.ranges.some((r) => r.test(k)); }
+      // (an address that does not parse: not blocked)
+      checkString(address, family) { let a; try { a = new SocketAddress(address, 0, family, 0); } catch { return false; } return this.check(a); }
+      getRules() { return [...this.addresses.values(), ...this.subnets.map((r) => r.text), ...this.ranges.map((r) => r.text)]; }
+      getSize() { return this.addresses.size + this.subnets.length + this.ranges.length; }
+      clear() { this.addresses.clear(); this.subnets = []; this.ranges = []; }
     }
     return { BlockList, SocketAddress, AF_INET, AF_INET6 };
   },

@@ -2,6 +2,8 @@
 // realm's native WHATWG URL (captured before node's bootstrap replaces globalThis.URL).
 import { impls } from "./impls.js";
 const NativeURL = globalThis.URL;
+// The realm's URLPattern (node's lib puts its own global over it), where it has one.
+const NativeURLPattern = globalThis.URLPattern;
 const OMITTED = 0xffffffff;
 const SCHEME = { "http:": 0, "https:": 2, "ws:": 3, "ftp:": 4, "wss:": 5, "file:": 6 };
 
@@ -38,6 +40,8 @@ function punyDecode(input) {
 const toUnicode = (host) => host.split(".").map((l) => { try { return l.startsWith("xn--") ? punyDecode(l.slice(4)) : l; } catch { return l; } }).join(".");
 
 Object.assign(impls, {
+  // URLPattern (ada's in node): the realm's, the same WHATWG API; without one, the stub (the process falls back).
+  url_pattern: (ctx, b) => (typeof NativeURLPattern === "function" ? { URLPattern: NativeURLPattern } : {}),
   url: (ctx, b) => {
     const comps = b.urlComponents;
     const invalid = (input, base) => new (ctx.requireBuiltin("internal/errors").codes.ERR_INVALID_URL)(input, base);
