@@ -1,6 +1,41 @@
 // Small bindings: uv, trace_events, contextify (CJS compile), credentials helpers, timers glue.
 import { impls } from "./impls.js";
+// The realm's Web Locks (node's bootstrap puts its own navigator over the realm's).
+const realmLocks = globalThis.navigator?.locks ?? null;
 Object.assign(impls, {
+  // node:sea (node_sea.cc): a host process is no single executable application.
+  sea: () => ({ isSea: () => false, isExperimentalSeaWarningNeeded: () => false, getAsset: () => undefined, getAssetKeys: () => [] }),
+  // node 24's Web Locks (navigator.locks, node_locks.cc): a process's locks, every thread's, as the realm's of names
+  // of this process's own (its page session and pid). A request's callback runs in this process's loop; a lock stolen
+  // from it ends its request with LOCK_STOLEN, as there.
+  locks: (ctx, b) => {
+    if (!realmLocks) return {};
+    const prefix = () => "webpod-node-lock:" + (ctx.host.session || "-") + ":" + ctx.process.pid + ":";
+    const clients = new Map();
+    return {
+      request: (name, clientId, mode, steal, ifAvailable, callback) => {
+        ctx.loop.ref();
+        const key = prefix() + name;
+        const released = realmLocks.request(key, { mode, steal, ifAvailable }, (lock) => new Promise((resolve, reject) => {
+          if (lock) clients.set(key, clientId);
+          ctx.loop.callback(() => {
+            let r;
+            try { r = callback(lock ? { name, mode: lock.mode } : null); } catch (e) { return reject(e); }
+            Promise.resolve(r).then(resolve, reject);
+          });
+        }));
+        return new Promise((resolve, reject) => released.then(
+          (v) => { ctx.loop.unref(); ctx.loop.callback(() => resolve(v)); },
+          (e) => { ctx.loop.unref(); ctx.loop.callback(() => reject(e?.name === "AbortError" && steal !== true ? new Error(b.LOCK_STOLEN_ERROR) : e)); },
+        ));
+      },
+      query: async () => {
+        const q = await realmLocks.query(), p = prefix();
+        const mine = (list) => (list ?? []).filter((l) => l.name?.startsWith(p)).map((l) => ({ name: l.name.slice(p.length), mode: l.mode, clientId: clients.get(l.name) ?? l.clientId }));
+        return { held: mine(q.held), pending: mine(q.pending) };
+      },
+    };
+  },
   uv: (ctx, b, ref) => {
     const map = new Map(ref.errmap);
     return { errmap: new Map(ref.errmap), errname: (e) => map.get(e)?.[0] ?? "Unknown system error " + e, getErrorMap: () => new Map(ref.errmap), getErrorMessage: (e) => map.get(e)?.[1] ?? "Unknown system error " + e };
@@ -62,7 +97,9 @@ Object.assign(impls, {
       shouldReportOnUncaughtException: () => state.onUncaught, setReportOnUncaughtException: (v) => { state.onUncaught = v; },
     };
   },
-  trace_events: () => ({ getCategoryEnabledBuffer: () => new Uint8Array(1), isTraceCategoryEnabled: () => false, trace: () => {}, setTraceCategoryStateUpdateHandler: () => {}, getEnabledCategories: () => undefined }),
+  trace_events: () => ({ getCategoryEnabledBuffer: () => new Uint8Array(1), isTraceCategoryEnabled: () => false, trace: () => {}, setTraceCategoryStateUpdateHandler: () => {}, getEnabledCategories: () => undefined, hasAgent: () => false }),
+  // The channels node's C++ publishes to (linked by name, their subscriber counts in `subscribers`): none here.
+  diagnostics_channel: () => ({ linkNativeChannel: () => {}, notifyChannelActive: () => {}, notifyChannelInactive: () => {} }),
   contextify: (ctx) => {
     const IMPORT_CALL = /\bimport\s*\(/;
     const ESM_HINTS = [/Cannot use import statement outside a module/, /Unexpected token 'export'/, /Cannot use 'import\.meta' outside a module/, /await is only valid in async functions/];
@@ -146,7 +183,8 @@ Object.assign(impls, {
         }
       },
       compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId) => {
-        const c = covered(code, "function", filename);
+        // (its import(): by its host-defined option, webpod_esm scriptImports)
+        const c = covered(code, "function", filename, ctx.internalBinding("webpod_esm").scriptImports(hostDefinedOptionId, filename));
         const fn = compile(params ?? [], c.code, filename, c.map);
         // The key node's vm registers importModuleDynamically under (esm/utils registerModule), as ContextifyScript's.
         if (hostDefinedOptionId !== undefined) Object.defineProperty(fn, ctx.privateSymbols.host_defined_option_symbol, { value: hostDefinedOptionId });
@@ -166,9 +204,9 @@ Object.assign(impls, {
           }
           this.internal = code === "this";
           // import() in it (node -e, vm with the main context's loader) goes to Node's loader, relative to the file
-          // when the script has one, else to the cwd, as in node.
-          const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
-          const c = covered(code, "script", filename, (src, edits) => ctx.internalBinding("webpod_esm").rewriteScript(src, parent, edits));
+          // when the script has one, else to the cwd, as in node; with an importModuleDynamically of the program's, to
+          // that (webpod_esm scriptImports).
+          const c = covered(code, "script", filename, ctx.internalBinding("webpod_esm").scriptImports(hostDefinedOptionId, filename));
           const a = acf(c.code, typeof filename === "string" && filename.startsWith("/") ? filename : undefined, c.map);
           if (a.map) stackSources.set(filename, { name: filename, column: 0, map: a.map });
           this.code = a.code + "\n//# sourceURL=" + filename;

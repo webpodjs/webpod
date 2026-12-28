@@ -13,6 +13,14 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const acfFrame = installAcfFrame();
   // Before the primordials take Date and Date.parse.
   v8DateStrings();
+  // Symbol.dispose and Symbol.asyncDispose, which node 24's lib takes from the primordials (node 22's fell back to
+  // Symbol.for("nodejs.dispose") and Symbol.for("nodejs.asyncDispose")): those stand-ins where the engine has none
+  // (WebKit before 27; a builtin that names a function after them fails to load without).
+  for (const [k, v] of [["dispose", "nodejs.dispose"], ["asyncDispose", "nodejs.asyncDispose"]]) {
+    if (typeof Symbol[k] !== "symbol") Object.defineProperty(Symbol, k, { value: Symbol.for(v), writable: false, enumerable: false, configurable: false });
+  }
+  // Before the primordials take WeakMap's and WeakSet's methods.
+  weakSymbolKeys();
   const params = (id) =>
     id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
     : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
@@ -139,6 +147,37 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     });
   };
   return { ctx, start };
+}
+
+// Symbols as WeakMap keys and WeakSet values (ES2023, V8's since node 20), which node 24's lib uses: the ES module
+// registry keys a script's referrer by its symbol (node -e failed: "WeakMap key Symbol("[eval]") must be an object").
+// Firefox has them from 145. Where the realm refuses them, a map's (a set's) symbols that are not registered ones go
+// to a Map (a Set) of its own, held strongly; a registered one is refused still, as V8 does.
+function weakSymbolKeys() {
+  try { new WeakMap().set(Symbol(), 0); return; } catch {}
+  const own = (k) => typeof k === "symbol" && Symbol.keyFor(k) === undefined;
+  const { get, set, has, delete: del } = WeakMap.prototype;
+  const ws = WeakSet.prototype, add = ws.add, wsHas = ws.has, wsDel = ws.delete;
+  const sides = new WeakMap();
+  // (the receiver's, created by set or add; the native method's TypeError for a receiver that is not one)
+  const side = (o, check, make) => {
+    Reflect.apply(check, o, [sides]);
+    let s = Reflect.apply(get, sides, [o]);
+    if (!s && make) Reflect.apply(set, sides, [o, (s = make())]);
+    return s;
+  };
+  const methods = (proto, fns) => { for (const [k, fn] of Object.entries(fns)) Object.defineProperty(proto, k, { value: fn, writable: true, enumerable: false, configurable: true }); };
+  methods(WeakMap.prototype, {
+    get(k) { return own(k) ? side(this, has)?.get(k) : Reflect.apply(get, this, [k]); },
+    set(k, v) { if (!own(k)) return Reflect.apply(set, this, [k, v]); side(this, has, () => new Map()).set(k, v); return this; },
+    has(k) { return own(k) ? side(this, has)?.has(k) ?? false : Reflect.apply(has, this, [k]); },
+    delete(k) { return own(k) ? side(this, has)?.delete(k) ?? false : Reflect.apply(del, this, [k]); },
+  });
+  methods(ws, {
+    add(v) { if (!own(v)) return Reflect.apply(add, this, [v]); side(this, wsHas, () => new Set()).add(v); return this; },
+    has(v) { return own(v) ? side(this, wsHas)?.has(v) ?? false : Reflect.apply(wsHas, this, [v]); },
+    delete(v) { return own(v) ? side(this, wsHas)?.delete(v) ?? false : Reflect.apply(wsDel, this, [v]); },
+  });
 }
 
 // Date strings that V8 parses and JavaScriptCore (or SpiderMonkey) does not (NaN): an ISO date with a UTC designator
@@ -405,12 +444,13 @@ function routeEsmLoader(ctx) {
   };
   const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
   if (Module.register === nodeRegister) Module.register = L.register;
-  if (!ctx.requireBuiltin("internal/modules/esm/utils").forceDefaultLoader() && ctx.requireBuiltin("internal/options").getOptionValue("--experimental-loader").length > 0) esm.customize();
+  if (ctx.requireBuiltin("internal/modules/esm/utils").shouldSpawnLoaderHookWorker() && ctx.requireBuiltin("internal/options").getOptionValue("--experimental-loader").length > 0) esm.customize();
   const get = L.getOrInitializeCascadedLoader;
-  // import's last argument: isEntryPoint (node 22: after the attributes; node 24: after the phase).
+  // import's last argument: isEntryPoint (node 22: after the attributes; node 24: after the phase). Its attributes: an
+  // import()'s that node's callback passes on (the importModuleDynamically of node -e's script, a program's of a vm one).
   L.getOrInitializeCascadedLoader = () => {
     const loader = get();
-    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL, attributes, ...rest) => esm.importModule(specifier, parentURL, undefined, rest.at(-1) === true), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
+    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL, attributes, ...rest) => esm.importModule(specifier, parentURL, attributes ? { with: attributes } : undefined, rest.at(-1) === true), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
     return loader;
   };
 }
@@ -477,7 +517,14 @@ const GUEST_PRELOAD = "/usr/libexec/webpod/node-flags.cjs";
 const loads = (name, value) => name !== "--require" || value !== GUEST_PRELOAD;
 
 // A boolean option, and its --no- name as node's getCLIOptionsValues has it (process.noDeprecation reads --no-deprecation).
-const setBoolean = (options, key, value) => { options[key] = value; if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value; };
+// Boolean options that are one field of node's options (node_options.cc: --experimental-require-module, the legacy alias
+// of --require-module, sets it too).
+const SAME_FIELD = { "--experimental-require-module": "--require-module", "--require-module": "--experimental-require-module" };
+const setBoolean = (options, key, value, same = true) => {
+  options[key] = value;
+  if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value;
+  if (same && SAME_FIELD[key]) setBoolean(options, SAME_FIELD[key], value, false);
+};
 
 /**
  * NODE_OPTIONS as node takes it (ParseNodeOptionsEnvVar, then its options): words at spaces, a double-quoted part one
@@ -602,8 +649,8 @@ export function parseNodeArgv(argv, info) {
     if (!a.startsWith("-") || a === "-") break;
     execArgv.push(a);
     // Options node's lib reads that host mode honours (getOptionValue): require(esm) and its format detection.
-    const flag = /^--(no-)?(experimental-require-module|experimental-detect-module)$/.exec(a);
-    if (flag) options["--" + flag[2]] = !flag[1];
+    const flag = /^--(no-)?(experimental-require-module|require-module|experimental-detect-module)$/.exec(a);
+    if (flag) setBoolean(options, "--" + flag[2], !flag[1]);
     else if (a.startsWith("--trace-require-module=")) options["--trace-require-module"] = a.slice(a.indexOf("=") + 1);
     else if (a === "--trace-require-module" && i + 1 < rest.length) { options["--trace-require-module"] = rest[++i]; execArgv.push(rest[i]); }
   }

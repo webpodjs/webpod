@@ -8,7 +8,7 @@ No GPL component is included, and npm is not bundled (host processes read it fro
 |---|---|---|
 | Node.js `lib/`, the version of node-version.json | `node-lib.json` and its chunks (`node-lib-*.json`) | MIT, `LICENSE.node` (Node's LICENSE file as released) |
 | acorn, acorn-walk (Node's `deps/acorn`) | `node-lib-acorn.json` (`internal/deps/acorn/...`) | MIT, in `LICENSE.node` |
-| cjs-module-lexer (Node's `deps/cjs-module-lexer`) | `node-lib.json` | MIT, in `LICENSE.node` |
+| cjs-module-lexer 2.3.0, `lexer.js` (internalBinding('cjs_lexer'): node's own is merve, its C++ port) | `node-lib.json` (`internal/deps/cjs-module-lexer/lexer`) | MIT, below |
 | minimatch (Node's `deps/minimatch`) | `node-lib.json` | ISC, in `LICENSE.node` |
 | undici (Node's `deps/undici`) | `node-lib.json` | MIT, in `LICENSE.node` |
 | llhttp, the wasm build undici ships | `host-node.js` (`llhttpWasmBase64`) | MIT, in `LICENSE.node` |
@@ -26,6 +26,21 @@ No GPL component is included, and npm is not bundled (host processes read it fro
 The SHA-3 / SHAKE, PBKDF2, HKDF, scrypt and AES (ECB, CBC, CTR, GCM) code of `src/impl-crypto.js` is our own, written
 from the specifications (FIPS 202, RFC 8018, RFC 5869, RFC 7914, FIPS 197, NIST SP 800-38D); of node and OpenSSL 3 it
 reproduces only error codes and messages, and EVP_PBE_scrypt's memory limit, as node reports them.
+
+## cjs-module-lexer
+
+```
+MIT License
+-----------
+
+Copyright (C) 2018-2020 Guy Bedford
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
 
 ## pako
 

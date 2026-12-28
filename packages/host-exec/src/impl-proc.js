@@ -260,7 +260,7 @@ Object.assign(impls, {
     return { Pipe, PipeConnectWrap, constants: b.constants };
   },
 
-  process_wrap: (ctx) => {
+  process_wrap: (ctx, b) => {
     const host = () => ctx.host.spawn ? ctx.host : (() => { throw ctx.unsupported?.("child processes") ?? new Error("no child processes in host mode"); })();
     const env = (pairs) => { const o = {}; for (const p of pairs ?? []) { const i = p.indexOf("="); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); } return o; };
     class Process {
@@ -270,7 +270,9 @@ Object.assign(impls, {
         const want = this.refd && this.running && !this.closed;
         if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); }
       }
-      spawn(options) {
+      // node 24's lib passes the options one by one, its flags as kProcessFlag* bits.
+      spawn(file, args, cwd, envPairs, stdio, flags) { return this.spawnWith({ file, args, cwd, envPairs, stdio, detached: (flags & b.constants.kProcessFlagDetached) !== 0 }); }
+      spawnWith(options) {
         // fds 3 and up: a pipe there is one both ways (libuv's socketpair); inherit, an fd number or a stream on
         // one of this process's own fds ({ fd }: 0 to 2, or one its parent gave it) passes that fd on. Inherit of an fd
         // this process has not got leaves it closed in the child (node's own fds are what it would get natively).
@@ -287,7 +289,7 @@ Object.assign(impls, {
           : s.type === "inherit" || fdOf(s) === i ? "inherit"
           : i > 0 && fdOf(s) > 0 && own(fdOf(s)) ? { fd: fdOf(s) }
           : s.type === "fd" && s.fd <= 2 ? "inherit" : null));
-        const pipes = (options.stdio ?? []).map((s) => (s.type === "pipe" && !s.ipc ? s.handle : null));
+        const pipes = (options.stdio ?? []).map((s) => ((s.type === "pipe" || s.type === "overlapped") && !s.ipc ? s.handle : null));
         const ipc = (options.stdio ?? []).find((s) => s.ipc)?.handle ?? null;
         if (stdio.includes(null)) throw ctx.unsupported?.("child process stdio of this kind (a stream or fd that is not this process's stdio, a file or /dev/null)") ?? new Error("unsupported child stdio");
         // (webpod's own option: its process group on a host terminal, the host shell's jobs' setpgid; 0, one of its own)
@@ -324,7 +326,9 @@ Object.assign(impls, {
       hasRef() { return this.refd; }
       getAsyncId() { return (this._id ??= 9000 + Math.floor(Math.random() * 1e6)); }
     }
-    return { Process };
+    // A child's environment by default (no options.env): this process's, as KEY=value.
+    const getEnvPairs = () => Object.entries(ctx.process.env).map(([k, v]) => k + "=" + v);
+    return { Process, getEnvPairs };
   },
 
   spawn_sync: (ctx) => ({

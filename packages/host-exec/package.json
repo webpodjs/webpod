@@ -31,6 +31,7 @@
     "test:browser": "node test/run.mjs"
   },
   "dependencies": {
+    "cjs-module-lexer": "2.3.0",
     "pako": "2.1.0"
   },
   "devDependencies": {

@@ -1,7 +1,7 @@
 // internalBinding('zlib') on pako's port of zlib (the chunk "pako", src/lazy.js: loaded when first used), with
 // node_zlib.cc's semantics: write/writeSync into the caller's buffers, writeState = [availOutAfter, availInAfter],
 // UNZIP detects gzip, GUNZIP continues across concatenated members, errors through onerror.
-// Brotli and zstd: the official C sources (brotli 1.1.0, zstd 1.5.7, the versions node 22 has) compiled to wasm
+// Brotli and zstd: the official C sources (brotli 1.2.1, zstd 1.6.0, the versions node 24 has) compiled to wasm
 // (scripts/wasm-codecs.mjs), fetched when a process first uses one (host.codecWasm); without them HostUnsupported.
 // Inflate and deflate run on zlib 1.3.1 itself compiled to wasm (scripts/wasm-codecs.mjs, embedded by build.mjs as
 // zlibWasm, base64) when the bundle has it: about 3x pako's speed for inflate, 2.3x for deflate (npm's
@@ -202,6 +202,7 @@ class WasmDeflate {
 }
 
 // The names node_zlib.cc's ZstdStrerror gives zstd's error codes (zstd_errors.h).
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd], SKIPPABLE_MAGIC = [0x50, 0x2a, 0x4d, 0x18];
 const ZSTD_ERRORS = { 1: "GENERIC", 10: "prefix_unknown", 12: "version_unsupported", 14: "frameParameter_unsupported", 16: "frameParameter_windowTooLarge", 20: "corruption_detected", 22: "checksum_wrong", 24: "literals_headerWrong", 30: "dictionary_corrupted", 32: "dictionary_wrong", 34: "dictionaryCreation_failed", 40: "parameter_unsupported", 41: "parameter_combination_unsupported", 42: "parameter_outOfBound", 44: "tableLog_tooLarge", 46: "maxSymbolValue_tooLarge", 48: "maxSymbolValue_tooSmall", 49: "cannotProduce_uncompressedBlock", 50: "stabilityCondition_notRespected", 60: "stage_wrong", 62: "init_missing", 64: "memory_allocation", 66: "workSpace_tooSmall", 70: "dstSize_tooSmall", 72: "srcSize_wrong", 74: "dstBuffer_null", 80: "noForwardProgress_destFull", 82: "noForwardProgress_inputEmpty", 100: "frameIndex_tooLarge", 102: "seekableIO", 104: "dstBuffer_wrong", 105: "srcBuffer_wrong", 106: "sequenceProducer_failed", 107: "externalSequences_invalid" };
 
 /**
@@ -217,9 +218,12 @@ class CodecStream {
   mem() { return memOf(this.x).m; }
   dv() { return memOf(this.x).d; }
   cstr(p) { const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
-  init(params, pledged, dict) {
+  init(params, pledged, dict, rejectGarbage) {
     const x = this.x, k = this.kind;
     this.flush = 0;
+    // zstd-d, as node 24's: whether the last frame is complete, the 4 bytes after one (another frame's magic, a
+    // skippable frame's, else trailing junk: ignored, or an error with rejectGarbageAfterEnd)
+    Object.assign(this, { frameDone: false, after: false, prefixN: 0, types: 0, ignoring: false, rejectGarbage: !!rejectGarbage, leftIn: 0, leftOut: 0 });
     if (k === "brotli-enc" || k === "brotli-dec") this.s = k === "brotli-enc" ? x.BrotliEncoderCreateInstance(0, 0, 0) : x.BrotliDecoderCreateInstance(0, 0, 0);
     else {
       this.s = k === "zstd-c" ? x.ZSTD_createCCtx() : x.ZSTD_createDCtx();
@@ -250,7 +254,30 @@ class CodecStream {
     const tail = !this.enc && !!t && t.buffer === input.buffer && t.end === input.byteOffset + input.length && input.length <= t.left;
     this.flush = flush;
     let used = 0, made = 0;
+    const done = () => {
+      this.leftIn = input.length - used; this.leftOut = output.length - made;
+      if (this.enc) this.lastIn.left = input.length - used;
+      else this.tail = { buffer: input.buffer, end: input.byteOffset + input.length, left: input.length - used };
+      return [input.length - used, output.length - made];
+    };
+    if (k === "zstd-d" && (this.ignoring || (this.frameDone && !input.length))) return done();
     for (;;) {
+      if (k === "zstd-d") {
+        if (this.frameDone && used < input.length) { this.after = true; this.prefixN = 0; this.types = 3; }
+        if (this.after && this.prefixN < 4) {
+          for (let i = used; this.prefixN < 4 && i < input.length; i++, this.prefixN++) {
+            const byte = input[i], j = this.prefixN;
+            if (byte !== ZSTD_MAGIC[j]) this.types &= ~1;
+            if (j === 0 ? (byte & 0xf0) !== 0x50 : byte !== SKIPPABLE_MAGIC[j]) this.types &= ~2;
+          }
+          if (this.types === 0) {
+            this.frameDone = true; this.after = false;
+            if (this.rejectGarbage) this.error = ["Trailing junk found after the end of the compressed stream", 1, "ERR_TRAILING_JUNK_AFTER_STREAM_END"];
+            else this.ignoring = true;
+            return done();
+          }
+        }
+      }
       const p = this.enc ? at + used : windowIn(w, this, input, used, tail || used > 0), n = this.enc ? input.length - used : w.n, room = Math.min(WINDOW, output.length - made);
       let leftIn, leftOut, end = false;
       if (k.startsWith("brotli")) {
@@ -270,7 +297,8 @@ class CodecStream {
         d.setUint32(outB, w.outPtr, true); d.setUint32(outB + 4, room, true); d.setUint32(outB + 8, 0, true);
         const r = k === "zstd-c" ? x.ZSTD_compressStream2(this.s, outB, inB, flush) : x.ZSTD_decompressStream(this.s, outB, inB);
         if (x.ZSTD_isError(r)) { const code = x.ZSTD_getErrorCode(r); this.error = [this.cstr(x.ZSTD_getErrorName(r)), code, "ZSTD_error_" + (ZSTD_ERRORS[code] ?? "GENERIC")]; }
-        end = !!this.error || (r === 0 && (k === "zstd-d" || flush !== 0));
+        if (k === "zstd-d") { this.frameDone = !this.error && r === 0; if (this.frameDone) this.after = false; }
+        end = !!this.error || (r === 0 && k === "zstd-c" && flush !== 0);
         const d2 = this.dv();
         leftIn = n - d2.getUint32(inB + 8, true); leftOut = room - d2.getUint32(outB + 8, true);
       }
@@ -278,9 +306,9 @@ class CodecStream {
       if (gave) output.set(this.mem().subarray(w.outPtr, w.outPtr + gave), made);
       used += took; made += gave;
       if (!end && (took || gave) && ((!leftIn && used < input.length) || (!leftOut && made < output.length))) continue;
-      if (this.enc) this.lastIn.left = input.length - used;
-      else this.tail = { buffer: input.buffer, end: input.byteOffset + input.length, left: input.length - used };
-      return [input.length - used, output.length - made];
+      // (zstd: the next frame, in the same call, as node 24's)
+      if (k === "zstd-d" && !end && this.frameDone && used < input.length && made < output.length) continue;
+      return done();
     }
   }
   err() {
@@ -288,6 +316,11 @@ class CodecStream {
     if (this.kind === "brotli-enc" && !this.last) return ["Compression failed", -1, "ERR_BROTLI_COMPRESSION_FAILED"];
     // BROTLI_OPERATION_FINISH with BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: zlib's error for it.
     if (this.kind === "brotli-dec" && this.flush === 2 && this.last === 2) return ["unexpected end of file", -5, "Z_BUF_ERROR"];
+    // ZSTD_e_end with the input all taken, room left, and the frame not complete (or the bytes after one incomplete)
+    if (this.kind === "zstd-d" && this.flush === 2 && !this.frameDone && !this.leftIn && this.leftOut) {
+      if (this.after && this.prefixN < 4) return this.rejectGarbage ? ["Trailing junk found after the end of the compressed stream", -1, "ERR_TRAILING_JUNK_AFTER_STREAM_END"] : null;
+      return ["unexpected end of file", -5, "Z_BUF_ERROR"];
+    }
     return null;
   }
   close() {
@@ -499,11 +532,14 @@ Object.assign(impls, {
         unclosed.register(this, (this.held = held), held);
       }
       init(params, ...rest) {
-        // brotli: (params, writeState, callback); zstd: (params, pledgedSrcSize, writeState, callback, dictionary)
-        const [pledged, writeState, callback, dict] = zstd ? rest : [undefined, ...rest];
+        // brotli: (params, writeState, callback, dictionary); zstd: (params, pledgedSrcSize, writeState, callback,
+        // dictionary, rejectGarbageAfterEnd)
+        const [pledged, writeState, callback, dict, rejectGarbage] = zstd ? rest : [undefined, ...rest];
+        if (!zstd && dict !== undefined) throw ctx.unsupported?.("a brotli dictionary") ?? new Error("a brotli dictionary is not supported in host mode");
         this.writeState = writeState; this.callback = callback;
         this.params = params; this.pledged = typeof pledged === "number" ? BigInt(pledged) : undefined; this.dict = dict ? Uint8Array.from(u8(dict)) : undefined;
-        const e = this.c.init(params, this.pledged, this.dict);
+        this.rejectGarbage = rejectGarbage;
+        const e = this.c.init(params, this.pledged, this.dict, rejectGarbage);
         if (e) { this.onerror?.(...e); throw new (ctx.requireBuiltin("internal/errors").codes.ERR_ZLIB_INITIALIZATION_FAILED)(); }
       }
       run(flush, input, inOff, inLen, out, outOff, outLen) {
@@ -527,7 +563,7 @@ Object.assign(impls, {
         });
       }
       params() {}
-      reset() { const x = this.c.x; this.c.close(); this.c = this.held.c = new CodecStream(x, kind); const e = this.c.init(undefined, this.pledged, undefined); if (e) this.onerror?.(...e); }
+      reset() { const x = this.c.x; this.c.close(); this.c = this.held.c = new CodecStream(x, kind); const e = this.c.init(undefined, this.pledged, undefined, this.rejectGarbage); if (e) this.onerror?.(...e); }
       close() { if (this.pending) { this.closeAfter = true; return; } if (this.closed) return; this.closed = true; unclosed.unregister(this.held); this.held.end(); }
       getAsyncId() { return (this._id ??= ids++); }
       asyncReset() {}

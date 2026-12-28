@@ -1130,8 +1130,13 @@ export function threadFsProxy(memfs) {
   // One buffer for the thread's calls (it waits for each): a new SharedArrayBuffer for every stat of a resolver's took
   // its allocation each time; a larger result comes in one of its size.
   let small = null;
+  // fs.constants, as the process's fs has them (Linux's): @tybys/wasm-util 0.11's path_open maps WASI's open flags with
+  // them, and a call in their place gave it no O_CREAT, O_TRUNC, ...: rolldown's writes (vite's dependency optimizer,
+  // Vite 8) opened a new file without O_CREAT and failed with ENOENT.
+  const constants = { O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0o100, O_EXCL: 0o200, O_NOCTTY: 0o400, O_TRUNC: 0o1000, O_APPEND: 0o2000, O_NONBLOCK: 0o4000, O_DSYNC: 0o10000, O_DIRECTORY: 0o200000, O_NOFOLLOW: 0o400000, O_NOATIME: 0o1000000, O_SYNC: 0o4010000, F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFCHR: 0o020000, S_IFBLK: 0o060000, S_IFIFO: 0o010000, S_IFLNK: 0o120000, S_IFSOCK: 0o140000 };
   return new Proxy({}, {
     get(_target, type) {
+      if (type === "constants") return constants;
       return function (...args) {
         let sab = (small ??= new Int32Array(new SharedArrayBuffer(16 + 10240)));
         let status = ask(sab, type, args);

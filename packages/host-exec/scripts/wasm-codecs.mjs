@@ -1,7 +1,7 @@
 // zlib 1.3.1's inflate (with its crc32) and deflate, and SHA-512's compression function as wasm32, for impl-zlib.js and
 // impl-crypto.js (pako's inflate and the JS SHA-512 were 0.5 s of an npm install's 1.5 s of JS;: pako's
 // deflate, npm's packuments kept gzipped, 2.3x slower); brotli and
-// zstd whole, the versions node 22 has (process.versions.brotli,.zstd), from
+// zstd whole, the versions node 24 has (process.versions.brotli,.zstd), from
 // their release sources as they are. Built with clang --target=wasm32 (wasm-ld) from wasm/ and the release tarballs
 // (sha256-pinned, cached as Node's source is: $WEBPOD_CACHE_DIR/<name>-src/<version>, by default ~/.cache/webpod), the
 // results cached by a hash of their inputs. Without clang's wasm32 target or a tarball the build goes on without them
@@ -15,8 +15,8 @@ import { cacheDir } from "./node-source.mjs";
 const here = new URL("..", import.meta.url).pathname;
 // Each source's tarball is the first of its urls whose bytes have its sha256 (zlib.net answers some fetches with a page).
 const ZLIB = { name: "zlib", version: "1.3.1", urls: ["https://zlib.net/fossils/zlib-1.3.1.tar.gz", "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"], sha256: "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23", env: "ZLIB_SRC" };
-const BROTLI = { name: "brotli", version: "1.1.0", urls: ["https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz"], sha256: "e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff", env: "BROTLI_SRC" };
-const ZSTD = { name: "zstd", version: "1.5.7", urls: ["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"], sha256: "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3", env: "ZSTD_SRC" };
+const BROTLI = { name: "brotli", version: "1.2.1", urls: ["https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz"], sha256: "98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f", env: "BROTLI_SRC" };
+const ZSTD = { name: "zstd", version: "1.6.0", urls: ["https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"], sha256: "2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8", env: "ZSTD_SRC" };
 const CFLAGS = ["--target=wasm32", "-O3", "-nostdlib", "-ffreestanding", "-fno-builtin", "-I" + join(here, "wasm/include")];
 const exports = (...names) => ["-Wl,--no-entry", ...names.map((n) => "-Wl,--export=" + n)];
 const ZLIB_FILES = ["inflate.c", "inftrees.c", "inffast.c", "adler32.c", "crc32.c", "deflate.c", "trees.c"];

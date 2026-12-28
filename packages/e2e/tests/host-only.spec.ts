@@ -14,7 +14,7 @@ test('a host-only pod: host processes, the workspace, previews, no engine', asyn
   expect(r.error, JSON.stringify(r.logs ?? [])).toBeUndefined();
   expect(r.guestState).toBe('none');
   expect(r.status).toEqual({ node: 'on', runners: ['node'] });
-  expect(r.hello).toEqual({ code: 0, stdout: 'hello v22.23.5 linux\n', stderr: '' });
+  expect(r.hello).toEqual({ code: 0, stdout: 'hello v24.24.0 linux\n', stderr: '' });
   expect(r.fetch).toBe('from host /x');
   expect(r.refused).toBe('ECONNREFUSED');
   expect(r.portOwner).toBe(true);

@@ -948,7 +948,7 @@ test("routeTopLevel", () => {
   assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/workspacex" }, ctx).runner, "guest");
   assert.equal(routeTopLevel({ command: "node", args: ["--cpu-prof", "a.js"] }, ctx).runner, "guest");
   // The shim's allowlist (M4): an option host mode does not run with goes to the guest, not ignored on the host.
-  for (const args of [["--check", "a.js"], ["--max-old-space-size", "4096", "a.js"], ["-i"], ["--experimental-vm-modules", "a.js"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).reason, `node option ${args[0]}`);
+  for (const args of [["--check", "a.js"], ["--max-old-space-size", "4096", "a.js"], ["-i"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).reason, `node option ${args[0]}`);
   // node:test's runner and watch mode, with the options the runner passes on to its children.
   for (const args of [["--test"], ["--test", "--test-reporter", "spec", "--test-name-pattern=x", "test/"], ["--experimental-test-coverage", "--test", "--test-concurrency=2"], ["--test-only", "--test-force-exit", "t.js"], ["--watch", "a.js"], ["--watch", "--watch-path=src", "--watch-preserve-output", "a.js"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));
   for (const args of [["--env-file=.env", "a.js"], ["--env-file", ".env", "-r", "x", "--max-old-space-size=4096", "a.js", "--watch"], ["--no-warnings", "--import", "tsx", "-e", "1"], ["--loader", "ts-node/esm", "a.js"], ["--experimental-loader=./l.mjs", "a.js"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));
@@ -962,7 +962,9 @@ test("routeTopLevel", () => {
   assert.equal(routeTopLevel({ command: "node", args: ["--inspect", "a.js"], env: { WEBPOD_INSPECT: "guest" } }, ctx).reason, "node option --inspect");
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--cpu-prof" } }, ctx).reason, "node option --cpu-prof (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--watch" } }, ctx).runner, "host");
-  assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--experimental-vm-modules" } }, ctx).reason, "node option --experimental-vm-modules (NODE_OPTIONS)");
+  // vm.SourceTextModule (jest's ESM mode)
+  assert.equal(routeTopLevel({ command: "node", args: ["--experimental-vm-modules", "a.js"] }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--experimental-vm-modules" } }, ctx).runner, "host");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "-r ./x --enable-source-maps" } }, ctx).runner, "host");
   // NODE_OPTIONS' words as node splits them (a quoted value is one), a word that is no option passed over.
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --jitless' } }, ctx).reason, "node option --jitless (NODE_OPTIONS)");

@@ -13,13 +13,14 @@
 | [部署与安全隔离](deploy.zh-CN.md) | [English](deploy.md) |
 | [宿主进程（快速 Node.js）](host-exec.zh-CN.md) | [English](host-exec.md) |
 | [WebAssembly 命令行工具（`wpm`）](tools.zh-CN.md) | [English](tools.md) |
+| [升级到 0.8](upgrade-0.8.zh-CN.md) | [English](upgrade-0.8.md) |
 | [升级到 0.7](upgrade-0.7.zh-CN.md) | [English](upgrade-0.7.md) |
 | [升级到 0.6](upgrade-0.6.zh-CN.md) | [English](upgrade-0.6.md) |
 | [升级到 0.5](upgrade-0.5.zh-CN.md) | [English](upgrade-0.5.md) |
 | [升级到 0.4](upgrade-0.4.zh-CN.md) | [English](upgrade-0.4.md) |
 | [升级到 0.3](upgrade-0.3.zh-CN.md) | [English](upgrade-0.3.md) |
 
-发布说明：[0.7.0](release-notes/0.7.0.zh-CN.md)、[0.6.1](release-notes/0.6.1.zh-CN.md)、[0.6.0](release-notes/0.6.0.zh-CN.md)、[0.5.1](release-notes/0.5.1.zh-CN.md)、[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
+发布说明：[0.8.0](release-notes/0.8.0.zh-CN.md)、[0.7.2](release-notes/0.7.2.zh-CN.md)、[0.7.1](release-notes/0.7.1.zh-CN.md)、[0.7.0](release-notes/0.7.0.zh-CN.md)、[0.6.1](release-notes/0.6.1.zh-CN.md)、[0.6.0](release-notes/0.6.0.zh-CN.md)、[0.5.1](release-notes/0.5.1.zh-CN.md)、[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
 
 ## 参与贡献
 
@@ -53,3 +54,4 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [CORS 代理协议](design/cors-proxy-protocol.md)
 - [wasix-lite：WASI 程序的进程、管道、套接字与线程](design/wasix-lite.md)
 - [监听端口（pod.net.on("listen")）](design/listen-events.md)
+- [把 Pod 共享给另一个页面（pod.share、Pod.attach）](design/pod-share.md)

@@ -2,10 +2,11 @@
 // ShadowRealm), so a context is its sandbox behind Proxies, and its code runs inside `with`. Not an isolation
 // boundary: the ECMAScript built-ins are this realm's (`[] instanceof vm.runInNewContext("Array")` is true, a change
 // to Array.prototype in a context is seen outside), and a sloppy function of the context's scripts called without a
-// receiver gets this realm's global, not the context's (one made by the context's Function gets the context's). Not
-// done (unsupported: the fallback): vm.SourceTextModule and vm.SyntheticModule (module_wrap, impl-esm.js),
-// microtaskMode 'afterEvaluate', timeout (no watchdog can stop the script). A name nothing defines reads as undefined
-// (no ReferenceError), a strict script's assignment to one goes to the sandbox, and a top-level var can be deleted.
+// receiver gets this realm's global, not the context's (one made by the context's Function gets the context's).
+// vm.SourceTextModule and vm.SyntheticModule are impl-esm.js's (module_wrap), in these scopes too. Not done
+// (unsupported: the fallback): microtaskMode 'afterEvaluate', timeout (no watchdog can stop the script). A name nothing
+// defines reads as undefined (no ReferenceError), a strict script's assignment to one goes to the sandbox, and a
+// top-level var can be deleted.
 //
 // The context's globalThis (`this` of its scripts, vm.runInContext("this")) is a Proxy of the sandbox: its properties
 // (its prototype chain too, as V8's interceptors), then the built-ins; writes and definitions go to the sandbox.
@@ -290,7 +291,7 @@ impls.contextify = (ctx, b, ref) => {
       const scopes = names.filter((n) => n !== "__wp_vm_arm").map((n) => "with (" + n + ") ").join("");
       // While precise coverage is on, instrumented as the base compileFunction's body (src/coverage.js); the await
       // rewrite after, on the instrumented body, then the direct evals': map, what runs -> the source.
-      const cov = ctx.covered(code, "function", filename);
+      const cov = ctx.covered(code, "function", filename, ctx.internalBinding("webpod_esm").scriptImports(hostDefinedOptionId, filename));
       const acfEdits = cov.map ? [] : undefined;
       // The body from the first line on, as the base compileFunction's (its line numbers are the source's).
       const head = "(function (" + names.join(", ") + ") { " + scopes + "return function (" + (params ?? []).join(", ") + ") { ";

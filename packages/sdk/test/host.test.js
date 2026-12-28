@@ -159,6 +159,18 @@ test("engine.prepare false; an engine prepared ahead of Pod.boot is used once", 
   }
 });
 
+test("an engine stuck at every start is started again three times, then the boot fails at its timeout", { skip }, async () => {
+  const logs = [];
+  let made = 0;
+  const stuck = (url, type) => (made++, nodeWorker({ stallBoot: true })(url, type));
+  await assert.rejects(
+    Pod.boot({ memory: "256MiB", engine: engine({ onLog: (l, t) => logs.push(t), createWorker: stuck, engineStartStallMs: 200, engineTimeoutMs: 2500 }) }),
+    (e) => e.code === "ENGINE_UNAVAILABLE",
+  );
+  assert.equal(made, 4);
+  assert.equal(logs.filter((l) => /starting a fresh one$/.test(l)).length, 3, JSON.stringify(logs));
+});
+
 test("an engine without prepare boots as before", { skip }, async () => {
   const pod = await Pod.boot({ memory: "256MiB", engine: engine({ createWorker: nodeWorker({ noPrepare: true }) }) });
   try {
@@ -169,7 +181,7 @@ test("an engine without prepare boots as before", { skip }, async () => {
   }
 });
 
-test("a cold boot's engine reporting no channels once its downloads are done is started again, once, in a fresh Worker; not while it downloads", { skip }, async () => {
+test("a cold boot's engine reporting no channels once its downloads are done is started again in a fresh Worker; not while it downloads", { skip }, async () => {
   const logs = [];
   const onLog = (l, t) => logs.push(t);
   const made = [];
@@ -682,18 +694,18 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
     await resumed.dispose();
   }
   // Its engine ready but reporting no channels (Firefox under WebDriver BiDi, while the FS Worker restores): started
-  // again, once, in a fresh Worker, which resumes the snapshot.
+  // again in a fresh Worker, and again when that one is stuck too, the last one resuming the snapshot.
   const made = [];
   const stuckFirst = (url, type) => {
-    made.push(made.length === 0 ? "stalled" : "fresh");
-    return nodeWorker(made.length === 1 ? { stallBoot: true } : { devtag: "third" })(url, type);
+    made.push(made.length < 2 ? "stalled" : "fresh");
+    return nodeWorker(made.length <= 2 ? { stallBoot: true } : { devtag: "third" })(url, type);
   };
   logs.length = 0;
   const again = await Pod.boot({ engine: engine({ fs: fsFactory, snapshot: "warm", onLog, createWorker: stuckFirst, engineStartStallMs: 300 }) });
   try {
     assert.equal(again.backend.bootedFrom, "snapshot");
-    assert.deepEqual(made, ["stalled", "fresh"]);
-    assert.ok(logs.some((l) => /^the engine reported no channels 0\.3 s after it was ready \(its last step: .*\): starting a fresh one$/.test(l)), JSON.stringify(logs));
+    assert.deepEqual(made, ["stalled", "stalled", "fresh"]);
+    assert.equal(logs.filter((l) => /^the engine reported no channels 0\.3 s after it was ready \(its last step: .*\): starting a fresh one$/.test(l)).length, 2, JSON.stringify(logs));
     const events = again.backend.timeline.map((e) => e.event);
     assert.ok(events.indexOf("engine started again") > events.indexOf("prepared") && events.indexOf("engine started again") < events.indexOf("channels"), JSON.stringify(events));
     assert.equal((await again.exec("echo", ["again"])).stdout, "again\n");

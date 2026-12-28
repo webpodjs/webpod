@@ -12,8 +12,8 @@
 // require(esm) (Node 22.12+) needs a module graph loaded and evaluated synchronously, which the realm's engine
 // cannot do: such graphs are run here instead (requireModule), each module compiled to a function (syncModule).
 // With loader hooks (module.registerHooks, module.register, --experimental-loader), every module of a graph is
-// resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad); an import() asks
-// module.register's ahead, asynchronously (loadAhead). A module's URL is a file's, a data: URL's, or one the hooks give.
+// resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad). A module's URL is
+// a file's, a data: URL's, or one the hooks give.
 import { impls } from "./impls.js";
 import { fastParser } from "./acorn-scopes.js";
 import { esmScan, esmSyncScan } from "./acf-scan.js";
@@ -43,8 +43,49 @@ const functionCallee = (n, parent, edits) => {
 // rewrite fingerprint: end
 
 Object.assign(impls, {
+  // A CommonJS module's names for import (merve in node, cjs-module-lexer here): [exports, reexports], empty for a
+  // source it cannot lex.
+  cjs_lexer: (ctx) => ({
+    parse: (source) => {
+      if (source == null) return [new Set(), []];
+      try { const r = ctx.requireBuiltin("internal/deps/cjs-module-lexer/lexer").parse(source); return [new Set(r.exports), r.reexports]; } catch { return [new Set(), []]; }
+    },
+  }),
   // node's CommonJS loader takes createRequiredModuleFacade from here for require(esm) of a module with a default export.
-  module_wrap: (ctx) => ({ createRequiredModuleFacade: (wrap) => ctx.internalBinding("webpod_esm").createRequiredModuleFacade(wrap) }),
+  // vm.SourceTextModule and vm.SyntheticModule (--experimental-vm-modules) take ModuleWrap from here: webpod_esm's
+  // records (vmModules), and node's esm/utils its callbacks for import() and import.meta in them (and in vm Scripts).
+  module_wrap: (ctx) => {
+    const esm = () => ctx.internalBinding("webpod_esm");
+    const callbacks = (ctx.esmCallbacks ??= {});
+    const records = new WeakMap(), rec = (w) => records.get(w);
+    class ModuleWrap {
+      // (url, context, source, lineOffset, columnOffset, cachedData | hostDefinedOption) or (url, context, exportNames,
+      // evaluationSteps)
+      constructor(url, context, ...rest) {
+        Object.defineProperty(this, "url", { value: url, enumerable: true });
+        records.set(this, esm().vmModules.create(this, url, context, ...rest));
+      }
+      // (wraps: an array, or array-like: [kLink]'s SafePromiseAllReturnArrayLike's)
+      link(wraps) { esm().vmModules.link(rec(this), Array.from(wraps, rec)); }
+      instantiate() { esm().vmModules.instantiate(rec(this)); }
+      evaluate(timeout, breakOnSigint) { return esm().vmModules.evaluate(rec(this), timeout, breakOnSigint); }
+      getModuleRequests() { return esm().vmModules.requests(rec(this)); }
+      getNamespace() { return esm().vmModules.namespace(rec(this)); }
+      getStatus() { return esm().vmModules.status(rec(this)); }
+      getError() { return rec(this).error; }
+      setExport(name, value) { esm().vmModules.setExport(rec(this), name, value); }
+      getModuleSourceObject() { throw ctx.unsupported("vm modules' source phase imports"); }
+      createCachedData() { return ctx.requireBuiltin("buffer").Buffer.alloc(0); }
+      get hasTopLevelAwait() { return !!rec(this).tla; }
+      get hasAsyncGraph() { return esm().vmModules.hasAsyncGraph(rec(this)); }
+    }
+    return {
+      ModuleWrap,
+      createRequiredModuleFacade: (wrap) => esm().createRequiredModuleFacade(wrap),
+      setImportModuleDynamicallyCallback: (f) => { callbacks.importModuleDynamically = f; },
+      setInitializeImportMetaObjectCallback: (f) => { callbacks.initializeImportMeta = f; },
+    };
+  },
   webpod_esm: (ctx) => {
     const req = (id) => ctx.requireBuiltin(id);
     const lazy = (f) => { let v; return () => (v ??= f()); };
@@ -68,10 +109,10 @@ Object.assign(impls, {
     // rewrite fingerprint: end
     const toParentURL = (p) => (p === undefined ? undefined : /^[a-z][a-z0-9+.-]*:/i.test(p) ? p : pathToFileURL(p).href);
 
-    // TypeScript (--experimental-strip-types, on by default since node 22.18): a .ts, .mts or .cts module's format is
+    // TypeScript (--strip-types, on by default since node 22.18): a .ts, .mts or .cts module's format is
     // module-typescript or commonjs-typescript, and what runs is its source with the types stripped, as node's
     // translators of those formats strip it (with the module's URL; the CommonJS loader strips what it loads itself).
-    const stripTypes = lazy(() => req("internal/options").getOptionValue("--experimental-strip-types"));
+    const stripTypes = lazy(() => req("internal/options").getOptionValue("--strip-types"));
     const TS_FORMATS = new Set(["module-typescript", "commonjs-typescript"]);
     const isTsPath = (path) => /\.[cm]?ts$/.test(path);
     /** url -> a TypeScript module's source, its types stripped (once: amaro is no quick parse). */
@@ -111,14 +152,15 @@ Object.assign(impls, {
       return ctx.internalBinding("contextify").containsModuleSyntax(readText(path), path, url) ? "module" : "commonjs";
     };
     // ---- loader hooks: module.registerHooks' run in this thread; module.register's (and --experimental-loader's) on
-    // node's hooks thread, asked synchronously (this thread waits for its answer, as node's import.meta.resolve does).
+    // node's hooks thread, asked synchronously (this thread waits for its answer, as node 24's loader does for an import
+    // too: its resolveSync and load block on that thread).
     // With any, the cascaded loader resolves every specifier and loads every module (its format and source, kept
     // here as text): the native path rewrites that source as it would a file's. Without, Node's defaults run here.
     const customization = lazy(() => req("internal/modules/customization_hooks"));
-    // Not on node's hooks thread, where they are registered (its loader is the default one: forceDefaultLoader, which
-    // node sets after the thread's process started, with the main thread's --experimental-loader in its options).
+    // Not on node's hooks thread, where they are registered (it spawns no hooks thread of its own: node sets that once
+    // the thread's process started, with the main thread's --experimental-loader in its options).
     let customized = false;
-    const hooksThread = () => req("internal/modules/esm/utils").forceDefaultLoader();
+    const hooksThread = () => !req("internal/modules/esm/utils").shouldSpawnLoaderHookWorker();
     const registered = () => customized && !hooksThread();
     const hooked = () => registered() || customization().resolveHooks.length > 0 || customization().loadHooks.length > 0;
     const cascaded = () => req("internal/modules/esm/loader").getOrInitializeCascadedLoader();
@@ -132,10 +174,9 @@ Object.assign(impls, {
       if (r) return r;
       const context = { __proto__: null, format: resolvedFormats.get(url), importAttributes: attributes ?? { __proto__: null } };
       const load = req("internal/modules/esm/load");
-      // With registerHooks the loader's load is synchronous (and blocks on the hooks thread for register's hooks).
-      const res = customization().loadHooks.length ? cascaded().load(url, context)
-        : registered() ? req("internal/modules/esm/loader").getHooksProxy().makeSyncRequest("load", undefined, url, context)
-        : load.defaultLoadSync(url, context);
+      // The loader's load is synchronous, through registerHooks' hooks and register's (blocking on the hooks thread),
+      // except on the hooks thread itself, whose loader's load is register's chain, asynchronous.
+      const res = hooksThread() ? load.defaultLoadSync(url, context) : cascaded().load(url, context);
       if (res?.format == null) load.throwUnknownModuleFormat(url, res?.format);
       const s = res.source;
       loaded.set(url, (r = { format: res.format, source: s == null ? null : typeof s === "string" ? s : td.decode(s) }));
@@ -192,50 +233,9 @@ Object.assign(impls, {
         const by = url.startsWith("file:") && url.includes("/node_modules/") ? ctx.redirectPath?.(fileURLToPath(url)) : null;
         return by ? req("internal/modules/esm/resolve").defaultResolve(by.specifier, { parentURL: pathToFileURL(by.parent).href }).url : url;
       }
-      const key = registered() ? aheadKey(specifier, parentURL, attributes) : null, ahead = key && resolvedAhead.get(key);
-      if (ahead?.error) throw ahead.error;
-      const r = ahead ?? cascaded().resolveSync(specifier, parentURL, attributes ?? { __proto__: null });
+      const r = cascaded().resolveSync(parentURL, { specifier, attributes: attributes ?? { __proto__: null } });
       if (r.format != null) resolvedFormats.set(r.url, r.format);
       return r.url;
-    };
-    // ---- module.register's hooks, asked ahead: an import()'s graph is resolved and loaded through them asynchronously
-    // (as node's import() asks them: this thread's event loop runs while the hooks thread answers) before the walk that
-    // rewrites it asks for each resolution synchronously, and gets these. A hook may wait for this thread (VS Code's
-    // extension host resolves import 'vscode' by asking the main thread over a MessagePort it passed in register's data):
-    // asked synchronously, it would wait forever. ----
-    /** specifier, parentURL, attributes -> { url, format } (or { error }) the hooks last gave ahead for it. */
-    const resolvedAhead = new Map();
-    const aheadKey = (specifier, parentURL, attributes) => specifier + "\0" + parentURL + "\0" + JSON.stringify(attributes ?? {});
-    // The static imports of an ES module's source: [specifier, attributes].
-    const staticImports = (url) => {
-      const syntax = syntaxFor(url);
-      if (!syntax.ast) return syntax.sources.map((x) => [x[2], x[3]]);
-      return syntax.ast.body.filter((n) => (n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source).map((n) => [n.source.value, attributesOf(n)]);
-    };
-    // seen: the requests and URLs of the walk (each asked once, a cycle walked once; another import() asks again).
-    const loadAhead = async (specifier, parentURL, attributes, seen) => {
-      const to = ctx.redirect?.(specifier, parentURL?.startsWith("file:") ? fileURLToPath(parentURL) : ctx.host.cwd + "/");
-      if (to) { specifier = to.specifier; parentURL = pathToFileURL(to.parent).href; }
-      const key = aheadKey(specifier, parentURL, attributes);
-      if (seen.has(key)) return;
-      seen.add(key);
-      let r;
-      try { r = await cascaded().resolve(specifier, parentURL, attributes ?? { __proto__: null }); } catch (error) { r = { error }; }
-      resolvedAhead.set(key, r);
-      const url = r.url;
-      if (r.error || seen.has(url) || loaded.has(url) || url.startsWith("node:")) return;
-      seen.add(url);
-      if (r.format != null) resolvedFormats.set(url, r.format);
-      let res;
-      // (a load that fails: the walk's load fails again, with its error)
-      try { res = await cascaded().load(url, { __proto__: null, format: r.format, importAttributes: attributes ?? { __proto__: null } }); } catch { return; }
-      if (res?.format == null || loaded.has(url)) return;
-      const src = res.source;
-      loaded.set(url, { format: res.format, source: src == null ? null : typeof src === "string" ? src : td.decode(src) });
-      if (res.format !== "module" && res.format !== "module-typescript") return;
-      let deps;
-      try { deps = staticImports(url); } catch { return; }
-      for (const [spec, a] of deps) await loadAhead(spec, url, a, seen);
     };
     // An import's attributes, checked as node's default load checks them: a JSON module needs with { type: "json" },
     // other attributes are refused (a builtin's too). With load hooks that load ends their chain (hookedLoad) and
@@ -465,7 +465,7 @@ Object.assign(impls, {
     const pendingRecord = (url) => record(url, "native", { pending: true, read: (n) => () => pendingNs(url)[n] });
     // A native module require() reaches: its namespace once evaluated; while it evaluates, node's kEvaluating.
     const nativeRecords = new Map();
-    const nativeRecord = (url, parentFilename) => {
+    const nativeRecord = (url, parentFilename, parent) => {
       if (native.has(url)) {
         let m = nativeRecords.get(url);
         if (!m) {
@@ -476,7 +476,7 @@ Object.assign(impls, {
       }
       if (!nativeStarted.has(url)) return null;
       // Suspended at a top-level await (looked for only now: rare, and a walk of the whole tree).
-      if (hasTopLevelAwait(parseModule(textOf(url)))) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(urlToFilename(url), parentFilename);
+      if (hasTopLevelAwait(parseModule(textOf(url)))) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(urlToFilename(url), parent, undefined);
       throw cycleError(urlToFilename(url), parentFilename);
     };
 
@@ -496,7 +496,8 @@ Object.assign(impls, {
     // rewrite fingerprint: begin
     // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate). Its syntax:
     // acorn's AST, or the scan's (scanned: esmSyncScan's), which makes the same function (but for spaces).
-    const syncModule = (url, src, ast, tla, scanned) => {
+    // dyn: a vm module's key for its import() (__wp_dyn: node's callback for it), whose Function( is not rewritten.
+    const syncModule = (url, src, ast, tla, scanned, dyn) => {
       const edits = [], requests = [], attributes = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
       // A module request: a specifier and its attributes (the same specifier with others is another request).
       const request = (spec, a) => {
@@ -517,8 +518,8 @@ Object.assign(impls, {
         edits.push(...scanned.edits);
         if (scanned.namedLater) namedLater = "__wp_named(__wp_default);";
         if (IMPORT_CALL.test(src)) {
-          for (const [start, arg, end] of scanned.calls) edits.push([start, arg, "__wp_import("], [end, end, ", " + parent]);
-          for (const [start, end] of scanned.callees) edits.push([start, end, "(__wp_function(" + parent + "))"]);
+          for (const [start, arg, end] of scanned.calls) edits.push([start, arg, dyn ? "__wp_dyn(" : "__wp_import("], [end, end, ", " + (dyn ?? parent)]);
+          if (!dyn) for (const [start, end] of scanned.callees) edits.push([start, end, "(__wp_function(" + parent + "))"]);
         }
       }
       // Removed text keeps its line breaks, so line numbers stay as they are.
@@ -567,7 +568,7 @@ Object.assign(impls, {
           }
         }
       }
-      const made = (n) => functionCallee(n, parent, edits);
+      const made = (n) => { if (!dyn) functionCallee(n, parent, edits); };
       const meta = (n) => { if (n.meta.name === "import") edits.push([n.start, n.end, "__wp_meta"]); };
       // An assignment to a name this module exports (or to a shadowing one: no harm) updates the facades; a for (x of /
       // in ...) of one at each turn, at its body's start (a body that is no block in one: its } after the
@@ -584,7 +585,7 @@ Object.assign(impls, {
       };
       if (ast) walk().simple(ast, IMPORT_CALL.test(src) ? {
         MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned, ForOfStatement: looped, ForInStatement: looped,
-        ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); },
+        ImportExpression: (n) => { edits.push([n.start, n.source.start, dyn ? "__wp_dyn(" : "__wp_import("], [n.source.end, n.source.end, ", " + (dyn ?? parent)]); },
         NewExpression: made, CallExpression: made,
       } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned, ForOfStatement: looped, ForInStatement: looped });
       // A top-level await: a yield of its operand, which instantiate's run awaits (after the edits above: its closing
@@ -695,8 +696,8 @@ Object.assign(impls, {
       }
       return m;
     };
-    // The import bindings of a linked module, compiled and instantiated.
-    const instantiate = (m) => {
+    // The import bindings of a linked module: getters of an object its function runs in (with).
+    const importScope = (m) => {
       const scope = Object.create(null);
       for (const [local, d, name] of m.imports) {
         const dep = m.deps[d];
@@ -714,6 +715,24 @@ Object.assign(impls, {
         }
         Object.defineProperty(scope, local, { get, set() { throw new TypeError("Assignment to constant variable."); }, enumerable: true });
       }
+      return scope;
+    };
+    // A top-level await is a yield of its operand (syncModule): the body runs up to the first one at once, as in the
+    // engine, and on once each value settles (a promise of its end; none when it ended without awaiting).
+    const stepper = (gen) => () => {
+      let r = gen.next();
+      if (r.done) return undefined;
+      return (async () => {
+        while (!r.done) {
+          let v, failed = false;
+          try { v = await r.value; } catch (e) { (v = e), (failed = true); }
+          r = failed ? gen.throw(v) : gen.next(v);
+        }
+      })();
+    };
+    // A linked module, compiled and instantiated.
+    const instantiate = (m) => {
+      const scope = importScope(m);
       const filename = urlToFilename(m.url);
       const meta = Object.assign(Object.create(null), m.url.startsWith("file:") ? { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename } : {}, { main: mains.has(m.url), resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
       // Instrumented: positions of what runs -> the instrumented module's (its edits here) -> the file's.
@@ -725,19 +744,7 @@ Object.assign(impls, {
       const gen = (m.made ?? evaluateAs(m.code, filename, m.column, map))(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
       m.covered = m.edits = m.made = undefined;
       gen.next();
-      // A top-level await is a yield of its operand (syncModule): the body runs up to the first one at once, as in the
-      // engine, and on once each value settles (a promise of its end; none when it ended without awaiting).
-      m.run = () => {
-        let r = gen.next();
-        if (r.done) return undefined;
-        return (async () => {
-          while (!r.done) {
-            let v, failed = false;
-            try { v = await r.value; } catch (e) { (v = e), (failed = true); }
-            r = failed ? gen.throw(v) : gen.next(v);
-          }
-        })();
-      };
+      m.run = stepper(gen);
       m.code = null;
     };
     // Post-order evaluation; a module already evaluating is part of a cycle among ES modules. A pending one (a cycle's
@@ -772,21 +779,21 @@ Object.assign(impls, {
       const url = pathToFileURL(filename).href, parentFilename = urlToFilename(parent?.filename);
       if (isMain) mains.add(url);
       const { kEvaluating, kEvaluated } = MW();
-      let m = sync.get(url) ?? nativeRecord(url, parentFilename);
+      let m = sync.get(url) ?? nativeRecord(url, parentFilename, parent);
       if (m) {
         mod[kRequiredModuleSymbol()] = m;
         // (A module of a cycle the realm's engine is to evaluate, on that graph's way: as one evaluating; the error of the
         // graph that did not get to it.)
         if (m.scc && m.status === MW().kInstantiated) throw m.scc.error ?? cycleError(filename, parentFilename);
         if (m.status === kEvaluating) throw cycleError(filename, parentFilename);
-        if (m.status !== kEvaluated && [...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parentFilename);
+        if (m.status !== kEvaluated && [...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parent, undefined);
         evaluate(m);
         return { wrap: m, namespace: namespaceOf(m) };
       }
       const created = [];
       try {
         m = link(url, created, source);
-        if ([...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parentFilename);
+        if ([...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parent, undefined);
         for (const x of created) if (x.kind === "esm") instantiate(x);
       } catch (e) {
         // Nothing of the graph ran: a later import() loads it on the realm's engine, a later require() tries again.
@@ -1429,7 +1436,6 @@ Object.assign(impls, {
       try {
         // Only with: V8 ignores assert (removed with import assertions, node 22).
         const attributes = options?.with;
-        if (registered()) await loadAhead(String(specifier), toParentURL(parent), attributes, new Set());
         const url = canonical(resolve(String(specifier), toParentURL(parent), attributes), attributes);
         if (main && url.startsWith("webpod-esm:")) mains.add(url.slice(11));
         // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
@@ -1452,10 +1458,6 @@ Object.assign(impls, {
       if (isEntryPoint) mains.add(url);
       ctx.loop.ref();
       try {
-        if (registered()) {
-          const seen = new Set();
-          for (const [spec, a] of staticImports(url)) await loadAhead(spec, url, a, seen);
-        }
         return { __proto__: null, namespace: await importGraph(moduleUrl("webpod-esm:" + url)) };
       } finally { ctx.loop.unref(); }
     };
@@ -1464,20 +1466,21 @@ Object.assign(impls, {
     // Worker's URL. Only sources that seem to contain one are looked at: by the scan (esmScan: rolldown's 300 KB
     // napi-rs loader, babel's), else acorn's parse, a source that does not parse being left as it is.
     // parent: a JS expression (CommonJS: __filename), or none (the cwd, as for node's eval and Function code).
-    // out: gets the edits ([start, end, text] of src, in order).
-    const rewriteScript = (src, parent, out) => {
+    // out: gets the edits ([start, end, text] of src, in order). dyn: parent is a vm script's key for __wp_dyn (node's
+    // callback for its import()), and its Function( is not rewritten.
+    const rewriteScript = (src, parent, out, dyn = false) => {
       if (!IMPORT_CALL.test(src)) return src;
       const edits = [];
       // Without a parent, undefined in its place: import(x, options) keeps its options.
-      const call = (start, arg, end) => { edits.push([start, arg, "__wp_import("], [end, end, ", " + (parent ?? "undefined")]); };
+      const call = (start, arg, end) => { edits.push([start, arg, dyn ? "__wp_dyn(" : "__wp_import("], [end, end, ", " + (parent ?? "undefined")]); };
       const scanned = ctx.host.env?.WEBPOD_ESM_SCAN === "0" ? null : esmScan(src);
       if (scanned) {
         for (const x of scanned.calls) call(...x);
-        if (parent) for (const [start, end] of scanned.callees) edits.push([start, end, "(__wp_function(" + parent + "))"]);
+        if (parent && !dyn) for (const [start, end] of scanned.callees) edits.push([start, end, "(__wp_function(" + parent + "))"]);
       } else {
         let ast;
         try { ast = fastParser(acorn()).parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
-        const made = (n) => functionCallee(n, parent, edits);
+        const made = (n) => { if (!dyn) functionCallee(n, parent, edits); };
         walk().simple(ast, { ImportExpression: (n) => call(n.start, n.source.start, n.source.end), NewExpression: made, CallExpression: made });
       }
       // out: the edits in the order applyFromEnd makes them (by position; at one place, the last one first).
@@ -1529,8 +1532,121 @@ Object.assign(impls, {
     Object.defineProperty(HookedFunction, "prototype", { value: NativeFunction.prototype });
     Object.defineProperty(g, "Function", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
     Object.defineProperty(NativeFunction.prototype, "constructor", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
+    // ---- vm.SourceTextModule and vm.SyntheticModule (module_wrap's ModuleWrap, --experimental-vm-modules) ----
+    // A vm module is a record as require()'s (syncModule, importScope, resolveExport, namespaceOf, evaluate), but its
+    // dependencies are the records the program links it to, and it is none of the process's modules (not in sync, nor in
+    // node's loadCache). In a vm context its function runs in the context's scopes (impl-vm.js), as the context's
+    // scripts. Its import() calls node's callback (__wp_dyn) with the module's host-defined option, as V8 does, so that
+    // the program's importModuleDynamically gets it; its import.meta is made at its first use, by node's
+    // initializeImportMeta (the program's). Not: timeout and breakOnSigint, cached data, source phase imports, a top-level
+    // for await.
+    /** __wp_dyn's keys: a vm module's or a vm script's { id: its host-defined option, name: its URL or file name }; one
+     * only for a source with an import(). Held as long as the process: the code compiled with a key may outlive its
+     * Script (a function a REPL cell kept), as V8's code keeps its host-defined options (and node's registry for them). */
+    const dyns = [];
+    const dynKey = (id, name) => String(dyns.push({ id, name }) - 1);
+    g.__wp_dyn = async (specifier, key, options) => {
+      const { id, name } = dyns[key], phase = MW().kEvaluationPhase;
+      const attributes = options?.with ?? { __proto__: null };
+      const callback = ctx.esmCallbacks.importModuleDynamically;
+      // (node 24's takes the import's phase)
+      return phase !== undefined ? callback(id, String(specifier), phase, attributes, name) : callback(id, String(specifier), attributes, name);
+    };
+    // A vm Script's or compileFunction's import(), by its host-defined option (node's vm's): node's default loader's for the
+    // main context's (USE_MAIN_CONTEXT_DEFAULT_LOADER) and node's own scripts', as before; else node's callback (the
+    // program's importModuleDynamically, or node's error without one). A rewrite for covered (impl-misc.js).
+    const scriptImports = (id, filename) => {
+      const S = ctx.perIsolateSymbols;
+      if (typeof id !== "symbol" || id === S.vm_dynamic_import_main_context_default || id === S.vm_dynamic_import_default_internal) {
+        const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
+        return (src, edits) => rewriteScript(src, parent, edits);
+      }
+      let key;
+      return (src, edits) => (IMPORT_CALL.test(src) ? rewriteScript(src, (key ??= dynKey(id, filename)), edits, true) : src);
+    };
+    const kContext = ctx.privateSymbols.contextify_context_private_symbol;
+    const vmModules = {
+      create(wrap, url, context, a, b, c, d) {
+        const { kUninstantiated } = MW();
+        let scopes;
+        if (context !== undefined && !(scopes = context[kContext]?.scopes)) throw ctx.unsupported("vm modules in this context");
+        if (typeof a !== "string") {
+          // A SyntheticModule: its export names and evaluation steps, called with the wrap as this, as node's.
+          const values = Object.create(null), steps = b;
+          return record(url, "synthetic", { status: kUninstantiated, names: [...a], values, read: (n) => () => values[n], run: () => { Reflect.apply(steps, wrap, []); } });
+        }
+        // (d: node's own modules' host-defined option, compileSourceTextModule's; else V8's, one per module)
+        const id = typeof d === "symbol" ? d : Symbol(url);
+        Object.defineProperty(wrap, ctx.privateSymbols.host_defined_option_symbol, { value: id });
+        const ast = parseModule(a), tla = hasTopLevelAwait(ast), fn = syncModule(url, a, ast, tla, null, IMPORT_CALL.test(a) ? dynKey(id, url) : undefined);
+        if (fn.forAwait) throw ctx.unsupported("a top-level for await in a vm module");
+        const m = record(url, "esm", { ...fn, tla, status: kUninstantiated, wrap, id, scopes, lineOffset: b ?? 0, columnOffset: c ?? 0, getters: null, read: (n) => () => m.getters[n]() });
+        return m;
+      },
+      link(m, deps) { m.deps = deps; },
+      // root's graph: the modules not instantiated yet, once all their imports resolve (else none, the error thrown).
+      instantiate(root) {
+        const { kUninstantiated, kInstantiated } = MW();
+        const fresh = [...graph(root)].filter((x) => x.status === kUninstantiated);
+        for (const x of fresh) if (x.kind === "esm" && x.deps.length !== x.requests.length) throw new (errors().ERR_VM_MODULE_LINK_FAILURE)("request for '" + x.requests[x.deps.length] + "' is not linked");
+        const scopes = new Map(fresh.filter((x) => x.kind === "esm").map((x) => [x, importScope(x)]));
+        for (const x of fresh) {
+          if (x.kind === "esm") vmCompile(x, scopes.get(x));
+          x.status = kInstantiated;
+        }
+      },
+      evaluate(m, timeout, breakOnSigint) {
+        const { kEvaluating, kEvaluated, kErrored } = MW();
+        try {
+          if ((typeof timeout === "number" && timeout > 0) || breakOnSigint) throw ctx.unsupported("vm modules' timeout and breakOnSigint (a host process cannot stop a running module)");
+          if (m.status === kErrored) throw m.error;
+          if (m.status === kEvaluated) return Promise.resolve();
+          if (m.status === kEvaluating) return Promise.resolve(m.done).then(() => undefined);
+          const asyncs = asyncOf(m);
+          if (!asyncs.size) {
+            evaluate(m);
+            return Promise.resolve();
+          }
+          return Promise.resolve(evaluateAsync(m, asyncs)).then(() => undefined);
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      },
+      requests(m) {
+        const phase = MW().kEvaluationPhase;
+        return m.kind !== "esm" ? [] : m.requests.map((specifier, i) => ({ specifier, attributes: Object.assign(Object.create(null), m.attributes[i]), ...(phase !== undefined ? { phase } : {}) }));
+      },
+      namespace: (m) => namespaceOf(m),
+      // Suspended at a top-level await: evaluated, as V8 says of a module evaluating asynchronously.
+      status: (m) => (m.status === MW().kEvaluating && m.done ? MW().kEvaluated : m.status),
+      setExport(m, name, value) {
+        if (!m.names.includes(name)) throw new ReferenceError("Export '" + name + "' is not defined in module");
+        m.values[name] = value;
+      },
+      hasAsyncGraph: (m) => [...graph(m)].some((x) => x.tla),
+    };
+    // A vm module's function: compiled in its context's scopes (with lineOffset and columnOffset in its stacks), its
+    // import.meta made at first use, its function declarations hoisted.
+    const vmCompile = (m, scope) => {
+      let meta;
+      Object.defineProperty(scope, "__wp_meta", { get: () => { if (!meta) { meta = Object.create(null); ctx.esmCallbacks.initializeImportMeta?.(m.id, meta, m.wrap); } return meta; } });
+      let code = m.code, column = m.column;
+      if (m.scopes) {
+        const head = "(function (__wp_vm_free, __wp_vm_global, __wp_vm_lex) { with (__wp_vm_free) with (__wp_vm_global) with (__wp_vm_lex) return ";
+        code = head + code + "; })";
+        column += head.length;
+      }
+      const { lineOffset, columnOffset } = m;
+      let made = evaluateAs(code, m.url, column, lineOffset || columnOffset ? (l, c) => [l + lineOffset, l === 1 ? c + columnOffset : c] : undefined);
+      if (m.scopes) made = made(...m.scopes.slice(0, 3));
+      const gen = made(scope, undefined, (getters) => { m.getters = getters; }, named, touch)();
+      gen.next();
+      m.run = stepper(gen);
+      m.code = m.edits = undefined;
+    };
+
     // module.register was called (boot.js routeEsmLoader): its hooks run on node's hooks thread from now on.
     const customize = () => { customized = true; };
-    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import, evalModule, importSyncForRequire, createRequiredModuleFacade, customize };
+    return { source, resolve, rewriteCJS, rewriteScript, scriptImports, vmModules, scripts, importModule: g.__wp_import, evalModule, importSyncForRequire, createRequiredModuleFacade, customize };
   },
 });

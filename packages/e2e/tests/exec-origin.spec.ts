@@ -250,7 +250,7 @@ test('execution origin: host processes run there, apart from the app', async ({ 
     expect(r.executionOrigin).toEqual(exec ? expect.stringContaining('/sdk/exec-frame.html') : null);
     expect(r.status).toEqual({ node: 'on', runners: ['node'] });
     for (const x of [r.version, r.probe, r.esm, r.sqlite, r.codecs, r.chunk]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
-    expect(r.version.stdout).toMatch(/^v22\./);
+    expect(r.version.stdout).toMatch(/^v24\./);
     expect(r.esm.stdout).toBe('esm/ok\n');
     expect(r.sqlite.stdout).toBe('3.54.1\n');
     expect(r.codecs.stdout).toBe('br zstd\n');

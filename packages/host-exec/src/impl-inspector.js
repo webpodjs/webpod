@@ -95,8 +95,13 @@ Object.assign(impls, {
   // when it has any. Without NODE_V8_COVERAGE they do nothing, as there.
   profiler: (ctx) => {
     let directory, getter;
-    const conn = ctx.coverageFromStart ? coverageConnection(ctx, (result) => writeProfile(ctx, result, directory, getter)) : null;
+    const open = () => coverageConnection(ctx, (result) => writeProfile(ctx, result, directory, getter));
+    let conn = ctx.coverageFromStart ? open() : null;
+    const option = (name) => ctx.requireBuiltin("internal/options").getOptionValue(name);
     return {
+      // (node 24's test runner, --experimental-test-coverage: its own process's coverage from here; not in the parent of
+      // --test with process isolation, which has no inspector there)
+      startCoverage: () => { if (!conn && !(option("--test") && option("--test-isolation") === "process")) conn = open(); },
       setCoverageDirectory: (d) => { directory = d; },
       setSourceMapCacheGetter: (f) => { getter = f; },
       takeCoverage: () => conn?.take(),

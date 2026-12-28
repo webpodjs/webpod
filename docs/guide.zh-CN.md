@@ -133,6 +133,66 @@ await pod.ready.host; // 宿主进程、pod.net：与 waitFor "host" 之后相�
 
 如果宿主阶段失败（net Worker 没能启动），`pod.ready.host` 以该错误 reject；等待它的进程和连接，以及 `pod.ready.guest`，也以同一错误 reject。工作区继续可用，因此应用可以提示“终端不可用”，同时保留编辑器。0.5 之前的执行源无法以这种方式启动：`Pod.boot` 会立即以 `UNSUPPORTED` reject（消息以 `UNSUPPORTED: waitFor "workspace":` 开头），此时可以改用 `waitFor: "host"` 启动。
 
+### 把 Pod 共享给另一个页面（`pod.share`）
+
+页面可以让另一个页面驱动它启动的 Pod：同一批进程、客户机、工作区和端口，而不是第二个 Pod。页面里 iframe 中的编辑器，或页面打开的窗口里的编辑器，就可以直接在这个 Pod 上工作。`pod.share({ allow })` 返回一个 share，把它的 `port` 用 `window.postMessage` 交给那个页面；那边 `Pod.attach(port)` 得到一个和其他 Pod 一样的 `Pod`。attach 的页面不启动任何东西，不持有 Pod 的存储，也不需要跨源隔离。
+
+`allow` 列出另一个页面可以做的事；其他都不共享，调用会以 `EACCES` 失败。检查在 Pod 运行的地方进行：
+
+| `allow` | |
+|---|---|
+| `fs` | `true`：`pod.fs`；`"read"`：只有读操作和 `watch` |
+| `spawn` | `pod.spawn` 与 `pod.exec`（宿主进程、终端、`ipc`）；`kill` 和 `resize` 只能用于该页面自己启动的进程 |
+| `net` | `pod.fetch`、`pod.net.connect`、`expose`、`webSocket` |
+| `console`、`hostExec`、`attachGuest`、`snapshots` | 客户机控制台；`hostExec.enabled` 与 `addTree`；`attachGuest()`；快照 |
+
+Pod 的配置和状态、`hostExec.status` 及其事件、监听端口总是可见。销毁 Pod 和删除它的存储永远不共享：attach 得到的 Pod 的 `dispose()` 只是断开。port 本身就是权限：只把它发给你要发的窗口，并以那个页面的源作为 `targetOrigin`。
+
+一个 share 只给一个页面；每多一个页面就再 share 一次。那个页面离开时（dispose 它的 Pod、关闭、导航走、崩溃，或进入往返缓存），它启动的进程收到 `SIGHUP`，和关掉终端一样（`onDetach: "kill"` 发送 `SIGKILL`，`"keep"` 让它们继续运行）。`share.revoke()` 结束一个 share，dispose Pod 会结束它所有的 share；之后 attach 得到的 Pod 的调用以 `DISPOSED` 失败。
+
+本页面的 iframe：
+
+```ts
+const share = pod.share({ allow: { fs: true, spawn: true, net: true } });
+share.on("detach", () => console.log("编辑器离开了"));
+iframe.contentWindow!.postMessage({ type: "webpod-pod" }, "https://code.example.com", [share.port]);
+
+// iframe 中（https://code.example.com）：
+addEventListener("message", async (e) => {
+  if (e.source !== parent || e.origin !== "https://app.example.com" || e.data?.type !== "webpod-pod") return;
+  const pod = await Pod.attach(e.ports[0]);
+  await pod.exec("npm", ["test"], { cwd: "/workspace/app" });
+});
+```
+
+本页面打开的窗口（WebDSH 的“在 WebCode 中打开”）：窗口加载完成前发给它的 port 会丢失，所以由窗口先打招呼，再收 port：
+
+```ts
+// 共享方页面（https://app.example.com）
+const editor = "https://code.example.com";
+const win = window.open(`${editor}/?attach=1`, "_blank");
+addEventListener("message", function onHello(e) {
+  if (e.source !== win || e.origin !== editor || e.data?.type !== "webpod-hello") return;
+  removeEventListener("message", onHello);
+  const share = pod.share({ allow: { fs: true, spawn: true, net: true } });
+  win!.postMessage({ type: "webpod-pod" }, editor, [share.port]);
+});
+
+// 它打开的窗口（https://code.example.com/?attach=1）
+const app = "https://app.example.com";
+addEventListener("message", async function onPod(e) {
+  if (e.source !== window.opener || e.origin !== app || e.data?.type !== "webpod-pod") return;
+  removeEventListener("message", onPod);
+  const pod = await Pod.attach(e.ports[0]);
+  // ...
+});
+window.opener?.postMessage({ type: "webpod-hello" }, app);
+```
+
+`window.opener` 受 `Cross-Origin-Opener-Policy` 影响。两个页面不同源时，任何一方都不能发送 `same-origin`，否则打开的窗口拿到的 `opener` 是 `null`。共享方页面可以发送 `same-origin-allow-popups` 或不发送。被打开的窗口 attach 不需要跨源隔离，可以不用 `same-origin`。Chromium 可以改用 `Document-Isolation-Policy` 隔离任一页面，这样会保留 opener。share 的 port 不能经 `BroadcastChannel` 传递。
+
+执行源中的 Pod 由执行源的 frame 共享，attach 的页面直接和那个 frame 通信。由于那个 frame 是共享方页面的 iframe，share 的寿命不超过共享方页面。0.8.0 之前的执行源不能共享（`UNSUPPORTED`）。往返缓存、`shareTabs` 等细节见 [design/pod-share.md](design/pod-share.md)。
+
 在页面卸载或销毁容器时，请调用 `await pod.dispose()` 以确保未落盘的 OPFS 与工作区数据安全刷写。
 
 Pod 首次从镜像的启动快照启动后不久，dispose 可能需要约 20 秒：它会存储快照的 RAM，使 Pod 下次启动时能够恢复而不必冷启动。Pod 空闲后（启动后 10–20 秒）也会自行存储，此后的 dispose 很快。如果不想等待，可以让 dispose 在后台完成（`void pod.dispose()`）。在此期间若在本页面或其他标签页中再次启动同一 Pod，这次启动不会等待存储：dispose 会在一秒内停止存储并释放该 Pod，那次启动可能为冷启动。`pod.dispose({ deleteStorage: true })` 不会存储它。

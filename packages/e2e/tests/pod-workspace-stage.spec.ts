@@ -24,7 +24,7 @@ for (const exec of [false, true]) {
     expect(r.read).toBe('from the page');
     expect(r.host).toBe('ready');
     expect(r.statusAfter).toBe('on');
-    expect(r.node).toMatchObject({ code: 0, stdout: 'v22.23.5\n', runner: 'host' });
+    expect(r.node).toMatchObject({ code: 0, stdout: 'v24.24.0\n', runner: 'host' });
     expect(r.hostFile).toBe('from node');
     expect(r.seen).toEqual(expect.arrayContaining(['/workspace/sub/page.txt', '/workspace/sub/host.txt']));
     if (!exec) expect(r.timeline).toEqual(['workspace ready', 'host ready']);

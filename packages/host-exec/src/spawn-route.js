@@ -48,10 +48,14 @@ const SHELLS = new Set(["sh", "bash", "dash", "ash"]);
 // `--opt=v` only (V8 tuning the host ignores).
 export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--experimental-loader", "--loader", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists",
   // node:test's runner (--test) and its children (the options it passes on), watch mode (--watch)
-  "--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency", "--test-timeout", "--test-shard", "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions", "--test-coverage-lines", "--experimental-test-isolation", "--watch-path", "--watch-kill-signal"]);
-export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug",
+  "--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency", "--test-timeout", "--test-shard", "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions", "--test-coverage-lines", "--experimental-test-isolation", "--test-isolation", "--watch-path", "--watch-kill-signal"]);
+export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--require-module", "--no-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--experimental-stream-iter", "--experimental-vm-modules", "--no-maglev", "--no-sparkplug",
   "--test", "--test-only", "--test-force-exit", "--test-update-snapshots", "--experimental-test-coverage", "--experimental-test-snapshots", "--experimental-test-module-mocks", "--watch", "--watch-preserve-output"]);
 export const NODE_OPTIONS_WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
+// node's options at their defaults, as node 24's test runner passes every option's value to its children
+// (getOptionsAsFlags): words that change nothing.
+const TLS_DEFAULT_CIPHERS = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
+export const NODE_DEFAULT_OPTION_WORDS = new Set(["--stack-trace-limit=10", "--report-signal=SIGUSR2", "--secure-heap-min=2", "--secure-heap=0", "--heap-prof-interval=524288", "--cpu-prof-interval=1000", "--trace-event-file-pattern=node_trace.${rotation}.log", "--tls-cipher-list=" + TLS_DEFAULT_CIPHERS, "--experimental-addon-modules", "--use-largepages=off", "--max-http-header-size=16384", "--node-snapshot", "--v8-pool-size=4", "--network-family-autoselection-attempt-timeout=250", "--heapsnapshot-near-heap-limit=0", "--test-random-seed=0"]);
 // Options that print and exit (boot.js prints them as node does), on the command line only: NODE_OPTIONS may not have
 // them (node says so, in the guest). --v8-options prints the engine's flags: the guest's V8.
 export const NODE_INFO_OPTIONS = new Set(["-v", "--version", "-h", "--help", "--completion-bash"]);
@@ -92,6 +96,7 @@ export function guestNodeOption(args, nodeOptions, inspect = true) {
       if (name === "-pe") name = "-e";
       if (NODE_OPTIONS_WITH_VALUE.has(name) || (inspect && NODE_INSPECT_WITH_VALUE.has(name))) { if (eq < 0) i++; continue; }
       if (inspect && NODE_INSPECT_FLAGS.has(name)) continue;
+      if (NODE_DEFAULT_OPTION_WORDS.has(a)) continue;
       if (eq < 0 ? NODE_OPTIONS_FLAGS.has(name) || (!inEnv && NODE_INFO_OPTIONS.has(name)) : NODE_OPTIONS_WITH_EQUALS.has(name)) continue;
       return "node option " + name + (inEnv ? " (NODE_OPTIONS)" : "");
     }
