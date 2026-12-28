@@ -98,6 +98,8 @@ function report(label, list, results) {
     const errs = r ? check(c, r) : ["no result"];
     if (errs.length) failed++;
     console.log((errs.length ? "FAIL " : "ok   ") + label + " " + c.name + (r?.ms !== undefined ? " (" + r.ms + " ms)" : "") + errs.map((e) => "\n       " + e).join(""));
+    // On GitHub Actions, an annotation too: the job's page lists the failed cases.
+    if (errs.length && process.env.GITHUB_ACTIONS) console.log("::error title=" + label + " " + c.name + "::" + errs.join("; ").slice(0, 1000).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A"));
   }
   console.log(label + ": " + (list.length - failed) + "/" + list.length + " passed");
   return failed;
