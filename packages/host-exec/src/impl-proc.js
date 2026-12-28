@@ -271,7 +271,8 @@ Object.assign(impls, {
         if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); }
       }
       // node 24's lib passes the options one by one, its flags as kProcessFlag* bits.
-      spawn(file, args, cwd, envPairs, stdio, flags) { return this.spawnWith({ file, args, cwd, envPairs, stdio, detached: (flags & b.constants.kProcessFlagDetached) !== 0 }); }
+      // (and its process group the host shell's job's: webpod.host's inGroup)
+      spawn(file, args, cwd, envPairs, stdio, flags) { return this.spawnWith({ file, args, cwd, envPairs, stdio, detached: (flags & b.constants.kProcessFlagDetached) !== 0, ...(ctx.host.spawnGroup !== undefined ? { [Symbol.for("webpod.pgroup")]: ctx.host.spawnGroup } : {}) }); }
       spawnWith(options) {
         // fds 3 and up: a pipe there is one both ways (libuv's socketpair); inherit, an fd number or a stream on
         // one of this process's own fds ({ fd }: 0 to 2, or one its parent gave it) passes that fd on. Inherit of an fd
