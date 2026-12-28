@@ -32,7 +32,14 @@ const STORE = process.env.WPM_STORE ?? "/run/webpod/tools";
 class Fail extends Error {}
 const fail = (m) => { throw new Fail(m); };
 const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
-const writeJson = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = p + ".tmp-" + process.pid; fs.writeFileSync(t, JSON.stringify(v, null, 2) + "\n"); fs.renameSync(t, p); };
+// (fsynced before its rename: a new file renamed over another new one is not durable until the workspace's next sync, so
+// a page gone first left no state.json, or an older one, beside the packages and launchers it records)
+const writeJson = (p, v) => {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const t = p + ".tmp-" + process.pid, fd = fs.openSync(t, "w");
+  try { fs.writeSync(fd, JSON.stringify(v, null, 2) + "\n"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(t, p);
+};
 const fsView = { text: (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } }, exists: (p) => fs.existsSync(p) };
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 // Each file of a package as installed, its size and sha512 (R.RECORD in its directory, written before the directory
@@ -86,6 +93,9 @@ const link = (cmd, key, low) => {
   fs.renameSync(t, p);
   fs.rmSync(path.join(low ? BIN : LOW, cmd), { force: true });
 };
+// The launchers' directories made durable (a launcher renamed to a new name is not, until the workspace's next sync: a
+// page gone first would leave state.json naming a command with no launcher).
+const syncBins = () => { for (const d of [BIN, LOW]) { try { const fd = fs.openSync(d, "r"); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } } catch {} } };
 const unlink = (cmd) => { for (const d of [BIN, LOW]) fs.rmSync(path.join(d, cmd), { force: true }); };
 const isLow = (s, key, cmd) => (s.packages[key]?.low ?? []).includes(cmd);
 const du = (d) => { let n = 0; for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); n += e.isDirectory() ? du(p) : fs.lstatSync(p).size; } return n; };
@@ -213,11 +223,14 @@ function record(entry, { makeDefault, force }) {
       entry = { ...entry, commands: [...kept, ...entry.commands], ...(low.length ? { low } : {}) };
     }
     s.packages[key] = entry;
+    let relinked = false;
     for (const cmd of linked) {
       if (!makeDefault && s.commands[cmd] && s.packages[s.commands[cmd]] && launcherOf(cmd)) continue;
       s.commands[cmd] = key;
       link(cmd, key, (entry.low ?? []).includes(cmd));
+      relinked = true;
     }
+    if (relinked) syncBins();
     writeJson(STATE, s);
     return info(s, key);
   });
