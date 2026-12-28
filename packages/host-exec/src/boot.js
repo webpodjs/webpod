@@ -19,6 +19,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   for (const [k, v] of [["dispose", "nodejs.dispose"], ["asyncDispose", "nodejs.asyncDispose"]]) {
     if (typeof Symbol[k] !== "symbol") Object.defineProperty(Symbol, k, { value: Symbol.for(v), writable: false, enumerable: false, configurable: false });
   }
+  // Before the primordials take WeakMap's and WeakSet's methods.
+  weakSymbolKeys();
   const params = (id) =>
     id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
     : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
@@ -145,6 +147,37 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     });
   };
   return { ctx, start };
+}
+
+// Symbols as WeakMap keys and WeakSet values (ES2023, V8's since node 20), which node 24's lib uses: the ES module
+// registry keys a script's referrer by its symbol (node -e failed: "WeakMap key Symbol("[eval]") must be an object").
+// Firefox has them from 145. Where the realm refuses them, a map's (a set's) symbols that are not registered ones go
+// to a Map (a Set) of its own, held strongly; a registered one is refused still, as V8 does.
+function weakSymbolKeys() {
+  try { new WeakMap().set(Symbol(), 0); return; } catch {}
+  const own = (k) => typeof k === "symbol" && Symbol.keyFor(k) === undefined;
+  const { get, set, has, delete: del } = WeakMap.prototype;
+  const ws = WeakSet.prototype, add = ws.add, wsHas = ws.has, wsDel = ws.delete;
+  const sides = new WeakMap();
+  // (the receiver's, created by set or add; the native method's TypeError for a receiver that is not one)
+  const side = (o, check, make) => {
+    Reflect.apply(check, o, [sides]);
+    let s = Reflect.apply(get, sides, [o]);
+    if (!s && make) Reflect.apply(set, sides, [o, (s = make())]);
+    return s;
+  };
+  const methods = (proto, fns) => { for (const [k, fn] of Object.entries(fns)) Object.defineProperty(proto, k, { value: fn, writable: true, enumerable: false, configurable: true }); };
+  methods(WeakMap.prototype, {
+    get(k) { return own(k) ? side(this, has)?.get(k) : Reflect.apply(get, this, [k]); },
+    set(k, v) { if (!own(k)) return Reflect.apply(set, this, [k, v]); side(this, has, () => new Map()).set(k, v); return this; },
+    has(k) { return own(k) ? side(this, has)?.has(k) ?? false : Reflect.apply(has, this, [k]); },
+    delete(k) { return own(k) ? side(this, has)?.delete(k) ?? false : Reflect.apply(del, this, [k]); },
+  });
+  methods(ws, {
+    add(v) { if (!own(v)) return Reflect.apply(add, this, [v]); side(this, wsHas, () => new Set()).add(v); return this; },
+    has(v) { return own(v) ? side(this, wsHas)?.has(v) ?? false : Reflect.apply(wsHas, this, [v]); },
+    delete(v) { return own(v) ? side(this, wsHas)?.delete(v) ?? false : Reflect.apply(wsDel, this, [v]); },
+  });
 }
 
 // Date strings that V8 parses and JavaScriptCore (or SpiderMonkey) does not (NaN): an ISO date with a UTC designator
