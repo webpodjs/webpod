@@ -25,7 +25,8 @@ export type InboundReply =
   | { t: "head"; status: number; statusText: string; headers: HeaderList }
   | { t: "data"; chunk: ArrayBuffer | Uint8Array }
   | { t: "end" }
-  | { t: "error"; message: string }
+  /** code "EACCES": refused before it reached the net Worker (a pod share whose allow has no net). */
+  | { t: "error"; message: string; code?: "EACCES" }
   | { t: "connected" }
   | { t: "closed" }
   | { t: "reset" };

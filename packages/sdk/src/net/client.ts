@@ -149,7 +149,7 @@ export function responseFromPort(port: MessagePort, method: string, signal?: Abo
         break;
       case "error":
         finish();
-        fail(new WebPodError(settle ? "ECONNREFUSED" : "ECONNRESET", m.message));
+        fail(new WebPodError(m.code === "EACCES" ? "EACCES" : settle ? "ECONNREFUSED" : "ECONNRESET", m.message));
         break;
     }
   };
@@ -249,7 +249,7 @@ export function connectOverPort(sink: NetPortSink, guestPort: number): Promise<P
           break;
         case "error":
           end();
-          if (!connected) reject(new WebPodError("EINVAL", m.message));
+          if (!connected) reject(new WebPodError(m.code === "EACCES" ? "EACCES" : "EINVAL", m.message));
           else readCtl?.error(new WebPodError("ECONNRESET", m.message));
           break;
       }

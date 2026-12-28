@@ -11,16 +11,24 @@ import type { PodSnapshots } from "../host/backend.js";
 import type { PodStorageInfo, SharedStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
-import { ATTACH_GUEST, EXEC_PROTOCOL, SPAWN_IPC, WORKSPACE_FIRST } from "./protocol.js";
+import { ATTACH_GUEST, EXEC_PROTOCOL, SHARE, SPAWN_IPC, WORKSPACE_FIRST } from "./protocol.js";
+import { type PodShare, SHARE_KEY, SHARE_PROTOCOL, type ShareOptions, type ShareState, podShare, shareOptions, watchPeer } from "./share.js";
+import { holdUntilPageCached } from "../bfcache.js";
 import { type AddTreeOptions, type DeferredHostTree, type HostExecSide, type HostExecStatus, type HostMemReport, type HostRunner, type HostTree, refusedProcess } from "../host-exec/controller.js";
 import { type HostExecEvent, type HostExecEvents, HostExecListeners } from "../host-exec/events.js";
 import { type RouteContext, hostShellRoute, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, type WireError, fromWireError, readableFromPort, writableToPort } from "./wire.js";
 
-/** What `pod.backend` is for a pod in an execution origin. */
+/** What `pod.backend` is for a pod in an execution origin, or one another page shares (Pod.attach). */
 export interface RemoteBackend extends PodBackend {
-  /** The execution origin's page this pod runs in. */
+  /** The execution origin's page this pod runs in ("" for an attached pod: the sharing page's). */
   readonly executionOrigin: string;
+  /** A pod another page shares (Pod.attach): its dispose detaches. */
+  readonly attached?: true;
+  /** What the sharing page's allow gives this page (an attached pod's). */
+  readonly allow?: import("./share.js").ShareAllow;
+  /** pod.share() of a pod in an execution origin: its frame serves the share. */
+  share?(options: ShareOptions): PodShare;
   readonly config: PodConfig;
   readonly agent: string | null;
   readonly bootedFrom: "cold" | "snapshot" | null;
@@ -175,6 +183,18 @@ interface Frame {
   stopPing: () => void;
 }
 
+/** A control channel a remote backend drives its pod over: an execution origin's frame, or a share's port. */
+interface RemoteChannel {
+  url: string;
+  rpc: Rpc;
+  lifetime: Lifetime;
+  features: Set<string>;
+  /** The pod of `key` is done with the channel. */
+  release(key: string): void;
+  /** A share's channel (Pod.attach): one pod, which this page does not own. */
+  attached?: boolean;
+}
+
 interface PodLink {
   callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>>;
   exited: (exit: EngineExit) => void;
@@ -184,6 +204,8 @@ interface PodLink {
   guest?: (e: { state: "ready" | "failed"; error?: WireError } & Partial<GuestInfo>) => void;
   host?: (e: { state: "ready" | "failed"; error?: WireError }) => void;
   netListen?: (c: PodListenChange) => void;
+  /** A share of the pod changed its state (pod.share() in an execution origin). */
+  shareState?: (share: number, state: ShareState) => void;
   /** Events of the boot's host stage that came before the boot's reply (the handlers are set after it). */
   early?: { ev: string; [k: string]: unknown }[];
 }
@@ -358,6 +380,7 @@ async function openFrame(url: string): Promise<Frame> {
         else if (event.ev === "agentRestart") link.agentRestart?.(event.event as AgentRestart);
         else if (event.ev === "guest") link.guest?.(event as unknown as Parameters<NonNullable<PodLink["guest"]>>[0]);
         else if (event.ev === "netListen") link.netListen?.(event.change as PodListenChange);
+        else if (event.ev === "shareState") link.shareState?.(Number(event.share), event.state as ShareState);
         else if (event.ev === "hostExecLog") (link.callbacks["hostExec.onLog"] as ((level: string, text: string) => void) | undefined)?.(String(event.level), String(event.text));
       },
     ),
@@ -444,7 +467,8 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   const listenWatchers = new Set<(c: PodListenChange) => void>();
   const link = frame.pods.get(key)!;
   link.netListen = (c) => listenWatchers.forEach((l) => l(c));
-  const backend = remoteBackend(frame, key, reply, exitedP, restartListeners, listenWatchers, link);
+  const channel: RemoteChannel = { url: frame.url, rpc: frame.rpc, lifetime: frame.lifetime, features: frame.features, release: (k) => release(frame, k) };
+  const backend = remoteBackend(channel, key, reply, exitedP, restartListeners, listenWatchers, link);
   link.hostExecEvent = (event, e) => (backend.hostExec as RemoteHostExec)._event(event, e);
   link.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
@@ -518,8 +542,9 @@ function release(frame: Frame, key: string): void {
   frame.iframe.remove();
 }
 
-/** The frame's answer to boot. */
+/** The frame's answer to boot (a share's ready message, with what its allow gives). */
 type BootReply = GuestInfo & {
+  allow?: import("./share.js").ShareAllow;
   config: PodConfig;
   storage: FsEphemeral | null;
   has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
@@ -531,7 +556,7 @@ type BootReply = GuestInfo & {
 };
 
 function remoteBackend(
-  frame: Frame,
+  frame: RemoteChannel,
   key: string,
   reply: BootReply,
   exited: Promise<EngineExit>,
@@ -678,6 +703,8 @@ function remoteBackend(
   );
   return {
     executionOrigin: frame.url,
+    ...(frame.attached ? { attached: true as const, allow: reply.allow ?? {} } : {}),
+    ...(!frame.attached && frame.features.has(SHARE) ? { share: (options: ShareOptions) => shareRemote(frame, key, link, options) } : {}),
     hostExec,
     onAgentRestart(listener) {
       restartListeners.add(listener);
@@ -741,27 +768,168 @@ function remoteBackend(
       // (its IPC channel's port, the app's end's peer, goes over too: the frame relays nothing of it)
       const { ipc, ...rest } = request;
       const id = call<number>("spawn", [rest], [stdin.port2, stdout.port2, stderr.port2, ...(ipc ? [ipc] : [])]);
+      // Its streams end with the channel (forward), and when the spawn is refused there (a share's allow: EACCES).
+      const own: Lifetime = new Set();
+      const forward = (e: Error) => [...own].forEach((f) => f(e));
+      lifetime.add(forward);
+      id.catch((e: Error) => forward(e));
+      // (forward goes once the process exited and its streams are over)
+      let over = false;
+      const settled = () => over && own.size === 0 && lifetime.delete(forward);
+      const remove = own.delete.bind(own);
+      own.delete = (f) => {
+        const r = remove(f);
+        settled();
+        return r;
+      };
       // Both asked for at once: the frame forgets the process once it answered both.
       const exit = id.then((i) => rpc.call<{ code: number | null; signal: never }>("proc.exit", [i]));
       const pid = id.then((i) => rpc.call<number>("proc.pid", [i]));
       exit.catch(() => {});
       pid.catch(() => {});
+      void exit.then(() => ((over = true), settled()), () => ((over = true), settled()));
       return {
         pid,
-        stdin: writableToPort(stdin.port1, lifetime),
-        stdout: readableFromPort(stdout.port1, lifetime),
-        stderr: readableFromPort(stderr.port1, lifetime),
+        stdin: writableToPort(stdin.port1, own),
+        stdout: readableFromPort(stdout.port1, own),
+        stderr: readableFromPort(stderr.port1, own),
         exit,
         kill: async (signal) => void (await rpc.call("proc.kill", [await id, signal])),
         resize: async (size) => void (await rpc.call("proc.resize", [await id, size])),
       };
     },
     async dispose(options) {
+      // An attached pod is the sharing page's: this page only detaches.
+      if (frame.attached && options?.deleteStorage === true) throw new WebPodError("EINVAL", "deleteStorage: an attached pod is the sharing page's (pod.dispose() detaches)");
       try {
-        if (!rpc.closed) await call("dispose", [{ deleteStorage: options?.deleteStorage === true }]);
+        if (frame.attached) await (rpc.closed ? undefined : call("detach").catch(() => {}));
+        else if (!rpc.closed) await call("dispose", [{ deleteStorage: options?.deleteStorage === true }]);
       } finally {
-        release(frame, key);
+        frame.release(key);
       }
     },
   };
+}
+
+let nextShareId = 1;
+
+/** pod.share() of a pod in an execution origin: its frame serves the share's channel, whose other end is the share's port. */
+function shareRemote(frame: RemoteChannel, key: string, link: PodLink, options: ShareOptions): PodShare {
+  const checked = shareOptions(options);
+  const id = nextShareId++;
+  const { port1, port2 } = new MessageChannel();
+  const share = podShare(port2, () => void frame.rpc.call("share.revoke", [key, id]).catch(() => {}));
+  const shares = ((link as PodLink & { shares?: Map<number, ReturnType<typeof podShare>> }).shares ??= new Map());
+  shares.set(id, share);
+  frame.rpc.call("share", [key, id, checked], [port1]).catch(() => {
+    shares.delete(id);
+    share.set("detached");
+    port2.close();
+  });
+  link.shareState = (sid, state) => {
+    const s = shares.get(sid);
+    if (!s) return;
+    s.set(state);
+    if (state === "detached") shares.delete(sid);
+  };
+  return share;
+}
+
+/** Milliseconds Pod.attach waits for the sharing page's answer by default. */
+const SHARE_ATTACH_TIMEOUT = 10000;
+
+/**
+ * Pod.attach: the pod another page shares on `port` (pod.share()), driven over it as an execution origin's pod is.
+ * Rejects when nothing answers within `timeoutMs`, or the share refuses (revoked, attached already, another SDK).
+ */
+export async function attachRemote(port: MessagePort, options: { timeoutMs?: number } = {}): Promise<RemoteBackend> {
+  if (!(port instanceof MessagePort)) throw new WebPodError("EINVAL", "Pod.attach: a MessagePort (pod.share()'s port)");
+  const timeoutMs = options.timeoutMs ?? SHARE_ATTACH_TIMEOUT;
+  const ready = await new Promise<BootReply & { features?: unknown }>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      port.onmessage = null;
+      port.close();
+      reject(new WebPodError("ENGINE_UNAVAILABLE", `Pod.attach: no pod answered on this port within ${timeoutMs} ms (is it a pod.share() port, and is the sharing page still there?)`));
+    }, timeoutMs);
+    port.onmessage = (e: MessageEvent<{ type?: string; message?: string } | null>) => {
+      const d = e.data;
+      if (d?.type !== "ready" && d?.type !== "refused") return;
+      clearTimeout(timer);
+      port.onmessage = null;
+      if (d.type === "ready") return resolve(d as unknown as BootReply & { features?: unknown });
+      port.close();
+      reject(new WebPodError("UNSUPPORTED", `Pod.attach: the share refused: ${d.message ?? "no reason"}`));
+    };
+    port.postMessage({ type: "webpod-share-attach", version: SHARE_PROTOCOL });
+  });
+  const lifetime: Lifetime = new Set();
+  let exited!: (exit: EngineExit) => void;
+  const exitedP = new Promise<EngineExit>((resolve) => (exited = resolve));
+  const link: PodLink = { callbacks: {}, exited };
+  const restartListeners = new Set<(e: AgentRestart) => void>();
+  const listenWatchers = new Set<(c: PodListenChange) => void>();
+  let peerHidden = false;
+  let stop = () => {};
+  const end = (error: Error) => {
+    stop();
+    rpc.close(error);
+    for (const fail of [...lifetime]) fail(error);
+    link.exited({ reason: "error", message: error.message });
+  };
+  const rpc: Rpc = new Rpc(port, { ping: () => "pong" }, (event) => {
+    if (event.ev === "visibility") peerHidden = event.hidden === true;
+    else if (event.ev === "revoked") end(new WebPodError("DISPOSED", `the sharing page ended the share: ${String(event.reason ?? "revoked")}`));
+    else if (event.ev === "exited") link.exited(event.exit as EngineExit);
+    else if (event.ev === "fallback" || event.ev === "needsguest") link.hostExecEvent?.(event.ev, event.event as HostExecEvents[typeof event.ev]);
+    else if (event.ev === "hostExecState") link.hostExecState?.(event.state as RemoteHostExecState);
+    else if (event.ev === "host") link.host?.(event as unknown as Parameters<NonNullable<PodLink["host"]>>[0]);
+    else if (event.ev === "agentRestart") link.agentRestart?.(event.event as AgentRestart);
+    else if (event.ev === "guest") link.guest?.(event as unknown as Parameters<NonNullable<PodLink["guest"]>>[0]);
+    else if (event.ev === "netListen") link.netListen?.(event.change as PodListenChange);
+  });
+  const unwatch = watchPeer(rpc, () => end(new WebPodError("ENGINE_UNAVAILABLE", "the sharing page stopped answering (closed, crashed or hung)")), () => peerHidden);
+  // (Chromium: the sharing page's document is gone)
+  const onClose = () => end(new WebPodError("ENGINE_UNAVAILABLE", "the sharing page's port closed"));
+  port.addEventListener("close", onClose);
+  // This page going into the back/forward cache: it detaches (a frozen page answers no ping); its pod is disposed
+  // once it is back (Pod's own hold), and says so with "released".
+  const unhold = holdUntilPageCached({
+    release: () => {
+      rpc.emit("visibility", { hidden: true });
+      void rpc.call("detach").catch(() => {});
+      end(new WebPodError("DISPOSED", "this page went into the back/forward cache"));
+    },
+  });
+  // This page unloading (closed, navigated, its iframe removed): it detaches. Its document says it is hidden first
+  // (visibilitychange), which would hold the sharing page's wait for its pings.
+  const onPageHide = (e: Event) => {
+    if ((e as PageTransitionEvent).persisted) return;
+    void rpc.call("detach").catch(() => {});
+  };
+  globalThis.addEventListener?.("pagehide", onPageHide);
+  stop = () => {
+    unwatch();
+    unhold();
+    port.removeEventListener("close", onClose);
+    globalThis.removeEventListener?.("pagehide", onPageHide);
+  };
+  const channel: RemoteChannel = {
+    url: "",
+    rpc,
+    lifetime,
+    features: new Set(Array.isArray(ready.features) ? ready.features.map(String) : []),
+    attached: true,
+    release: () => {
+      stop();
+      const error = new WebPodError("DISPOSED", "pod has been disposed");
+      rpc.close(error);
+      for (const fail of [...lifetime]) fail(error);
+    },
+  };
+  link.netListen = (c) => listenWatchers.forEach((l) => l(c));
+  const backend = remoteBackend(channel, SHARE_KEY, ready, exitedP, restartListeners, listenWatchers, link);
+  link.hostExecEvent = (event, e) => (backend.hostExec as RemoteHostExec)._event(event, e);
+  link.hostExecState = (st) => (backend.hostExec as RemoteHostExec)._state(st);
+  link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
+  return backend;
 }

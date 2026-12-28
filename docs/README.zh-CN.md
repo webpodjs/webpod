@@ -53,3 +53,4 @@ webpod 的内部实现及各组件之间的协议，仅提供英文版。
 - [CORS 代理协议](design/cors-proxy-protocol.md)
 - [wasix-lite：WASI 程序的进程、管道、套接字与线程](design/wasix-lite.md)
 - [监听端口（pod.net.on("listen")）](design/listen-events.md)
+- [把 Pod 共享给另一个页面（pod.share、Pod.attach）](design/pod-share.md)

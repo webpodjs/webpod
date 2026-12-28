@@ -155,7 +155,8 @@ import { HostExecController, type HostExecSide, type PodHostExec, refusedProcess
 import { noIpcHere, processIpc } from "./host-exec/ipc.js";
 import { PendingHostExec } from "./host-exec/pending.js";
 import { engineFromSpecs } from "./exec/options.js";
-import { type RemoteBackend, bootRemote, deleteRemoteSharedStorage, deleteRemoteStorage, listRemoteSharedStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
+import { type PodShare, type ShareOptions, podShare, servePodShare, shareOptions } from "./exec/share.js";
+import { type RemoteBackend, attachRemote, bootRemote, deleteRemoteSharedStorage, deleteRemoteStorage, listRemoteSharedStorage, listRemoteStorage, sameSiteExecution } from "./exec/client.js";
 import { type DeleteSharedStorageOptions, type DeleteStorageOptions, type ListSharedStorageOptions, type ListStorageOptions, type PodStorageInfo, type SharedStorageInfo, deleteLocalSharedStorage, deleteLocalStorage, listLocalSharedStorage, listLocalStorage } from "./storage.js";
 import { forgetStorage, noteStorage, originOf } from "./storage-registry.js";
 import type { FsEphemeral } from "./host/devices.js";
@@ -444,6 +445,10 @@ export class Pod {
   #released = false;
   readonly #onReleased = new Set<(event: PodReleased) => void>();
   readonly #unhold: () => void;
+  /** Another page's pod, which this page drives (Pod.attach). */
+  #attached = false;
+  /** Its shares that are not over (pod.share()): revoked as it is disposed or released. */
+  readonly #shares = new Set<PodShare>();
 
   /**
    * Where pods with host processes run unless they say otherwise (`hostExec.node` without
@@ -493,6 +498,7 @@ export class Pod {
     this.#unhold = holdUntilPageCached({
       release: () => {
         this.#released = true;
+        this.#revokeShares();
         unexposePod(this.id);
         this.#listens.dispose();
       },
@@ -694,6 +700,61 @@ export class Pod {
     return pod;
   }
 
+  /**
+   * The pod another page shares on `port` (its `pod.share()`'s, handed over with `window.postMessage`), driven from this
+   * page: the same processes, guest, workspace and ports, with what the share's `allow` gives (the rest fails with
+   * `EACCES`). This page boots nothing, holds none of the pod's storage and needs no cross-origin isolation.
+   * `dispose()` detaches; the pod ends (calls fail with `DISPOSED`, `ENGINE_UNAVAILABLE` when the sharing page went)
+   * when the sharing page revokes the share, disposes its pod or goes away. docs/design/pod-share.md; the guide's
+   * "Sharing a pod" has the opener example.
+   */
+  static async attach(port: MessagePort, options: { timeoutMs?: number; outputBuffer?: number } = {}): Promise<Pod> {
+    const outputBuffer = options.outputBuffer === undefined ? DEFAULT_OUTPUT_BUFFER : bytesOption("outputBuffer", options.outputBuffer);
+    const backend = await attachRemote(port, { timeoutMs: options.timeoutMs });
+    const pod = new Pod(backend.config, backend, backend.hostExec, outputBuffer);
+    pod.#attached = true;
+    return pod;
+  }
+
+  /** Whether this is another page's pod (Pod.attach). */
+  get attached(): boolean {
+    return this.#attached;
+  }
+
+  /**
+   * Shares this pod with another page (docs/design/pod-share.md): the share's `port`, handed to that page with
+   * `window.postMessage` (an iframe of this page, or the window it opened or that opened it), is what its
+   * `Pod.attach(port)` drives the pod with. `allow` lists what it may do (nothing else: `EACCES`), checked where the
+   * pod runs; the port is that capability, so post it to the target origin you mean. One page per share; its
+   * processes end as `onDetach` says once it goes. Shares end with `revoke()`, and as the pod is disposed or this page
+   * goes into the back/forward cache. A pod in an execution origin is shared by its frame, which the attached page then
+   * talks to directly.
+   */
+  share(options: ShareOptions): PodShare {
+    this.#check();
+    if (this.#attached) throw new WebPodError("UNSUPPORTED", "share: an attached pod is another page's (share it from that page)");
+    const remote = this.#backend as Partial<RemoteBackend>;
+    let share: PodShare;
+    if (typeof remote.executionOrigin === "string") {
+      if (!remote.share) throw new WebPodError("UNSUPPORTED", `share: the execution origin ${remote.executionOrigin} is of an SDK before 0.8.0, which shares no pods`);
+      share = remote.share(options);
+    } else {
+      const checked = shareOptions(options);
+      const { port1, port2 } = new MessageChannel();
+      const local = podShare(port2, () => server.revoke());
+      const server = servePodShare(this, port1, checked, { caCertificate: async () => (await this.#backend.podCa) || null, onState: (state) => local.set(state) });
+      share = local;
+    }
+    this.#shares.add(share);
+    share.on("detach", () => this.#shares.delete(share));
+    return share;
+  }
+
+  #revokeShares(): void {
+    for (const s of [...this.#shares]) s.revoke();
+    this.#shares.clear();
+  }
+
   /** Tool packages (wpm): command-line tools built for WebAssembly, run on the host with hostExec. */
   get tools(): PodTools {
     this.#check();
@@ -842,6 +903,7 @@ export class Pod {
    * to resume; not with `deleteStorage`, and 1 s more at most once another boot of the pod waits for its storage.
    */
   async dispose(options: { deleteStorage?: boolean } = {}): Promise<void> {
+    if (this.#attached && options.deleteStorage === true) throw new WebPodError("EINVAL", "deleteStorage: an attached pod is the sharing page's (pod.dispose() detaches)");
     const del = options.deleteStorage === true && !this.config.ephemeral;
     if (this.#disposed) {
       if (del && !this.#storageDeleted) await this.#deleteStorage(false);
@@ -849,6 +911,7 @@ export class Pod {
     }
     this.#disposed = true;
     this.#unhold();
+    this.#revokeShares();
     unexposePod(this.id);
     this.#listens.dispose();
     await this.#hostExec.dispose();

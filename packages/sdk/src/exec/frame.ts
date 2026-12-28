@@ -16,15 +16,15 @@ import { WebPodError } from "../errors.js";
 import { deleteLocalSharedStorage, deleteLocalStorage, listLocalSharedStorage, listLocalStorage } from "../storage.js";
 import { registryOff } from "../storage-registry.js";
 import { keepPageOnRestore } from "../bfcache.js";
-import type { BackendProcess, BootOptions, FsWatchOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
+import type { BootOptions } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
-import { Rpc, WithTransfer, portToWritable, readableToPort, toWireError } from "./wire.js";
+import { Rpc, toWireError } from "./wire.js";
+import { guestInfo, hostExecState, podInfo, podOps } from "./pod-ops.js";
+import { type PodShareServer, type ShareOptions, servePodShare } from "./share.js";
 import { EXEC_PROTOCOL, FEATURES } from "./protocol.js";
-import { type AddTreeOptions, type DeferredHostTree, type HostExecController, type HostExecStatus, refusedProcess } from "../host-exec/controller.js";
-import { noIpcHere } from "../host-exec/ipc.js";
-import type { RouteContext } from "../host-exec/route.js";
+import type { HostExecController } from "../host-exec/controller.js";
 
 const here = new URL(location.href);
 // Where its pods' storage is, the app's page notes (pod.backend.storage.lost): this origin's is what the browser clears.
@@ -66,33 +66,18 @@ window.addEventListener("message", (event) => {
 function serve(port: MessagePort, appOrigin: string): void {
   const pods = new Map<string, Pod>();
   const nets = new Map<string, { caCertificate?(): Promise<string> }>();
-  /** The pods whose listening ports the app watches (net.watch): their unsubscribe. */
-  const netWatches = new Map<string, () => void>();
-  // A process stays here until the app has asked for its pid and its exit (it does right after spawn).
-  const procs = new Map<number, { proc: BackendProcess; asked: number }>();
-  const watchers = new Map<number, FsWatcher>();
-  let nextId = 1;
+  let rpc!: Rpc;
   const pod = (key: unknown): Pod => {
     const p = pods.get(String(key));
     if (!p) throw new WebPodError("DISPOSED", `no pod ${String(key)} in this execution frame`);
     return p;
   };
-  const engine = (key: unknown): EngineBackend => pod(key).backend as EngineBackend;
-  const settle = async <T>(id: unknown, get: (p: BackendProcess) => Promise<T>): Promise<T> => {
-    const e = procs.get(Number(id));
-    if (!e) throw new WebPodError("EINVAL", `no process ${String(id)}`);
-    try {
-      return await get(e.proc);
-    } finally {
-      if (++e.asked === 2) procs.delete(Number(id));
-    }
-  };
-  const fsOp =
-    (name: keyof PodFs) =>
-    ([key, ...args]: unknown[]) =>
-      (pod(key).fs[name] as (...a: unknown[]) => Promise<unknown>)(...args);
+  const ops = podOps({ pod, emit: (ev, fields) => rpc.emit(ev, fields), caCertificate: (key) => nets.get(String(key))?.caCertificate?.() ?? null });
+  /** The shares of each pod (pod.share()): revoked as it is disposed. */
+  const shares = new Map<string, Map<number, PodShareServer>>();
 
-  const rpc: Rpc = new Rpc(port, {
+  rpc = new Rpc(port, {
+    ...ops.handlers,
     ping: () => "pong",
     // Pod.listStorage and Pod.deleteStorage with this execution origin: the pods' storage is this frame's (its
     // partition). A wait for the pod's locks ends when the app aborts it (a message on the port).
@@ -141,163 +126,31 @@ function serve(port: MessagePort, appOrigin: string): void {
           () => rpc.emit("guest", { key: k, state: "ready", ...guestInfo(p) }),
           (e) => rpc.emit("guest", { key: k, state: "failed", error: toWireError(e), timeline: b.timeline ?? [] }),
         );
-      return {
-        config: p.config,
-        storage: b.storage ?? null,
-        has: { console: !!b.console, net: !!b.net, snapshots: !!b.snapshots, snapshotMemory: typeof b.snapshotMemory === "function" },
-        hostExec: hostExecState(p),
-        hostState: hostStarting ? "starting" : "ready",
-        guestState: p.guestState,
-        ...guestInfo(p),
-      };
-    },
-    // An on-demand pod's guest (pod.attachGuest()): what it brings comes with the guest event, before the answer.
-    async attachGuest([key]) {
-      const k = String(key), p = pod(k), b = p.backend as Partial<EngineBackend>;
-      // (the app's routes of its spawns: a pod with a guest's from now on)
-      const off = p.on("guest-state", (s) => s === "booting" && rpc.emit("hostExecState", { key: k, state: hostExecState(p) }));
-      try {
-        await p.attachGuest();
-      } catch (e) {
-        off();
-        rpc.emit("guest", { key: k, state: "failed", error: toWireError(e), timeline: b.timeline ?? [] });
-        throw e;
-      }
-      off();
-      rpc.emit("guest", { key: k, state: "ready", ...guestInfo(p) });
-    },
-    // The app watches the pod's listening ports (pod.net.on("listen" | "close")): this frame's Pod merges the host
-    // processes' and the guest's, and its events go to the app as netListen.
-    "net.watch"([key, on]) {
-      const k = String(key), p = pod(k);
-      if (on !== true) return void netWatches.get(k)?.();
-      if (netWatches.has(k)) return;
-      const offs = (["listen", "close"] as const).map((type) => p.net.on(type, (e) => rpc.emit("netListen", { key: k, change: { type, ...e } })));
-      netWatches.set(k, () => {
-        netWatches.delete(k);
-        for (const off of offs) off();
-      });
-    },
-    "net.listening": ([key]) => pod(key).net.listening(),
-    "hostExec.enabled"([key, on]) {
-      const p = pod(key);
-      p.hostExec.enabled = on === true;
-      return hostExecState(p);
-    },
-    //
-    // A tree for its host processes (pod.hostExec.addTree): an ArrayBuffer transferred here, or a URL fetched here; or
-    // several (the parts of a tree, fetched here in parallel); or a deferred tree's entries, its parts' bytes asked of
-    // the app over the port that comes with it, as they are needed.
-    "hostExec.addTree"([key, tree, options], ports) {
-      const deferred = (tree as { deferred?: Omit<DeferredHostTree, "load"> } | null)?.deferred;
-      if (deferred && ports[0]) {
-        const port = ports[0], waiting = new Map<number, { resolve: (b: ArrayBuffer) => void; reject: (e: Error) => void }>();
-        port.onmessage = ({ data }) => {
-          const m = data as { part: number; bytes?: ArrayBuffer; error?: string };
-          const w = waiting.get(m.part);
-          waiting.delete(m.part);
-          if (m.bytes) w?.resolve(m.bytes);
-          else w?.reject(new Error(m.error ?? "no bytes"));
-        };
-        const load = (part: number) =>
-          new Promise<ArrayBuffer>((resolve, reject) => {
-            waiting.set(part, { resolve, reject });
-            port.postMessage({ part });
-          });
-        return (pod(key).hostExec as HostExecController).addTree({ ...deferred, load }, (options ?? {}) as AddTreeOptions);
-      }
-      return (pod(key).hostExec as HostExecController).addTree(tree as ArrayBuffer | string | (ArrayBuffer | string)[], (options ?? {}) as AddTreeOptions);
-    },
-    "hostExec.memReport"([key, options]) {
-      return (pod(key).hostExec as HostExecController)._memReport((options ?? {}) as { timeoutMs?: number });
+      return podInfo(p, hostStarting);
     },
     async dispose([key, options]) {
       const p = pods.get(String(key));
       if (!p) return;
       pods.delete(String(key));
       nets.delete(String(key));
-      netWatches.get(String(key))?.();
+      for (const s of shares.get(String(key))?.values() ?? []) s.revoke();
+      shares.delete(String(key));
       // (deleteStorage: the pod's storage is this frame's)
       await p.dispose({ deleteStorage: (options as { deleteStorage?: unknown } | undefined)?.deleteStorage === true });
     },
-    timeline: ([key]) => engine(key).timeline ?? [],
-    "console.open"([key], ports) {
-      const c = pod(key).console;
-      readableToPort(c.readable, ports[0]);
-      portToWritable(ports[1], c.writable);
+    // pod.share() of a pod here: the share's channel (its port, the other end the app's to hand to the page that
+    // attaches) is served here (exec/share.ts); its attach and detach come as shareState events, by the app's id.
+    share([key, id, options], ports) {
+      const k = String(key), p = pod(k), sid = Number(id);
+      if (!ports[0]) throw new WebPodError("EINVAL", "share: no port");
+      const server = servePodShare(p, ports[0], (options ?? {}) as ShareOptions, { caCertificate: () => nets.get(k)?.caCertificate?.() ?? null, onState: (state) => rpc.emit("shareState", { key: k, share: sid, state }) });
+      let of = shares.get(k);
+      if (!of) shares.set(k, (of = new Map()));
+      of.set(sid, server);
+      void server.done.then(() => of.delete(sid));
     },
-    spawn([key, request], ports) {
-      const r = request as { command: string; args: string[]; cwd?: string; env?: Record<string, string>; pty?: PtySize; user?: string };
-      const ipc = ports[3];
-      const req = { command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user, ...(ipc ? { ipc } : {}) };
-      // The pod's hostExec controller routes it (host node, or the guest), as Pod.spawn does.
-      const pp = pod(key);
-      const p = (pp.hostExec as HostExecController).spawn(req) ?? (ipc ? refusedProcess(noIpcHere(req.command)) : pp.backend.spawn(req));
-      const id = nextId++;
-      procs.set(id, { proc: p, asked: 0 });
-      portToWritable(ports[0], p.stdin);
-      readableToPort(p.stdout, ports[1]);
-      readableToPort(p.stderr, ports[2]);
-      return id;
-    },
-    "proc.pid": ([id]) => settle(id, (p) => p.pid),
-    "proc.exit": ([id]) => settle(id, (p) => p.exit),
-    "proc.kill": ([id, signal]) => procs.get(Number(id))?.proc.kill(signal as Signal),
-    "proc.resize": ([id, size]) => procs.get(Number(id))?.proc.resize(size as PtySize),
-    async "fs.readFile"([key, path, encoding]) {
-      const data = await pod(key).fs.readFile(String(path));
-      if (encoding === "utf8") return new TextDecoder().decode(data);
-      return new WithTransfer(data, data.buffer instanceof ArrayBuffer && data.byteLength === data.buffer.byteLength ? [data.buffer] : []);
-    },
-    "fs.createReadStream"([key, path], ports) {
-      readableToPort(pod(key).fs.createReadStream(String(path)), ports[0]);
-    },
-    async "fs.writeFile"([key, path, data, options], ports) {
-      const body = ports[0] ? streamFrom(ports[0]) : (data as Uint8Array | string);
-      await pod(key).fs.writeFile(String(path), body, options as { mode?: number; durable?: boolean } | undefined);
-    },
-    "fs.readdir": fsOp("readdir"),
-    "fs.mkdir": fsOp("mkdir"),
-    "fs.rm": fsOp("rm"),
-    "fs.stat": fsOp("stat"),
-    "fs.lstat": fsOp("lstat"),
-    "fs.rename": fsOp("rename"),
-    "fs.chmod": fsOp("chmod"),
-    "fs.symlink": fsOp("symlink"),
-    "fs.readlink": fsOp("readlink"),
-    "fs.sync": ([key]) => pod(key).fs.sync?.(),
-    async "fs.watch"([key, path, options], ports) {
-      const events = ports[0];
-      const w = await pod(key).fs.watch(String(path), (e) => events.postMessage(e), options as FsWatchOptions | undefined);
-      const id = nextId++;
-      watchers.set(id, {
-        close: async () => {
-          events.close();
-          await w.close();
-        },
-      });
-      return id;
-    },
-    async "fs.unwatch"([id]) {
-      const w = watchers.get(Number(id));
-      watchers.delete(Number(id));
-      await w?.close();
-    },
-    "net.caCertificate": ([key]) => (pod(key), nets.get(String(key))?.caCertificate?.() ?? null),
-    "net.open"([key], ports) {
-      const net = pod(key).backend.net;
-      if (!net) throw new WebPodError("UNSUPPORTED", "this pod has no inbound networking");
-      net.openPort(ports[0]);
-    },
-    "snapshots.take": ([key, name, meta]) => pod(key).snapshot(String(name), meta as Record<string, unknown> | undefined),
-    "snapshots.list": ([key]) => pod(key).snapshots.list(),
-    "snapshots.delete": ([key, name]) => pod(key).snapshots.delete(String(name)),
-    "snapshots.export": ([key, name]) => pod(key).snapshots.export(String(name)),
-    "snapshots.import": ([key, file, name]) => pod(key).snapshots.import(file as Blob, name === undefined ? undefined : String(name)),
-    snapshotMemory([key, name, meta]) {
-      const b = engine(key);
-      if (typeof b.snapshotMemory !== "function") throw new WebPodError("UNSUPPORTED", "this backend cannot take memory snapshots");
-      return b.snapshotMemory(String(name), meta as Record<string, unknown> | undefined);
+    "share.revoke"([key, id]) {
+      shares.get(String(key))?.get(Number(id))?.revoke();
     },
   });
 
@@ -325,29 +178,6 @@ function serve(port: MessagePort, appOrigin: string): void {
     const fsInit = Object.keys(extra).length ? extra : undefined;
     return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object, fsInit) };
   }
-}
-
-/** What the boot reply (or the guest event, after a boot with waitFor "host") says of the guest and its engine. */
-function guestInfo(p: Pod) {
-  const b = p.backend as Partial<EngineBackend>;
-  let host: { boot: unknown; devices: unknown; manifest: unknown } | null = null;
-  try {
-    host = b.host ? { boot: b.host.boot, devices: b.host.devices, manifest: b.host.manifest } : null;
-  } catch {
-    // no engine yet
-  }
-  return { agent: b.agent || null, bootedFrom: b.bootedFrom ?? null, timeline: b.timeline ?? [], host };
-}
-
-function hostExecState(p: Pod): { status: HostExecStatus; enabled: boolean; route: RouteContext | null } {
-  const hx = p.hostExec as HostExecController;
-  return { status: hx.status, enabled: hx.enabled, route: hx.routeContext };
-}
-
-function streamFrom(port: MessagePort): ReadableStream<Uint8Array> {
-  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-  portToWritable(port, writable);
-  return readable;
 }
 
 // Nothing secret here: tells the embedding page it can attach now.
