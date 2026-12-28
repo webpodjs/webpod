@@ -58,7 +58,6 @@ export const HARMLESS = new Set([
   // AsyncLocalStorage across await (promise hooks, async_context_frame) is: until then these stay what they were.
   "async_wrap.setPromiseHooks", "async_wrap.getPromiseHooks", "async_wrap.executionAsyncResource",
   "async_context_frame.getContinuationPreservedEmbedderData", "async_context_frame.setContinuationPreservedEmbedderData",
-  "module_wrap.setImportModuleDynamicallyCallback", "module_wrap.setInitializeImportMetaObjectCallback",
   "messaging.setDeserializerCreateObjectFunction",
   "http2.setCallbackFunctions",
   "crypto.startLoadingCertificatesOffThread",

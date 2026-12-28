@@ -99,6 +99,7 @@ const FLAGS: &[&str] = &[
     "--experimental-detect-module",
     "--no-experimental-detect-module",
     "--experimental-import-meta-resolve",
+    "--experimental-vm-modules",
     // tuning (the image's node wrapper adds them); nothing to do on the host.
     "--no-maglev",
     "--no-sparkplug",
@@ -655,15 +656,15 @@ mod tests {
             plan(&s(&["--jitless", "app.js"]), None, false),
             Plan::Guest(_)
         ));
-        // vm.SourceTextModule: host processes have no module records of node's (jest's ESM mode).
-        assert!(matches!(
+        // vm.SourceTextModule (jest's ESM mode): host processes have vm modules.
+        assert_eq!(
             plan(&s(&["--experimental-vm-modules", "app.js"]), None, false),
-            Plan::Guest(_)
-        ));
-        assert!(matches!(
+            host(Some("app.js"))
+        );
+        assert_eq!(
             plan(&s(&["app.js"]), Some("--experimental-vm-modules"), false),
-            Plan::Guest(_)
-        ));
+            host(Some("app.js"))
+        );
         assert!(matches!(
             plan(&s(&["--frobnicate", "app.js"]), None, false),
             Plan::Guest(_)

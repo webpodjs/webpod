@@ -183,7 +183,8 @@ Object.assign(impls, {
         }
       },
       compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId) => {
-        const c = covered(code, "function", filename);
+        // (its import(): by its host-defined option, webpod_esm scriptImports)
+        const c = covered(code, "function", filename, ctx.internalBinding("webpod_esm").scriptImports(hostDefinedOptionId, filename));
         const fn = compile(params ?? [], c.code, filename, c.map);
         // The key node's vm registers importModuleDynamically under (esm/utils registerModule), as ContextifyScript's.
         if (hostDefinedOptionId !== undefined) Object.defineProperty(fn, ctx.privateSymbols.host_defined_option_symbol, { value: hostDefinedOptionId });
@@ -203,9 +204,9 @@ Object.assign(impls, {
           }
           this.internal = code === "this";
           // import() in it (node -e, vm with the main context's loader) goes to Node's loader, relative to the file
-          // when the script has one, else to the cwd, as in node.
-          const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
-          const c = covered(code, "script", filename, (src, edits) => ctx.internalBinding("webpod_esm").rewriteScript(src, parent, edits));
+          // when the script has one, else to the cwd, as in node; with an importModuleDynamically of the program's, to
+          // that (webpod_esm scriptImports).
+          const c = covered(code, "script", filename, ctx.internalBinding("webpod_esm").scriptImports(hostDefinedOptionId, filename));
           const a = acf(c.code, typeof filename === "string" && filename.startsWith("/") ? filename : undefined, c.map);
           if (a.map) stackSources.set(filename, { name: filename, column: 0, map: a.map });
           this.code = a.code + "\n//# sourceURL=" + filename;
