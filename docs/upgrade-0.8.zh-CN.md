@@ -14,6 +14,7 @@
 
 - **宿主进程运行 Node 24.24.0 LTS，镜像中的 `node` 也是**（`node:24-alpine3.24`）：`process.version` 为 v24，Node 24 的变化在两边都生效：移除与弃用的 API、新的默认值（`require()` ES 模块、`.ts` 文件的类型剥离），以及在主线程上同步运行的 ES 模块加载器。用 `module.register` 注册的加载器会让每次 import 阻塞等待其钩子线程，与 Node 24 相同：等待主线程事件循环的钩子会永远等待。请对照 Node 24 检查项目及其依赖的 `engines`。
 - **在客户机中为 Node 22 构建的原生插件要在那里重新构建**（`npm rebuild`）：Node 24 的 ABI 不同（`NODE_MODULE_VERSION` 137，以前是 127）。宿主进程照旧通过宿主模式的替身加载插件。
+- **宿主进程的名字仍是 `node`**：Node 24 把主线程命名为 `MainThread`，客户机中 node 进程在 `ps`、`pgrep` 和 `/proc/<pid>/stat` 里显示的就是这个名字；宿主进程在这些地方仍显示 `node`（纯宿主 Pod 中的 `ps`、宿主进程的 `/proc`）。按名字查找 node 进程的脚本，在宿主上要匹配 `node`，在客户机中要匹配 `MainThread`；按命令行查找（`pgrep -f node`）则两边都能找到。
 - **Node 24 较新的加密功能**（Ed448 与 X448、ML-DSA 与 ML-KEM、Argon2、KMAC、AES-OCB、ChaCha20-Poly1305）交给常规 node，在客户机中运行：纯宿主 Pod 没有可运行它们的地方。
 
 ## 宿主进程
