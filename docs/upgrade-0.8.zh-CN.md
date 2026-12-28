@@ -1,0 +1,30 @@
+# 升级到 0.8
+
+[English](upgrade-0.8.md) | [简体中文](upgrade-0.8.zh-CN.md)
+
+本页说明基于 0.7.x 构建的应用迁移到 0.8.0 时需要修改或了解的内容。[发布说明](release-notes/0.8.0.zh-CN.md)列出了全部变化；本页只包括需要应用做些什么的部分。
+
+## 部署
+
+- **0.8 的引擎、FS 与 net Worker、host-exec 和 SDK 要一起部署**，与每个版本一样，自建的执行源也要随之更新（webpodexec.top 提供 `webpod/v0.8.0/`）。Vite 插件会复制全部文件。
+- **新增文件**：host-exec 的 `node-lib-stream-iter.json`（Node 24 的 `stream/iter`，Node lib 的一个分块），以及 SDK 的 `exec/share.js` 与 `exec/pod-ops.js`（执行源中 Pod 的 `pod.share()`）。逐个列出文件的部署要加上它们，响应头与所在目录的其他文件相同。响应头本身与 0.7 相同。
+- **webpodexec.top 只提供 0.7 与 0.8 两条版本线**：0.8.0 去掉 0.6.x（[webpod-exec 的 README](https://github.com/webpodjs/webpod-exec#versions-served)“Versions served”）。使用 SDK 0.6.x、且 Pod 使用默认执行源（`hostExec.node` 且未设 `executionOrigin`）的应用将无法在那里启动（`ENGINE_UNAVAILABLE`）：请升级，或使用自建的执行源，或设置 `executionOrigin: false`。
+
+## Node 24
+
+- **宿主进程运行 Node 24.24.0 LTS，镜像中的 `node` 也是**（`node:24-alpine3.24`）：`process.version` 为 v24，Node 24 的变化在两边都生效：移除与弃用的 API、新的默认值（`require()` ES 模块、`.ts` 文件的类型剥离），以及在主线程上同步运行的 ES 模块加载器。用 `module.register` 注册的加载器会让每次 import 阻塞等待其钩子线程，与 Node 24 相同：等待主线程事件循环的钩子会永远等待。请对照 Node 24 检查项目及其依赖的 `engines`。
+- **在客户机中为 Node 22 构建的原生插件要在那里重新构建**（`npm rebuild`）：Node 24 的 ABI 不同（`NODE_MODULE_VERSION` 137，以前是 127）。宿主进程照旧通过宿主模式的替身加载插件。
+- **Node 24 较新的加密功能**（Ed448 与 X448、ML-DSA 与 ML-KEM、Argon2、KMAC、AES-OCB、ChaCha20-Poly1305）交给常规 node，在客户机中运行：纯宿主 Pod 没有可运行它们的地方。
+
+## 宿主进程
+
+- **带 `--experimental-vm-modules` 的进程在宿主上运行**（参数或 `NODE_OPTIONS` 中带有它：jest 的 ESM 模式、DeepSeek Harness 0.4 的 PTC 运行时），以前它交给常规 node。在其环境中设置 `WEBPOD_NODE=guest` 可让它留在客户机中。
+- **`vm.Script` 与 `vm.compileFunction` 函数中的 `import()` 交给它的 `importModuleDynamically`**，与 node 相同。没有该回调时以 `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING` 拒绝（未带 `--experimental-vm-modules` 时为 `_FLAG`），以前宿主进程把它交给 node 的加载器。依赖旧行为的代码请传 `importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER`。
+
+## 共享 Pod
+
+- **`pod.share()` 与 `Pod.attach()` 是新增的**：不使用它们的应用不受影响。attach 的页面也要使用 0.8 的 SDK；执行源中的 Pod 需要该执行源为 0.8.0（更早的执行源以 `UNSUPPORTED` 拒绝）。与自己打开的其他源窗口共享时，共享的页面不能发送 `Cross-Origin-Opener-Policy: same-origin`（可用 `same-origin-allow-popups` 或不发送），否则那个窗口的 `opener` 为 `null`（[guide.zh-CN.md](guide.zh-CN.md)“把 Pod 共享给另一个页面”）。
+
+## 镜像
+
+- **镜像重新构建**，与每个版本一样，带有为 0.8 引擎制作的启动快照。`node` 与 `node-fast` 是 Node 24，并带有 bash、git 和 ripgrep：根磁盘大 18 MiB（按需下载），启动快照大小不变。自建镜像要用 0.8 的 `webpod-build` 重新构建，其启动快照才能恢复。
