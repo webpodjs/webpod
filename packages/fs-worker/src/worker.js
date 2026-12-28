@@ -178,6 +178,15 @@ const hosts = new Map();
 const BY_NAME = new Set([110, 14, 16, 18, 20, 70, 72, 74, 76, 122]);
 /** A host session pump's polling before it sleeps, in µs (attach spinUs). */
 const HOST_SPIN_US = 100;
+/**
+ * Without Atomics.waitAsync (Firefox before 145) a pump's sleep ends only at its watchdog (ring.js's, 50 ms), and a
+ * host process's synchronous fs call is one or more requests, each of which waited for it: a file written was 100 ms,
+ * the Host of WebDSH took 41 s to start instead of 5 (its ES module rewrites cached at its exit). There a pump polls
+ * at least NO_WAIT_ASYNC_SPIN_US before it sleeps, and its sleeps grow from 1 ms, doubling, back to the watchdog's
+ * while nothing comes.
+ */
+const hasWaitAsync = typeof Atomics.waitAsync === "function";
+const NO_WAIT_ASYNC_SPIN_US = 1000;
 /** When a pump last handled a batch (performance.now()): background work waits for the devices to be quiet. */
 let lastActive = 0;
 /** Quiet: no batch for this long (ms); background work waits at most QUIET_MAX_MS for it each time. An npm install
@@ -460,18 +469,22 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
   const tx = new RingProducer(memory, toEngine);
   const mem = new BatchMemory();
   const ended = () => stopping || signal?.aborted;
+  // (no waitAsync: the polling, and the sleeps since the last batch)
+  const spin = hasWaitAsync || spinUs === 0 ? spinUs : Math.max(spinUs, NO_WAIT_ASYNC_SPIN_US);
+  let sleeps = 0;
   try {
     while (!ended()) {
       const batch = mem.drain(rx, 256);
       if (batch.length === 0) {
-        if (spinUs > 0) {
-          const until = performance.now() + spinUs / 1000;
+        if (spin > 0) {
+          const until = performance.now() + spin / 1000;
           while (!rx.hasMessages() && performance.now() < until);
           if (rx.hasMessages()) continue;
         }
-        await waitReadable(rx, { signal });
+        await waitReadable(rx, hasWaitAsync ? { signal } : { signal, watchdogMs: Math.min(50, 2 ** sleeps++) });
         continue;
       }
+      sleeps = 0;
       lastActive = performance.now();
       const replies = await handle(batch, tx, mem);
       if (!signal || engine) {
