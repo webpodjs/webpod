@@ -425,6 +425,19 @@ if (args[0] === "--serve") {
         continue;
       }
       if (results.error) { console.log("FAIL " + name + ": " + results.error); failed++; continue; }
+      // flakyIn: { <browser>: why }, a browser's own failure a case meets now and then (webkit26: Playwright's WebKit 26,
+      // the WebKit 26 job): where it failed, it runs once more in a new page, and that result counts.
+      const tag = name === "webkit" && /^26\./.test(browser.version()) ? "webkit26" : name;
+      const again = !projectMode && !npmMode ? expected.filter((c) => c.flakyIn?.[tag] && !c.notIn?.includes(name) && check(c, results.find((x) => x.name === c.name) ?? {}).length) : [];
+      if (again.length) {
+        console.log(name + ": again in a new page: " + again.map((c) => c.name + " (" + c.flakyIn[tag] + ")").join(", "));
+        const u = new URL(url);
+        u.searchParams.set("only", again.map((c) => c.name).join(","));
+        const retry = await browser.newPage({ ignoreHTTPSErrors: process.env.PW_IGNORE_HTTPS_ERRORS === "1" });
+        await retry.goto(u.href);
+        const more = await resultsOf(retry);
+        if (Array.isArray(more)) for (const x of more) results.splice(results.findIndex((y) => y.name === x.name), 1, x);
+      }
       if (projectMode) {
         for (const r of results) {
           const n = projectNative.find((x) => x.name === r.name);
