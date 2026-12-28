@@ -29,11 +29,14 @@
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net and --npm also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
+//   PLAYWRIGHT=<dir>                       the browsers of another playwright package than the repository's (an older
+//                                          one's WebKit: CI's host-exec WebKit 26 job)
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize } from "node:path";
+import { pathToFileURL } from "node:url";
 import { cases } from "./cases.js";
 import { netCases } from "./net-cases.js";
 
@@ -95,6 +98,8 @@ function report(label, list, results) {
     const errs = r ? check(c, r) : ["no result"];
     if (errs.length) failed++;
     console.log((errs.length ? "FAIL " : "ok   ") + label + " " + c.name + (r?.ms !== undefined ? " (" + r.ms + " ms)" : "") + errs.map((e) => "\n       " + e).join(""));
+    // On GitHub Actions, an annotation too: the job's page lists the failed cases.
+    if (errs.length && process.env.GITHUB_ACTIONS) console.log("::error title=" + label + " " + c.name + "::" + errs.join("; ").slice(0, 1000).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A"));
   }
   console.log(label + ": " + (list.length - failed) + "/" + list.length + " passed");
   return failed;
@@ -375,7 +380,7 @@ const launchOptions = (name) => !netMode ? {}
 if (args[0] === "--serve") {
   console.log("serving " + url);
 } else {
-  const pw = await import("@playwright/test");
+  const pw = process.env.PLAYWRIGHT ? await import(pathToFileURL(join(process.env.PLAYWRIGHT, "index.mjs")).href) : await import("@playwright/test");
   let failed = 0;
   // WPE's lock-up: Linux's Playwright WebKit sometimes stops for good while Workers start and end in numbers (the
   // page's main thread and a Worker's waiting on WebKit's own lock; Apple's WebKit does not). A page that does not answer
@@ -396,6 +401,7 @@ if (args[0] === "--serve") {
   for (let k = 0; k < browsers.length; k++) {
     const name = browsers[k];
     const browser = await pw[name].launch(launchOptions(name));
+    console.log(name + " " + browser.version());
     try {
       // PW_IGNORE_HTTPS_ERRORS=1 behind a TLS-inspecting egress gateway (the internet cases).
       const page = await browser.newPage({ ignoreHTTPSErrors: process.env.PW_IGNORE_HTTPS_ERRORS === "1" });
@@ -419,6 +425,19 @@ if (args[0] === "--serve") {
         continue;
       }
       if (results.error) { console.log("FAIL " + name + ": " + results.error); failed++; continue; }
+      // flakyIn: { <browser>: why }, a browser's own failure a case meets now and then (webkit26: Playwright's WebKit 26,
+      // the WebKit 26 job): where it failed, it runs once more in a new page, and that result counts.
+      const tag = name === "webkit" && /^26\./.test(browser.version()) ? "webkit26" : name;
+      const again = !projectMode && !npmMode ? expected.filter((c) => c.flakyIn?.[tag] && !c.notIn?.includes(name) && check(c, results.find((x) => x.name === c.name) ?? {}).length) : [];
+      if (again.length) {
+        console.log(name + ": again in a new page: " + again.map((c) => c.name + " (" + c.flakyIn[tag] + ")").join(", "));
+        const u = new URL(url);
+        u.searchParams.set("only", again.map((c) => c.name).join(","));
+        const retry = await browser.newPage({ ignoreHTTPSErrors: process.env.PW_IGNORE_HTTPS_ERRORS === "1" });
+        await retry.goto(u.href);
+        const more = await resultsOf(retry);
+        if (Array.isArray(more)) for (const x of more) results.splice(results.findIndex((y) => y.name === x.name), 1, x);
+      }
       if (projectMode) {
         for (const r of results) {
           const n = projectNative.find((x) => x.name === r.name);
