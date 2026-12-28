@@ -12,8 +12,8 @@
 // require(esm) (Node 22.12+) needs a module graph loaded and evaluated synchronously, which the realm's engine
 // cannot do: such graphs are run here instead (requireModule), each module compiled to a function (syncModule).
 // With loader hooks (module.registerHooks, module.register, --experimental-loader), every module of a graph is
-// resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad); an import() asks
-// module.register's ahead, asynchronously (loadAhead). A module's URL is a file's, a data: URL's, or one the hooks give.
+// resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad). A module's URL is
+// a file's, a data: URL's, or one the hooks give.
 import { impls } from "./impls.js";
 import { fastParser } from "./acorn-scopes.js";
 import { esmScan, esmSyncScan } from "./acf-scan.js";
@@ -43,6 +43,14 @@ const functionCallee = (n, parent, edits) => {
 // rewrite fingerprint: end
 
 Object.assign(impls, {
+  // A CommonJS module's names for import (merve in node, cjs-module-lexer here): [exports, reexports], empty for a
+  // source it cannot lex.
+  cjs_lexer: (ctx) => ({
+    parse: (source) => {
+      if (source == null) return [new Set(), []];
+      try { const r = ctx.requireBuiltin("internal/deps/cjs-module-lexer/lexer").parse(source); return [new Set(r.exports), r.reexports]; } catch { return [new Set(), []]; }
+    },
+  }),
   // node's CommonJS loader takes createRequiredModuleFacade from here for require(esm) of a module with a default export.
   module_wrap: (ctx) => ({ createRequiredModuleFacade: (wrap) => ctx.internalBinding("webpod_esm").createRequiredModuleFacade(wrap) }),
   webpod_esm: (ctx) => {
@@ -68,10 +76,10 @@ Object.assign(impls, {
     // rewrite fingerprint: end
     const toParentURL = (p) => (p === undefined ? undefined : /^[a-z][a-z0-9+.-]*:/i.test(p) ? p : pathToFileURL(p).href);
 
-    // TypeScript (--experimental-strip-types, on by default since node 22.18): a .ts, .mts or .cts module's format is
+    // TypeScript (--strip-types, on by default since node 22.18): a .ts, .mts or .cts module's format is
     // module-typescript or commonjs-typescript, and what runs is its source with the types stripped, as node's
     // translators of those formats strip it (with the module's URL; the CommonJS loader strips what it loads itself).
-    const stripTypes = lazy(() => req("internal/options").getOptionValue("--experimental-strip-types"));
+    const stripTypes = lazy(() => req("internal/options").getOptionValue("--strip-types"));
     const TS_FORMATS = new Set(["module-typescript", "commonjs-typescript"]);
     const isTsPath = (path) => /\.[cm]?ts$/.test(path);
     /** url -> a TypeScript module's source, its types stripped (once: amaro is no quick parse). */
@@ -111,14 +119,15 @@ Object.assign(impls, {
       return ctx.internalBinding("contextify").containsModuleSyntax(readText(path), path, url) ? "module" : "commonjs";
     };
     // ---- loader hooks: module.registerHooks' run in this thread; module.register's (and --experimental-loader's) on
-    // node's hooks thread, asked synchronously (this thread waits for its answer, as node's import.meta.resolve does).
+    // node's hooks thread, asked synchronously (this thread waits for its answer, as node 24's loader does for an import
+    // too: its resolveSync and load block on that thread).
     // With any, the cascaded loader resolves every specifier and loads every module (its format and source, kept
     // here as text): the native path rewrites that source as it would a file's. Without, Node's defaults run here.
     const customization = lazy(() => req("internal/modules/customization_hooks"));
-    // Not on node's hooks thread, where they are registered (its loader is the default one: forceDefaultLoader, which
-    // node sets after the thread's process started, with the main thread's --experimental-loader in its options).
+    // Not on node's hooks thread, where they are registered (it spawns no hooks thread of its own: node sets that once
+    // the thread's process started, with the main thread's --experimental-loader in its options).
     let customized = false;
-    const hooksThread = () => req("internal/modules/esm/utils").forceDefaultLoader();
+    const hooksThread = () => !req("internal/modules/esm/utils").shouldSpawnLoaderHookWorker();
     const registered = () => customized && !hooksThread();
     const hooked = () => registered() || customization().resolveHooks.length > 0 || customization().loadHooks.length > 0;
     const cascaded = () => req("internal/modules/esm/loader").getOrInitializeCascadedLoader();
@@ -132,10 +141,9 @@ Object.assign(impls, {
       if (r) return r;
       const context = { __proto__: null, format: resolvedFormats.get(url), importAttributes: attributes ?? { __proto__: null } };
       const load = req("internal/modules/esm/load");
-      // With registerHooks the loader's load is synchronous (and blocks on the hooks thread for register's hooks).
-      const res = customization().loadHooks.length ? cascaded().load(url, context)
-        : registered() ? req("internal/modules/esm/loader").getHooksProxy().makeSyncRequest("load", undefined, url, context)
-        : load.defaultLoadSync(url, context);
+      // The loader's load is synchronous, through registerHooks' hooks and register's (blocking on the hooks thread),
+      // except on the hooks thread itself, whose loader's load is register's chain, asynchronous.
+      const res = hooksThread() ? load.defaultLoadSync(url, context) : cascaded().load(url, context);
       if (res?.format == null) load.throwUnknownModuleFormat(url, res?.format);
       const s = res.source;
       loaded.set(url, (r = { format: res.format, source: s == null ? null : typeof s === "string" ? s : td.decode(s) }));
@@ -192,50 +200,9 @@ Object.assign(impls, {
         const by = url.startsWith("file:") && url.includes("/node_modules/") ? ctx.redirectPath?.(fileURLToPath(url)) : null;
         return by ? req("internal/modules/esm/resolve").defaultResolve(by.specifier, { parentURL: pathToFileURL(by.parent).href }).url : url;
       }
-      const key = registered() ? aheadKey(specifier, parentURL, attributes) : null, ahead = key && resolvedAhead.get(key);
-      if (ahead?.error) throw ahead.error;
-      const r = ahead ?? cascaded().resolveSync(specifier, parentURL, attributes ?? { __proto__: null });
+      const r = cascaded().resolveSync(parentURL, { specifier, attributes: attributes ?? { __proto__: null } });
       if (r.format != null) resolvedFormats.set(r.url, r.format);
       return r.url;
-    };
-    // ---- module.register's hooks, asked ahead: an import()'s graph is resolved and loaded through them asynchronously
-    // (as node's import() asks them: this thread's event loop runs while the hooks thread answers) before the walk that
-    // rewrites it asks for each resolution synchronously, and gets these. A hook may wait for this thread (VS Code's
-    // extension host resolves import 'vscode' by asking the main thread over a MessagePort it passed in register's data):
-    // asked synchronously, it would wait forever. ----
-    /** specifier, parentURL, attributes -> { url, format } (or { error }) the hooks last gave ahead for it. */
-    const resolvedAhead = new Map();
-    const aheadKey = (specifier, parentURL, attributes) => specifier + "\0" + parentURL + "\0" + JSON.stringify(attributes ?? {});
-    // The static imports of an ES module's source: [specifier, attributes].
-    const staticImports = (url) => {
-      const syntax = syntaxFor(url);
-      if (!syntax.ast) return syntax.sources.map((x) => [x[2], x[3]]);
-      return syntax.ast.body.filter((n) => (n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source).map((n) => [n.source.value, attributesOf(n)]);
-    };
-    // seen: the requests and URLs of the walk (each asked once, a cycle walked once; another import() asks again).
-    const loadAhead = async (specifier, parentURL, attributes, seen) => {
-      const to = ctx.redirect?.(specifier, parentURL?.startsWith("file:") ? fileURLToPath(parentURL) : ctx.host.cwd + "/");
-      if (to) { specifier = to.specifier; parentURL = pathToFileURL(to.parent).href; }
-      const key = aheadKey(specifier, parentURL, attributes);
-      if (seen.has(key)) return;
-      seen.add(key);
-      let r;
-      try { r = await cascaded().resolve(specifier, parentURL, attributes ?? { __proto__: null }); } catch (error) { r = { error }; }
-      resolvedAhead.set(key, r);
-      const url = r.url;
-      if (r.error || seen.has(url) || loaded.has(url) || url.startsWith("node:")) return;
-      seen.add(url);
-      if (r.format != null) resolvedFormats.set(url, r.format);
-      let res;
-      // (a load that fails: the walk's load fails again, with its error)
-      try { res = await cascaded().load(url, { __proto__: null, format: r.format, importAttributes: attributes ?? { __proto__: null } }); } catch { return; }
-      if (res?.format == null || loaded.has(url)) return;
-      const src = res.source;
-      loaded.set(url, { format: res.format, source: src == null ? null : typeof src === "string" ? src : td.decode(src) });
-      if (res.format !== "module" && res.format !== "module-typescript") return;
-      let deps;
-      try { deps = staticImports(url); } catch { return; }
-      for (const [spec, a] of deps) await loadAhead(spec, url, a, seen);
     };
     // An import's attributes, checked as node's default load checks them: a JSON module needs with { type: "json" },
     // other attributes are refused (a builtin's too). With load hooks that load ends their chain (hookedLoad) and
@@ -465,7 +432,7 @@ Object.assign(impls, {
     const pendingRecord = (url) => record(url, "native", { pending: true, read: (n) => () => pendingNs(url)[n] });
     // A native module require() reaches: its namespace once evaluated; while it evaluates, node's kEvaluating.
     const nativeRecords = new Map();
-    const nativeRecord = (url, parentFilename) => {
+    const nativeRecord = (url, parentFilename, parent) => {
       if (native.has(url)) {
         let m = nativeRecords.get(url);
         if (!m) {
@@ -476,7 +443,7 @@ Object.assign(impls, {
       }
       if (!nativeStarted.has(url)) return null;
       // Suspended at a top-level await (looked for only now: rare, and a walk of the whole tree).
-      if (hasTopLevelAwait(parseModule(textOf(url)))) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(urlToFilename(url), parentFilename);
+      if (hasTopLevelAwait(parseModule(textOf(url)))) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(urlToFilename(url), parent, undefined);
       throw cycleError(urlToFilename(url), parentFilename);
     };
 
@@ -772,21 +739,21 @@ Object.assign(impls, {
       const url = pathToFileURL(filename).href, parentFilename = urlToFilename(parent?.filename);
       if (isMain) mains.add(url);
       const { kEvaluating, kEvaluated } = MW();
-      let m = sync.get(url) ?? nativeRecord(url, parentFilename);
+      let m = sync.get(url) ?? nativeRecord(url, parentFilename, parent);
       if (m) {
         mod[kRequiredModuleSymbol()] = m;
         // (A module of a cycle the realm's engine is to evaluate, on that graph's way: as one evaluating; the error of the
         // graph that did not get to it.)
         if (m.scc && m.status === MW().kInstantiated) throw m.scc.error ?? cycleError(filename, parentFilename);
         if (m.status === kEvaluating) throw cycleError(filename, parentFilename);
-        if (m.status !== kEvaluated && [...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parentFilename);
+        if (m.status !== kEvaluated && [...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parent, undefined);
         evaluate(m);
         return { wrap: m, namespace: namespaceOf(m) };
       }
       const created = [];
       try {
         m = link(url, created, source);
-        if ([...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parentFilename);
+        if ([...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parent, undefined);
         for (const x of created) if (x.kind === "esm") instantiate(x);
       } catch (e) {
         // Nothing of the graph ran: a later import() loads it on the realm's engine, a later require() tries again.
@@ -1429,7 +1396,6 @@ Object.assign(impls, {
       try {
         // Only with: V8 ignores assert (removed with import assertions, node 22).
         const attributes = options?.with;
-        if (registered()) await loadAhead(String(specifier), toParentURL(parent), attributes, new Set());
         const url = canonical(resolve(String(specifier), toParentURL(parent), attributes), attributes);
         if (main && url.startsWith("webpod-esm:")) mains.add(url.slice(11));
         // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
@@ -1452,10 +1418,6 @@ Object.assign(impls, {
       if (isEntryPoint) mains.add(url);
       ctx.loop.ref();
       try {
-        if (registered()) {
-          const seen = new Set();
-          for (const [spec, a] of staticImports(url)) await loadAhead(spec, url, a, seen);
-        }
         return { __proto__: null, namespace: await importGraph(moduleUrl("webpod-esm:" + url)) };
       } finally { ctx.loop.unref(); }
     };

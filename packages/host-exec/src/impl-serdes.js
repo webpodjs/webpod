@@ -618,4 +618,42 @@ export function makeSerdes(toBuffer) {
 
 Object.assign(impls, {
   serdes: (ctx) => makeSerdes((bytes) => { const B = ctx.requireBuiltin("buffer").Buffer; return B.from(bytes.buffer, bytes.byteOffset, bytes.byteLength); }),
+  // child_process' advanced serialization (node_ipc_serdes.cc): v8's serializer, a typed array or Buffer as v8's
+  // DefaultSerializer writes it (host object tag 0), another host object as a plain copy of its own properties (tag 1);
+  // the message after 4 bytes of its length (big-endian).
+  ipc_serdes: (ctx) => {
+    const v8 = ctx.requireBuiltin("v8"), { isArrayBufferView } = ctx.requireBuiltin("internal/util/types");
+    const kArrayBufferViewTag = 0, kNotArrayBufferViewTag = 1;
+    class IpcSerializer extends v8.DefaultSerializer {
+      _writeHostObject(object) {
+        if (isArrayBufferView(object)) { this.writeUint32(kArrayBufferViewTag); return super._writeHostObject(object); }
+        this.writeUint32(kNotArrayBufferViewTag);
+        const copy = {};
+        for (const k of Object.getOwnPropertyNames(object)) copy[k] = object[k];
+        this.writeValue(copy);
+      }
+    }
+    class IpcDeserializer extends v8.DefaultDeserializer {
+      _readHostObject() {
+        const tag = this.readUint32();
+        if (tag === kArrayBufferViewTag) return super._readHostObject();
+        if (tag !== kNotArrayBufferViewTag) throw new (ctx.requireBuiltin("internal/errors").codes.ERR_INVALID_STATE)("Invalid host object tag");
+        const value = this.readValue();
+        if (value === null || typeof value !== "object") throw new (ctx.requireBuiltin("internal/errors").codes.ERR_INVALID_STATE)("Host object must be an object");
+        return value;
+      }
+    }
+    return {
+      serialize: (message) => {
+        const ser = new IpcSerializer();
+        ser.writeRawBytes(new Uint8Array(4));
+        ser.writeHeader();
+        ser.writeValue(message);
+        const out = ser.releaseBuffer(), n = out.length - 4;
+        out.set([(n >>> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255], 0);
+        return out;
+      },
+      deserialize: (bytes) => { const d = new IpcDeserializer(bytes); d.readHeader(); return d.readValue(); },
+    };
+  },
 });

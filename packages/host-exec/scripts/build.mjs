@@ -61,9 +61,12 @@ mkdirSync(join(dist, "abi"), { recursive: true });
 const lib = {};
 const walk = (dir, f) => { for (const n of readdirSync(dir)) { const p = join(dir, n); statSync(p).isDirectory() ? walk(p, f) : f(p); } };
 walk(join(src, "lib"), (p) => { if (p.endsWith(".js")) lib[relative(join(src, "lib"), p).slice(0, -3)] = readFileSync(p, "utf8"); });
-for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "minimatch/index.js", "cjs-module-lexer/lexer.js", "cjs-module-lexer/dist/lexer.js", "undici/undici.js", "amaro/dist/index.js"]) {
+for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "minimatch/index.js", "undici/undici.js", "amaro/dist/index.js"]) {
   lib["internal/deps/" + d.slice(0, -3)] = readFileSync(join(src, "deps", d), "utf8");
 }
+// Node's CommonJS lexer is C++ (deps/merve, internalBinding('cjs_lexer')): the cjs_lexer binding here
+// (src/impl-esm.js) is cjs-module-lexer's JS build, which merve ports, in its place among the deps.
+lib["internal/deps/cjs-module-lexer/lexer"] = readFileSync(createRequire(import.meta.url).resolve("cjs-module-lexer"), "utf8");
 // SpiderMonkey keeps an error's stack on Error.prototype (an accessor, src/stack-trace.js), not on the error. node takes an
 // unhandled rejection's reason for an error by its own stack: on Firefox every rejected Error printed as
 // "UnhandledPromiseRejection: This error originated ..." without its stack and code, and a HostUnsupported one did not
@@ -125,7 +128,7 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
 // compile (LIB_CHUNKS), each a file node-lib-<name>.json that a process loads when it first compiles one of its modules.
 // In node-lib.json such a module is { "chunk": "node-lib-<name>.json" } in its place, so the ids keep Node's order
 // (builtinIds: require("module").builtinModules). What a first node -e 0, npm --version and npm install, and a vite dev
-// server (a React app, its first transforms) compiled is all in node-lib.json: 3.8 of its 4.2 MB.
+// server (a React app, its first transforms) compiled is all in node-lib.json (on node 22's lib: 3.8 of its 4.2 MB).
 const LIB_CHUNKS = [
   // TypeScript's type stripping (amaro: swc as wasm), 3.4 MB: a .ts file
   ["typescript", (id) => id.startsWith("internal/deps/amaro/")],
@@ -137,6 +140,8 @@ const LIB_CHUNKS = [
   ["test", (id) => id === "test" || id.startsWith("test/") || id.startsWith("internal/test_runner/") || id === "internal/main/test_runner"],
   // node:quic (--experimental-quic)
   ["quic", (id) => id === "quic" || id.startsWith("internal/quic/")],
+  // node 24's iterable streams (stream/iter, zlib/iter, --experimental-stream-iter; a Readable's or a FileHandle's on use)
+  ["stream-iter", (id) => id === "stream/iter" || id === "zlib/iter" || id.startsWith("internal/streams/iter/")],
 ];
 const coreLib = {}, libChunks = {};
 for (const [id, text] of Object.entries(lib)) {

@@ -13,6 +13,12 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const acfFrame = installAcfFrame();
   // Before the primordials take Date and Date.parse.
   v8DateStrings();
+  // Symbol.dispose and Symbol.asyncDispose, which node 24's lib takes from the primordials (node 22's fell back to
+  // Symbol.for("nodejs.dispose") and Symbol.for("nodejs.asyncDispose")): those stand-ins where the engine has none
+  // (WebKit before 27; a builtin that names a function after them fails to load without).
+  for (const [k, v] of [["dispose", "nodejs.dispose"], ["asyncDispose", "nodejs.asyncDispose"]]) {
+    if (typeof Symbol[k] !== "symbol") Object.defineProperty(Symbol, k, { value: Symbol.for(v), writable: false, enumerable: false, configurable: false });
+  }
   const params = (id) =>
     id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
     : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
@@ -405,7 +411,7 @@ function routeEsmLoader(ctx) {
   };
   const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
   if (Module.register === nodeRegister) Module.register = L.register;
-  if (!ctx.requireBuiltin("internal/modules/esm/utils").forceDefaultLoader() && ctx.requireBuiltin("internal/options").getOptionValue("--experimental-loader").length > 0) esm.customize();
+  if (ctx.requireBuiltin("internal/modules/esm/utils").shouldSpawnLoaderHookWorker() && ctx.requireBuiltin("internal/options").getOptionValue("--experimental-loader").length > 0) esm.customize();
   const get = L.getOrInitializeCascadedLoader;
   // import's last argument: isEntryPoint (node 22: after the attributes; node 24: after the phase).
   L.getOrInitializeCascadedLoader = () => {
@@ -477,7 +483,14 @@ const GUEST_PRELOAD = "/usr/libexec/webpod/node-flags.cjs";
 const loads = (name, value) => name !== "--require" || value !== GUEST_PRELOAD;
 
 // A boolean option, and its --no- name as node's getCLIOptionsValues has it (process.noDeprecation reads --no-deprecation).
-const setBoolean = (options, key, value) => { options[key] = value; if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value; };
+// Boolean options that are one field of node's options (node_options.cc: --experimental-require-module, the legacy alias
+// of --require-module, sets it too).
+const SAME_FIELD = { "--experimental-require-module": "--require-module", "--require-module": "--experimental-require-module" };
+const setBoolean = (options, key, value, same = true) => {
+  options[key] = value;
+  if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value;
+  if (same && SAME_FIELD[key]) setBoolean(options, SAME_FIELD[key], value, false);
+};
 
 /**
  * NODE_OPTIONS as node takes it (ParseNodeOptionsEnvVar, then its options): words at spaces, a double-quoted part one
@@ -602,8 +615,8 @@ export function parseNodeArgv(argv, info) {
     if (!a.startsWith("-") || a === "-") break;
     execArgv.push(a);
     // Options node's lib reads that host mode honours (getOptionValue): require(esm) and its format detection.
-    const flag = /^--(no-)?(experimental-require-module|experimental-detect-module)$/.exec(a);
-    if (flag) options["--" + flag[2]] = !flag[1];
+    const flag = /^--(no-)?(experimental-require-module|require-module|experimental-detect-module)$/.exec(a);
+    if (flag) setBoolean(options, "--" + flag[2], !flag[1]);
     else if (a.startsWith("--trace-require-module=")) options["--trace-require-module"] = a.slice(a.indexOf("=") + 1);
     else if (a === "--trace-require-module" && i + 1 < rest.length) { options["--trace-require-module"] = rest[++i]; execArgv.push(rest[i]); }
   }

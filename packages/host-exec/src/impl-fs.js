@@ -50,7 +50,30 @@ function cpSync(ctx) {
       else if (errorOnExist) throw cpError("ERR_FS_CP_EEXIST", d + " already exists", d, "EEXIST");
     }
   };
+  // fs.rmSync (node_file.cc RmSync: std::filesystem::remove / remove_all, symlinks not followed): retried on EBUSY,
+  // EMFILE, ENFILE, ENOTEMPTY and EPERM, maxRetries times (no wait: node's is sleep() of whole seconds); its errors.
+  const RM_MESSAGES = { EPERM: "Operation not permitted:", ENOTEMPTY: "Directory not empty:", ENOTDIR: "Not a directory:", EACCES: "Permission denied:" };
+  const rmSync = (p, maxRetries, recursive) => {
+    p = pathStr(p);
+    const st = fs().lstatSync(p, { throwIfNoEntry: false });
+    if (!st) return;
+    if (st.isDirectory() && !recursive) throw Object.assign(new Error("Path is a directory: " + p), { code: "ERR_FS_EISDIR" });
+    const remove = (q) => {
+      if (fs().lstatSync(q).isDirectory()) { for (const n of fs().readdirSync(q)) remove(q + "/" + n); fs().rmdirSync(q); }
+      else fs().unlinkSync(q);
+    };
+    let err;
+    for (; maxRetries >= 0; maxRetries--) {
+      try { remove(p); return; } catch (e) { err = e; }
+      if (err.code === "ENOENT") return;
+      if (!["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"].includes(err.code)) break;
+    }
+    const known = RM_MESSAGES[err.code], code = known ? err.code : "UNKNOWN";
+    const e = new Error(code + ", " + (known ?? "Unknown error: " + err.message) + " '" + p + "'");
+    throw Object.assign(e, { errno: known ? errno()[code] : -4094, code, path: p, syscall: "rm" });
+  };
   return {
+    rmSync,
     cpSyncCheckPaths: (src, dest, deref, recursive) => {
       src = String(src); dest = String(dest);
       const srcStat = statOf(src, deref);
@@ -405,6 +428,8 @@ Object.assign(impls, {
       getPackageScopeConfig: (u) => scope(u),
       getPackageType: (u) => { const r = scope(u); return Array.isArray(r) ? r[2] : undefined; },
       enableCompileCache: () => [3], getCompileCacheDir: () => undefined, flushCompileCache: () => {}, setLazyPathHelpers: () => {},
+      // The compile cache (TypeScript's transpiled sources too): none.
+      getCompileCacheEntry: () => undefined, saveCompileCacheEntry: () => {},
     };
   },
 });

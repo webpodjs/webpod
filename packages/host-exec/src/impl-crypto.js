@@ -644,7 +644,7 @@ function scrypt(password, salt, N, r, p, keylen) {
 
 Object.assign(impls, {
   crypto: (ctx, b) => {
-    const { kCryptoJobSync, kSignJobModeSign } = b;
+    const { kCryptoJobSync, kCryptoJobWebCrypto, kSignJobModeSign } = b;
     // For tls between host processes (impl-net.js: SecureContext, TLSWrap).
     ctx.x509 = x509;
     sha512Off = ctx.host.wasmCodecs === false; // A/B switch
@@ -652,6 +652,9 @@ Object.assign(impls, {
     const errors = () => ctx.requireBuiltin("internal/errors");
     const bytes = (data, enc) => (typeof data === "string" ? Buffer.from(data, enc && enc !== "buffer" ? enc : "utf8") : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data));
     const out = (u8, enc) => { const b = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength); return enc && enc !== "buffer" ? b.toString(enc) : b; };
+    const keyObjectHandles = new WeakMap(), cryptoKeySlots = new WeakMap();
+    // node's lib's InternalCryptoKey (createCryptoKeyClass): a WebCrypto job's keys are made with it.
+    let InternalCryptoKey;
     const unsupported = (what) => ctx.unsupported?.(what) ?? new Error(what + " is not supported in host mode");
     // A digest by name, as EVP_get_digestbyname: ours, or what OpenSSL would say.
     const digestOf = (name, invalid) => {
@@ -664,7 +667,8 @@ Object.assign(impls, {
     };
     const invalidDigest = (name) => () => new (errors().codes.ERR_CRYPTO_INVALID_DIGEST)(name);
     class Hash {
-      constructor(algorithm, xofLen) {
+      constructor(algorithm, xofLen, algorithmId, cache, functionName, customization) {
+        if (functionName?.byteLength || customization?.byteLength) throw unsupported("cSHAKE with a function name or customization");
         if (algorithm instanceof Hash) {
           if (algorithm.d) throw Object.assign(new Error("error:030000BD:digital envelope routines::update error"), { library: "digital envelope routines", reason: "update error", code: "ERR_OSSL_EVP_UPDATE_ERROR" });
           this.h = algorithm.h.clone(); if (xofLen !== undefined) this.h.outLen = xofLen; return;
@@ -741,12 +745,37 @@ Object.assign(impls, {
       const n = DER.read(der);
       return k.private ? DER.seq(n.kids[0].raw, asymKey.rsaAlg("rsa"), n.kids[2].raw) : DER.seq(asymKey.rsaAlg("rsa"), n.kids[1].raw);
     };
-    const keyOf = (data, format, type, keyType) => {
+    const keyOf = (data, format, type, keyType, passphrase, namedCurve) => {
+      if (!(data instanceof KeyObjectHandle) && (format === b.kKeyFormatJWK || format === b.kKeyFormatRawPublic || format === b.kKeyFormatRawPrivate || format === b.kKeyFormatRawSeed)) {
+        const h = new KeyObjectHandle(); h.init(keyType, data, format, type, passphrase, namedCurve); data = h;
+      }
       if (data instanceof KeyObjectHandle) { if (!data.asym) throw unsupported("a secret key here"); return data.asym; }
       return parseKey(keyType, data, format, type);
     };
+    const invalidJwk = () => new (errors().codes.ERR_CRYPTO_INVALID_JWK)();
     class KeyObjectHandle {
-      init(type, data, format, encType) {
+      // (type, data, format, encoding or the raw key's type, passphrase, named curve): format is a PEM's or DER's (an
+      // encoding), a JWK's (data the JWK: its kty says the key) or a raw key's (encType its type: ec, ed25519, ...).
+      init(type, data, format, encType, passphrase, namedCurve) {
+        if (format === b.kKeyFormatJWK) {
+          const t = this.initJwk(data, namedCurve);
+          if (t === undefined || (type === 0) !== (t === 0) || (type === kKeyTypePrivate && t !== kKeyTypePrivate)) throw invalidJwk();
+          if (type === kKeyTypePublic && t === kKeyTypePrivate) { this.type = type; this.asym = { kind: this.asym.kind, curve: this.asym.curve, private: null, public: publicOf(this.asym) }; }
+          return;
+        }
+        if (format === b.kKeyFormatRawPublic || format === b.kKeyFormatRawPrivate) {
+          const priv = format === b.kKeyFormatRawPrivate;
+          if (encType === "ec") {
+            const name = CURVE_ALIASES[namedCurve] ?? namedCurve, c = CURVES[name];
+            if (!c) throw invalidKey();
+            if (!priv) { if (!this.initECRaw(name, data)) throw invalidKey(); }
+            else { this.asym = asymKey.fromSec1(DER.seq(DER.int(Uint8Array.of(1)), DER.octet(pad(Uint8Array.from(bytes(data)), c[2])), DER.ctx(0, DER.oid(c[0])))); this.type = kKeyTypePrivate; }
+          } else if (!this.initEDRaw(encType, data, priv ? kKeyTypePrivate : kKeyTypePublic)) throw unsupported("a raw " + encType + " key");
+          if (type === kKeyTypePublic && priv) this.asym = { kind: this.asym.kind, curve: this.asym.curve, private: null, public: publicOf(this.asym) };
+          this.type = type;
+          return;
+        }
+        if (format === b.kKeyFormatRawSeed) throw unsupported("a raw seed key (ML-DSA, ML-KEM)");
         if (type === 0) { this.type = 0; this.key = Uint8Array.from(bytes(data)); return; }
         const k = data instanceof KeyObjectHandle ? data.asym : parseKey(type, data, format, encType);
         if (type === kKeyTypePrivate && !k.private) throw invalidKey();
@@ -757,6 +786,11 @@ Object.assign(impls, {
       initJwk(jwk, namedCurve) {
         if (jwk?.kty === "oct") { this.type = 0; this.key = Uint8Array.from(Buffer.from(String(jwk.k ?? ""), "base64url")); return 0; }
         try {
+          if (jwk.kty === "OKP") {
+            const priv = jwk.d !== undefined;
+            if (!this.initEDRaw(jwk.crv, unb64u(priv ? jwk.d : jwk.x), priv ? kKeyTypePrivate : kKeyTypePublic)) return undefined;
+            return this.type;
+          }
           if (jwk.kty === "RSA") {
             const pub = DER.seq(DER.int(unb64u(jwk.n)), DER.int(unb64u(jwk.e)));
             if (jwk.d === undefined) { this.asym = asymKey.fromPkcs1Public(pub); return (this.type = kKeyTypePublic); }
@@ -793,6 +827,20 @@ Object.assign(impls, {
         this.asym = asymKey.fromSpki(DER.seq(DER.seq(DER.oid(OID.ec), DER.oid(c[0])), DER.bits(Uint8Array.from(bytes(data)))));
         return true;
       }
+      getKeyType() { return this.type; }
+      // A key's raw bytes (Ed25519 / X25519 / Ed448 / X448: export({ format: 'raw-public' | 'raw-private' }), WebCrypto's
+      // raw); an EC key's point (POINT_CONVERSION_COMPRESSED 2, UNCOMPRESSED 4, HYBRID 6) and scalar.
+      rawPublicKey() { return Buffer.from(asymKey.rawPublic({ public: publicOf(this.asym) }).slice()); }
+      rawPrivateKey() { if (!this.asym.private) throw invalidKey(); return Buffer.from(asymKey.rawPrivate(this.asym).slice()); }
+      exportECPublicRaw(form) {
+        const p = asymKey.rawPublic({ public: publicOf(this.asym) }), n = (p.length - 1) / 2;
+        if (form === 4) return Buffer.from(p.slice());
+        const out = Buffer.from(p.slice(0, form === 6 ? p.length : 1 + n));
+        out[0] = (form === 6 ? 6 : 2) + (p[p.length - 1] & 1);
+        return out;
+      }
+      exportECPrivateRaw() { return Buffer.from(pad(asymKey.rawPrivate(this.asym), CURVES[this.asym.curve][2]).slice()); }
+      exportECPrivatePkcs8() { return Buffer.from(this.asym.private.slice()); }
       getAsymmetricKeyType() { return this.asym?.kind; }
       // WebCrypto's EC import checks the point: WebCrypto itself does when the key is used.
       checkEcKeyData() { return true; }
@@ -867,24 +915,31 @@ Object.assign(impls, {
       }
     }
     // A CryptoJob (crypto_util.h): run() computes; sync mode returns [err, result], async calls ondone(err, result) on
-    // a later turn, as RandomBytesJob does.
+    // a later turn, as RandomBytesJob does; WebCrypto mode returns a promise of the result (an ArrayBuffer for bytes),
+    // rejected with an OperationError whose cause is the error.
     // computeAsync (optional): a promise of the result, instead of compute on a later turn (WebCrypto in this realm).
     const job = (mode, compute, computeAsync) => ({
       run() {
         if (mode === kCryptoJobSync) { try { return [undefined, compute()]; } catch (e) { return [e]; } }
+        let settle;
+        const promise = mode === kCryptoJobWebCrypto ? new Promise((res, rej) => { settle = (err, result) => {
+          if (err === undefined) res(result instanceof Uint8Array ? ab(result) : result);
+          else rej(ctx.requireBuiltin("internal/util").lazyDOMException("The operation failed for an operation-specific reason", { name: "OperationError", cause: err }));
+        }; }) : undefined;
         ctx.loop.ref();
-        const done = (err, result) => { ctx.loop.refs--; ctx.loop.callback(() => this.ondone(err, result)); };
-        if (computeAsync) { let p; try { p = computeAsync(); } catch (e) { p = Promise.reject(e); } p.then((r) => done(undefined, r), (e) => done(e)); return; }
+        const done = (err, result) => { ctx.loop.refs--; ctx.loop.callback(() => (settle ? settle(err, result) : this.ondone(err, result))); };
+        if (computeAsync) { let p; try { p = computeAsync(); } catch (e) { p = Promise.reject(e); } p.then((r) => done(undefined, r), (e) => done(e)); return promise; }
         ctx.host.defer(() => {
           let err, result;
           try { result = compute(); } catch (e) { err = e; }
           done(err, result);
         });
+        return promise;
       },
     });
     // node_errors.h's errors (thrown from C++, not in internal/errors).
     const cppError = (C, code, message) => Object.assign(new C(message), { code });
-    const keyBytes = (k) => (k instanceof KeyObjectHandle ? k.key : k?.handle instanceof KeyObjectHandle ? k.handle.key : bytes(k));
+    const keyBytes = (k) => (k instanceof KeyObjectHandle ? k.key : keyObjectHandles.get(k)?.key ?? bytes(k));
     const ab = (u8) => u8.buffer.byteLength === u8.byteLength ? u8.buffer : u8.slice().buffer;
     class CryptoJob { run() { return this.job.run.call(this); } }
     class PBKDF2Job extends CryptoJob {
@@ -914,13 +969,24 @@ Object.assign(impls, {
       }
     }
     class HashJob extends CryptoJob {
-      constructor(mode, name, data, length) {
+      constructor(mode, name, data, length, functionName, customization) {
         super();
+        if (functionName?.byteLength || customization?.byteLength) throw unsupported("cSHAKE with a function name or customization");
         const f = digestOf(name, invalidDigest(name));
         this.job = job(mode, () => ab(f(length === undefined ? undefined : length / 8).update(bytes(data)).digest()));
       }
     }
     // kSignJobModeSign / kSignJobModeVerify: the MAC, or whether it matches signature.
+    // crypto.Mac (EVP_MAC): HMAC, on Hmac.
+    class Mac {
+      constructor(name, id, cache, key, digest, ...extended) {
+        if (String(name).toLowerCase() !== "hmac" || extended.some((x) => x !== undefined)) throw unsupported("crypto.Mac " + name + (extended.some((x) => x !== undefined) ? " with these options" : ""));
+        if (digest === undefined) throw Object.assign(new Error("error:1C8000B0:Provider routines::missing digest"), { library: "Provider routines", reason: "missing digest", code: "ERR_OSSL_MISSING_DIGEST" });
+        this.h = new Hmac(); this.h.init(digest, key);
+      }
+      update(data, enc) { return this.h.update(data, enc); }
+      final(enc) { return this.h.digest(enc); }
+    }
     class HmacJob extends CryptoJob {
       constructor(mode, signMode, hash, key, data, signature) {
         super();
@@ -935,18 +1001,30 @@ Object.assign(impls, {
         });
       }
     }
+    // WebCrypto mode: (mode, length in bits, algorithm, usages mask, extractable), a CryptoKey of length bits.
     class SecretKeyGenJob extends CryptoJob {
-      constructor(mode, length) {
+      constructor(mode, length, algorithm, usagesMask, extractable) {
         super();
-        this.job = job(mode, () => { const h = new KeyObjectHandle(); const k = new Uint8Array(length / 8); fillRandom(k); h.init(0, k); return h; });
+        this.job = job(mode, () => {
+          const h = new KeyObjectHandle(), k = new Uint8Array(Math.ceil(length / 8));
+          fillRandom(k);
+          if (length % 8) k[k.length - 1] &= 0xff << (8 - (length % 8));
+          h.init(0, k);
+          return mode === kCryptoJobWebCrypto ? new InternalCryptoKey(h, algorithm, usagesMask, extractable) : h;
+        });
       }
     }
     const ossl = (lib, reason, code, hex) => Object.assign(new Error("error:" + hex + ":" + lib + "::" + reason), { library: lib, reason, code });
     // CipherBase (crypto_cipher.cc): AES in ECB, CBC (PKCS#7 padding unless setAutoPadding(false)), CTR and GCM.
     class CipherBase {
-      // new CipherBase(true): a Cipher; false: a Decipher.
-      constructor(encrypt) { this.decrypt = !encrypt; }
-      init() { throw unsupported("createCipher without an IV"); }
+      // new CipherBase(true, ...): a Cipher; false: a Decipher. (encrypt, cipher, key, iv, authTagLength, ctsMode,
+      // xtsStandard) as createCipheriv's; only encrypt, for initiv after.
+      constructor(encrypt, name, key, iv, authTagLength, ctsMode, xtsStandard) {
+        this.decrypt = !encrypt;
+        if (name === undefined) return;
+        if (ctsMode !== undefined || xtsStandard !== undefined) throw unsupported("the ctsMode / xtsStandard cipher options");
+        this.initiv(name, key, iv, authTagLength);
+      }
       initiv(name, key, iv, authTagLength) {
         if (authTagLength === -1) authTagLength = undefined; // kNoAuthTagLength
         const n = String(name).toLowerCase(), c = CIPHERS[n];
@@ -1079,8 +1157,8 @@ Object.assign(impls, {
     class Sign {
       init(algorithm) { this.digest = String(algorithm); digestOf(this.digest, invalidDigest(this.digest)); this.chunks = []; }
       update(data, enc) { this.chunks.push(Uint8Array.from(bytes(data, enc))); return true; }
-      sign(key, format, type, passphrase, rsaPadding, pssSaltLength, dsaSigEnc) {
-        const k = keyOf(key, format, type, kKeyTypePrivate);
+      sign(key, format, type, passphrase, namedCurve, rsaPadding, pssSaltLength, dsaSigEnc) {
+        const k = keyOf(key, format, type, kKeyTypePrivate, passphrase, namedCurve);
         if (!k.private) throw invalidKey();
         return out(signNow(k, false, this.digest, DER.cat(...this.chunks), rsaPadding, pssSaltLength, dsaSigEnc));
       }
@@ -1088,27 +1166,34 @@ Object.assign(impls, {
     class Verify {
       init(algorithm) { this.digest = String(algorithm); digestOf(this.digest, invalidDigest(this.digest)); this.chunks = []; }
       update(data, enc) { this.chunks.push(Uint8Array.from(bytes(data, enc))); return true; }
-      verify(key, format, type, passphrase, signature, rsaPadding, pssSaltLength, dsaSigEnc) {
-        return signNow(keyOf(key, format, type, kKeyTypePublic), true, this.digest, DER.cat(...this.chunks), rsaPadding, pssSaltLength, dsaSigEnc, signature);
+      verify(key, format, type, passphrase, namedCurve, signature, rsaPadding, pssSaltLength, dsaSigEnc) {
+        return signNow(keyOf(key, format, type, kKeyTypePublic, passphrase, namedCurve), true, this.digest, DER.cat(...this.chunks), rsaPadding, pssSaltLength, dsaSigEnc, signature);
       }
     }
     // A job whose result comes from WebCrypto: sync mode through the page, async in this realm.
     const webJob = (mode, plan, what) => job(mode, () => plan.finish(webcryptoSync(plan.calls, what)), () => webcryptoAsync(plan.calls, what).then(plan.finish));
     class SignJob extends CryptoJob {
-      constructor(mode, signMode, key, format, type, passphrase, data, digest, saltLength, padding, sigEnc, signature) {
+      constructor(mode, signMode, key, format, type, passphrase, namedCurve, data, digest, saltLength, padding, sigEnc, context, signature) {
         super();
-        const verify = signMode === kVerify, k = keyOf(key, format, type, verify ? kKeyTypePublic : kKeyTypePrivate);
+        if (context?.byteLength) throw unsupported("a signature context (Ed448, ML-DSA)");
+        const verify = signMode === kVerify, k = keyOf(key, format, type, verify ? kKeyTypePublic : kKeyTypePrivate, passphrase, namedCurve);
         const plan = signPlan(k, verify, digest, Uint8Array.from(bytes(data)), padding, saltLength, sigEnc, signature);
         this.job = plan.bad ? job(mode, () => false) : webJob(mode, { calls: plan.calls, finish: (r) => { const x = plan.finish(r); return x instanceof Uint8Array ? ab(x) : x; } }, verify ? "verify" : "sign");
       }
     }
     // ---- key pairs: WebCrypto's, then node's encodings (keygen.js passes them to the job) ----
+    // encoding: node's encodings of the keys or, in WebCrypto mode, [algorithm, public and private usages masks,
+    // extractable]: the CryptoKeys.
     const pairJob = (mode, kind, alg, usages, encoding, curve) => {
       const calls = [{ op: "generateKey", args: [alg, true, usages] }, { op: "exportKey", args: ["spki", { ref: 0, part: "publicKey" }] }, { op: "exportKey", args: ["pkcs8", { ref: 0, part: "privateKey" }] }];
       const finish = (r) => {
         let pub = new Uint8Array(r[1]), priv = new Uint8Array(r[2]);
         if (kind === "rsa-pss") { const n = DER.read(priv), alg2 = asymKey.rsaAlg("rsa-pss"); priv = DER.seq(n.kids[0].raw, alg2, n.kids[2].raw); pub = DER.seq(alg2, DER.read(pub).kids[1].raw); }
         const handles = [[kKeyTypePublic, { kind, curve, private: null, public: pub }], [kKeyTypePrivate, { kind, curve, private: priv, public: pub }]].map(([t, a]) => { const h = new KeyObjectHandle(); h.type = t; h.asym = a; return h; });
+        if (mode === kCryptoJobWebCrypto) {
+          const [algorithm, pubMask, privMask, extractable] = encoding;
+          return { publicKey: new InternalCryptoKey(handles[0], algorithm, pubMask, true), privateKey: new InternalCryptoKey(handles[1], algorithm, privMask, extractable) };
+        }
         const [pubFormat, pubType, privFormat, privType, cipher, passphrase] = encoding;
         return [pubFormat === undefined ? handles[0] : handles[0].export(pubFormat, pubType), privFormat === undefined ? handles[1] : handles[1].export(privFormat, privType, cipher, passphrase)];
       };
@@ -1131,15 +1216,19 @@ Object.assign(impls, {
         super();
         const curve = CURVE_ALIASES[namedCurve] ?? namedCurve;
         if (!CURVES[curve]) throw new (errors().codes.ERR_CRYPTO_INVALID_CURVE)();
-        if (paramEncoding !== b.OPENSSL_EC_NAMED_CURVE) throw unsupported("explicit EC parameters");
+        if (mode !== kCryptoJobWebCrypto && paramEncoding !== b.OPENSSL_EC_NAMED_CURVE) throw unsupported("explicit EC parameters");
         this.job = pairJob(mode, "ec", { name: "ECDSA", namedCurve: webCurve({ curve }, "generating an EC key pair") }, ["sign", "verify"], encoding, curve);
       }
     }
-    class NidKeyPairGenJob extends CryptoJob {
-      constructor(mode, id, ...encoding) {
+    // (mode, the key type's name: ed25519, x25519, ..., or WebCrypto's Ed25519, ...; then the encoding).
+    class NamedKeyPairGenJob extends CryptoJob {
+      constructor(mode, name, ...encoding) {
         super();
-        const kind = id === b.EVP_PKEY_ED25519 ? "ed25519" : id === b.EVP_PKEY_X25519 ? "x25519" : null;
-        if (!kind) throw unsupported("Ed448 / X448 keys");
+        const n = String(name), kind = mode === kCryptoJobWebCrypto ? n.toLowerCase() : n;
+        if (kind !== "ed25519" && kind !== "x25519") {
+          if (!["ed448", "x448", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "ml-kem-512", "ml-kem-768", "ml-kem-1024"].includes(kind.toLowerCase())) throw new (errors().codes.ERR_INVALID_ARG_VALUE)("type", n, "must be a supported key type");
+          throw unsupported(n + " keys");
+        }
         this.job = pairJob(mode, kind, { name: kind === "ed25519" ? "Ed25519" : "X25519" }, kind === "ed25519" ? ["sign", "verify"] : ["deriveBits"], encoding);
       }
     }
@@ -1153,8 +1242,9 @@ Object.assign(impls, {
         { op: decrypt ? "decrypt" : "encrypt", args: [{ name: "RSA-OAEP", ...(label?.byteLength ? { label: bytes(label) } : {}) }, { ref: 0 }, bytes(data)] }];
       return { calls, finish: (r) => new Uint8Array(r[1]) };
     };
-    const rsaCall = (decrypt) => (key, format, type, passphrase, buffer, padding, oaepHash, oaepLabel) => {
-      const k = keyOf(key, format, type, decrypt ? kKeyTypePrivate : kKeyTypePublic);
+    const rsaCall = (decrypt) => (key, format, type, passphrase, namedCurve, buffer, padding, oaepHash, oaepLabel, mgf1Hash) => {
+      const k = keyOf(key, format, type, decrypt ? kKeyTypePrivate : kKeyTypePublic, passphrase, namedCurve);
+      if (mgf1Hash !== undefined && webHash(mgf1Hash, "RSA-OAEP") !== webHash(oaepHash ?? "sha1", "RSA-OAEP")) throw unsupported("RSA-OAEP with an MGF1 digest other than the OAEP digest");
       const p = oaepPlan(k, decrypt, buffer, padding, oaepHash, oaepLabel);
       return out(p.finish(webcryptoSync(p.calls, "RSA-OAEP")));
     };
@@ -1165,27 +1255,20 @@ Object.assign(impls, {
         this.job = webJob(mode, { calls: p.calls, finish: (r) => ab(p.finish(r)) }, "RSA-OAEP");
       }
     }
-    const dhPlan = (priv, pub) => {
-      const k = priv.asym, what = "Diffie-Hellman";
-      if (k.kind !== pub.asym.kind) throw new (errors().codes.ERR_CRYPTO_INCOMPATIBLE_KEY)("key types", k.kind + " and " + pub.asym.kind);
+    const dhPlan = (k, pub) => {
+      const what = "Diffie-Hellman";
+      if (k.kind !== pub.kind) throw new (errors().codes.ERR_CRYPTO_INCOMPATIBLE_KEY)("key types", k.kind + " and " + pub.kind);
       const alg = importAlg(k, what, "derive"), bits = k.kind === "ec" ? CURVES[k.curve][2] * 8 - (k.curve === "secp521r1" ? 7 : 0) : 256;
-      const calls = [{ op: "importKey", args: ["pkcs8", k.private, alg, false, ["deriveBits"]] }, { op: "importKey", args: ["spki", publicOf(pub.asym), alg, false, []] }, { op: "deriveBits", args: [{ ...alg, public: { ref: 1 } }, { ref: 0 }, bits] }];
+      const calls = [{ op: "importKey", args: ["pkcs8", k.private, alg, false, ["deriveBits"]] }, { op: "importKey", args: ["spki", publicOf(pub), alg, false, []] }, { op: "deriveBits", args: [{ ...alg, public: { ref: 1 } }, { ref: 0 }, bits] }];
       return { calls, finish: (r) => new Uint8Array(r[2]) };
     };
-    class ECDHBitsJob extends CryptoJob {
-      constructor(mode, pub, priv) { super(); const p = dhPlan(priv, pub); this.job = webJob(mode, { calls: p.calls, finish: (r) => ab(p.finish(r)) }, "ECDH"); }
-    }
-    // WebCrypto's exportKey of an RSA / EC / OKP key: SPKI, PKCS#8 (as node: the key's DER), raw (the public key).
-    class KeyExportJob extends CryptoJob {
-      constructor(mode, format, key) {
+    // crypto.diffieHellman and WebCrypto's ECDH / X25519: the public key's (data, format, type, passphrase, named
+    // curve), then the private key's.
+    class DHBitsJob extends CryptoJob {
+      constructor(mode, pubData, pubFormat, pubType, pubPassphrase, pubCurve, privData, privFormat, privType, privPassphrase, privCurve) {
         super();
-        this.job = job(mode, () => {
-          const k = key.asym;
-          if (format === b.kWebCryptoKeyFormatPKCS8) return ab(k.private.slice());
-          if (format === b.kWebCryptoKeyFormatSPKI) return ab(publicOf(k).slice());
-          if (format === b.kWebCryptoKeyFormatRaw) return ab(asymKey.rawPublic({ public: publicOf(k) }).slice());
-          throw unsupported("this key export");
-        });
+        const p = dhPlan(keyOf(privData, privFormat, privType, kKeyTypePrivate, privPassphrase, privCurve), keyOf(pubData, pubFormat, pubType, kKeyTypePublic, pubPassphrase, pubCurve));
+        this.job = webJob(mode, { calls: p.calls, finish: (r) => ab(p.finish(r)) }, "Diffie-Hellman");
       }
     }
     // WebCrypto's AES (AESCipherJob): CTR, CBC, GCM through CipherBase, AES-KW (RFC 3394) on the AES core.
@@ -1203,17 +1286,26 @@ Object.assign(impls, {
       return DER.cat(a, ...r);
     };
     class AESCipherJob extends CryptoJob {
-      constructor(mode, cipherMode, key, data, variant, ivOrCounter, tagOrLength, aad) {
+      // (mode, cipher mode, key, data, variant, the IV or counter, GCM's tag length in bytes or CTR's counter length,
+      // GCM's additional data); a decrypt's data ends with the tag.
+      constructor(mode, cipherMode, key, data, variant, ivOrCounter, tagLength, aad) {
         super();
-        const decrypt = cipherMode === b.kWebCryptoCipherDecrypt, k = key.key, input = Uint8Array.from(bytes(data));
+        const decrypt = cipherMode === b.kWebCryptoCipherDecrypt, k = key.key;
+        let input = Uint8Array.from(bytes(data));
+        if (variant >= b.kKeyVariantAES_OCB_128) throw unsupported("AES-OCB");
         this.job = job(mode, () => {
           const bits = k.length * 8;
           if (variant >= b.kKeyVariantAES_KW_128) return ab(aesKw(k, input, decrypt));
           const m = variant >= b.kKeyVariantAES_GCM_128 ? "gcm" : variant >= b.kKeyVariantAES_CBC_128 ? "cbc" : "ctr";
+          let tag;
+          if (m === "gcm" && decrypt) {
+            if (input.length < tagLength) throw Object.assign(new Error("The provided data is too small."), { name: "OperationError" });
+            tag = input.subarray(input.length - tagLength); input = input.subarray(0, input.length - tagLength);
+          }
           const c = new CipherBase(!decrypt);
-          c.initiv("aes-" + bits + "-" + m, k, bytes(ivOrCounter), m === "gcm" ? (decrypt ? bytes(tagOrLength).length : tagOrLength) : undefined);
+          c.initiv("aes-" + bits + "-" + m, k, bytes(ivOrCounter), m === "gcm" ? tagLength : undefined);
           if (m === "gcm" && aad !== undefined) c.setAAD(bytes(aad));
-          if (m === "gcm" && decrypt) c.setAuthTag(bytes(tagOrLength));
+          if (m === "gcm" && decrypt) c.setAuthTag(tag);
           let r;
           try { r = DER.cat(c.update(input), c.final()); } catch { throw Object.assign(new Error("The operation failed for an operation-specific reason"), { name: "OperationError" }); }
           if (m === "gcm" && !decrypt) r = DER.cat(r, c.getAuthTag());
@@ -1234,26 +1326,58 @@ Object.assign(impls, {
         o.keyLength = c.keyLength;
         return o;
       },
+      randomFillSync: (buf, offset, size) => { fillRandom(new Uint8Array(ArrayBuffer.isView(buf) ? buf.buffer : buf, (ArrayBuffer.isView(buf) ? buf.byteOffset : 0) + offset, size)); },
       Hash, Hmac, KeyObjectHandle, RandomBytesJob, PBKDF2Job, HKDFJob, ScryptJob, HashJob, HmacJob, SecretKeyGenJob,
-      Sign, Verify, SignJob, RsaKeyPairGenJob, EcKeyPairGenJob, NidKeyPairGenJob, RSACipherJob, ECDHBitsJob, RSAKeyExportJob: KeyExportJob, ECKeyExportJob: KeyExportJob,
+      Sign, Verify, SignJob, RsaKeyPairGenJob, EcKeyPairGenJob, NamedKeyPairGenJob, RSACipherJob, DHBitsJob,
       publicEncrypt: rsaCall(false), privateDecrypt: rsaCall(true),
       privateEncrypt: () => { throw unsupported("privateEncrypt (RSA PKCS#1 v1.5 signing without a digest)"); },
       publicDecrypt: () => { throw unsupported("publicDecrypt (RSA PKCS#1 v1.5 signing without a digest)"); },
-      statelessDH: (priv, pub) => { const p = dhPlan(priv, pub); return out(p.finish(webcryptoSync(p.calls, "Diffie-Hellman"))); },
       getHashes: () => ["RSA-MD5", "RSA-SHA1", "RSA-SHA224", "RSA-SHA256", "RSA-SHA3-224", "RSA-SHA3-256", "RSA-SHA3-384", "RSA-SHA3-512", "RSA-SHA384", "RSA-SHA512", "RSA-SHA512/224", "RSA-SHA512/256", "md5", "sha1", "sha224", "sha256", "sha3-224", "sha3-256", "sha3-384", "sha3-512", "sha384", "sha512", "sha512-224", "sha512-256", "shake128", "shake256"],
       getCachedAliases: () => ({}),
+      Mac, getMacs: () => ["hmac"], getCachedMacAliases: () => ({}),
+      // The key types EVP_PKEY knows here: those this realm's WebCrypto has (keygen, sign, ECDH).
+      isKeyAlgorithmAvailable: (name) => ["Ed25519", "X25519"].includes(String(name)),
       getCurves: () => Object.keys(CURVES).filter((c) => CURVES[c][1]),
       getCiphers: () => Object.keys(CIPHERS).filter((n) => !n.startsWith("id-")).concat(["id-aes128-GCM", "id-aes192-GCM", "id-aes256-GCM"]).sort(),
       getSSLCiphers: () => [],
-      oneShotDigest: (algorithm, id, cache, input, normalized, encId) => out(digestOf(algorithm, () => new Error("Digest method not supported"))().update(bytes(input)).digest(), normalized),
+      oneShotDigest: (algorithm, id, cache, input, normalized, encId, outputLength, functionName, customization) => {
+        if (functionName?.byteLength || customization?.byteLength) throw unsupported("cSHAKE with a function name or customization");
+        return out(digestOf(algorithm, () => new Error("Digest method not supported"))(outputLength).update(bytes(input)).digest(), normalized);
+      },
+      // KeyObject's and CryptoKey's native base classes: their slots (a KeyObject's type and handle; a CryptoKey's type,
+      // extractable, algorithm, usages mask, handle, secondary handle and seed) are kept here, out of sight. node's lib
+      // caches them in private fields of its subclasses; these are read for the instances it did not construct.
       createNativeKeyObjectClass: (cb) => {
-        class NativeKeyObject { constructor(handle) { this.handle = handle; } }
+        class NativeKeyObject { constructor(handle) { keyObjectHandles.set(this, handle); } }
         return cb(NativeKeyObject);
       },
+      getKeyObjectSlots: (key) => { const h = keyObjectHandles.get(key); return [h.getKeyType(), h]; },
+      isKeyObject: (key) => keyObjectHandles.has(key),
+      createCryptoKeyClass: (cb) => {
+        class NativeCryptoKey {
+          constructor(handle, algorithm, usagesMask, extractable, secondaryHandle, seedData) {
+            cryptoKeySlots.set(this, [handle.getKeyType(), extractable, algorithm, usagesMask, handle, secondaryHandle, seedData]);
+          }
+        }
+        const classes = cb(NativeCryptoKey);
+        InternalCryptoKey = classes[1];
+        return classes;
+      },
+      getCryptoKeySlots: (key) => [...cryptoKeySlots.get(key)],
+      isCryptoKey: (key) => cryptoKeySlots.has(key),
+      // X509Certificate's native class: its methods are not (a certificate's parse is not written).
+      createX509CertificateClass: (cb) => {
+        class NativeX509Certificate { constructor() { throw unsupported("crypto.X509Certificate"); } }
+        for (const m of ["checkCA", "checkEmail", "checkHost", "checkIP", "checkIssued", "checkPrivateKey", "fingerprint", "fingerprint256", "fingerprint512", "getIssuerCert", "infoAccess", "issuer", "keyUsage", "pem", "publicKey", "raw", "serialNumber", "signatureAlgorithm", "signatureAlgorithmOid", "subject", "subjectAltName", "toLegacy", "validFrom", "validFromDate", "validTo", "validToDate", "verify"]) {
+          NativeX509Certificate.prototype[m] = function () { throw unsupported("crypto.X509Certificate"); };
+        }
+        return cb(NativeX509Certificate);
+      },
+      isX509Certificate: () => false,
       secureBuffer: (n) => new Uint8Array(n),
       secureHeapUsed: () => undefined,
       timingSafeEqual: (a, b) => { const x = bytes(a), y = bytes(b); let d = 0; for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i]; return d === 0; },
-      getFipsCrypto: () => 0, setFipsCrypto: () => {}, testFipsCrypto: () => false,
+      getFipsCrypto: () => 0, setFipsCrypto: () => {}, testFipsCrypto: () => false, getFipsCryptoGeneration: () => 0,
       getOpenSSLSecLevelCrypto: () => 1,
     };
   },

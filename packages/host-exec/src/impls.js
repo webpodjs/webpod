@@ -55,6 +55,10 @@ export const impls = {
     };
     return {
     privateSymbols: ctx.privateSymbols,
+    constructSharedArrayBuffer: (n) => new SharedArrayBuffer(n),
+    getSharedArrayBufferGrowable: function () { return this.growable; },
+    // V8's MarkAsHandled: a handler that does nothing does it here (no unhandled rejection for it).
+    markPromiseAsHandled: (p) => { p.then(undefined, () => {}); },
     shouldAbortOnUncaughtToggle: new Uint32Array(1),
     getOwnNonIndexProperties: (obj, filter) => {
       // filter: ONLY_ENUMERABLE = 2 (v8::PropertyFilter), SKIP_SYMBOLS = 16
@@ -167,6 +171,21 @@ export const impls = {
   }),
   options: (ctx, b, ref) => ({
     getCLIOptionsValues: () => ({ ...ref.cli, ...(ctx.host.cli ?? {}) }),
+    // node's own options as flags (node --test passes them on to its children; node_options.cc GetOptionsAsFlags):
+    // booleans that differ from their default, integers always, non-empty strings, each item of a list.
+    getOptionsAsFlags: () => {
+      const values = { ...ref.cli, ...(ctx.host.cli ?? {}) }, T = b.types, flags = [];
+      for (const [name, o] of [...ref.info.options].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))) {
+        if (!name || name.startsWith("[") || o.type === T.kNoOp || o.type === T.kV8Option || !(name in values)) continue;
+        const v = values[name];
+        if (o.type === T.kBoolean) { if (o.defaultIsTrue ? !v : v) flags.push(o.defaultIsTrue ? "--no-" + name.slice(2) : name); }
+        else if (o.type === T.kInteger || o.type === T.kUInteger) flags.push(name + "=" + v);
+        else if (o.type === T.kString) { if (v) flags.push(name + "=" + v); }
+        else if (o.type === T.kStringList) for (const x of v ?? []) flags.push(name + "=" + x);
+        else if (o.type === T.kHostPort && (v?.host || v?.port)) flags.push(name + "=" + [v.host, v.port || ""].filter(Boolean).join(":"));
+      }
+      return flags;
+    },
     getCLIOptionsInfo: () => ({ options: new Map(ref.info.options), aliases: new Map(ref.info.aliases) }),
     getEmbedderOptions: () => ref.embedder,
   }),

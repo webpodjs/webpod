@@ -9,7 +9,7 @@ if (process.version !== "v" + pin.version) {
   process.exit(1);
 }
 const { internalBinding } = require("internal/test/binding");
-const names = "async_context_frame async_wrap blob block_list buffer builtins cares_wrap config constants contextify credentials crypto encoding_binding errors fs fs_dir fs_event_wrap heap_utils http2 http_parser icu inspector internal_only_v8 js_stream messaging mksnapshot module_wrap modules options os performance permission pipe_wrap process_methods process_wrap profiler report serdes signal_wrap spawn_sync stream_pipe stream_wrap string_decoder symbols task_queue tcp_wrap timers tls_wrap trace_events tty_wrap types udp_wrap url util uv v8 wasm_web_api worker zlib".split(" ");
+const names = "async_context_frame async_wrap blob block_list buffer builtins cares_wrap cjs_lexer config constants contextify credentials crypto diagnostics_channel encoding_binding errors fs fs_dir fs_event_wrap heap_utils http2 http_parser icu inspector internal_only_v8 ipc_serdes js_stream locks messaging mksnapshot module_wrap modules options os performance permission pipe_wrap process_methods process_wrap profiler report serdes signal_wrap spawn_sync stream_pipe stream_wrap string_decoder symbols task_queue tcp_wrap timers tls_wrap trace_events tty_wrap types udp_wrap url url_pattern util uv v8 wasm_web_api worker zlib".split(" ");
 const plain = (v, depth = 0) => {
   if (v === null || ["number", "string", "boolean"].includes(typeof v)) return true;
   if (typeof v === "bigint" || typeof v === "function" || typeof v === "symbol" || depth > 4) return false;
@@ -36,6 +36,8 @@ for (const n of names) {
 out.uv.errmap = [...internalBinding("uv").getErrorMap()];
 const o = internalBinding("options");
 out.options.cli = Object.fromEntries([...o.getCLIOptionsValues ? Object.entries(o.getCLIOptionsValues()) : []]);
+// (this script runs with --expose-internals: node's default is without)
+Object.assign(out.options.cli, { "--expose-internals": false, "--no-expose-internals": true });
 try { const info = o.getCLIOptionsInfo(); out.options.info = { options: [...info.options].map(([k, v]) => [k, v]), aliases: [...info.aliases] }; } catch (e) { out.options.infoError = String(e); }
 out.options.embedder = o.getEmbedderOptions?.();
 out.process = { versions: process.versions, release: process.release, features: process.features, config: process.config, arch: process.arch, platform: process.platform };
