@@ -312,11 +312,17 @@ const DETACH_TIMEOUT_MS = 5000;
 
 /**
  * An incoming boot whose engine is ready (`prepared`) and reports no channels for this long (visible time) is started
- * again, once, in a fresh Worker: in Firefox driven over WebDriver BiDi (its Remote Agent attached: Puppeteer,
- * Playwright's moz-firefox) up to one such start in two stops in the engine's runtime start or QEMU's machine init, a
- * Worker's new Worker() blocking there, and a fresh engine started then comes up.
+ * again in a fresh Worker (START_RESTARTS times at most, each fresh one watched from its start): in Firefox driven over
+ * WebDriver BiDi (its Remote Agent attached: Puppeteer, Playwright's moz-firefox) up to one such start in two stops in
+ * the engine's runtime start or QEMU's machine init, a Worker's new Worker() blocking there, and a fresh engine started
+ * then comes up.
  */
 const START_STALL_MS = 8000;
+/**
+ * How many times one boot starts its engine again (START_STALL_MS, COLD_START_STALL_MS). With one, two stuck starts in a
+ * row (about one boot in 16 at one stuck start in four) waited out the boot's timeout and cold booted (a minute more).
+ */
+const START_RESTARTS = 3;
 /**
  * A cold boot's, from the end of its engine's downloads (its runtime starts after them: an engine prepared at once
  * stops before `prepared`, its last step `downloaded`). Longer: the wasm may still be compiling then, and the runtime
@@ -557,7 +563,7 @@ export class PodHost {
     let downloaded = true;
     let booted = false;
     let gotChannels = false;
-    let restarted = false;
+    let restarts = 0;
     let stopStallWatch: (() => void) | null = null;
     const unwatch = () => {
       stopStallWatch?.();
@@ -568,11 +574,11 @@ export class PodHost {
     const watchStart = () => {
       // A cold boot's engine prepared with the ROMs only fetches its guest package after the boot message: the watch
       // stops while it downloads, and starts over once it is in.
-      if (!(options.incoming ? ready : downloaded) || !booted || gotChannels || restarted) return unwatch();
+      if (!(options.incoming ? ready : downloaded) || !booted || gotChannels || restarts >= START_RESTARTS) return unwatch();
       if (stopStallWatch) return;
       const ms = options.startStallMs ?? (options.incoming ? START_STALL_MS : COLD_START_STALL_MS);
       stopStallWatch = visibleTimeout(ms, () => {
-        restarted = true;
+        restarts++;
         stopStallWatch = null;
         options.onLog?.("warn", `the engine reported no channels ${ms / 1000} s after it was ${options.incoming ? "ready" : "downloaded"}${lastStep(timeline)}: starting a fresh one`);
         mark("engine started again");
@@ -581,6 +587,8 @@ export class PodHost {
         worker.onmessage = onMessage;
         worker.onerror = onError;
         worker.postMessage({ type: "boot", ...boot, assets });
+        // (the fresh one watched from now on: it may stop before it is prepared, too)
+        watchStart();
       });
     };
     const channels = new Promise<Extract<EngineMsg, { type: "channels" }>>((resolve, reject) => {
