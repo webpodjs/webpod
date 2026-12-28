@@ -511,6 +511,19 @@ Object.assign(impls, {
       const bytes = cares.convertIpv6StringToBuffer(s);
       return bytes && [...bytes].reverse().flatMap((x) => [(x & 15).toString(16), (x >> 4).toString(16)]).join(".") + ".ip6.arpa";
     };
+    // Node 24's MX, SRV and CAA records have their type too (resolveMx's { exchange, priority, type: "MX" }; a CAA
+    // record's after critical, in resolveAny's as well); the net Worker's are as node 22 has them.
+    const TYPED = { queryMx: "MX", querySrv: "SRV", queryCaa: "CAA" };
+    const typed = (r, type) => {
+      if (type !== "CAA") return { ...r, type };
+      const { critical, type: _, ...rest } = r;
+      return { critical, type, ...rest };
+    };
+    const node24 = (q, result) =>
+      !Array.isArray(result) ? result
+        : TYPED[q] ? result.map((r) => typed(r, TYPED[q]))
+        : q === "queryAny" ? result.map((r) => (r?.type === "CAA" ? typed(r, "CAA") : r))
+        : result;
     const recordQuery = (q) => function (req, name) {
       const reverse = q === "getHostByAddr";
       ctx.loop.ref();
@@ -518,7 +531,7 @@ Object.assign(impls, {
         if (reverse && code === "ENODATA") code = "ENOTFOUND";
         if (code && reason && ctx.host.env?.WEBPOD_NODE_TRACE) ctx.host.write(2, "webpod: " + q + " " + name + ": " + code + ", " + reason + "\n");
         ctx.loop.refs--;
-        ctx.loop.callback(() => (code ? req.oncomplete(code) : req.oncomplete(0, result)));
+        ctx.loop.callback(() => (code ? req.oncomplete(code) : req.oncomplete(0, node24(q, result))));
       };
       if (ctx.host.net?.query) ctx.host.net.query(reverse ? reverseName(name) : name, QTYPES[q], done);
       else ctx.host.defer(() => done({ code: "ENODATA", reason: NO_RESOLVER }));
