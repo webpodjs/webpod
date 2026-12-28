@@ -1,6 +1,7 @@
 // A napi-rs substitute's thread's fs calls (impl-napi.js threadFsProxy): each waits for its own answer.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { constants as fsConstants } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { threadFsProxy } from "../src/impl-napi.js";
 
@@ -44,5 +45,19 @@ test("a thread's fs call takes its own answer, not the late wake-up of the call 
   } finally {
     globalThis.postMessage = realPost;
     await server.terminate();
+  }
+});
+
+// @tybys/wasm-util 0.11's path_open maps WASI's open flags with fs.constants: the proxy's are the process's own (node's,
+// Linux's), a value, not a call to the process.
+test("a thread's fs.constants are node's, without a call", () => {
+  const realPost = globalThis.postMessage;
+  globalThis.postMessage = () => { throw new Error("fs.constants made a call"); };
+  try {
+    const { constants } = threadFsProxy({ Stats: class {}, Dirent: class {} });
+    for (const [k, v] of Object.entries(constants)) assert.equal(v, fsConstants[k], k);
+    for (const k of ["O_WRONLY", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND", "O_DIRECTORY", "O_NONBLOCK", "O_SYNC"]) assert.equal(typeof constants[k], "number", k);
+  } finally {
+    globalThis.postMessage = realPost;
   }
 });
