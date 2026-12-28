@@ -1,7 +1,6 @@
 // A napi-rs substitute's thread's fs calls (impl-napi.js threadFsProxy): each waits for its own answer.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { constants as fsConstants } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { threadFsProxy } from "../src/impl-napi.js";
 
@@ -48,15 +47,15 @@ test("a thread's fs call takes its own answer, not the late wake-up of the call 
   }
 });
 
-// @tybys/wasm-util 0.11's path_open maps WASI's open flags with fs.constants: the proxy's are the process's own (node's,
-// Linux's), a value, not a call to the process.
-test("a thread's fs.constants are node's, without a call", () => {
+// @tybys/wasm-util 0.11's path_open maps WASI's open flags with fs.constants: the proxy's are the process's own (host
+// node's, Linux's values, whatever the machine running this test), a value, not a call to the process.
+const LINUX = { O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0o100, O_EXCL: 0o200, O_TRUNC: 0o1000, O_APPEND: 0o2000, O_NONBLOCK: 0o4000, O_DIRECTORY: 0o200000, O_NOFOLLOW: 0o400000, O_SYNC: 0o4010000, S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFLNK: 0o120000 };
+test("a thread's fs.constants are host node's (Linux's), without a call", () => {
   const realPost = globalThis.postMessage;
   globalThis.postMessage = () => { throw new Error("fs.constants made a call"); };
   try {
     const { constants } = threadFsProxy({ Stats: class {}, Dirent: class {} });
-    for (const [k, v] of Object.entries(constants)) assert.equal(v, fsConstants[k], k);
-    for (const k of ["O_WRONLY", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND", "O_DIRECTORY", "O_NONBLOCK", "O_SYNC"]) assert.equal(typeof constants[k], "number", k);
+    for (const [k, v] of Object.entries(LINUX)) assert.equal(constants[k], v, k);
   } finally {
     globalThis.postMessage = realPost;
   }
