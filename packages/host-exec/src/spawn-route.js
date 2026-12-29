@@ -208,8 +208,10 @@ export function wasiLauncher(text, real, { args, env, cwd }, fs) {
   const can = RUNNER_NEEDS[plan.abi];
   if (plan.error || plan.missing || plan.guest || !can) return null;
   if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
-  // (its package not checked at this boot, or its file changed size since: its runner checks it, first)
-  if (plan.check && plan.check.size !== fs.size?.(plan.file)) return null;
+  // (its package not checked at this boot, or its file changed size since: its runner checks it, first. Its runner's
+  // WASIX child, WEBPOD_WASIX_RUN, comes after that check: taken even where the runner could not write its mark, as
+  // under landlock-run --ro /, whose /tmp is read-only)
+  if (plan.check && plan.check.size !== fs.size?.(plan.file) && env.WEBPOD_WASIX_RUN !== "1") return null;
   const what = marker.command + " (" + plan.pkg.name + "@" + plan.pkg.version + ")";
   // (WEBPOD_WASIX_RUN: wpm's runner's, which asked for this route: not the program's)
   const { WEBPOD_WASIX_RUN: _, ...own } = env;

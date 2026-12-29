@@ -114,6 +114,7 @@ const pod = await bootPod({
 
 - `Pod.boot({ tools })` 与 `bootPod({ tools })` 会在 Pod 启动后注册它们（`pod.tools.register`，即 `wpm install --lazy`）。镜像也可以指定工具（其 build.json 的 `tools`，见“镜像的工具”），`bootPod` 会传入这些工具，除非调用时自己的 `tools` 替换了它们。`wpm install --json <spec>` 会输出这种格式的条目；`npm view @webpodjs/tool-jq dist.integrity` 会输出 integrity。
 - 首次运行会等待下载完成，且不会给出任何提示（jq 的包为 0.5 MB，DuckDB 的为 11 MB：见“包列表”）。没有网络时以 69 退出：`jq: @webpodjs/tool-jq@1.8.2-wp.1 is not downloaded yet, and downloading it failed (it needs the network): ...`。必须离线工作的应用应趁有网络时下载它们：`await pod.tools.install(tools)`。
+- 受沙箱约束的进程（landlock-run 的层，例如 DeepSeek Harness 的 `workspace-write`：见 [host-exec.zh-CN.md](host-exec.zh-CN.md)“landlock-run”）同样可以运行已注册的工具：下载以 pod 的身份进行，不受其层约束，而进程本身仍然不能写 `$HOME/.webpod`。只由项目锁定的包则像该进程的任何写操作一样，在其层下下载。
 - 已注册的命令排在镜像程序之前，除非其条目的 `low` 列出了它（`ToolLock.low`：coreutils 的命令排在镜像程序之后，`wpm install --json coreutils` 输出的条目中就是这样）。
 - 项目连同 integrity 一起锁定的版本，同样会在首次运行时下载。
 - 除此之外不会自动安装任何东西：没有任何包注册过的命令不属于任何工具（shell 报告 `not found`，或者运行镜像自带的程序）。
