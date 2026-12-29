@@ -90,6 +90,13 @@ test("guest: false: no engine; host processes run; what needs the guest fails at
     ]);
     assert.equal(typeof needs[2].pid, "number");
     assert.equal(needs.length, 3);
+    // A host process's guest child (a tool package's fallback rerun, git submodule's): 127, and told to needsguest
+    // listeners too (an on-demand pod's app boots the guest then)
+    const child = JSON.parse((await pod.exec("node", js(["guestChild", "git submodule's guest fallback", "git", "submodule"]))).stdout);
+    assert.equal(child.code, 127);
+    assert.match(child.said, /^webpod: git: .*git needs the guest/);
+    assert.deepEqual(needs.slice(3), [{ pid: needs[3]?.pid, argv: ["git", "submodule"], reason: "git submodule's guest fallback" }]);
+    assert.equal(typeof needs[3].pid, "number");
     // The file system outside the mounts.
     await assert.rejects(pod.fs.readFile("/etc/hosts"), (e) => e.code === "ENOENT" && /only \/workspace/.test(e.message));
     await assert.rejects(pod.fs.writeFile("/opt/x", "x"), (e) => e.code === "EROFS");
