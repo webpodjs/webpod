@@ -1321,23 +1321,24 @@ async function boot(m) {
   // ---- a tool package the pod registered, installed for a confined process (src/tools/run.cjs: the launcher of a
   // package not downloaded yet, or one to download again). The tools stand in for the image's programs, which a
   // sandbox only reads: their download is the pod's, not a write of the process's, so it is not under its layers.
-  // This Worker only asks (spawnSync's installTool): the controller starts, on the pod's account, a process of its own
-  // that runs podInstall below with the layers its table has for this one, whatever else the request says. Without
+  // This Worker only asks (spawnSync's installTool: the package, and the home the launcher has): the controller starts,
+  // on the pod's account, a process of its own that runs podInstall below with the pod's wpm and tool home and the
+  // layers its table has for this one, whatever else the request says (a home that is not the pod's: NOT_POD). Without
   // layers: null (the launcher installs it itself, as before), and null where podInstall would not (NOT_POD).
   // -> { status, stderr } | null
-  const POD_ENV = /^(?:HOME|npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY|WPM_STORE)$/;
-  host.installTool = (wpmDir, home, key) => {
+  const POD_ENV = /^(?:npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY)$/;
+  host.installTool = (home, key) => {
     if (!host.vfs.landlock?.layers?.length || typeof key !== "string") return null;
     const env = { ...Object.fromEntries(Object.entries(host.env).filter(([k]) => POD_ENV.test(k))), PATH: host.env.PATH ?? "/usr/local/bin:/usr/bin:/bin" };
     const effects = host.effects;
-    const r = host.spawnSync({ file: host.execPath, args: [host.execPath], env, cwd: "/", stdio: ["ignore", "ignore", "pipe"], installTool: { wpm: absDir(String(wpmDir)), home: absDir(String(home)), key } });
+    const r = host.spawnSync({ file: host.execPath, args: [host.execPath], env, cwd: "/", stdio: ["ignore", "ignore", "pipe"], installTool: { home: absDir(String(home)), key } });
     host.effects = effects;
     host.trace("install-tool", key + " " + (r.status ?? r.error));
     if (r.status === NOT_POD) return null;
     return { status: r.status ?? null, stderr: r.output?.[2] ? td.decode(r.output[2]) : r.error ? String(r.error) : "" };
   };
-  // The controller's process for an installTool (argv: the requester's layers as JSON, wpm's directory, its home, the
-  // package): wpm install or repair of a package of home's state.json where those layers cannot change it, by wpm's
+  // The controller's process for an installTool (argv: the requester's layers as JSON, the pod's wpm's directory, its
+  // tool home, the package): wpm install or repair of a package of home's state.json where those layers cannot change it, by wpm's
   // own files where they cannot change them either, its integrity the state's; else NOT_POD. Its exit code. (Anyone
   // may call it: a confined caller's wpm is its child, under its layers.)
   host.podInstall = (argv) => {
@@ -1406,7 +1407,7 @@ async function boot(m) {
       syncfs: (p) => host.vfs.syncfs(absDir(String(p))),
       // A tool package the pod registered, downloaded (or again) for this process on the pod's account when the process
       // is confined (wpm's runner, src/tools/run.cjs): { status, stderr }, or null (not that: the runner installs it).
-      installTool: (wpmDir, home, key) => host.installTool(wpmDir, home, key),
+      installTool: (home, key) => host.installTool(home, key),
       podInstall: (argv) => host.podInstall(argv),
       // FIFOs (fifo.js) for the host shell, whose jobs run in this process: mkfifo(3), an open whose wait for the other
       // end does not hold the thread (a promise of the fd), and promises of an end readable or writable (null: now).

@@ -462,7 +462,12 @@ test('lazy install under landlock-run: a confined command\'s first run downloads
   // host node process
   const L = '/workspace/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run';
   await pod.sh(`mkdir -p ${L.slice(0, L.lastIndexOf('/'))} && { printf '\\177ELF\\2\\1\\1'; head -c 57 /dev/zero; } > ${L} && chmod 755 ${L}`);
-  const confined = (argv: string[]) => pod.sh(`node -e 'const r = require("child_process").spawnSync(process.argv[1], ["--ro", "/", "--rw", "/workspace", "--rw", "/dev/null", "--", ...process.argv.slice(2)], { encoding: "utf8" }); console.log(r.status, JSON.stringify(r.stdout))' ${L} ${argv.map((a) => "'" + a + "'").join(' ')}`);
+  const confined = (argv: string[], grants = '--rw /workspace') => pod.sh(`node -e 'const r = require("child_process").spawnSync(process.argv[1], ["--ro", "/", ...process.argv[2].split(" "), "--rw", "/dev/null", "--", ...process.argv.slice(3)], { encoding: "utf8" }); console.log(r.status, JSON.stringify(r.stdout))' ${L} '${grants}' ${argv.map((a) => "'" + a + "'").join(' ')}`);
+  // A home of the process's own (read-only to it now, a copy of the pod's state it wrote before) is not taken: only
+  // the pod's tool home is.
+  await pod.sh('mkdir -p /workspace/fh && cp $HOME/.webpod/state.json /workspace/fh/');
+  const key = lock.name + '@' + lock.version;
+  const other = await confined(['node', '-e', `console.log(globalThis[Symbol.for("webpod.host")].installTool("/workspace/fh", "${key}"), require("fs").existsSync("/workspace/fh/pkgs"))`], '--ro /workspace');
   const first = await confined(['jq', '-n', '1']);
   const after = await pod.sh('wpm list');
   // (and a child of its that it would have the pod's: a spawn's pod is none of the process's to give)
@@ -472,7 +477,8 @@ if (process.argv[2]) console.log(write());
 else { Object.prototype.pod = true; console.log(write(), require('child_process').spawnSync(process.execPath, [__filename, 'child'], { encoding: 'utf8' }).stdout.trim()); }
 EOF`);
   const home = await confined(['node', '/workspace/w.js']);
-  console.log(JSON.stringify({ first, after, home }));
+  console.log(JSON.stringify({ other, first, after, home }));
+  expect(other).toEqual({ code: 0, out: '0 "null false\\n"\n' });
   expect(first).toEqual({ code: 0, out: '0 "1\\n"\n' });
   expect(after.out).not.toContain('not downloaded yet');
   expect(home).toEqual({ code: 0, out: '0 "EACCES EACCES\\n"\n' });

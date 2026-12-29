@@ -297,10 +297,10 @@ export interface ChildSpec {
   landlockInherited?: LandlockLayer[];
   /**
    * A spawnSync that asks for a tool package's download on the pod's account (host-exec's worker.js installTool: a
-   * confined launcher's package): the controller runs its own process for it instead of argv (POD_INSTALL), with the
-   * layers its table has for the parent, which decides.
+   * confined launcher's package, and the home it has): the controller runs its own process for it instead of argv
+   * (POD_INSTALL), with the pod's wpm and tool home and the layers its table has for the parent, which decides.
    */
-  installTool?: { wpm: string; home: string; key: string };
+  installTool?: { home: string; key: string };
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */

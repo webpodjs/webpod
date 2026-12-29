@@ -16,6 +16,7 @@ import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 import { VERSION } from "../version.js";
+import { WPM } from "../tools.js";
 import { NO_GUEST, NO_GUEST_YET } from "../host/backend.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
@@ -422,8 +423,8 @@ const POD = Symbol("pod");
 type PodSpec = { [POD]?: true };
 /** Its program: host-exec's podInstall (worker.js), with its argv. */
 const POD_INSTALL = 'process.exitCode = globalThis[Symbol.for("webpod.host")].podInstall(process.argv.slice(1))';
-/** Of the requester's environment, what an installTool's process has: its home's and the network's. */
-const POD_ENV = /^(?:HOME|npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY|WPM_STORE)$/;
+/** Of the requester's environment, what an installTool's process has: the network's. */
+const POD_ENV = /^(?:npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY)$/;
 
 /** A thread's start of a confined process (its Entry's landlock): the same layers, no line of the launcher's. */
 function landlockOf(e: { landlock?: LandlockLayer[] } | undefined): { landlock?: LandlockLayer[] } {
@@ -3265,16 +3266,19 @@ export class HostExecController implements HostExecSide {
 
   /**
    * spawnSync's installTool (host-exec's worker.js): a process of the pod's own, which no layers confine, that runs
-   * host-exec's podInstall with the parent's layers as this table has them. What it installs is a package the pod
-   * registered where those layers cannot change it (podInstall checks): the request's argv, environment and layers are
-   * not taken, only the paths and the package's name, and of the environment the home's and the network's.
+   * host-exec's podInstall with the pod's wpm (the tree's, WPM), its tool home (where pod.tools.register registers:
+   * $WPM_HOME, else $HOME/.webpod of the pod's environment) and the parent's layers as this table has them. What it
+   * installs is a package of that home's state.json where those layers cannot change it nor wpm's files (podInstall
+   * checks). Of the request only the package's name is taken, its home only when it is that one (else no layers go,
+   * and podInstall does nothing), of its environment the network's.
    */
   #installTool(m: Extract<WorkerToPage, { type: "spawnSync" }>): Extract<WorkerToPage, { type: "spawnSync" }> & PodSpec {
     const t = m.installTool!;
-    const layers = this.#table.get(m.ppid)?.landlock ?? m.landlockInherited ?? [];
+    const home = (this.#o.env?.WPM_HOME ?? (this.#o.env?.HOME ?? DEFAULT_ENV.HOME) + "/.webpod").replace(/(.)\/+$/, "$1");
+    const layers = t.home === home ? (this.#table.get(m.ppid)?.landlock ?? m.landlockInherited ?? []) : [];
     const env: Record<string, string> = { PATH: "/usr/local/bin:/usr/bin:/bin" };
     for (const [k, v] of Object.entries(m.env ?? {})) if (POD_ENV.test(k) && typeof v === "string") env[k] = v;
-    const argv = [this.#execPath, "-e", POD_INSTALL, JSON.stringify(layers), String(t.wpm), String(t.home), String(t.key)];
+    const argv = [this.#execPath, "-e", POD_INSTALL, JSON.stringify(layers), WPM.slice(0, -"/bin/wpm.cjs".length), home, String(t.key)];
     return { type: "spawnSync", pid: m.pid, ppid: m.ppid, runner: "node", file: this.#execPath, argv, guestArgv: argv, env, cwd: "/", stdio: ["ignore", "ignore", "pipe"], ...(m.timeout ? { timeout: m.timeout } : {}), [POD]: true };
   }
 

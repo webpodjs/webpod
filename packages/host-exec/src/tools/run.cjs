@@ -20,7 +20,7 @@ const WPM = path.join(__dirname, "..", "bin", "wpm.cjs");
 // downloading), else as this process's child. -> { status, stderr }
 function wpmRun(home, key, argv) {
   const host = globalThis[Symbol.for("webpod.host")];
-  const pod = typeof host?.installTool === "function" ? host.installTool(path.dirname(__dirname), home, key) : null;
+  const pod = typeof host?.installTool === "function" ? host.installTool(home, key) : null;
   if (pod) return pod;
   const r = require("child_process").spawnSync(process.execPath, [WPM, ...argv], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
   return { status: r.status, stderr: String(r.stderr ?? "") };
