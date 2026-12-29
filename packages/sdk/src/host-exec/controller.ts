@@ -16,6 +16,7 @@ import { type RouteContext, type ToolIndex, hostShellRoute, routeTopLevel } from
 import { readMarker, resolveTool } from "./tool-resolve.js";
 import { NOT_LEARNED, ShimBridge, treeRoots } from "./shim.js";
 import { VERSION } from "../version.js";
+import { WPM } from "../tools.js";
 import { NO_GUEST, NO_GUEST_YET } from "../host/backend.js";
 
 // A relayed port message whose end is on its way to a thread waits this long for its claim there (#relay); a thread that
@@ -271,9 +272,10 @@ export interface DeferredHostTree {
   /** Its parts: consecutive ranges of the tree from 0 to size, each cut at entries. */
   parts: { offset: number; size: number }[];
   /**
-   * A part's bytes (the tree's, from its offset): asked for when a process waits for it or to fill the tree, and
-   * again when a process reads a file of a part whose load failed (a second after it failed at the soonest). Its
-   * entries' headers and links' targets must be the ones entries says; a load that takes longer than a minute fails.
+   * A part's bytes (the tree's, from its offset): asked for when a process waits for it or to fill the tree, again
+   * after 1, 2 and 4 s when a load fails, and again when a process reads a file of a part whose loads failed (a second
+   * after at the soonest). Its entries' headers and links' targets must be the ones entries says; a load that takes
+   * longer than a minute fails.
    */
   load(part: number): Promise<ArrayBuffer | Uint8Array>;
 }
@@ -299,7 +301,7 @@ export interface PodHostExec {
    * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there). Several
    * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change. A
    * DeferredHostTree: added at once, its entries, and its data as its parts come (AddTreeOptions.fill); a process
-   * that reads a file whose part is not in yet waits for it (EIO if its load failed, and that read asks for it again).
+   * that reads a file whose part is not in yet waits for it (EIO if its loads failed, and that read asks for it again).
    * The guest gets it once all its parts are in.
    */
   addTree(tree: HostTree | HostTree[] | DeferredHostTree, options?: AddTreeOptions): Promise<void>;
@@ -416,6 +418,16 @@ const LANDLOCK_RO = 13, LANDLOCK_ALL = 65535, LANDLOCK_FILE = 49159;
 export function agentLandlock(layers: LandlockLayerMsg[] | undefined): LandlockLayer[] {
   return (layers ?? []).map((l) => ({ rules: l.rules.map((x) => ({ ...x, rights: (x.rw ? LANDLOCK_ALL : LANDLOCK_RO) & (x.dir ? LANDLOCK_ALL : LANDLOCK_FILE) })), launcher: "" }));
 }
+
+/** The controller's own process for an installTool (#installTool): no layers. A symbol, which no Worker's message has. */
+const POD = Symbol("pod");
+type PodSpec = { [POD]?: true };
+/** Its program: host-exec's podInstall (worker.js), with its argv. */
+const POD_INSTALL = 'process.exitCode = globalThis[Symbol.for("webpod.host")].podInstall(process.argv.slice(1))';
+/** wpm's home in an environment (its WPM_HOME, else $HOME/.webpod), as pod.tools.register's wpm has it. */
+const toolsHomeOf = (env: Record<string, string | undefined>) => (env.WPM_HOME || (env.HOME || "/root") + "/.webpod").replace(/(.)\/+$/, "$1");
+/** Of the requester's environment, what an installTool's process has: the network's. */
+const POD_ENV = /^(?:npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY)$/;
 
 /** A thread's start of a confined process (its Entry's landlock): the same layers, no line of the launcher's. */
 function landlockOf(e: { landlock?: LandlockLayer[] } | undefined): { landlock?: LandlockLayer[] } {
@@ -602,6 +614,11 @@ interface Entry {
   pgroup?: number;
   /** A confined process's layers of landlock-run's rules (its parent's and its spawn's), which its children inherit. */
   landlock?: LandlockLayer[];
+  /**
+   * The tool home of an app's spawn (toolsHomeOf its environment), which its children inherit: where an installTool of
+   * theirs installs (#installTool). None (a guest's process, through the shim): the pod's.
+   */
+  toolsHome?: string;
   /**
    * Its stop and continuation (SIGSTOP's, SIGTSTP's, SIGCONT's: docs/design/host-terminal.md, 3.5): a node child's, which
    * waits on its stop word. None: it does not stop (a guest child, a wasm one, a terminal's own process).
@@ -2194,19 +2211,42 @@ export class HostExecController implements HostExecSide {
       Atomics.store(d.state, i, state);
       Atomics.notify(d.state, i);
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`no answer in ${DEFERRED_LOAD_TIMEOUT_MS / 1000} s`)), DEFERRED_LOAD_TIMEOUT_MS);
-    });
-    void Promise.race([(async () => d.load(i))(), late])
-      .then((bytes) => {
-        if (this.#disposed) return;
+    const into = new Uint8Array(d.buf, part.offset, part.size);
+    // One load of the part: its bytes, checked.
+    const once = async (): Promise<Uint8Array> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer in ${DEFERRED_LOAD_TIMEOUT_MS / 1000} s`)), DEFERRED_LOAD_TIMEOUT_MS);
+      });
+      try {
+        const bytes = await Promise.race([(async () => d.load(i))(), late]);
         const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
         if (u8.byteLength !== part.size) throw new Error(`${u8.byteLength} bytes, not ${part.size}`);
         // (its entries' headers and links' targets are in the buffer already, and Workers have read them)
-        const into = new Uint8Array(d.buf, part.offset, part.size);
         const bad = fixedMismatch(d.fixed, part.offset, part.size, into, u8);
         if (bad !== null) throw new Error(`its bytes at ${bad} are not the tree's entries' (a part of another tree?)`);
+        return u8;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    // A load that fails (a file of a deployment not at the CDN's edge yet, a dropped connection) is tried again after
+    // 1, 2 and 4 s, its readers waiting, before the part fails.
+    void (async () => {
+      for (let t = 0; ; t++) {
+        try {
+          return await once();
+        } catch (e) {
+          if (this.#disposed || t >= DEFERRED_LOAD_BACKOFF_MS.length) throw e;
+          const ms = DEFERRED_LOAD_BACKOFF_MS[t]!;
+          this.#log("info", `host-exec: a deferred tree's part ${i} could not be loaded (${(e as Error)?.message ?? String(e)}): tried again in ${ms / 1000} s`);
+          await new Promise((r) => setTimeout(r, ms));
+          if (this.#disposed) throw e;
+        }
+      }
+    })()
+      .then((u8) => {
+        if (this.#disposed) return;
         into.set(u8);
         d.failedAt.delete(i);
         settle(PART_IN);
@@ -2218,7 +2258,6 @@ export class HostExecController implements HostExecSide {
         settle(PART_FAILED);
       })
       .finally(() => {
-        clearTimeout(timer);
         d.loading.delete(i);
         if (this.#disposed) return;
         if (!d.complete && d.parts.every((_, k) => Atomics.load(d.state, k) === PART_IN)) {
@@ -3180,7 +3219,8 @@ export class HostExecController implements HostExecSide {
       return true;
     };
     const layers = this.#layersOf(spec);
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(layers.length ? { landlock: layers } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.pgroup !== undefined ? { pgroup: spec.pgroup } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
+    const toolsHome = this.#table.get(spec.ppid)?.toolsHome;
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, signal, owner: parent, ...(layers.length ? { landlock: layers } : {}), ...(toolsHome ? { toolsHome } : {}), ...(spec.detached ? { detached: true } : {}), ...(spec.pgroup !== undefined ? { pgroup: spec.pgroup } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child stops on its stop word until it is continued: a node one's Worker waits on it at its next turn and in its
     // waits for stdin, a wasm one's at its next call and in its waits (a WASIX program's threads too).
     const stopWord = new Int32Array(new SharedArrayBuffer(4));
@@ -3249,12 +3289,36 @@ export class HostExecController implements HostExecSide {
    */
   #layersOf(spec: ChildSpec): LandlockLayer[] {
     // (a parent the table has not got, or not yet: the layers its Worker says it has, not none)
+    // (the controller's own process for an installTool: none)
+    if ((spec as PodSpec)[POD]) return [];
     const parent = this.#table.get(spec.ppid)?.landlock ?? spec.landlockInherited ?? [];
     return [...parent, ...(spec.landlock ?? [])];
   }
 
+  /**
+   * spawnSync's installTool (host-exec's worker.js): a process of the pod's own, which no layers confine, that runs
+   * host-exec's podInstall with the pod's wpm (the tree's, WPM), its tool home (where pod.tools.register registers:
+   * $WPM_HOME, else $HOME/.webpod, of the environment the app's spawn of the process tree had, else the pod's) and the
+   * parent's layers as this table has them. What it
+   * installs is a package of that home's state.json where those layers cannot change it nor wpm's files (podInstall
+   * checks). Of the request only the package's name is taken, its home only when it is that one (else no layers go,
+   * and podInstall does nothing), of its environment the network's.
+   */
+  #installTool(m: Extract<WorkerToPage, { type: "spawnSync" }>): Extract<WorkerToPage, { type: "spawnSync" }> & PodSpec {
+    const t = m.installTool!;
+    const home = this.#table.get(m.ppid)?.toolsHome ?? toolsHomeOf({ ...DEFAULT_ENV, ...this.#o.env });
+    const layers = t.home === home ? (this.#table.get(m.ppid)?.landlock ?? m.landlockInherited ?? []) : [];
+    const env: Record<string, string> = { PATH: "/usr/local/bin:/usr/bin:/bin" };
+    for (const [k, v] of Object.entries(m.env ?? {})) if (POD_ENV.test(k) && typeof v === "string") env[k] = v;
+    const argv = [this.#execPath, "-e", POD_INSTALL, JSON.stringify(layers), WPM.slice(0, -"/bin/wpm.cjs".length), home, String(t.key)];
+    return { type: "spawnSync", pid: m.pid, ppid: m.ppid, runner: "node", file: this.#execPath, argv, guestArgv: argv, env, cwd: "/", stdio: ["ignore", "ignore", "pipe"], ...(m.timeout ? { timeout: m.timeout } : {}), [POD]: true };
+  }
+
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
   #guestChild(spec: ChildSpec, port: MessagePort): void {
+    // (one a pod without a guest cannot start: told to needsguest listeners, as a start of the page's it cannot do; an
+    // on-demand pod's app attaches one, for the next run)
+    const needsGuest = () => this._noGuest() && this.#listeners.emit("needsguest", { pid: spec.pid, argv: spec.argv, reason: spec.reason ?? "not a host program" });
     let p: BackendProcess;
     try {
       // A confined process's child: under each layer's rules (the guest kernel's Landlock), which an agent with
@@ -3279,6 +3343,7 @@ export class HostExecController implements HostExecSide {
         p = host;
       } else p = this.#backend.spawn(req);
     } catch (e) {
+      needsGuest();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
       port.postMessage({ type: "exit", code: 127, signal: null });
       port.close();
@@ -3351,6 +3416,7 @@ export class HostExecController implements HostExecSide {
           // The agent restarted: the session that ran it killed it.
           if (e instanceof WebPodError && e.code === "AGENT_RESTARTED") return void port.postMessage({ type: "exit", code: null, signal: "SIGKILL" });
           // It never started: its output may never end.
+          needsGuest();
           port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
           port.postMessage({ type: "exit", code: 127, signal: null });
         },
@@ -3456,6 +3522,7 @@ export class HostExecController implements HostExecSide {
 
   /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
   #spawnSync(m: Extract<WorkerToPage, { type: "spawnSync" }>, parent: HostWorker): void {
+    if (m.installTool) m = this.#installTool(m);
     let ch = new MessageChannel();
     let runner = m.runner;
     const max = m.maxBuffer ?? 1024 * 1024;
@@ -3892,6 +3959,7 @@ const PART_NOT_IN = 0, PART_IN = 1, PART_FAILED = 2;
 const DEFERRED_LOADS = 2;
 /** A deferred tree's part's load that takes longer fails; one that failed is tried again this long after at the soonest. */
 const DEFERRED_LOAD_TIMEOUT_MS = 60_000, DEFERRED_RETRY_MS = 1000;
+const DEFERRED_LOAD_BACKOFF_MS = [1000, 2000, 4000];
 
 interface Deferred {
   id: number;
@@ -4221,8 +4289,9 @@ class HostProcess implements BackendProcess {
       };
     }
     // (another process's signal: to its handler, as kill() gives it; SIGPIPE does nothing to it: node ignores it)
-    c._register({ pid: this.#pidValue, ppid: this.#ppid ?? 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}) });
-    void this.#start({ ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env, ...(req.ipc ? IPC_ENV : {}) }, cwd);
+    const env = { ...DEFAULT_ENV, ...o.env, ...(req.pty ? { TERM: "xterm-256color" } : {}), ...req.env, ...(req.ipc ? IPC_ENV : {}) };
+    c._register({ pid: this.#pidValue, ppid: this.#ppid ?? 0, kill: (sig) => void this.kill(sig), signal: (signum) => this.#signal(signum) || signum === SIGPIPE, ...(req.pty ? { pgid: this.#pidValue } : {}), toolsHome: toolsHomeOf(env) });
+    void this.#start(env, cwd);
   }
 
   async #start(env: Record<string, string>, cwd: string): Promise<void> {

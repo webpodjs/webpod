@@ -1815,8 +1815,8 @@ test("a deferred tree (addTree): its entries at once, its parts as they load (ba
   await until(() => added.length === 1);
   assert.deepEqual(added[0][1], ["/srv"]);
   assert.deepEqual(new Uint8Array(added[0][0]), d1.full);
-  // "background" (the default): every part once it is added, one a process waits for first; a part that fails: EIO for
-  // its files' reads (state 2), logged, and the tree not the guest's; a read of it a second later loads it again.
+  // "background" (the default): every part once it is added, one a process waits for first; a load that fails: tried
+  // again a second later (logged), its files' reads waiting for it.
   const gates = [];
   const order = [];
   let failed = false;
@@ -1828,20 +1828,31 @@ test("a deferred tree (addTree): its entries at once, its parts as they load (ba
   await until(() => order.length === 3);
   assert.deepEqual(order, [0, 1, 2]);
   for (const [, go] of gates.splice(0)) go();
-  assert.deepEqual(await waiting, { state: 2, bytes: ["/srv/c.js".length, 0, 0, 0] });
-  assert.ok(logs.some((l) => /^warn host-exec: a deferred tree's part 2 could not be loaded \(HTTP 500\)/.test(l)), logs.join("\n"));
   assert.deepEqual((await read(0)).state, 1);
-  await new Promise((r) => setTimeout(r, 50));
+  await until(() => logs.some((l) => /^info host-exec: a deferred tree's part 2 could not be loaded \(HTTP 500\): tried again in 1 s$/.test(l)));
   assert.equal(added.length, 1);
-  // (at once: still failed, not loaded again)
-  assert.deepEqual((await read(2)).state, 2);
-  assert.deepEqual(order, [0, 1, 2]);
-  await new Promise((r) => setTimeout(r, 1000));
-  assert.deepEqual((await read(2)).state, 2);
   await until(() => order.length === 4);
+  assert.deepEqual(order, [0, 1, 2, 2]);
   gates.splice(0)[0][1]();
+  assert.deepEqual(await waiting, { state: 1, bytes: [...d2.full.subarray(d2.parts[2].offset, d2.parts[2].offset + 4)] });
   await until(() => added.length === 2);
-  assert.deepEqual(await read(2), { state: 1, bytes: [...d2.full.subarray(d2.parts[2].offset, d2.parts[2].offset + 4)] });
+  assert.ok(!logs.some((l) => /^warn host-exec: a deferred tree's part 2/.test(l)), logs.join("\n"));
+  // A part whose loads all fail (tried again after 1, 2 and 4 s): EIO for its files' reads (state 2), logged, and the
+  // tree not the guest's; a read of it a second later loads it again.
+  const tries = [];
+  const d4 = deferred(files, [1, 2], async (i, b) => (i === 1 ? (tries.push(i), Promise.reject(new Error("HTTP 404"))) : b));
+  await pod.hostExec.addTree(d4.tree, { roots: ["/srv"], fill: "demand" });
+  assert.deepEqual(await read(1), { state: 2, bytes: [...d4.full.subarray(d4.parts[1].offset, d4.parts[1].offset + 4)] });
+  assert.equal(tries.length, 4);
+  assert.deepEqual(logs.filter((l) => /^info host-exec: a deferred tree's part 1 could not be loaded \(HTTP 404\)/.test(l)).map((l) => l.split(" ").at(-2)), ["1", "2", "4"]);
+  assert.ok(logs.some((l) => /^warn host-exec: a deferred tree's part 1 could not be loaded \(HTTP 404\)/.test(l)), logs.join("\n"));
+  // (at once: still failed, not loaded again)
+  assert.deepEqual((await read(1)).state, 2);
+  assert.equal(tries.length, 4);
+  await new Promise((r) => setTimeout(r, 1000));
+  const again = read(1).catch((e) => e);
+  await until(() => tries.length === 5);
+  assert.equal(added.length, 2);
   // A part whose bytes are not the tree's where its entries' headers are: failed, its buffer as it was.
   const d3 = deferred(files, [1, 2], async (i, b) => (i === 1 && (b[0] ^= 1), b));
   await pod.hostExec.addTree(d3.tree, { roots: ["/srv"], fill: "demand" });

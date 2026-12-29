@@ -211,6 +211,16 @@ async function run(m) {
       parentPort.postMessage({ type: "reap", pid });
       out(1, JSON.stringify({ acks, stdinAcked, early, total: got, code: st.code }) + "\n");
     }
+    else if (op === "guestChild") {
+      // A guest child (a tool's fallback rerun: x[0] its reason, the rest its argv): its exit and what it said
+      const [reason, ...argv] = x, ch = new MessageChannel(), pid = Atomics.add(pids, 0, 1);
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "guest", file: argv[0], argv, env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: null, outAcks: true, reason, port: ch.port2 }, [ch.port2]);
+      let said = "";
+      const st = await new Promise((resolve) => ch.port1.on("message", (r) => { if (r.type === "out") said += td.decode(r.data); else if (r.type === "exit") resolve(r); }));
+      ch.port1.close();
+      parentPort.postMessage({ type: "reap", pid });
+      out(1, JSON.stringify({ code: st.code, said }) + "\n");
+    }
     //: whether it has a stdin (none: a guest's < /dev/null)
     else if (op === "stdin") out(1, JSON.stringify({ stdin: m.stdin !== null }) + "\n");
     // A wasi child's: its start's module, and what its boot had.
