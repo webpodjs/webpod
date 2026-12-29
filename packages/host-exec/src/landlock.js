@@ -62,6 +62,20 @@ export function rightsAt(layer, p) {
   return r;
 }
 const allowed = (layers, p, need) => layers.every((l) => (rightsAt(l, p) & need) === need);
+// The rights that change what is at a path: its bytes, or its entry or a directory's above it (made, removed, renamed).
+const CHANGES = [A.WRITE_FILE, A.TRUNCATE, A.MAKE_REG, A.REMOVE_FILE, A.MAKE_DIR, A.REMOVE_DIR, A.MAKE_SYM, A.REFER];
+
+/**
+ * Whether a process under layers could change the file at the resolved path p: write it, or make, remove or rename
+ * an entry on its way (its directory's, or one above). False without layers is not meant: call it for a confined one.
+ */
+export function changeable(layers, p) {
+  if (CHANGES.some((r) => allowed(layers, p, r))) return true;
+  for (let d = dirname(p); ; d = dirname(d)) {
+    if (CHANGES.some((r) => r !== A.WRITE_FILE && r !== A.TRUNCATE && allowed(layers, d, r))) return true;
+    if (d === "/") return false;
+  }
+}
 
 const S_IFMT = 0o170000, S_IFDIR = 0o40000, S_IFCHR = 0o20000, S_IFBLK = 0o60000, S_IFIFO = 0o10000, S_IFLNK = 0o120000, S_IFSOCK = 0o140000;
 const makeRight = (mode) => {

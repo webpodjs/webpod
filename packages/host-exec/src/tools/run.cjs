@@ -15,6 +15,16 @@ const fsView = {
 };
 const die = (code, message) => { process.stderr.write(message + "\n"); process.exit(code); };
 const WPM = path.join(__dirname, "..", "bin", "wpm.cjs");
+// wpm install or repair of a package: on the pod's account where host-exec does it (a confined process's launcher,
+// worker.js installTool: a package the pod registered, which the process's Landlock layers do not keep it from
+// downloading), else as this process's child. -> { status, stderr }
+function wpmRun(home, key, argv) {
+  const host = globalThis[Symbol.for("webpod.host")];
+  const pod = typeof host?.installTool === "function" ? host.installTool(path.dirname(__dirname), home, key) : null;
+  if (pod) return pod;
+  const r = require("child_process").spawnSync(process.execPath, [WPM, ...argv], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
+  return { status: r.status, stderr: String(r.stderr ?? "") };
+}
 
 // What runs is as wpm installed it: a package's record (RECORD, written at its install) has each file's size and sha512.
 // The program's file's size is checked at every run against this boot's check of the package (its mark: resolve.js
@@ -40,7 +50,7 @@ function checkFiles(plan, command, home) {
   const bad = damaged(dir, rec);
   if (bad) {
     process.stderr.write("wpm: " + key + ": " + bad + " is not as installed: downloading the package again\n");
-    const r = require("child_process").spawnSync(process.execPath, [WPM, "repair", "--quiet", key], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
+    const r = wpmRun(home, key, ["repair", "--quiet", key]);
     if (r.status === 0) rec = record(dir);
     const why = r.status !== 0 ? String(r.stderr ?? "").trim().replace(/^wpm: /, "") || "exit " + r.status : damaged(dir, rec) ? "its files are not as recorded either" : null;
     if (why) die(69, command + ": " + key + "'s " + bad + " is not as installed, and downloading the package again failed: " + why);
@@ -85,8 +95,8 @@ function installMissing(plan, command, home) {
     integrity ??= p?.lazy ?? (stored ? p.integrity : undefined);
   } catch {}
   if (!integrity) die(127, plan.error.message);
-  const argv = stored ? [WPM, "repair", "--quiet", key] : [WPM, "install", "--quiet", "--integrity", integrity, key];
-  const r = require("child_process").spawnSync(process.execPath, argv, { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, WPM_HOME: home } });
+  const argv = stored ? ["repair", "--quiet", key] : ["install", "--quiet", "--integrity", integrity, key];
+  const r = wpmRun(home, key, argv);
   if (r.status !== 0) die(69, command + ": " + plan.missing.name + "@" + plan.missing.version + " is not downloaded yet, and downloading it failed (it needs the network): " + (String(r.stderr ?? "").trim().replace(/^wpm: /, "") || "exit " + r.status));
 }
 

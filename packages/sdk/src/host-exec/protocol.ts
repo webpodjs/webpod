@@ -295,6 +295,11 @@ export interface ChildSpec {
   landlock?: LandlockLayer[];
   /** A confined parent's own layers, as its Worker has them: the controller's when it has none in its table. */
   landlockInherited?: LandlockLayer[];
+  /**
+   * The pod's own process, which its parent's layers do not confine (host-exec's worker.js: a tool package's download
+   * for a confined launcher, a wasm substitute's fetch).
+   */
+  pod?: true;
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */

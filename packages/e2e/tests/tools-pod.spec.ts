@@ -449,6 +449,32 @@ test('lazy install: pod.tools.register writes launchers, the first run downloads
   expect(offline.out).toMatch(new RegExp('jq: ' + lock.name.replace('/', '\\/') + '@' + lock.version.replace(/\./g, '\\.') + ' is not downloaded yet, and downloading it failed \\(it needs the network\\)[^\\n]*\\nexit=69\\n$'));
 });
 
+test('lazy install under landlock-run: a confined command\'s first run downloads its package on the pod\'s account; the command still cannot write the home', async ({ page }) => {
+  skipUnless('jq');
+  test.setTimeout(300_000);
+  const file = pkgOf('jq')!, meta = npm ? await npmMeta(file) : null, bytes = npm ? null : readFileSync(join(toolsRoot!, 'pkgs', file));
+  const lock = meta
+    ? { name: file, version: meta.version, integrity: meta.dist.integrity, commands: ['jq'] }
+    : { name: '@webpodjs/tool-jq', version: /^webpodjs-tool-jq-(.+)\.tgz$/.exec(file)![1], integrity: 'sha512-' + createHash('sha512').update(bytes!).digest('base64'), commands: ['jq'] };
+  const pod = await bootPod(page);
+  await page.evaluate((l) => (window as any).__pod.tools.register([l]), lock);
+  // landlock-run as an agent's sandbox runs commands (the launcher's path is what host processes recognize), from a
+  // host node process
+  const L = '/workspace/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run';
+  await pod.sh(`mkdir -p ${L.slice(0, L.lastIndexOf('/'))} && { printf '\\177ELF\\2\\1\\1'; head -c 57 /dev/zero; } > ${L} && chmod 755 ${L}`);
+  const confined = (argv: string[]) => pod.sh(`node -e 'const r = require("child_process").spawnSync(process.argv[1], ["--ro", "/", "--rw", "/workspace", "--rw", "/dev/null", "--", ...process.argv.slice(2)], { encoding: "utf8" }); console.log(r.status, JSON.stringify(r.stdout))' ${L} ${argv.map((a) => "'" + a + "'").join(' ')}`);
+  const first = await confined(['jq', '-n', '1']);
+  const after = await pod.sh('wpm list');
+  await pod.sh(`cat > w.js <<'EOF'
+try { require('fs').writeFileSync(process.env.HOME + '/.webpod/x', '1'); console.log('written'); } catch (e) { console.log(e.code); }
+EOF`);
+  const home = await confined(['node', '/workspace/w.js']);
+  console.log(JSON.stringify({ first, after, home }));
+  expect(first).toEqual({ code: 0, out: '0 "1\\n"\n' });
+  expect(after.out).not.toContain('not downloaded yet');
+  expect(home).toEqual({ code: 0, out: '0 "EACCES\\n"\n' });
+});
+
 test('pyodide: python and its standard library\'s server reached by the guest, pod.fetch and a preview; without JSPI, 126', async ({ page, browserName }) => {
   skipUnless('pyodide');
   test.setTimeout(600_000);

@@ -3249,6 +3249,9 @@ export class HostExecController implements HostExecSide {
    */
   #layersOf(spec: ChildSpec): LandlockLayer[] {
     // (a parent the table has not got, or not yet: the layers its Worker says it has, not none)
+    // (the pod's own, as a tool package's download for a confined launcher: none of its caller's, host-exec's
+    // worker.js installTool)
+    if (spec.pod) return [...(spec.landlock ?? [])];
     const parent = this.#table.get(spec.ppid)?.landlock ?? spec.landlockInherited ?? [];
     return [...parent, ...(spec.landlock ?? [])];
   }

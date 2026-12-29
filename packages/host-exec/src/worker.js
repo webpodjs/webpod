@@ -216,7 +216,7 @@ async function boot(m) {
   const givenChunks = { ...m.libChunks };
   const libChunks = new Map();
   let libChunk = null;
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS, which, probedOnly }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }, { fifoVfs }, wasiCwd, { confine, NOTICE: LANDLOCK_NOTICE }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs, p9Link, CLIENT_SPIN_US, byTypeName, serverProfile }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS, which, probedOnly }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute, dropEnv }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }, { installMemRegistry, memReport: report, labelModule }, { procLock, procStopped }, { SHELL_RUNNER }, { procVfs }, { WSH_SOURCE }, { fifoVfs }, wasiCwd, { confine, changeable, NOTICE: LANDLOCK_NOTICE }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js", "./mem-report.js", "./proc-lock.js", "./host-sh.js", "./proc-vfs.js", "./wsh.js", "./fifo.js", "./wasi-cwd.js", "./landlock.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
@@ -912,7 +912,7 @@ async function boot(m) {
     const t = [0, 1, 2].map((k) => { const x = o.stdio[k], fd = x === "inherit" ? k : x && typeof x === "object" && x.fd <= 2 ? x.fd : -1; return fd >= 0 && !!host.tty[fd]; });
     return t.some(Boolean) ? { tty: t, ...(host.winsize.cols ? { size: { ...host.winsize } } : {}) } : null;
   };
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(Number.isInteger(o.pgroup) && o.pgroup >= 0 ? { pgroup: o.pgroup } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}), ...(r.landlock ? { landlock: r.landlock } : {}), ...(host.vfs.landlock ? { landlockInherited: host.vfs.landlock.layers } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: r.env ?? o.env, cwd: o.cwd, ...(r.kind === "wasi" ? { wasm: r.module, ...(r.memoryMB ? { memoryMB: r.memoryMB, what: r.what } : {}) } : {}), stdio: o.stdio.slice(0, 3), ...ttyOf(o, r), ...(o.pty ? { pty: { cols: o.pty.cols | 0, rows: o.pty.rows | 0 } } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}), ...(Number.isInteger(o.pgroup) && o.pgroup >= 0 ? { pgroup: o.pgroup } : {}), ...(stdinDemand && r.kind !== "guest" && o.stdio[0] === "inherit" && host.stdin ? { stdinDemand: true } : {}), ...(r.landlock ? { landlock: r.landlock } : {}), ...(o.pod ? { pod: true } : host.vfs.landlock ? { landlockInherited: host.vfs.landlock.layers } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data, handle? } and { type: "ipc-end" } both
   // ways. What arrives before node binds it waits; once either side ended it, writes are dropped. A message with a
   // handle (send's sendHandle) goes once the handle is ready to go (pass(send): send(handle, transfer)), and what is
@@ -1308,7 +1308,8 @@ async function boot(m) {
       // The fetch is not a side effect of the program's (its output is piped, it writes only the cache): an addon
       // that then cannot load still falls back from the start.
       const effects = host.effects;
-      const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry, ...(pins ? ["", JSON.stringify(pins)] : [])], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
+      // (the pod's own, as the wasm build stands in for the program's binary: not under a confined process's layers)
+      const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry, ...(pins ? ["", JSON.stringify(pins)] : [])], env: host.vfs.landlock ? podEnv({ PATH: host.env.PATH ?? "/usr/local/bin:/usr/bin:/bin" }) : host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"], pod: true });
       host.effects = effects;
       got = r.status === 0 && isFile(dir + "/package.json") ? { dir }
         : r.status === 2 ? { reason: key + " is not in the registry" }
@@ -1317,6 +1318,36 @@ async function boot(m) {
     host.trace("wasm-package", key + " " + (got.dir ?? got.reason));
     packages.set(key, got);
     return got;
+  };
+  // A process the pod starts on its own account (spawn's pod: not under its caller's Landlock layers, which the
+  // controller gives it none of): of the caller's environment, only its home and network settings, so that nothing of
+  // the caller's (NODE_OPTIONS, a preload) runs in it.
+  const POD_ENV = /^(?:HOME|npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY|WPM_STORE)$/;
+  const podEnv = (more) => ({ ...Object.fromEntries(Object.entries(host.env).filter(([k]) => POD_ENV.test(k))), ...more });
+  // ---- a tool package the pod registered, installed for a confined process (src/tools/run.cjs: the launcher of a
+  // package not downloaded yet, or one to download again). The tools stand in for the image's programs, which a
+  // sandbox only reads: their download is the pod's, not a write of the process's, so it is not under its layers.
+  // Only a package of home's state.json where the process cannot change it (the pod registered it), by wpm's own files
+  // where the process cannot change them either, its integrity the state's. Without
+  // layers, or for anything else: null (the launcher installs it itself, as before). -> { status, stderr } | null
+  host.installTool = (wpmDir, home, key) => {
+    const layers = host.vfs.landlock?.layers;
+    if (!layers?.length || typeof key !== "string") return null;
+    const fsr = vfsRouteFs(host.vfs);
+    const dir = fsr.realpath(absDir(String(wpmDir))), wpmHome = fsr.realpath(absDir(String(home)));
+    if (!dir || !wpmHome) return null;
+    const files = ["bin/wpm.cjs", "lib/resolve.cjs", "lib/npm.cjs"].map((f) => dir + "/" + f);
+    // (a state the process could write is its own: what it registers there it installs itself, under its layers)
+    if (files.some((f) => fsr.size(f) === null || changeable(layers, f)) || changeable(layers, wpmHome + "/state.json")) return null;
+    let entry;
+    try { entry = JSON.parse(fsr.text(wpmHome + "/state.json") ?? "null")?.packages?.[key]; } catch {}
+    if (!entry || typeof entry !== "object") return null;
+    const args = entry.lazy ? ["install", "--quiet", "--integrity", String(entry.lazy), key] : ["repair", "--quiet", key];
+    const effects = host.effects;
+    const r = host.spawnSync({ file: host.execPath, args: [host.execPath, files[0], ...args], env: podEnv({ WPM_HOME: wpmHome, PATH: host.env.PATH ?? "/usr/local/bin:/usr/bin:/bin" }), cwd: "/", stdio: ["ignore", "ignore", "pipe"], pod: true });
+    host.effects = effects;
+    host.trace("install-tool", key + " " + (r.status ?? r.error));
+    return { status: r.status ?? null, stderr: r.output?.[2] ? td.decode(r.output[2]) : r.error ? String(r.error) : "" };
   };
   // Compiled wasm Modules shared by the page's processes: the controller hands over the ones it has (boot's
   // wasmModules) and keeps the ones a process compiles ({ type: "wasm-module" }).
@@ -1367,6 +1398,9 @@ async function boot(m) {
       // path is on (MountVfs.sync, syncfs); blocking, an error thrown as fs's ({ code, errno }).
       sync: () => host.vfs.sync(),
       syncfs: (p) => host.vfs.syncfs(absDir(String(p))),
+      // A tool package the pod registered, downloaded (or again) for this process on the pod's account when the process
+      // is confined (wpm's runner, src/tools/run.cjs): { status, stderr }, or null (not that: the runner installs it).
+      installTool: (wpmDir, home, key) => host.installTool(wpmDir, home, key),
       // FIFOs (fifo.js) for the host shell, whose jobs run in this process: mkfifo(3), an open whose wait for the other
       // end does not hold the thread (a promise of the fd), and promises of an end readable or writable (null: now).
       mkfifo: (p, mode) => host.vfs.mknod(absDir(String(p)), 0o010000 | (Number(mode) & 0o7777)),
