@@ -272,9 +272,10 @@ export interface DeferredHostTree {
   /** Its parts: consecutive ranges of the tree from 0 to size, each cut at entries. */
   parts: { offset: number; size: number }[];
   /**
-   * A part's bytes (the tree's, from its offset): asked for when a process waits for it or to fill the tree, and
-   * again when a process reads a file of a part whose load failed (a second after it failed at the soonest). Its
-   * entries' headers and links' targets must be the ones entries says; a load that takes longer than a minute fails.
+   * A part's bytes (the tree's, from its offset): asked for when a process waits for it or to fill the tree, again
+   * after 1, 2 and 4 s when a load fails, and again when a process reads a file of a part whose loads failed (a second
+   * after at the soonest). Its entries' headers and links' targets must be the ones entries says; a load that takes
+   * longer than a minute fails.
    */
   load(part: number): Promise<ArrayBuffer | Uint8Array>;
 }
@@ -300,7 +301,7 @@ export interface PodHostExec {
    * files' directories, as for npm's tree). A URL is fetched where the pod runs (an execution origin: there). Several
    * (a tree in parts, each a tree of its own): fetched at once, added in order once all are in, as one change. A
    * DeferredHostTree: added at once, its entries, and its data as its parts come (AddTreeOptions.fill); a process
-   * that reads a file whose part is not in yet waits for it (EIO if its load failed, and that read asks for it again).
+   * that reads a file whose part is not in yet waits for it (EIO if its loads failed, and that read asks for it again).
    * The guest gets it once all its parts are in.
    */
   addTree(tree: HostTree | HostTree[] | DeferredHostTree, options?: AddTreeOptions): Promise<void>;
@@ -2210,19 +2211,42 @@ export class HostExecController implements HostExecSide {
       Atomics.store(d.state, i, state);
       Atomics.notify(d.state, i);
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`no answer in ${DEFERRED_LOAD_TIMEOUT_MS / 1000} s`)), DEFERRED_LOAD_TIMEOUT_MS);
-    });
-    void Promise.race([(async () => d.load(i))(), late])
-      .then((bytes) => {
-        if (this.#disposed) return;
+    const into = new Uint8Array(d.buf, part.offset, part.size);
+    // One load of the part: its bytes, checked.
+    const once = async (): Promise<Uint8Array> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer in ${DEFERRED_LOAD_TIMEOUT_MS / 1000} s`)), DEFERRED_LOAD_TIMEOUT_MS);
+      });
+      try {
+        const bytes = await Promise.race([(async () => d.load(i))(), late]);
         const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
         if (u8.byteLength !== part.size) throw new Error(`${u8.byteLength} bytes, not ${part.size}`);
         // (its entries' headers and links' targets are in the buffer already, and Workers have read them)
-        const into = new Uint8Array(d.buf, part.offset, part.size);
         const bad = fixedMismatch(d.fixed, part.offset, part.size, into, u8);
         if (bad !== null) throw new Error(`its bytes at ${bad} are not the tree's entries' (a part of another tree?)`);
+        return u8;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    // A load that fails (a file of a deployment not at the CDN's edge yet, a dropped connection) is tried again after
+    // 1, 2 and 4 s, its readers waiting, before the part fails.
+    void (async () => {
+      for (let t = 0; ; t++) {
+        try {
+          return await once();
+        } catch (e) {
+          if (this.#disposed || t >= DEFERRED_LOAD_BACKOFF_MS.length) throw e;
+          const ms = DEFERRED_LOAD_BACKOFF_MS[t]!;
+          this.#log("info", `host-exec: a deferred tree's part ${i} could not be loaded (${(e as Error)?.message ?? String(e)}): tried again in ${ms / 1000} s`);
+          await new Promise((r) => setTimeout(r, ms));
+          if (this.#disposed) throw e;
+        }
+      }
+    })()
+      .then((u8) => {
+        if (this.#disposed) return;
         into.set(u8);
         d.failedAt.delete(i);
         settle(PART_IN);
@@ -2234,7 +2258,6 @@ export class HostExecController implements HostExecSide {
         settle(PART_FAILED);
       })
       .finally(() => {
-        clearTimeout(timer);
         d.loading.delete(i);
         if (this.#disposed) return;
         if (!d.complete && d.parts.every((_, k) => Atomics.load(d.state, k) === PART_IN)) {
@@ -3936,6 +3959,7 @@ const PART_NOT_IN = 0, PART_IN = 1, PART_FAILED = 2;
 const DEFERRED_LOADS = 2;
 /** A deferred tree's part's load that takes longer fails; one that failed is tried again this long after at the soonest. */
 const DEFERRED_LOAD_TIMEOUT_MS = 60_000, DEFERRED_RETRY_MS = 1000;
+const DEFERRED_LOAD_BACKOFF_MS = [1000, 2000, 4000];
 
 interface Deferred {
   id: number;
