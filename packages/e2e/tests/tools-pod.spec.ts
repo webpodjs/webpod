@@ -199,7 +199,7 @@ test('jq, ripgrep, sqlite and coreutils: pipes, files, stdin a process ignores, 
   expect(runs.rg).toEqual({ code: 0, out: 'a.txt:1:alpha needle\nsub/b.txt:1:needle gamma\n' });
 });
 
-test('git: a repository on the host, and the subcommands its manifest gives the guest (which has none here)', async ({ page }) => {
+test('git: a repository on the host, and the subcommands its manifest gives the guest (the image\'s own git there)', async ({ page }) => {
   skipUnless('git');
   test.setTimeout(300_000);
   const { sh, install } = await bootPod(page);
@@ -209,14 +209,14 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
     version: 'git --version',
     commit: "mkdir repo && cd repo && git init -q -b main && git config user.email t@example.com && git config user.name T && echo hi > f && git add f && git commit -q -m first && echo more >> f && git commit -qam second && git log --format=%s && git status --short | wc -l",
     diff: 'cd repo && git diff HEAD~1 --stat',
-    // submodule: the guest's git (wp.1's manifest and wp.2's), which the guest has not got (127, and how to get one)
+    // submodule: the guest's git (wp.1's manifest and wp.2's): node-fast's own (Alpine's, since 0.8's images)
     submodule: 'cd repo && git submodule status; echo exit=$?',
   })) runs[k] = await sh(cmd);
   console.log(JSON.stringify(runs));
   expect(runs.version.out).toMatch(/^git version 2\.56\.1/);
   expect(runs.commit).toEqual({ code: 0, out: 'second\nfirst\n0\n' });
   expect(runs.diff).toEqual({ code: 0, out: ' f | 1 +\n 1 file changed, 1 insertion(+)\n' });
-  expect(runs.submodule.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand submodule runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
+  expect(runs.submodule.out).toBe('exit=0\n');
 });
 
 //: a login shell (sh -l, as webpod.top's terminal starts one: a PodTerminal with no user or env) reads /etc/profile,
@@ -253,18 +253,14 @@ test('a login shell, as a terminal starts one: HOME, wpm\'s launchers on PATH, g
   for (const out of [runs.exec, runs.tty]) expect(out).toMatch(/\ngit version 2\.56\.1\S*\nexit=0\n/);
 });
 
-// The node image (regular mode): the same PATH and HOME; git, which runs in the guest there, has none of its own.
+// The node image (regular mode): the same PATH and HOME; git runs in the guest there, the image's own (Alpine's, since
+// 0.8's images).
 test('node image: a login shell has HOME and wpm\'s launchers on PATH', async ({ page }) => {
   skipUnless('git');
   test.skip(!nodeImage, 'no images/node in WEBPOD_E2E_ROOTS (scripts/stage-tools.sh, its fifth argument)');
   test.setTimeout(300_000);
   const runs = await loginShell(page, 'node');
-  // (exec: its stderr after its stdout)
-  for (const out of [runs.exec, runs.tty]) {
-    expect(out).toMatch(/\nexit=127\n/);
-    // (an agent of 0.5 says why it runs there)
-    expect(out).toMatch(/\ngit: this runs in the guest(?:, which has no git| because [^\n]+, and the guest has no git) of its own on PATH; (?:cd into a host share, or )?install the guest's \(apk add git\)\n/);
-  }
+  for (const out of [runs.exec, runs.tty]) expect(out).toMatch(/\ngit version 2\.\d+\.\d+\nexit=0\n/);
 });
 
 //: a host process's stdout and stderr on one terminal come in the order it wrote them: the guest agent writes
@@ -548,7 +544,8 @@ test('memoryMB: two Pyodide processes (220 MB each) in a 300 MB budget run one a
 
 //: the node image has no host shares: $HOME is read-only to host processes, and wpm's packages are the guest's.
 // wpm runs there (pod.tools', and the shell's through the node shim), and so do the tools it installs, as without host
-// mode: the guest's node runs rg's wasm, and git, whose manifest runs only the guest's own git there, has none.
+// mode: the guest's node runs rg's wasm, and git, whose manifest runs only the guest's own git there, runs the image's
+// (Alpine's, since 0.8's images).
 test('node image: wpm runs in the guest, where its packages are, and so do its tools', async ({ page }) => {
   skipUnless('ripgrep', 'git');
   test.skip(!nodeImage, 'no images/node in WEBPOD_E2E_ROOTS (scripts/stage-tools.sh, its fifth argument)');
@@ -569,7 +566,7 @@ test('node image: wpm runs in the guest, where its packages are, and so do its t
   expect(tools).toEqual({ installed: ['@webpodjs/tool-ripgrep', '@webpodjs/tool-git'], list: ['@webpodjs/tool-git', '@webpodjs/tool-ripgrep'], which: '@webpodjs/tool-ripgrep' });
   expect(runs.list).toEqual({ code: 0, out: '@webpodjs/tool-git @webpodjs/tool-ripgrep\n' });
   expect(runs.rg).toEqual({ code: 0, out: 'a needle\n' });
-  expect(runs.git.out).toMatch(/git: this runs in the guest(?:, which has no git| because [^\n]+, and the guest has no git) of its own on PATH; (?:cd into a host share, or )?install the guest's \(apk add git\)\nexit=127\n$/);
+  expect(runs.git.out).toMatch(/^git version 2\.\d+\.\d+\nexit=0\n$/);
 });
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
