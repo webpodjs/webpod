@@ -569,10 +569,16 @@ function warnUnpacked(name, fs) {
 /** A share's WorkspaceFs, opened at first use (webpod-trees': its TreeShare, webpod-tools': its ToolStore, there from init on). */
 function shareFs(sh) {
   if (sh.trees || sh.tools) return Promise.resolve(sh.fs);
-  sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
-    if (sh.store) limitBuffered(fs);
+  // A pod's stores are one tab's: a kept share (webpod-home) only where this tab holds the workspace, whose lock is the
+  // pod's; in a tab another serves the workspace to, in memory, without its lock (which that tab takes: two tabs opening
+  // at once each won one store before, both in part in memory). (One opened in memory here stays so once this tab takes
+  // the workspace over.)
+  const elsewhere = !!sh.store && !!workspace && workspace.ephemeral !== "";
+  sh.opening ??= WorkspaceFs.openShare(podId, elsewhere ? "" : sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0, packsMode).then((fs) => {
+    if (sh.store && !elsewhere) limitBuffered(fs);
     warnUnpacked(sh.id, fs);
-    if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
+    if (elsewhere) log("warn", `${sh.id}: in memory (the workspace is ${workspace.ephemeral === "shared" ? "another tab's" : workspace.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
+    else if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
     if (fs.recovered) log("warn", `${sh.id}: its version 1 files (the guard of its packed format) could not be read: opened from its version 2 log, the guard written again`);
     sh.fs = fs;
     return fs;
