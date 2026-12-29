@@ -3293,6 +3293,9 @@ export class HostExecController implements HostExecSide {
 
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
   #guestChild(spec: ChildSpec, port: MessagePort): void {
+    // (one a pod without a guest cannot start: told to needsguest listeners, as a start of the page's it cannot do; an
+    // on-demand pod's app attaches one, for the next run)
+    const needsGuest = () => this._noGuest() && this.#listeners.emit("needsguest", { pid: spec.pid, argv: spec.argv, reason: spec.reason ?? "not a host program" });
     let p: BackendProcess;
     try {
       // A confined process's child: under each layer's rules (the guest kernel's Landlock), which an agent with
@@ -3317,6 +3320,7 @@ export class HostExecController implements HostExecSide {
         p = host;
       } else p = this.#backend.spawn(req);
     } catch (e) {
+      needsGuest();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
       port.postMessage({ type: "exit", code: 127, signal: null });
       port.close();
@@ -3389,6 +3393,7 @@ export class HostExecController implements HostExecSide {
           // The agent restarted: the session that ran it killed it.
           if (e instanceof WebPodError && e.code === "AGENT_RESTARTED") return void port.postMessage({ type: "exit", code: null, signal: "SIGKILL" });
           // It never started: its output may never end.
+          needsGuest();
           port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
           port.postMessage({ type: "exit", code: 127, signal: null });
         },
