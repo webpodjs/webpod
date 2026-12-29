@@ -58,19 +58,61 @@ function recordFiles(dir) {
   writeJson(path.join(dir, R.RECORD), { version: 1, files });
 }
 
-// bin/ and state.json change under a lock (a directory): installs of two processes do not interleave.
+// bin/ and state.json change under a lock (a directory): installs of two processes do not interleave. A host process's
+// wpm names itself in it (owner: host-lock.js's "<pid>.<thread id>.<session>", the host's lockOwner()), so that another
+// tells when it is gone and takes the lock over at once: one of an earlier page session (the pod disposed, or its tab
+// closed, while that wpm held it: the pids count again after a reload), or one that is not running. A lock without an
+// owner (a guest's wpm, an older one), or whose owner this wpm cannot judge, is taken over once 120 s old.
+const OWNER = /^(\d+)\.(\d+)\.([0-9a-f]+)$/;
+const lockOwner = () => { const h = globalThis[Symbol.for("webpod.host")]; const o = typeof h?.lockOwner === "function" ? h.lockOwner() : null; return OWNER.test(o ?? "") ? o : null; };
+const ownerIn = (lock) => { try { return fs.readFileSync(path.join(lock, "owner"), "utf8"); } catch { return null; } };
+function ownerGone(lock, me) {
+  const o = OWNER.exec(ownerIn(lock) ?? ""), m = OWNER.exec(me ?? "");
+  if (!o || !m) return false;
+  if (o[3] !== m[3]) return true;
+  if (o[1] === m[1]) return false;
+  try { process.kill(Number(o[1]), 0); return false; } catch (e) { return e.code === "ESRCH"; }
+}
+// The lock of a gone owner removed, under <lock>.takeover (only one of those who found it gone removes it, and only while
+// it is still that owner's); a takeover lock left by a process that ended inside it goes once 10 s old.
+function takeOver(lock, me) {
+  const t = lock + ".takeover";
+  try { fs.mkdirSync(t); } catch (e) {
+    if (e.code !== "EEXIST") throw e;
+    try { if (Date.now() - fs.statSync(t).mtimeMs > 10e3) fs.rmdirSync(t); } catch {}
+    return;
+  }
+  try {
+    const gone = ownerIn(lock);
+    if (gone !== null && ownerGone(lock, me) && ownerIn(lock) === gone) {
+      fs.rmSync(path.join(lock, "owner"), { force: true });
+      fs.rmdirSync(lock);
+      process.stderr.write("wpm: took " + lock + " over from " + gone + ", which is gone\n");
+    }
+  } catch {} finally { try { fs.rmdirSync(t); } catch {} }
+}
+const unlock = (lock) => { fs.rmSync(path.join(lock, "owner"), { force: true }); fs.rmdirSync(lock); };
 function locked(f) {
-  const lock = path.join(HOME, ".lock");
+  const lock = path.join(HOME, ".lock"), me = lockOwner();
   fs.mkdirSync(HOME, { recursive: true });
-  for (let i = 0; ; i++) {
+  for (let waits = 0; ; ) {
     try { fs.mkdirSync(lock); break; } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > 120e3) { fs.rmdirSync(lock); continue; } } catch {}
-      if (i > 1200) fail(lock + " is held by another wpm (remove it if none runs)");
+      if (ownerGone(lock, me)) takeOver(lock, me);
+      else {
+        try { if (Date.now() - fs.statSync(lock).mtimeMs > 120e3) { unlock(lock); continue; } } catch {}
+        if (++waits > 1200) fail(lock + " is held by another wpm" + (ownerIn(lock) ? " (" + ownerIn(lock) + ")" : "") + " (remove it if none runs)");
+      }
       sleep(50);
     }
   }
-  try { return f(); } finally { fs.rmdirSync(lock); }
+  if (me) {
+    try { fs.writeFileSync(path.join(lock, "owner"), me); } catch (e) { try { unlock(lock); } catch {} throw e; }
+  }
+  try { return f(); } finally {
+    // (only its own: one taken over meanwhile is another's)
+    if (ownerIn(lock) === (me ?? null)) unlock(lock);
+  }
 }
 const state = () => { const s = readJson(STATE) ?? {}; return { version: 1, packages: s.packages ?? {}, commands: s.commands ?? {} }; };
 // A package's key and directory: only of a valid name and version (a tarball's, a lock's, --lazy's: none of them is

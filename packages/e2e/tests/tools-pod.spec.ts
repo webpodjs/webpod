@@ -91,8 +91,8 @@ type Run = { code: number | null; out: string };
  * window.__t.sh(cmd): the guest's root shell (stdout and stderr together, the exit code), PATH with wpm's launchers as
  * the image has them; window.__t.put(file): a package of tools/pkgs/ copied to /workspace/pkgs/.
  */
-async function bootPod(page: Page, { net = true, query = '', image = 'node-fast' } = {}) {
-  await page.goto(`/pod-live/index.html?image=${image}&host=1${net ? '&net=1' : ''}&tree=/tools/tree.bin&pod=e2e-tools-${Date.now()}${query}`);
+async function bootPod(page: Page, { net = true, query = '', image = 'node-fast', pod = `e2e-tools-${Date.now()}` } = {}) {
+  await page.goto(`/pod-live/index.html?image=${image}&host=1${net ? '&net=1' : ''}&tree=/tools/tree.bin&pod=${pod}${query}`);
   const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string; bootedFrom?: string }> }).__ready);
   expect(ready.error, ready.log).toBeUndefined();
   await page.evaluate((registry) => {
@@ -482,6 +482,29 @@ EOF`);
   expect(first).toEqual({ code: 0, out: '0 "1\\n"\n' });
   expect(after.out).not.toContain('not downloaded yet');
   expect(home).toEqual({ code: 0, out: '0 "EACCES EACCES\\n"\n' });
+});
+
+test('wpm\'s lock left by a pod that went while a wpm held it: the next boot\'s wpm takes it over at once', async ({ page }) => {
+  skipUnless('jq');
+  test.setTimeout(300_000);
+  // A wpm of the pod holds $HOME/.webpod/.lock, naming itself in it (the host's lockOwner()), when the pod goes (a tab
+  // that took the pod over, then gave it back while its boot's tool registration ran): the lock stays in the pod's home.
+  // The next boot's wpm (another page session) takes it over at once; before, it waited 60 s, then failed ("is held by
+  // another wpm").
+  const id = `e2e-tools-lock-${Date.now()}`;
+  const first = await bootPod(page, { pod: id });
+  const held = await first.sh(`node -e 'const fs = require("fs"), l = process.env.HOME + "/.webpod/.lock"; fs.mkdirSync(l, { recursive: true }); fs.writeFileSync(l + "/owner", globalThis[Symbol.for("webpod.host")].lockOwner()); console.log("held")' && sync`);
+  expect(held).toEqual({ code: 0, out: 'held\n' });
+  await page.evaluate(() => (window as any).__pod.dispose());
+  const pod = await bootPod(page, { pod: id });
+  expect((await pod.sh('ls -a $HOME/.webpod/.lock')).out).toContain('owner');
+  const t0 = Date.now();
+  const out = await pod.install('jq');
+  const ms = Date.now() - t0;
+  console.log(JSON.stringify({ ms, out }));
+  expect(out).toMatch(/took \S+\.lock over from \d+\.\d+\.[0-9a-f]+, which is gone/);
+  expect(ms).toBeLessThan(30_000);
+  expect(await pod.sh('jq -n 1; test -e $HOME/.webpod/.lock || echo no lock')).toEqual({ code: 0, out: '1\nno lock\n' });
 });
 
 test('pyodide: python and its standard library\'s server reached by the guest, pod.fetch and a preview; without JSPI, 126', async ({ page, browserName }) => {
