@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: a host-only pod in two tabs at once</title>
+<pre id="out"></pre>
+<script type="module">
+  // One tab of a host-only pod (Pod.boot guest: false, the FS Worker with webpod-home and webpod-tmp, hostExec) that
+  // another tab may open at the same moment: one of them holds the pod (its workspace, then its $HOME), the other is
+  // served the workspace by it (shareTabs) and runs no host processes. ?pod=<id>. window.__tab resolves to { storage
+  // (the FS Worker's ephemeral), status (hostExec's), home (a host process's write to $HOME, the holder's), logs }.
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const logs = [];
+  const onLog = (l, t) => l !== "debug" && logs.push(l + " " + t);
+  window.__tab = (async () => {
+    try {
+      const fs = await fsWorker("/pkg/fs-worker/dist/worker.js", { podId: q.get("pod"), workspace: { localPaths: [] }, shares: ["webpod-home", "webpod-tmp"] }, { onLog });
+      const pod = await Pod.boot({
+        guest: false,
+        executionOrigin: false,
+        engine: { fs, net: netWorker("/pkg/net-worker/dist/worker.js", { onLog }), onLog },
+        hostExec: { node: true, workerUrl: "/host-exec/dist/worker.js", onLog },
+      });
+      window.__pod = pod;
+      const status = pod.hostExec.status;
+      const home = status.node === "on" ? (await pod.exec("node", ["-e", "require('fs').writeFileSync(require('os').homedir() + '/x', '1'); console.log('home written')"])).stdout.trim() : null;
+      return { storage: fs.ephemeral, status, home, logs };
+    } catch (e) {
+      return { error: `${e?.name ?? "Error"}: ${e?.message ?? e}`, logs };
+    }
+  })();
+</script>
