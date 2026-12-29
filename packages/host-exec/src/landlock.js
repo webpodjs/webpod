@@ -27,6 +27,8 @@ export const PROBE = "landlock: partially enforced (older ABI)\n";
 /** A confined run's line on stderr under a partial ABI, as the launcher prints it. */
 export const NOTICE = "landlock-run: partial enforcement (older Landlock ABI)\n";
 const FAILURE = 125;
+/** host.podInstall's exit when it would not install (worker.js): not a package the pod has to download for the caller. */
+export const NOT_POD = 250;
 
 /**
  * A spawn of landlock-run (args: its argv): null when path is not the launcher; { answer } for --probe and for a

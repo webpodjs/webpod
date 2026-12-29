@@ -465,14 +465,17 @@ test('lazy install under landlock-run: a confined command\'s first run downloads
   const confined = (argv: string[]) => pod.sh(`node -e 'const r = require("child_process").spawnSync(process.argv[1], ["--ro", "/", "--rw", "/workspace", "--rw", "/dev/null", "--", ...process.argv.slice(2)], { encoding: "utf8" }); console.log(r.status, JSON.stringify(r.stdout))' ${L} ${argv.map((a) => "'" + a + "'").join(' ')}`);
   const first = await confined(['jq', '-n', '1']);
   const after = await pod.sh('wpm list');
+  // (and a child of its that it would have the pod's: a spawn's pod is none of the process's to give)
   await pod.sh(`cat > w.js <<'EOF'
-try { require('fs').writeFileSync(process.env.HOME + '/.webpod/x', '1'); console.log('written'); } catch (e) { console.log(e.code); }
+const write = () => { try { require('fs').writeFileSync(process.env.HOME + '/.webpod/x', '1'); return 'written'; } catch (e) { return e.code; } };
+if (process.argv[2]) console.log(write());
+else { Object.prototype.pod = true; console.log(write(), require('child_process').spawnSync(process.execPath, [__filename, 'child'], { encoding: 'utf8' }).stdout.trim()); }
 EOF`);
   const home = await confined(['node', '/workspace/w.js']);
   console.log(JSON.stringify({ first, after, home }));
   expect(first).toEqual({ code: 0, out: '0 "1\\n"\n' });
   expect(after.out).not.toContain('not downloaded yet');
-  expect(home).toEqual({ code: 0, out: '0 "EACCES\\n"\n' });
+  expect(home).toEqual({ code: 0, out: '0 "EACCES EACCES\\n"\n' });
 });
 
 test('pyodide: python and its standard library\'s server reached by the guest, pod.fetch and a preview; without JSPI, 126', async ({ page, browserName }) => {

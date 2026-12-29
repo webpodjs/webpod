@@ -21,6 +21,10 @@ const ctlRoom = (ctl, bytes) => {
 };
 const te = new TextEncoder();
 const EXEC = "/usr/local/bin/node";
+// An installTool's process (the SDK's controller's POD, POD_INSTALL, POD_ENV)
+const POD = Symbol("pod");
+const POD_INSTALL = 'process.exitCode = globalThis[Symbol.for("webpod.host")].podInstall(process.argv.slice(1))';
+const POD_ENV = /^(?:HOME|npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY|WPM_STORE)$/;
 
 // The SDK's indexSources (packages/sdk/src/host-exec/controller.ts): "WPNL", u32 count, u32 offset and length of each
 // module's id and source, the UTF-8 bytes; a chunk's module ({ chunk }) the chunk's file, its length's top bit set.
@@ -346,7 +350,7 @@ let chain = Promise.resolve(), nextClient = 0;
     // ifaces: with a network, the guest's NIC as the SDK's controller reports it (its net Worker's default lease).
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, proc: true, boot: hostBoot, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), ...(addedTrees.length && !topLevel ? { trees: [...addedTrees] } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}), ...(stopWord ? { stop: stopWord.buffer } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
-    const layers = t ? (landlocks.get(spec.pid) ?? []) : [...(spec.pod ? [] : landlocks.get(spec.ppid) ?? spec.landlockInherited ?? []), ...(spec.landlock ?? [])];
+    const layers = t ? (landlocks.get(spec.pid) ?? []) : spec[POD] ? [] : [...(landlocks.get(spec.ppid) ?? spec.landlockInherited ?? []), ...(spec.landlock ?? [])];
     if (!t && layers.length) landlocks.set(spec.pid, layers);
     const landlock = layers.length ? { landlock: layers, ...(!t && spec.landlock?.length ? { landlockNotice: spec.landlock.length } : {}) } : {};
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
@@ -560,6 +564,14 @@ let chain = Promise.resolve(), nextClient = 0;
   const spawn = (m, port) => { if (m.detached) detachedKids.add(m.pid); return m.runner === "node" || m.runner === "wasi" ? startNode(m, port, null) : guest(m, port); };
   // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
   const spawnSync = (m, ctl) => {
+    // installTool (worker.js): podInstall's process, with the parent's layers as this side has them, as the SDK's
+    // controller's #installTool
+    if (m.installTool) {
+      const t = m.installTool, argv = [EXEC, "-e", POD_INSTALL, JSON.stringify(landlocks.get(m.ppid) ?? m.landlockInherited ?? []), String(t.wpm), String(t.home), String(t.key)];
+      const env = { PATH: "/usr/local/bin:/usr/bin:/bin" };
+      for (const [k, v] of Object.entries(m.env ?? {})) if (POD_ENV.test(k)) env[k] = v;
+      m = { type: "spawnSync", pid: m.pid, ppid: m.ppid, runner: "node", file: EXEC, argv, guestArgv: argv, env, cwd: "/", stdio: ["ignore", "ignore", "pipe"], parentWant: m.parentWant, ttyUp: m.ttyUp, [POD]: true };
+    }
     let ch = new MessageChannel(), done = false;
     const segs = [], chunks = [];
     let stdin = m.stdin, fed = null;

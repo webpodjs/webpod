@@ -417,6 +417,14 @@ export function agentLandlock(layers: LandlockLayerMsg[] | undefined): LandlockL
   return (layers ?? []).map((l) => ({ rules: l.rules.map((x) => ({ ...x, rights: (x.rw ? LANDLOCK_ALL : LANDLOCK_RO) & (x.dir ? LANDLOCK_ALL : LANDLOCK_FILE) })), launcher: "" }));
 }
 
+/** The controller's own process for an installTool (#installTool): no layers. A symbol, which no Worker's message has. */
+const POD = Symbol("pod");
+type PodSpec = { [POD]?: true };
+/** Its program: host-exec's podInstall (worker.js), with its argv. */
+const POD_INSTALL = 'process.exitCode = globalThis[Symbol.for("webpod.host")].podInstall(process.argv.slice(1))';
+/** Of the requester's environment, what an installTool's process has: its home's and the network's. */
+const POD_ENV = /^(?:HOME|npm_config_registry|NPM_CONFIG_REGISTRY|https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY|WPM_STORE)$/;
+
 /** A thread's start of a confined process (its Entry's landlock): the same layers, no line of the launcher's. */
 function landlockOf(e: { landlock?: LandlockLayer[] } | undefined): { landlock?: LandlockLayer[] } {
   return e?.landlock?.length ? { landlock: e.landlock } : {};
@@ -3249,11 +3257,25 @@ export class HostExecController implements HostExecSide {
    */
   #layersOf(spec: ChildSpec): LandlockLayer[] {
     // (a parent the table has not got, or not yet: the layers its Worker says it has, not none)
-    // (the pod's own, as a tool package's download for a confined launcher: none of its caller's, host-exec's
-    // worker.js installTool)
-    if (spec.pod) return [...(spec.landlock ?? [])];
+    // (the controller's own process for an installTool: none)
+    if ((spec as PodSpec)[POD]) return [];
     const parent = this.#table.get(spec.ppid)?.landlock ?? spec.landlockInherited ?? [];
     return [...parent, ...(spec.landlock ?? [])];
+  }
+
+  /**
+   * spawnSync's installTool (host-exec's worker.js): a process of the pod's own, which no layers confine, that runs
+   * host-exec's podInstall with the parent's layers as this table has them. What it installs is a package the pod
+   * registered where those layers cannot change it (podInstall checks): the request's argv, environment and layers are
+   * not taken, only the paths and the package's name, and of the environment the home's and the network's.
+   */
+  #installTool(m: Extract<WorkerToPage, { type: "spawnSync" }>): Extract<WorkerToPage, { type: "spawnSync" }> & PodSpec {
+    const t = m.installTool!;
+    const layers = this.#table.get(m.ppid)?.landlock ?? m.landlockInherited ?? [];
+    const env: Record<string, string> = { PATH: "/usr/local/bin:/usr/bin:/bin" };
+    for (const [k, v] of Object.entries(m.env ?? {})) if (POD_ENV.test(k) && typeof v === "string") env[k] = v;
+    const argv = [this.#execPath, "-e", POD_INSTALL, JSON.stringify(layers), String(t.wpm), String(t.home), String(t.key)];
+    return { type: "spawnSync", pid: m.pid, ppid: m.ppid, runner: "node", file: this.#execPath, argv, guestArgv: argv, env, cwd: "/", stdio: ["ignore", "ignore", "pipe"], ...(m.timeout ? { timeout: m.timeout } : {}), [POD]: true };
   }
 
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
@@ -3459,6 +3481,7 @@ export class HostExecController implements HostExecSide {
 
   /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
   #spawnSync(m: Extract<WorkerToPage, { type: "spawnSync" }>, parent: HostWorker): void {
+    if (m.installTool) m = this.#installTool(m);
     let ch = new MessageChannel();
     let runner = m.runner;
     const max = m.maxBuffer ?? 1024 * 1024;

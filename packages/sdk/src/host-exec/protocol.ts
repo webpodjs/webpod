@@ -296,10 +296,11 @@ export interface ChildSpec {
   /** A confined parent's own layers, as its Worker has them: the controller's when it has none in its table. */
   landlockInherited?: LandlockLayer[];
   /**
-   * The pod's own process, which its parent's layers do not confine (host-exec's worker.js: a tool package's download
-   * for a confined launcher, a wasm substitute's fetch).
+   * A spawnSync that asks for a tool package's download on the pod's account (host-exec's worker.js installTool: a
+   * confined launcher's package): the controller runs its own process for it instead of argv (POD_INSTALL), with the
+   * layers its table has for the parent, which decides.
    */
-  pod?: true;
+  installTool?: { wpm: string; home: string; key: string };
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */
