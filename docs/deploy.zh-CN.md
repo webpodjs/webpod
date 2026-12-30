@@ -253,6 +253,8 @@ const pod = await Pod.boot({
 });
 ```
 
+**按名称给出的内置镜像**（`Pod.boot({ image: "node-fast", hostExec: { node: true } })`，0.8.2 起）不需要上面的 `engine`：应用没有给出 `engine.fs`（或以数据形式给出但没有 `init.imageUrl`）时，frame 使用执行源上该镜像的副本，即其 `sdk/` 旁的 `images/<name>/`，并像 Vite 插件的 `bootPod` 一样启动它：执行源的 `engine/`、带镜像 `root.erofs` 与 `root.erofs.wpim` 的 `fs-worker/`、2 GiB 数据盘、共享工作区（有 `hostExec.node` 时整个共享）与镜像 build.json 中的宿主共享、`net-worker/`、镜像的启动快照及其变体（`boot/`、`boot-384m/`，以执行源实际提供的为准），以及 build.json 的 `guestPath`（`hostExec`）和 `tools`。应用给出的每个字段都优先；FS Worker 的 `podId` 是 `persist`，否则为 `"webpod"`（`bootPod` 的 id）。名称：`base`、`node`、`node-fast`、`python`，或 `webpod/<name>`。这样的 pod 即使没有 `hostExec` 也运行在 `Pod.defaultExecutionOrigin` 中（或用 `executionOrigin` 指定按 webpodexec.top 布局的自建执行源），因为它的文件在那里；执行源不提供的镜像以 `ENOENT` 失败（build.json 加载失败时为 `EIO`），0.8.2 之前 SDK 的执行源以 `UNSUPPORTED` 失败。在应用页面中（`executionOrigin: false`）由应用自行托管镜像并传入 `engine.fs`（`bootPod` 会这样做）。
+
 使用 `node-fast` 时，无论 `init.shares` 列出什么，FS Worker 都会提供其 build.json 声明的宿主共享（0.5 中为 `webpod-home`、`webpod-tmp` 和 `webpod-trees`）：这样宿主进程就有可写的 `$HOME` 和 `/tmp`，客户机也会挂载它们（packages/fs-worker/README.md 的“Host shares”），它的启动快照（这些共享正是其设备）也可以恢复。
 
 - 控制器运行在 iframe 中，与 FS 和 net Worker 相邻：宿主 Worker 及其池、node 的 lib（`node-lib.json` 及其分块，由 iframe 的页面获取一次并共享，因为 Worker 不能自行获取）、编译好的 wasm Module，以及工作区中的 npm wasm 缓存。应用中的 `pod.hostExec` 是它的代理：`status` 随启动一起到达，`enabled` 和 `fallback` 事件通过控制通道传递，`PodProcess.runner` 在 spawn 时即可知。
