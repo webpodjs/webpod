@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_EXECUTION_ORIGIN, Pod } from "../dist/index.js";
-import { BUILTIN_IMAGES, builtinImageName, imageToResolve, resolveBuiltinImage, resolvedPodId } from "../dist/images.js";
+import { BUILTIN_IMAGES, builtinImageName, clearImageCache, imageToResolve, resolveBuiltinImage, resolvedPodId } from "../dist/images.js";
 import { FEATURES } from "../dist/exec/protocol.js";
 
 const PAGE = "https://exec.example/webpod/v1.2.3/sdk/exec-frame.html";
 const BASE = "https://exec.example/webpod/v1.2.3/";
 
 /** fetch() answering `files` (URL -> JSON), 404 otherwise; the URLs asked for in `asked`. */
-function serve(t, files) {
+function serve(t, files, fail = {}) {
+  clearImageCache();
   const asked = [];
   const before = globalThis.fetch;
   globalThis.fetch = async (url) => {
     asked.push(String(url));
+    if (fail[String(url)]) return fail[String(url)]();
     const body = files[String(url)];
     return body === undefined ? new Response("not found", { status: 404 }) : new Response(JSON.stringify(body), { status: 200 });
   };
@@ -107,9 +109,42 @@ test("the app's fields win; an image without a boot snapshot boots cold with boo
   assert.equal(await resolveBuiltinImage(given, PAGE), given);
 });
 
-test("an image the execution origin does not serve: ENOENT, with what to give instead", async (t) => {
+test("an image the execution origin does not serve: ENOENT, with what to give instead; one not reachable now: EIO", async (t) => {
+  const build = `${BASE}images/python/build.json`;
   serve(t, {});
-  await assert.rejects(resolveBuiltinImage({ image: "python" }, PAGE), (e) => e.code === "ENOENT" && e.message.includes(`${BASE}images/python/build.json: HTTP 404`) && /give engine\.fs/.test(e.message));
+  await assert.rejects(resolveBuiltinImage({ image: "python" }, PAGE), (e) => e.code === "ENOENT" && e.message.includes(`${build}: HTTP 404`) && /give engine\.fs/.test(e.message));
+  serve(t, {}, { [build]: () => new Response("gone", { status: 410 }) });
+  await assert.rejects(resolveBuiltinImage({ image: "python" }, PAGE), (e) => e.code === "ENOENT" && e.message.includes(`${build}: HTTP 410`));
+  serve(t, {}, { [build]: () => new Response("busy", { status: 503 }) });
+  await assert.rejects(resolveBuiltinImage({ image: "python" }, PAGE), (e) => e.code === "EIO" && e.message.includes(`${build}: HTTP 503`) && !/does not serve/.test(e.message));
+  serve(t, {}, { [build]: () => Promise.reject(new TypeError("Failed to fetch")) });
+  await assert.rejects(resolveBuiltinImage({ image: "python" }, PAGE), (e) => e.code === "EIO" && e.message.includes(`${build}: Failed to fetch`));
+});
+
+test("ephemeral: the id is bootPod's; a boot snapshot turned off boots with bootPod's memory; files fetched once", async (t) => {
+  const asked = serve(t, nodeFast());
+  const ephemeral = await resolveBuiltinImage({ image: "node-fast", ephemeral: true }, PAGE);
+  assert.equal(ephemeral.engine.fs.init.podId, "webpod");
+  assert.equal(ephemeral.ephemeral, true);
+  assert.equal(ephemeral.persist, undefined);
+  assert.equal(asked.length, 3);
+  // Another boot of the image: build.json and boot.json from this page's first fetch.
+  const again = await resolveBuiltinImage({ image: "node-fast", persist: "p2" }, PAGE);
+  assert.equal(asked.length, 3);
+  assert.equal(again.engine.fs.init.podId, "p2");
+  assert.equal(again.memory, undefined);
+  for (const off of ["", []]) {
+    const o = await resolveBuiltinImage({ image: "node-fast", engine: { bootSnapshot: off } }, PAGE);
+    assert.deepEqual(o.engine.bootSnapshot, off);
+    assert.equal(o.memory, "1GiB");
+  }
+  assert.equal((await resolveBuiltinImage({ image: "node-fast", engine: { snapshot: "s1" } }, PAGE)).memory, undefined);
+  // A file that did not load is fetched again.
+  const build = `${BASE}images/base/build.json`;
+  let n = 0;
+  serve(t, {}, { [build]: () => (++n === 1 ? Promise.reject(new TypeError("offline")) : new Response("{}", { status: 200 })) });
+  await assert.rejects(resolveBuiltinImage({ image: "base" }, PAGE), (e) => e.code === "EIO");
+  assert.equal((await resolveBuiltinImage({ image: "base" }, PAGE)).engine.fs.init.imageUrl, `${BASE}images/base/root.erofs`);
 });
 
 test("Pod.boot of a built-in image without an engine runs in the default execution origin; in this page it says why not", async (t) => {

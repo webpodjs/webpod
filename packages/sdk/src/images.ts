@@ -50,10 +50,26 @@ interface BuildJson {
   guestPath?: unknown;
 }
 
-async function fetchOk(url: string): Promise<Response> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res;
+/** The JSON files of images this page fetched (build.json, boot.json): once per page, those that loaded. */
+const fetched = new Map<string, Promise<unknown>>();
+
+/** Forgets the files fetched (tests). */
+export function clearImageCache(): void {
+  fetched.clear();
+}
+
+/** `url`'s JSON, fetched once; rejects with `status` set for an HTTP error, without it for a failed request. */
+function fetchJson(url: string): Promise<unknown> {
+  let p = fetched.get(url);
+  if (!p) {
+    p = fetch(url).then(async (res) => {
+      if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+      return res.json();
+    });
+    fetched.set(url, p);
+    p.catch(() => fetched.delete(url));
+  }
+  return p;
 }
 
 /**
@@ -70,9 +86,12 @@ export async function resolveBuiltinImage(options: BootOptions, page: string): P
   const dir = new URL(`images/${name}/`, base).href;
   let build: BuildJson;
   try {
-    build = (await (await fetchOk(`${dir}build.json`)).json()) as BuildJson;
+    build = (await fetchJson(`${dir}build.json`)) as BuildJson;
   } catch (e) {
-    throw new WebPodError("ENOENT", `image ${String(options.image)}: ${dir}build.json: ${(e as Error).message} (the execution origin does not serve this image: give engine.fs with the image's URLs, or an executionOrigin that serves it)`);
+    const status = (e as { status?: number }).status;
+    // Not there (404, 410): an origin without the image; else it may be there, not reachable now.
+    if (status === 404 || status === 410) throw new WebPodError("ENOENT", `image ${String(options.image)}: ${dir}build.json: ${(e as Error).message} (the execution origin does not serve this image: give engine.fs with the image's URLs, or an executionOrigin that serves it)`);
+    throw new WebPodError("EIO", `image ${String(options.image)}: ${dir}build.json: ${(e as Error).message}`);
   }
   const shares = Array.isArray(build.shares) ? build.shares.filter((s): s is string => typeof s === "string") : [];
   const guestPath = build.guestPath && typeof build.guestPath === "object" && !Array.isArray(build.guestPath) ? Object.fromEntries(Object.entries(build.guestPath).filter(([d, n]) => d.startsWith("/") && Array.isArray(n) && n.every((x) => typeof x === "string"))) as Record<string, string[]> : null;
@@ -97,13 +116,13 @@ export async function resolveBuiltinImage(options: BootOptions, page: string): P
   };
   if (engine.net === undefined) engine.net = { url: new URL("net-worker/worker.js", base).href };
   // The image's boot snapshot and its variants (the SDK chooses: the app's memory, a constrained device's), those served.
-  let snapshot = false;
   if (engine.bootSnapshot === undefined && engine.snapshot === undefined) {
     const candidates = ["boot", ...BUILTIN_IMAGES[name].bootVariants].map((d) => `${dir}${d}/`);
-    const served = (await Promise.all(candidates.map((u) => fetchOk(`${u}boot.json`).then(() => u, () => null)))).filter((u): u is string => u !== null);
+    const served = (await Promise.all(candidates.map((u) => fetchJson(`${u}boot.json`).then(() => u, () => null)))).filter((u): u is string => u !== null);
     if (served.length) engine.bootSnapshot = served.length === 1 ? served[0] : served;
-    snapshot = served.length > 0;
-  } else snapshot = true;
+  }
+  // (one the app turned off, bootSnapshot "" or [], is none)
+  const snapshot = (Array.isArray(engine.bootSnapshot) ? engine.bootSnapshot.length > 0 : !!engine.bootSnapshot) || !!engine.snapshot;
   return {
     ...options,
     // Left unset with a boot snapshot: the SDK takes it from its boot.json; without one, bootPod's.
