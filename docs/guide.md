@@ -83,7 +83,18 @@ const pod = await bootPod({
 
 ### With `@webpodjs/sdk` Directly
 
-Without the plugin, serve the engine, the Workers and the image yourself and pass them to `Pod.boot`:
+A built-in image by name (`base`, `node`, `node-fast`, `python`) needs nothing served by the app (0.8.2 on): the pod runs in the SDK's execution origin (`Pod.defaultExecutionOrigin`, webpodexec.top), which has the engine, the Workers and the images of the SDK's version, and boots the image there with its boot snapshot, as `bootPod` does:
+
+```ts
+import { Pod } from "@webpodjs/sdk";
+
+const pod = await Pod.boot({ image: "node-fast", persist: "my-workspace" });
+await pod.exec("git", ["--version"]);
+```
+
+Options the app gives win over the image's (`memory`, `engine.bootSnapshot`, `engine.fs`'s `init` fields, `tools`, ...), and `executionOrigin` names an execution origin of your own ([deploy.md](deploy.md), "Execution origin").
+
+To run the pod in the app's page, serve the engine, the Workers and the image yourself and pass them to `Pod.boot`:
 
 ```ts
 import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";

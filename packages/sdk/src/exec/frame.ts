@@ -20,6 +20,7 @@ import type { BootOptions } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
+import { resolveBuiltinImage } from "../images.js";
 import { Rpc, toWireError } from "./wire.js";
 import { guestInfo, hostExecState, podInfo, podOps } from "./pod-ops.js";
 import { type PodShareServer, type ShareOptions, servePodShare } from "./share.js";
@@ -100,7 +101,8 @@ function serve(port: MessagePort, appOrigin: string): void {
       const k = String(key);
       if (pods.has(k)) throw new WebPodError("EINVAL", `pod ${k} exists`);
       const has = new Set(callbacks as CallbackPath[]);
-      const options = bootOptions(k, spec as BootOptions, has);
+      // A built-in image (BootOptions.image) with no FS Worker of the app's: this origin's copy of it.
+      const options = bootOptions(k, await resolveBuiltinImage(spec as BootOptions, location.href), has, spec as BootOptions);
       const p = await Pod.boot(options);
       pods.set(k, p);
       const hx = p.hostExec as HostExecController;
@@ -157,7 +159,7 @@ function serve(port: MessagePort, appOrigin: string): void {
   // Turns the boot spec back into BootOptions: callbacks become events and calls to the app; the
   // guest may not reach the app's origin (its requests leave from here, but its WebSockets would
   // still carry the app's SameSite-less cookies on Firefox), unless the app routes it explicitly.
-  function bootOptions(key: string, spec: BootOptions, has: Set<CallbackPath>): BootOptions {
+  function bootOptions(key: string, spec: BootOptions, has: Set<CallbackPath>, given: BootOptions): BootOptions {
     const log = (source: string) => (level: string, text: string) => rpc.emit("log", { key, source, level, text });
     // Host processes run here, next to the pod (executionOrigin: false: not another frame), on this
     // origin's host-exec/ unless the app names another (frameHostExec).
@@ -166,9 +168,13 @@ function serve(port: MessagePort, appOrigin: string): void {
     if (has.has("engine.onLog")) e.onLog = log("engine");
     if (has.has("engine.onConsole")) e.onConsole = (bytes: Uint8Array) => rpc.emit("console", { key, bytes: new Uint8Array(bytes) });
     const fs = e.fs as { options?: Record<string, unknown> } | undefined;
+    // (the Workers of a resolved image, which the app did not give: their logs are the engine's onLog's)
+    const own = given.engine as { fs?: unknown; net?: unknown } | undefined;
     if (fs && has.has("engine.fs.options.onLog")) e.fs = { ...fs, options: { ...fs.options, onLog: log("fs") } };
+    else if (fs && own?.fs === undefined && has.has("engine.onLog")) e.fs = { ...fs, options: { ...fs.options, onLog: log("engine") } };
     const net = e.net as { options?: Record<string, unknown> } | undefined;
     if (net && has.has("engine.net.options.onLog")) e.net = { ...net, options: { ...net.options, onLog: log("net") } };
+    else if (net && own?.net === undefined && has.has("engine.onLog")) e.net = { ...net, options: { ...net.options, onLog: log("engine") } };
     const app = new URL(appOrigin);
     const deny: NetworkRoute = { host: app.hostname.replace(/^\[|\]$/g, ""), ports: Number(app.port || (app.protocol === "https:" ? 443 : 80)), via: "deny" };
     const network: NetworkOptions = { ...spec.network, routes: [...(spec.network?.routes ?? []), deny] };
