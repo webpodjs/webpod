@@ -13,5 +13,8 @@ export const SPAWN_IPC = "spawn:ipc";
 /** A frame that shares its pods with other pages (pod.share(): the share op, shareState events; 0.8.0 on). */
 export const SHARE = "share";
 
+/** A frame that resolves a built-in image (BootOptions.image) to its own copy when the app gives no engine.fs (0.8.2 on). */
+export const BUILTIN_IMAGE = "image:builtin";
+
 /** What a frame of this SDK does beyond the protocol's version (its ready message's features). */
-export const FEATURES = [WORKSPACE_FIRST, ATTACH_GUEST, SPAWN_IPC, SHARE];
+export const FEATURES = [WORKSPACE_FIRST, ATTACH_GUEST, SPAWN_IPC, SHARE, BUILTIN_IMAGE];

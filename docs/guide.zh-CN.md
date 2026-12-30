@@ -83,7 +83,18 @@ const pod = await bootPod({
 
 ### 直接使用 `@webpodjs/sdk`
 
-不使用插件时，需要自行托管引擎、Worker 与镜像，并传给 `Pod.boot`：
+按名称使用内置镜像（`base`、`node`、`node-fast`、`python`）时，应用无需托管任何文件（0.8.2 起）：pod 运行在 SDK 的执行源（`Pod.defaultExecutionOrigin`，webpodexec.top）中，那里有 SDK 当前版本的引擎、Worker 和镜像，并像 `bootPod` 一样带着启动快照在那里启动该镜像：
+
+```ts
+import { Pod } from "@webpodjs/sdk";
+
+const pod = await Pod.boot({ image: "node-fast", persist: "my-workspace" });
+await pod.exec("git", ["--version"]);
+```
+
+应用给出的选项优先于镜像的（`memory`、`engine.bootSnapshot`、`engine.fs` 的 `init` 字段、`tools` 等），`executionOrigin` 可指定自己的执行源（[deploy.zh-CN.md](deploy.zh-CN.md)，“执行源”）。
+
+要让 pod 运行在应用页面中，需要自行托管引擎、Worker 与镜像，并传给 `Pod.boot`：
 
 ```ts
 import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";

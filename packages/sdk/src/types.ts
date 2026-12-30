@@ -326,7 +326,14 @@ export interface AgentRestart {
 export type IsolationMode = "iso" | "noiso";
 
 export interface BootOptions {
-  /** Built-in image name or OCI reference. */
+  /**
+   * The pod's image. A built-in one by name (`base`, `node`, `node-fast`, `python`, or `webpod/<name>`) with no
+   * `engine.fs` of the app's (or one given as data without `init.imageUrl`) is the execution origin's copy of it
+   * (`images/<name>/` next to its `sdk/`): its disk, host shares, boot snapshots, `hostExec.guestPath` and `tools`,
+   * on that origin's engine, FS and net Workers, each unless the options give it. Such a pod runs in
+   * `Pod.defaultExecutionOrigin` unless `executionOrigin` says otherwise or the app gives an engine of its own
+   * (`engine.manifestUrl`, `engine.fs`), with which `image` is only the pod's label (`pod.config.image`).
+   */
   image?: string;
   /** Guest RAM, e.g. `"256MiB"`, `"1GiB"` or bytes. Default 512MiB. */
   memory?: string | number;
