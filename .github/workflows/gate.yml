@@ -1,0 +1,296 @@
+name: Gate
+# A release candidate's Linux gate (scripts/release/gate-linux.sh) on Actions: its items side by side, one job each
+# (one per browser, e2e in shards too), on the candidate's assets (its GitHub releases: webpodjs/webpod's and
+# webpodjs/webpod-images') and its checkout's tests; then one table of every job's results (the summary job, its job
+# summary and the gate-summary artifact). toolbuild, p9, and real Safari and iOS stay on the team's Mac
+# (docs/contributing/release.md, step 2). A release candidate's tag starts it (the tagged commit's workflow, so
+# it needs no default branch), once its two releases are out; Run workflow runs it again, or for another version.
+on:
+  push:
+    tags: ["v*-rc.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The candidate's version (X.Y.Z or X.Y.Z-rc.N): its releases' assets"
+        required: true
+      ref:
+        description: "The checkout whose tests and gate script run (default: the tag v<version>)"
+        required: false
+      old:
+        description: "The release before (X.Y.Z), for upgrade (default: the newest release before the version)"
+        required: false
+      items:
+        description: "Items to run, space-separated (default: all of the workflow's)"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+# ubuntu-24.04, as e2e.yml's jobs (Playwright's dependencies are not found on 26.04).
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    # (a tag's run waits here for its releases: webpodjs/webpod's release.yml, then webpodjs/webpod-images' tag)
+    timeout-minutes: ${{ github.event_name == 'push' && 360 || 5 }}
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      ref: ${{ steps.plan.outputs.ref }}
+      old: ${{ steps.plan.outputs.old }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REF: ${{ inputs.ref }}
+          OLD: ${{ inputs.old }}
+          ITEMS: ${{ inputs.items }}
+        run: |
+          [ "$GITHUB_EVENT_NAME" = push ] && VERSION=${GITHUB_REF_NAME#v}
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "::error::not a version: $VERSION"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF:-v$VERSION}" >> "$GITHUB_OUTPUT"
+          # The two releases (their SHA256SUMS): a tag's run waits for them, a run by hand fails without them.
+          for r in webpod webpod-images; do
+            until gh release view "v$VERSION" -R "webpodjs/$r" --json assets --jq '.assets[].name' 2> /dev/null | grep -qx SHA256SUMS; do
+              [ "$GITHUB_EVENT_NAME" = push ] || { echo "::error::webpodjs/$r has no release v$VERSION (with its SHA256SUMS)"; exit 1; }
+              echo "waiting for webpodjs/$r's release v$VERSION"
+              sleep 60
+            done
+          done
+          # The release before: the newest of webpodjs/webpod's, not a pre-release, older than the version.
+          if [ -z "$OLD" ]; then
+            OLD=$(gh release list -R webpodjs/webpod --exclude-drafts --exclude-pre-releases -L 50 --json tagName --jq '.[].tagName' | node -e '
+              const v = process.argv[1].replace(/-.*/, ""), n = (s) => s.replace(/^v/, "").split(".").map(Number);
+              const older = (a, b) => { const x = n(a), y = n(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false; };
+              const tags = require("fs").readFileSync(0, "utf8").split("\n").filter((t) => /^v\d+\.\d+\.\d+$/.test(t) && older(t, v));
+              console.log((tags.sort((a, b) => (older(a, b) ? 1 : -1))[0] ?? "").replace(/^v/, ""));' "$VERSION")
+          fi
+          echo "old=$OLD" >> "$GITHUB_OUTPUT"
+          # harness-native's node: host-exec's (packages/host-exec/node-version.json of the checkout)
+          NODE=$(gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/packages/host-exec/node-version.json?ref=${REF:-v$VERSION}" | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
+          export NODE
+          # One entry a job: item, browsers (GATE_BROWSERS), shard (GATE_E2E_SHARD: the e2e items with the longest runs
+          # in a browser, in parts; Playwright splits them by spec file), timeout (minutes: about twice a run on Actions,
+          # with the job's setup), and what it needs: rust (the checkout's Rust build), qemu (webpod-build snapshot), old
+          # (GATE_OLD's assets), container (the image it runs in: harness-native, as root on host-exec's node, the
+          # environment its native expectations are of).
+          node -e '
+            const all = ["chromium", "firefox", "webkit"], wanted = (process.env.ITEMS || "").split(/\s+/).filter(Boolean);
+            const each = (item, timeout, shards = 1, more = {}) => all.flatMap((browsers) => Array.from({ length: shards }, (_, i) =>
+              ({ item, browsers, ...(shards > 1 ? { shard: (i + 1) + "/" + shards } : {}), timeout, ...more })));
+            const jobs = [
+              { item: "sums versions", timeout: 10 },
+              { item: "tree", rust: true, timeout: 30 },
+              ...each("harness", 35),
+              { item: "harness-native", container: "node:" + process.env.NODE, timeout: 20 },
+              ...each("fsw", 20),
+              ...each("e2e", 30, 3),
+              ...each("nodefast", 30, 2),
+              ...each("tools-local", 35),
+              ...each("tools-npm", 25),
+              ...each("loop", 20),
+              ...each("upgrade", 20, 1, { old: true }),
+              ...each("sandbox", 15),
+              { item: "bsnap", browsers: "chromium firefox", rust: true, qemu: true, timeout: 20 },
+              { item: "resume", browsers: "chromium", timeout: 15 },
+              { item: "smoke", timeout: 10 },
+            ].filter((j) => !wanted.length || j.item.split(" ").some((i) => wanted.includes(i)));
+            if (!jobs.length) { console.error("no item of the workflow in: " + wanted.join(" ")); process.exit(1); }
+            for (const j of jobs) {
+              j.name = [j.item.replace(" ", "+"), j.browsers?.replace(" ", "+"), j.shard?.replace("/", "of")].filter(Boolean).join("-");
+              j.browsers ??= ""; j.shard ??= ""; j.container ??= "";
+            }
+            console.log("matrix=" + JSON.stringify({ include: jobs }));' >> "$GITHUB_OUTPUT"
+
+  gate:
+    needs: plan
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.container }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      OLD: ${{ needs.plan.outputs.old }}
+    steps:
+      # The checkout and the repositories gate-linux.sh finds beside it (WEBPOD_TOOLS, WEBPOD_SANDBOX, WEBPOD_EXEC).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          path: webpod
+      - uses: actions/checkout@v4
+        with:
+          repository: webpodjs/webpod-tools
+          path: webpod-tools
+      - uses: actions/checkout@v4
+        with:
+          repository: webpodjs/webpod-sandbox
+          path: webpod-sandbox
+      - uses: actions/checkout@v4
+        with:
+          repository: webpodjs/webpod-exec
+          path: webpod-exec
+
+      # The staged images, their archives, the browsers and a Rust build take most of a runner's disk.
+      - name: Free disk space
+        if: matrix.item != 'sums versions' && matrix.item != 'smoke' && matrix.container == ''
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # (in a container, as root: no sudo)
+      - name: System packages
+        run: $(command -v sudo) apt-get update && $(command -v sudo) apt-get install -y zstd ${{ matrix.rust && 'clang lld' || '' }} ${{ matrix.qemu && 'qemu-system-x86' || '' }}
+
+      # The assets: both releases' files (their SHA256SUMS' list), but the images' file assets
+      # (webpod-image-<name>-<version>--<path>, which the archives have too); webpod-images' SHA256SUMS as SHA256SUMS.images.
+      - name: Assets
+        run: |
+          get() { # get <version> <dir>
+            mkdir -p "$2"
+            for r in webpod webpod-images; do
+              base=https://github.com/webpodjs/$r/releases/download/v$1 sums=SHA256SUMS
+              [ $r = webpod ] || sums=SHA256SUMS.images
+              curl -fsSL --retry 3 "$base/SHA256SUMS" -o "$2/$sums"
+              sed 's/^[0-9a-f]* [ *]//' "$2/$sums" | grep -v -- '--' | xargs -P 4 -I {} curl -fsSL --retry 3 "$base/{}" -o "$2/{}"
+            done
+            ls -l "$2"
+          }
+          get "$VERSION" "$RUNNER_TEMP/assets"
+          if [ "${{ matrix.old }}" = true ]; then
+            [ -n "$OLD" ] || { echo "::error::no release before $VERSION for upgrade (the old input)"; exit 1; }
+            get "$OLD" "$RUNNER_TEMP/old"
+            echo "GATE_OLD=$RUNNER_TEMP/old" >> "$GITHUB_ENV"
+          fi
+
+      # Node 22, but harness-native's: its cases run on the node host-exec is built from (node-version.json's).
+      - id: node
+        run: |
+          if [ "${{ matrix.item }}" = harness-native ]; then
+            echo "version=$(node -p "require('./webpod/packages/host-exec/node-version.json').version")" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=22" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          cache: npm
+          cache-dependency-path: webpod/package-lock.json
+      - run: npm ci
+        working-directory: webpod
+      # The e2e server's (packages/e2e) SDK and Vite plugin; the items' engine, Workers, host-exec and SDK are the
+      # assets' (gate-linux.sh stages them).
+      - run: npm run build -w @webpodjs/sdk && npm run build -w @webpodjs/vite-plugin
+        working-directory: webpod
+
+      - if: matrix.rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown, x86_64-unknown-linux-musl
+      - if: matrix.rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: webpod
+      - name: wasm-bindgen-cli (the version in Cargo.lock)
+        if: matrix.item == 'tree'
+        working-directory: webpod
+        run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+      - if: matrix.item == 'tree'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/webpod/node-src
+          key: host-exec-node-src-${{ hashFiles('webpod/packages/host-exec/node-version.json') }}
+      # webpod-build snapshot runs qemu-system-x86_64 with KVM.
+      - name: KVM
+        if: matrix.qemu
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - if: contains(matrix.browsers, 'chromium') || matrix.item == 'smoke'
+        uses: ./webpod/.github/actions/playwright-browser
+        with:
+          browser: chromium
+          dir: webpod
+      - if: contains(matrix.browsers, 'firefox')
+        uses: ./webpod/.github/actions/playwright-browser
+        with:
+          browser: firefox
+          dir: webpod
+      - if: contains(matrix.browsers, 'webkit')
+        uses: ./webpod/.github/actions/playwright-browser
+        with:
+          browser: webkit
+          dir: webpod
+      # WebKit's web process stops for good at vm.max_map_count's mappings (gate-linux.sh reports its most).
+      - if: contains(matrix.browsers, 'webkit')
+        run: sudo sysctl -w vm.max_map_count=1048576
+
+      - name: gate-linux.sh ${{ matrix.item }}
+        working-directory: webpod
+        env:
+          GATE_BROWSERS: ${{ matrix.browsers || 'chromium' }}
+          GATE_E2E_SHARD: ${{ matrix.shard }}
+        run: |
+          [ "${{ matrix.item }}" = resume ] && export GATE_FIREFOX="$(command -v firefox || true)"
+          sh scripts/release/gate-linux.sh "$RUNNER_TEMP/assets" "$RUNNER_TEMP/out" ${{ matrix.item }}
+
+      # The job's results: status.tsv, the logs, Playwright's traces; not what it staged.
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/out/
+            !${{ runner.temp }}/out/stage/
+            !${{ runner.temp }}/out/roots/
+            !${{ runner.temp }}/out/tool-pkgs/
+            !${{ runner.temp }}/out/npm-tools/
+            !${{ runner.temp }}/out/upgrade-old/
+            !${{ runner.temp }}/out/bsnap-base/
+            !${{ runner.temp }}/out/tmp/
+            !${{ runner.temp }}/out/host-exec-dist.checkout/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Every job's status.tsv in one table: the job summary, and the gate-summary artifact (summary.md, status.tsv).
+  summary:
+    needs: [plan, gate]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      # Each job's out dir as <out>/gate-<job> (the table's logs are <job>/<log>).
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gate-*
+          path: ${{ runner.temp }}/out
+      # (the version, of the release's release.json)
+      - name: release.json
+        run: curl -fsSL --create-dirs -o "$RUNNER_TEMP/assets/release.json" "https://github.com/webpodjs/webpod/releases/download/v${{ needs.plan.outputs.version }}/release.json"
+      - name: Summary
+        run: |
+          rc=0
+          sh scripts/release/gate-linux.sh --summary "$RUNNER_TEMP/assets" "$RUNNER_TEMP/out" "$RUNNER_TEMP"/out/gate-* || rc=$?
+          cat "$RUNNER_TEMP/out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-summary
+          path: |
+            ${{ runner.temp }}/out/summary.md
+            ${{ runner.temp }}/out/status.tsv
+          retention-days: 30
