@@ -4,6 +4,12 @@
 
 本页说明基于 0.8.x 构建的应用迁移到 0.9.0 时需要修改或了解的内容。[发布说明](release-notes/0.9.0.zh-CN.md)列出了全部变化；本页只包括需要应用做些什么的部分。
 
+## 部署
+
+- **一起部署 0.9 的引擎、FS 和 net Worker、host-exec 与 SDK**，与每次发布相同；自建执行源也随之更新（webpodexec.top 提供 `webpod/v0.9.0/`）。Vite 插件会复制全部文件。
+- **新增文件**：SDK 的 `exec/namespace.js`（iframe 对其嵌入方 key 的检查）。若部署时逐一列出文件，需要加上它，响应头与同目录其他文件相同。
+- **webpodexec.top 只提供 0.8 和 0.9 两条版本线**：0.9.0 不再提供 0.7.x（[webpod-exec 的 README](https://github.com/webpodjs/webpod-exec#versions-served)“Versions served”）。使用 SDK 0.7.x 且 pod 用默认执行源（`hostExec.node` 且未设 `executionOrigin`）的应用将无法在那里启动（`ENGINE_UNAVAILABLE`）：请升级，或使用自建执行源，或设置 `executionOrigin: false`。
+
 ## 执行源
 
 - **按嵌入方划分的执行源是新功能，需要显式启用**（[deploy.zh-CN.md](deploy.zh-CN.md)“按嵌入方划分的执行源”）：继续使用 `Pod.defaultExecutionOrigin` 或自己的 `executionOrigin` 的应用无需改动。若应用的页面与其他嵌入方的页面共用一个顶层站点（同一域名的各个子域上的页面），就设置 `Pod.defaultExecutionOrigin = NAMESPACED_EXECUTION_ORIGIN`（或作为 `executionOrigin` 传入），并把同一个值传给 `Pod.listStorage`、`Pod.deleteStorage`、`Pod.listSharedStorage` 和 `Pod.deleteSharedStorage`。

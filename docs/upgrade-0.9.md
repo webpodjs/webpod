@@ -4,6 +4,12 @@
 
 This page covers what an app built on 0.8.x needs to change, or should know, when it moves to 0.9.0. The [release notes](release-notes/0.9.0.md) list everything; this page is only the part that asks something of the app.
 
+## Deploying
+
+- **Deploy 0.9's engine, FS and net Workers, host-exec and SDK together**, as for any release, and an execution origin of your own with them (webpodexec.top serves `webpod/v0.9.0/`). The Vite plugin copies them all.
+- **New file**: the SDK's `exec/namespace.js` (the frame's check of its embedder's key). A deployment that lists its files adds it, with the same headers as its directory's other files.
+- **webpodexec.top serves the 0.8 and 0.9 lines only**: 0.9.0 drops 0.7.x ([webpod-exec's README](https://github.com/webpodjs/webpod-exec#versions-served), "Versions served"). An app on SDK 0.7.x whose pods use the default execution origin (`hostExec.node` and no `executionOrigin`) stops booting there (`ENGINE_UNAVAILABLE`): upgrade it, give it an execution origin of its own, or set `executionOrigin: false`.
+
 ## Execution origin
 
 - **An execution origin per embedder is new and opt-in** ([deploy.md](deploy.md), "An execution origin per embedder"): nothing changes for an app that keeps `Pod.defaultExecutionOrigin` or its own `executionOrigin`. An app whose pages share a top-level site with other embedders' (pages on subdomains of one domain) sets `Pod.defaultExecutionOrigin = NAMESPACED_EXECUTION_ORIGIN` (or gives it as `executionOrigin`), and passes the same value to `Pod.listStorage`, `Pod.deleteStorage`, `Pod.listSharedStorage` and `Pod.deleteSharedStorage`.
