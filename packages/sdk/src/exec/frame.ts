@@ -7,7 +7,9 @@
 // secret); the parent posts "webpod-exec-attach" with the control port. Only a parent whose origin
 // is listed in webpod-exec.json next to this page ({ "hosts": ["https://app.example"] }, or "*" for
 // a shared execution origin: browsers partition its storage by the embedding site) is answered;
-// the page also sends Content-Security-Policy: frame-ancestors with the same origins.
+// the page also sends Content-Security-Policy: frame-ancestors with the same origins. On a host namespaced by its
+// embedder (<key>.<domain>, exec/namespace.ts), only the parent whose key that is: this frame's storage is that
+// embedder's, under any top-level site.
 //
 // On the port the app may only call the ops below; this side only answers them, emits events
 // (logs, console bytes, engine exit) and asks for relay tokens (the app's getToken).
@@ -25,6 +27,7 @@ import { Rpc, toWireError } from "./wire.js";
 import { guestInfo, hostExecState, podInfo, podOps } from "./pod-ops.js";
 import { type PodShareServer, type ShareOptions, servePodShare } from "./share.js";
 import { EXEC_PROTOCOL, FEATURES } from "./protocol.js";
+import { executionKey, namespaceKeyOf } from "./namespace.js";
 import type { HostExecController } from "../host-exec/controller.js";
 
 const here = new URL(location.href);
@@ -39,12 +42,25 @@ const hosts: Promise<string[]> = fetch(new URL("./webpod-exec.json", here), { ca
   .catch(() => []);
 
 let attached = false;
+/** The embedder this frame's host is namespaced for (its key), or null: any embedder that hosts lists. */
+const namespace = namespaceKeyOf(here.hostname);
+
+/** Why `origin` may not attach (a namespace of another embedder's), or null. */
+async function namespaceRefusal(origin: string): Promise<string | null> {
+  if (namespace === null) return null;
+  const key = await executionKey(origin).catch(() => null);
+  return key === namespace ? null : `${origin} is not the embedder of ${here.origin} (its execution origin is ${here.protocol}//${key ?? "?"}.${here.host.slice(namespace.length + 1)})`;
+}
 
 window.addEventListener("message", (event) => {
   const d = event.data as { type?: string; version?: number } | null;
   if (event.source !== parent || d?.type !== "webpod-exec-attach" || !event.ports[0]) return;
   const port = event.ports[0];
-  void hosts.then((allowed) => {
+  void Promise.all([hosts, namespaceRefusal(event.origin)]).then(([allowed, refusal]) => {
+    if (refusal) {
+      port.postMessage({ type: "refused", message: refusal });
+      return port.close();
+    }
     if (!allowed.includes(event.origin) && !allowed.includes("*")) {
       port.postMessage({ type: "refused", message: `${event.origin} is not in ${new URL("./webpod-exec.json", here).href}` });
       return port.close();

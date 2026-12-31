@@ -369,7 +369,10 @@ export interface BootOptions {
    * it cannot read the app's OPFS, IndexedDB, cookies or DOM. Worker and engine URLs are resolved
    * against that page; only `engine.onLog`, `engine.onConsole`, the Workers' `options.onLog`
    * and `network.relay.getToken` may be functions. Pods with the same URL share one frame.
-   * Unset: the pod runs in this page, unless it has `hostExec.node`: then in
+   * `{key}` as the first label of its host name (`https://{key}.webpodexec.top/...`,
+   * `NAMESPACED_EXECUTION_ORIGIN`) is this page's key (`executionKey(location.origin)`): an
+   * execution origin of this page's own, whose storage other pages of the same top-level site
+   * do not share. Unset: the pod runs in this page, unless it has `hostExec.node`: then in
    * `Pod.defaultExecutionOrigin`, so that the code npm installs runs apart from the app.
    * `false`: in this page, host processes too (only for code you trust). docs/deploy.md,
    * "Execution origin".

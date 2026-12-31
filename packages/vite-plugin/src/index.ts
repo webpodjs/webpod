@@ -134,6 +134,14 @@ export interface ExecutionOriginOptions {
   hosts?: string[];
   /** Builds: where its files go, relative to the root. Default `"dist-exec"`. */
   outDir?: string;
+  /**
+   * `vite dev` and `vite preview`: an execution origin of the app's page's own, `<key>.localhost` on `port`
+   * (`executionKey(location.origin)`; `{key}` in `virtual:webpod`'s `executionOrigin`), as
+   * `https://{key}.webpodexec.top/` gives one per embedder (docs/deploy.md, "An execution origin per embedder"). Its
+   * pages are served only to the embedder whose key the host has (the request's `Referer`). For a build, put `{key}`
+   * in `url` instead. Needs a browser that resolves `*.localhost` to loopback.
+   */
+  namespace?: boolean;
 }
 
 export interface PreviewOriginOptions {
@@ -418,6 +426,25 @@ export function executionHeaders(path: string, hosts: string[]): Record<string, 
   return h;
 }
 
+/** The key an execution origin's host name is namespaced for (`<key>.<domain>`, the SDK's exec/namespace.ts), or null. */
+export function namespaceKeyOf(host: string): string | null {
+  const name = host.replace(/:\d+$/, "").toLowerCase();
+  const first = name.split(".")[0];
+  return name.includes(".") && /^[0-9a-f]{32}$/.test(first) ? first : null;
+}
+
+/** The key (the SDK's executionKey) of the origin a `Referer` names, or null. */
+export function refererKey(referer: string | undefined): string | null {
+  if (!referer) return null;
+  let origin: string;
+  try {
+    origin = new URL(referer).origin;
+  } catch {
+    return null;
+  }
+  return origin === "null" ? null : createHash("sha256").update(origin).digest("hex").slice(0, 32);
+}
+
 /**
  * The execution origin's file at `path` (from its root), under webpod/v<version>/: `sdk/` (the SDK's dist, with
  * exec-frame.html) and the asset mounts; and the mount it is in ("sdk/", "host-exec/", ...).
@@ -466,6 +493,12 @@ function serveExecutionOrigin(l: Layout, app: Server, https: HttpsOptions | unde
         return;
       }
       const headers = executionHeaders(path, hosts);
+      // A host of an embedder's own (<key>.localhost): its pages for that embedder only, as webpodexec.top's.
+      const key = namespaceKeyOf(req.headers.host ?? "");
+      if (key !== null && /\.(html?|xhtml|svg|xml)$/i.test(path) && refererKey(req.headers.referer) !== key) {
+        res.writeHead(403, { ...headers, "Content-Type": "text/plain; charset=utf-8" }).end(`this execution origin is the one of the embedder whose key is ${key}\n`);
+        return;
+      }
       if (path === `/${l.executionOrigin!.root}sdk/webpod-exec.json`) {
         res.writeHead(200, { ...headers, "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify({ hosts }));
         return;
@@ -476,7 +509,8 @@ function serveExecutionOrigin(l: Layout, app: Server, https: HttpsOptions | unde
     };
     const server = https ? createHttpsServer(https, handler) : createServer(handler);
     server.on("error", (e) => logger.error(`[webpod] execution origin on port ${port}: ${e.message}`));
-    server.listen(port, "127.0.0.1", () => logger.info(`  webpod execution origin: ${scheme}://127.0.0.1:${port}/${l.executionOrigin!.root} (localhost:${port} for an app on 127.0.0.1)`));
+    const shown = l.executionOrigin!.options.namespace ? `${scheme}://<key>.localhost:${port}/${l.executionOrigin!.root} (<key>: the app page's, executionKey)` : `${scheme}://127.0.0.1:${port}/${l.executionOrigin!.root} (localhost:${port} for an app on 127.0.0.1)`;
+    server.listen(port, "127.0.0.1", () => logger.info(`  webpod execution origin: ${shown}`));
     app.once("close", () => server.close());
   });
 }
@@ -635,9 +669,11 @@ function previewRelay(l: Layout): string {
 
 /** Expression for the URL of the execution origin's exec-frame.html: `url` in a build, else the other loopback name on `port`. */
 function executionFrame(l: Layout): string {
-  const { options: { url, port }, root } = l.executionOrigin!;
+  const { options: { url, port, namespace }, root } = l.executionOrigin!;
+  // (`{key}`, an execution origin per embedder, stays as it is: the URL parser keeps it)
   if (url && l.build) return JSON.stringify(new URL(`${root}sdk/exec-frame.html`, url.endsWith("/") ? url : url + "/").href);
   const p = port ?? '((Number(location.port) || (location.protocol === "https:" ? 443 : 80)) + 2)';
+  if (namespace) return `location.protocol + "//{key}.localhost:" + ${p} + ${JSON.stringify(`/${root}sdk/exec-frame.html`)}`;
   return `location.protocol + "//" + (location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1") + ":" + ${p} + ${JSON.stringify(`/${root}sdk/exec-frame.html`)}`;
 }
 
@@ -657,7 +693,7 @@ function client(l: Layout): string {
       },
     ]),
   );
-  return `import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";
+  return `import { Pod, fsWorker, netWorker, resolveExecutionOrigin } from "@webpodjs/sdk";
 
 /** The plugin's assets, as webpodexec.top's under the SDK's version: <base>webpod/v<version>/. */
 export const base = ${JSON.stringify(l.assets)};
@@ -732,7 +768,9 @@ export async function bootPod(options = {}) {
   // In the execution origin (unless options.executionOrigin is false) its own copies of the
   // assets, the Workers passed as data: the plugin's, or the one of the URL of an exec-frame.html given
   // here (another deploy of the same files, chosen at run time).
-  const frame = typeof options.executionOrigin === "string" ? new URL(options.executionOrigin, location.href).href : executionOrigin;
+  // (with {key} in its host name: this page's own, whose URLs the assets' are)
+  const given = typeof options.executionOrigin === "string" ? new URL(options.executionOrigin, location.href).href : executionOrigin;
+  const frame = given && options.executionOrigin !== false ? await resolveExecutionOrigin(given) : given;
   const exec = options.executionOrigin === false ? null : frame && new URL("../", frame).href;
   const at = (url) => (exec ? exec + url.slice(base.length) : url);
   // Host processes: the plugin's Worker and tree, where the pod runs. In this page only when the

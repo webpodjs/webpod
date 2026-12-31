@@ -7,7 +7,8 @@ import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { build, createServer, preview } from "vite";
-import webpod, { HOST_EXEC_CSP, executionHeaders, parseRange } from "../dist/index.js";
+import webpod, { HOST_EXEC_CSP, executionHeaders, namespaceKeyOf, parseRange, refererKey } from "../dist/index.js";
+import { request as httpRequest } from "node:http";
 
 // The assets are under the SDK's version (webpodexec.top's layout): the app's under webpod/v<version>/, the execution
 // origin's at its root's webpod/v<version>/.
@@ -351,7 +352,7 @@ describe("execution origin", () => {
   test("bootPod({ executionOrigin }): the plugin's, another deploy's URL given at run time, or false", async () => {
     // The module with a Pod.boot that answers its options, run where location is the app's.
     let js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
-    js = js.replace(/^import \{ Pod, fsWorker, netWorker \} from .*$/m, "const Pod = { boot: async (o) => o, defaultPreviewRelay: 'relay' }; const fsWorker = () => 'fs'; const netWorker = () => 'net';");
+    js = js.replace(/^import \{ Pod, fsWorker, netWorker, resolveExecutionOrigin \} from .*$/m, "const Pod = { boot: async (o) => o, defaultPreviewRelay: 'relay' }; const fsWorker = () => 'fs'; const netWorker = () => 'net'; const resolveExecutionOrigin = async (u) => u.replace('{key}', 'k'.repeat(32));");
     globalThis.location = new URL(app.href);
     try {
       const { bootPod, urls } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
@@ -365,6 +366,10 @@ describe("execution origin", () => {
       assert.equal(other.engine.manifestUrl, "https://exec.example.test/webpod/v1/engine/engine-manifest.json");
       assert.equal(other.engine.fs.url, "https://exec.example.test/webpod/v1/fs-worker/worker.js");
       assert.equal(other.engine.fs.init.imageUrl, "https://exec.example.test/webpod/v1/images/base/root.erofs");
+      // An execution origin per embedder: this page's, the assets' URLs its.
+      const keyed = await bootPod({ image: "base", executionOrigin: "https://{key}.exec.example.test/webpod/v1/sdk/exec-frame.html" });
+      assert.equal(keyed.executionOrigin, `https://${"k".repeat(32)}.exec.example.test/webpod/v1/sdk/exec-frame.html`);
+      assert.equal(keyed.engine.fs.url, `https://${"k".repeat(32)}.exec.example.test/webpod/v1/fs-worker/worker.js`);
       const page = await bootPod({ image: "base", executionOrigin: false });
       assert.equal(page.executionOrigin, false);
       assert.equal(page.engine.manifestUrl, urls.engineManifest);
@@ -390,6 +395,76 @@ describe("execution origin", () => {
     const assets = join(outDir, "assets");
     const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
     assert.ok(bundle.includes(`https://exec.example-sandbox.test${E}sdk/exec-frame.html`), "frame URL in the build");
+  });
+});
+
+describe("execution origin per embedder", () => {
+  let server;
+  let app;
+  let port;
+  const key = (origin) => createHash("sha256").update(origin).digest("hex").slice(0, 32);
+  // The execution origin's server by its host name (<key>.localhost), as a browser asks for it.
+  const get = (path, host, referer) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port, path, headers: { host, ...(referer ? { referer } : {}) } }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  before(async () => {
+    fixture();
+    server = await createServer({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin: { namespace: true } })], server: { host: "127.0.0.1", port: 0 } });
+    await server.listen();
+    app = new URL(server.resolvedUrls.local[0]);
+    port = Number(app.port) + 2;
+    for (let i = 0; i < 50; i++) {
+      if (await fetch(`http://127.0.0.1:${port}${E}sdk/webpod-exec.json`).then(() => true, () => false)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  });
+  after(async () => {
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("virtual:webpod's executionOrigin is <key>.localhost, {key} the page's", async () => {
+    const js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
+    assert.ok(js.includes(`export const executionOrigin = location.protocol + "//{key}.localhost:" + `), js.match(/export const executionOrigin.*/)?.[0]);
+  });
+
+  test("its pages only for the embedder whose key the host has", async () => {
+    const embedder = app.origin;
+    const host = `${key(embedder)}.localhost:${port}`;
+    const frame = `${E}sdk/exec-frame.html`;
+    assert.equal(await get(frame, host, embedder + "/"), 200);
+    assert.equal(await get(frame, host, embedder + "/some/page?q"), 200);
+    assert.equal(await get(frame, host, "http://other.example.test/"), 403);
+    assert.equal(await get(frame, host), 403);
+    assert.equal(await get(`${E}sdk/preview-relay.html`, host, "http://other.example.test/"), 403);
+    // Other files as on any host; a host of no embedder's as before.
+    assert.equal(await get(`${E}sdk/exec/frame.js`, host), 200);
+    assert.equal(await get(frame, `127.0.0.1:${port}`), 200);
+  });
+
+  test("namespaceKeyOf and refererKey", () => {
+    const k = key("https://app.example.test");
+    assert.equal(namespaceKeyOf(`${k}.webpodexec.top`), k);
+    assert.equal(namespaceKeyOf(`${k}.localhost:5175`), k);
+    for (const h of ["webpodexec.top", "localhost:5175", "127.0.0.1:5175", k, `a.${k}.localhost`]) assert.equal(namespaceKeyOf(h), null, h);
+    assert.equal(refererKey("https://app.example.test/x/y?z"), k);
+    assert.equal(refererKey("https://app.example.test:443/"), k);
+    for (const r of [undefined, "", "not a url", "data:text/plain,x"]) assert.equal(refererKey(r), null, String(r));
+  });
+
+  test("a build keeps {key} in executionOrigin.url", async () => {
+    const outDir = join(dir, "out-ns");
+    const executionOrigin = { url: "https://{key}.exec.example-sandbox.test/", hosts: ["*"], outDir: join(dir, "exec-ns") };
+    await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin, copy: false })], build: { outDir, emptyOutDir: true } });
+    const assets = join(outDir, "assets");
+    const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
+    assert.ok(bundle.includes(`https://{key}.exec.example-sandbox.test${E}sdk/exec-frame.html`), "frame URL in the build");
   });
 });
 

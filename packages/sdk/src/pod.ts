@@ -163,6 +163,7 @@ import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
 import { DEFAULT_TOOLS, podTools, type PodTools } from "./tools.js";
 import { imageToResolve, resolvedPodId } from "./images.js";
+import { resolveExecutionOrigin } from "./exec/namespace.js";
 
 /**
  * The SDK's own execution origin for this version (docs/deploy.md, "Execution origin"): where pods
@@ -170,6 +171,14 @@ import { imageToResolve, resolvedPodId } from "./images.js";
  * version: relative to this page, ../engine/, ../fs-worker/, ../net-worker/, ../host-exec/.
  */
 export const DEFAULT_EXECUTION_ORIGIN = `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`;
+
+/**
+ * The SDK's execution origin namespaced by its embedder (docs/deploy.md, "An execution origin per embedder"):
+ * `https://<key>.webpodexec.top/...`, the key of the page that boots the pod in place of {key}. Its storage is that
+ * page's origin's, apart from other pages of the same top-level site. For `executionOrigin` or
+ * `Pod.defaultExecutionOrigin`; pods of the default one do not move there.
+ */
+export const NAMESPACED_EXECUTION_ORIGIN = `https://{key}.webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`;
 
 /** Where each LAN of this page lives: pods on one LAN must run in the same place. */
 const lanPlaces = new Map<string, { place: string; pods: number }>();
@@ -554,7 +563,7 @@ export class Pod {
    */
   static async listStorage(options: ListStorageOptions = {}): Promise<PodStorageInfo[]> {
     const { executionOrigin, ...rest } = options;
-    return typeof executionOrigin === "string" ? listRemoteStorage(executionOrigin, rest) : listLocalStorage(rest);
+    return typeof executionOrigin === "string" ? listRemoteStorage(await resolveExecutionOrigin(executionOrigin), rest) : listLocalStorage(rest);
   }
 
   /**
@@ -565,7 +574,8 @@ export class Pod {
    * removes those no pod refers to. Resolves to the stores it removed.
    */
   static async deleteStorage(podId: string, options: DeleteStorageOptions = {}): Promise<{ removed: string[] }> {
-    const { executionOrigin, ...rest } = options;
+    const { executionOrigin: given, ...rest } = options;
+    const executionOrigin = typeof given === "string" ? await resolveExecutionOrigin(given) : given;
     const remote = typeof executionOrigin === "string";
     const done = remote ? await deleteRemoteStorage(executionOrigin, podId, rest) : await deleteLocalStorage(podId, rest);
     // (this page's note of it: under its persist name, which caKey is, or its id)
@@ -581,7 +591,7 @@ export class Pod {
    */
   static async listSharedStorage(options: ListSharedStorageOptions = {}): Promise<SharedStorageInfo> {
     const { executionOrigin, ...rest } = options;
-    return typeof executionOrigin === "string" ? listRemoteSharedStorage(executionOrigin, rest) : listLocalSharedStorage(rest);
+    return typeof executionOrigin === "string" ? listRemoteSharedStorage(await resolveExecutionOrigin(executionOrigin), rest) : listLocalSharedStorage(rest);
   }
 
   /**
@@ -591,7 +601,7 @@ export class Pod {
    */
   static async deleteSharedStorage(options: DeleteSharedStorageOptions): Promise<{ removed: string[]; inUse: string[] }> {
     const { executionOrigin, ...rest } = options ?? ({} as DeleteSharedStorageOptions);
-    return typeof executionOrigin === "string" ? deleteRemoteSharedStorage(executionOrigin, rest) : deleteLocalSharedStorage(rest);
+    return typeof executionOrigin === "string" ? deleteRemoteSharedStorage(await resolveExecutionOrigin(executionOrigin), rest) : deleteLocalSharedStorage(rest);
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
@@ -622,7 +632,9 @@ export class Pod {
     const image = imageToResolve(options);
     const ownEngine = !!options.engine?.manifestUrl || options.engine?.fs !== undefined;
     const defaulted = options.executionOrigin === undefined && (options.hostExec?.node === true || (image !== null && !ownEngine)) && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
-    const execution = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
+    const given = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
+    // (an execution origin namespaced by its embedder: this page's)
+    const execution = typeof given === "string" ? await resolveExecutionOrigin(given) : given;
     if (typeof execution === "string") {
       const release = claimLan(options, new URL(execution, globalThis.location?.href).href);
       try {
