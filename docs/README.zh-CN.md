@@ -21,7 +21,7 @@
 | [升级到 0.4](upgrade-0.4.zh-CN.md) | [English](upgrade-0.4.md) |
 | [升级到 0.3](upgrade-0.3.zh-CN.md) | [English](upgrade-0.3.md) |
 
-发布说明：[0.8.2](release-notes/0.8.2.zh-CN.md)、[0.8.1](release-notes/0.8.1.zh-CN.md)、[0.8.0](release-notes/0.8.0.zh-CN.md)、[0.7.2](release-notes/0.7.2.zh-CN.md)、[0.7.1](release-notes/0.7.1.zh-CN.md)、[0.7.0](release-notes/0.7.0.zh-CN.md)、[0.6.1](release-notes/0.6.1.zh-CN.md)、[0.6.0](release-notes/0.6.0.zh-CN.md)、[0.5.1](release-notes/0.5.1.zh-CN.md)、[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
+发布说明：[0.9.0](release-notes/0.9.0.zh-CN.md)、[0.8.2](release-notes/0.8.2.zh-CN.md)、[0.8.1](release-notes/0.8.1.zh-CN.md)、[0.8.0](release-notes/0.8.0.zh-CN.md)、[0.7.2](release-notes/0.7.2.zh-CN.md)、[0.7.1](release-notes/0.7.1.zh-CN.md)、[0.7.0](release-notes/0.7.0.zh-CN.md)、[0.6.1](release-notes/0.6.1.zh-CN.md)、[0.6.0](release-notes/0.6.0.zh-CN.md)、[0.5.1](release-notes/0.5.1.zh-CN.md)、[0.5.0](release-notes/0.5.0.zh-CN.md)、[0.4.4](release-notes/0.4.4.zh-CN.md)、[0.4.3](release-notes/0.4.3.zh-CN.md)、[0.4.2](release-notes/0.4.2.zh-CN.md)、[0.4.1](release-notes/0.4.1.zh-CN.md)、[0.4.0](release-notes/0.4.0.zh-CN.md)、[0.3.4](release-notes/0.3.4.zh-CN.md)、[0.3.3](release-notes/0.3.3.zh-CN.md)、[0.3.2](release-notes/0.3.2.zh-CN.md)、[0.3.1](release-notes/0.3.1.zh-CN.md)、[0.3.0](release-notes/0.3.0.zh-CN.md)。
 
 ## 参与贡献
 
