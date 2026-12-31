@@ -5,9 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A pull request's newer push cancels its run; every push to main and develop gets a run of its own, to the end, so a
+# failure there is that commit's.
 concurrency:
-  group: e2e-${{ github.ref }}
-  cancel-in-progress: true
+  group: e2e-${{ github.ref }}${{ github.event_name != 'pull_request' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The Linux jobs run on ubuntu-24.04, not ubuntu-latest: on the ubuntu-26.04 image that ubuntu-latest is moving to,
 # apt sees only packages.microsoft.com, and "playwright install --with-deps" finds none of its packages (gstreamer,
@@ -16,6 +18,7 @@ jobs:
   playwright:
     name: playwright (${{ matrix.browser }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -55,12 +58,13 @@ jobs:
             packages/e2e/test-results/
 
   # Real Safari and iOS Simulator on a GitHub macOS runner. Informational until
-  # validated on the team's macOS machine. Not on pull requests: macOS runners are
-  # scarce, and a pull request's checks waited for one that never came; pushes to
-  # main and develop and a manual run (workflow_dispatch) still run it.
+  # validated on the team's macOS machine. Only when asked for (workflow_dispatch) or scheduled: macOS runners are
+  # scarce, and the pull requests' and pushes' runs waited for one that never came (then failed). Real Safari and iOS
+  # are checked on a Mac of the team's instead.
   macos:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: macos-15
+    timeout-minutes: 45
     continue-on-error: true
     defaults:
       run:
@@ -109,6 +113,7 @@ jobs:
   host-exec:
     name: host-exec (${{ matrix.browser }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -143,6 +148,7 @@ jobs:
   host-exec-webkit26:
     name: host-exec (webkit 26)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -173,6 +179,8 @@ jobs:
   host-exec-net:
     name: host-exec net (${{ matrix.browser }})
     runs-on: ubuntu-24.04
+    # (a cold Rust cache builds wasm-bindgen-cli and the Workers' wasm first)
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -208,10 +216,12 @@ jobs:
       - run: npx playwright test host-only.spec.ts host-fifo.spec.ts --project=${{ matrix.browser }}
         working-directory: packages/e2e
 
+  # The probes' matrix, of the Playwright jobs (it does not wait for the macos job).
   matrix:
-    needs: [playwright, macos]
+    needs: [playwright]
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
