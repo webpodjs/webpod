@@ -109,15 +109,17 @@ jobs:
           path: packages/e2e/test-results/probe/
           if-no-files-found: ignore
 
-  # Host mode's node Worker (@webpodjs/host-exec): packages/host-exec/test/cases.js as host processes.
+  # Host mode's node Worker (@webpodjs/host-exec): packages/host-exec/test/cases.js as host processes, in two parts
+  # side by side (SHARD: every other case), each in a browser of its own.
   host-exec:
-    name: host-exec (${{ matrix.browser }})
+    name: host-exec (${{ matrix.browser }}, ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         browser: [chromium, webkit]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -138,7 +140,32 @@ jobs:
       - run: npm run test:browser -w @webpodjs/host-exec
         env:
           BROWSERS: ${{ matrix.browser }}
-      # The same cases through the SDK's hostExec controller.
+          SHARD: ${{ matrix.shard }}/2
+
+  # Host processes through the SDK's hostExec controller (packages/e2e/tests/host-exec.spec.ts), beside the cases above.
+  host-exec-sdk:
+    name: host-exec sdk (${{ matrix.browser }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/webpod/node-src
+          key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
+      - run: npm run build -w @webpodjs/abi -w @webpodjs/host-exec
+        env:
+          WEBPOD_HOST_EXEC_STRICT: "1"
+      - run: npx playwright install --with-deps ${{ matrix.browser }} || { sleep 10; npx playwright install --with-deps ${{ matrix.browser }}; }
       - run: npm run build -w @webpodjs/sdk
       - run: npx playwright test host-exec.spec.ts --project=${{ matrix.browser }}
         working-directory: packages/e2e
@@ -146,9 +173,13 @@ jobs:
   # Safari 26's engine (iOS 26, which many users still run): the host-exec cases on WebKit 26.6, the last WebKit 26 of
   # Playwright (1.63.0), beside the repository's Playwright and its WebKit 27.
   host-exec-webkit26:
-    name: host-exec (webkit 26)
+    name: host-exec (webkit 26, ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -173,6 +204,7 @@ jobs:
         env:
           BROWSERS: webkit
           PLAYWRIGHT: ${{ runner.temp }}/pw-webkit26/node_modules/playwright
+          SHARD: ${{ matrix.shard }}/2
 
   # Host sockets through a real net Worker: packages/host-exec/test/net-cases.js, without the
   # registry.npmjs.org cases (--no-internet); then a host-only pod (packages/e2e/tests/host-only.spec.ts, host-fifo.spec.ts).
