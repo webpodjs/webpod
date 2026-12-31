@@ -1,8 +1,11 @@
 name: E2E
+# A change of documentation only (docs/, Markdown files) runs no E2E; the CI workflow still runs.
 on:
   push:
     branches: [main, develop]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
 
 # A pull request's newer push cancels its run; every push to main and develop gets a run of its own, to the end, so a
