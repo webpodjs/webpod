@@ -25,24 +25,9 @@ jobs:
       - run: cargo check -p webpod-abi -p webpod-virtio -p webpod-net -p webpod-net-wasm -p webpod-fs -p webpod-host -p webpod-relay-proto -p webpod-agent-proto --target wasm32-unknown-unknown
       - run: cargo build -p webpod-agent --release --target x86_64-unknown-linux-musl
 
-  js:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      # Node's source for @webpodjs/host-exec's build (node-version.json pins it).
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/webpod/node-src
-          key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
-      - run: npm install
-      - run: npm run build
-      - run: npm test
-
+  # The packages' build and tests (npm run build, npm test), with a real webpod-agent for the SDK's round trips
+  # (packages/sdk/test/agent.test.js).
   sdk-agent:
-    # SDK <-> real webpod-agent round trips (packages/sdk/test/agent.test.js).
     runs-on: ubuntu-24.04
     # A failed round trip can leave an agent running and the test runner waiting for it.
     timeout-minutes: 30
