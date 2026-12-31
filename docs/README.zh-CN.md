@@ -13,6 +13,7 @@
 | [部署与安全隔离](deploy.zh-CN.md) | [English](deploy.md) |
 | [宿主进程（快速 Node.js）](host-exec.zh-CN.md) | [English](host-exec.md) |
 | [WebAssembly 命令行工具（`wpm`）](tools.zh-CN.md) | [English](tools.md) |
+| [升级到 0.9](upgrade-0.9.zh-CN.md) | [English](upgrade-0.9.md) |
 | [升级到 0.8](upgrade-0.8.zh-CN.md) | [English](upgrade-0.8.md) |
 | [升级到 0.7](upgrade-0.7.zh-CN.md) | [English](upgrade-0.7.md) |
 | [升级到 0.6](upgrade-0.6.zh-CN.md) | [English](upgrade-0.6.md) |

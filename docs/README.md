@@ -13,6 +13,7 @@ For app authors embedding webpod.
 | [Deployment & Isolation](deploy.md) | [简体中文](deploy.zh-CN.md) |
 | [Host Processes (Fast Node.js)](host-exec.md) | [简体中文](host-exec.zh-CN.md) |
 | [WebAssembly CLI Tools (`wpm`)](tools.md) | [简体中文](tools.zh-CN.md) |
+| [Upgrading to 0.9](upgrade-0.9.md) | [简体中文](upgrade-0.9.zh-CN.md) |
 | [Upgrading to 0.8](upgrade-0.8.md) | [简体中文](upgrade-0.8.zh-CN.md) |
 | [Upgrading to 0.7](upgrade-0.7.md) | [简体中文](upgrade-0.7.zh-CN.md) |
 | [Upgrading to 0.6](upgrade-0.6.md) | [简体中文](upgrade-0.6.zh-CN.md) |
