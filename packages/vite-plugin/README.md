@@ -112,6 +112,7 @@ Its files are under `webpod/v<version>/`, as on `webpodexec.top`, so a build of 
   - at its root, `_headers` (Netlify, Cloudflare Pages) with the headers of the table in `docs/deploy.md` and the caching above. Other hosts need them too.
 
   Host it on another site than the app, at `url`: the frame is then `<url>webpod/v<version>/sdk/exec-frame.html`.
+- An execution origin per embedder (`docs/deploy.md`, "An execution origin per embedder"): `executionOrigin: { namespace: true }` serves it on `<key>.localhost` under `vite dev` and `vite preview` (`virtual:webpod`'s `executionOrigin` has `{key}`, which `bootPod` fills in with the page's key), its pages only to the embedder of that key; for a build, `{key}` in `url` (`"https://{key}.exec.example-sandbox.net/"`), on a host that does the same (webpodjs/webpod-exec's Worker).
 
 ## Host processes
 

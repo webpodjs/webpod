@@ -283,6 +283,25 @@ const pod = await Pod.boot({
 
 **共享的执行源**（一个域名服务多个应用，类似预览域名）可以接纳任何应用（`{ "hosts": ["*"] }`、`frame-ancestors *`）：浏览器按顶层站点对嵌入 iframe 的存储进行分区，因此每个应用都会得到一个空的、独立的执行源。它的 iframe 页面还会得到 `connect-src 'self' https:`（vite 插件的 `executionHeaders(path, ["*"])`），因为各应用自己的镜像和启动快照位于别处（带 CORS 和 `Cross-Origin-Resource-Policy: cross-origin`）；iframe 的页面只运行 SDK 自己的脚本（`script-src 'self'`）。
 
+### 按嵌入方划分的执行源
+
+当许多嵌入方共用同一个顶层站点时，按顶层站点分区并不够：同一个域名下的各个顶层页面（例如 IDE 为每个站点打开的标签页，位于 `<site>.apps.example` 这样的共享域名的子域上）都会在该域名的站点下嵌入同一个执行源，于是它们的 pod 共用一个存储分区，其中任何一个都能启动、读取或删除其他页面的 pod。按嵌入方划分命名空间的执行源为每个嵌入页面的源提供各自的执行源：主机名第一段为 `{key}` 时，例如 `NAMESPACED_EXECUTION_ORIGIN`（`https://{key}.webpodexec.top/webpod/v<SDK 版本>/sdk/exec-frame.html`），`{key}` 即启动 pod 的页面的 key。浏览器按 iframe 自己的源以及顶层站点为其存储分区，所以 `<key>.webpodexec.top` 在任何顶层站点下都有自己的存储。
+
+```js
+import { NAMESPACED_EXECUTION_ORIGIN, Pod } from "@webpodjs/sdk";
+
+Pod.defaultExecutionOrigin = NAMESPACED_EXECUTION_ORIGIN; // 或者只对一次启动使用 executionOrigin: NAMESPACED_EXECUTION_ORIGIN
+const pod = await Pod.boot({ image: "node-fast", hostExec: { node: true } });
+// Pod.listStorage、deleteStorage、listSharedStorage 和 deleteSharedStorage 接受同样的模板。
+const pods = await Pod.listStorage({ executionOrigin: NAMESPACED_EXECUTION_ORIGIN });
+```
+
+- **key**：`executionKey(origin)`，对嵌入方序列化后的源做 SHA-256，取前 16 字节，写成 32 位小写十六进制（启动 pod 的页面的 `location.origin`；不透明源没有 key）。`resolveExecutionOrigin(url)` 返回填入本页面 key 的 URL，不含 `{key}` 的 URL 原样返回。
+- **只有它的嵌入方能连接。** 主机名第一段为 32 位十六进制的执行源，其 iframe 只应答 key 与之相符的页面，并且在打开任何存储之前就做这项检查（其他嵌入方得到 `UNSUPPORTED`："is not the embedder of"）。该主机也只把页面（HTML）提供给 `Referer` 属于该嵌入方源的请求；SDK 创建的 iframe 总是把本页面的源作为 referrer 发送（`referrerPolicy="origin"`），不受页面自身策略影响。
+- **需要显式启用。** `Pod.defaultExecutionOrigin` 仍为 `https://webpodexec.top/...`：其中的 pod 保留原有存储，不会迁移到按嵌入方划分的执行源，后者从空开始。
+- **自行托管**：在每个 `<key>.<domain>` 名称上提供同样的文件（通配 DNS 记录和通配路由；`*.<domain>` 的证书），对页面做上述 `Referer` 检查，并且只提供其 iframe 会检查嵌入方的 SDK 版本（导出 `NAMESPACED_EXECUTION_ORIGIN` 的版本）：更早的 iframe 接纳其 `webpod-exec.json` 列出的任何应用（包括 `"*"`），其他嵌入方就能进入该 key 的存储。webpodjs/webpod-exec 为 webpodexec.top 做了这些。
+- 使用 vite 插件时，`executionOrigin: { namespace: true }` 在 `vite dev` 和 `vite preview` 下于 `<key>.localhost`（端口 + 2）上提供执行源，需要浏览器把 `*.localhost` 解析到回环地址；构建时在 `url` 中写 `{key}`（`url: "https://{key}.exec.example-sandbox.net/"`）。
+
 ### 执行源中的存储
 
 pod 的存储（数据磁盘、工作区、快照、pod CA）属于执行源，**并按嵌入它的应用站点分区**：同一个 pod 被另一个站点嵌入时从空开始；迁移到另一个域名的应用会丢失它的 pod；清除应用站点的数据会清除它们。目前的 pod 位于应用自己的源中；对单个应用而言没有任何变化。`Pod.listStorage({ executionOrigin })` 和 `Pod.deleteStorage(id, { executionOrigin })` 在 iframe 中运行，因此能找到这些 pod；0.5 之前部署的执行源对它们回答 `UNSUPPORTED`。

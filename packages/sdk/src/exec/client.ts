@@ -306,6 +306,9 @@ async function openFrame(url: string): Promise<Frame> {
   const iframe = doc.createElement("iframe");
   iframe.title = "webpod execution origin";
   iframe.allow = "cross-origin-isolated";
+  // Its request names this page's origin whatever the page's referrer policy: an execution origin namespaced by its
+  // embedder (exec/namespace.ts) serves its frame only to the embedder whose key its host has.
+  iframe.referrerPolicy = "origin";
   iframe.setAttribute("aria-hidden", "true");
   iframe.style.cssText = "position:absolute;width:0;height:0;border:0;visibility:hidden";
   iframe.src = new URL(url, location.href).href;

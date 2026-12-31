@@ -101,6 +101,38 @@ test('execution origin: refused when same-site, not admitted, given functions, o
   expect(await page.locator('iframe[title="webpod execution origin"]').count()).toBe(0);
 });
 
+// An execution origin per embedder (docs/deploy.md, "An execution origin per embedder"): {key} in its host name is the
+// page's key, <key>.localhost here (the fixture's execution origin answers every name). The frame there attaches only
+// to the page whose key that is: another site's page that frames it is refused before it opens any storage.
+test('execution origin per embedder: {key} is this page\'s, another embedder is refused', async ({ page }) => {
+  test.setTimeout(120_000);
+  const port = new URL(EXEC).port;
+  await page.goto(`${BASE}/exec-security/blank.html`);
+  const r = await page.evaluate(async ([port]) => {
+    const { Pod, executionKey } = await import('/sdk/index.js');
+    const mock = { memory: '256MiB', engine: { manifestUrl: '/host-mock/manifest.json' } };
+    const template = `http://{key}.localhost:${port}/sdk/exec-frame.html`;
+    const out: Record<string, unknown> = { key: await executionKey(location.origin) };
+    const pod = await Pod.boot({ ...mock, executionOrigin: template });
+    out.echo = (await pod.exec('echo', ['namespaced'])).stdout;
+    out.frame = document.querySelector<HTMLIFrameElement>('iframe[title="webpod execution origin"]')?.src;
+    out.referrerPolicy = document.querySelector<HTMLIFrameElement>('iframe[title="webpod execution origin"]')?.referrerPolicy;
+    out.listed = Array.isArray(await Pod.listStorage({ executionOrigin: template }));
+    await pod.dispose();
+    // The execution origin of another embedder (its key), framed by this page.
+    const other = await executionKey('https://other.example.test');
+    out.other = await Pod.boot({ ...mock, executionOrigin: `http://${other}.localhost:${port}/sdk/exec-frame.html` }).then(() => 'booted', (e) => e.message);
+    return out;
+  }, [port] as const);
+  console.log('exec namespace', JSON.stringify(r));
+  expect(r.key).toMatch(/^[0-9a-f]{32}$/);
+  expect(r.echo).toBe('namespaced\n');
+  expect(r.frame).toBe(`http://${r.key}.localhost:${port}/sdk/exec-frame.html`);
+  expect(r.referrerPolicy).toBe('origin');
+  expect(r.listed).toBe(true);
+  expect(r.other).toMatch(/^UNSUPPORTED: .*refused this app: http:\/\/localhost:\d+ is not the embedder of http:\/\/[0-9a-f]{32}\.localhost:\d+/);
+});
+
 // The guest's requests leave from the execution origin, which the app's cookies do not follow on
 // fetch (the net Worker omits credentials), but Firefox would send its SameSite-less ones with a
 // WebSocket: so the frame denies the app's origin to the guest. The app must have a name the guest

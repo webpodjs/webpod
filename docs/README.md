@@ -55,3 +55,4 @@ How webpod works inside, and the protocols between its parts. English only.
 - [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)
 - [Listening ports (pod.net.on("listen"))](design/listen-events.md)
 - [Sharing a pod with another page (pod.share, Pod.attach)](design/pod-share.md)
+- [An execution origin per embedder](design/exec-namespace.md)
