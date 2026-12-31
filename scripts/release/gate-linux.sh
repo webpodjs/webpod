@@ -2,6 +2,7 @@
 # The Linux side of a release's gate: the items below on this checkout (the candidate's
 # commit: its test tree) and the candidate's assets, one after the other, a log each, and a summary table.
 #   scripts/release/gate-linux.sh <assets dir> <out dir> [item...]
+#   scripts/release/gate-linux.sh --summary <assets dir> <out dir> <item out dir>...
 # <assets dir>: scripts/release/build-assets.sh's output or the GitHub release's files (SHA256SUMS, release.json, the
 # engine, the npm tarballs), with webpodjs/webpod-images' release of the version (its release.sh's output: the images
 # with their boot snapshots, the npm tree, images.json, and its SHA256SUMS as SHA256SUMS.images). Items (default: all,
@@ -19,8 +20,9 @@
 #                out) against its reviewed build in GATE_TOOLS (its sha256 in GATE_TOOLS/SHA256SUMS when it was built at
 #                this commit, else its tarball or its line in GATE_TOOLS/DIGESTS), one npm has against npm's;
 #                publish.sh --dry-run of the new ones
-#   harness      host-exec's browser harness (test/run.mjs) in the browsers, --native, --net, --native --net; the
-#                checkout's host-exec and net Worker builds, else (a fresh worktree) the assets'
+#   harness      host-exec's browser harness (test/run.mjs) in the browsers, and --net in them; the checkout's
+#                host-exec and net Worker builds, else (a fresh worktree) the assets'
+#   harness-native  the harness's cases on this node (--native, --native --net), which must be node-version.json's
 #   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1); the
 #                checkout's FS Worker and SDK builds, else (a fresh worktree) the assets'
 #   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
@@ -47,7 +49,11 @@
 #   sandbox      preview-sandbox.spec: webpodjs/webpod-sandbox (WEBPOD_SANDBOX) built with its versions and this one, served by wrangler
 #                dev; each version's relay with its SDK, and a vite dev server's HMR through this one
 #   smoke        scripts/release/smoke.sh, the quick start (SMOKE_PREVIEW=app: the preview on the app's origin)
-# Env: GATE_BROWSERS (default "chromium firefox webkit"), GATE_OLD, GATE_TOOLS, GATE_TOOLBUILD, GATE_SKIP_BUILD, GATE_FIREFOX,
+# --summary: the items' results of several out dirs (each a run of some items: an item in some browsers, a shard of
+# it) as one: <out dir>/status.tsv and summary.md, an item's line from all of theirs (fail if one failed, else pass if
+# one passed), its logs under each one's directory name.
+# Env: GATE_BROWSERS (default "chromium firefox webkit"), GATE_E2E_SHARD (i/n: the i-th of n parts of each e2e item's
+# specs, Playwright's --shard), GATE_OLD, GATE_TOOLS, GATE_TOOLBUILD, GATE_SKIP_BUILD, GATE_FIREFOX,
 # GATE_KEEP_TMP (each item's TMPDIR, <out>/tmp/<item>, is removed after it: browsers leave profiles and files there),
 # WEBPOD_TOOLS (a checkout of https://github.com/webpodjs/webpod-tools, the tool packages' recipes: toolbuild's and
 # tools-local's list of tools; default ../webpod-tools beside this checkout), WEBPOD_SANDBOX and WEBPOD_EXEC (checkouts of
@@ -61,6 +67,9 @@
 # for good at that limit, a large heap's GC retrying an madvise that fails), and how many copies of new files
 # (FileSystemWritableStream-*, createWritable's) it left in the item's TMPDIR.
 set -u
+ALL_ITEMS="sums versions tree toolbuild harness harness-native fsw e2e nodefast tools-local tools-npm loop bsnap resume upgrade p9 sandbox smoke"
+summary=
+[ "${1:-}" = --summary ] && summary=1 && shift
 here=$(cd "$(dirname "$0")/../.." && pwd)
 tools=${WEBPOD_TOOLS:-$here/../webpod-tools}/scripts/tools
 sandbox=${WEBPOD_SANDBOX:-$here/../webpod-sandbox}
@@ -69,7 +78,8 @@ assets=$(cd "${1:?usage: gate-linux.sh <assets dir> <out dir> [item...]}" && pwd
 mkdir -p "${2:?usage: gate-linux.sh <assets dir> <out dir> [item...]}"
 out=$(cd "$2" && pwd)
 shift 2
-items=${*:-sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap resume upgrade p9 sandbox smoke}
+items=${*:-$ALL_ITEMS}
+[ -n "$summary" ] && items=
 browsers=${GATE_BROWSERS:-chromium firefox webkit}
 version=$(node -p "require('$assets/release.json').version")
 target=${CARGO_TARGET_DIR:-$here/target}
@@ -271,14 +281,26 @@ item_harness() {
     (cd "$here/packages/host-exec" && BROWSERS=$b node test/run.mjs) > "$l/$b.log" 2>&1 || ok=
     detail="$detail$(grep -E "^$b: " "$l/$b.log" | tail -1); "
   done
-  (cd "$here/packages/host-exec" && node test/run.mjs --native) > "$l/native.log" 2>&1 || ok=
-  detail="$detail$(grep -E '^native ' "$l/native.log" | tail -1); "
   (cd "$here/packages/host-exec" && BROWSERS=$(echo $browsers | tr ' ' ,) node test/run.mjs --net) > "$l/net.log" 2>&1 || ok=
-  detail="$detail--net: $(grep -E '^[a-z]+: [0-9]+/[0-9]+' "$l/net.log" | tr '\n' ' ')"
-  (cd "$here/packages/host-exec" && node test/run.mjs --native --net) > "$l/native-net.log" 2>&1 || ok=
-  detail="$detail; --native --net: $(grep -E '^native ' "$l/native-net.log" | tail -1)"
+  detail="$detail--net: $(grep -E '^[a-z]+: [0-9]+/[0-9]+' "$l/net.log" | tr '\n' ' ' | sed 's/ $//')"
   unlink_assets host-exec and net Worker
   [ -n "$ok" ] && record harness pass "$detail" "$l" || record harness fail "$detail" "$l"
+}
+
+item_harness_native() {
+  l=$out/harness-native; mkdir -p "$l"
+  use_checkout_host_exec
+  link_assets harness-native host-exec net-worker || return
+  ok=1; detail=
+  (cd "$here/packages/host-exec" && node test/run.mjs --native) > "$l/native.log" 2>&1 || ok=
+  detail="$(grep -E '^native ' "$l/native.log" | tail -1)"
+  (cd "$here/packages/host-exec" && node test/run.mjs --native --net) > "$l/native-net.log" 2>&1 || ok=
+  detail="$detail; --native --net: $(grep -E '^native ' "$l/native-net.log" | tail -1)"
+  # (the cases' expected output is of that node: another one fails some)
+  want=$(node -p "require('$here/packages/host-exec/node-version.json').version")
+  [ "$(node -p 'process.versions.node')" = "$want" ] || detail="$detail; this node is not node-version.json's v$want"
+  unlink_assets host-exec and net Worker
+  [ -n "$ok" ] && record harness-native pass "$detail" "$l" || record harness-native fail "$detail" "$l"
 }
 
 item_fsw() {
@@ -327,13 +349,14 @@ e2e_run() {
   use_assets_host_exec
   b=$(busy 4173 4174 4175 4176 4177 4178)
   [ -z "$b" ] || { record "$name" fail "port $b in use: a server left running (Playwright would use it)" ""; return; }
-  ok=1; detail=
+  ok=1; detail=${GATE_E2E_SHARD:+shard $GATE_E2E_SHARD: }
   : > "$l/failed.txt"
   for b in $browsers; do
     [ "$b" = webkit ] && { rm -f "$l/webkit-maps.txt"; maps_watch "$l/webkit-maps.txt" & watcher=$!; copies0=$(copies); }
     # shellcheck disable=SC2086
-    env WEBPOD_E2E_POD=1 WEBPOD_E2E_ROOTS="$roots" WEBPOD_E2E_SDK="$stage/sdk" $envs sh -c 'cd "$1" && shift && npx playwright test "$@"' _ "$e2e" "$@" --project="$b" --workers=1 --output="$l/results-$b" > "$l/$b.log" 2>&1 || ok=
-    detail="$detail$b: $(counts "$l/$b.log")"
+    env WEBPOD_E2E_POD=1 WEBPOD_E2E_ROOTS="$roots" WEBPOD_E2E_SDK="$stage/sdk" $envs sh -c 'cd "$1" && shift && npx playwright test "$@"' _ "$e2e" "$@" --project="$b" --workers=1 ${GATE_E2E_SHARD:+--shard="$GATE_E2E_SHARD"} --output="$l/results-$b" > "$l/$b.log" 2>&1 || ok=
+    # (a shard can have no tests: Playwright's shards are of files)
+    c=$(counts "$l/$b.log"); detail="$detail$b: ${c:-no tests}"
     if [ -n "${watcher:-}" ]; then
       kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; watcher=
       detail="$detail, a web process's most mappings $(cat "$l/webkit-maps.txt" 2>/dev/null || echo "?") (vm.max_map_count $max_maps)"
@@ -552,6 +575,7 @@ for i in $items; do
   rm -rf "$TMPDIR" && mkdir -p "$TMPDIR"
   case $i in
     sums|versions|tree|harness|fsw|e2e|nodefast|toolbuild|loop|bsnap|resume|upgrade|p9|sandbox|smoke) "item_$i" ;;
+    harness-native) item_harness_native ;;
     tools-local) item_tools_local ;;
     tools-npm) item_tools_npm ;;
     *) echo "unknown item $i" >&2 ;;
@@ -559,13 +583,24 @@ for i in $items; do
   [ -n "${GATE_KEEP_TMP:-}" ] || rm -rf "$TMPDIR"
 done
 use_checkout_host_exec
+# --summary: the out dirs' lines of each item as one line
+if [ -n "$summary" ]; then
+  : > "$status"
+  for i in $ALL_ITEMS; do
+    for d in "$@"; do
+      [ -f "$d/status.tsv" ] && awk -F'\t' -v i="$i" -v d="$(basename "$d")" '$1 == i { print $2 "\t" $3 "\t" ($4 == "" ? "" : d "/" $4) }' "$d/status.tsv"
+    done | awk -F'\t' -v i="$i" '
+      { r[$1] = 1; t = t (t == "" ? "" : "; ") $2; if ($3 != "") g = g (g == "" ? "" : ", ") $3 }
+      END { if (NR) print i "\t" (r["fail"] ? "fail" : r["pass"] ? "pass" : "skip") "\t" t "\t" g }' >> "$status"
+  done
+fi
 {
   echo "# Linux gate of $version on $(git -C "$here" rev-parse --short HEAD) ($(date -u +%Y-%m-%d); vm.max_map_count $max_maps)"
   echo
   echo "| Item | Result | | Log |"
   echo "|---|---|---|---|"
   # in the order of the items' list
-  for i in sums versions tree toolbuild harness fsw e2e nodefast tools-local tools-npm loop bsnap resume upgrade p9 sandbox smoke; do
+  for i in $ALL_ITEMS; do
     grep "^$i	" "$status" | while IFS='	' read -r item res detail lg; do printf '| %s | **%s** | %s | %s |\n' "$item" "$res" "$detail" "${lg:+\`$lg\`}"; done
   done
 } > "$out/summary.md"
