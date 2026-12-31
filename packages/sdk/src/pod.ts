@@ -162,6 +162,8 @@ import { forgetStorage, noteStorage, originOf } from "./storage-registry.js";
 import type { FsEphemeral } from "./host/devices.js";
 import { VERSION } from "./version.js";
 import { DEFAULT_TOOLS, podTools, type PodTools } from "./tools.js";
+import { imageToResolve, resolvedPodId } from "./images.js";
+import { resolveExecutionOrigin } from "./exec/namespace.js";
 
 /**
  * The SDK's own execution origin for this version (docs/deploy.md, "Execution origin"): where pods
@@ -169,6 +171,14 @@ import { DEFAULT_TOOLS, podTools, type PodTools } from "./tools.js";
  * version: relative to this page, ../engine/, ../fs-worker/, ../net-worker/, ../host-exec/.
  */
 export const DEFAULT_EXECUTION_ORIGIN = `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`;
+
+/**
+ * The SDK's execution origin namespaced by its embedder (docs/deploy.md, "An execution origin per embedder"):
+ * `https://<key>.webpodexec.top/...`, the key of the page that boots the pod in place of {key}. Its storage is that
+ * page's origin's, apart from other pages of the same top-level site. For `executionOrigin` or
+ * `Pod.defaultExecutionOrigin`; pods of the default one do not move there.
+ */
+export const NAMESPACED_EXECUTION_ORIGIN = `https://{key}.webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`;
 
 /** Where each LAN of this page lives: pods on one LAN must run in the same place. */
 const lanPlaces = new Map<string, { place: string; pods: number }>();
@@ -205,7 +215,7 @@ function checkHostOnly(options: BootOptions): void {
     const why = (what: string) => new WebPodError("EINVAL", `guest: "on-demand": ${what}`);
     if (options.backend !== undefined) throw why("a custom backend says itself what it runs (no backend option)");
     if (options.hostExec?.node !== true) throw why("host processes are what such a pod runs until its guest: needs hostExec: { node: true }");
-    if (!options.engine?.fs) throw why("needs engine.fs (its FS Worker)");
+    if (!options.engine?.fs && !imageToResolve(options)) throw why("needs engine.fs (its FS Worker), or a built-in image");
     return;
   }
   if (options.guest !== false) throw new WebPodError("EINVAL", `guest: true, false or "on-demand", not ${String(options.guest)}`);
@@ -553,7 +563,7 @@ export class Pod {
    */
   static async listStorage(options: ListStorageOptions = {}): Promise<PodStorageInfo[]> {
     const { executionOrigin, ...rest } = options;
-    return typeof executionOrigin === "string" ? listRemoteStorage(executionOrigin, rest) : listLocalStorage(rest);
+    return typeof executionOrigin === "string" ? listRemoteStorage(await resolveExecutionOrigin(executionOrigin), rest) : listLocalStorage(rest);
   }
 
   /**
@@ -564,7 +574,8 @@ export class Pod {
    * removes those no pod refers to. Resolves to the stores it removed.
    */
   static async deleteStorage(podId: string, options: DeleteStorageOptions = {}): Promise<{ removed: string[] }> {
-    const { executionOrigin, ...rest } = options;
+    const { executionOrigin: given, ...rest } = options;
+    const executionOrigin = typeof given === "string" ? await resolveExecutionOrigin(given) : given;
     const remote = typeof executionOrigin === "string";
     const done = remote ? await deleteRemoteStorage(executionOrigin, podId, rest) : await deleteLocalStorage(podId, rest);
     // (this page's note of it: under its persist name, which caKey is, or its id)
@@ -580,7 +591,7 @@ export class Pod {
    */
   static async listSharedStorage(options: ListSharedStorageOptions = {}): Promise<SharedStorageInfo> {
     const { executionOrigin, ...rest } = options;
-    return typeof executionOrigin === "string" ? listRemoteSharedStorage(executionOrigin, rest) : listLocalSharedStorage(rest);
+    return typeof executionOrigin === "string" ? listRemoteSharedStorage(await resolveExecutionOrigin(executionOrigin), rest) : listLocalSharedStorage(rest);
   }
 
   /**
@@ -590,7 +601,7 @@ export class Pod {
    */
   static async deleteSharedStorage(options: DeleteSharedStorageOptions): Promise<{ removed: string[]; inUse: string[] }> {
     const { executionOrigin, ...rest } = options ?? ({} as DeleteSharedStorageOptions);
-    return typeof executionOrigin === "string" ? deleteRemoteSharedStorage(executionOrigin, rest) : deleteLocalSharedStorage(rest);
+    return typeof executionOrigin === "string" ? deleteRemoteSharedStorage(await resolveExecutionOrigin(executionOrigin), rest) : deleteLocalSharedStorage(rest);
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
@@ -616,23 +627,29 @@ export class Pod {
     if (options.waitFor !== undefined && options.waitFor !== "workspace" && options.waitFor !== "host" && options.waitFor !== "guest") throw new WebPodError("EINVAL", `waitFor: "workspace", "host" or "guest", not ${String(options.waitFor)}`);
     const outputBuffer = options.outputBuffer === undefined ? DEFAULT_OUTPUT_BUFFER : bytesOption("outputBuffer", options.outputBuffer);
     checkHostOnly(options);
-    // Host processes run in an execution origin unless the app says where (false: this page).
-    const defaulted = options.executionOrigin === undefined && options.hostExec?.node === true && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
-    const execution = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
+    // Host processes run in an execution origin unless the app says where (false: this page); so does a pod of a
+    // built-in image without an engine or FS Worker of the app's: the image's files are the execution origin's.
+    const image = imageToResolve(options);
+    const ownEngine = !!options.engine?.manifestUrl || options.engine?.fs !== undefined;
+    const defaulted = options.executionOrigin === undefined && (options.hostExec?.node === true || (image !== null && !ownEngine)) && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
+    const given = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
+    // (an execution origin namespaced by its embedder: this page's)
+    const execution = typeof given === "string" ? await resolveExecutionOrigin(given) : given;
     if (typeof execution === "string") {
       const release = claimLan(options, new URL(execution, globalThis.location?.href).href);
       try {
-        if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", options.guest === false ? "guest: false: needs engine.fs" : "no engine configured: pass options.engine (manifestUrl)");
+        if (!options.engine && !image) throw new WebPodError("ENGINE_UNAVAILABLE", options.guest === false ? "guest: false: needs engine.fs" : "no engine configured: pass options.engine (manifestUrl), or a built-in image");
         // hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
         const backend = await bootRemote({ ...options, executionOrigin: execution });
         const pod = new Pod(backend.config, withRelease(backend, release), backend.hostExec, outputBuffer);
-        pod.#stored = noteBoot(options, execution, (options.engine as { fs?: { init?: { podId?: unknown } } }).fs?.init?.podId, backend.storage);
+        pod.#stored = noteBoot(options, execution, image ? resolvedPodId(options) : (options.engine as { fs?: { init?: { podId?: unknown } } } | undefined)?.fs?.init?.podId, backend.storage);
         return pod;
       } catch (e) {
         release?.();
         if (defaulted && e instanceof WebPodError && e.code !== "DISPOSED") {
           const why = e.message.slice(e.code.length + 2);
-          throw new WebPodError(e.code, `${why} (with hostExec.node the pod runs in an execution origin unless executionOrigin says otherwise: Pod.defaultExecutionOrigin, ${execution}; executionOrigin: false runs it in this page, for code you trust)`);
+          const what = options.hostExec?.node === true ? "with hostExec.node the pod" : `a pod of the built-in image ${options.image} without an engine of the app's`;
+          throw new WebPodError(e.code, `${why} (${what} runs in an execution origin unless executionOrigin says otherwise: Pod.defaultExecutionOrigin, ${execution}; executionOrigin: false runs it in this page, for code you trust)`);
         }
         throw e;
       }
@@ -648,6 +665,7 @@ export class Pod {
     const release = claimLan(options, "page");
     try {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
+      else if (image && !ownEngine) throw new WebPodError("ENGINE_UNAVAILABLE", `image ${options.image}: a built-in image's files are an execution origin's: boot it there (executionOrigin, Pod.defaultExecutionOrigin), or give options.engine with engine.fs of the image's URLs (the Vite plugin's bootPod)`);
       else if (options.engine) {
         // Before any download: the engine, the FS Worker's rings and host processes need SharedArrayBuffer.
         if (typeof SharedArrayBuffer !== "function") throw notIsolated();

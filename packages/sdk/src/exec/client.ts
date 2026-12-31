@@ -11,7 +11,8 @@ import type { PodSnapshots } from "../host/backend.js";
 import type { PodStorageInfo, SharedStorageInfo } from "../storage.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, HINTS, splitBootOptions } from "./options.js";
-import { ATTACH_GUEST, EXEC_PROTOCOL, SHARE, SPAWN_IPC, WORKSPACE_FIRST } from "./protocol.js";
+import { ATTACH_GUEST, BUILTIN_IMAGE, EXEC_PROTOCOL, SHARE, SPAWN_IPC, WORKSPACE_FIRST } from "./protocol.js";
+import { imageToResolve } from "../images.js";
 import { type PodShare, SHARE_KEY, SHARE_PROTOCOL, type ShareOptions, type ShareState, podShare, shareOptions, watchPeer } from "./share.js";
 import { holdUntilPageCached } from "../bfcache.js";
 import { type AddTreeOptions, type DeferredHostTree, type HostExecSide, type HostExecStatus, type HostMemReport, type HostRunner, type HostTree, refusedProcess } from "../host-exec/controller.js";
@@ -305,6 +306,9 @@ async function openFrame(url: string): Promise<Frame> {
   const iframe = doc.createElement("iframe");
   iframe.title = "webpod execution origin";
   iframe.allow = "cross-origin-isolated";
+  // Its request names this page's origin whatever the page's referrer policy: an execution origin namespaced by its
+  // embedder (exec/namespace.ts) serves its frame only to the embedder whose key its host has.
+  iframe.referrerPolicy = "origin";
   iframe.setAttribute("aria-hidden", "true");
   iframe.style.cssText = "position:absolute;width:0;height:0;border:0;visibility:hidden";
   iframe.src = new URL(url, location.href).href;
@@ -448,6 +452,9 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   if (!frame.crossOriginIsolated) throw notIsolated(url);
   if (options.guest === "on-demand" && !frame.features.has(ATTACH_GUEST)) {
     throw new WebPodError("UNSUPPORTED", `guest "on-demand": the execution origin ${url} is of an SDK before 0.6, which cannot attach a guest later`);
+  }
+  if (imageToResolve(options) && !frame.features.has(BUILTIN_IMAGE)) {
+    throw new WebPodError("UNSUPPORTED", `image ${options.image}: the execution origin ${url} is of an SDK before 0.8.2, which does not resolve built-in images: give engine.manifestUrl and engine.fs with the image's URLs (the Vite plugin's bootPod does)`);
   }
   if (options.waitFor === "workspace" && !frame.features.has(WORKSPACE_FIRST)) {
     throw new WebPodError("UNSUPPORTED", `waitFor "workspace": the execution origin ${url} is of an SDK before 0.5, which boots to "host" at the earliest`);

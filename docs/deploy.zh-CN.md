@@ -253,6 +253,8 @@ const pod = await Pod.boot({
 });
 ```
 
+**按名称给出的内置镜像**（`Pod.boot({ image: "node-fast", hostExec: { node: true } })`，0.8.2 起）不需要上面的 `engine`：应用没有给出 `engine.fs`（或以数据形式给出但没有 `init.imageUrl`）时，frame 使用执行源上该镜像的副本，即其 `sdk/` 旁的 `images/<name>/`，并像 Vite 插件的 `bootPod` 一样启动它：执行源的 `engine/`、带镜像 `root.erofs` 与 `root.erofs.wpim` 的 `fs-worker/`、2 GiB 数据盘、共享工作区（有 `hostExec.node` 时整个共享）与镜像 build.json 中的宿主共享、`net-worker/`、镜像的启动快照及其变体（`boot/`、`boot-384m/`，以执行源实际提供的为准），以及 build.json 的 `guestPath`（`hostExec`）和 `tools`。应用给出的每个字段都优先；FS Worker 的 `podId` 是 `persist`，否则为 `"webpod"`（`bootPod` 的 id）。名称：`base`、`node`、`node-fast`、`python`，或 `webpod/<name>`。这样的 pod 即使没有 `hostExec` 也运行在 `Pod.defaultExecutionOrigin` 中（或用 `executionOrigin` 指定按 webpodexec.top 布局的自建执行源），因为它的文件在那里；执行源不提供的镜像以 `ENOENT` 失败（build.json 加载失败时为 `EIO`），0.8.2 之前 SDK 的执行源以 `UNSUPPORTED` 失败。在应用页面中（`executionOrigin: false`）由应用自行托管镜像并传入 `engine.fs`（`bootPod` 会这样做）。
+
 使用 `node-fast` 时，无论 `init.shares` 列出什么，FS Worker 都会提供其 build.json 声明的宿主共享（0.5 中为 `webpod-home`、`webpod-tmp` 和 `webpod-trees`）：这样宿主进程就有可写的 `$HOME` 和 `/tmp`，客户机也会挂载它们（packages/fs-worker/README.md 的“Host shares”），它的启动快照（这些共享正是其设备）也可以恢复。
 
 - 控制器运行在 iframe 中，与 FS 和 net Worker 相邻：宿主 Worker 及其池、node 的 lib（`node-lib.json` 及其分块，由 iframe 的页面获取一次并共享，因为 Worker 不能自行获取）、编译好的 wasm Module，以及工作区中的 npm wasm 缓存。应用中的 `pod.hostExec` 是它的代理：`status` 随启动一起到达，`enabled` 和 `fallback` 事件通过控制通道传递，`PodProcess.runner` 在 spawn 时即可知。
@@ -280,6 +282,25 @@ const pod = await Pod.boot({
 使用 `@webpodjs/vite-plugin` 时，`executionOrigin: true` 在 `vite dev` 和 `vite preview` 下提供执行源（另一个回环名称上的端口 + 2：应用在 `localhost` 时为 `127.0.0.1`，属于另一个站点），`executionOrigin: { url, hosts }` 让 `vite build` 把它写到 `dist-exec/`（文件位于 `webpod/v<version>/` 下），并附带一个 `_headers` 文件（Netlify、Cloudflare Pages）。`url` 是 `dist-exec/` 的托管位置：之后 `bootPod()` 就在 `<url>webpod/v<version>/sdk/exec-frame.html` 中启动。它的 `hostExec` 选项在那里以上述 CSP 提供 @webpodjs/host-exec 的 Worker（以及 npm 只读树），并开启 `executionOrigin`（除非它为 `false`）；`bootPod({ hostExec: { node: true } })` 会填入它们的 URL。
 
 **共享的执行源**（一个域名服务多个应用，类似预览域名）可以接纳任何应用（`{ "hosts": ["*"] }`、`frame-ancestors *`）：浏览器按顶层站点对嵌入 iframe 的存储进行分区，因此每个应用都会得到一个空的、独立的执行源。它的 iframe 页面还会得到 `connect-src 'self' https:`（vite 插件的 `executionHeaders(path, ["*"])`），因为各应用自己的镜像和启动快照位于别处（带 CORS 和 `Cross-Origin-Resource-Policy: cross-origin`）；iframe 的页面只运行 SDK 自己的脚本（`script-src 'self'`）。
+
+### 按嵌入方划分的执行源
+
+当许多嵌入方共用同一个顶层站点时，按顶层站点分区并不够：同一个域名下的各个顶层页面（例如 IDE 为每个站点打开的标签页，位于 `<site>.apps.example` 这样的共享域名的子域上）都会在该域名的站点下嵌入同一个执行源，于是它们的 pod 共用一个存储分区，其中任何一个都能启动、读取或删除其他页面的 pod。按嵌入方划分命名空间的执行源为每个嵌入页面的源提供各自的执行源：主机名第一段为 `{key}` 时，例如 `NAMESPACED_EXECUTION_ORIGIN`（`https://{key}.webpodexec.top/webpod/v<SDK 版本>/sdk/exec-frame.html`），`{key}` 即启动 pod 的页面的 key。浏览器按 iframe 自己的源以及顶层站点为其存储分区，所以 `<key>.webpodexec.top` 在任何顶层站点下都有自己的存储。
+
+```js
+import { NAMESPACED_EXECUTION_ORIGIN, Pod } from "@webpodjs/sdk";
+
+Pod.defaultExecutionOrigin = NAMESPACED_EXECUTION_ORIGIN; // 或者只对一次启动使用 executionOrigin: NAMESPACED_EXECUTION_ORIGIN
+const pod = await Pod.boot({ image: "node-fast", hostExec: { node: true } });
+// Pod.listStorage、deleteStorage、listSharedStorage 和 deleteSharedStorage 接受同样的模板。
+const pods = await Pod.listStorage({ executionOrigin: NAMESPACED_EXECUTION_ORIGIN });
+```
+
+- **key**：`executionKey(origin)`，对嵌入方序列化后的源做 SHA-256，取前 16 字节，写成 32 位小写十六进制（启动 pod 的页面的 `location.origin`；不透明源没有 key）。`resolveExecutionOrigin(url)` 返回填入本页面 key 的 URL，不含 `{key}` 的 URL 原样返回。
+- **只有它的嵌入方能连接。** 主机名第一段为 32 位十六进制的执行源，其 iframe 只应答 key 与之相符的页面，并且在打开任何存储之前就做这项检查（其他嵌入方得到 `UNSUPPORTED`："is not the embedder of"）。该主机也只把页面（HTML）提供给 `Referer` 属于该嵌入方源的请求；SDK 创建的 iframe 总是把本页面的源作为 referrer 发送（`referrerPolicy="origin"`），不受页面自身策略影响。
+- **需要显式启用。** `Pod.defaultExecutionOrigin` 仍为 `https://webpodexec.top/...`：其中的 pod 保留原有存储，不会迁移到按嵌入方划分的执行源，后者从空开始。
+- **自行托管**：在每个 `<key>.<domain>` 名称上提供同样的文件（通配 DNS 记录和通配路由；`*.<domain>` 的证书），对页面做上述 `Referer` 检查，并且只提供其 iframe 会检查嵌入方的 SDK 版本（导出 `NAMESPACED_EXECUTION_ORIGIN` 的版本）：更早的 iframe 接纳其 `webpod-exec.json` 列出的任何应用（包括 `"*"`），其他嵌入方就能进入该 key 的存储。webpodjs/webpod-exec 为 webpodexec.top 做了这些。
+- 使用 vite 插件时，`executionOrigin: { namespace: true }` 在 `vite dev` 和 `vite preview` 下于 `<key>.localhost`（端口 + 2）上提供执行源，需要浏览器把 `*.localhost` 解析到回环地址；构建时在 `url` 中写 `{key}`（`url: "https://{key}.exec.example-sandbox.net/"`）。
 
 ### 执行源中的存储
 

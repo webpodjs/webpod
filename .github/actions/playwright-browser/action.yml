@@ -1,0 +1,32 @@
+name: Playwright browser
+description: >-
+  A Playwright browser and the system packages it needs. The browser comes from a cache (one per Playwright version and
+  browser); apt's packages are installed each time, in at most 10 minutes, so a slow mirror fails here, as such, and
+  not as the job's timeout in the middle of the tests.
+inputs:
+  browser:
+    description: chromium, firefox or webkit
+    required: true
+  dir:
+    description: The directory whose Playwright installs it (another Playwright than the repository's)
+    default: .
+runs:
+  using: composite
+  steps:
+    - id: version
+      shell: bash
+      working-directory: ${{ inputs.dir }}
+      run: echo "version=$(npx playwright --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ steps.version.outputs.version }}-${{ inputs.browser }}
+    # Once more when a download or apt fails (a package "not available" now and then).
+    - shell: bash
+      working-directory: ${{ inputs.dir }}
+      run: npx playwright install ${{ inputs.browser }} || { sleep 10; npx playwright install ${{ inputs.browser }}; }
+    - shell: bash
+      working-directory: ${{ inputs.dir }}
+      run: |
+        timeout 600 sh -c 'npx playwright install-deps ${{ inputs.browser }} || { sleep 10; npx playwright install-deps ${{ inputs.browser }}; }' || {
+          s=$?; [ $s = 124 ] && echo "::error::apt: the packages of ${{ inputs.browser }} not installed in 10 minutes (a slow mirror)"; exit $s; }

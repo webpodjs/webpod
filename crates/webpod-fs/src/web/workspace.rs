@@ -2267,6 +2267,13 @@ pub async fn open_store(
     pod_id: &str,
     opts: WorkspaceOptions,
 ) -> std::result::Result<(WebWorkspace, Option<VolumeLock>, Ephemeral), Errno> {
+    // The lock first: a context that another holds it from is told so (Locked: the pod's other
+    // tab, which serves it), whatever its probe of OPFS would say.
+    let lock = match VolumeLock::try_acquire_within(&store_lock_name(store, pod_id)).await? {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Locked)),
+        Err(()) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Stalled)),
+    };
     let mut probe = probe_opfs().await;
     // Refused while the store is there: tried again before it goes to memory (empty there).
     if probe == OpfsProbe::No && storage_stalled().is_none() && store_made(store, pod_id).await {
@@ -2277,13 +2284,9 @@ pub async fn open_store(
             Some(_) => Ephemeral::Stalled,
             None => Ephemeral::NoOpfs,
         };
+        drop(lock);
         return Ok((open_memory(opts, None).await?, None, why));
     }
-    let lock = match VolumeLock::try_acquire_within(&store_lock_name(store, pod_id)).await? {
-        Ok(Some(lock)) => lock,
-        Ok(None) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Locked)),
-        Err(()) => return Ok((open_memory(opts, None).await?, None, Ephemeral::Stalled)),
-    };
     // A full origin: a store that is there opens from it; one not made yet, whose files
     // cannot be made, in memory.
     if probe == OpfsProbe::Full && !store_made(store, pod_id).await {

@@ -13,6 +13,7 @@ For app authors embedding webpod.
 | [Deployment & Isolation](deploy.md) | [简体中文](deploy.zh-CN.md) |
 | [Host Processes (Fast Node.js)](host-exec.md) | [简体中文](host-exec.zh-CN.md) |
 | [WebAssembly CLI Tools (`wpm`)](tools.md) | [简体中文](tools.zh-CN.md) |
+| [Upgrading to 0.9](upgrade-0.9.md) | [简体中文](upgrade-0.9.zh-CN.md) |
 | [Upgrading to 0.8](upgrade-0.8.md) | [简体中文](upgrade-0.8.zh-CN.md) |
 | [Upgrading to 0.7](upgrade-0.7.md) | [简体中文](upgrade-0.7.zh-CN.md) |
 | [Upgrading to 0.6](upgrade-0.6.md) | [简体中文](upgrade-0.6.zh-CN.md) |
@@ -20,7 +21,7 @@ For app authors embedding webpod.
 | [Upgrading to 0.4](upgrade-0.4.md) | [简体中文](upgrade-0.4.zh-CN.md) |
 | [Upgrading to 0.3](upgrade-0.3.md) | [简体中文](upgrade-0.3.zh-CN.md) |
 
-Release notes: [0.8.0](release-notes/0.8.0.md), [0.7.2](release-notes/0.7.2.md), [0.7.1](release-notes/0.7.1.md), [0.7.0](release-notes/0.7.0.md), [0.6.1](release-notes/0.6.1.md), [0.6.0](release-notes/0.6.0.md), [0.5.1](release-notes/0.5.1.md), [0.5.0](release-notes/0.5.0.md), [0.4.4](release-notes/0.4.4.md), [0.4.3](release-notes/0.4.3.md), [0.4.2](release-notes/0.4.2.md), [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
+Release notes: [0.9.0](release-notes/0.9.0.md), [0.8.2](release-notes/0.8.2.md), [0.8.1](release-notes/0.8.1.md), [0.8.0](release-notes/0.8.0.md), [0.7.2](release-notes/0.7.2.md), [0.7.1](release-notes/0.7.1.md), [0.7.0](release-notes/0.7.0.md), [0.6.1](release-notes/0.6.1.md), [0.6.0](release-notes/0.6.0.md), [0.5.1](release-notes/0.5.1.md), [0.5.0](release-notes/0.5.0.md), [0.4.4](release-notes/0.4.4.md), [0.4.3](release-notes/0.4.3.md), [0.4.2](release-notes/0.4.2.md), [0.4.1](release-notes/0.4.1.md), [0.4.0](release-notes/0.4.0.md), [0.3.4](release-notes/0.3.4.md), [0.3.3](release-notes/0.3.3.md), [0.3.2](release-notes/0.3.2.md), [0.3.1](release-notes/0.3.1.md), [0.3.0](release-notes/0.3.0.md).
 
 ## Contributing
 
@@ -55,3 +56,4 @@ How webpod works inside, and the protocols between its parts. English only.
 - [wasix-lite: processes, pipes, sockets and threads for WASI programs](design/wasix-lite.md)
 - [Listening ports (pod.net.on("listen"))](design/listen-events.md)
 - [Sharing a pod with another page (pod.share, Pod.attach)](design/pod-share.md)
+- [An execution origin per embedder](design/exec-namespace.md)

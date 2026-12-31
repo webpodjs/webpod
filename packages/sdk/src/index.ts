@@ -1,5 +1,6 @@
 // @webpodjs/sdk: high-level JS API (Pod.boot / spawn / fs / net).
-export { DEFAULT_EXECUTION_ORIGIN, Pod } from "./pod.js";
+export { DEFAULT_EXECUTION_ORIGIN, NAMESPACED_EXECUTION_ORIGIN, Pod } from "./pod.js";
+export { executionKey, resolveExecutionOrigin } from "./exec/namespace.js";
 export type { PodNet } from "./pod.js";
 export type { PodReleased } from "./bfcache.js";
 export type { DeleteSharedStorageOptions, DeleteStorageOptions, ListSharedStorageOptions, ListStorageOptions, PodStorageInfo, SharedStorageInfo, SharedToolInfo } from "./storage.js";

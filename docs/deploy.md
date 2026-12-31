@@ -253,6 +253,8 @@ const pod = await Pod.boot({
 });
 ```
 
+**A built-in image by name** (`Pod.boot({ image: "node-fast", hostExec: { node: true } })`, from 0.8.2) needs none of the `engine` above: with no `engine.fs` of the app's (or one as data without `init.imageUrl`), the frame takes the execution origin's copy of the image, `images/<name>/` next to its `sdk/`, and boots it as the Vite plugin's `bootPod` does: its `engine/`, its `fs-worker/` with the image's `root.erofs` and `root.erofs.wpim`, a 2 GiB data disk, the shared workspace (all of it with `hostExec.node`) and the host shares of the image's build.json, its `net-worker/`, the image's boot snapshot and its variants (`boot/`, `boot-384m/`, those it serves), and build.json's `guestPath` (`hostExec`) and `tools`. Each field the app gives wins; the FS Worker's `podId` is `persist`, else `"webpod"` (`bootPod`'s id). The names: `base`, `node`, `node-fast`, `python`, or `webpod/<name>`. Such a pod runs in `Pod.defaultExecutionOrigin` even without `hostExec` (an execution origin of your own with `executionOrigin`, laid out as webpodexec.top's), since its files are there; an image that origin does not serve fails with `ENOENT` (`EIO` when its build.json does not load), an execution origin of an SDK before 0.8.2 with `UNSUPPORTED`. In the app's page (`executionOrigin: false`) the app serves the image itself and passes `engine.fs` (`bootPod` does).
+
 With `node-fast`, the FS Worker serves the host shares its build.json declares (0.5's: `webpod-home`, `webpod-tmp` and `webpod-trees`), whatever `init.shares` names: host processes then have a writable `$HOME` and `/tmp`, which the guest mounts too (packages/fs-worker/README.md "Host shares"), and its boot snapshot, whose devices they are, resumes.
 
 - The controller runs in the frame, next to the FS and net Workers: the host Workers and their pool, node's lib (`node-lib.json` and its chunks, fetched once by the frame's page and shared, as the Workers may not fetch), the compiled wasm Modules, and the npm wasm cache in the workspace. `pod.hostExec` in the app is its proxy: `status` comes with the boot, `enabled` and the `fallback` events go over the control channel, `PodProcess.runner` is known at the spawn.
@@ -280,6 +282,25 @@ The engine's Worker needs `'unsafe-eval'`: `engine-worker.js` runs emscripten's 
 With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev` and `vite preview` (port + 2 of the other loopback name: `127.0.0.1` for an app on `localhost`, another site), and `executionOrigin: { url, hosts }` makes `vite build` write it to `dist-exec/`, its files under `webpod/v<version>/`, with a `_headers` file (Netlify, Cloudflare Pages). `url` is where `dist-exec/` is hosted: `bootPod()` then boots in `<url>webpod/v<version>/sdk/exec-frame.html`. Its `hostExec` option serves @webpodjs/host-exec's Worker (and npm's tree) there with the CSP above and turns `executionOrigin` on unless it is `false`; `bootPod({ hostExec: { node: true } })` fills in their URLs.
 
 **A shared execution origin** (one domain for many apps, like a preview domain) may admit any app (`{ "hosts": ["*"] }`, `frame-ancestors *`): browsers partition an embedded frame's storage by the top-level site, so each app gets an empty, separate execution origin of its own. Its frame's page also gets `connect-src 'self' https:` (`executionHeaders(path, ["*"])` of the vite plugin), since the apps' own images and boot snapshots are elsewhere (with CORS and `Cross-Origin-Resource-Policy: cross-origin`); the frame's page runs only the SDK's own scripts (`script-src 'self'`).
+
+### An execution origin per embedder
+
+Partitioning by the top-level site is not enough where many embedders share one: pages that are top-level pages of one domain (an IDE's tabs, one per site, on subdomains of a shared domain such as `<site>.apps.example`) would all frame one execution origin under that domain's site, so their pods would share one storage partition, and any one of them could boot, read or delete the others' pods. An execution origin namespaced by its embedder gives each embedding page's origin its own: `{key}` as the first label of the host name, such as `NAMESPACED_EXECUTION_ORIGIN` (`https://{key}.webpodexec.top/webpod/v<SDK version>/sdk/exec-frame.html`), is the key of the page that boots the pod. Browsers key a frame's storage by its origin as well as the top-level site, so `<key>.webpodexec.top` has storage of its own under any top-level site.
+
+```js
+import { NAMESPACED_EXECUTION_ORIGIN, Pod } from "@webpodjs/sdk";
+
+Pod.defaultExecutionOrigin = NAMESPACED_EXECUTION_ORIGIN; // or executionOrigin: NAMESPACED_EXECUTION_ORIGIN for one boot
+const pod = await Pod.boot({ image: "node-fast", hostExec: { node: true } });
+// Pod.listStorage, deleteStorage, listSharedStorage and deleteSharedStorage take the same template.
+const pods = await Pod.listStorage({ executionOrigin: NAMESPACED_EXECUTION_ORIGIN });
+```
+
+- **The key**: `executionKey(origin)`, the first 16 bytes of SHA-256 over the embedder's serialized origin, as 32 lowercase hex digits (`location.origin` of the page that boots the pod; an opaque origin has none). `resolveExecutionOrigin(url)` gives the URL with this page's key, and any URL without `{key}` as it is.
+- **Only its embedder attaches.** The frame of a host whose first label is 32 hex digits answers only the page whose key that is, before it opens any storage (another embedder gets `UNSUPPORTED`: "is not the embedder of"). Its host also serves its pages (HTML) only to a request whose `Referer` is of that embedder's origin; the SDK's iframe sends its page's origin as the referrer (`referrerPolicy="origin"`), whatever the page's own policy.
+- **It is opt-in.** `Pod.defaultExecutionOrigin` stays `https://webpodexec.top/...`: pods in it keep their storage there and do not move to a namespaced one, which starts empty.
+- **Hosting one of your own**: the same files on every name `<key>.<domain>` (a wildcard DNS record and a wildcard route; a certificate for `*.<domain>`), with the check of the `Referer` above for the pages, and only of SDK versions whose frame checks its embedder (those that export `NAMESPACED_EXECUTION_ORIGIN`): an older frame admits any app its `webpod-exec.json` lists, `"*"` included, so another embedder would get into the key's storage. webpodjs/webpod-exec does this for webpodexec.top.
+- With the vite plugin, `executionOrigin: { namespace: true }` serves it on `<key>.localhost` (port + 2) under `vite dev` and `vite preview`, in browsers that resolve `*.localhost` to loopback; for a build, give `{key}` in `url` (`url: "https://{key}.exec.example-sandbox.net/"`).
 
 ### Storage in an execution origin
 

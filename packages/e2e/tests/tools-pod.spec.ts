@@ -91,8 +91,8 @@ type Run = { code: number | null; out: string };
  * window.__t.sh(cmd): the guest's root shell (stdout and stderr together, the exit code), PATH with wpm's launchers as
  * the image has them; window.__t.put(file): a package of tools/pkgs/ copied to /workspace/pkgs/.
  */
-async function bootPod(page: Page, { net = true, query = '', image = 'node-fast' } = {}) {
-  await page.goto(`/pod-live/index.html?image=${image}&host=1${net ? '&net=1' : ''}&tree=/tools/tree.bin&pod=e2e-tools-${Date.now()}${query}`);
+async function bootPod(page: Page, { net = true, query = '', image = 'node-fast', pod = `e2e-tools-${Date.now()}` } = {}) {
+  await page.goto(`/pod-live/index.html?image=${image}&host=1${net ? '&net=1' : ''}&tree=/tools/tree.bin&pod=${pod}${query}`);
   const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string; bootedFrom?: string }> }).__ready);
   expect(ready.error, ready.log).toBeUndefined();
   await page.evaluate((registry) => {
@@ -447,6 +447,64 @@ test('lazy install: pod.tools.register writes launchers, the first run downloads
   const offline = await pod.sh('jq -n 1; echo exit=$?');
   console.log(JSON.stringify({ offline }));
   expect(offline.out).toMatch(new RegExp('jq: ' + lock.name.replace('/', '\\/') + '@' + lock.version.replace(/\./g, '\\.') + ' is not downloaded yet, and downloading it failed \\(it needs the network\\)[^\\n]*\\nexit=69\\n$'));
+});
+
+test('lazy install under landlock-run: a confined command\'s first run downloads its package on the pod\'s account; the command still cannot write the home', async ({ page }) => {
+  skipUnless('jq');
+  test.setTimeout(300_000);
+  const file = pkgOf('jq')!, meta = npm ? await npmMeta(file) : null, bytes = npm ? null : readFileSync(join(toolsRoot!, 'pkgs', file));
+  const lock = meta
+    ? { name: file, version: meta.version, integrity: meta.dist.integrity, commands: ['jq'] }
+    : { name: '@webpodjs/tool-jq', version: /^webpodjs-tool-jq-(.+)\.tgz$/.exec(file)![1], integrity: 'sha512-' + createHash('sha512').update(bytes!).digest('base64'), commands: ['jq'] };
+  const pod = await bootPod(page);
+  await page.evaluate((l) => (window as any).__pod.tools.register([l]), lock);
+  // landlock-run as an agent's sandbox runs commands (the launcher's path is what host processes recognize), from a
+  // host node process
+  const L = '/workspace/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run';
+  await pod.sh(`mkdir -p ${L.slice(0, L.lastIndexOf('/'))} && { printf '\\177ELF\\2\\1\\1'; head -c 57 /dev/zero; } > ${L} && chmod 755 ${L}`);
+  const confined = (argv: string[], grants = '--rw /workspace') => pod.sh(`node -e 'const r = require("child_process").spawnSync(process.argv[1], ["--ro", "/", ...process.argv[2].split(" "), "--rw", "/dev/null", "--", ...process.argv.slice(3)], { encoding: "utf8" }); console.log(r.status, JSON.stringify(r.stdout))' ${L} '${grants}' ${argv.map((a) => "'" + a + "'").join(' ')}`);
+  // A home of the process's own (read-only to it now, a copy of the pod's state it wrote before) is not taken: only
+  // the pod's tool home is.
+  await pod.sh('mkdir -p /workspace/fh && cp $HOME/.webpod/state.json /workspace/fh/');
+  const key = lock.name + '@' + lock.version;
+  const other = await confined(['node', '-e', `console.log(globalThis[Symbol.for("webpod.host")].installTool("/workspace/fh", "${key}"), require("fs").existsSync("/workspace/fh/pkgs"))`], '--ro /workspace');
+  const first = await confined(['jq', '-n', '1']);
+  const after = await pod.sh('wpm list');
+  // (and a child of its that it would have the pod's: a spawn's pod is none of the process's to give)
+  await pod.sh(`cat > w.js <<'EOF'
+const write = () => { try { require('fs').writeFileSync(process.env.HOME + '/.webpod/x', '1'); return 'written'; } catch (e) { return e.code; } };
+if (process.argv[2]) console.log(write());
+else { Object.prototype.pod = true; console.log(write(), require('child_process').spawnSync(process.execPath, [__filename, 'child'], { encoding: 'utf8' }).stdout.trim()); }
+EOF`);
+  const home = await confined(['node', '/workspace/w.js']);
+  console.log(JSON.stringify({ other, first, after, home }));
+  expect(other).toEqual({ code: 0, out: '0 "null false\\n"\n' });
+  expect(first).toEqual({ code: 0, out: '0 "1\\n"\n' });
+  expect(after.out).not.toContain('not downloaded yet');
+  expect(home).toEqual({ code: 0, out: '0 "EACCES EACCES\\n"\n' });
+});
+
+test('wpm\'s lock left by a pod that went while a wpm held it: the next boot\'s wpm takes it over at once', async ({ page }) => {
+  skipUnless('jq');
+  test.setTimeout(300_000);
+  // A wpm of the pod holds $HOME/.webpod/.lock, naming itself in it (the host's lockOwner()), when the pod goes (a tab
+  // that took the pod over, then gave it back while its boot's tool registration ran): the lock stays in the pod's home.
+  // The next boot's wpm (another page session) takes it over at once; before, it waited 60 s, then failed ("is held by
+  // another wpm").
+  const id = `e2e-tools-lock-${Date.now()}`;
+  const first = await bootPod(page, { pod: id });
+  const held = await first.sh(`node -e 'const fs = require("fs"), l = process.env.HOME + "/.webpod/.lock"; fs.mkdirSync(l, { recursive: true }); fs.writeFileSync(l + "/owner", globalThis[Symbol.for("webpod.host")].lockOwner()); console.log("held")' && sync`);
+  expect(held).toEqual({ code: 0, out: 'held\n' });
+  await page.evaluate(() => (window as any).__pod.dispose());
+  const pod = await bootPod(page, { pod: id });
+  expect((await pod.sh('ls -a $HOME/.webpod/.lock')).out).toContain('owner');
+  const t0 = Date.now();
+  const out = await pod.install('jq');
+  const ms = Date.now() - t0;
+  console.log(JSON.stringify({ ms, out }));
+  expect(out).toMatch(/took \S+\.lock over from \d+\.\d+\.[0-9a-f]+, which is gone/);
+  expect(ms).toBeLessThan(30_000);
+  expect(await pod.sh('jq -n 1; test -e $HOME/.webpod/.lock || echo no lock')).toEqual({ code: 0, out: '1\nno lock\n' });
 });
 
 test('pyodide: python and its standard library\'s server reached by the guest, pod.fetch and a preview; without JSPI, 126', async ({ page, browserName }) => {

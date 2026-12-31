@@ -28,4 +28,7 @@
 
 ## 镜像
 
+- **0.8.2：按名称给出的内置镜像就是该镜像**（`Pod.boot({ image: "node-fast" })`）。在执行源中运行、选项给出内置镜像（`base`、`node`、`node-fast`、`python`、`webpod/<name>`）且没有 `engine.fs`（或以数据形式给出但没有 `init.imageUrl`）的 pod，会启动该执行源上的镜像副本，带上它的启动快照、宿主共享、net Worker、`hostExec.guestPath` 和 `tools`。此前 `image` 在这里只是标签：这样的 pod 启动的是引擎自带的最小客户机（busybox），找不到 `node` 和 `git`。需要那个客户机的应用不传 `image`。没有应用自己的引擎（无 `engine.manifestUrl`、无 `engine.fs`）时，内置镜像的 pod 现在运行在 `Pod.defaultExecutionOrigin` 中，此前会以 `ENGINE_UNAVAILABLE` 失败。自带 `engine.fs` 的 pod（Vite 插件的 `bootPod`）以及运行在应用页面中的 pod 不受影响。
+- **自行指定执行源（`executionOrigin`）**、按名称给出 `image` 且没有 `engine.fs` 的应用（webcode-sdk 的 `podOptions()` 的形式）需要该执行源为 0.8.2 *且带有 `images/<name>/`*，否则自行传入 `engine.fs`。此前这样的 pod 启动最小客户机，现在会失败：执行源为 0.8.2 之前的 SDK 时 `UNSUPPORTED`，为 0.8.2 但不提供该镜像（只部署了 `sdk/`、Worker 和引擎）时 `ENOENT`，其 build.json 加载失败（离线、5xx）时 `EIO`。要保留最小客户机，不传 `image`。
+- **使用 SDK 0.8.1、执行源为 0.8.2 的应用**，只要选项给出不含 `fs` 的引擎（`engine: { onLog }`、`engine: { manifestUrl }`），也会得到该镜像：由 frame 解析，应用无需任何修改。完全没有 `engine` 时，0.8.2 之前的 SDK 仍在应用页面中以 `ENGINE_UNAVAILABLE` 失败。
 - **镜像重新构建**，与每个版本一样，带有为 0.8 引擎制作的启动快照。`node` 与 `node-fast` 是 Node 24，并带有 bash、git 和 ripgrep：根磁盘大 18 MiB（按需下载），启动快照大小不变。自建镜像要用 0.8 的 `webpod-build` 重新构建，其启动快照才能恢复。

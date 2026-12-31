@@ -163,8 +163,15 @@ pub const REFUSED_TRIES: u32 = 20;
 pub const REFUSED_RETRY_MS: u32 = 250;
 
 async fn probe_once() -> OpfsProbe {
+    // A file of this probe's own: two contexts probing at once (two tabs of a pod opening at
+    // once) would each refuse the other's sync access handle (NoModificationAllowedError), and
+    // the one refused took OPFS for unusable.
+    let path = format!(
+        "{PROBE_PATH}-{:08x}",
+        (js_sys::Math::random() * 4_294_967_296.0) as u32
+    );
     let attempt = async {
-        let file = file_handle(PROBE_PATH, true).await?;
+        let file = file_handle(&path, true).await?;
         let h: FileSystemSyncAccessHandle = await_promise(file.create_sync_access_handle())
             .await?
             .unchecked_into();
@@ -193,7 +200,7 @@ async fn probe_once() -> OpfsProbe {
     if let Ok(root) = storage() {
         if let Ok(root) = await_promise(root.get_directory()).await {
             let root: FileSystemDirectoryHandle = root.unchecked_into();
-            let _ = await_promise(root.remove_entry(PROBE_PATH)).await;
+            let _ = await_promise(root.remove_entry(&path)).await;
         }
     }
     found
