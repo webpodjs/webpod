@@ -717,8 +717,9 @@ async function run() {
   check("without a guest watcher, host creates do not wait for the replay's answer (< 5 ms a file)", nwErrors.length === 0 && nwMs < 5, { nwErrors: nwErrors.slice(0, 5), msPerFile: nwMs });
   await new Promise((res) => setTimeout(res, 100));
   await nwWatch.close();
-  // One or two calls per 30 ms of the loop; a call per request was more than 1000 (create, modify, delete and create of each).
-  check("a page watcher gets a host process's changes in batches", nwEvents >= 3 * NW && nwCalls <= Math.max(10, (nwMs * NW) / 15),
+  // One or two calls per 30 ms of the loop and of the 100 ms after it, whose batches still come; a call per request was
+  // more than 1000 (create, modify, delete and create of each).
+  check("a page watcher gets a host process's changes in batches", nwEvents >= 3 * NW && nwCalls <= Math.max(10, (nwMs * NW + 100) / 15),
     { calls: nwCalls, events: nwEvents, loopMs: Math.round(nwMs * NW) });
   timings.hostEventsPerCall = Math.round(nwEvents / Math.max(1, nwCalls));
   watching = true;

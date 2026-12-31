@@ -11,7 +11,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tar -xzf "$1" -C "$tmp"
 cp "$1" "$out/tool.tgz"
-HOME="$tmp/home" node "$tmp/package/bin/pip.mjs" --webpod-as pip install -q --target "$tmp/site" flask==3.1.3 fastapi==0.136.1 uvicorn==0.55.0
+# (in $tmp: the runtime mounts the host's directories it is run in, HOME's and a few others; a --target outside them
+# would be its in-memory FS's)
+(cd "$tmp" && HOME="$tmp/home" node "$tmp/package/bin/pip.mjs" --webpod-as pip install --target "$tmp/site" flask==3.1.3 fastapi==0.136.1 uvicorn==0.55.0)
+[ -d "$tmp/site" ] || { echo "pip installed nothing in $tmp/site (node $(node --version))" >&2; exit 1; }
 rm -rf "$tmp/site/bin"
 tar -C "$tmp/site" -cf "$out/site.tar" .
 echo "staged $out (tool.tgz, site.tar)"
