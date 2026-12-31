@@ -147,13 +147,16 @@ test('execution origin per embedder: a refused frame opens none of its origin\'s
         return f.apply(this, a);
       };
     };
-    wrap(globalThis.indexedDB, 'open', 'indexedDB.open');
-    wrap(globalThis.indexedDB, 'databases', 'indexedDB.databases');
-    wrap(navigator.storage, 'getDirectory', 'storage.getDirectory');
-    wrap(navigator.locks, 'request', 'locks.request');
-    wrap(navigator.locks, 'query', 'locks.query');
-    wrap(navigator.serviceWorker, 'register', 'serviceWorker.register');
-    wrap(globalThis.caches, 'open', 'caches.open');
+    // (on the prototypes: in Playwright's WebKit, with other browsers busy, a frame's navigator.storage, locks and
+    // indexedDB came without the wrappers set on them, and the frame's storage went unseen)
+    const g = globalThis as any;
+    wrap(g.IDBFactory?.prototype, 'open', 'indexedDB.open');
+    wrap(g.IDBFactory?.prototype, 'databases', 'indexedDB.databases');
+    wrap(g.StorageManager?.prototype, 'getDirectory', 'storage.getDirectory');
+    wrap(g.LockManager?.prototype, 'request', 'locks.request');
+    wrap(g.LockManager?.prototype, 'query', 'locks.query');
+    wrap(g.ServiceWorkerContainer?.prototype, 'register', 'serviceWorker.register');
+    wrap(g.CacheStorage?.prototype, 'open', 'caches.open');
     const BC = globalThis.BroadcastChannel;
     if (BC) (globalThis as any).BroadcastChannel = class extends BC { constructor(n: string) { super(n); touched.push('BroadcastChannel'); } };
     const ls = Object.getOwnPropertyDescriptor(Window.prototype, 'localStorage');
