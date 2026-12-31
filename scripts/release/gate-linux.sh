@@ -355,7 +355,8 @@ e2e_run() {
     [ "$b" = webkit ] && { rm -f "$l/webkit-maps.txt"; maps_watch "$l/webkit-maps.txt" & watcher=$!; copies0=$(copies); }
     # shellcheck disable=SC2086
     env WEBPOD_E2E_POD=1 WEBPOD_E2E_ROOTS="$roots" WEBPOD_E2E_SDK="$stage/sdk" $envs sh -c 'cd "$1" && shift && npx playwright test "$@"' _ "$e2e" "$@" --project="$b" --workers=1 ${GATE_E2E_SHARD:+--shard="$GATE_E2E_SHARD"} --output="$l/results-$b" > "$l/$b.log" 2>&1 || ok=
-    detail="$detail$b: $(counts "$l/$b.log")"
+    # (a shard can have no tests: Playwright's shards are of files)
+    c=$(counts "$l/$b.log"); detail="$detail$b: ${c:-no tests}"
     if [ -n "${watcher:-}" ]; then
       kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; watcher=
       detail="$detail, a web process's most mappings $(cat "$l/webkit-maps.txt" 2>/dev/null || echo "?") (vm.max_map_count $max_maps)"
