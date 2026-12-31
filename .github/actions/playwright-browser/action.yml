@@ -1,8 +1,9 @@
 name: Playwright browser
 description: >-
   A Playwright browser and the system packages it needs. The browser comes from a cache (one per Playwright version and
-  browser); apt's packages are installed each time, in at most 10 minutes, so a slow mirror fails here, as such, and
-  not as the job's timeout in the middle of the tests.
+  browser), and so do apt's downloads of its packages (one per runner image too). apt has 5 minutes, then 7 more from
+  archive.ubuntu.com instead of the runner's mirror, so a slow mirror fails here, as such, and not as the job's timeout
+  in the middle of the tests.
 inputs:
   browser:
     description: chromium, firefox or webkit
@@ -21,12 +22,31 @@ runs:
       with:
         path: ~/.cache/ms-playwright
         key: playwright-${{ runner.os }}-${{ steps.version.outputs.version }}-${{ inputs.browser }}
-    # Once more when a download or apt fails (a package "not available" now and then).
+    - uses: actions/cache@v4
+      with:
+        path: ~/.cache/playwright-apt
+        key: playwright-apt-${{ env.ImageOS }}-${{ env.ImageVersion }}-${{ steps.version.outputs.version }}-${{ inputs.browser }}
+    # Once more when a download fails.
     - shell: bash
       working-directory: ${{ inputs.dir }}
       run: npx playwright install ${{ inputs.browser }} || { sleep 10; npx playwright install ${{ inputs.browser }}; }
     - shell: bash
       working-directory: ${{ inputs.dir }}
       run: |
-        timeout 600 sh -c 'npx playwright install-deps ${{ inputs.browser }} || { sleep 10; npx playwright install-deps ${{ inputs.browser }}; }' || {
-          s=$?; [ $s = 124 ] && echo "::error::apt: the packages of ${{ inputs.browser }} not installed in 10 minutes (a slow mirror)"; exit $s; }
+        # apt's downloads in ~/.cache/playwright-apt (the cache above), kept after the install
+        d=$HOME/.cache/playwright-apt
+        mkdir -p "$d/partial"
+        printf '%s\n' "Dir::Cache::Archives \"$d/\";" 'APT::Keep-Downloaded-Packages "true";' 'Binary::apt::APT::Keep-Downloaded-Packages "true";' \
+          'DPkg::Lock::Timeout "60";' | sudo tee /etc/apt/apt.conf.d/99playwright-apt > /dev/null
+        deps() { timeout -k 10 "$1" npx playwright install-deps ${{ inputs.browser }}; }
+        # The second time from archive.ubuntu.com: the runner's mirror (azure.archive.ubuntu.com) is the slow one, now
+        # and then (a package "not available" too).
+        deps 300 || {
+          echo "::warning::apt: the packages of ${{ inputs.browser }} not installed from the runner's mirror; again from archive.ubuntu.com"
+          sudo pkill -x apt-get; sleep 2
+          sudo sed -i 's#//azure\.archive\.ubuntu\.com#//archive.ubuntu.com#g' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2> /dev/null
+          deps 420
+        } || { s=$?; [ $s = 124 ] && echo "::error::apt: the packages of ${{ inputs.browser }} not installed in 12 minutes, from either mirror"; exit $s; }
+        # (the cache's files readable by the runner's user, who saves it)
+        sudo rm -rf "$d/partial" "$d/lock"
+        sudo chown -R "$(id -u):$(id -g)" "$d"
