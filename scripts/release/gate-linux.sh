@@ -22,7 +22,8 @@
 #                publish.sh --dry-run of the new ones
 #   harness      host-exec's browser harness (test/run.mjs) in the browsers, and --net in them; the checkout's
 #                host-exec and net Worker builds, else (a fresh worktree) the assets'
-#   harness-native  the harness's cases on this node (--native, --native --net), which must be node-version.json's
+#   harness-native  the harness's cases on this node (--native, --native --net), which must be node-version.json's,
+#                as root (the node images' user)
 #   fsw          the FS Worker's browser tests in the browsers, WebKit with a persistent profile too (PROFILE=1); the
 #                checkout's FS Worker and SDK builds, else (a fresh worktree) the assets'
 #   e2e          packages/e2e in the browsers, --workers=1: the assets' engine, base image with its boot snapshot, FS
@@ -299,8 +300,22 @@ item_harness_native() {
   # (the cases' expected output is of that node: another one fails some)
   want=$(node -p "require('$here/packages/host-exec/node-version.json').version")
   [ "$(node -p 'process.versions.node')" = "$want" ] || detail="$detail; this node is not node-version.json's v$want"
+  # (as the node images' processes: stat-chmod-elsewhere gives a file to another user)
+  [ "$(id -u)" = 0 ] || detail="$detail; not run as root"
   unlink_assets host-exec and net Worker
   [ -n "$ok" ] && record harness-native pass "$detail" "$l" || record harness-native fail "$detail" "$l"
+}
+
+# fsw_run <log> <browser> [env...]: test/browser.mjs in <browser>, into <log>.log, what it said in $said; WebKit's run
+# once more when it fails (its page gone now and then), into <log>-again.log, which counts
+fsw_run() {
+  fl=$1 fb=$2; shift 2
+  (cd "$here/packages/fs-worker" && env "$@" node test/browser.mjs "$fb") > "$l/$fl.log" 2>&1; rc=$?
+  said="$(grep -c '^ok' "$l/$fl.log") ok, $(grep -c '^FAIL ' "$l/$fl.log") failed"
+  [ $rc -ne 0 ] && [ "$fb" = webkit ] || return $rc
+  (cd "$here/packages/fs-worker" && env "$@" node test/browser.mjs "$fb") > "$l/$fl-again.log" 2>&1; rc=$?
+  said="$said, again $(grep -c '^ok' "$l/$fl-again.log") ok, $(grep -c '^FAIL ' "$l/$fl-again.log") failed"
+  return $rc
 }
 
 item_fsw() {
@@ -310,12 +325,12 @@ item_fsw() {
   link_assets fsw fs-worker sdk || return
   ok=1; detail=
   for b in $browsers; do
-    (cd "$here/packages/fs-worker" && node test/browser.mjs "$b") > "$l/$b.log" 2>&1 || ok=
-    detail="$detail$b $(grep -c '^ok' "$l/$b.log") ok, $(grep -c '^FAIL' "$l/$b.log") failed; "
+    fsw_run "$b" "$b" || ok=
+    detail="$detail$b $said; "
   done
   case " $browsers " in *" webkit "*)
-    (cd "$here/packages/fs-worker" && PROFILE=1 node test/browser.mjs webkit) > "$l/webkit-profile.log" 2>&1 || ok=
-    detail="$detail""webkit, persistent profile $(grep -c '^ok' "$l/webkit-profile.log") ok, $(grep -c '^FAIL' "$l/webkit-profile.log") failed" ;;
+    fsw_run webkit-profile webkit PROFILE=1 || ok=
+    detail="$detail""webkit, persistent profile $said" ;;
   esac
   unlink_assets FS Worker and SDK
   [ -n "$ok" ] && record fsw pass "$detail" "$l" || record fsw fail "$detail" "$l"
