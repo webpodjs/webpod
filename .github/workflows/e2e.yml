@@ -8,7 +8,7 @@ on:
 # A pull request's newer push cancels its run; every push to main and develop gets a run of its own, to the end, so a
 # failure there is that commit's.
 concurrency:
-  group: e2e-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: e2e-${{ github.ref }}${{ github.event_name != 'pull_request' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The Linux jobs run on ubuntu-24.04, not ubuntu-latest: on the ubuntu-26.04 image that ubuntu-latest is moving to,
