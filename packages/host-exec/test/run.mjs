@@ -31,6 +31,9 @@
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
 //   PLAYWRIGHT=<dir>                       the browsers of another playwright package than the repository's (an older
 //                                          one's WebKit: CI's host-exec WebKit 26 job)
+//   ONLY=a,b                               those cases only
+//   SHARD=i/n                              the i-th of n parts of the cases (every n-th, from the i-th): CI's jobs run
+//                                          the parts side by side
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -365,13 +368,21 @@ if (netMode) {
   const r = await startRelay();
   relay = { url: r.url, token: r.token(), refused: r.token({ allow: ["127.0.0.1:9"] }), close: r.close };
 }
+// ONLY=a,b: those cases. SHARD=i/n: the i-th of n parts of them (every n-th case from the i-th, in their file's order,
+// so that each part gets some of each kind), for CI jobs that run the parts side by side.
+const shard = process.env.SHARD ? /^(\d+)\/(\d+)$/.exec(process.env.SHARD) : null;
+if (process.env.SHARD && (!shard || +shard[1] < 1 || +shard[1] > +shard[2])) throw new Error("SHARD=" + process.env.SHARD + ": i/n, 1 <= i <= n");
+const only = shard
+  ? (netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases)
+      .filter((c) => !process.env.ONLY || process.env.ONLY.split(",").includes(c.name))
+      .filter((_, i) => i % +shard[2] === +shard[1] - 1)
+      .map((c) => c.name)
+  : process.env.ONLY?.split(",");
 // SOURCES=indexed: node-lib.json in the SDK's indexed form for every process (harness.js).
 const srcQ = process.env.SOURCES === "indexed" ? "sources=indexed" : "";
-const url0 = "http://localhost:" + server.address().port + (projectMode ? "/test/project.html" : npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") + (process.env.MAX_THREADS ? "&maxThreads=" + process.env.MAX_THREADS : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
+const url0 = "http://localhost:" + server.address().port + (projectMode ? "/test/project.html" : npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") + (process.env.MAX_THREADS ? "&maxThreads=" + process.env.MAX_THREADS : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (only ? (netMode ? "&" : "?") + "only=" + only.join(",") : "") + (process.env.TRACE ? (netMode || only ? "&" : "?") + "debug=post" : ""));
 const url1 = netMode ? url0 + "&relay=" + encodeURIComponent(relay.url) + "&token=" + relay.token + "&token2=" + relay.refused + "&dns=127.0.0.1:" + dnsServer.port : url0;
 const url = srcQ ? url1 + (url1.includes("?") ? "&" : "?") + srcQ : url1;
-// ONLY=a,b: those cases.
-const only = process.env.ONLY?.split(",");
 const expected = (netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases).filter((c) => !only || only.includes(c.name));
 const launchOptions = (name) => !netMode ? {}
   : name === "chromium" ? { args: ["--host-resolver-rules=MAP hx.test 127.0.0.1"] }
