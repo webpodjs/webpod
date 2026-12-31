@@ -495,7 +495,7 @@ function serveExecutionOrigin(l: Layout, app: Server, https: HttpsOptions | unde
       const headers = executionHeaders(path, hosts);
       // A host of an embedder's own (<key>.localhost): its pages for that embedder only, as webpodexec.top's.
       const key = namespaceKeyOf(req.headers.host ?? "");
-      if (key !== null && /\.(html?|svg)$/i.test(path) && refererKey(req.headers.referer) !== key) {
+      if (key !== null && /\.(html?|xhtml|svg|xml)$/i.test(path) && refererKey(req.headers.referer) !== key) {
         res.writeHead(403, { ...headers, "Content-Type": "text/plain; charset=utf-8" }).end(`this execution origin is the one of the embedder whose key is ${key}\n`);
         return;
       }
