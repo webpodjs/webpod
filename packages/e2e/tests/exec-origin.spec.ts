@@ -133,6 +133,74 @@ test('execution origin per embedder: {key} is this page\'s, another embedder is 
   expect(r.other).toMatch(/^UNSUPPORTED: .*refused this app: http:\/\/localhost:\d+ is not the embedder of http:\/\/[0-9a-f]{32}\.localhost:\d+/);
 });
 
+// The frame of another embedder's key refuses before it touches anything that is the key's: no storage, lock,
+// channel or service worker of that origin is opened by the frame's page (every frame of the page is watched).
+test('execution origin per embedder: a refused frame opens none of its origin\'s storage', async ({ page, browserName }) => {
+  test.setTimeout(120_000);
+  await page.addInitScript(() => {
+    const touched: string[] = ((globalThis as unknown as { __touched: string[] }).__touched = []);
+    const wrap = (o: any, name: string, label: string) => {
+      const f = o?.[name];
+      if (typeof f !== 'function') return;
+      o[name] = function (this: unknown, ...a: unknown[]) {
+        touched.push(label);
+        return f.apply(this, a);
+      };
+    };
+    wrap(globalThis.indexedDB, 'open', 'indexedDB.open');
+    wrap(globalThis.indexedDB, 'databases', 'indexedDB.databases');
+    wrap(navigator.storage, 'getDirectory', 'storage.getDirectory');
+    wrap(navigator.locks, 'request', 'locks.request');
+    wrap(navigator.locks, 'query', 'locks.query');
+    wrap(navigator.serviceWorker, 'register', 'serviceWorker.register');
+    wrap(globalThis.caches, 'open', 'caches.open');
+    const BC = globalThis.BroadcastChannel;
+    if (BC) (globalThis as any).BroadcastChannel = class extends BC { constructor(n: string) { super(n); touched.push('BroadcastChannel'); } };
+    const ls = Object.getOwnPropertyDescriptor(Window.prototype, 'localStorage');
+    if (ls?.get) Object.defineProperty(Window.prototype, 'localStorage', { configurable: true, get() { touched.push('localStorage'); return ls.get!.call(this); } });
+  });
+  const port = new URL(EXEC).port;
+  await page.goto(`${BASE}/exec-security/blank.html`);
+  const refused = await page.evaluate(async ([port]) => {
+    const { Pod, executionKey } = await import('/sdk/index.js');
+    const other = await executionKey('https://other.example.test');
+    (window as unknown as { __other: string }).__other = other;
+    const mock = { memory: '256MiB', engine: { manifestUrl: '/host-mock/manifest.json' } };
+    return Pod.boot({ ...mock, executionOrigin: `http://${other}.localhost:${port}/sdk/exec-frame.html` }).then(() => 'booted', (e) => e.message);
+  }, [port] as const);
+  expect(refused).toMatch(/is not the embedder of/);
+  // The refused frame is gone with its boot: load it again by hand and attach to it as the SDK does.
+  const other = await page.evaluate(() => (window as unknown as { __other: string }).__other);
+  const url = `http://${other}.localhost:${port}/sdk/exec-frame.html`;
+  const answer = await page.evaluate(async (url) => {
+    const iframe = document.createElement('iframe');
+    iframe.referrerPolicy = 'origin';
+    iframe.allow = 'cross-origin-isolated';
+    iframe.src = url;
+    const origin = new URL(url).origin;
+    const loaded = new Promise<void>((resolve) => addEventListener('message', (e) => e.origin === origin && (e.data as { type?: string })?.type === 'webpod-exec-loaded' && resolve()));
+    document.body.appendChild(iframe);
+    await loaded;
+    const { port1, port2 } = new MessageChannel();
+    const reply = new Promise<{ type?: string; message?: string }>((resolve) => (port1.onmessage = (e) => resolve(e.data)));
+    iframe.contentWindow!.postMessage({ type: 'webpod-exec-attach', version: 2 }, origin, [port2]);
+    return reply;
+  }, url);
+  expect(answer.type).toBe('refused');
+  expect(answer.message).toMatch(/is not the embedder of/);
+  const frame = page.frames().find((f) => f.url() === url);
+  test.skip(!frame, `${browserName}: Playwright does not list the cross-origin frame`);
+  expect(await frame!.evaluate(() => (globalThis as unknown as { __touched: string[] }).__touched)).toEqual([]);
+  // (the watch works: the frame of this page's own key, once a pod with storage booted there, did open some)
+  const own = await page.evaluate(async ([port]) => {
+    const { Pod } = await import('/sdk/index.js');
+    const pod = await Pod.boot({ memory: '256MiB', engine: { manifestUrl: '/host-mock/manifest.json' }, executionOrigin: `http://{key}.localhost:${port}/sdk/exec-frame.html` });
+    await Pod.listStorage({ executionOrigin: `http://{key}.localhost:${port}/sdk/exec-frame.html` });
+    return pod;
+  }, [port] as const).then(() => page.frames().find((f) => /^http:\/\/[0-9a-f]{32}\.localhost/.test(f.url()) && f.url() !== url));
+  expect(await own!.evaluate(() => (globalThis as unknown as { __touched: string[] }).__touched.length)).toBeGreaterThan(0);
+});
+
 // The guest's requests leave from the execution origin, which the app's cookies do not follow on
 // fetch (the net Worker omits credentials), but Firefox would send its SameSite-less ones with a
 // WebSocket: so the frame denies the app's origin to the guest. The app must have a name the guest
