@@ -242,7 +242,24 @@ jobs:
           GATE_E2E_SHARD: ${{ matrix.shard }}
         run: |
           [ "${{ matrix.item }}" = resume ] && export GATE_FIREFOX="$(command -v firefox || true)"
-          sh scripts/release/gate-linux.sh "$RUNNER_TEMP/assets" "$RUNNER_TEMP/out" ${{ matrix.item }}
+          rc=0
+          sh scripts/release/gate-linux.sh "$RUNNER_TEMP/assets" "$RUNNER_TEMP/out" ${{ matrix.item }} || rc=$?
+          # A failed item's detail, and what failed in its logs (the tests a log names, else its last lines), as the
+          # run's annotations: readable without the artifact.
+          o=$RUNNER_TEMP/out
+          awk -F '\t' '$2 == "fail" { print $1 "\t" $3 "\t" $4 }' "$o/status.tsv" | while IFS="$(printf '\t')" read -r item detail logs; do
+            echo "::error title=$item::$(printf '%s' "$detail" | cut -c1-1000 | sed 's/%/%25/g')"
+            for l in $(echo "$logs" | tr ',' ' '); do
+              p=$o/$l
+              if [ -d "$p" ]; then
+                f=$( { cat "$p"/failed.txt 2> /dev/null; grep -rh '^FAIL' "$p" --include='*.log' 2> /dev/null; } | head -n 30)
+              else
+                f=$(tail -n 8 "$p" 2> /dev/null)
+              fi
+              [ -z "$f" ] || echo "::error title=$item ($l)::$(printf '%s' "$f" | cut -c1-300 | sed 's/%/%25/g' | awk 'NR > 1 { printf "%%0A" } { printf "%s", $0 }')"
+            done
+          done
+          exit $rc
 
       # The job's results: status.tsv, the logs, Playwright's traces; not what it staged.
       - if: always()
