@@ -44,7 +44,10 @@ runs:
         deps 300 || {
           echo "::warning::apt: the packages of ${{ inputs.browser }} not installed from the runner's mirror; again from archive.ubuntu.com"
           sudo pkill -x apt-get; sleep 2
-          sudo sed -i 's#//azure\.archive\.ubuntu\.com#//archive.ubuntu.com#g' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2> /dev/null
+          # (the runner's sources name a mirror list, mirror+file:/etc/apt/apt-mirrors.txt, of the runner's mirror)
+          for f in /etc/apt/sources.list.d/*.sources /etc/apt/sources.list; do
+            [ -f "$f" ] && sudo sed -i -E 's#mirror\+file:[^ ]+|https?://azure\.archive\.ubuntu\.com/ubuntu/?#http://archive.ubuntu.com/ubuntu/#g' "$f"
+          done
           deps 420
         } || { s=$?; [ $s = 124 ] && echo "::error::apt: the packages of ${{ inputs.browser }} not installed in 12 minutes, from either mirror"; exit $s; }
         # (the cache's files readable by the runner's user, who saves it)
